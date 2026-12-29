@@ -243,11 +243,16 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     potcar_summary = None
     if arguments.get("potcar_path"):
         potcar_path = Path(str(arguments["potcar_path"])).resolve()
-        potcar_summary = parse_potcar_symbols(potcar_path)
-        if potcar_summary["symbols"] != structure["symbols"]:
-            problems.append("potcar_symbol_order_mismatch")
+        try:
+            potcar_summary = parse_potcar_symbols(potcar_path)
+        except OSError:
+            problems.append("potcar_unreadable")
+        else:
+            if potcar_summary["symbols"] != structure["symbols"]:
+                problems.append("potcar_symbol_order_mismatch")
     result = {
         "status": "invalid" if problems else "review" if review_reasons else "ok",
+        "can_promote_to_success": False,
         "structure_path": str(structure_path),
         "source_poscar_sha256": structure["source_poscar_sha256"],
         "atom_count": atom_count,
@@ -309,6 +314,30 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
             else:
                 detail = describe(atoms, policy)
             result["adsorption"] = detail
+            declared = arguments.get("_mapped_adsorbate", {}).get("declared_bond_pairs")
+            if declared is not None:
+                # An unchanged geometry can already disagree with the input SD graph.
+                baseline = (
+                    comparison["initial"]
+                    if reference_bytes is not None and comparison["reference_kind"] == "full"
+                    else detail
+                )
+                expected = {tuple(sorted(pair)) for pair in declared}
+                observed = {tuple(sorted(pair)) for pair in baseline["bonds"]}
+                complete = "bonds" not in baseline["incomplete"]
+                result["declared_graph_check"] = {
+                    "status": "consistent" if complete and expected == observed else "review",
+                    "missing_pairs": [list(pair) for pair in sorted(expected - observed)],
+                    "extra_pairs": [list(pair) for pair in sorted(observed - expected)],
+                    "comparison_complete": complete,
+                }
+                if not complete or expected != observed:
+                    result["review_reasons"].append("declared_adsorbate_graph_unconfirmed")
+                    if "endpoint_identity" in result:
+                        comparison["retain_original_label"] = False
+                        endpoint["retain_original_label"] = False
+                        if endpoint["original_species_status"] != "changed":
+                            endpoint["original_species_status"] = "not_evaluated"
             result["same_atom_lateral_repeat_A"] = lateral_distance
             result["min_lateral_image_distance"] = detail["image_min_A"]
             if (
@@ -375,6 +404,11 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         result["status"] = "invalid"
     if "candidate_manifest_path" in arguments:
         result["atom_identity_map_sha256"] = arguments["_candidate_map_sha256"]
+        if arguments.get("_mapped_adsorbate"):
+            result["mapped_adsorbate"] = arguments["_mapped_adsorbate"]
+            result["potcar_order"] = structure["symbols"]
+            result["species_counts"] = structure["counts"]
+            result["requires_potential_and_incar_review"] = True
         if arguments.get("_directed_site"):
             result["directed_site"] = arguments["_directed_site"]
     return result
@@ -406,6 +440,86 @@ def _review_children(review: JsonDict) -> JsonDict:
             "parent_count":len(parents),"can_promote_to_success":False}
 
 
+def _checked_batch_frame(row: JsonDict):
+    """Supply symmetry labels only. Never use these scratch frames for chemistry or export."""
+    from ase.data import covalent_radii
+    from ase.io import read
+
+    raw = Path(row["structure_path"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != row["source_poscar_sha256"]:
+        raise ValueError("adsorption_geometry_changed_since_preflight")
+    geometry = strip_poscar_velocity_block(raw)
+    flags = _parse_poscar_bytes(geometry)["selective_flags"] or [[True] * 3] * row["atom_count"]
+    frame = read(StringIO(geometry.decode()), format="vasp")
+    labels = tuple(zip(frame.numbers.tolist(), map(tuple, flags), strict=True))
+    # equivalence and fit_recheck use .numbers only as integer spglib and
+    # assignment labels. Equal elements with distinct masks must not swap.
+    types = dict.fromkeys(labels)
+    if len(types) != len(set(frame.numbers)):
+        if len(types) >= len(covalent_radii):
+            raise ValueError("too_many_distinct_symmetry_labels")
+        codes = {label: i for i, label in enumerate(types, start=1)}
+        frame.numbers[:] = [codes[label] for label in labels]
+    return frame, labels
+
+
+def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
+    """Keep original batch indices, including gaps, for advisory symmetry groups."""
+    from chem_compute_ml.adsorption import equivalence
+
+    partitions: dict[tuple, dict] = {}
+    skipped = {}
+    groups = []
+    for index, row in enumerate(rows):
+        if row["status"] == "invalid" or "adsorption" not in row:
+            skipped[index] = "adsorption_geometry_unavailable"
+            continue
+        try:
+            atoms, labels = _checked_batch_frame(row)
+        except (ValueError, OSError, IndexError, RuntimeError) as exc:
+            skipped[index] = str(exc)
+            row["status"] = "invalid"
+            row["problems"].append("adsorption_reread_failed")
+            continue
+        key = (
+            row["status"],
+            tuple(row["adsorbate_indices"]),
+            tuple(row["slab_indices"]),
+            labels,
+            row.get("mapped_adsorbate", {}).get("record_sha256"),
+        )
+        # Each path was checked separately. Only compare identical inputs once
+        # in the quadratic distance/matching step, then restore all row indices.
+        partition = partitions.setdefault(key, {})
+        indices, _ = partition.setdefault(row["source_poscar_sha256"], ([], atoms))
+        indices.append(index)
+    for items in partitions.values():
+        members, frames = zip(*items.values(), strict=True)
+        try:
+            report = equivalence(
+                frames, {**policy, "adsorbate_indices": rows[members[0][0]]["adsorbate_indices"]}
+            )
+            if report["status"] != "ok":
+                raise ValueError(report["reason"])
+        except (TypeError, ValueError, RuntimeError, ArithmeticError, IndexError) as exc:
+            for indices in members:
+                skipped.update(dict.fromkeys(indices, str(exc)))
+            continue
+        groups.extend(sorted(j for i in group for j in members[i]) for group in report["groups"])
+    groups.sort()
+    evaluated = len(rows) - len(skipped)
+    return {
+        "status": "not_evaluated" if not evaluated else "partial" if skipped else "ok",
+        "scope": "geometry only; no filtering",
+        "symprec_A": policy["symprec_A"],
+        "groups": groups,
+        "evaluated_count": evaluated,
+        "symmetry_input_count": sum(map(len, partitions.values())),
+        "skipped": [{"index": i, "reason": skipped[i]} for i in sorted(skipped)],
+        "duplicate_fraction": 1 - len(groups) / evaluated if evaluated else None,
+    }
+
+
 def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
     results = []
     extra = {}
@@ -429,31 +543,39 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
         item_args["structure_path"] = str(raw_path)
         item_args.pop("structure_paths", None)
         results.append(structure_adsorption_preflight(item_args))
-    consistency_summary = adsorption_batch_consistency_summary(results)
-    policy=arguments.get("adsorption",{})
-    if "fit_recheck" in arguments:
-        from ase.io import read
+    policy = arguments.get("adsorption", {})
+    for key in ("symprec_A", "slab_symprec_A"):
+        if key not in policy:
+            continue
+        value = policy[key]
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            extra.setdefault("problems", []).append(f"positive_{key}_required")
+    if "fit_recheck" in arguments and not extra.get("problems"):
         from chem_compute_ml.adsorption import fit_recheck
+
         try:
-            if len(results)!=1 or "adsorption" not in results[0]:
+            if (
+                len(results) != 1
+                or "adsorption" not in results[0]
+                or results[0]["status"] == "invalid"
+            ):
                 raise ValueError("fit_recheck_requires_one_parsed_adsorption_template")
-            extra["fit_recheck"]=fit_recheck(
-                read(results[0]["structure_path"],format="vasp"),
-                {**policy,"adsorbate_indices":results[0]["adsorbate_indices"]},arguments["fit_recheck"])
-        except (ValueError,KeyError,TypeError,OSError) as exc:
-            return {"status":"invalid","problems":[str(exc)]}
-    if "symprec_A" in policy and results and all("adsorption" in r for r in results):
-        from ase.io import read
-        from chem_compute_ml.adsorption import equivalence
-        extra["equivalence"]=equivalence(
-            [read(r["structure_path"],format="vasp") for r in results],
-            {**policy,"adsorbate_indices":results[0]["adsorbate_indices"]},
-        )
+            extra["fit_recheck"] = fit_recheck(
+                _checked_batch_frame(results[0])[0],
+                {**policy, "adsorbate_indices": results[0]["adsorbate_indices"]},
+                arguments["fit_recheck"],
+            )
+            extra["fit_recheck"]["adsorbate_indices"] = results[0]["adsorbate_indices"]
+        except (ValueError, KeyError, TypeError, OSError, IndexError, RuntimeError) as exc:
+            extra["problems"] = [str(exc)]
+    if "symprec_A" in policy and not extra.get("problems"):
+        extra["equivalence"] = _batch_equivalence(results, policy)
+    consistency_summary = adsorption_batch_consistency_summary(results)
     return {
         **extra,
         "status": (
             "invalid"
-            if any(result["status"] == "invalid" for result in results)
+            if extra.get("problems") or any(result["status"] == "invalid" for result in results)
             else "review"
             if any(result["status"] == "review" for result in results)
             else "ok"

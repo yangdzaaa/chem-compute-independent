@@ -13,6 +13,12 @@ _FRAME = {
     "description": "Required for multiple records. Zero-based, negative from end.",
 }
 
+_COMPONENT = {
+    "type": "integer",
+    "minimum": 0,
+    "description": "Optional zero-based connected component of the selected SDF/MOL record, in first-atom order. Retain the complete reaction record separately.",
+}
+
 _ASSEMBLY = {
     "type": "object",
     "additionalProperties": False,
@@ -353,6 +359,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 "Convert structures, select one frame, or concatenate trajectories using ASE. "
                 "For SDF/MOL use ExtXYZ to carry the complete selected SD record. Restore SDF only from unchanged records. "
                 "XYZ/ExtXYZ to POSCAR groups elements by first appearance. Use atom_mapping for indices and POTCAR order. "
+                "ASE traj to POSCAR preserves row order unless group_by_element is explicitly true. "
                 "VASP Selective dynamics requires three explicit uppercase T/F flags per atom. "
                 "Constrained frames require verified VASP, ExtXYZ or ASE traj readback. "
                 "For incompatible component bases retain the source or use traj. "
@@ -372,6 +379,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "input_format": {"type": "string"},
                     "output_format": {"type": "string"},
                     "frame": _FRAME,
+                    "group_by_element": {"type":"boolean", "description":"Only XYZ/ExtXYZ or ASE traj to VASP. Stable first-occurrence grouping. Confirm identical elements may share a potential before enabling."},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["input_path", "output_path"],
@@ -480,7 +488,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
-                    "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight. fragments partitions adsorbate_indices by molecule. symprec_A requests geometric equivalence with an optional separate slab_symprec_A."},
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. This does not filter candidates or transfer energies."},
                     "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, supply candidate_id, rigid_A and fitted_A as ordered adsorbate Cartesian arrays for each candidate. Never infer endpoint equivalence from rigid seeds."},
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
                     "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review}],cases:[{task_id,parent_task_id}]}. Use empty structure_paths and adsorbate_indices to classify children only."},
@@ -568,15 +576,19 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             name="structure_build_adsorption_sites",
             description=(
                 "Generate adsorption-site candidate POSCAR files from a slab POSCAR and an adsorbate "
-                "xyz/POSCAR. An explicit bottom_layers freeze_policy identifies slab layers along "
+                "XYZ, finite ExtXYZ, explicit-H 3D SDF/MOL or POSCAR. Select adsorbate_frame for multiple records. "
+                "Repeated site types share one candidate. An explicit bottom_layers freeze_policy identifies slab layers along "
                 "the periodic surface normal, writes Selective Dynamics, and verifies the final POSCAR. "
-                "Automatic v3 uses a periodic nearest bridge or a local Voronoi hollow, requiring review. "
+                "Automatic seeds use a periodic nearest bridge or local Voronoi hollow. For extended XYZ and SD records, "
+                "v4 places the first atom over the site and the lowest atom at the requested normal height. "
+                "Verify potcar_order and species_counts. Native repeated or empty POTCAR blocks require prior resolution. "
                 "Use placement instead of site_types for one directed pose on explicit source atoms."
             ),
             input_schema=object_schema(
                 {
                     "slab_path": {"type": "string"},
                     "adsorbate_path": {"type": "string"},
+                    "adsorbate_frame": _FRAME,
                     "output_dir": {"type": "string"},
                     "site_types": {"type": "array", "items": {"type": "string"}, "description": "Automatic seeds: top, bridge, hollow (case insensitive)."},
                     "height": {
@@ -827,6 +839,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
                     "frame": _FRAME,
+                    "component_index": _COMPONENT,
                     "num_conformers": {"type": "integer", "minimum": 1, "maximum": 200},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1200},
                 },
@@ -842,6 +855,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "input_path": {"type": "string"},
                     "smiles": {"type": "string"},
                     "frame": _FRAME,
+                    "component_index": _COMPONENT,
                     "output_path": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
@@ -886,7 +900,11 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                 "This does not establish chemical identity, charge, spin, tautomer, or a name."
             ),
             input_schema=object_schema(
-                {"structure_path": {"type": "string"}, "input_format": {"type": "string"}, "frame": _FRAME},
+                {
+                    "structure_path": {"type": "string"},
+                    "input_format": {"type": "string"},
+                    "frame": _FRAME,
+                },
                 required=["structure_path"],
             ),
             handler=_handlers["structure_check_connectivity"],
@@ -968,7 +986,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "structure_path": {"type": "string"},
                     "mode_vectors": {
                         "type": "array",
-                        "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                        "items": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {"type": "number"},
+                        },
                     },
                     "amplitude": {"type": "number"},
                     "output_path": {"type": "string"},
@@ -985,7 +1008,18 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "fragment_paths": {"type": "array", "items": {"type": "string"}},
                     "assembly": _ASSEMBLY,
                     "separation": {"type": "number"},
-                    "periodic_search":{"type":"object","description":"slab_path (VASP), site_depth_A, axes [[anchor,tip],[anchor,tip]] (zero-based), heights_A, tilt_deg, seed, budget per cell, minimum_A {fragment,image,surface,vacuum}, optional jitter_A, jitter_start and repeat [nx,ny,1]."},
+                    "periodic_search": {
+                        "type": "object",
+                        "description": "slab_path (right-handed VASP), site_depth_A, axes [[anchor,tip],[anchor,tip]] (zero-based), heights_A, tilt_deg, seed, budget per cell, minimum_A {fragment,image,surface,vacuum}, optional jitter_A, jitter_start and repeat [nx,ny,1]. Select frames for either multi-record input.",
+                        "properties": {
+                            "frames": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "items": {"type": ["integer", "null"]},
+                            }
+                        },
+                    },
                     "output_path": {"type": "string"},
                 },
                 required=["fragment_paths", "output_path"],
@@ -994,11 +1028,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_surface_adsorbate",
-            description="For plain XYZ use nearest top-layer neighbours without periodic images. For POSCAR use the periodic builder.",
+            description="For plain XYZ slabs use nearest top-layer neighbours without periodic images. For POSCAR use the periodic builder. Select one finite XYZ/ExtXYZ or explicit-H 3D SDF/MOL adsorbate record.",
             input_schema=object_schema(
                 {
                     "slab_path": {"type": "string"},
                     "adsorbate_path": {"type": "string"},
+                    "adsorbate_frame": _FRAME,
                     "output_dir": {"type": "string"},
                     "site_types": {"type": "array", "items": {"type": "string"}},
                     "height": {"type": "number", "exclusiveMinimum": 0},

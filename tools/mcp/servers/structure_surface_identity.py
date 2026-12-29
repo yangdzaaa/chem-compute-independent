@@ -146,6 +146,9 @@ def adsorption_poscar_identity_map(
         }
         if identity.get("layer_id") is not None:
             row["layer_id"] = int(identity["layer_id"])
+        if "source_record_sha256" in identity:
+            row["source_record_sha256"] = identity["source_record_sha256"]
+            row["source_frame"] = identity["source_frame"]
         reasons = []
         if role == "substrate" and identity.get("freeze_policy_layer") is not None:
             reasons.append("bottom_layers_policy")

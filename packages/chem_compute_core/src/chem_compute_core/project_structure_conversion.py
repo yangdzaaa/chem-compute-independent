@@ -26,20 +26,26 @@ from chem_compute_core.project_structure_candidates import _check_source, geomet
 from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS
 
 
-def order_for_poscar(atoms: Any) -> tuple[Any, dict[str, Any]]:
-    """Group coordinate-only rows stably. Never merge native VASP potential blocks."""
+def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any, dict[str, Any]]:
+    """Report the actual POSCAR blocks and both permutations for coordinate-only sources."""
+    from itertools import groupby
+
     import numpy as np
 
-    groups: dict[str, list[int]] = {}
-    for i, symbol in enumerate(atoms.get_chemical_symbols()):
-        groups.setdefault(symbol, []).append(i)
-    order = [index for indices in groups.values() for index in indices]
+    symbols = atoms.get_chemical_symbols()
+    order = list(range(len(symbols)))
+    if group_by_element:
+        groups: dict[str, list[int]] = {}
+        for i, symbol in enumerate(symbols):
+            groups.setdefault(symbol, []).append(i)
+        order = [i for rows in groups.values() for i in rows]
+    blocks = [(s, sum(1 for _ in block)) for s, block in groupby(symbols[i] for i in order)]
     inverse = np.argsort(order).tolist()
     mapping = {
         "output_to_source": order,
         "source_to_output": inverse,
-        "potcar_order": list(groups),
-        "counts": [len(rows) for rows in groups.values()],
+        "potcar_order": [s for s, _ in blocks],
+        "counts": [count for _, count in blocks],
         "source_pbc": atoms.pbc.tolist(),
         "output_pbc": [True] * 3,
         "requires_potential_and_incar_review": True,

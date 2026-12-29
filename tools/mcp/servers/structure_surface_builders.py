@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
@@ -35,7 +39,7 @@ from servers.structure_surface_identity import (
     normalize_adsorption_freeze_policy,
     verify_adsorption_poscar_roundtrip,
 )
-from servers.structure_values import read_single_xyz, safe_name
+from servers.structure_values import safe_name
 
 
 def _directed_pose(
@@ -200,17 +204,104 @@ print(f"slab atoms={len(slab)} miller={miller}")
     }
 
 
+def unique_site_requests(
+    requested: list[str], *, finite: bool = False
+) -> tuple[list[str], list[int]]:
+    """Coalesce only aliases for the same deterministic seed within this call."""
+    ranks: dict[str, int] = {}
+    mapping = []
+    for site in requested:
+        key = site.lower()
+        if finite and key == "ontop":
+            key = "top"
+        mapping.append(ranks.setdefault(key, len(ranks)))
+    return list(ranks), mapping
+
+
+def check_species_blocks(structure: JsonDict) -> None:
+    # Native VASP blocks can denote different potentials even for identical symbols.
+    symbols = structure["symbols"]
+    if len(set(symbols)) != len(symbols) or 0 in structure["counts"]:
+        raise ValueError("adsorption_requires_explicit_potential_block_mapping")
+
+
+def adsorbate_input(
+    path: Path, frame: int | None
+) -> tuple[list[tuple[str, list[float]]], JsonDict]:
+    from chem_compute_core.project_structure_io import molecular_adsorbate, selected_frame
+
+    fmt = path.suffix.lower().lstrip(".")
+    if fmt in {"xyz", "extxyz", "sdf", "mol"}:
+        return molecular_adsorbate(path.read_bytes(), fmt, frame)
+    selected_frame(1, frame, "single_poscar_required")
+    structure = parse_poscar(path)
+    check_species_blocks(structure)
+    if any(not all(flags) for flags in structure["selective_flags"]):
+        raise ValueError("constrained adsorbate requires explicit constraint mapping")
+    atoms = list(zip(structure["atom_symbols"], structure["cartesian"], strict=True))
+    return atoms, {
+        "input_format": "vasp",
+        "frame_index": 0,
+        "frame_count": 1,
+        "source_sha256": "sha256:" + structure["source_poscar_sha256"],
+    }
+
+
+def automatic_offsets(
+    atoms: list[tuple[str, list[float]]], record: JsonDict, *, finite: bool = False
+) -> list[tuple[str, list[float]]]:
+    if record["input_format"] in {"xyz", "vasp"}:
+        return atoms
+    # Unlike a hand-positioned XYZ, an SD conformer's file origin is arbitrary.
+    x, y, z = atoms[0][1]
+    if finite:
+        z = min(p[2] for _, p in atoms)
+    return [(s, [p[0] - x, p[1] - y, p[2] - z]) for s, p in atoms]
+
+
+@contextmanager
+def candidate_stage(paths: list[Path], manifest: Path) -> Iterator[Path]:
+    """Publish complete files exclusively, manifest last. Roll back only our own links."""
+    outputs = [*paths, manifest]
+    for target in outputs:
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"adsorption output already exists: {target}")
+    with tempfile.TemporaryDirectory(dir=manifest.parent, prefix=".ads-") as tmp:
+        stage = Path(tmp)
+        yield stage
+        linked: list[Path] = []
+        try:
+            for target in outputs:
+                os.link(stage / target.name, target)
+                linked.append(target)
+        except BaseException:
+            for target in reversed(linked):
+                try:
+                    if os.path.samestat((stage / target.name).stat(), target.lstat()):
+                        target.unlink()
+                except FileNotFoundError:
+                    continue
+            raise
+
+
 def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
+    with ExitStack() as stack:
+        return _build_adsorption_sites(arguments, stack)
+
+
+def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
     slab_path = Path(str(arguments["slab_path"])).resolve()
     adsorbate_path = Path(str(arguments["adsorbate_path"])).resolve()
     output_dir = Path(str(arguments["output_dir"])).resolve()
     slab = parse_poscar(slab_path)
-    adsorbates = read_adsorbate_atoms(adsorbate_path)
+    check_species_blocks(slab)
+    adsorbates, record = adsorbate_input(adsorbate_path, arguments.get("adsorbate_frame"))
     if not adsorbates:
         raise ValueError("adsorbate input must contain at least one atom")
     freeze_policy = normalize_adsorption_freeze_policy(arguments.get("freeze_policy"))
-    slab_source_ref = file_sha256_ref(slab_path)
-    adsorbate_source_ref = file_sha256_ref(adsorbate_path)
+    slab_source_ref = "sha256:" + slab["source_poscar_sha256"]
+    adsorbate_source_ref = record["source_sha256"]
+    normalized_origin = record["input_format"] not in {"xyz", "vasp"}
     site_types = [str(site) for site in arguments.get("site_types") or ["top", "bridge", "hollow"]]
     if any(site.lower() not in {"top", "bridge", "hollow"} for site in site_types):
         raise ValueError("automatic_site_requires_top_bridge_or_hollow")
@@ -225,7 +316,12 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
     fixed_source_indices: set[int] = set()
     normal, _ = surface_frame(slab["lattice"])
     tilted = math.dist(normal, [0.0, 0.0, 1.0]) > 1e-10
-    if freeze_policy["mode"] == "bottom_layers" or placement is not None or tilted:
+    if (
+        freeze_policy["mode"] == "bottom_layers"
+        or placement is not None
+        or tilted
+        or normalized_origin
+    ):
         surface = infer_slab_layers(
             slab,
             slab_source_indices,
@@ -251,14 +347,16 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             slab, adsorbates, placement, surface, height
         )
         site_types = [site]
+    else:
+        adsorbates = automatic_offsets(adsorbates, record)
+    site_types, request_to_candidate = unique_site_requests(site_types)
+    record_hash = stable_json_hash(record)
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = output_dir / "adsorption_candidates.json"
     paths = [
         output_dir / f"POSCAR.ads_{i:02d}_{safe_name(site)}" for i, site in enumerate(site_types)
     ]
-    for target in [manifest, *paths]:
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"adsorption output already exists: {target}")
+    stage = stack.enter_context(candidate_stage(paths, manifest))
     candidates = []
     if surface is None:
         horizontal, _ = adsorption_measurement_frame(slab)
@@ -322,6 +420,8 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 {
                     "role": "adsorbate",
                     "source_name": "adsorbate",
+                    "source_frame": record["frame_index"],
+                    "source_record_sha256": record_hash,
                     "source_sha256": adsorbate_source_ref,
                     "source_atom_index": adsorbate_index,
                     "source_atom_count": len(adsorbates),
@@ -344,8 +444,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             candidate["selective_flags"].extend([[True, True, True] for _ in adsorbates])
             for source_index in fixed_source_indices:
                 candidate["selective_flags"][source_index] = [False, False, False]
-        path = paths[index]
-        path_preexisted = path.exists() or path.is_symlink()
+        path = stage / paths[index].name
         write_poscar(path, candidate, f"adsorption candidate {site}")
         normalized = normalize_structure_order(candidate)
         parsed_output = parse_poscar(path)
@@ -362,8 +461,6 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             layer_by_source_index=(surface["layer_by_source_index"] if surface else {}),
         )
         if verification["status"] != "verified":
-            if not path_preexisted and not path.is_symlink():
-                path.unlink(missing_ok=True)
             raise ValueError(
                 "generated adsorption POSCAR failed identity/constraint verification: "
                 + ", ".join(verification["blockers"])
@@ -383,11 +480,14 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
         selection_policy = structure_candidate_selection_policy(
             policy="enumerate_requested_adsorption_sites",
             candidate_rank=index,
-            candidate_path=path,
+            candidate_path=paths[index],
         )
         pose_details = {
             "automatic_placement": {
-                "version": "chem.structure.automatic_placement.v3",
+                "version": "chem.structure.automatic_placement.v4"
+                if normalized_origin
+                else "chem.structure.automatic_placement.v3",
+                **({"lateral_origin": "first_atom"} if normalized_origin else {}),
                 "anchor_method": {
                     "top": "highest_atom",
                     "bridge": "periodic_nearest_midpoint",
@@ -415,6 +515,8 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 parent_paths=[slab_path, adsorbate_path],
                 parameters={
                     "site_type": site,
+                    "adsorbate_record_sha256": record_hash,
+                    "adsorbate_frame": record["frame_index"],
                     "height": height,
                     "freeze_policy": freeze_policy,
                     "placement": placement,
@@ -423,8 +525,12 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 selection_policy=selection_policy,
                 extra={
                     **pose_details,
+                    "adsorbate_record": record,
+                    "potcar_order": normalized["symbols"],
+                    "requires_potential_and_incar_review": True,
+                    "species_counts": normalized["counts"],
                     "site_type": site,
-                    "path": str(path),
+                    "path": str(paths[index]),
                     "adsorbate_indices": output_adsorbate_indices,
                     "adsorbate_indices_index_base": 0,
                     "substrate_indices": [
@@ -455,13 +561,18 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 },
             )
         )
+        receipt = candidates[-1]["builder_receipt"]
+        receipt["output_path"] = str(paths[index])
+        if receipt["parent_refs"] != [slab_source_ref, adsorbate_source_ref]:
+            raise ValueError("adsorption_source_changed_during_build")
     write_new_text(
-        manifest,
+        stage / manifest.name,
         json.dumps(
             {
                 "selection_policy": {
                     "policy": "enumerate_requested_adsorption_sites",
                     "dedupe_policy": "content_hash_and_operation_parameters",
+                    "request_to_candidate": request_to_candidate,
                 },
                 "identity_schema": "chem_compute.atom_identity_map.v1",
                 "candidates": candidates,
@@ -481,6 +592,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             "policy": "enumerate_requested_adsorption_sites",
             "dedupe_policy": "content_hash_and_operation_parameters",
             "candidate_count": len(candidates),
+            "request_to_candidate": request_to_candidate,
         },
         "identity_schema": "chem_compute.atom_identity_map.v1",
         "freeze_policy": freeze_policy,
@@ -492,12 +604,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
 
 
 def read_adsorbate_atoms(path: Path) -> list[tuple[str, list[float]]]:
-    if path.suffix.lower() == ".xyz":
-        return read_single_xyz(path)
-    structure = parse_poscar(path)
-    if any(not all(flags) for flags in structure["selective_flags"]):
-        raise ValueError("constrained adsorbate requires explicit constraint mapping")
-    return list(zip(structure["atom_symbols"], structure["cartesian"], strict=True))
+    return adsorbate_input(path, None)[0]
 
 
 def adsorption_site_anchor(

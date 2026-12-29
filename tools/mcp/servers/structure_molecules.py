@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
@@ -15,8 +16,12 @@ from chem_mcp_shared import JsonDict
 from servers.structure_io import MAIN_PYTHON
 from servers.structure_poscar import parse_poscar
 from servers.structure_surface_builders import (
-    read_adsorbate_atoms,
+    adsorbate_input,
+    automatic_offsets,
+    candidate_stage,
+    check_species_blocks,
     structure_build_adsorption_sites,
+    unique_site_requests,
 )
 from servers.structure_values import (
     read_single_xyz,
@@ -207,7 +212,7 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
     if "periodic_search" in arguments:
         try:
             return _periodic_complex(arguments, fragments)
-        except (KeyError, ValueError, TypeError, OSError, IndexError) as exc:
+        except (KeyError, ValueError, TypeError, OSError, IndexError, RuntimeError, OverflowError) as exc:
             return structure_boundary({"blockers":[str(exc)]},status="BLOCK",side_effect_level="P0_readonly")
     separation = float(arguments.get("separation") or 3.0)
     output_path = Path(str(arguments["output_path"])).absolute()
@@ -230,22 +235,104 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _packing_fragment(path: Path, frame: int | None):
+    import numpy as np
+    from ase import Atoms
+    from ase.io import iread
+    from chem_compute_core.project_structure_io import selected_frame
+
+    if path.suffix.lower() in {
+        ".sdf",
+        ".mol",
+        ".xyz",
+        ".extxyz",
+        ".vasp",
+    } or path.name.upper().startswith(("POSCAR", "CONTCAR")):
+        rows, record = adsorbate_input(path, frame)
+        return Atoms([s for s, _ in rows], positions=[p for _, p in rows]), record
+    # Keep ASE's other finite formats without silently choosing the last image.
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    images = iread(path, index=":")
+    atoms = next(images, None)
+    count = int(atoms is not None) + sum(1 for _ in images)
+    index = selected_frame(
+        count, frame, "multiple_structure_frames_require_explicit_frame_selection"
+    )
+    if index:
+        atoms = next(iread(path, index=index))
+    if (
+        not atoms
+        or atoms.pbc.any()
+        or atoms.constraints
+        or (atoms.numbers <= 0).any()
+        or not np.isfinite(atoms.positions).all()
+    ):
+        raise ValueError("finite_unconstrained_fragment_required")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError("fragment_changed_during_read")
+    return atoms, {
+        "source_sha256": "sha256:" + digest,
+        "input_format": path.suffix.lstrip("."),
+        "frame_count": count,
+        "frame_index": index,
+    }
+
+
 def _periodic_complex(arguments: JsonDict, fragments: list[Path]) -> JsonDict:
     from io import StringIO
 
+    import numpy as np
     from ase.io import read, write
+    from chem_compute_core.file_output import publish_new_bytes
+    from chem_compute_core.project_constraints import verify_constrained_export
+    from chem_compute_core.project_structure_conversion import order_for_poscar
     from chem_compute_ml.adsorption_packing import search_cell
+
+    from servers.structure_poscar import _parse_poscar_bytes, strip_poscar_velocity_block
+    from servers.structure_surface_identity import infer_slab_layers
 
     if "separation" in arguments:
         raise ValueError("periodic_search_uses_explicit_heights_instead_of_separation")
     policy = arguments["periodic_search"]
-    slab = read(policy["slab_path"], format="vasp")
-    molecules = [read(path) for path in fragments]
+    output = Path(arguments["output_path"]).absolute()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError("local_output_exists")
+    frames = policy.get("frames", [None, None])
+    if len(fragments) != 2 or not isinstance(frames, list) or len(frames) != 2:
+        raise ValueError("periodic_search_requires_two_fragments_and_matching_frames")
+    selected = [_packing_fragment(p, i) for p, i in zip(fragments, frames, strict=True)]
+    molecules = [mol for mol, _ in selected]
+    source = Path(policy["slab_path"]).read_bytes()
+    raw = strip_poscar_velocity_block(source)
+    model = _parse_poscar_bytes(raw)
+    check_species_blocks(model)
+    slab = read(StringIO(raw.decode()), format="vasp")
+    if np.linalg.det(slab.cell.array) < 0:
+        raise ValueError("periodic_search_requires_right_handed_slab")
+    # search_cell uses Cartesian heights. Restore whole c images before choosing sites.
+    layers = infer_slab_layers(
+        model, list(range(len(slab))), tolerance_angstrom=DEFAULT_LAYER_TOLERANCE_ANGSTROM
+    )
+    normal = np.array(layers["surface_normal"])
+    z = slab.positions @ normal
+    unwrapped = np.array([layers["projection_by_source_index"][i] for i in range(len(slab))])
+    shifts = np.rint(
+        (unwrapped + layers["slab_projection_origin_angstrom"] - z) / (slab.cell[2] @ normal)
+    )
+    slab.positions[:] += shifts[:, None] * slab.cell[2]
+    flags = model["selective_flags"] or [[True] * 3 for _ in slab]
     repeat = policy.get("repeat", [1, 1, 1])
     if len(repeat) != 3 or repeat[2] != 1 or any(type(n) is not int or n < 1 for n in repeat):
         raise ValueError("lateral_positive_repeat_required")
     report, candidate = search_cell(slab, molecules, policy)
-    result = {"primary": report, "policy": policy, "reference_recalculation_required": False}
+    result = {
+        "primary": report,
+        "policy": policy,
+        "reference_recalculation_required": False,
+        "fragment_records": [info for _, info in selected],
+        "slab_source_sha256": hashlib.sha256(source).hexdigest(),
+        "slab_c_image_shifts": shifts.astype(int).tolist(),
+    }
     if repeat != [1, 1, 1]:
         slab = slab.repeat(repeat)
         expanded, candidate = search_cell(slab, molecules, policy)
@@ -262,20 +349,41 @@ def _periodic_complex(arguments: JsonDict, fragments: list[Path]) -> JsonDict:
         )
     # One contiguous POSCAR block per element, even for an oxide sharing
     # oxygen with both fragments. Map every role through the same permutation.
-    symbols = candidate.get_chemical_symbols()
-    order = [i for element in dict.fromkeys(symbols) for i, s in enumerate(symbols) if s == element]
-    inverse = {source: dest for dest, source in enumerate(order)}
-    candidate = candidate[order]
+    candidate, mapping = order_for_poscar(candidate)
+    result["atom_mapping"] = mapping
+    inverse = mapping["source_to_output"]
     result["slab_indices"] = [inverse[i] for i in range(len(slab))]
+    result["slab_source_indices"] = [i % len(flags) for i in range(len(slab))]
     split = len(slab) + len(molecules[0])
     result["fragments"] = [
         [inverse[i] for i in group]
         for group in (range(len(slab), split), range(split, len(candidate)))
     ]
-    output = Path(arguments["output_path"]).absolute()
+    # search_cell returns rows in the top-site subset, not input or POSCAR rows.
+    top_normal = np.cross(*slab.cell[:2])
+    heights = slab.positions @ (top_normal / np.linalg.norm(top_normal))
+    top_rows = np.flatnonzero(heights >= heights.max() - policy["site_depth_A"])
+    chosen = result.get("expanded", report)
+    if len(top_rows) != chosen["surface_site_count"]:
+        raise ValueError("periodic_fragment_site_mapping_changed")
+    anchors = [int(top_rows[i]) for i in chosen["best"]["site_rows"]]
+    result["site_source_indices"] = [i % len(flags) for i in anchors]
+    result["site_output_indices"] = [inverse[i] for i in anchors]
+    result["fragment_anchor_indices"] = [
+        rows[axis[0]] for rows, axis in zip(result["fragments"], policy["axes"], strict=True)
+    ]
     buffer = StringIO()
     write(buffer, candidate, format="vasp", direct=True, sort=False)
-    write_new_text(output, buffer.getvalue())
+    data = buffer.getvalue().encode()
+    verify_constrained_export(candidate, read(StringIO(buffer.getvalue()), format="vasp"), "vasp")
+    parsed = _parse_poscar_bytes(data)
+    expected = flags * (repeat[0] * repeat[1]) + [[True] * 3] * (len(candidate) - len(slab))
+    direct = parsed["selective_flags"] or [[True] * 3 for _ in candidate]
+    if [direct[i] for i in inverse] != expected:
+        raise ValueError("periodic_fragment_direct_mask_changed")
+    result["move_mask_direct"] = direct
+    result["output_sha256"] = parsed["source_poscar_sha256"]
+    publish_new_bytes(output, data)
     return structure_boundary(
         {
             **result,
@@ -290,24 +398,34 @@ def _periodic_complex(arguments: JsonDict, fragments: list[Path]) -> JsonDict:
 
 
 def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
+    with ExitStack() as stack:
+        return _build_surface_adsorbate(arguments, stack)
+
+
+def _build_surface_adsorbate(arguments: JsonDict, stack: ExitStack) -> JsonDict:
     slab_path = Path(str(arguments["slab_path"])).resolve()
     adsorbate_path = Path(str(arguments["adsorbate_path"])).resolve()
     output_dir = Path(str(arguments["output_dir"])).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     if slab_path.suffix.lower() != ".xyz":
         return structure_build_adsorption_sites(arguments)
 
     slab_atoms = read_single_xyz(slab_path)
-    adsorbate_atoms = read_adsorbate_atoms(adsorbate_path)
+    adsorbate_atoms, record = adsorbate_input(adsorbate_path, arguments.get("adsorbate_frame"))
+    adsorbate_atoms = automatic_offsets(adsorbate_atoms, record, finite=True)
     site_types = [str(site) for site in arguments.get("site_types") or ["top"]]
+    site_types, request_map = unique_site_requests(site_types, finite=True)
     height = float(arguments.get("height", 1.8))
     if not math.isfinite(height) or height <= 0:
         raise ValueError("height must be finite and positive")
     top = max(range(len(slab_atoms)), key=lambda i: slab_atoms[i][1][2])
     x, y, top_z = slab_atoms[top][1]
     layer = sorted(
-        (i for i, (_, point) in enumerate(slab_atoms) if top_z - point[2] <= DEFAULT_LAYER_TOLERANCE_ANGSTROM),
-        key=lambda i: math.dist(slab_atoms[i][1][:2], (x,y)),
+        (
+            i
+            for i, (_, point) in enumerate(slab_atoms)
+            if top_z - point[2] <= DEFAULT_LAYER_TOLERANCE_ANGSTROM
+        ),
+        key=lambda i: math.dist(slab_atoms[i][1][:2], (x, y)),
     )
     anchors = {"top": [top], "ontop": [top]}
     if len(layer) >= 2:
@@ -316,27 +434,29 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
         bx, by, _ = slab_atoms[bridge[1]][1]
         for i in layer[2:]:
             cx, cy, _ = slab_atoms[i][1]
-            if abs((bx-x)*(cy-y) - (by-y)*(cx-x)) > 1e-8:
-                anchors["hollow"] = [*bridge,i]
+            if abs((bx - x) * (cy - y) - (by - y) * (cx - x)) > 1e-8:
+                anchors["hollow"] = [*bridge, i]
                 break
     if any(site.lower() not in anchors for site in site_types):
         raise ValueError("unknown site or insufficient distinct non-collinear top-layer atoms")
+    output_dir.mkdir(parents=True, exist_ok=True)
     manifest = output_dir / "surface_adsorbate_candidates.json"
-    paths = [output_dir / f"surface_adsorbate_{i:02d}_{safe_name(site)}.xyz" for i,site in enumerate(site_types)]
-    for output in [manifest,*paths]:
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(str(output))
+    paths = [
+        output_dir / f"surface_adsorbate_{i:02d}_{safe_name(site)}.xyz"
+        for i, site in enumerate(site_types)
+    ]
+    stage = stack.enter_context(candidate_stage(paths, manifest))
     candidates = []
     for index, site in enumerate(site_types):
         selected = anchors[site.lower()]
-        anchor = [sum(slab_atoms[i][1][axis] for i in selected)/len(selected) for axis in (0,1)]
+        anchor = [sum(slab_atoms[i][1][axis] for i in selected) / len(selected) for axis in (0, 1)]
         combined = [(symbol, list(coord)) for symbol, coord in slab_atoms]
         for symbol, coord in adsorbate_atoms:
             combined.append(
                 (symbol, [anchor[0] + coord[0], anchor[1] + coord[1], top_z + height + coord[2]])
             )
         path = paths[index]
-        write_xyz_frame(path, combined)
+        write_xyz_frame(stage / path.name, combined)
         candidates.append(
             {
                 "site_type": site,
@@ -344,11 +464,18 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
                 "format": "xyz",
                 "site_indices": selected,
                 "placement_policy": "xyz_top_layer_neighbours.v1",
-                "height_reference": "xyz_origin_above_max_z",
+                "height_reference": "xyz_origin_above_max_z"
+                if record["input_format"] in {"xyz", "vasp"}
+                else "lowest_atom_above_max_z",
+                "adsorbate_record": record,
                 "adsorbate_indices": list(range(len(slab_atoms), len(combined))),
             }
         )
-    write_new_text(manifest, json.dumps({"candidates": candidates}, indent=2), encoding="utf-8")
+    write_new_text(
+        stage / manifest.name,
+        json.dumps({"candidates": candidates, "request_to_candidate": request_map}, indent=2),
+        encoding="utf-8",
+    )
     return structure_boundary(
         {
             "slab_path": str(slab_path),
@@ -356,6 +483,7 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
             "output_dir": str(output_dir),
             "candidates": candidates,
             "manifest_path": str(manifest),
+            "request_to_candidate": request_map,
             "output_refs": [str(manifest), *[item["path"] for item in candidates]],
         },
         status="ok",
@@ -409,7 +537,7 @@ def _bridge_structure(path: Path, input_format: str | None, action: str, frame: 
             props[int(constraint["site_id"])]["move_mask_cartesian"] = [
                 not frozen for frozen in constraint["mask"]
             ]
-    if fmt == "xyz" and (record.pbc.any() or record.cell.any() or "atom_id" in record.arrays):
+    if fmt == "xyz" and (record.pbc.any() or record.cell.any() or info.get("extended_properties")):
         fmt = "extxyz"
     info.update(
         input_format=fmt,

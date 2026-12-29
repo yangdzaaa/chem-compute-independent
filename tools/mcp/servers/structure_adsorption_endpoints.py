@@ -177,6 +177,83 @@ def _site_motion(
     }
 
 
+def _mapped_adsorbate(candidate: JsonDict, mapping: list[int]) -> JsonDict | None:
+    """Compose the molecular row order with both POSCAR and endpoint permutations."""
+    rows = sorted(
+        (r for r in candidate["atom_identity_map"] if r["role"] == "adsorbate"),
+        key=lambda r: r["source_atom_index"],
+    )
+    record = candidate.get("adsorbate_record")
+    params = candidate["builder_receipt"]["operation_parameters"]
+    if (
+        record is None
+        and "adsorbate_record_sha256" not in params
+        and not any("source_record_sha256" in r for r in rows)
+    ):
+        return None  # Existing manifests carry only the original input row mapping.
+    digest = stable_json_hash(record)
+    if (
+        not isinstance(record, dict)
+        or params.get("adsorbate_record_sha256") != digest
+        or params != candidate["lineage"]["operation_parameters"]
+        or params.get("adsorbate_frame") != record["frame_index"]
+        or any(
+            r.get("source_record_sha256") != digest
+            or r.get("source_frame") != record["frame_index"]
+            or r["source_sha256"] != record["source_sha256"]
+            for r in rows
+        )
+    ):
+        raise ValueError("candidate_adsorbate_record_mismatch")
+    targets = [mapping[r["poscar_index"]] for r in rows]
+
+    def target(index: int) -> int:
+        if type(index) is not int or not 0 <= index < len(targets):
+            raise ValueError("candidate_adsorbate_record_index_invalid")
+        return targets[index]
+
+    result = {
+        "frame_index": record["frame_index"],
+        "source_sha256": record["source_sha256"],
+        "source_to_target": targets,
+        "record_sha256": digest,
+        "donor_indices": None
+        if record.get("donor_idx0") is None
+        else [target(i) for i in record["donor_idx0"]],
+    }
+    if "declared_bonds" in record:
+        result["declared_bond_pairs"] = [
+            [target(b["source_index_i"]), target(b["source_index_j"])]
+            for b in record["declared_bonds"]
+        ]
+        result["declared_bonds"] = [
+            {
+                "indices": pair,
+                "bond_type": bond["bond_type"],
+                "bond_order": bond["bond_order"],
+                "stereo": bond["stereo"],
+                "stereo_atoms": [target(i) for i in bond["stereo_atoms"]],
+            }
+            for pair, bond in zip(
+                result["declared_bond_pairs"], record["declared_bonds"], strict=True
+            )
+        ]
+    if parent := record.get("declared_parent"):
+        result["declared_parent"] = {
+            **parent,
+            "target_rows": [
+                {"target_index": i, "parent_index": j}
+                for i, j in zip(targets, parent["output_to_source"], strict=True)
+            ],
+        }
+    if props := record.get("atom_properties"):
+        if len(props) != len(targets):
+            raise ValueError("candidate_adsorbate_record_index_invalid")
+        if all("atom_id" in p for p in props):
+            result["source_atom_ids"] = [p["atom_id"] for p in props]
+    return result
+
+
 def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | None) -> JsonDict:
     """Resolve roles by source digest, never by guessing from element names."""
     source = _parse_poscar_bytes(reference) if reference is not None else structure
@@ -235,6 +312,16 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
         if not any(masks[i]):
             fixed.append(j)
     result = dict(arguments, _candidate_map_sha256=checksum)
+    record = _mapped_adsorbate(candidate,mapping)
+    if record:
+        if (
+            candidate.get("potcar_order") != source["symbols"]
+            or candidate.get("species_counts") != source["counts"]
+        ):
+            raise ValueError("candidate_species_blocks_mismatch")
+        result["_mapped_adsorbate"] = record
+        if arguments.get("adsorbate_bond_pairs") is None and "declared_bond_pairs" in record:
+            result["adsorbate_bond_pairs"] = record["declared_bond_pairs"]
     site = _directed_site(candidate, source, mapping)
     if site and reference is not None:
         site["motion"] = _site_motion(source, structure, mapping, site)
@@ -246,7 +333,9 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
     ):
         if arguments.get(key) is not None and sorted(arguments[key]) != sorted(expected):
             raise ValueError("candidate_group_mismatch:" + key)
-        result[key] = expected
+        # Coordinates supplied for fit_recheck use the caller's adsorbate order.
+        if key != "adsorbate_indices" or arguments.get(key) is None:
+            result[key] = expected
     return result
 
 

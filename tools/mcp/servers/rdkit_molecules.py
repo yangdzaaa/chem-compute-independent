@@ -46,6 +46,10 @@ def load_molecule(args: dict[str, Any], *, source_info: dict[str, Any] | None = 
     from rdkit import Chem
 
     source = args.get("input_path")
+    if "component_index" in args and (
+        not source or Path(source).suffix.lower() not in {".mol", ".sdf"}
+    ):
+        raise PreparationError("component_selection_requires_sd_record")
     if not source:
         if "frame" in args:
             raise PreparationError("frame_requires_input_path")
@@ -96,6 +100,29 @@ def load_molecule(args: dict[str, Any], *, source_info: dict[str, Any] | None = 
     try:
         mol, _, index, _ = read_sd_record(content, frame)
         graph = sd_identity(mol)
+        source_rows = list(range(mol.GetNumAtoms()))
+        if "component_index" in args:
+            selected = args["component_index"]
+            groups: list[tuple[int, ...]] = []
+            fragments = Chem.GetMolFrags(mol, asMols=True, fragsMolAtomMapping=groups)
+            if type(selected) is not int or not 0 <= selected < len(fragments):
+                raise PreparationError("molecular_component_index_out_of_range")
+            if len(fragments) > 1:
+                source_rows = list(groups[selected])
+                mol = fragments[selected]
+                # A product inherits neither the salt's state nor index lists in its old row space.
+                for field in mol.GetPropNames():
+                    mol.ClearProp(field)
+                lookup = {old: new for new, old in enumerate(source_rows)}
+                donors = [lookup[i] for i in graph["donor_idx0"] or [] if i in lookup]
+                if donors:
+                    mol.SetProp("donor_idx0", ",".join(map(str, donors)))
+                mol.SetProp("charge", str(Chem.GetFormalCharge(mol)))
+                graph = sd_identity(mol)
+            if source_info is not None:
+                source_info.update(
+                    source_component_index=selected, source_component_count=len(groups)
+                )
     except ValueError as exc:
         raise PreparationError(str(exc)) from exc
     result = Chem.AddHs(mol, addCoords=True)
@@ -105,7 +132,7 @@ def load_molecule(args: dict[str, Any], *, source_info: dict[str, Any] | None = 
             source_frame=index,
             donor_idx0=graph["donor_idx0"],
             spin_multiplicity=graph["spin_multiplicity"]["value"],
-            output_to_source=[*range(count), *([None] * (result.GetNumAtoms() - count))],
+            output_to_source=[*source_rows, *([None] * (result.GetNumAtoms() - count))],
         )
     return result
 
@@ -241,6 +268,9 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
             if name in {"charge", "multiplicity"} or name.endswith("_idx0")
         ]
         if "source_sha256" in identity:
+            if "source_component_index" in identity:
+                mol.SetProp("source_component_index", str(identity["source_component_index"]))
+                fields.append("source_component_index")
             for name in ("source_sha256", "source_frame", "output_to_source"):
                 mol.SetProp(
                     name,
