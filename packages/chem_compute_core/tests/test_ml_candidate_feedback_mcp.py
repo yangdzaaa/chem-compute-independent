@@ -247,6 +247,10 @@ def test_independent_candidate_from_files_to_completed_feedback(
         "overflow_score",
         "negative_uncertainty",
         "binding_version",
+        "ineligible",
+        "failed_candidate",
+        "open_blocker",
+        "ineligible_identity",
         "null_binding",
         "binding_erasure",
         "binding_not_required",
@@ -276,7 +280,15 @@ def test_candidate_feedback_rejects_identity_and_source_drift(
         spec = binding["label_identity_spec"]
         candidate = binding["candidate"]
         ids = candidate["identity_refs"]
-        if failure == "missing_roles":
+        if failure == "ineligible":
+            candidate["eligible"] = False
+        elif failure == "failed_candidate":
+            candidate["status"] = "failed"
+        elif failure == "open_blocker":
+            candidate["blockers"] = ["failed"]
+        elif failure == "ineligible_identity":
+            ids["eligible"] = "false"
+        elif failure == "missing_roles":
             binding.pop("label_identity_spec")
         elif failure == "null_roles":
             binding["label_identity_spec"] = None

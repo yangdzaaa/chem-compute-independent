@@ -4,10 +4,10 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal
 
+from chem_compute_core.candidate_eligibility import candidate_exclusion
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from chem_compute_ml.candidate_eligibility import candidate_exclusion
 from chem_compute_ml.target_units import validate_prediction_pool
 
 Ref = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:[^\n\r]*\S)?$")]

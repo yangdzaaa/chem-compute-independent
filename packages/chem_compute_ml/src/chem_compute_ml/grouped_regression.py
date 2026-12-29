@@ -252,12 +252,12 @@ def _strata(records):
 
 
 GROUP_KEYS = ("material_id", "parent_id", "rotation_group")
-_MISSING_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
+MISSING_GROUP_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
 
 
 def missing_group_label(value: str | None) -> bool:
     """Only placeholders ignore case. Keep actual labels (including Na) exact."""
-    return value is None or value.strip().casefold() in _MISSING_LABELS
+    return value is None or value.strip().casefold() in MISSING_GROUP_LABELS
 
 
 class _GroupRow(Protocol):

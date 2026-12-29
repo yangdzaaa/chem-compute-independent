@@ -9,9 +9,11 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import (
+    MISSING_GROUP_LABELS,
     GroupedRegression,
     _dataset_version,
     _Record,
+    missing_group_label,
     timestamp,
 )
 from chem_compute_ml.split_calibration import components
@@ -419,15 +421,18 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     domains = {row["sample_id"]: row for row in domain}
     if len(plan.rows) != len(by_id) or {row.sample_id for row in plan.rows} != by_id.keys():
         raise ValueError("acquisition_candidate_set_mismatch")
-    missing_ids = frozenset({"", "?", "unknown", "none", "n/a"})
-    groups = components(plan.rows, missing_group_ids=missing_ids)
+    groups = components(plan.rows, missing_group_ids=MISSING_GROUP_LABELS)
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
     category = artifact.get("leave_out_by")
+    if category == "element":
+        from ase.data import atomic_numbers
     constraints = plan.constraints
     by_vector = dict(zip(by_id, vectors, strict=True))
     eligible, unavailable = {}, Counter()
     protected_groups = set()
+    group_labels = {}
+    conflicting_groups = set()
     for group, row in zip(groups, plan.rows, strict=True):
         key = row.sample_id
         identity = row.model_dump()
@@ -440,15 +445,19 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             (identity[field].lower() if field == "source_sha256" else identity[field]) in prior
             for field, prior in seen.items()
         )
-        protected = bool(held_out) and (
-            not identity.get(category)
-            or identity[category].lower() in missing_ids
-            or identity[category] in held_out
+        label = identity.get(category)
+        protected = bool(category) and (
+            missing_group_label(label) or label in held_out
+            or (category == "element" and not atomic_numbers.get(label))
         )
+        # All linked rows must agree on the training split axis, even if one
+        # row is later removed by a cost or applicability-domain constraint.
+        if category and not protected and group_labels.setdefault(group, label) != label:
+            conflicting_groups.add(group)
         if replayed or protected:
             protected_groups.add(group)
         if any(
-            str(identity[field]).strip().lower() in missing_ids
+            missing_group_label(identity[field])
             for field in ("task_id", "material_id", "parent_id", "rotation_group")
         ):
             unavailable["missing_identity"] += 1
@@ -495,6 +504,9 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         if group in protected_groups:
             del eligible[key]
             unavailable["linked_to_seen_or_holdout_family"] += 1
+        elif group in conflicting_groups:
+            del eligible[key]
+            unavailable["conflicting_group_category"] += 1
     pareto = plan.selection_mode == "pareto"
     bayesian = outcomes is None and plan.bayesian is not None
     batch_acquisition = outcomes.get("batch_acquisition") if outcomes is not None else None

@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from chem_compute_core.candidate_eligibility import candidate_exclusion
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from chem_compute_core.runner_dispatcher import (
     RunnerResponseBindingError as _RunnerResponseBindingError,
@@ -417,6 +418,10 @@ def _validate_ml_candidate_prediction_summary(
         "candidate_ref"
     ):
         raise ValueError("candidate prediction identity mismatch")
+    # Re-read the recorded restrictions both at enqueue and after a restart.
+    # An internally consistent digest alone does not make a row eligible.
+    if reason := candidate_exclusion(record):
+        raise ValueError(f"candidate prediction excluded: {reason}")
     for task_field, record_field in (("selection_score", "score"), ("uncertainty", "uncertainty")):
         values = (task_payload.get(task_field), record.get(record_field))
         if (

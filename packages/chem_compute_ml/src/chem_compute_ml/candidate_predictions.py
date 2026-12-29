@@ -6,11 +6,11 @@ import hashlib
 import json
 from typing import Any, Literal
 
+from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
 from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.local_engine_files import local_reference_path, verify_artifact_file
 from pydantic import Field, model_validator
 
-from chem_compute_ml.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
 from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.prediction_evaluation import (

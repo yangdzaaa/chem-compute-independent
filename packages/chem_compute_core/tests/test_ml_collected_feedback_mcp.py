@@ -334,6 +334,24 @@ def test_all_source_paths_are_checked_before_any_domain_reader(
     assert result["result"]["readback_attempted"] is False
 
 
+def test_collected_feedback_respects_saved_candidate_exclusion(tmp_path, collected_feedback_case):
+    arguments, _ = collected_feedback_case
+
+    def invalidate(record):
+        payload = record["spec"]["task_payload"]
+        lineage = payload["prediction_provenance"]
+        lineage["candidate_prediction_binding"]["candidate"]["eligible"] = False
+        payload["prediction_provenance_sha256"] = sha(lineage)
+
+    task_id = next(iter(arguments["label_task_bindings"]))
+    _mutate_task(arguments["queue_database_path"], task_id, invalidate)
+    before = _files(tmp_path)
+    response = _call(tmp_path, arguments)
+    assert response["result_status"] == "blocked", response
+    assert "plan" not in response["result"]
+    assert _files(tmp_path) == before
+
+
 def test_collected_feedback_requires_candidate_participation(tmp_path, collected_feedback_case):
     arguments, _ = collected_feedback_case
     queue = SqliteQueueConsumer(database_path=arguments["queue_database_path"])

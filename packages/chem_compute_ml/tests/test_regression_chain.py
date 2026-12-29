@@ -180,6 +180,35 @@ def test_calibrated_artifact(call):
     assert "group_coverage" in receipt["calibration"]
 
 
+def test_acquisition_filters_linked_category_conflicts_before_selection(call):
+    fit = call(training())["receipt"]
+    pool = matrix(10, 5, offset=10)
+    rows = [
+        dict(sample_id=k, parent_id=k, rotation_group=k, material_id=k, cost=1,
+             element="Fe", species="O") for k in pool["samples"]
+    ]
+    rows[0]["rotation_group"] = rows[1]["rotation_group"] = "shared"
+    rows[1]["parent_id"] = rows[2]["parent_id"] = "linked"
+    query = dict(operation="predict_grouped_v1", artifact=fit["artifact"],
+                 expected_sha256=fit["artifact_sha256"], feature_matrix=pool,
+                 acquisition=dict(rows=rows, count=5, budget=5, cost_unit="job",
+                                  diversity_weight=0, outside="explore"))
+    for label in ("Ni", "NaN", "Xx", "Cu", "Fe"):
+        rows[1]["element"] = label
+        for order in (rows, rows[::-1]):
+            query["acquisition"]["rows"] = order
+            plan = call(query)["receipt"]["acquisition"]
+            chosen = {row["sample_id"] for row in plan["selected"]}
+            if label == "Fe":
+                assert plan["cost"] == 3 and not plan["excluded"]
+                assert {"s13", "s14"} < chosen
+            else:
+                assert chosen == set(plan["random_baseline"]["selected"]) == {"s13", "s14"}
+                assert plan["cost"] == 2 and sum(plan["excluded"].values()) == 3
+                if label == "Ni":
+                    assert plan["excluded"] == {"conflicting_group_category": 3}
+
+
 def test_acquisition_feedback(call):
     req = training()
     original = call(req)["receipt"]
