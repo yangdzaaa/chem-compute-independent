@@ -1414,7 +1414,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="chem_compute_campaign_validate_ledger",
-            description="Check task readiness and parent receipts. A pending, blocked or withdrawn parent cannot release its dependants.",
+            description="Check readiness and completion receipts along the full dependency chain. Missing, pending, blocked, cyclic or withdrawn ancestors hold only affected branches.",
             input_schema=object_schema({"ledger": {"type": "object"}}, required=["ledger"]),
             handler=_handlers['chem_compute_campaign_validate_ledger'],
         ),
@@ -1475,7 +1475,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_campaign_plan_followups",
             description=(
                 "Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
-                " and consistent PASS evidence in gate_status or gate.status. Recheck legacy bridge snapshots"
+                " and consistent PASS evidence in gate_status or gate.status. In bridge_batch, malformed"
+                " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
                 " once with since_token and changes=[] before paging. For spatial kMC query task "
                 "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
                 "task_family=microkinetics, passing source gate and handoff containing "
@@ -1515,7 +1516,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_plan_dag",
-            description="Classify tasks in a dependency graph. See task_blockers for scheduling and dependency errors and dependency_blockers for disputed parent receipts or gates.",
+            description="Classify tasks across all dependency levels. See task_blockers for scheduling and identity errors. Follow dependency_blockers upstream to missing or disputed receipts, gates and cycles.",
             input_schema=object_schema({"tasks": {"type": "array", "items": {"type": "object"}}}),
             handler=_handlers['chem_compute_campaign_plan_dag'],
         ),

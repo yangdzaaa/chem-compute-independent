@@ -1853,7 +1853,15 @@ block even though the ledger still says prepared.
 {"task":{"task_id":"calc-A","workdir":"/batch/A"},"ledger_tasks":[{"task_id":"calc-A","state":"PREPARED","submission_uncertain":true}]}
 ```
 
-核对批次时，`chem_compute_campaign_validate_ledger` 和 `chem_compute_campaign_plan_dag` 都会检查任务和父任务的调度证据。依赖项 `deps` 填任务 ID 数组。冲突项从就绪列表移出，独立任务可继续。查看依赖图的 `task_blockers` 和 `dependency_blockers` 定位需对账的任务。
+核对批次时，`chem_compute_campaign_validate_ledger` 和 `chem_compute_campaign_plan_dag` 沿 `deps` 中的任务 ID 逐级核对上游证据。即使直接父项留有完成回执，更早的结果被撤回或缺失时，下游仍须等候。查看依赖图的 `task_blockers` 和 `dependency_blockers`，遇到 `dependency_ancestor_blocked` 就沿父项查到最早的异常。核实身份和回执后重新规划，不重复提交已完成的计算。
+
+下例只有 `independent` 就绪。把同一组 `ledger.tasks` 作为 `tasks` 传给依赖图入口可核对原因。
+
+```json mcp=chem_compute_campaign_validate_ledger case=chain-review
+{"ledger":{"tasks":[{"task_id":"relax","engine":"vasp","workdir":"/batch/relax","state":"RUNNING"},{"task_id":"static","engine":"vasp","workdir":"/batch/static","state":"PREPARED","deps":["relax"]},{"task_id":"independent","engine":"orca","workdir":"/batch/mol","state":"READY"}]}}
+```
+
+`chem_compute_campaign_plan_followups` 的 `bridge_batch` 则用 `depends_on`。发现 `dependency_cycle_in_lineage` 时检查本项及其上游的环，遇到 `unique_dependency_ids_required` 时改为不重复的非空 ID 数组。独立项照常处理。用上次的 `snapshot_token` 作为 `since_token`，只在 `changes` 中提交修正项，复查受影响的分支。
 
 任务表使用非空文本填写 `task_id`、`engine`、`workdir` 和 `state`。显式阻断项或失败的 `gate` 优先于 `READY`。未开始任务可使用 `PENDING` 表示尚待检查。父任务有完成回执但判定待核、冲突或已撤回时，查看 `dependency_blockers`，核实后再推进依赖项。调度快照传对象，作业编号传正整数或非空文本。
 

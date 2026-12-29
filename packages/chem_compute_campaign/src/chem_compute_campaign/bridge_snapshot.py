@@ -704,8 +704,8 @@ class Snapshot:
             else:
                 record_digests[key] = previous_digests[key]
             summaries[key] = record["summary"]
-            item = record["item"]
-            for parent in item.get("depends_on", ()):
+            # Keep malformed declarations in the original evidence, never in the index.
+            for parent in record["parents"]:
                 children[parent].append(key)
             for path in _recorded_md_paths(record):
                 md_sources[path].append(key)

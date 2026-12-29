@@ -1,6 +1,25 @@
 """Resolve task evidence consistently before release, comparison and reuse."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from graphlib import CycleError, TopologicalSorter
+
+
+def dependency_order(graph: Mapping[str, Sequence[str]]) -> tuple[list[str], set[str]]:
+    """Order known tasks, placing cycles and their dependants last for diagnosis."""
+    sorter = TopologicalSorter(graph)
+    # prepare() leaves independent roots available even when it reports a cycle.
+    with suppress(CycleError):
+        sorter.prepare()
+    ordered: list[str] = []
+    while sorter.is_active():
+        ready = sorter.get_ready()
+        ordered.extend(key for key in ready if key in graph)
+        sorter.done(*ready)
+    stalled = set(graph).difference(ordered)
+    if stalled:
+        ordered.extend(key for key in graph if key in stalled)
+    return ordered, stalled
 
 
 def task_gate(task: Mapping[str, object]) -> tuple[str | None, str | None]:

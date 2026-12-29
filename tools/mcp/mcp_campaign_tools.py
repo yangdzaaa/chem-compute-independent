@@ -55,6 +55,43 @@ def _task_index(tasks: list[JsonDict]) -> tuple[dict[str, JsonDict], set[str]]:
     }, duplicates
 
 
+def _dependency_checks(
+    tasks: dict[str, JsonDict], duplicates: set[str], *, ledger: bool,
+) -> tuple[dict[str, list[str] | None], dict[str, dict[str, list[str]]]]:
+    """Verify a parent's receipt once per call and propagate failures along declared edges."""
+    from chem_compute_campaign.task_evidence import dependency_order
+
+    deps = {key: _dependencies(task) for key, task in tasks.items()}
+    graph = {key: parents or [] for key, parents in deps.items()}
+    order, stalled = dependency_order(graph)
+    direct: dict[str, tuple[str, ...]] = {}
+    blocked: dict[str, dict[str, list[str]]] = {}
+    for key in order:
+        issues: dict[str, list[str]] = {}
+        for parent in graph[key]:
+            if parent not in tasks:
+                issues[parent] = ["duplicate_task_id" if parent in duplicates else "dependency_missing"]
+                continue
+            if parent not in direct:
+                row = tasks[parent]
+                reasons = list(_campaign_completion_receipt_blockers(row, parent))
+                # Compact DAG rows can omit locations. A full ledger requires both.
+                if any((ledger or k in row) and not _task_text(row.get(k)) for k in ("engine", "workdir")):
+                    reasons.append("dependency_parent_identity_incomplete")
+                if deps[parent] is None:
+                    reasons.append("invalid_dependencies")
+                if parent in stalled:
+                    reasons.append("dependency_cycle_in_lineage")
+                elif parent in blocked:
+                    reasons.append("dependency_ancestor_blocked")
+                direct[parent] = tuple(reasons)
+            if direct[parent]:
+                issues[parent] = list(direct[parent])
+        if issues:
+            blocked[key] = issues
+    return deps, blocked
+
+
 def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
     ledger = dict(arguments.get("ledger") or {})
     items = ledger.get("tasks", [])
@@ -64,6 +101,7 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
     tasks = [item if isinstance(item, dict) else {} for item in items]
     required = ["task_id", "engine", "workdir", "state"]
     task_by_id, duplicates = _task_index(tasks)
+    dependencies, conflicts = _dependency_checks(task_by_id, duplicates, ledger=True)
     findings: list[JsonDict] = []
     ready_task_ids: list[str] = []
     blocked_tasks: list[JsonDict] = []
@@ -97,7 +135,7 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
             )
             blocked_tasks.append({"task_id": task_id, "blockers": ["missing_required_fields"], "row": index})
             continue
-        deps = _dependencies(task)
+        deps = dependencies[task_id]
         if deps is None:
             blocked_tasks.append({"task_id": task_id, "blockers": ["invalid_dependencies"]})
             continue
@@ -108,15 +146,7 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
             if dep in task_by_id
             and str(task_by_id[dep].get("state") or "").upper() not in terminal_states
         ]
-        dependency_blockers = {
-            dep: list(_campaign_completion_receipt_blockers(task_by_id[dep], dep))
-            for dep in deps
-            if dep in task_by_id
-        }
-        dependency_blockers = {
-            dep: blockers for dep, blockers in dependency_blockers.items() if blockers
-        }
-        dependency_blockers.update({dep: ["duplicate_task_id"] for dep in deps if dep in duplicates})
+        dependency_blockers = conflicts.get(task_id, {})
         if missing_deps or incomplete_deps or dependency_blockers:
             blocked_tasks.append(
                 {
@@ -966,7 +996,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
     ready_states = {"STAGED", "READY", "PREPARED"}
     ready: list[str] = []
     blocked: list[str] = []
-    dependency_blockers: dict[str, dict[str, list[str]]] = {}
+    dependencies, dependency_blockers = _dependency_checks(task_by_id, duplicates, ledger=False)
     task_blockers: dict[str, list[str]] = {}
     active_ids: list[str] = []
     closed: list[str] = []
@@ -980,24 +1010,14 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
             task_blockers[task_id] = [issue]
             blocked.append(task_id)
             continue
-        deps = _dependencies(task)
-        if deps is None:
+        if any(k in task and not _task_text(task[k]) for k in ("engine", "workdir")):
+            task_blockers[task_id] = ["missing_required_fields"]
+            blocked.append(task_id)
+            continue
+        if dependencies[task_id] is None:
             task_blockers[task_id] = ["invalid_dependencies"]
             blocked.append(task_id)
             continue
-        blockers_by_dependency = {
-            dep: list(_campaign_completion_receipt_blockers(task_by_id[dep], dep))
-            for dep in deps
-            if dep in task_by_id
-        }
-        blockers_by_dependency = {
-            dep: blockers for dep, blockers in blockers_by_dependency.items() if blockers
-        }
-        blockers_by_dependency.update({dep: ["duplicate_task_id"] for dep in deps if dep in duplicates})
-        dependency_blockers[task_id] = blockers_by_dependency
-        deps_satisfied = len(deps) == len([dep for dep in deps if dep in task_by_id]) and not any(
-            blockers_by_dependency.values()
-        )
         if state in terminal | ready_states and _submission_observation(task) == "unknown":
             task_blockers[task_id] = ["existing_job_state_unconfirmed"]
             blocked.append(task_id)
@@ -1005,7 +1025,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
             closed.append(task_id)
         elif state in active:
             active_ids.append(task_id)
-        elif state in ready_states and deps_satisfied:
+        elif state in ready_states and task_id not in dependency_blockers:
             ready.append(task_id)
         else:
             blocked.append(task_id)
@@ -1017,11 +1037,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
         "task_blockers": task_blockers,
         "active_task_ids": active_ids,
         "closed_task_ids": closed,
-        "dependency_blockers": {
-            task_id: blockers
-            for task_id, blockers in dependency_blockers.items()
-            if blockers
-        },
+        "dependency_blockers": dependency_blockers,
         "can_promote_to_success": False,
     }
 

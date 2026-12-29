@@ -725,6 +725,25 @@ def test_dependencies(batch):
     assert batch(items=[mid, dict(item("a"), depends_on=["b"])])["status"] == "BLOCK"
 
 
+@pytest.mark.parametrize("invalid", [["b"], ["a"], False, [None], [" "], ["d", "d"]])
+def test_invalid_dependency_stays_local_and_is_repairable_from_snapshot(batch, invalid):
+    a, b, c = item("a"), dict(item("b"), depends_on=["a"]), dict(item("c"), depends_on=["b"])
+    others = [item(str(i)) for i in range(12)]
+    before = batch(items=[c, b, a, *others])
+    assert before["status"] == "ok"
+    bad = batch(since_token=before["snapshot_token"], changes=[dict(a, depends_on=invalid)])
+    assert bad["status"] == "partial" and bad["failed"] == 3 and bad["reused"] == len(others)
+    assert {r["task_id"] for r in bad["rows"] if r["status"] == "BLOCK"} == {"a", "b", "c"}
+    assert bad["solver_invocations"] == 0
+    reason = next(r["reason"] for r in bad["rows"] if r["task_id"] == "a")
+    assert reason == ("dependency_cycle_in_lineage" if invalid in (["a"], ["b"])
+                      else "unique_dependency_ids_required")
+    recovered = batch(since_token=bad["snapshot_token"], changes=[a])
+    assert recovered["status"] == "ok" and recovered["reused"] == len(others)
+    assert {r["task_id"] for r in recovered["rows"]} == {"a", "b", "c"}
+    assert batch(since_token=recovered["snapshot_token"], changes=[])["recomputed"] == 0
+
+
 def test_retry_only_selected_failure_and_dependencies(batch):
     first = dict(item("a"), gate_status="PENDING")
     unrelated = dict(item("unrelated"), gate_status="PENDING")

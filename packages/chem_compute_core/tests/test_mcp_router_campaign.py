@@ -299,6 +299,54 @@ def test_campaign_conflicting_source_receipts_are_not_passes(tmp_path: Path) -> 
         assert "mismatched_energy" in evidence["rows"][1]["blockers"]
 
 
+def test_campaign_ledger_and_dag_require_the_whole_parent_chain(monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    tools = load_mcp_module("mcp_campaign_tools")
+
+    def completed(name, **updates):
+        receipt = build_completion_output_receipt(
+            task_id=name, run_id="r", attempt_id="a", output_refs=[f"/{name}/OUTCAR"]
+        )
+        return dict(task_id=name, engine="vasp", state="COMPLETED", workdir=f"/{name}",
+                    run_id="r", attempt_id="a", completion_receipt=receipt.model_dump(mode="json"), **updates)
+
+    source = completed("relax")
+    parent = completed("static", deps=["relax"])
+    child = dict(task_id="freq", engine="vasp", state="READY", workdir="/freq", deps=["static"])
+    sibling = dict(task_id="mol", engine="orca", state="PREPARED", workdir="/mol")
+
+    def check(tasks, expected):
+        ledger = tools.chem_compute_campaign_validate_ledger({"ledger": {"tasks": tasks}})
+        dag = tools.chem_compute_campaign_plan_dag({"tasks": tasks})
+        assert ledger["ready_task_ids"] == dag["ready_task_ids"] == expected
+        return ledger, dag
+
+    for upstream in (
+        [], [source, source], [dict(source, acceptance_withdrawn=True)],
+        [dict(source, engine="  ")], [dict(source, deps="static")],
+        [dict(source, deps=["relax"])], [dict(source, deps=["static"])],
+        [dict(source, state="FAILED")], [dict(source, attempt_id="another")],
+        [dict(source, monitor_snapshot={"snapshot_stale": True})],
+    ):
+        ledger, dag = check([child, parent, *upstream, sibling], ["mol"])
+        assert dag["dependency_blockers"]["freq"]["static"]
+        assert ledger["blocked_tasks"][0]["dependency_blockers"]["static"]
+    check([child, parent, source, sibling], ["freq", "mol"])
+
+    checked = []
+    original = tools._campaign_completion_receipt_blockers
+
+    def once(row, key):
+        checked.append(key)
+        return original(row, key)
+
+    monkeypatch.setattr(tools, "_campaign_completion_receipt_blockers", once)
+    wide = [dict(child, task_id=str(i), workdir=f"/freq/{i}") for i in range(1001)]
+    check([*wide, parent, source], [t["task_id"] for t in wide])
+    assert sorted(checked) == ["relax", "relax", "static", "static"]
+
+
 def test_campaign_rejected_parent_with_a_sound_completion_receipt_keeps_sibling_ready():
     from _mcp_router_helpers import load_mcp_module
 

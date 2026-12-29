@@ -3,12 +3,11 @@
 import hashlib
 import json
 from collections import OrderedDict
-from graphlib import TopologicalSorter
 from threading import Lock
 from time import monotonic
 
 from .bridge_snapshot import Snapshot, same_input
-from .task_evidence import source_issue
+from .task_evidence import dependency_order, source_issue
 
 _cache = OrderedDict()
 _snapshots = OrderedDict()
@@ -360,7 +359,7 @@ def replay(task, invoke):
     requested = set(task.get("detail_ids", []))
     if (
         (not ids and not snapshot)
-        or not all(isinstance(k, str) and k for k in ids)
+        or not all(isinstance(k, str) and k.strip() for k in ids)
         or len(ids) != len(set(ids))
         or not requested.issubset(ids)
     ):
@@ -381,14 +380,16 @@ def replay(task, invoke):
     resume_ids = set(resume)
     resumed = {}
     graph = {}
+    invalid_dependencies = set()
     for key, item in by_id.items():
         deps = item.get("depends_on", [])
         if (
             not isinstance(deps, list)
-            or not all(isinstance(d, str) and d for d in deps)
+            or not all(isinstance(d, str) and d.strip() for d in deps)
             or len(set(deps)) != len(deps)
         ):
-            raise ValueError("unique_dependency_ids_required")
+            invalid_dependencies.add(key)
+            deps = []
         graph[key] = deps
     fingerprints = {}
     upstream = {key for dependencies in graph.values() for key in dependencies}
@@ -546,14 +547,17 @@ def replay(task, invoke):
         attempts += 1
         return invoke({"task": child})
 
-    for identifier in TopologicalSorter(graph).static_order():
-        if identifier not in by_id:
-            continue
+    order, stalled = dependency_order(graph)
+    for identifier in order:
         item = by_id[identifier]
         stored_item = item
         dynamic = _uses_dynamic_evidence(item)
         parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
+            if identifier in invalid_dependencies:
+                raise ValueError("unique_dependency_ids_required")
+            if identifier in stalled:
+                raise ValueError("dependency_cycle_in_lineage")
             if system is not None and (
                 item.get("system_ref") != system
                 or any(
