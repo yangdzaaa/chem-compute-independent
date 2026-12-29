@@ -77,6 +77,8 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
         )
         try:
             initialize_mcp(process)
+            servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 1)
+            assert servers["status"] == "ok"
 
             def invoke(domain, name, request, process=process):
                 listed = call_mcp_tool(
@@ -129,6 +131,25 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 result = invoke("ml-data", tool, spec)
                 assert result["status"] == "partial" and result["processed_rows"] == 2, result
                 assert "top" not in result
+                # Exercise the same Skill arguments on a library larger than
+                # one maximum-size page. Include real held-out categories.
+                split = training()
+                split["leave_out_by"] = "element"
+                for i, r in enumerate(split["rows"]):
+                    r["element"] = ["Cu", "Ag", "Ni", "Fe"][i // 4]
+                held = invoke("ml-train", "ml_train_evaluate_predictions", split)
+                large = project / "large"
+                large.mkdir()
+                candidates = [candidate(f"s{i:04}") | {"element": "Ag"} for i in range(1021)]
+                candidates[2]["element"] = "fe"
+                candidates[3]["element"] = "Ni"
+                candidates[4]["parent_id"] = candidates[2]["parent_id"]
+                bound = write_pool(large, candidates, held["receipt"])
+                big = {**spec, **bound, "batch_size": 128}
+                big.pop("max_batches")
+                origin = invoke("ml-data", tool, big)
+                assert origin["eligible_count"] == 1018 and origin["boundary_ties"] == 1018
+                assert origin["directly_protected_ids"] == 2
             else:
                 result = invoke("ml-data", tool, request)
                 assert result["status"] == "ok" and result["reused_rows"] == 2, result
@@ -162,6 +183,15 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 ]
                 failed = invoke("ml-data", tool, dict(request, expected_source_sha256="0" * 64))
                 assert failed["status"] == "BLOCK" and "top" not in failed
+                page_request = dict(big, rank_offset=origin["next_rank_offset"], batch_size=7)
+                page = invoke("ml-data", tool, page_request)
+                assert page["pool_sha256"] == origin["pool_sha256"]
+                assert page["reused_rows"] == 1021 and page["new_batches"] == 0
+                assert [r["sample_id"] for r in page["top"]] == ["s0006", "s0007", "s0008"]
+                order = next(Path(big["checkpoint_dir"]).glob("order-*.bin"))
+                order.write_bytes(order.read_bytes()[:-1])
+                rejected = invoke("ml-data", tool, dict(page_request, rank_offset=6))
+                assert rejected["status"] == "BLOCK" and "top" not in rejected
         finally:
             process.stdin.close()
             process.wait(timeout=20)
@@ -179,6 +209,132 @@ def screen(raw, **overrides):
     from chem_compute_ml.streaming_candidates import StreamingRequest, screen_file
 
     return screen_file(StreamingRequest.model_validate({**raw, **overrides}))
+
+
+def test_page_reads_only_selected_rows_without_rebuilding(tmp_path, fitted, monkeypatch):
+    import chem_compute_ml.streaming_candidates as stream
+
+    monkeypatch.setattr(stream, "_INDEX_ROWS", 16)
+
+    rows = [candidate(f"id-{i:04}", 3) for i in range(1030)]
+    rows[0]["task_id"] = "tref1"
+    rows[1]["parent_id"] = rows[0]["parent_id"]
+    rows[-1] = candidate("id-0002", 5)
+    raw = write_pool(tmp_path, rows[::-1], fitted)
+    first = screen(raw, batch_size=199, top_k=25)
+    assert first["eligible_count"] == 1026 and first["conflicting_ids"] == 1
+    assert first["boundary_ties"] == 1026
+    monkeypatch.setattr(stream, "_ingest", lambda *a: pytest.fail("rebuilt candidate table"))
+    old = stream._batch
+    parsed = []
+
+    def track(*args, **kwargs):
+        values, checksum = old(*args, **kwargs)
+        parsed.extend(row.sample_id for row in values)
+        return values, checksum
+
+    monkeypatch.setattr(stream, "_batch", track)
+    page = screen(raw, batch_size=3, top_k=20, rank_offset=first["next_rank_offset"])
+    assert page["new_batches"] == 0 and page["reused_rows"] == len(rows)
+    assert page["pool_sha256"] == first["pool_sha256"]
+    assert [r["sample_id"] for r in page["top"]] == [f"id-{n:04}" for n in range(28, 48)]
+    assert len(parsed) == 20
+    assert page["boundary_ties_omitted"] == 1006
+    assert (
+        screen(raw, batch_size=257, top_k=25)["ranking_file_sha256"] == first["ranking_file_sha256"]
+    )
+    end = screen(raw, rank_offset=1025)
+    assert end["next_rank_offset"] is None and len(end["top"]) == 1
+    assert screen(raw, rank_offset=2**63 - 1)["top"] == []
+
+
+@pytest.mark.parametrize("damage", ["order", "meta", "off_page", "source", "model", "missing"])
+def test_index_rechecks_inputs_and_nonselected_blocks(tmp_path, fitted, damage):
+    rows = [candidate(f"r{i:05d}", i % 7) for i in range(1002)]
+    raw = write_pool(tmp_path, rows, fitted)
+    result = screen(raw, batch_size=127)
+    folder = Path(raw["checkpoint_dir"])
+    target = {
+        "source": Path(raw["source_path"]),
+        "off_page": sorted(folder.glob("rows-*.bin"))[-1],
+        "missing": sorted(folder.glob("rows-*.bin"))[-1],
+        "order": next(folder.glob("order-*.bin")),
+        "meta": next(folder.glob("order-*.meta")),
+        "model": Path(raw["models"][0]["path"]),
+    }[damage]
+    data = target.read_bytes()
+    if damage == "missing":
+        target.unlink()
+    else:
+        import os
+
+        old = target.stat()
+        target.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+    before = set(folder.iterdir())
+    with pytest.raises(ValueError):
+        screen(raw, rank_offset=3)
+    assert set(folder.iterdir()) == before
+    target.write_bytes(data)
+    assert screen(raw, rank_offset=3)["pool_sha256"] == result["pool_sha256"]
+
+
+def test_resume_after_interrupted_index_publication(tmp_path, fitted, monkeypatch):
+    import chem_compute_ml.streaming_candidates as stream
+
+    raw = write_pool(tmp_path, [candidate(str(i), i % 9) for i in range(1100)], fitted)
+    publish = stream.publish_new_bytes
+    folder = Path(raw["checkpoint_dir"])
+
+    def stop(path, data, **kwargs):
+        if path.suffix == ".meta":
+            raise OSError("before commit marker")
+        return publish(path, data, **kwargs)
+
+    monkeypatch.setattr(stream, "publish_new_bytes", stop)
+    with pytest.raises(OSError, match="before commit"):
+        screen(raw, batch_size=64)
+    assert list(folder.glob("order-*.bin")) and not list(folder.glob("ranking*.json"))
+    monkeypatch.setattr(stream, "publish_new_bytes", publish)
+    resumed = screen(raw, batch_size=41)
+    assert resumed["new_batches"] == 0 and resumed["reused_rows"] == 1100
+    monkeypatch.setattr(
+        stream, "publish_new_bytes", lambda *a, **kw: pytest.fail("wrote during replay")
+    )
+    assert screen(raw)["ranking_file_sha256"] == resumed["ranking_file_sha256"]
+
+
+def test_index_scopes_direction_and_support_policy(tmp_path, fitted):
+    rows = [candidate(f"r{i:05d}", i % 9) for i in range(1050)]
+    raw = write_pool(tmp_path, rows, fitted)
+    for mode in ["maximize", "minimize"]:
+        for outside in ["explore", "exclude"]:
+            result = screen(raw, batch_size=256, top_k=1000, direction=mode, outside=outside)
+            restored = screen(raw, top_k=3, rank_offset=166, direction=mode, outside=outside)
+            assert result["top"][166:169] == restored["top"]
+            assert result["eligible_count"] == (1050 if outside == "explore" else 934)
+            if outside == "exclude":
+                assert all(r["domain"] == "inside" for r in result["top"])
+    assert len(list(Path(raw["checkpoint_dir"]).glob("order-*.meta"))) == 4
+
+
+def test_held_element_spelling_must_not_evade_leakage_check(tmp_path):
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    fit = training()
+    fit["leave_out_by"] = "element"
+    for i, r in enumerate(fit["rows"]):
+        r["element"] = ["Cu", "Ag", "Ni", "Fe"][i // 4]
+    rows = [candidate(f"c{i}") | {"element": "Cu"} for i in range(1003)]
+    rows[1]["element"] = "fe"
+    rows[2]["element"] = "F\u0435"  # Cyrillic small e
+    rows[3]["parent_id"] = rows[2]["parent_id"]
+    raw = write_pool(tmp_path, rows, grouped_regression(fit))
+    result = screen(raw, batch_size=3, top_k=10)
+    assert result["eligible_count"] == 1000
+    assert result["directly_protected_ids"] == 2
+    assert not {"c1", "c2", "c3"}.intersection(r["sample_id"] for r in result["top"])
+    assert screen(raw, rank_offset=10)["eligible_count"] == 1000
 
 
 def test_connected_exclusions_order_invariance_and_aliases(tmp_path, fitted):
