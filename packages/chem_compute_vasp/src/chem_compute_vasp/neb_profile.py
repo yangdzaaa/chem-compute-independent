@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.neb_band_reader import image_declaration
 
 
 def parse_neb_dat(path: Path) -> list[dict[str, Any]]:
@@ -46,14 +46,15 @@ def parse_neb_dat(path: Path) -> list[dict[str, Any]]:
 
 def sampled_neb_profile(workdir: Path, *, require_incar: bool) -> tuple[list[Path], dict[str, Any]]:
     """Bind profile rows to ordered images when present, and enforce the declared path size."""
-    dirs = sorted(
-        (p for p in workdir.iterdir() if p.is_dir() and re.fullmatch(r"\d{2,}", p.name)),
-        key=lambda p: int(p.name),
-    )
+    numeric = [p for p in workdir.iterdir() if re.fullmatch(r"[0-9]+", p.name)
+               and (p.is_symlink() or p.is_dir())]
+    dirs = sorted((p for p in numeric if len(p.name) >= 2 and not p.is_symlink()), key=lambda p: int(p.name))
     path = workdir / "neb.dat"
     if not path.is_file():
         path = workdir / "NEB.dat"
     blockers: list[str] = []
+    if len(dirs) != len(numeric):
+        blockers.append("neb_image_sequence_invalid")
     try:
         points = parse_neb_dat(path) if path.is_file() else []
     except ValueError as exc:
@@ -69,7 +70,11 @@ def sampled_neb_profile(workdir: Path, *, require_incar: bool) -> tuple[list[Pat
             blockers.append("neb_image_sequence_incomplete")
     incar = workdir / "INCAR"
     try:
-        images = incar_values(incar.read_text(encoding="utf-8", errors="replace")).get("IMAGES")
+        # Standalone sampled profiles can legitimately exceed the live monitor limit.
+        images = image_declaration(incar.read_text(encoding="utf-8", errors="replace"))
+    except ValueError:
+        blockers.append("neb_images_invalid")
+        images = None
     except FileNotFoundError:
         images = None
     except OSError:

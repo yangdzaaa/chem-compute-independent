@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from itertools import pairwise
-from math import isfinite
+from math import isclose, isfinite
 from typing import Literal, Self
 
 from chem_compute_core.contracts import (
@@ -464,6 +464,15 @@ def qualify_vasp_neb_barrier(
         _append(blockers, "insufficient_total_images")
     if observation_roles != expected_roles:
         _append(blockers, "observation_image_roles_invalid")
+    # Agreement between receipts cannot establish that two spellings of
+    # the same image refer to different points on a path.
+    try:
+        indices = tuple(int(label) for label in observation_ids if label.isascii() and label.isdecimal())
+    except ValueError:
+        indices = ()
+    if len(indices) != len(observation_ids) or any(right != left + 1 for left, right in pairwise(indices)):
+        _append(blockers, "observation_image_sequence_invalid")
+        aligned = False
 
     for label, image_ids in (
         ("input", input_evidence.image_ids),
@@ -583,6 +592,12 @@ def qualify_vasp_neb_barrier(
         analysis.source_snapshot_id == observation.source_snapshot_id and analysis.energies_ev == energy_tuple
     )
     maximum_tangent_force = max(map(abs, analysis.tangent_forces_ev_per_ang[1:-1]), default=None) if aligned else None
+    if aligned:
+        for image, value in zip(observation.images[1:-1], analysis.tangent_forces_ev_per_ang[1:-1], strict=True):
+            if image.tangent_force_ev_per_ang is not None and not isclose(
+                image.tangent_force_ev_per_ang, value, rel_tol=0, abs_tol=5.1e-7,
+            ):
+                _append(blockers, f"image:{image.image_id}:analysis_tangent_force_mismatch")
     maximum_observed_force = max(observed_internal_forces, default=None)
     if (
         maximum_tangent_force is not None
@@ -671,9 +686,9 @@ def qualify_vasp_neb_barrier(
         reaction_coordinates_angstrom=(
             analysis.reaction_coordinates_angstrom if aligned else ()
         ),
-        transition_image_id=transition_image_id,
-        forward_barrier_ev=forward_barrier,
-        reverse_barrier_ev=reverse_barrier,
+        transition_image_id=transition_image_id if not blockers else None,
+        forward_barrier_ev=forward_barrier if not blockers else None,
+        reverse_barrier_ev=reverse_barrier if not blockers else None,
         reaction_energy_ev=reaction_energy,
         maximum_tangent_force_ev_per_ang=maximum_tangent_force,
         maximum_observed_cartesian_force_ev_per_ang=maximum_observed_force,

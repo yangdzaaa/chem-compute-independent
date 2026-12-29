@@ -89,11 +89,13 @@ class VaspNebContinuationStagingService:
         incar_settings = _parse_incar(_require_scoped_file(source_root, "INCAR"))
         _validate_neb_incar(incar_settings, checked.neb_images)
         _validate_geometry_compatibility(source_files, checked.neb_images)
+        step = _checkpoint_step(source_root, checked.neb_images)
 
         lineage_manifest = {
             "schema_version": "chem_compute_vasp.neb_continuation_staging.v1",
             "task_id": checked.task_id,
             "neb_images": checked.neb_images,
+            **({"checkpoint_step": step} if step is not None else {}),
             "incar_settings": incar_settings,
             "images": [
                 {
@@ -114,7 +116,8 @@ class VaspNebContinuationStagingService:
             _validate_potcar_policy_manifest(root_files["POTCAR.manifest.json"])
         except VaspNebContinuationStagingError as exc:
             # Remote-only POTCARs need not be copied locally to review geometry.
-            exc.geometry_review = {"status": "review", "images": lineage_manifest["images"]}
+            exc.geometry_review = {"status": "review", "images": lineage_manifest["images"],
+                                   "checkpoint_step": step}
             raise
         bindings = [
             SubmissionHashBinding(label=label, sha256=_sha256_file(path))
@@ -167,6 +170,8 @@ class VaspNebContinuationStagingService:
             source_root = _resolve_directory(plan.request.source_root, "continuation source root")
             root_files = _collect_root_inputs(source_root, plan.request.submit_script_name)
             source_files, _lineage = _collect_topology(source_root, plan.request.neb_images)
+            if _checkpoint_step(source_root, plan.request.neb_images) != plan.lineage_manifest.get("checkpoint_step"):
+                raise VaspNebContinuationStagingError("continuation_checkpoint_changed")
             for label, source in sorted({**root_files, **source_files}.items()):
                 destination = temporary.joinpath(*PurePosixPath(label).parts)
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -192,7 +197,7 @@ def _validate_request(
 ) -> VaspNebContinuationStagingRequest:
     if not request.task_id.strip():
         raise VaspNebContinuationStagingError("continuation_task_id_missing")
-    if request.neb_images < 1:
+    if type(request.neb_images) is not int or not 1 <= request.neb_images <= 32:
         raise VaspNebContinuationStagingError("continuation_neb_images_invalid")
     script = PurePosixPath(request.submit_script_name)
     if (
@@ -225,6 +230,12 @@ def _resolve_or_prepare_staging_root(path: Path) -> Path:
     return path.resolve(strict=False)
 
 
+def _reject_extra_images(root: Path, count: int) -> None:
+    expected = {f"{i:02d}" for i in range(count+2)}
+    if any(p.name.isdigit() and p.name not in expected for p in root.iterdir()):
+        raise VaspNebContinuationStagingError("continuation_image_sequence_invalid")
+
+
 def _collect_topology(
     source_root: Path,
     neb_images: int,
@@ -232,6 +243,7 @@ def _collect_topology(
     source_files: dict[str, Path] = {}
     lineage: list[VaspNebContinuationImageLineage] = []
     final_index = neb_images + 1
+    _reject_extra_images(source_root, neb_images)
     for image_index in range(final_index + 1):
         image_id = f"{image_index:02d}"
         source_name = "POSCAR" if image_index in {0, final_index} else "CONTCAR"
@@ -249,6 +261,28 @@ def _collect_topology(
             )
         )
     return source_files, tuple(lineage)
+
+
+def _checkpoint_step(root: Path, count: int) -> int | None:
+    """Geometry-only staging is distinct from a parent with ionic logs."""
+    from chem_compute_vasp.neb_band import _structure, check_terminal_geometry
+    from chem_compute_vasp.neb_band_reader import read_band
+
+    ids = [f"{i:02d}" for i in range(1, count+1)]
+    if not any(os.path.lexists(root / i / name) for i in ids for name in ("OSZICAR", "OUTCAR")):
+        return None
+    try:
+        rows = read_band(root, restart=True, history_steps=1, staging=True)["images"]
+        steps = {rows[i]["history"][-1]["step"] for i in ids}
+        if len(steps) != 1:
+            raise ValueError("ionic_step_mismatch")
+        for image in ids:
+            row = rows[image]
+            if row.get("terminal_positions") is not None:
+                check_terminal_geometry(image, row, _structure(row["contcar"])[0])
+        return int(steps.pop())
+    except (OSError, ValueError, IndexError, KeyError, RuntimeError) as exc:
+        raise VaspNebContinuationStagingError("continuation_checkpoint_invalid:"+str(exc)) from exc
 
 
 def _collect_root_inputs(source_root: Path, submit_script_name: str) -> dict[str, Path]:
@@ -284,8 +318,14 @@ def _require_scoped_file(root: Path, relative: str) -> Path:
 
 def _parse_incar(path: Path) -> dict[str, str]:
     from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.neb_band_reader import declared_image_count
 
-    return incar_values(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    try:
+        declared_image_count(text)
+    except ValueError as exc:
+        raise VaspNebContinuationStagingError("continuation_incar_images_invalid") from exc
+    return incar_values(text)
 
 
 def _validate_neb_incar(incar: dict[str, str], neb_images: int) -> None:
@@ -385,6 +425,7 @@ def _parse_poscar_fingerprint(path: Path) -> _PoscarFingerprint:
 def _validate_staged_readback(plan: VaspNebContinuationStagingPlan, root: Path) -> None:
     if root.is_symlink() or not root.is_dir():
         raise VaspNebContinuationStagingError("staged_locator_invalid")
+    _reject_extra_images(root, plan.request.neb_images)
     for binding in plan.input_manifest.files:
         path = _require_scoped_file(root.resolve(strict=True), binding.label)
         if _sha256_file(path) != binding.sha256:

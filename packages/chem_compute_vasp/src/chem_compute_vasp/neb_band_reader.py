@@ -8,7 +8,7 @@ import sys
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
 _FORCE = re.compile(r"^[ \t]*POSITION\s+TOTAL-FORCE\b", re.M)
-_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)")
+_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*(\d+)\s*\)")
 
 
 def _number(value: "str | float", *, oszicar: "float | None" = None) -> float:
@@ -35,7 +35,7 @@ def oszicar_matches(reference: float, printed: float) -> bool:
 
 def ionic_footer(line: str) -> "tuple[int, float | None, float | None] | None":
     """A torn F/E0 footer supersedes earlier steps, unlike a pending DAV line."""
-    start = re.match(r"\s*(\d+)\s+F\s*=", line)
+    start = re.match(r"\s*(\d+)\s+F\s*(?:=|$)", line)
     if not start:
         return None
     step = int(start[1])
@@ -64,12 +64,23 @@ def frame_energy(text: str) -> "tuple[float | None, bool, float | None]":
 def optimizer_summary(text: str) -> "tuple[int, float] | None":
     """The maximum and RMS must come from one unambiguous post-projection row."""
     rows = list(re.finditer(r"(?m)^[ \t]*FORCES:[ \t]*max atom\b[^\r\n]*", text))
-    if len(rows) != 1 or "NEB:" not in text[:rows[0].start()]:
+    if len(rows) != 1 or rows[0].end() == len(text) or "NEB:" not in text[:rows[0].start()]:
         return None
     match = re.fullmatch(r"\s*FORCES:\s*max atom,\s*RMS\s*=?\s+("+_NUMBER+r")\s+("+_NUMBER+r")\s*", rows[0][0])
     if match and all(0 <= float(value) < math.inf for value in match.groups()):
         return rows[0].end(), float(match[1])
     return None
+
+
+def tangent_projection(text: str) -> "tuple[float, float] | None":
+    """Signed spring and real projections, not the perpendicular force norm."""
+    rows = re.findall(r"(?im)^[ \t]*NEB:\s*projections on to tangent\b([^\r\n]*)", text)
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(rf"\s*\(spring,\s*REAL\)\s+({_NUMBER})\s+({_NUMBER})\s*", rows[0])
+    if not match or not all(math.isfinite(float(v)) for v in match.groups()):
+        return None
+    return float(match[1]), float(match[2])
 
 
 def _moment_totals(block):
@@ -104,12 +115,14 @@ def _moment_totals(block):
 
 def current_neb_run(text: str) -> str:
     """An appended restart may repeat an ionic step and its energy."""
-    start = previous = 0
-    for marker in re.finditer(r"(?im)^[ \t]*vasp\.\d|\bIteration\s+(\d+)\s*\(\s*1\s*\)", text):
-        step = int(marker[1] or 0)
-        if step <= previous:
+    start = previous = electronic = 0
+    for header in re.finditer(r"(?im)^[ \t]*vasp\.\d", text):
+        start = header.start()
+    for marker in _ITER.finditer(text, start):
+        step, scf = int(marker[1]), int(marker[2])
+        if step < previous or (step == previous and (scf == 1 or scf < electronic)):
             start = marker.start()
-        previous = step
+        previous, electronic = step, scf
     return text[start:]
 
 
@@ -118,21 +131,38 @@ def _frames(text, history, moments=None):
     text = current_neb_run(text)
     starts = list(_FORCE.finditer(text))
     iterations = list(_ITER.finditer(text))
+    candidates = {}
     for index in reversed(range(len(starts))):
         start = starts[index].start()
         stop = starts[index + 1].start() if index + 1 < len(starts) else len(text)
         following = _ITER.search(text, start, stop)
-        block = text[start:following.start() if following else stop]
         while iterations and iterations[-1].start() >= start:
             iterations.pop()
         step = int(iterations[-1][1]) if iterations else None
         if step not in history:
+            if step and history and step > max(history):
+                # An unfinished next SCF is harmless. An already evaluated
+                # newer ionic table makes the last OSZICAR footer stale.
+                newer = text[start:following.start() if following else stop]
+                if "TOTEN" in newer or "FORCES: max atom" in newer:
+                    return
             continue
+        # A second table (even a torn one) makes this step ambiguous.
+        # Validate before yielding so a malformed duplicate cannot be ignored.
+        if step in candidates or (following and int(following[1]) == step):
+            candidates[step] = None
+        else:
+            candidates[step] = (iterations[-1].start(), start, following.start() if following else stop)
+    for step, bounds in candidates.items():
+        if bounds is None:
+            continue
+        iteration, start, stop = bounds
+        block = text[start:stop]
         summary = optimizer_summary(block)
         if summary is None:
             continue
         end, value = summary
-        total, has_sigma, sigma = frame_energy(block[:end])
+        total, has_sigma, sigma = frame_energy(block)
         if total is None or (has_sigma and sigma is None):
             continue
         # The snapshot reader ships _number and frame_energy with this loop.
@@ -142,15 +172,9 @@ def _frames(text, history, moments=None):
                 _number(sigma, oszicar=history[step]["energy_sigma0_ev"])
         except ValueError:
             continue
-        if "optimizer_max_ev_per_ang" in history[step]:
-            history[step]["optimizer_max_ev_per_ang"] = None
-            if moments is not None:
-                moments.pop(str(step), None)
-        else:
-            history[step]["optimizer_max_ev_per_ang"] = value
-            if moments is not None:
-                segment = text[iterations[-1].start():following.start() if following else stop]
-                moments[str(step)] = _moment_totals(segment)
+        history[step]["optimizer_max_ev_per_ang"] = value
+        if moments is not None:
+            moments[str(step)] = _moment_totals(text[iteration:stop])
         if step == max(history):
             yield block[:end]
 
@@ -182,7 +206,7 @@ def image_count(value: object) -> int:
     return int(token)
 
 
-def declared_image_count(incar: str) -> "int | None":
+def image_declaration(incar: str) -> "str | None":
     """Distinguish an absent IMAGES tag from conflicting or malformed declarations."""
     entries = re.sub(r"[#!][^\n]*", "", incar).replace(";", "\n")
     counts = re.findall(r"^[ \t]*IMAGES[ \t]*=([^\n]*)", entries, re.I | re.M)
@@ -190,7 +214,12 @@ def declared_image_count(incar: str) -> "int | None":
         return None
     if len(counts) != 1:
         raise ValueError("neb_images_invalid")
-    return image_count(counts[0])
+    return counts[0].strip()
+
+
+def declared_image_count(incar: str) -> "int | None":
+    count = image_declaration(incar)
+    return image_count(count) if count is not None else None
 
 
 def image_role(image_id: str, final_index: "int | None") -> str:
@@ -199,7 +228,46 @@ def image_role(image_id: str, final_index: "int | None") -> str:
     return "final" if int(image_id) == final_index else "internal"
 
 
-def read_band(root, restart=False, history_steps=3, inherit_settings=False):
+def _restart_positions(text, latest):
+    """Validate an available terminal OUTCAR without requiring NEB convergence."""
+    run = current_neb_run(text)
+    iterations = list(_ITER.finditer(run))
+    terminal = re.search(r"(?im)^\s*General timing and accounting", run)
+    if re.search(r"(?im)^[ \t]*executed on\s+", run) and (
+        not terminal or not re.search(r"(?im)^[ \t]*Voluntary context switches:\s*\d+[ \t]*\r?\n\s*\Z", run)
+    ):
+        raise ValueError("neb_restart_terminal_incomplete")
+    if not iterations:
+        if terminal or run != text or re.search(r"(?im)^\s*vasp\.\d", run):
+            raise ValueError("neb_restart_iteration_missing")
+        return None
+    step = int(iterations[-1][1])
+    if step < latest["step"] or (terminal and step != latest["step"]):
+        raise ValueError("neb_restart_outcar_step_mismatch")
+    if not terminal:
+        return None
+    cycle = run[iterations[-1].end():terminal.start()]
+    tables = list(_FORCE.finditer(cycle))
+    if len(tables) != 1:
+        raise ValueError("neb_restart_force_frame_missing")
+    frame = cycle[tables[0].end():]
+    total, has_sigma, sigma = frame_energy(frame)
+    if (total is None or not oszicar_matches(total, latest["energy_ev"])
+            or (has_sigma and (sigma is None or not oszicar_matches(sigma, latest["energy_sigma0_ev"])))):
+        raise ValueError("neb_restart_energy_mismatch")
+    positions = []
+    for line in frame.splitlines()[1:]:
+        if line.strip().lower().startswith("total drift") and positions:
+            return positions
+        if line.strip().strip("-"):
+            fields = line.split()
+            if len(fields) != 6:
+                break
+            positions.append([_number(v) for v in fields[:3]])
+    raise ValueError("neb_restart_force_frame_missing")
+
+
+def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, staging=False):
     root = os.path.abspath(root)
     if os.path.realpath(root) != root:
         raise ValueError("neb_source_symlink")
@@ -240,15 +308,26 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False):
             raise ValueError("neb_image_directory_invalid:"+image)
         row = result["images"][image] = {}
         try:
-            row["poscar"] = read(image+"/POSCAR")
+            if not (restart and staging) or image in (ids[0], ids[-1]):
+                row["poscar"] = read(image+"/POSCAR")
             if image in (ids[0], ids[-1]):
                 continue
             osz = read(image+"/OSZICAR", tail=True)
             history = ionic_history(osz, history_steps)
             if not history:
                 raise ValueError("neb_ionic_summary_missing:"+image)
+            # OSZICAR remains useful for diagnosis even if the OUTCAR read fails.
+            row["history"] = [history[k] for k in sorted(history)]
             if restart:
+                for line in reversed(osz.splitlines()):
+                    if ionic_footer(line):
+                        break
+                    if re.match(r"\s*[A-Za-z][\w-]*\s*:\s*\d", line):
+                        raise ValueError("neb_restart_newer_electronic_cycle_pending")
                 row["contcar"] = read(image+"/CONTCAR")
+                if os.path.lexists(os.path.join(folder, "OUTCAR")):
+                    out = read(image+"/OUTCAR", 8*1024*1024, tail=True)
+                    row["terminal_positions"] = _restart_positions(out, history[max(history)])
             else:
                 out = read(image+"/OUTCAR", 8*1024*1024, tail=True)
                 row["moments"] = {}
@@ -257,7 +336,6 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False):
                     row["frame"] = frames[0]
                 else:
                     row["error"] = "latest_complete_neb_frame_unverified"
-            row["history"] = [history[k] for k in sorted(history)]
         except (OSError, ValueError) as exc:
             if restart:
                 raise ValueError("neb_restart_source_invalid:"+image+":"+str(exc)) from exc

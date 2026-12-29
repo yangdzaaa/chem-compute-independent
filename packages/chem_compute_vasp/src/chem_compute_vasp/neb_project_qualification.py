@@ -40,12 +40,14 @@ from chem_compute_vasp.neb_barrier_qualification import (
     qualify_vasp_neb_barrier,
 )
 from chem_compute_vasp.neb_observation import (
+    LocalOutcarScan,
     VaspNebImageInput,
     VaspNebObservation,
     VaspNebObservationOperation,
     VaspNebObservationRequest,
     VaspNebParserFile,
     parse_vasp_neb_observation,
+    scan_local_outcar,
 )
 from chem_compute_vasp.neb_structure_review import VaspNebPathEvidence
 from chem_compute_vasp.scientific_gates import (
@@ -787,6 +789,7 @@ class VaspNebProjectQualificationService:
             backend,
             path_evidence,
             analysis_evidence,
+            observation,
         )
         request_id = "vasp-neb-project-qualification." + _json_sha256(
             {
@@ -966,6 +969,7 @@ class VaspNebProjectQualificationService:
     ) -> VaspNebObservation:
         by_path = {item.binding.relative_path: item for item in captured}
         images: list[VaspNebImageInput] = []
+        scans: dict[str, LocalOutcarScan] = {}
         for index, image_id in enumerate(context.image_ids):
             files: list[VaspNebParserFile] = []
             for logical_name in VASP_NEB_PARSER_FILE_LIMITS:
@@ -974,8 +978,13 @@ class VaspNebProjectQualificationService:
                 if item is None:
                     continue
                 limit = VASP_NEB_PARSER_FILE_LIMITS[logical_name]
-                raw = item.content[-limit:]
-                text = raw.decode("utf-8", errors="ignore")
+                if logical_name == "OUTCAR":
+                    # Only scan the bytes already bound to the project snapshot.
+                    text, scan = scan_local_outcar(item.path, len(item.content), limit, contents=item.content)
+                    if scan is not None:
+                        scans[image_id] = scan
+                else:
+                    text = item.content[-limit:].decode("utf-8", errors="ignore")
                 observed_bytes = len(text.encode("utf-8"))
                 files.append(
                     VaspNebParserFile(
@@ -1028,7 +1037,8 @@ class VaspNebProjectQualificationService:
                 images=tuple(images),
                 snapshot_runtime_fatal_status="none_observed",
                 limitations=("complete_bytes_persisted_separately",),
-            )
+            ),
+            local_scans=scans,
         )
 
     @staticmethod
@@ -1105,6 +1115,7 @@ class VaspNebProjectQualificationService:
         backend: VaspNebFullArtifactAnalysis,
         path_evidence: VaspNebPathEvidence,
         analysis_evidence: VaspNebBackendAnalysisEvidence,
+        observation: VaspNebObservation,
     ) -> VaspScientificGateAssessment:
         steps = tuple(
             current - previous
@@ -1112,6 +1123,12 @@ class VaspNebProjectQualificationService:
         )
         mean_step = sum(steps) / len(steps)
         spacing_cv = pstdev(steps) / mean_step
+        # A small real-force component along the path does not bound the
+        # optimizer force after the NEB projection and spring contribution.
+        path_max = max(abs(value) for value in backend.tangent_forces_ev_per_ang)
+        for image in observation.images:
+            if image.role == "internal" and image.neb_optimizer_max_force_ev_per_ang is not None:
+                path_max = max(path_max, image.neb_optimizer_max_force_ev_per_ang)
         return evaluate_path_quality_gate(
             VaspPathQualityGateInput(
                 method_profile=context.method_profile,
@@ -1120,7 +1137,7 @@ class VaspNebProjectQualificationService:
                 rmsd_limit=context.rmsd_limit_angstrom,
                 spacing_cv=spacing_cv,
                 spacing_cv_limit=context.spacing_cv_limit,
-                force_path_max=max(abs(value) for value in backend.tangent_forces_ev_per_ang),
+                force_path_max=path_max,
                 force_path_limit=context.path_force_limit_ev_per_ang,
                 evidence_refs=(path_evidence.evidence_id, analysis_evidence.analysis_id),
             )

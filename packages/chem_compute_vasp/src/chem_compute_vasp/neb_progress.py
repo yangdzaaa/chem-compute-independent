@@ -2,11 +2,13 @@
 
 import math
 import re
+from datetime import datetime
 from typing import Any
 
-from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
-from chem_compute_vasp.fixture_replay import IONIC_SUMMARY_PATTERN, SCF_STEP_PATTERN
+from chem_compute_vasp.fixture_replay import SCF_STEP_PATTERN
 from chem_compute_vasp.neb_band_reader import (
+    _ITER,
+    _NUMBER,
     current_neb_run,
     frame_energy,
     ionic_footer,
@@ -17,85 +19,148 @@ from chem_compute_vasp.text_output import collect_outcar_error_markers
 from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
 
 
+def _perpendicular(frame: str) -> float | None:
+    rows = re.findall(r"(?m)^[ \t]*NEB:\s+forces:[^\r\n]*", frame)
+    if len(rows) != 1:
+        return None
+    values = re.fullmatch(
+        rf"\s*NEB:\s+forces: par spring, perp REAL, dneb\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*",
+        rows[0],
+    )
+    if not values or not all(math.isfinite(float(v)) for v in values.groups()):
+        return None
+    value = float(values[2])
+    return value if value >= 0 else None
+
+
 def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict[str, Any]:
     osz = logs.get("OSZICAR", "")
-    out = logs.get("OUTCAR", "")
-    trends = bounded_progress_trends({"oszicar_tail": osz, "outcar_tail": out})
-    ionic = list(IONIC_SUMMARY_PATTERN.finditer(osz))
-    scf = list(SCF_STEP_PATTERN.finditer(osz))
-    active = bool(scf and (not ionic or scf[-1].start() > ionic[-1].start()))
-    footer = next((item for line in reversed(osz.splitlines()) if (item := ionic_footer(line))), None)
-    damaged = footer is not None and footer[1] is None
-    if damaged:
-        trends.pop("energy_ev", None)
-        trends.pop("ionic_steps", None)
-    completed = trends.get("ionic_steps")
-    if active and not truncated and completed is None and not damaged:
-        completed = 0
-    current = trends.get("outcar_ionic_step")
-    electronic = trends.get("outcar_electronic_step")
-    if active:
-        electronic = int(scf[-1][2])
+    raw = logs.get("OUTCAR", "")
+    out = current_neb_run(raw)
+    errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
+    footer = None
+    electronic = None
+    for line in reversed(osz.splitlines(keepends=True)):
+        footer = ionic_footer(line)
+        if footer:
+            if footer[1] is None or not line.endswith("\n"):
+                errors.append("oszicar_last_ionic_step_invalid")
+                footer = None
+            break
+        if electronic is None and (scf := SCF_STEP_PATTERN.match(line)):
+            electronic = int(scf[2])
+    completed = footer[0] if footer else None
+    energy = footer[1] if footer else None
+    iterations = list(_ITER.finditer(out))
+    last = iterations[-1] if iterations else None
+    current = int(last[1]) if last else None
+    if completed and len(out) != len(raw) and (
+        not current or current < completed or (current == completed and "TOTAL-FORCE" not in out)
+    ):
+        # OUTCAR restarted but OSZICAR still describes the previous allocation.
+        errors.append("oszicar_outcar_step_mismatch")
+        completed = energy = electronic = None
+    if electronic is not None:
+        if not truncated and completed is None and not errors:
+            completed = 0
         if completed is not None:
             current = completed + 1
-    elif ionic:
+    elif completed:
         current = completed
-        electronic = None
-    out = current_neb_run(out)
-    section = out.rsplit("TOTAL-FORCE", 1)
-    force = None
-    mismatch = None
-    if len(section) == 2 and completed and not damaged:
-        frame = re.split(r"\bIteration\s+\d+\s*\(", section[-1], maxsplit=1)[0]
-        summary = optimizer_summary(frame)
-        steps = re.findall(r"\bIteration\s+(\d+)\s*\(", section[0])
-        energy, has_sigma, sigma = frame_energy(frame)
-        if not steps or int(steps[-1]) == completed:
-            if "TOTEN" in frame and (
-                energy is None or not footer or footer[1] is None or not oszicar_matches(energy, footer[1])
-            ):
-                mismatch = "oszicar_outcar_energy_mismatch"
-            elif has_sigma and (
-                sigma is None or not footer or footer[2] is None or not oszicar_matches(sigma, footer[2])
-            ):
-                mismatch = "oszicar_outcar_sigma0_mismatch"
-            elif summary:
-                force = summary[1]
-    errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
-    if damaged:
-        errors.append("oszicar_last_ionic_step_invalid")
-    if mismatch:
-        errors.append(mismatch)
-        trends.pop("energy_ev", None)
-    perpendicular = re.findall(r"NEB:\s+forces: par spring, perp REAL, dneb\s+\S+\s+([-+0-9.Ee]+)", out)
-    try:
-        projected = float(perpendicular[-1])
-    except (ValueError, IndexError):
-        projected = None
-    return dict(image_id=image_id, started=True if current or electronic or ionic else None,
-                perpendicular_force_ev_per_ang=projected if projected is not None and math.isfinite(projected) else None,
+    elif last:
+        electronic = int(last[2])
+
+    force = projected = None
+    verified = False
+    if footer and completed:
+        # Do not search a whole run for the last available projection. Bound
+        # both force channels to one ionic table and its own energy footer.
+        relevant = [m for m in iterations if int(m[1]) == completed]
+        if relevant or not iterations:
+            begin = relevant[0].start() if relevant else 0
+            end = next((m.start() for m in iterations if int(m[1]) > completed), len(out))
+            cycle = out[begin:end]
+            newer = out[end:].partition("TOTAL-FORCE")[2]
+            if "TOTEN" in newer or "FORCES: max atom" in newer:
+                errors.append("oszicar_outcar_step_mismatch")
+            elif cycle.count("TOTAL-FORCE") == 1:
+                frame = cycle.partition("TOTAL-FORCE")[2]
+                total, has_sigma, sigma = frame_energy(frame)
+                summary = optimizer_summary(frame)
+                if _ITER.search(frame):
+                    errors.append("outcar_force_cycle_ambiguous")
+                elif not iterations and "TOTEN" not in frame:
+                    # Legacy compact tails carry only a diagnostic, never a band maximum.
+                    force = summary[1] if summary else None
+                elif total is None or energy is None or not oszicar_matches(total, energy):
+                    errors.append("oszicar_outcar_energy_mismatch")
+                    energy = None
+                elif has_sigma and (sigma is None or footer[2] is None or not oszicar_matches(sigma, footer[2])):
+                    errors.append("oszicar_outcar_sigma0_mismatch")
+                    energy = None
+                elif relevant:
+                    projected = _perpendicular(frame)
+                    if summary:
+                        force = summary[1]
+                        verified = True
+    return dict(image_id=image_id, started=True if current or electronic or footer else None,
+                perpendicular_force_ev_per_ang=projected, force_step_aligned=verified,
                 ionic_step=current, completed_ionic_steps=completed, electronic_step=electronic,
-                energy_ev=trends.get("energy_ev"), neb_optimizer_max_force_ev_per_ang=force,
+                energy_ev=energy, neb_optimizer_max_force_ev_per_ang=force,
                 last_loop_seconds=last_electronic_loop_seconds(out), errors=errors, oszicar_truncated=truncated)
 
 
+def _ordered(rows):
+    return isinstance(rows, (list, tuple)) and 1 <= len(rows) <= 32 and all(
+        isinstance(row, dict) and row.get("image_id") == f"{index:02d}" for index, row in enumerate(rows, 1)
+    )
+
+
+def _comparable(previous, current):
+    # The monitor already scopes bare bands to job_id and allocation_epoch.
+    # Explicit identity or time metadata must agree on BOTH sides.
+    for key in ("job_id", "allocation_epoch", "target", "workdir", "task_id", "calculation_id"):
+        if (key in previous or key in current) and (not previous.get(key) or previous[key] != current.get(key)):
+            return False
+    for key in ("observed_at", "observed_at_ns", "recorded_at_ns", "observed_at_epoch_seconds"):
+        if key in previous or key in current:
+            a, b = previous.get(key), current.get(key)
+            if key == "observed_at" and isinstance(a, str) and isinstance(b, str):
+                try:
+                    if datetime.fromisoformat(b) <= datetime.fromisoformat(a):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+            elif not all(type(x) in (int, float) and math.isfinite(x) for x in (a, b)) or b <= a:
+                return False
+    return True
+
+
 def advancement(previous, current):
-    """Compare two verified snapshots in the same allocation, never two different jobs."""
-    before = {r["image_id"]: r for r in previous.get("images", [])}
-    after = {r["image_id"]: r for r in current.get("images", [])}
-    verified = bool(before and before.keys() == after.keys() and previous.get("image_sequence_verified")
-                    and current.get("image_sequence_verified"))
+    """Compare verified ordered snapshots within one scheduler allocation."""
+    before, after = previous.get("images", []), current.get("images", [])
+    verified = (_ordered(before) and _ordered(after) and len(before) == len(after)
+                and all(b.get("image_sequence_verified") is True
+                        and b.get("intermediate_count", len(after)) == len(after) for b in (previous, current))
+                and _comparable(previous, current)
+                and all(_comparable(a, b) for a, b in zip(before, after, strict=True)))
     advanced = []
     quiet = []
     if verified:
-        for image, row in after.items():
-            old = before[image]
+        for old, row in zip(before, after, strict=True):
+            image = row["image_id"]
             step, prior = row.get("completed_ionic_steps"), old.get("completed_ionic_steps")
-            if step is None or prior is None or row.get("errors") or step < prior:
+            scf, prior_scf = row.get("electronic_step"), old.get("electronic_step")
+            if (any(type(x) is not int or x < 0 for x in (step, prior))
+                    or any(x is not None and (type(x) is not int or x <= 0) for x in (scf, prior_scf))
+                    or old.get("errors") or row.get("errors") or step < prior):
                 continue
-            if step > prior or (row.get("electronic_step") or 0) > (old.get("electronic_step") or 0):
+            if any(r.get("ionic_step") not in (None, r["completed_ionic_steps"] + int(e is not None))
+                   for r, e in ((old, prior_scf), (row, scf))):
+                continue
+            if step > prior or (scf or 0) > (prior_scf or 0):
                 advanced.append(image)
-            elif image in (current.get("output_activity") or {}).get("quiet_images", []):
+            elif scf == prior_scf and image in (current.get("output_activity") or {}).get("quiet_images", []):
                 quiet.append(image)
     return dict(all_advanced=verified and len(advanced) == len(after), advanced_images=advanced,
                 quiet_without_progress=quiet, stall_confirmed=False)
@@ -122,13 +187,14 @@ def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "status": "all_quiet" if len(stale) == len(rows) else "partly_quiet" if stale else "recent_output",
             "stall_confirmed": False,
         }
-    if rows and all(r.get("neb_optimizer_max_force_ev_per_ang") is not None for r in rows) and (
-        len(steps) == 1 and None not in steps and min(steps) > 0
-    ):
+    aligned = (_ordered(rows) and not result["abnormal_images"] and len(steps) == 1
+               and None not in steps and min(steps) > 0)
+    if aligned and all(r.get("neb_optimizer_max_force_ev_per_ang") is not None
+                       and r.get("optimizer_step_verified", r.get("force_step_aligned")) for r in rows):
         result["max_optimizer_force_ev_per_ang"] = max(r["neb_optimizer_max_force_ev_per_ang"] for r in rows)
     if steps and None not in steps and len(steps) > 1:
         result["lagging_images"] = [r["image_id"] for r in rows if r["completed_ionic_steps"] == min(steps)]
-    if len(steps) == 1 and None not in steps and all(r["energy_ev"] is not None for r in rows):
+    if aligned and all(r["energy_ev"] is not None for r in rows):
         peak = max(r["energy_ev"] for r in rows)
         result["highest_internal_images"] = [r["image_id"] for r in rows if r["energy_ev"] == peak]
     return result
