@@ -78,7 +78,11 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
     if response.get("canonical_tool") in {"remote_vasp_monitor_snapshot", "remote_vasp_progress"}:
         keep.update({"workdir", "requested_job_ids", "queue_completeness", "errors_by_job"})
     if response.get("canonical_tool") == "remote_job_detail":
-        keep.update({"SchedulerJobId", "ArrayJobId", "ArrayTaskId", "scheduler_timezone"})
+        keep.update({
+            "SchedulerJobId", "ArrayJobId", "ArrayTaskId", "scheduler_timezone", "target",
+            "reconciliation_required_job_ids", "reconciliation_required", "exit_conflicts",
+            "BatchExitCode", "exit_code_sources", "detail_source",
+        })
     response["result"], response["selection"] = select_result_fields(result, fields, keep)
 
 

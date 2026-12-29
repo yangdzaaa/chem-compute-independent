@@ -12,11 +12,23 @@ require scheduler reconciliation. Never repeat the request on that evidence.
 The same applies to `queue_update_unconfirmed`. A truncated error, a timeout,
 or a log quoting a guard message cannot establish that a request was skipped.
 Use `only_pending=true` to skip a running job and check each batch row.
-Read per-job evidence from `observations_by_job` when present. Older
-receipts recorded all reads in `failed_by_job`. A timeout, truncated
-response or unresolved exit-code conflict requires another read of the
-same allocation before inferring its outcome. Retain the original
-scheduler readings and any available scientific output.
+Read `observations_by_job` for each requested job. A controller miss can
+be resolved by accounting (`resolved_by`). `failed_by_job` lists unresolved
+reads in current receipts and all reads in older ones.
+
+```json mcp=remote_job_detail case=bounded_reconciliation
+{"server":"remote-cluster","tool":"remote_job_detail","arguments":{"target":"my-cluster","job_ids":["123","456"],"include_sacct":true},"fields":["jobs.ExitCode"]}
+```
+
+Check `reconciliation_required_job_ids` even when the query succeeded.
+Compare the controller, accounting allocation and batch step separately
+in `exit_code_sources`. A batch step has its own exit code. For
+`exit_conflicts`, incomplete reads or `reconciliation_required`, recheck
+only the affected jobs read-only with full fields. Check allocation,
+WorkDir, submit and start times in the scheduler time zone. Retain
+conflicting readings and scientific outputs. Do not resubmit, cancel
+or infer numerical convergence from a scheduler observation.
+
 PBS requires the full server-qualified job ID, the original
 `Jobs[job_id].ctime` from JSON qstat as `pbs_ctime`, a matching physical
 working directory and authorization. Check the terminal state before any

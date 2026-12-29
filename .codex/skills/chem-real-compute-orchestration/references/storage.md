@@ -5,6 +5,11 @@ After a lost response, first read the task record. A missing record, a stale
 version or a failed integrity check cannot establish that a submission failed.
 Reconcile the original claim, working directory and job before another attempt.
 
+On `input_snapshot_unavailable`, retain the task and job IDs and inspect
+their submission history. Restore only from a single regular file with
+verified size and digest. Preserve conflicting files or linked copies
+for inspection, and avoid a second submission.
+
 On workbench restart, reopen the same project and check the operation and
 task history. When using the workbench HTTP API, supply a unique request_id
 for submit or cancel. Repeating that ID with the same project, task, action

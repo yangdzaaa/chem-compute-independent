@@ -142,6 +142,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "parse_warning",
         }
         or payload.get("completeness") == "partial"
+        or payload.get("reconciliation_required_job_ids")
         or payload.get("submission_uncertain") is True
         or payload.get("scheduler_submit_outcome_known") is False
         or target in {"submission_result_unknown", "uncertain"}

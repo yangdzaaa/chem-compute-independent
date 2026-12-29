@@ -136,6 +136,66 @@ def test_successful_accounting_fallback_survives_failed_scontrol():
     assert result["status"] == "completed" and result["terminal_confirmed"]
 
 
+@pytest.mark.parametrize("flag", ["allocation", "row", "manifest"])
+def test_job_reconciliation_flags_block_only_the_affected_allocation(flag):
+    first = row(exit_code_sources={"scontrol": "0:0"})
+    wrapper = gaussian(first, row("456"))
+    data = wrapper["result"]
+    data["observations_by_job"] = data.pop("failed_by_job")
+    if flag == "allocation":
+        fallback = {"status": "failed", "failure_class": "scheduler_allocation_identity_mismatch"}
+        data["observations_by_job"]["123"]["fallback"] = fallback
+        data["failed_by_job"] = {"123": data["observations_by_job"]["123"]}
+        data["status"] = "partial_ok"
+    elif flag == "row":
+        first["reconciliation_required"] = True
+    else:
+        data["reconciliation_required_job_ids"] = ["123"]
+    a, b = scheduler_observation(wrapper, ["123", "456"])["jobs"]
+    assert not a["terminal_confirmed"] and a["reason"] == "scheduler_observations_conflict"
+    assert a["exit_code_sources"] == first["exit_code_sources"]
+    assert a["recommended_recheck"]["job_ids"] == ["123"]
+    assert b["terminal_confirmed"] and b["status"] == "completed"
+
+
+def test_historical_allocation_exit_and_batch_are_preserved_without_mutating_evidence():
+    accounting = row(state="FAILED", exit_code="127:0", WorkDir="/case", steps=[
+        {"JobId": "123.0", "ExitCode": "0:0"}, {"JobId": "123.batch", "ExitCode": "127:0"},
+    ])
+    first = row(state="FAILED", exit_code="255:0", WorkDir="/case", accounting=accounting)
+    wrapper = gaussian(first, row("456"), fallback="completed")
+    before = json.dumps(wrapper)
+    a, b = scheduler_observation(wrapper, ["123", "456"])["jobs"]
+    assert not a["terminal_confirmed"] and a["status"] == "unknown"
+    assert a["conflicts"] == [{"field": "exit_code", "values": {"scontrol": "255:0", "sacct": "127:0"}}]
+    assert a["exit_code_sources"] == {"scontrol": "255:0", "sacct": "127:0", "sacct_batch": "127:0"}
+    assert b["terminal_confirmed"] and json.dumps(wrapper) == before
+    first["ExitCode"] = "127:0"
+    assert scheduler_observation(wrapper, ["123"])["status"] == "failed"
+    for change in ({"JobId": "456"}, {"WorkDir": "/other"}, {"steps": [None]}, {"ExitCode": []}):
+        first["accounting"] = accounting | change
+        assert not scheduler_observation(wrapper, ["123"])["terminal_confirmed"]
+
+
+def test_job_exit_only_projection_retains_conflicting_sources():
+    sources = {"scontrol": "255:0", "sacct": "127:0", "sacct_batch": "127:0"}
+    first = row(state="FAILED", exit_code="255:0", BatchExitCode="127:0", exit_code_sources=sources,
+                exit_conflicts=[{"field": "exit_code", "values": sources}], reconciliation_required=True)
+    data = gaussian(first)["result"]
+    data["observations_by_job"] = data.pop("failed_by_job")
+    data["reconciliation_required_job_ids"] = ["123"]
+    data["target"] = "local-fixture"
+    status = load_mcp_module("mcp_results").mcp_business_result_status(data)
+    assert status == "partial"
+    receipt = {"status": status, "canonical_tool": "remote_job_detail", "result": data}
+    load_mcp_module("mcp_router_call")._select_fields(receipt, ["jobs.ExitCode"])
+    narrow = receipt["result"]
+    assert narrow["target"] == data["target"]
+    assert narrow["reconciliation_required_job_ids"] == ["123"]
+    for key in ("ExitCode", "BatchExitCode", "exit_code_sources", "exit_conflicts", "reconciliation_required"):
+        assert narrow["jobs"][0][key] == first[key]
+
+
 def test_vasp_nested_snapshot_conflict_and_missing_exit():
     assert scheduler_observation(vasp(row()), ["123"])["status"] == "completed"
     assert scheduler_observation(vasp(row(exit_code=""), row()), ["123"])["status"] == "completed"

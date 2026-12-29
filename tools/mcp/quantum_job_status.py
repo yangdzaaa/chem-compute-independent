@@ -6,7 +6,11 @@ import posixpath
 import re
 from typing import Any
 
-from chem_compute_ops.remote_observation import complete_remote_receipt
+from chem_compute_ops.remote_observation import (
+    allocation_conflicts,
+    annotate_slurm_exits,
+    complete_remote_receipt,
+)
 
 SCHEMA = "chem.compute.scheduler-observation.v1"
 _ID = re.compile(r"[0-9]+(?:_[0-9]+)?")
@@ -40,6 +44,32 @@ def _successful(execution: Any) -> bool:
     return code is None or (type(code) is int and code == 0)
 
 
+def _checked_detail(row: dict[str, Any], evidence: dict[str, Any], job: str) -> dict[str, Any]:
+    """Replay pre-annotation job details without modifying the archived snapshot."""
+    account = row.get("accounting")
+    if account is None or row.get("exit_conflicts"):
+        return row
+    if (
+        not isinstance(account, dict)
+        or not _successful(evidence.get("fallback"))
+        or allocation_job_id(account) != job
+        or allocation_conflicts(row, account)
+    ):
+        return {**row, "reconciliation_required": True}
+    steps = account.get("steps", [])
+    if (
+        not isinstance(steps, list)
+        or any(not isinstance(step, dict) for step in steps)
+        or any(not isinstance(r.get("ExitCode", ""), str) for r in (row, account, *steps))
+    ):
+        return {**row, "reconciliation_required": True}
+    controller = dict(row)
+    accounting = dict(account)
+    accounting.setdefault("JobId", job)
+    annotate_slurm_exits(controller, accounting)
+    return controller
+
+
 def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict[str, Any]:
     """Only unique requested allocations and successful per-source reads count."""
     result = scheduler.get("result")
@@ -53,6 +83,8 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
     )
     observations = []
     scheduler_sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+    pending = data.get("reconciliation_required_job_ids") or []
+    unresolved = data.get("failed_by_job") if "observations_by_job" in data else None
     for job in dict.fromkeys(job_ids):
         item: dict[str, Any] = {
             "job_id": job,
@@ -171,9 +203,25 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
             if not _successful(evidence.get(source)):
                 continue
             source_kind = "fixture" if evidence[source].get("status") == "fixture" else "remote"
-        if primary.get("exit_conflicts"):
+            primary = _checked_detail(primary, evidence, job)
+        if primary.get("exit_code_sources"):
+            item["exit_code_sources"] = primary["exit_code_sources"]
+        if (
+            primary.get("exit_conflicts")
+            or primary.get("reconciliation_required")
+            or not isinstance(pending, list)
+            or job in pending
+            or (isinstance(unresolved, dict) and job in unresolved)
+        ):
             item["reason"] = "scheduler_observations_conflict"
-            item["conflicts"] = primary["exit_conflicts"]
+            if primary.get("exit_conflicts"):
+                item["conflicts"] = primary["exit_conflicts"]
+            if isinstance(unresolved, dict) and isinstance(unresolved.get(job), dict):
+                item["missing_observations"] = [
+                    {"source_id": source, "failure_class": probe.get("failure_class")}
+                    for source, probe in unresolved[job].items()
+                    if isinstance(probe, dict) and not _successful(probe) and not probe.get("resolved_by")
+                ]
             continue
         queue_rows = data.get("queue")
         if isinstance(queue_rows, dict):
