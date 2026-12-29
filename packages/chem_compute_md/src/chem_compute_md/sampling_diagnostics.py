@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.metadata
 from typing import TYPE_CHECKING, Any
 
+from chem_compute_md.xvg_headers import describes_msd
+
 if TYPE_CHECKING:
     from numpy import ndarray
 
@@ -30,6 +32,8 @@ def sampling_diagnostics(
     metadata: dict[str, str],
     legends: dict[int, str],
     limit_exceeded: bool = False,
+    header_conflicts: dict[str, list[str]] | None = None,
+    lag_axis: bool = False,
 ) -> dict[str, Any]:
     """Use every raw row, or explicitly decline; do not silently decimate."""
     result: dict[str, Any] = {
@@ -60,10 +64,14 @@ def sampling_diagnostics(
         "series": [],
         "status": "unavailable",
     }
+    if header_conflicts and header_conflicts.keys() & {"xaxis", "yaxis", "title"}:
+        return {**result, "reason": "xvg_metadata_conflict"}
     if limit_exceeded or sample_count > MAX_ROWS or sum(map(len, rows)) > MAX_SCALARS:
         return {**result, "reason": "raw_statistics_limit_exceeded"}
     if sample_count < MIN_ROWS or len(rows) != sample_count:
         return {**result, "reason": "too_few_samples"}
+    if lag_axis or any(describes_msd(metadata.get(key, "")) for key in ("title", "yaxis")):
+        return {**result, "reason": "msd_lags_not_stationary_samples"}
     try:
         import numpy as np
         from pymbar.timeseries import statistical_inefficiency
@@ -108,6 +116,12 @@ def sampling_diagnostics(
             "label": legends.get(index - 1, f"数据列 {index + 1}"),
             "status": "unavailable",
         }
+        if header_conflicts and f"s{index - 1}" in header_conflicts:
+            series.append({**item, "reason": "xvg_metadata_conflict"})
+            continue
+        if describes_msd(item["label"]):
+            series.append({**item, "reason": "msd_lags_not_stationary_samples"})
+            continue
         try:
             with np.errstate(all="raise"):
                 values = data[:, index]

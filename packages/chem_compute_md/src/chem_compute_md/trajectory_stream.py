@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_md.layer_pairs import layer_populations
 from chem_compute_md.online import grid_start, step_time
@@ -1257,10 +1258,18 @@ def density(
     for key in ("adjacent", "directional"):
         if key in msd_state:
             msd_state[key] = deepcopy(msd_state[key])
-    if lag is not None and interval and step_clock:
-        # XDR timestamps are rounded. Use the verified integration clock for
-        # lag labels and fit endpoints while still checking all saved times.
-        msd_state.setdefault("dt", step_clock["dt_ps"] * interval * stride)
+
+    def msd_step_lags() -> NDArray[np.float64] | None:
+        # A first chunk may contain a single frame. Use the supplied interval
+        # immediately, before the reader can confirm it with a second frame.
+        spacing = cadence.get("step_interval", interval)
+        if lag is None or not step_clock or not spacing:
+            return None
+        msd_state.setdefault("dt", step_clock["dt_ps"] * spacing * stride)
+        steps = np.arange(1, lag + 1, dtype=np.int64) * spacing * stride
+        return analysis_times(steps, step_clock, relative=True)
+
+    verified_lags = msd_step_lags()
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     contact_state = dict(state.get("contact", {}))
@@ -1418,8 +1427,8 @@ def density(
                 spans[index] = [spans[index][0], float(t[-1])]
         if replay_start is None:
             replay_start = float(t[0])
-        if step_clock and lag is not None and "step_interval" in cadence:
-            msd_state.setdefault("dt", step_clock["dt_ps"] * cadence["step_interval"] * stride)
+        if step_clock and lag is not None and verified_lags is None:
+            verified_lags = msd_step_lags()
         if first is None:
             first = float(t[0])
         total += len(t)
@@ -1486,6 +1495,7 @@ def density(
                 lag,
                 unwrap,
                 direction=direction,
+                verified_lags=verified_lags,
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -1766,10 +1776,6 @@ def density(
     if lag is not None:
         from chem_compute_md.online import report_msd
 
-        verified_lags = None
-        if step_clock:
-            steps = np.arange(1, lag + 1, dtype=np.int64) * cadence["step_interval"] * stride
-            verified_lags = analysis_times(steps, step_clock, relative=True)
         result["block_msd"] = report_msd(
             msd_state, width, lag, direction=direction, verified_lags=verified_lags
         )

@@ -460,10 +460,20 @@ def _msd_moment(state, name, shape):
     return np.asarray(state[name], dtype=float) if name in state else np.zeros(shape)
 
 
-def _fit_mask(times: NDArray[np.float64], dt: float, fit: Sequence[float]) -> NDArray[np.bool_]:
-    tolerance = dt * 1e-6
-    mask = (fit[0] - tolerance <= times) & (times <= fit[1] + tolerance)
-    if mask.sum() < 3 or fit[1] > times[-1] + tolerance:
+def _fit_mask(
+    times: NDArray[np.float64], dt: float, fit: Sequence[float], *, verified: bool
+) -> NDArray[np.bool_]:
+    if verified:
+        from chem_compute_md.msd_fit import inclusive_lag_bounds
+
+        low, high = inclusive_lag_bounds(*fit)
+        last = inclusive_lag_bounds(0, times[-1])[1]
+    else:
+        # Preserve the raw XDR rounding allowance only on unclocked traces.
+        tolerance = dt * 1e-6
+        low, high, last = fit[0] - tolerance, fit[1] + tolerance, times[-1] + tolerance
+    mask = (low <= times) & (times <= high)
+    if mask.sum() < 3 or fit[1] > last:
         raise ValueError(
             "MSD fit_ps requires three sampled lags within the available lag grid; "
             "supply a verified step_clock for rounded timestamps"
@@ -471,7 +481,9 @@ def _fit_mask(times: NDArray[np.float64], dt: float, fit: Sequence[float]) -> ND
     return mask
 
 
-def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, direction=None):
+def observe_msd(
+    state, coords, cell, time, width, lag_count, unwrap, *, direction=None, verified_lags=None
+):
     """Use only origin pairs inside a complete frame block."""
     if not np.isfinite(coords).all():
         raise ValueError("nonfinite MSD coordinates or drift reference")
@@ -509,7 +521,16 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
             # Accumulate per-frame slopes. Convert once when the whole
             # selected span is known, never mixing units across checkpoints.
             indices = np.arange(1, lag_count + 1)
-            fit_lags = _fit_mask(indices * state["dt"], state["dt"], fit)
+            fit_lags = _fit_mask(
+                indices * state["dt"] if verified_lags is None else verified_lags,
+                state["dt"],
+                fit,
+                verified=verified_lags is not None,
+            )
+            if "fit_indices" in directional and not np.array_equal(
+                indices[fit_lags], directional["fit_indices"]
+            ):
+                raise ValueError("MSD fit lag support changed; replay from the first segment")
             centered = indices[fit_lags] - indices[fit_lags].mean()
             slope_weights = centered / (centered @ centered)
             slope_mean = _msd_moment(directional, "slope_mean", (2, 3))
@@ -616,7 +637,7 @@ def _msd_correlation(adjacent):
     return result.tolist()
 
 
-def _directional_report(state, count, direction, mobile, origins, lag_ps):
+def _directional_report(state, count, direction, mobile, origins, lag_ps, *, verified):
     mean = np.asarray(state["mean"])
     sem = np.sqrt(np.maximum(state["m2"], 0) / (count * (count - 1))) if count > 1 else None
     rows = {}
@@ -627,7 +648,7 @@ def _directional_report(state, count, direction, mobile, origins, lag_ps):
 
         indices = np.arange(1, len(origins) + 1)
         dt = float(lag_ps[0])
-        mask = _fit_mask(lag_ps, dt, direction["fit_ps"])
+        mask = _fit_mask(lag_ps, dt, direction["fit_ps"], verified=verified)
         if not np.array_equal(indices[mask], state["fit_indices"]):
             raise ValueError(
                 "rounded times change MSD fit lag support; supply a verified step_clock"
@@ -721,6 +742,7 @@ def report_msd(state, width, lag_count, *, direction=None, verified_lags=None):
                     state["mobile_atoms"],
                     width - lags,
                     lag_ps,
+                    verified=verified_lags is not None,
                 )
             }
             if direction is not None

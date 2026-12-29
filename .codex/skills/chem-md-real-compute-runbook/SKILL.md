@@ -105,7 +105,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 先区分分析已有轨迹、恢复中断的模拟和新建任务。已有轨迹分析不启动新模拟。保留拓扑、原子选择、周期盒、单位、步号、时间间隔和原始来源。GROMACS 远端分析用上方项目入口。本机文件可用 `md_analysis_interface` 读取，按所需观测量只打开下列部分。
 
-- [轨迹、界面与输运](references/workflows.md#界面轨迹与自由能调用)涵盖 TRR、XTC、LAMMPS、RDF、MSD、扩散拟合、偏置和自由能。核对坐标帧、周期边界与拟合区间，短轨迹只作诊断。
+- [轨迹、界面与输运](references/workflows.md#界面轨迹与自由能调用)涵盖 TRR、XTC、LAMMPS、RDF、MSD、扩散拟合、偏置和自由能。核对坐标帧、周期边界与拟合区间，短轨迹只作诊断。可用 `md_analysis_diffusion_from_msd` 的 `xvg_text` 核对原始表头和指定数据列，冲突时先检查原始曲线和单位来源。
 - [界面复验和恢复](references/workflows.md#界面复验和恢复)涵盖 OpenMM 伞窗、解析分布对照、AMBER 和 GROMACS 末帧。检查窗口重叠、统计误差和采样范围，保留未收敛区间。
 - [代表帧和派生结构](references/interface-pairs.md)说明按副本续读、定位位点偏离与周期镜像冲突、按有序客体局部坐标选取不同构型，并导出同帧裸态与吸附态。先核对回执和原子身份，避免混用副本。
 

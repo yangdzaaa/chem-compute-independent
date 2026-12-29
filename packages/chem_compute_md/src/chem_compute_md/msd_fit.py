@@ -5,10 +5,14 @@ from __future__ import annotations
 import importlib.metadata
 import math
 import re
+import sys
+from bisect import bisect_left, bisect_right
 from itertools import pairwise
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from chem_compute_md.xvg_headers import XvgHeaders, msd_evidence
 
 PROFILE_ID = "md.msd.linear-fit-diagnostics.v1"
 MAX_ROWS = 250_000
@@ -56,6 +60,11 @@ def _base(parameters: MsdFitParameters) -> dict[str, Any]:
     }
 
 
+def inclusive_lag_bounds(start: float, end: float) -> tuple[float, float]:
+    """Include the adjacent floats at verified or explicitly supplied lag endpoints."""
+    return math.nextafter(start, -math.inf), math.nextafter(end, math.inf)
+
+
 def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> dict[str, Any]:
     """Fit all selected raw points; downsample only diagnostic display arrays."""
     parameters = MsdFitParameters.model_validate(parameters.model_dump())
@@ -63,7 +72,7 @@ def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> di
     if len(time) != len(msd) or len(time) > MAX_ROWS:
         return {**result, "reason": "invalid_or_excessive_point_count"}
     if any(
-        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+        isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= sys.float_info.max
         for values in (time, msd)
         for v in values
     ):
@@ -72,10 +81,16 @@ def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> di
         return {**result, "reason": "time_not_strictly_increasing"}
     if len(time) < 3:
         return {**result, "reason": "too_few_fit_points"}
-    if parameters.fit_start < time[0] or parameters.fit_end > time[-1]:
+    # Two rounding neighborhoods must not consume a sampled lag interval.
+    # Only then can we include a boundary computed one float away (e.g. .1 * 3).
+    if any(b - a <= math.ulp(a) + math.ulp(b) for a, b in pairwise(time)):
+        return {**result, "reason": "insufficient_lag_precision"}
+    low, high = inclusive_lag_bounds(time[0], time[-1])
+    if parameters.fit_start < low or parameters.fit_end > high:
         return {**result, "reason": "fit_window_outside_data"}
-    selected = [i for i, t in enumerate(time) if parameters.fit_start <= t <= parameters.fit_end]
-    if len(selected) < 3:
+    start, end = inclusive_lag_bounds(parameters.fit_start, parameters.fit_end)
+    first, stop = bisect_left(time, start), bisect_right(time, end)
+    if stop - first < 3:
         return {**result, "reason": "too_few_fit_points"}
     try:
         import numpy as np
@@ -91,13 +106,15 @@ def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> di
     }
     try:
         with np.errstate(all="raise"):
-            x = np.asarray([time[i] for i in selected], dtype=float)
-            y = np.asarray([msd[i] for i in selected], dtype=float)
-            fit = linregress(x, y)
-            slope, intercept = float(fit.slope), float(fit.intercept)
+            x = np.asarray(time[first:stop], dtype=float)
+            y = np.asarray(msd[first:stop], dtype=float)
+            relative = x - x[0]
+            fit = linregress(relative, y)
+            slope = float(fit.slope)
+            intercept = float(fit.intercept - slope * x[0])
             if slope < 0:
                 return {**result, "reason": "negative_msd_slope"}
-            predicted = slope * x + intercept
+            predicted = slope * relative + fit.intercept
             residuals = y - predicted
             rmse = float(np.linalg.norm(residuals) / np.sqrt(len(x)))
             factor = _MSD_CM2[parameters.msd_unit] / _TIME_SECONDS[parameters.time_unit]
@@ -108,8 +125,9 @@ def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> di
             log_points = []
             if positive.sum() >= 3:
                 lx, ly = np.log10(x[positive]), np.log10(y[positive])
-                log_fit = linregress(lx, ly)
-                exponent = float(log_fit.slope)
+                # Logarithms can collapse adjacent but distinguishable raw lags.
+                if np.all(np.diff(lx) > 0):
+                    exponent = float(linregress(lx - lx[0], ly).slope)
                 log_indices = np.linspace(
                     0, len(lx) - 1, min(len(lx), MAX_DISPLAY_POINTS), dtype=int
                 )
@@ -155,10 +173,15 @@ def xvg_msd_fit(
     sample_count: int,
     legends: dict[int, str],
     limit_exceeded: bool = False,
+    headers: XvgHeaders | None = None,
+    series_index: int | None = None,
 ) -> dict[str, Any]:
-    """One static atom group only; preserve invalid native D as a diagnostic."""
+    """Bind the raw fit to a single selected series and the original declarations."""
+    index = 0 if series_index is None else series_index
+    if type(index) is not int or index < 0:
+        raise ValueError("invalid_msd_series_index")
     native = {"status": "not_used", "reason": "independent_explicit_fit"}
-    label = legends.get(0, "")
+    label = legends.get(index, "")
     match = re.search(r"\bD\[.*?\]\s*=\s*([^\s(]+)", label)
     if match:
         try:
@@ -174,9 +197,23 @@ def xvg_msd_fit(
     }
     if limit_exceeded or len(rows) != sample_count or sample_count > MAX_ROWS:
         return {**base, "reason": "raw_statistics_limit_exceeded"}
-    if any(len(row) != 2 for row in rows):
+    if series_index is None and any(len(row) != 2 for row in rows):
         return {**base, "reason": "expected_single_static_atom_group"}
-    return {**base, **fit_msd([r[0] for r in rows], [r[1] for r in rows], parameters)}
+    if any(len(row) <= index + 1 for row in rows):
+        return {**base, "reason": "xvg_msd_series_not_found"}
+    if rows and any(i + 1 >= len(rows[0]) for i in legends):
+        return {**base, "reason": "xvg_msd_series_mismatch"}
+    evidence, reason = msd_evidence(
+        headers or XvgHeaders(values={f"s{i}": v for i, v in legends.items()}),
+        index,
+        parameters.time_unit,
+        parameters.msd_unit,
+        parameters.dimensions,
+    )
+    base["header_evidence"] = evidence
+    if reason is not None:
+        return {**base, "reason": reason}
+    return {**base, **fit_msd([r[0] for r in rows], [r[index + 1] for r in rows], parameters)}
 
 
 def cubic_size_sensitivity(spec, parameters, fit):
