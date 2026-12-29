@@ -92,7 +92,25 @@
 
 提供清单时检查 `mapped_adsorbate` 的供体编号、键方向和源行到目标行的映射。SD 声明图与参考几何的距离判据不符或缺少判据时，`declared_graph_check` 要求复核。这里比较连接关系，不能确认键级或电子态。批内如需参考几何分组，在 `adsorption` 下设置正数 `symprec_A`，可另给正数 `slab_symprec_A`（Å）。`equivalence.groups` 和 `skipped` 按原批次从 0 编号。跳过无效项，按角色、冻结分量及记录分开比较，`duplicate_fraction` 仅以实际比较项为分母。保留每个结构和已有的原始结果，不能凭几何等价转用能量。
 
+SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位素、形式电荷、自由基电子数和原始标签。按 `target_index` 找目标行，`atom_map_number` 可稀疏，0 表示未标记。手性标签依赖源图邻接顺序。载体电荷和自旋描述输入分子，不能代替吸附后整个体系的电子态。
+
 省略 `fixed_layer_indices` 时从已核对的清单读取，缺清单时不推断预期固定层。显式 `[]` 表示要求无固定行。部分固定另核对 `frozen_direct_axes`，斜胞中 Direct 轴沿晶格方向。约束分组须与载体和吸附物行号一致。映射失败时回查父结构、元素顺序、零基源行号和约束，重新生成匹配的清单，不能只更新校验和。
+
+以下示例用三行 Cu 和 O、C、O 三行吸附物，底层第 2 行全冻结。两端分别接触第 0、1 行 Cu。使用实际体系的物种、位点和结合方式确定接触范围。示例的 `ranges` 为距离与 ASE 共价半径和之比。局部修正用 `pair_ranges`，键由升序的两个零基行号拼成，如 `"1-5"`。每条 `required_contacts` 按吸附物、底物的顺序填写。
+
+```json mcp=structure_adsorption_preflight case=two_anchors
+{"server":"structure","tool":"structure_adsorption_preflight","arguments":{"structure_path":"/project/POSCAR.OCO","slab_indices":[0,1,2],"adsorbate_indices":[3,4,5],"fixed_layer_indices":[2],"adsorbate_bond_pairs":[[3,4],[4,5]],"xy_centering_policy":"off","reference":{"path":"/project/POSCAR.OCO","target_indices":[0,1,2,3,4,5]},"adsorption":{"required_contacts":[[3,0],[5,1]],"ranges":{"Cu-Cu":[0.5,1.35],"Cu-O":[0.55,1.2],"Cu-N":[0.55,1.12],"C-Cu":[0.6,1.1],"O-O":[0.45,1.25],"N-O":[0.45,1.25],"C-O":[0.65,1.17],"C-N":[0.65,1.17]}}}}
+```
+
+检查 `adsorption.fragment_contacts` 中的接触边数 `coordination` 和参与接触的吸附物原子数 `denticity`。同一个 O 桥联两个金属时两者分别为 2、1，两个 O 各接触一个金属时分别为 2、2。多分子用 `fragments` 分开声明。意外接触、断失接触或缺乏范围都要复核，即使参考结构也有同一偏差。周期像按法向真空间隙展开计算高度，原始越界仍会提示。
+
+例如两个独立 O 占用第 3、4 行时，填 `"fragments":[[3],[4]]`，相应调整键、位点和参考行。每个原子只归入一个片段。`uncontacted_fragments` 列出按已给范围找不到接触的片段，先复核物种和结合模式，不能只凭距离宣称脱附。只给 `molecule_count` 大于 1 时可算面密度，但缺少分组就无法确认各分子接触和镜像距离。分子数不能超过吸附物原子数。
+
+```json mcp=structure_adsorption_batch_preflight case=parent_evidence
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":[],"adsorbate_indices":[],"parent_review":{"parents":[{"task_id":"p","numerically_accepted":true,"identity_valid":true},{"task_id":"q","numerically_accepted":true,"identity_valid":true,"retain_original_label":false}],"cases":[{"task_id":"next-p","parent_task_id":"p"},{"task_id":"next-q","parent_task_id":"q"}]}}}
+```
+
+只分类子任务时用空路径列表。只有明确接受数值与物种身份且无重构或身份复核项的父记录才能让子项进入 `eligible_for_child_checks`。供体半径比不能单独证明身份。已有端点判定时将 `endpoint_identity` 中的 `original_species_status` 和 `retain_original_label` 一起填入父记录。若物种已变或尚未评估，即使旧记录标注了身份有效也要复核。例中 `next-q` 留在 `review_children`。两列不包含父任务，不执行撤单或提交。
 
 ## 缺陷行号和输出顺序
 
@@ -303,6 +321,12 @@ ExtXYZ 头包含选中记录的完整 SD 内容，包括原有属性。只在可
 
 用 `structure_conformer_search` 或 `structure_mmff_optimize` 处理多记录 SDF 也要选帧。普通 XYZ 要提供显式氢顺序匹配的 SMILES。收到 `candidate_connectivity_changed` 或 `candidate_stereochemistry_changed` 时核对行号、距离和手性，距离判据不适用时用含真实键表的 SDF。保存为 SDF，核对 `output_to_source`，补加的 H 没有原始行号。构象优化不会沿用原记录的能量。
 
+SD 电荷声明 `charge`、`formal_charge`、`total_charge`、`net_charge` 须逐项与图的形式电荷总和相符。`multiplicity` 或 `spin_multiplicity` 表示多重度。原件和无损载体按 `sd_spin` 提供 `spin` 注释，单独给出时不推断多重度。若英文态名（singlet 到 nonet）与多重度冲突，或数值在 S、2S、2S+1 三种解释下都不相容，先回查生成记录。生成新构象前明确多重度，派生构象不继承未定义约定的注释。带前缀的第三方注释不当作系统电荷或多重度。
+
+恢复携带 SD 记录的 ExtXYZ 时，外层电荷、多重度与供体必须和内嵌记录一致。父记录与映射只从内嵌记录读取，不在外层重写。若实际改过物种、几何或行序，请从原始分子图重新生成并核对。
+
+读取 `identity_record.declared_parent`（有声明时）。构象保留父文件的 `source_sha256`、`source_frame`（回执中为 `frame`）以及每行的 `output_to_source`。选取单组分时另存 `source_component_index`，仅新补氢可没有源行。组装产物以 `source_records` 和逐行的 [来源序号, 原子行] 追溯反应物，额外配位金属无旧行。两种格式不能混用。稀疏的 CTAB 原子映射号只作标签。来源损坏时退回原记录重建，不能通过删除部分字段或按元素猜测修补。声明内部一致仍需与真实父文件对照。
+
 ```json mcp=structure_conformer_search case=selected_conformer
 {"server":"structure","tool":"structure_conformer_search","arguments":{"input_path":"/project/ensemble.sdf","frame":1,"num_conformers":2,"output_path":"/project/conformer.sdf"}}
 ```
@@ -322,6 +346,15 @@ XYZ 或 ExtXYZ 转 VASP 按元素首次出现的顺序稳定分组。保存 `ato
 ```
 
 单个三维配体可显式给 `coordination.donor_idx0`，也可沿用 SD 声明。金属位置可给 Å 三元组或明确请求供体几何中心。检查新金属的 `metal_index`、所有供体指向金属的 DATIVE 键和配位距离。输出为未优化 V3000 结构，不能由配体多重度推断金属自旋。
+保留结构继续优化。`coordination_energy.status=not_evaluated` 且 `value=null`，配位能需要计算口径一致的配合物、配体和金属参照能量。
+
+另一种闭环示例将两份 `[NH-]CCBr` 组装成含两个 NH 的中性环并保留两个 Br⁻。使用独立空目录，按文件列表位置区分内容相同的原料。总电荷 −2，选取中性产物时重新核对其电子态。该模板只验证图配平，不预测反应路径。
+
+```json mcp=structure_build_reaction_complex case=two_nh
+{"server":"structure","tool":"structure_build_reaction_complex","arguments":{"fragment_paths":["/project/precursor.sdf","/project/precursor.sdf"],"assembly":{"reaction_smarts":"[NH-:1][C:2][C:3][Br:4].[NH-:5][C:6][C:7][Br:8]>>[NH+0:1]1[C:2][C:3][NH+0:5][C:6][C:7]1.[Br-:4].[Br-:8]","max_matches":64},"output_path":"/project/rings.sdf"}}
+```
+
+下面的单分子成环示例改用 `[O-]CCBr`。
 
 ```json mcp=structure_build_reaction_complex case=close_ring
 {"server":"structure","tool":"structure_build_reaction_complex","arguments":{"fragment_paths":["/project/precursor.sdf"],"assembly":{"reaction_smarts":"[O-:1]-[C:2]-[C:3]-[Br:4]>>[O+0:1]1-[C:2]-[C:3]-1.[Br-:4]","max_matches":64},"output_path":"/project/rings.sdf"}}
@@ -355,4 +388,4 @@ XYZ 或 ExtXYZ 转 VASP 按元素首次出现的顺序稳定分组。保存 `ato
 
 `best.site_rows` 只在筛出的表层子集内编号。将 `site_source_indices` 用于原底物，输出 POSCAR 中按 `site_output_indices` 查候选位点，按 `fragment_anchor_indices` 查对应分子锚点。存在横向扰动时，还需实测锚点到位点的偏移。
 
-在 `structure_adsorption_batch_preflight` 中复核拟合前后的重复候选时，只传一个模板，明确给出 `adsorption.symprec_A`。每条 `fit_recheck` 记录需有唯一 `candidate_id`，`rigid_A` 和 `fitted_A` 均为按同一 `adsorbate_indices` 顺序排列的笛卡尔坐标（Å）。未显式指定时先查模板预检返回的行序。保留 `retain_split_groups` 中拟合后分开的构型。匹配区分同元素上不同的 Direct 标记，几何分组不证明旋转后的约束子空间等价、吸附物手性相同或能量可复用。
+在 `structure_adsorption_batch_preflight` 中复核拟合前后的重复候选时，只传一个模板，明确给出 `adsorption.symprec_A`。每条 `fit_recheck` 记录需有唯一 `candidate_id`（非空且无首尾空白的字符串或非负整数），`rigid_A` 和 `fitted_A` 都用数值三元组表示笛卡尔坐标（Å），按同一 `adsorbate_indices` 顺序排列。未显式指定时先查模板预检返回的行序。保留 `retain_split_groups` 中拟合后分开的构型。匹配区分同元素上不同的 Direct 标记，几何分组不证明旋转后的约束子空间等价、吸附物手性相同或能量可复用。

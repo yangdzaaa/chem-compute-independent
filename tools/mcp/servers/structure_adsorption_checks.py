@@ -41,6 +41,74 @@ from servers.structure_selective import (
 )
 
 
+def _validate_contacts(policy: JsonDict, slab: set[int]) -> None:
+    count = policy.get("molecule_count", 1)
+    if type(count) is not int or not 1 <= count <= len(policy["adsorbate_indices"]):
+        raise ValueError("inconsistent_molecule_count")
+    pairs = policy.get("required_contacts", [])
+    if not isinstance(pairs, list):
+        raise ValueError("invalid_required_contacts")
+    seen = set()
+    for pair in pairs:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(i) is not int for i in pair)
+            or pair[0] not in policy["adsorbate_indices"]
+            or pair[1] not in slab
+            or tuple(pair) in seen
+        ):
+            raise ValueError("invalid_required_contacts")
+        seen.add(tuple(pair))
+    n = len(slab) + len(policy["adsorbate_indices"])
+    for name in ("ranges", "pair_ranges"):
+        for key, bounds in policy.get(name, {}).items():
+            if (
+                not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2
+                or any(type(v) not in (float, int) or not math.isfinite(v) for v in bounds)
+                or not 0 <= bounds[0] < bounds[1]
+            ):
+                raise ValueError("invalid_normalized_pair_range")
+            if name == "pair_ranges":
+                match = re.fullmatch(r"(0|[1-9][0-9]*)-([1-9][0-9]*)", key)
+                if not match or not int(match[1]) < int(match[2]) < n:
+                    raise ValueError("pair_ranges_require_sorted_zero_based_indices")
+
+
+def _contact_evidence(detail: JsonDict, policy: JsonDict) -> None:
+    """Compare to the declared pose separately from any reference-derived edges."""
+    required = policy.get("required_contacts", [])
+    if required:
+        # compare_reference also tracks the reference's observed contacts. An
+        # accidental contact already in that geometry is still unexpected.
+        detail["unexpected_contacts"] = [
+            pair for pair in detail["contacts"] if pair not in required
+        ]
+        detail["unresolved_contacts"] = [
+            pair
+            for pair in required
+            if pair not in detail["contacts"] and pair not in detail["lost_contacts"]
+        ]
+        detail["declared_contacts"] = required
+    if policy.get("molecule_count", 1) > 1 and "fragments" not in policy:
+        # A count gives a density but does not define independent binding groups.
+        detail["fragment_partition_missing"] = True
+        detail["fragment_contacts"] = []
+        return
+    for fragment in detail["fragment_contacts"]:
+        edges = [pair for pair in detail["contacts"] if pair[0] in fragment["indices"]]
+        fragment["anchors"] = sorted({i for i, _ in edges})
+        fragment["denticity"] = (
+            None if fragment["coordination"] is None else len(fragment["anchors"])
+        )
+    detail["uncontacted_fragments"] = [
+        fragment["indices"]
+        for fragment in detail["fragment_contacts"]
+        if fragment["coordination"] == 0
+    ]
+
+
 def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     structure_path = Path(str(arguments["structure_path"])).resolve()
     source = None
@@ -282,19 +350,36 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
 
         try:
             atoms = read(StringIO(geometry.decode()), format="vasp")
+            if isinstance(atoms, list):
+                raise ValueError("single_adsorption_geometry_required")
+            # Match the same continuous image as the height and distance checks.
+            # Use positions directly: displaying another image is not an ionic move.
+            atoms.positions[:] = measured["cartesian"]
             policy = {**arguments["adsorption"], "adsorbate_indices": adsorbate_indices}
+            _validate_contacts(policy, slab_set)
             if reference_bytes is not None:
                 from chem_compute_ml.adsorption import compare_reference
 
                 reference = arguments["reference"]
-                comparison = compare_reference(
-                    read(StringIO(reference_bytes.decode()), format="vasp"), atoms, policy, reference
+                initial_atoms = read(StringIO(reference_bytes.decode()), format="vasp")
+                if isinstance(initial_atoms, list):
+                    raise ValueError("single_adsorption_reference_required")
+                initial_frame, _ = adsorption_measurement_frame(
+                    {
+                        "lattice": initial_atoms.cell.tolist(),
+                        "cartesian": initial_atoms.positions.tolist(),
+                    }
                 )
+                initial_atoms.positions[:] = initial_frame["cartesian"]
+                comparison = compare_reference(initial_atoms, atoms, policy, reference)
                 result["reference_comparison"] = comparison
                 detail = comparison["final"]
+                _contact_evidence(detail, policy)
                 if comparison["reference_kind"] == "full":
+                    _contact_evidence(comparison["initial"], policy)
                     endpoint = classify_endpoint(comparison, reference_bytes, geometry, structure)
                     result["endpoint_identity"] = endpoint
+                    comparison["retain_original_label"] = endpoint["retain_original_label"]
                     problems.extend(endpoint["geometry_blockers"])
                     if endpoint["retain_original_label"] is not True:
                         result["review_reasons"].append("adsorption_state_not_confirmed")
@@ -313,6 +398,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     result["review_reasons"].append("reference_identity_review")
             else:
                 detail = describe(atoms, policy)
+                _contact_evidence(detail, policy)
             result["adsorption"] = detail
             declared = arguments.get("_mapped_adsorbate", {}).get("declared_bond_pairs")
             if declared is not None:
@@ -346,15 +432,34 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
             ):
                 if arguments.get("min_lateral_image_distance") is not None:
                     problems.append("adsorbate_periodic_image_too_close")
-                    result["status"]="invalid"
+                    result["status"] = "invalid"
                 else:
-                    result["review_reasons"].append("review_fragment_image_against_project_clearance")
-            for key in ("lost_contacts", "unexpected_contacts", "short", "unknown_pairs"):
-                if detail[key]:
+                    result["review_reasons"].append(
+                        "review_fragment_image_against_project_clearance"
+                    )
+            for key in (
+                "lost_contacts",
+                "unexpected_contacts",
+                "short",
+                "unknown_pairs",
+                "uncontacted_fragments",
+                "fragment_partition_missing",
+            ):
+                if detail.get(key):
                     result["review_reasons"].append("adsorption_" + key)
             if result["review_reasons"] and result["status"] == "ok":
                 result["status"] = "review"
-        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError, RuntimeError, AttributeError) as exc:
+        except (
+            ValueError,
+            IndexError,
+            KeyError,
+            TypeError,
+            ZeroDivisionError,
+            OSError,
+            RuntimeError,
+            AttributeError,
+            OverflowError,
+        ) as exc:
             result["problems"].append("adsorption_metrics_invalid:" + str(exc))
             result["status"] = "invalid"
     elif "reference" in arguments:
@@ -414,30 +519,56 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _task_key(value: object) -> str:
+    if type(value) is int and value >= 0:
+        return str(value)
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("invalid_review_task_id")
+    return value
+
+
 def _review_children(review: JsonDict) -> JsonDict:
-    parents = {row["task_id"]:row for row in review["parents"]}
-    if len(parents)!=len(review["parents"]):
+    """Classify child checks only. Raw distances are not an identity decision."""
+    parents = {_task_key(row["task_id"]): row for row in review["parents"]}
+    if len(parents) != len(review["parents"]):
         raise ValueError("duplicate_parent")
-    ready, hold, seen = [], [], set(parents)
+    ready, hold = [], []
+    # Reserve all referenced parent IDs, even when their evidence is missing.
+    seen = set(parents) | {_task_key(child["parent_task_id"]) for child in review["cases"]}
     for child in review["cases"]:
-        key = child["task_id"]
-        if not key or key in seen:
+        key = _task_key(child["task_id"])
+        if key in seen:
             raise ValueError("duplicate_or_parent_child_id")
         seen.add(key)
-        parent = parents.get(child["parent_task_id"], {})
-        reason = (parent.get("identity_review") or child.get("parent_identity_review")
-                  or parent.get("reconstruction"))
-        if parent.get("identity_valid") is False:
+        parent = parents.get(_task_key(child["parent_task_id"]), {})
+        reason = parent.get("identity_review") or child.get("parent_identity_review")
+        species = parent.get("original_species_status")
+        if parent.get("identity_valid") is False or species == "changed":
             reason = "parent_identity_changed"
-        if not reason and not (parent.get("identity_valid") is True or parent.get("donor_radius_ratios")):
-            reason = "parent_identity_unconfirmed"
+        elif parent.get("reconstruction"):
+            reason = reason or "parent_reconstruction_review"
+        elif parent.get("retain_original_label", True) is not True:
+            reason = reason or "parent_label_unconfirmed"
+        elif parent.get("identity_valid") is not True or (
+            "original_species_status" in parent and species != "declared_checks_passed"
+        ):
+            reason = reason or "parent_identity_unconfirmed"
         if parent.get("numerically_accepted") is not True or reason:
-            hold.append({"task_id":key,"parent_task_id":child["parent_task_id"],
-                         "reason":reason or "parent_acceptance_unconfirmed"})
+            hold.append(
+                {
+                    "task_id": child["task_id"],
+                    "parent_task_id": child["parent_task_id"],
+                    "reason": reason or "parent_acceptance_unconfirmed",
+                }
+            )
         else:
-            ready.append(key)
-    return {"eligible_for_child_checks":ready, "review_children":hold,
-            "parent_count":len(parents),"can_promote_to_success":False}
+            ready.append(child["task_id"])
+    return {
+        "eligible_for_child_checks": ready,
+        "review_children": hold,
+        "parent_count": len(parents),
+        "can_promote_to_success": False,
+    }
 
 
 def _checked_batch_frame(row: JsonDict):
@@ -526,7 +657,7 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
     if "parent_review" in arguments:
         try:
             extra["parent_review"] = _review_children(arguments["parent_review"])
-        except (KeyError, ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
             return {"status":"invalid","problems":[str(exc)]}
         if not arguments["structure_paths"]:
             return {"status":"review" if extra["parent_review"]["review_children"] else "ok", **extra}
@@ -560,13 +691,35 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
                 or results[0]["status"] == "invalid"
             ):
                 raise ValueError("fit_recheck_requires_one_parsed_adsorption_template")
+            ids = [sample.get("candidate_id") for sample in arguments["fit_recheck"]]
+            if any(
+                not (
+                    (type(key) is int and key >= 0)
+                    or (isinstance(key, str) and key and key.strip() == key)
+                )
+                for key in ids
+            ) or len(set(map(str, ids))) != len(ids):
+                raise ValueError("fit_recheck_requires_unique_candidates")
+            if "symprec_A" not in policy:
+                raise ValueError("fit_recheck_requires_symprec_A")
+            # np.asarray(dtype=float) accepts boolean flags and numeric strings.
+            # They must not turn into coordinates and change the duplicate groups.
+            for sample in arguments["fit_recheck"]:
+                for name in ("rigid_A", "fitted_A"):
+                    coords = sample.get(name)
+                    if not isinstance(coords, list) or any(
+                        not isinstance(row, list)
+                        or any(type(x) not in (int, float) for x in row)
+                        for row in coords
+                    ):
+                        raise ValueError("fit_coordinates_must_match_ordered_adsorbate_indices")
             extra["fit_recheck"] = fit_recheck(
                 _checked_batch_frame(results[0])[0],
                 {**policy, "adsorbate_indices": results[0]["adsorbate_indices"]},
                 arguments["fit_recheck"],
             )
             extra["fit_recheck"]["adsorbate_indices"] = results[0]["adsorbate_indices"]
-        except (ValueError, KeyError, TypeError, OSError, IndexError, RuntimeError) as exc:
+        except (ValueError, KeyError, TypeError, OSError, IndexError, RuntimeError, OverflowError) as exc:
             extra["problems"] = [str(exc)]
     if "symprec_A" in policy and not extra.get("problems"):
         extra["equivalence"] = _batch_equivalence(results, policy)
@@ -578,6 +731,7 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             if extra.get("problems") or any(result["status"] == "invalid" for result in results)
             else "review"
             if any(result["status"] == "review" for result in results)
+            or extra.get("parent_review", {}).get("review_children")
             else "ok"
         ),
         "count": len(results),

@@ -217,6 +217,12 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
             text, report = assemble_sd_records(
                 [p.read_bytes() for p in fragments], arguments["assembly"]
             )
+            if "coordination" in arguments["assembly"]:
+                report["coordination_energy"] = {
+                    "status": "not_evaluated",
+                    "value": None,
+                    "reason": "requires_consistent_complex_ligand_and_metal_reference_energies",
+                }
             publish_new_bytes(output, text.encode())
         except (
             ImportError,
@@ -746,7 +752,10 @@ try:
             "identity_record": {
                 "record_version": "chem.structure.connectivity_identity.v1",
                 "scope": "declared_molecular_graph" if declared is not None else "all_input_atoms_distance_derived_connectivity_only",
-                **{key:structure_info[key] for key in ("source_sha256","frame_index","frame_count","sd_source","sd_frame","sd_origin_check","canonical_smiles","coordinate_dimension","donor_idx0") if key in structure_info},
+                **{key:structure_info[key] for key in (
+                    "source_sha256","frame_index","frame_count","sd_source","sd_frame","sd_origin_check",
+                    "canonical_smiles","coordinate_dimension","donor_idx0","declared_parent","sd_spin"
+                ) if key in structure_info},
                 "structure_kind": (
                     "unclassified_periodic_cell"
                     if structure_info["periodic"]

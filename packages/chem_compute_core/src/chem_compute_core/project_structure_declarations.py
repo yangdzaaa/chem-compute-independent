@@ -38,17 +38,23 @@ XYZ_UNIT_KEYS = frozenset({
     "distance_unit",
     "distance_units",
 })
+SD_CHARGE_FIELDS = ("charge", "formal_charge", "total_charge", "net_charge")
+SD_PARENT_FIELDS = (
+    "output_to_source",
+    "source_frame",
+    "source_sha256",
+    "source_component_index",
+    "source_records",
+)
 _SD_FIELDS = {
     **_STATE,
     **{
         k: k
         for k in (
+            *SD_CHARGE_FIELDS,
+            "spin",
             "donor_idx0",
-            "output_to_source",
-            "source_frame",
-            "source_sha256",
-            "source_component_index",
-            "source_records",
+            *SD_PARENT_FIELDS,
         )
     },
 }
@@ -113,6 +119,10 @@ def check_sd_fields(block: bytes, mol: Mol) -> None:
         _check_units(key, value)
         if key != name:
             mol.SetProp(key, value)
+            # The original bytes remain in the bound SD record. Keep only one
+            # spelling on the working graph so exporters that copy *_idx0 tags
+            # cannot emit the same atom list twice.
+            mol.ClearProp(name)
 
 
 def _field_end(line: str, start: int, *, key: bool) -> int:
@@ -174,16 +184,34 @@ def xyz_boolean(token: str, *, field: str) -> bool:
     raise ValueError(f"invalid_extxyz_{field}")
 
 
-def xyz_header(line: str) -> dict[str, Any]:
-    """Keep ASE type inference. Split before it can overwrite a previous declaration."""
+def _integer_state(name: str, token: str) -> int:
+    """Reject fractional declarations before float rounding or underflow."""
     from decimal import Decimal, InvalidOperation
 
+    value = _unquote(token.removesuffix(","))
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid_declared_{name}") from exc
+    if (
+        "_" in value
+        or not number.is_finite()
+        or number != number.to_integral_value()
+        or number.copy_abs() > 2**53
+    ):
+        raise ValueError(f"invalid_declared_{name}")
+    return int(number)
+
+
+def xyz_header(line: str) -> dict[str, Any]:
+    """Keep ASE type inference. Split before it can overwrite a previous declaration."""
     from ase.io.extxyz import key_val_str_to_dict
 
     parse: Callable[[str], dict[str, Any]] = key_val_str_to_dict
     if "=" not in line:
         return {"comment": line} if line else {}
     header: dict[str, Any] = {}
+    sd_annotations: dict[str, str] = {}
     declared: set[str] = set()
     duplicate: str | None = None
     for raw, value in _fields(line.strip()):
@@ -202,19 +230,10 @@ def xyz_header(line: str) -> dict[str, Any]:
         if not key:
             continue
         if canonical in {"charge", "multiplicity"}:
-            # Avoid float rounding turning fractional state declarations into integers.
-            try:
-                number = Decimal(_unquote(value.removesuffix(",")))
-            except InvalidOperation as exc:
-                raise ValueError(f"invalid_declared_{canonical}") from exc
-            if (
-                not number.is_finite()
-                or number != number.to_integral_value()
-                or number.copy_abs() > 2**53
-            ):
-                raise ValueError(f"invalid_declared_{canonical}")
-            header[canonical] = int(number)
+            header[canonical] = _integer_state(canonical, value)
             continue
+        if lower in SD_CHARGE_FIELDS or lower == "spin":
+            sd_annotations[canonical] = value
         if canonical == "pbc":
             flags = [
                 xyz_boolean(flag, field="pbc") for flag in _unquote(value).replace(",", " ").split()
@@ -231,6 +250,14 @@ def xyz_header(line: str) -> dict[str, Any]:
         header[canonical] = entry[canonical]
     if duplicate and "Properties" in header:
         raise ValueError(f"duplicate_extxyz_key:{duplicate}")
+    if "cc_sd_record" in header:
+        # Only a bound SD carrier assigns graph semantics to these extra fields.
+        for name, token in sd_annotations.items():
+            header[name] = (
+                _unquote(token.removesuffix(","))
+                if name == "spin"
+                else _integer_state("charge", token)
+            )
     if "coordinates" in header and str(header["coordinates"]).strip().casefold() not in XYZ_CARTESIAN:
         raise ValueError("cartesian_xyz_required")
     for name in XYZ_UNIT_KEYS.intersection(header):
