@@ -19,6 +19,17 @@ SCOPE = "background_monitor"
 REGISTRY_SCOPE = "background_monitor_registry"
 
 
+def authority_backend() -> str:
+    """Expose the selected store type without disclosing any connection details."""
+    return "postgresql" if (os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN") or "").strip() else "sqlite"
+
+
+def lookup_hint(reason: str) -> dict[str, str]:
+    if reason != "monitor_not_found":
+        return {}
+    return {"monitor_authority": authority_backend(), "next_action": "check_project_evidence_and_authority"}
+
+
 def database_unavailable(error: DurableStateIntegrityError) -> bool:
     if not os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"):
         return False
@@ -70,7 +81,7 @@ def prefix(directory: Path) -> str:
 
 def available(directory: Path) -> bool:
     return (
-        bool(os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"))
+        authority_backend() == "postgresql"
         or (directory.parent.parent / TASK_DIRECTORY / "authority.sqlite3").is_file()
     )
 

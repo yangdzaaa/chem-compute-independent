@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
+import monitor_storage
 from chem_compute_core.execution_mode import (
     active_execution_mode,
     configured_execution_mode,
@@ -585,10 +586,14 @@ def _monitor(args):
     if args.get("remote_root") and args["remote_root"] != settings.get("remote_root"):
         raise ValueError("monitor_root_mismatch")
     ref = state["latest_snapshot_ref"]
+    if not ref:
+        raise ValueError("monitor_snapshot_missing")
     receipt = background_monitor_control(
         dict(selector, action="snapshot", snapshot_ref=ref), read_only=True
     )
     snapshot = receipt["snapshot"]
+    if state["monitor"].get("last_snapshot_sha256") not in (None, receipt.get("snapshot_sha256")):
+        raise ValueError("monitor_snapshot_changed_during_read")
     if snapshot.get("target") != settings["target"]:
         raise ValueError("monitor_snapshot_target_mismatch")
     lookup = (snapshot.get("jobs") or {}).get("lookup_by_job", {})
@@ -718,6 +723,8 @@ def _include_monitor_health(args, target, rows, *, include_evidence=False):
 
 
 def _load_recent_monitor(state, target, project, monitor_id, window):
+    if not state.get("latest_snapshot_ref"):
+        return
     try:
         receipt = background_monitor_control(
             dict(
@@ -732,6 +739,7 @@ def _load_recent_monitor(state, target, project, monitor_id, window):
         age = _age(snapshot.get("observed_at"))
         if (
             snapshot.get("target") != target
+            or state["monitor"].get("last_snapshot_sha256") not in (None, receipt.get("snapshot_sha256"))
             or age is None
             or type(window) is not int
             or not 0 <= age <= window
@@ -2250,4 +2258,5 @@ def project_status_overview(args):
             pending_reasons=dict(pending_reasons),
         )
     except (KeyError, ValueError, TypeError, OSError) as exc:
-        return dict(base, status="blocked", blockers=[str(exc)[:200]], execution_performed=False)
+        return dict(base, status="blocked", blockers=[str(exc)[:200]], execution_performed=False,
+                    **monitor_storage.lookup_hint(str(exc)))

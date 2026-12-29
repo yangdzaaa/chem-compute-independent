@@ -31,6 +31,7 @@ from project_monitor_store import (
     _file_lock,
     _load_events,
     _load_wakeup_receipts,
+    _observation_changed,
     _read_state,
     _reload_monitor_settings,
     _stored_json,
@@ -110,6 +111,9 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         revision = int(state.get("settings_revision") or 0) + 1
         _atomic_json(directory / "settings.json", {
             "revision": revision, "settings": settings, "updated_at": _utc_now(),
+            "observation_revision": (
+                revision if _observation_changed(state["settings"], settings) else state.get("observation_revision", 0)
+            ),
         })
         _reload_monitor_settings(directory, state)
         state["updated_at"] = _utc_now()
@@ -237,12 +241,14 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             evidence = {"status": "overdue" if age > window else "recent" if age >= 0 else "unknown",
                         "age_seconds": age, "expected_within_seconds": window,
                         "heartbeat_at": heartbeat["heartbeat_at"], "pid": heartbeat["pid"]}
+        latest = "chem-monitor://" + monitor_id + "/latest" if state.get("last_snapshot_sha256") else None
         if read_only:
             return {
                 "status": "ok",
                 "monitor": state,
+                "monitor_authority": monitor_storage.authority_backend(),
                 "worker_heartbeat": evidence,
-                "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",
+                "latest_snapshot_ref": latest,
                 "can_promote_to_success": False,
             }
         history = _load_events(directory, limit=None)
@@ -255,10 +261,11 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         return {
             "status": "ok",
             "monitor": state,
+            "monitor_authority": monitor_storage.authority_backend(),
             "worker_heartbeat": evidence,
             "recent_events": history[-10:],
             "recent_wakeups": _load_wakeup_receipts(directory)[-10:],
-            "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",
+            "latest_snapshot_ref": latest,
             "can_promote_to_success": False,
         }
     if action == "events":
@@ -279,6 +286,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             reference_value = snapshot_ref[len(prefix):]
             if reference_value == "latest":
                 expected_hash = str(state.get("last_snapshot_sha256") or "")
+                if not expected_hash:
+                    raise ValueError("monitor_snapshot_missing")
                 snapshot_path = directory / "latest_snapshot.json"
             elif re.fullmatch(r"[0-9a-f]{64}", reference_value):
                 expected_hash = reference_value
@@ -386,7 +395,8 @@ def _guarded(arguments: JsonDict) -> JsonDict:
     try:
         return background_monitor_control(arguments)
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
-        return {"status": "blocked", "blockers": [str(exc)], "can_promote_to_success": False}
+        return {"status": "blocked", "blockers": [str(exc)], "can_promote_to_success": False,
+                **monitor_storage.lookup_hint(str(exc))}
     except Exception as exc:
         return {
             "status": "failed",

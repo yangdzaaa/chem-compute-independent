@@ -65,6 +65,12 @@ def test_stdio_recovers_expired_monitor_and_acknowledges_once(tmp_path, monkeypa
         result = call_mcp_tool(process, tool, args, 2)
         assert result["status"] == "updated", result
         assert background._read_state(directory)["settings"]["poll_seconds"] == 45
+        check = skill_example("chem-real-compute-orchestration", tool, case="inspect_interruption")
+        check.update(project_root=str(project), monitor_id="absent")
+        missing = call_mcp_tool(process, tool, check, 3)
+        assert missing["blockers"] == ["monitor_not_found"]
+        assert missing["monitor_authority"] == ("postgresql" if postgres else "sqlite")
+        assert missing["next_action"] == "check_project_evidence_and_authority"
     base = {"project_root": str(project), "monitor_id": state["monitor_id"]}
     with (start_mcp_server("compute", env_overrides=env) as process,
           start_mcp_server("compute", env_overrides=env) as peer):
@@ -618,6 +624,108 @@ def test_update_reconciles_job_membership_in_place_and_keeps_binding(monitor_con
     ]
     assert updated["terminal_jobs"] == {"41544": "COMPLETED"}
     assert [path.name for path in evidence.joinpath("background-monitors").iterdir() if path.is_dir()] == [started["monitor_id"]]
+
+
+def test_directory_rebind_invalidates_current_evidence_but_not_event_history(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker", lambda _: 99999)
+    request = start_arguments(project, wake_on=[], job_ids=["41544", "41545"])
+    started = background.background_monitor_control(request)
+    selector = {"project_root": str(project), "monitor_id": started["monitor_id"]}
+    directory = evidence / "background-monitors" / started["monitor_id"]
+    state = background._read_state(directory)
+    observed = snapshot(job_state="COMPLETED")
+    background.monitor_tick(directory, state, lambda _: observed)
+    assert state["terminal_jobs"] == {"41544": "COMPLETED"}
+    state.update(scientific_convergence={"41544": {"met": True}},
+                 first_scf_observations={"41544": 3}, job_miss_counts={"41544": 1})
+    background._atomic_json(directory / "state.json", state)
+    control = background.background_monitor_control
+    control(dict(selector, action="update", poll_seconds=20))
+    before = control(dict(selector, action="status"), read_only=True)
+    assert before["monitor"]["last_summary"]
+    latest = dict(selector, action="snapshot", snapshot_ref=before["latest_snapshot_ref"])
+    assert control(latest, read_only=True)["snapshot"] == observed
+    event_id = background._load_events(directory, limit=None)[0]["event_id"]
+    control(dict(selector, action="update", workdirs=[request["workdirs"][0] + "-other"]))
+    current = control(dict(selector, action="status"), read_only=True)
+    for field in ("last_summary", "last_valid_sampled_at", "last_status_sampled_at", "last_snapshot_sha256",
+                  "terminal_jobs", "scientific_convergence", "first_scf_observations", "job_miss_counts"):
+        assert not current["monitor"].get(field), field
+    assert current["latest_snapshot_ref"] is None
+    with pytest.raises(ValueError, match="monitor_snapshot_missing"):
+        control(latest, read_only=True)
+    event = control(dict(selector, action="snapshot", event_id=event_id), read_only=True)
+    assert event["snapshot"] == observed
+    assert current["monitor"]["deadline"] == before["monitor"]["deadline"]
+    assert current["monitor"]["sampled_count"] == 1
+
+
+def test_poll_cannot_cross_two_membership_changes(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker", lambda _: 99999)
+    request = start_arguments(project, wake_on=[])
+    started = background.background_monitor_control(request)
+    directory = evidence / "background-monitors" / started["monitor_id"]
+    state = background._read_state(directory)
+
+    def during_read(_args):
+        for jobs in (["41545"], request["job_ids"]):
+            background.background_monitor_control(dict(
+                project_root=str(project), monitor_id=started["monitor_id"], action="update", job_ids=jobs,
+            ))
+        return snapshot(job_state="COMPLETED")
+
+    background.monitor_tick(directory, state, during_read)
+    assert not state.get("last_snapshot_sha256") and not state.get("terminal_jobs")
+    assert state["poll_count"] == 0
+    background.monitor_tick(directory, state, lambda _: snapshot())
+    assert state["last_summary"]["job_states"] == {"41544": "RUNNING"}
+    assert state["poll_count"] == 1
+
+
+def test_submission_monitor_never_adopts_a_different_task_binding(monitor_context, monkeypatch):
+    import project_monitor_registration as registration
+
+    project, _ = monitor_context
+    monkeypatch.setattr(registration, "_spawn_worker", lambda _: 99999)
+    monkeypatch.setattr("project_monitor_config._codex_cli_path", lambda: "/usr/bin/codex")
+    args = start_arguments(project, _submission_followup=True, codex_thread_id="thread.test",
+                           task_ref="task:first")
+    first = registration._start(args)
+    assert registration._start(args)["registration_reused"] is True
+    for changes in (dict(task_ref="task:other"), dict(remote_root="/home"), dict(task_ref="")):
+        reply = registration._start(dict(args, **changes))
+        assert reply["monitor_id"] == first["monitor_id"]
+        assert reply["reason"] == "monitor_registration_binding_changed"
+        assert not reply["registration_reused"]
+
+
+@pytest.mark.parametrize("field", ["remote_workdir", "target", "calculation_id", "engine", "remote_root"])
+def test_recover_compares_each_job_to_its_own_task_record(monkeypatch, field):
+    from project_monitor_registration import _recovery_binding_error
+
+    from chem_compute_ops import project_task_store
+
+    bound = {
+        name: dict(task_id=name, calculation_id=name, job_ids=[job],
+                   context=dict(target="target", remote_root="/data", remote_workdir="/data/" + name, engine="vasp"))
+        for name, job in (("a", "1"), ("b", "2"))
+    }
+    current = {k: dict(v, context=dict(v["context"])) for k, v in bound.items()}
+    monkeypatch.setattr(project_task_store, "read_task_record", lambda ref, _: bound[ref])
+    monkeypatch.setattr(project_task_store, "latest_task", lambda args: current[args["task_id"]])
+    state = dict(project_root="/project", settings=dict(
+        submission_followup=True, target="target", job_ids=["1", "2"], task_refs=["a", "b"],
+    ))
+    assert _recovery_binding_error(state) is None
+    if field == "remote_workdir":
+        current["a"]["context"][field], current["b"]["context"][field] = "/data/b", "/data/a"
+    elif field == "calculation_id":
+        current["a"][field] = "replacement"
+    else:
+        bound["a"]["context"][field] = "other"
+    assert _recovery_binding_error(state) == "monitor_task_identity_mismatch"
 
 
 def test_mode_update_does_not_extend_deadline(monitor_context, monkeypatch):

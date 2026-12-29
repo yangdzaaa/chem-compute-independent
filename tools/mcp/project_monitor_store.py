@@ -111,6 +111,42 @@ def _read_state(directory: Path) -> JsonDict:
     return state
 
 
+def _observation_changed(old: JsonDict, new: JsonDict) -> bool:
+    return any(old.get(key) != new.get(key) for key in (
+        "target", "monitor_kind", "remote_root", "queue_workdir_prefix", "workdirs", "job_ids", "scientific_profile",
+    ))
+
+
+def _reset_observation(state: JsonDict, new: JsonDict, *, missed_change: bool) -> None:
+    """Keep history and delivery receipts, never publish them as the new selection."""
+    old = state["settings"]
+    # Adding jobs/directories can retain scheduler facts for existing jobs.
+    # A replaced directory or skipped binding change breaks that continuity.
+    continuous = (
+        not missed_change
+        and all(old.get(k) == new.get(k) for k in ("target", "monitor_kind", "remote_root", "queue_workdir_prefix"))
+        and set(old.get("workdirs") or ()).issubset(new.get("workdirs") or ())
+    )
+    requested = set(new["job_ids"])
+    retained = requested & set(old["job_ids"]) if continuous else set()
+    state["terminal_jobs"] = {
+        job: value for job, value in (state.get("terminal_jobs") or {}).items() if job in retained
+    }
+    if state.get("completion_reason") == "all_jobs_terminal" and not requested.issubset(state["terminal_jobs"]):
+        for field in ("completion_reason", "delivery_deadline", "delivery_finished_at", "task_complete"):
+            state.pop(field, None)
+        state["status"] = "monitoring"
+    for field in (
+        "scientific_monitoring", "trend_history", "trend_allocations", "first_scf_observations",
+        "scientific_convergence", "job_miss_counts", "last_summary", "last_snapshot_status",
+        "last_observed_at", "last_valid_sampled_at", "last_status_sampled_at",
+    ):
+        state.pop(field, None)
+    state.update(last_snapshot_sha256=None, last_sampled_at=None, consecutive_observation_failures=0)
+    if isinstance(state.get("notification_state"), dict):
+        state["notification_state"].pop("conditions", None)
+
+
 def _reload_monitor_settings(directory: Path, state: JsonDict) -> bool:
     """Read only the independent settings component, avoiding worker/update lost writes."""
     update = _stored_json(directory / "settings.json")
@@ -123,21 +159,13 @@ def _reload_monitor_settings(directory: Path, state: JsonDict) -> bool:
     if int(update["revision"]) <= int(state.get("settings_revision") or 0):
         return bool(update.get("stop_requested"))
     old, new = state["settings"], update["settings"]
-    requested = set(new["job_ids"])
-    if set(old["job_ids"]) != requested:
-        for field in ("terminal_jobs", "job_miss_counts", "first_scf_observations", "scientific_convergence"):
-            if field in state:
-                state[field] = {job: v for job, v in state[field].items() if job in requested}
-        if (state.get("completion_reason") == "all_jobs_terminal"
-                and not requested.issubset(state.get("terminal_jobs", {}))):
-            state.pop("completion_reason", None)
-            state.pop("delivery_deadline", None)
-            state.pop("delivery_finished_at", None)
-            state["status"] = "monitoring"
-    if any(old.get(k) != new.get(k) for k in ("scientific_profile", "workdirs", "job_ids")):
-        state.pop("scientific_monitoring", None)
-        state.pop("trend_history", None)
-        state.pop("trend_allocations", None)
+    previous = int(state.get("settings_revision") or 0)
+    changed = _observation_changed(old, new)
+    # Readers may skip several updates during a remote call, including A -> B -> A.
+    revision = int(update.get("observation_revision", update["revision"] if changed else 0))
+    if changed or revision > previous:
+        _reset_observation(state, new, missed_change=revision > previous + 1)
+        state["observation_revision"] = revision
     state.update(settings=new, settings_revision=update["revision"])
     state["notification_policy_version"] = POLICY_VERSION
     if isinstance(state.get("codex_wakeup"), dict):

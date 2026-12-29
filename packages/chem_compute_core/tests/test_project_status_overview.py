@@ -354,6 +354,19 @@ def test_monitor_overview_cannot_update_or_publish_stale_state(overview, monkeyp
     assert mod.project_status_overview(dict(args, project_root=str(tmp_path.parent)))[
         "blockers"
     ] == ["monitor_project_mismatch"]
+    # A second worker can commit a valid snapshot between the two reads.
+    # Binding that new sample to the first read's old membership is unsafe.
+    before = control.background_monitor_control
+
+    def concurrent_read(query, **kwargs):
+        result = before(query, **kwargs)
+        if query["action"] == "status":
+            result["monitor"]["last_snapshot_sha256"] = "a" * 64
+        return result
+
+    with monkeypatch.context() as local:
+        local.setattr(mod, "background_monitor_control", concurrent_read)
+        assert mod.project_status_overview(args)["blockers"] == ["monitor_snapshot_changed_during_read"]
     path.write_bytes(values._json_bytes(dict(snapshot, target="other")))
     assert mod.project_status_overview(args)["blockers"] == ["monitor_snapshot_hash_mismatch"]
 

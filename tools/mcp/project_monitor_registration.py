@@ -49,12 +49,16 @@ def _submission_elements(job_ids: list[str]) -> list[str]:
     return [job for job in job_ids if job not in parents]
 
 
+def _task_references(settings: JsonDict) -> list[str]:
+    return settings.get("task_refs") or ([settings["task_ref"]] if settings.get("task_ref") else [])
+
+
 def _recovery_binding_error(state: JsonDict) -> str | None:
     """Recheck the current task binding before resuming a submission monitor."""
     from chem_compute_ops.project_task_store import latest_task, read_task_record
 
     settings = state.get("settings") or {}
-    refs = settings.get("task_refs") or ([settings["task_ref"]] if settings.get("task_ref") else [])
+    refs = _task_references(settings)
     if not settings.get("submission_followup") or not refs:
         return None
     root = state.get("project_root")
@@ -71,7 +75,15 @@ def _recovery_binding_error(state: JsonDict) -> str | None:
         if not record or record.get("submission_uncertain"):
             return "monitor_task_identity_unavailable"
         context = record.get("context") or {}
+        original = bound.get("context") or {}
+        if not isinstance(context, dict) or not isinstance(original, dict):
+            return "monitor_task_identity_unavailable"
+        # Sets of job IDs and paths cannot detect two tasks exchanging directories.
+        # Compare each saved submission to its own latest record before taking the union.
         if (record.get("job_ids") != bound.get("job_ids") or context.get("target") != settings.get("target")
+                or any(bound.get(key) and bound[key] != record.get(key) for key in ("task_id", "calculation_id"))
+                or any(original.get(key) and original[key] != context.get(key)
+                       for key in ("target", "engine", "remote_root", "remote_workdir"))
                 or (settings.get("remote_root") and context.get("remote_root") != settings["remote_root"])):
             return "monitor_task_identity_mismatch"
         jobs.update(record.get("job_ids") or [])
@@ -120,7 +132,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
     for root in roots:
         candidates.update(root.iterdir())
         # All projects share one PostgreSQL registry. SQLite registries are local.
-        if root.parent != evidence_path and not os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"):
+        if root.parent != evidence_path and monitor_storage.authority_backend() == "sqlite":
             candidates.update(monitor_storage.registered_directories(root.parent))
     scanned = restarted = 0
     errors: list[str] = []
@@ -258,7 +270,11 @@ def _start(arguments: JsonDict) -> JsonDict:
                     raise
             else:
                 current = existing["settings"]
-                if (set(current.get("job_ids", ())) != set(settings["job_ids"])
+                if (existing.get("project_root") != project_root
+                        or set(current.get("job_ids", ())) != set(settings["job_ids"])
+                        or any(current.get(key) != settings.get(key)
+                               for key in ("target", "remote_root", "codex_thread_id"))
+                        or set(_task_references(current)) != set(_task_references(settings))
                         or current.get("monitor_kind", "vasp") != settings["monitor_kind"]
                         or set(current.get("workdirs", ())) != set(settings["workdirs"])):
                     return {
@@ -278,6 +294,7 @@ def _start(arguments: JsonDict) -> JsonDict:
                     }
                 return {
                     "status": "already_registered",
+                    "monitor_authority": monitor_storage.authority_backend(),
                     "monitor_id": monitor_id,
                     "monitor_status": existing.get("status"),
                     "monitor_dir": str(directory),
@@ -297,6 +314,7 @@ def _start(arguments: JsonDict) -> JsonDict:
     _append_registry_event(directory, action="registered", pid=child_pid)
     return {
         "status": "started",
+        "monitor_authority": monitor_storage.authority_backend(),
         "monitor_id": monitor_id,
         "pid": child_pid,
         "monitor_dir": str(directory),
@@ -407,6 +425,7 @@ def register_submission_monitor(arguments: JsonDict, result: JsonDict) -> JsonDi
     return {
         "status": "registered" if receipt.get("status") == "started" else receipt.get("status"),
         "monitor_id": receipt.get("monitor_id"),
+        "monitor_authority": receipt.get("monitor_authority"),
         "monitor_status": receipt.get("monitor_status", receipt.get("status")),
         "job_ids": job_ids,
         "thread_id": (receipt.get("codex_wakeup") or {}).get("thread_id")

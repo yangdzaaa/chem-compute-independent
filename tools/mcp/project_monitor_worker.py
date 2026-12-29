@@ -67,6 +67,7 @@ def monitor_tick(
         _finish_delivery_if_settled(directory, state, now=now)
         return state
     settings = state["settings"]
+    observation_revision = state.get("observation_revision")
     needs_delivery_window = settings.get("monitor_kind") == "slurm" or (
         settings.get("submission_followup") and settings.get("codex_thread_id")
     )
@@ -132,10 +133,7 @@ def monitor_tick(
     if (directory / "stop").exists() or (_stored_json(directory / "state.json") or {}).get("stop_requested"):
         state.update(status="stopped", stop_requested=True, updated_at=_utc_now())
         return state
-    if _reload_monitor_settings(directory, state) and any(
-        settings.get(key) != state["settings"].get(key)
-        for key in ("job_ids", "workdirs", "remote_root", "queue_workdir_prefix", "scientific_profile")
-    ):
+    if _reload_monitor_settings(directory, state) and observation_revision != state.get("observation_revision"):
         return state
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         _apply_scientific_profile(state, snapshot)

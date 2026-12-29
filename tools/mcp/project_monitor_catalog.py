@@ -32,6 +32,8 @@ def background_monitor_tools() -> list[ToolSpec]:
                 "to renew the same monitor. This does not extend job time or submit a job. "
                 "Chinese wake messages put readable progress and next steps first and tool references below. status "
                 "returns trend_sample_counts and latest_snapshot_ref for direct action=snapshot use. "
+                "The latest reference is null until a sample matches the current selection. "
+                "On monitor_not_found check the project, evidence root and monitor_authority against registration. "
                 "Event snapshot_refs are SHA-256 verified. "
                 "Use assess_events for read-only per-type rates from explicit event IDs, "
                 "no-alert windows and independent labels. It never sends notifications. "
