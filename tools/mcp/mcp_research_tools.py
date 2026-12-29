@@ -429,17 +429,11 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         limit = arguments.get("limit", 50)
         store = ResearchPlanStore(project_root)
         result = store.list_summaries(
-            status=status, limit=limit, objective_ref=arguments.get("objective_ref")
+            status=status, limit=limit, objective_ref=arguments.get("objective_ref"),
+            cursor=arguments.get("cursor"), include_details=True,
         )
         objective_ref = arguments.get("objective_ref")
-        if objective_ref:
-            objective = store.read_objective(objective_ref)
-            if objective is None:
-                raise ValueError("research_objective_missing")
-            result["objective"] = objective
-            objectives = [objective]
-        else:
-            objectives = store.list_objectives()
+        objectives = [result["objective"]] if objective_ref else store.list_objectives()
         result["objectives"] = [
             {
                 **objective_card(item),
@@ -452,18 +446,6 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
             for item in objectives
         ]
         if objective_ref:
-            # Never expand excluded statuses or unreadable records skipped by
-            # list_summaries. Match the selected page's order and scope.
-            linked = set(result["objective"]["plan_refs"])
-            details = []
-            for row in result["plans"]:
-                if row["plan_id"] not in linked:
-                    continue
-                record = store.read(row["plan_id"])
-                if record is None or record.get("objective_ref") != objective_ref:
-                    raise ValueError("research_plan_objective_mismatch")
-                details.append(record)
-            result["plan_details"] = details
             from chem_compute_ops.project_task_store import (
                 read_task_authority_scope,
                 task_recovery_card,

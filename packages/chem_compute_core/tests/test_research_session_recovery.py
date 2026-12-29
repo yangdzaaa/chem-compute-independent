@@ -233,7 +233,7 @@ def test_post_dispatch_objective_read_failure_keeps_receipt(entry, monkeypatch):
     assert "objective_context" not in result
 
 
-def test_details_match_visible_summaries_and_isolate_unrelated_damage(tmp_path):
+def test_details_match_visible_summaries_and_isolate_unrelated_damage(tmp_path, monkeypatch):
     server = load_chem_mcp_server()
     args = {"project_root": str(tmp_path), "research_question": "Check Gaussian input", "execute": False}
     for index in range(3):
@@ -241,8 +241,21 @@ def test_details_match_visible_summaries_and_isolate_unrelated_damage(tmp_path):
             **args, "available_resources": {"engine": "gaussian", "input_path": f"water{index}.gjf"},
         })
     query = {"project_root": str(tmp_path), "objective_ref": created["objective_ref"]}
+    reads = []
+    original_read = ResearchPlanStore.read
+
+    def counted_read(self, plan_id):
+        reads.append(plan_id)
+        return original_read(self, plan_id)
+
+    monkeypatch.setattr(ResearchPlanStore, "read", counted_read)
     page = server.chem_compute_research_list_plans({**query, "limit": 1})
     assert page["total"] == 3 and page["has_more"]
+    assert len(reads) == len(set(reads))
+    end = server.chem_compute_research_list_plans({**query, "cursor": page["next_cursor"]})
+    assert len(end["plans"]) == 2 and not end["has_more"]
+    assert [r["plan_id"] for r in end["plan_details"]] == [r["plan_id"] for r in end["plans"]]
+    assert page["plans"][0] not in end["plans"]
     assert [record["plan_id"] for record in page["plan_details"]] == [page["plans"][0]["plan_id"]]
     empty = server.chem_compute_research_list_plans({**query, "status": "waiting"})
     assert empty["plan_details"] == empty["plans"] == []
@@ -250,6 +263,8 @@ def test_details_match_visible_summaries_and_isolate_unrelated_damage(tmp_path):
     other = store.capture_objective("Separate question")
     store.path(other["objective_ref"]).write_text("corrupt")
     store.path(page["plans"][0]["plan_id"]).write_text("corrupt")
+    stale = server.chem_compute_research_list_plans({**query, "cursor": page["next_cursor"]})
+    assert stale["blockers"] == ["research_plan_cursor_stale"] and not stale["side_effects_executed"]
     result = server.chem_compute_research_list_plans(query)
     assert result["status"] == "ok" and result["skipped_records"] == 1
     assert len(result["plan_details"]) == len(result["plans"]) == 2

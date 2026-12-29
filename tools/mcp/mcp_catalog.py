@@ -1794,7 +1794,9 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "the existing resume token only for waiting plans, and fixed skip diagnostics for "
                 "corrupt records; never executes, resumes, polls, or changes a plan. "
                 "Use explicit project_root and objective_ref in a new session to read the canonical "
-                "goal, full plan details, branches, evidence gaps and associated tasks before observing jobs."
+                "goal, matching plan details, branches, evidence gaps and associated tasks before observing jobs. "
+                "Pass next_cursor as cursor with the same project and filters for the next page. "
+                "Restart discovery if the inventory changed."
             ),
             input_schema=object_schema(
                 {
@@ -1817,6 +1819,7 @@ def research_tools(_handlers) -> list[ToolSpec]:
                         ],
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "cursor": {"type": "string", "pattern": "^[1-9][0-9]{0,18}:[0-9a-f]{64}$"},
                 }
             ),
             handler=_handlers['chem_compute_research_list_plans'],
@@ -1948,7 +1951,8 @@ def research_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_research_continue",
             description=(
                 "Continue a previously waiting research plan from its project-local plan record. "
-                "The current monitor stage is invoked again; completed prerequisite stages are not "
+                "Set execute=false to inspect without advancing. Direct continuations default to advance. "
+                "When advancing, the current monitor stage is invoked again; completed prerequisite stages are not "
                 "repeated, and collection/analysis remain blocked until a terminal observation exists."
                 " Queued plans require execute=true to advance and rotate resume_token after "
                 "each bounded call; repeating the same token returns the saved outcome."

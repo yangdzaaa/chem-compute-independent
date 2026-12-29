@@ -189,6 +189,19 @@ After compact, read the objective details referenced in the recovery card before
 In a new session use explicit `project_root` then `objective_ref` with
 `chem_compute_research_list_plans`; this reads the goal, plans and linked task cards independently
 of the old Codex thread ID. List multiple objectives separately and choose the requested one.
+`plan_details` follows the visible page and status filter. `objective.plan_refs` retains history.
+For `has_more`, pass `next_cursor` as `cursor` with the same root, objective and status.
+On `research_plan_cursor_stale`, discard the partial list and restart discovery.
+
+```json mcp=chem_compute_research_list_plans case=bounded-discovery
+{"project_root":"/path/to/project","limit":10}
+```
+
+To inspect a waiting plan, pass its `plan_id`, `resume_token` and explicit `execute=false`
+to `chem_compute_research_continue`. Direct continuations default to advance. Queued
+continuations advance only with `execute=true`. On `research_plan_scope_revised`, read
+the current goal before replanning. On `research_objective_refresh_failed`, preserve
+the original receipt and token and reconcile before retrying.
 Read recovery never executes or submits. Observe existing jobs first; `submission_uncertain`
 requires `chem_compute_project_reconcile` before considering another submission. Reuse saved
 `plan_id`, `parent_plan_id`, `resume_token` and `chem_compute_research_continue` for existing
@@ -1511,6 +1524,11 @@ On `install_runtime_in_use`, leave the current session on its installed bytes an
 For a running session, call `chem_compute_list_servers` with `{"compact":true}` and pass its `server_version` to `tools/mcp/runtime_parity.py tools/mcp <registered launcher> --python <registered interpreter> --session-version <server_version>`. If it returns `session_version_differs`, let pending calls finish and connect again through the same registered launcher. Check the version on the new connection, then request complete definitions for the affected domains. On `retry_probe` repeat the check after activation or rollback finishes. On `fresh_launch_unverified` run the installation check before reconnecting. Reconcile an uncertain write with its task status before replaying it.
 
 Read `runtime_content_match` and `runtime_content_sha256` in the parity report when package handlers changed. If a launch fails before the probe, preserve the returned JSON fields and inspect `missing_dependency` with the interpreter recorded by the report. A missing `psycopg_pool` requires repairing that selected environment and repeating `verify`, while the release files remain usable for integrity inspection.
+
+The compact `chem_compute_list_servers` reply can include `session_binding`. It compares
+managed release paths only. For `different_release`, leave in-flight calls alone,
+reconnect with the registered launcher, compare `server_version` with a fresh probe
+and refresh only the required schemas. Reconcile uncertain writes before retrying.
 
 On `insufficient_storage`, free space on the affected volume and check the existing binding before retrying. On `publication_sync_failed`, verify the original registered path and check which release is visible before repeating a switch or rollback. For an unavailable interpreter or a reported core `dependency`, diagnose using the intended absolute virtual-environment entrypoint and verify again after restoring imports. Optional scientific libraries are checked through the tool that uses them.
 

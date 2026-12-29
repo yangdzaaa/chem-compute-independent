@@ -26,6 +26,26 @@ def _plan() -> dict[str, object]:
     }
 
 
+def test_cursor_reaches_old_plans_beyond_limit_and_rejects_changed_inventory(tmp_path):
+    store = ResearchPlanStore(tmp_path)
+    ids = [f"research-plan.{i:016x}" for i in range(103)]
+    for plan_id in ids:
+        store.write(dict(_plan(), plan_id=plan_id))
+    first = store.list_summaries(limit=100)
+    cursor = first["next_cursor"]
+    end = store.list_summaries(cursor=cursor, limit=3)
+    assert not end["has_more"] and end.get("next_cursor") is None
+    assert len(first["plans"]) == 100 and len(end["plans"]) == 3
+    assert {p["plan_id"] for p in first["plans"] + end["plans"]} == set(ids)
+    with pytest.raises(ResearchPlanStoreError, match="research_plan_cursor_stale"):
+        store.list_summaries(cursor=cursor, status="waiting")
+    with pytest.raises(ResearchPlanStoreError, match="research_plan_cursor_invalid"):
+        store.list_summaries(cursor="0:garbage")
+    store.write_receipt(ids[0], {"plan_id": ids[0], "status": "waiting"})
+    with pytest.raises(ResearchPlanStoreError, match="research_plan_cursor_stale"):
+        store.list_summaries(cursor=cursor)
+
+
 def test_plan_store_round_trips_and_redacts_sensitive_fields(tmp_path) -> None:
     store = ResearchPlanStore(tmp_path)
     path = store.write(_plan())

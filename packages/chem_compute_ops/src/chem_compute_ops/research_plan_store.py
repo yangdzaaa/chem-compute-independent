@@ -475,74 +475,83 @@ class ResearchPlanStore:
         return payload
 
     def list_summaries(
-        self, *, status: str | None = None, limit: int = 50, objective_ref: str | None = None
+        self, *, status: str | None = None, limit: int = 50, objective_ref: str | None = None,
+        cursor: str | None = None, include_details: bool = False,
     ) -> dict[str, Any]:
-        """List safe summaries without exposing step arguments or project paths.
+        """List a bounded page from a validated snapshot, never an execution lock.
 
-        Individual records are read through :meth:`read`, so a corrupt or
-        replaced file cannot make discovery fail closed for every other plan.
-        Atomic replacement makes each successfully read record self-consistent;
-        the result is explicitly a snapshot and must not be treated as an
-        execution lock or scheduler observation.
+        Only explicit objective queries may request linked details. Retain those
+        from the same reads as their summaries so concurrent updates cannot mix
+        a waiting token from one revision with arguments from another.
         """
         if status is not None and status not in _LISTABLE_STATUSES:
             raise ResearchPlanStoreError("research_plan_status_invalid")
-        if objective_ref is not None and self.read_objective(objective_ref) is None:
+        objective = self.read_objective(objective_ref) if objective_ref is not None else None
+        if objective_ref is not None and objective is None:
             raise ResearchPlanStoreError("research_objective_missing")
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= _MAX_LIST_LIMIT
-        ):
+        if type(limit) is not int or not 1 <= limit <= _MAX_LIST_LIMIT:
             raise ResearchPlanStoreError("research_plan_limit_invalid")
-        if not self.directory.exists():
-            return {
-                "plans": [],
-                "total": 0,
-                "has_more": False,
-                "skipped_records": 0,
-                "skipped_reasons": {},
-            }
-        self._validate_location(self.directory)
-        try:
-            entries = list(self.directory.iterdir())
-        except OSError as exc:
-            raise ResearchPlanStoreError("research_plan_list_failed") from exc
-
-        summaries: list[tuple[int, dict[str, Any]]] = []
+        start = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not re.fullmatch(r"[1-9][0-9]{0,18}:[0-9a-f]{64}", cursor):
+                raise ResearchPlanStoreError("research_plan_cursor_invalid")
+            start = int(cursor.split(":", 1)[0])
+        entries = []
         skipped_reasons: dict[str, int] = {}
-        for entry in entries:
-            if entry.suffix != ".json" or not _PLAN_ID_RE.fullmatch(entry.stem):
-                continue
+        if self.directory.exists():
+            self._validate_location(self.directory)
             try:
-                payload = self.read(entry.stem)
+                for entry in self.directory.iterdir():
+                    if entry.suffix != ".json" or not _PLAN_ID_RE.fullmatch(entry.stem):
+                        continue
+                    try:
+                        entries.append((-entry.lstat().st_mtime_ns, entry.stem))
+                    except OSError:
+                        key = "research_plan_unreadable"
+                        skipped_reasons[key] = skipped_reasons.get(key, 0) + 1
+            except OSError as exc:
+                raise ResearchPlanStoreError("research_plan_list_failed") from exc
+
+        linked = set(objective["plan_refs"]) if objective and include_details else set()
+        plans, details = [], []
+        total = 0
+        # Bind the position to the project, filters, objective revision and exact
+        # ordered matches. Changing page size is safe. Never persist the cursor.
+        inventory = hashlib.sha256(json.dumps([
+            str(self.project_root), status, objective_ref,
+            objective.get(_STORAGE_DIGEST_FIELD) if objective else None,
+        ]).encode())
+        for negative_mtime, plan_id in sorted(entries):
+            try:
+                payload = self.read(plan_id)
                 if payload is None:
                     continue
                 if objective_ref is not None and payload.get("objective_ref") != objective_ref:
                     continue
-                stat = entry.stat()
-                summary = _plan_summary(payload, stat.st_mtime)
-            except (OSError, ResearchPlanStoreError, TypeError, ValueError):
-                reason = "research_plan_unreadable"
-                try:
-                    # Preserve only a fixed diagnostic class; never return
-                    # paths, parser details, or arbitrary exception text.
-                    self.read(entry.stem)
-                except ResearchPlanStoreError as exc:
-                    reason = str(exc)
-                except (OSError, TypeError, ValueError):
-                    pass
+                summary = _plan_summary(payload, -negative_mtime / 1_000_000_000)
+            except (OSError, ResearchPlanStoreError, TypeError, ValueError) as exc:
+                reason = str(exc) if isinstance(exc, ResearchPlanStoreError) else "research_plan_unreadable"
                 skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
                 continue
-            if status is None or summary["status"] == status:
-                summaries.append((stat.st_mtime_ns, summary))
-
-        summaries.sort(key=lambda item: (-item[0], item[1]["plan_id"]))
-        plans = [summary for _, summary in summaries[:limit]]
+            if status is not None and summary["status"] != status:
+                continue
+            revision = payload.get(_STORAGE_DIGEST_FIELD) or _storage_digest(payload)
+            inventory.update(json.dumps([plan_id, negative_mtime, revision]).encode())
+            if start <= total < start + limit:
+                plans.append(summary)
+                if plan_id in linked:
+                    details.append(payload)
+            total += 1
+        digest = inventory.hexdigest()
+        if cursor is not None and (cursor != f"{start}:{digest}" or start >= total):
+            raise ResearchPlanStoreError("research_plan_cursor_stale")
+        end = start + len(plans)
         return {
             "plans": plans,
-            "total": len(summaries),
-            "has_more": len(summaries) > limit,
+            "total": total,
+            "has_more": end < total,
+            **({"next_cursor": f"{end}:{digest}"} if end < total else {}),
+            **({"objective": objective, "plan_details": details} if objective and include_details else {}),
             "skipped_records": sum(skipped_reasons.values()),
             "skipped_reasons": dict(sorted(skipped_reasons.items())),
         }
