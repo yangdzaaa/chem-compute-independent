@@ -241,6 +241,50 @@ class TestRealPostgresqlIntegration:
             queue.claim_ready_task(task_id="child", claim_id="late")
         assert not queue.get_dispatch_claims()
 
+    @pytest.mark.parametrize("via", ["parent", "middle"])
+    def test_rebound_output_cannot_release_a_child_until_receipt_restored(self, queue, via):
+        queue.enqueue_task(_spec())
+        if via == "middle":
+            queue.enqueue_task(_spec("middle", ("parent",)))
+        queue.enqueue_task(_spec("child", (via,)))
+        queue.enqueue_task(_spec("other"))
+        queue.mark_dispatched(task_id="parent", run_id="run", runner_profile_ref="local.mock")
+        parent = queue.mark_completed(task_id="parent", evidence_refs=("result",))
+        if via == "middle":
+            queue.mark_dispatched(task_id="middle", run_id="next", runner_profile_ref="local.mock")
+            queue.mark_completed(task_id="middle", evidence_refs=("downstream",))
+        assert queue.get_ready_tasks(task_id="child")
+
+        def replace_output(name):
+            with psycopg2.connect(TEST_DSN) as other, other.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {queue._profile.schema_name}.queue_tasks "
+                    "SET produced_evidence_refs = jsonb_build_array(%s::text), "
+                    "completion_receipt = jsonb_set(completion_receipt, '{output_refs}', "
+                    "jsonb_build_array(%s::text)) WHERE task_id = 'parent'",
+                    (name, name),
+                )
+
+        replace_output("different")
+        assert [r.spec.task_id for r in queue.get_ready_tasks()] == ["other"]
+        assert not queue.get_ready_tasks(task_id="child")
+        with pytest.raises(ValueError, match="dependency"):
+            queue.claim_ready_task(task_id="child", claim_id="late")
+        assert not queue.get_dispatch_claims()
+        replace_output("result")
+        assert queue.get_task("parent") == parent
+        assert {r.spec.task_id for r in queue.get_ready_tasks()} == {"other", "child"}
+        if via == "middle":
+            with psycopg2.connect(TEST_DSN) as other, other.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {queue._profile.schema_name}.queue_tasks "
+                    "SET depends_on_task_ids = jsonb_build_array('middle'::text) WHERE task_id = 'parent'"
+                )
+            assert [r.spec.task_id for r in queue.get_ready_tasks()] == ["other"]
+            with pytest.raises(ValueError, match="dependency"):
+                queue.claim_ready_task(task_id="child", claim_id="cycle")
+            assert not queue.get_dispatch_claims()
+
     @pytest.mark.parametrize("kind", ["queue", "registry"])
     def test_warm_open_does_not_repeat_ddl_under_active_worker(self, queue, monkeypatch, kind):
         profile = queue._profile.model_copy(update={"statement_timeout_ms": 1000})

@@ -345,9 +345,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     dependencies = self._dependencies(
                         cur, {key for task in tasks for key in task.spec.depends_on_task_ids},
                     )
+                    checked: dict[str, bool] = {}
                     records.extend(
                         task for task in tasks
-                        if _dependencies_collected(task.spec.depends_on_task_ids, dependencies.get)
+                        if _dependencies_collected(task.spec.depends_on_task_ids, dependencies.get, checked=checked)
                         and self._authorization.can_dispatch(task.spec)
                     )
             conn.commit()
@@ -373,9 +374,16 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
     ) -> dict[str, QueueTaskRecord]:
         if not keys:
             return {}
+        # UNION visits a shared or cyclic ancestor once. Lock the actual queue
+        # rows in a consistent order when reserving a task for dispatch.
+        table = f"{self._profile.schema_name}.queue_tasks"
         cur.execute(
-            f"SELECT * FROM {self._profile.schema_name}.queue_tasks "
-            "WHERE task_id = ANY(%s) ORDER BY task_id" + (" FOR SHARE" if lock else ""),
+            "WITH RECURSIVE lineage(task_id) AS ("
+            "SELECT unnest(%s::text[]) UNION "
+            "SELECT jsonb_array_elements_text(q.depends_on_task_ids) "
+            f"FROM {table} q JOIN lineage l ON q.task_id = l.task_id"
+            f") SELECT * FROM {table} WHERE task_id IN (SELECT task_id FROM lineage) "
+            "ORDER BY task_id" + (" FOR SHARE" if lock else ""),
             (list(keys),),
         )
         return {row["task_id"]: self._row_to_record(row) for row in cur.fetchall()}
@@ -975,9 +983,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         )
         waiting = cur.fetchall()
         dependencies = self._dependencies(cur, {dep for row in waiting for dep in row["depends_on_task_ids"]})
+        checked: dict[str, bool] = {}
         ready = [
             row["task_id"] for row in waiting
-            if _dependencies_collected(tuple(row["depends_on_task_ids"]), dependencies.get)
+            if _dependencies_collected(tuple(row["depends_on_task_ids"]), dependencies.get, checked=checked)
         ]
         if ready:
             now = datetime.now(UTC)

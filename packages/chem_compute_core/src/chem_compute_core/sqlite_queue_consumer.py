@@ -313,13 +313,14 @@ class SqliteQueueConsumer(QueueConsumerPort):
             QueueTaskPriority.NORMAL: 2,
             QueueTaskPriority.LOW: 3,
         }
+        checked: dict[str, bool] = {}
         ready = [
             record
             for record in records
             if record.state == QueueTaskState.READY
             and (engine_family is None or record.spec.engine_family == engine_family)
             and (campaign_id is None or record.spec.campaign_id == campaign_id)
-            and _dependencies_collected(record.spec.depends_on_task_ids, by_id.get)
+            and _dependencies_collected(record.spec.depends_on_task_ids, by_id.get, checked=checked)
             and record.dispatch_claim_id is None
             and self._authorization.can_dispatch(record.spec)
         ]
@@ -706,13 +707,14 @@ class SqliteQueueConsumer(QueueConsumerPort):
     def _release_dependents(self, connection: sqlite3.Connection, completed_task_id: str) -> None:
         records = self._load_all(connection)
         by_id = {record.spec.task_id: record for record in records}
+        checked: dict[str, bool] = {}
         now = datetime.now(UTC)
         for record in records:
             if record.state != QueueTaskState.PENDING:
                 continue
             if completed_task_id not in record.spec.depends_on_task_ids:
                 continue
-            if not _dependencies_collected(record.spec.depends_on_task_ids, by_id.get):
+            if not _dependencies_collected(record.spec.depends_on_task_ids, by_id.get, checked=checked):
                 continue
             self._store_record(
                 connection,

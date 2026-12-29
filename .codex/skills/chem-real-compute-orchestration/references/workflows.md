@@ -1861,6 +1861,8 @@ block even though the ledger still says prepared.
 {"ledger":{"tasks":[{"task_id":"relax","engine":"vasp","workdir":"/batch/relax","state":"RUNNING"},{"task_id":"static","engine":"vasp","workdir":"/batch/static","state":"PREPARED","deps":["relax"]},{"task_id":"independent","engine":"orca","workdir":"/batch/mol","state":"READY"}]}}
 ```
 
+使用上游结果时传入原始 `completion_receipt`，保留任务、运行、尝试、输出引用顺序和签发时间。可选的 `produced_evidence_refs` 用非空字符串组成的数组。出现 `dependency_completion_receipt_mismatch` 或 `dependency_completion_output_invalid` 时，从原任务重新读取回执与产物清单，不要替换路径、手改编号或重投。队列在列出和领取任务时分别复核整条依赖链。文件内容仍由回收环节验证，回执一致不代表计算收敛。
+
 `chem_compute_campaign_plan_followups` 的 `bridge_batch` 则用 `depends_on`。发现 `dependency_cycle_in_lineage` 时检查本项及其上游的环，遇到 `unique_dependency_ids_required` 时改为不重复的非空 ID 数组。独立项照常处理。用上次的 `snapshot_token` 作为 `since_token`，只在 `changes` 中提交修正项，复查受影响的分支。
 
 任务表使用非空文本填写 `task_id`、`engine`、`workdir` 和 `state`。显式阻断项或失败的 `gate` 优先于 `READY`。未开始任务可使用 `PENDING` 表示尚待检查。父任务有完成回执但判定待核、冲突或已撤回时，查看 `dependency_blockers`，核实后再推进依赖项。调度快照传对象，作业编号传正整数或非空文本。

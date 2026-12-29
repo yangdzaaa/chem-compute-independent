@@ -103,6 +103,7 @@ class InMemoryQueueConsumer(QueueConsumerPort):
             raise ValueError("ready_task_limit_invalid")
         with self._lock:
             ready_tasks: list[QueueTaskRecord] = []
+            checked: dict[str, bool] = {}
 
             candidates = self._tasks.values() if task_id is None else (self._tasks.get(task_id),)
             for task in candidates:
@@ -119,7 +120,7 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                     continue
 
                 if (
-                    _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get)
+                    _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get, checked=checked)
                     and self._authorization.can_dispatch(task.spec)
                 ):
                     ready_tasks.append(task)
@@ -551,13 +552,16 @@ class InMemoryQueueConsumer(QueueConsumerPort):
 
     def _check_and_update_dependents(self, completed_task_id: str) -> None:
         """Check if any pending tasks can now become ready."""
+        checked: dict[str, bool] = {}
         for task in self._tasks.values():
             if (
                 task.state == QueueTaskState.PENDING
                 and completed_task_id in task.spec.depends_on_task_ids
             ):
                 # Check if all dependencies are now completed
-                all_deps_completed = _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get)
+                all_deps_completed = _dependencies_collected(
+                    task.spec.depends_on_task_ids, self._tasks.get, checked=checked,
+                )
 
                 if all_deps_completed:
                     # Transition to READY

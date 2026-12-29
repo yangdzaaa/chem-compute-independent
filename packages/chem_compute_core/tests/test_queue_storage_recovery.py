@@ -214,6 +214,64 @@ def test_claim_rechecks_parent_evidence_after_listing(clients):
     assert first.get_dispatch_claims() == ()
 
 
+def test_ready_descendant_loses_eligibility_after_ancestor_changes(clients):
+    first, peer = clients
+    for task_id, deps in (("root", ()), ("left", ("root",)), ("right", ("root",))):
+        first.enqueue_task(_spec(task_id, depends_on=deps))
+        first.mark_dispatched(task_id=task_id, run_id=f"run-{task_id}", runner_profile_ref="local.fixture")
+        first.mark_completed(task_id=task_id, evidence_refs=(f"file-{task_id}",))
+    first.enqueue_task(_spec("child", depends_on=("left", "right")))
+    first.enqueue_task(_spec("independent"))
+    root = first.get_task("root")
+
+    def replace(record):
+        if isinstance(first, SqliteQueueConsumer):
+            with first._write_transaction() as connection:
+                first._store_record(connection, record)
+        else:
+            first._tasks["root"] = record
+
+    for change in (
+        {"produced_evidence_refs": ()},
+        {"spec": root.spec.model_copy(update={"depends_on_task_ids": ("left",)})},
+        {"spec": root.spec.model_copy(update={"depends_on_task_ids": ("missing",)})},
+    ):
+        assert peer.get_ready_tasks(task_id="child")
+        replace(root.model_copy(update=change))
+        assert [r.spec.task_id for r in peer.get_ready_tasks()] == ["independent"]
+        assert not peer.get_ready_tasks(task_id="child")
+        with pytest.raises(ValueError, match="queue_dependency_receipt_invalid"):
+            peer.claim_ready_task(task_id="child", claim_id="blocked")
+        assert first.get_dispatch_claims() == ()
+        replace(root)
+    assert peer.claim_ready_task(task_id="child", claim_id="restored").dispatch_claim_id == "restored"
+
+
+def test_shared_ancestry_checked_once_per_listing(monkeypatch):
+    from chem_compute_core import queue_consumer
+
+    queue = InMemoryQueueConsumer()
+    for key, parents in (("root", ()), ("left", ("root",)), ("right", ("root",))):
+        queue.enqueue_task(_spec(key, depends_on=parents))
+        queue.mark_dispatched(task_id=key, run_id=f"run-{key}", runner_profile_ref="local.fixture")
+        queue.mark_completed(task_id=key, evidence_refs=(f"out-{key}",))
+    for index in range(1001):
+        queue.enqueue_task(_spec(f"trial-{index}", depends_on=("left", "right")))
+
+    original = queue_consumer.completion_receipt_blockers
+    verified = []
+
+    def count(record, *, dependency_task_id):
+        verified.append(dependency_task_id)
+        return original(record, dependency_task_id=dependency_task_id)
+
+    monkeypatch.setattr(queue_consumer, "completion_receipt_blockers", count)
+    for _ in range(2):
+        verified.clear()
+        assert len(queue.get_ready_tasks(limit=1001)) == 1001
+        assert sorted(verified) == ["left", "right", "root"]
+
+
 def test_sqlite_child_release_error_rolls_back_parent_and_allows_recollection(tmp_path):
     path = tmp_path / "queue.sqlite3"
     queue = SqliteQueueConsumer(database_path=path)

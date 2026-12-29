@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, TypeGuard
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -153,6 +153,38 @@ class RecoveryAttemptReceipt(BaseModel):
         return self
 
 
+def _completion_output_id(
+    *,
+    task_id: str,
+    run_id: str,
+    attempt_id: str,
+    source: str,
+    output_refs: Sequence[str],
+    qualification_receipt_ref: str | None,
+    created_at: datetime,
+) -> str:
+    """Keep the original wire identity, including the issuance time and output order."""
+    payload = {
+        "task_id": task_id,
+        "run_id": run_id,
+        "attempt_id": attempt_id,
+        "source": source,
+        "output_refs": list(output_refs),
+        "qualification_receipt_ref": qualification_receipt_ref,
+        "created_at": created_at.isoformat(),
+    }
+    return "completion-output." + hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _valid_output_refs(refs: object) -> TypeGuard[Sequence[str]]:
+    return (
+        isinstance(refs, Sequence) and not isinstance(refs, (str, bytes, bytearray))
+        and all(isinstance(ref, str) and ref.strip() for ref in refs)
+    )
+
+
 def build_completion_output_receipt(
     *,
     task_id: str,
@@ -162,22 +194,23 @@ def build_completion_output_receipt(
     qualification_receipt_ref: str | None = None,
     created_at: datetime | None = None,
 ) -> CompletionOutputReceipt:
+    if not _valid_output_refs(output_refs):
+        raise ValueError("invalid_completion_output_refs")
+    if not all(isinstance(key, str) and key.strip() for key in (task_id, run_id, attempt_id)):
+        raise ValueError("completion_attempt_identity_required")
+    if qualification_receipt_ref is not None and (
+        not isinstance(qualification_receipt_ref, str) or not qualification_receipt_ref.strip()
+    ):
+        raise ValueError("qualification_receipt_ref_required")
     issued_at = created_at or datetime.now(UTC)
     source: Literal["artifact_collection", "qualification"] = (
         "qualification" if qualification_receipt_ref else "artifact_collection"
     )
-    payload = {
-        "task_id": task_id,
-        "run_id": run_id,
-        "attempt_id": attempt_id,
-        "source": source,
-        "output_refs": list(output_refs),
-        "qualification_receipt_ref": qualification_receipt_ref,
-        "created_at": issued_at.isoformat(),
-    }
-    receipt_id = "completion-output." + hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    receipt_id = _completion_output_id(
+        task_id=task_id, run_id=run_id, attempt_id=attempt_id, source=source,
+        output_refs=output_refs, qualification_receipt_ref=qualification_receipt_ref,
+        created_at=issued_at,
+    )
     return CompletionOutputReceipt(
         receipt_id=receipt_id,
         task_id=task_id,
@@ -201,11 +234,10 @@ def checked_completion_output_receipt(
     """Mint or validate the receipt that is allowed to release dependents."""
     if not run_id or not attempt_id:
         raise ValueError("completion_attempt_identity_required")
-    if not output_refs:
+    if not output_refs or not _valid_output_refs(output_refs):
         raise ValueError("completion_output_refs_required")
     checked = CompletionOutputReceipt.model_validate(
-        receipt
-        or build_completion_output_receipt(
+        receipt if receipt is not None else build_completion_output_receipt(
             task_id=task_id,
             run_id=run_id,
             attempt_id=attempt_id,
@@ -368,21 +400,31 @@ def completion_receipt_blockers(
         "expired",
     }:
         blockers.append("dependency_snapshot_stale")
-    run_id = str(parent.get("run_id") or "")
-    attempt_id = str(parent.get("attempt_id") or "")
-    if not run_id:
+    run_id = parent.get("run_id")
+    attempt_id = parent.get("attempt_id")
+    if not isinstance(run_id, str) or not run_id.strip():
         blockers.append("dependency_parent_run_id_missing")
-    if not attempt_id:
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
         blockers.append("dependency_parent_attempt_id_missing")
     raw_receipt = parent.get("completion_receipt")
     if not isinstance(raw_receipt, (CompletionOutputReceipt, Mapping)):
         blockers.append("dependency_completion_receipt_missing")
         return tuple(dict.fromkeys(blockers))
     try:
-        receipt = CompletionOutputReceipt.model_validate(raw_receipt)
+        receipt = CompletionOutputReceipt.model_validate(dict(raw_receipt))
     except (TypeError, ValueError):
         blockers.append("dependency_completion_receipt_invalid")
         return tuple(dict.fromkeys(blockers))
+    if not all(ref.strip() for ref in (receipt.receipt_id, receipt.task_id, receipt.run_id, receipt.attempt_id)):
+        blockers.append("dependency_completion_receipt_invalid")
+    if receipt.source == "qualification" and not (receipt.qualification_receipt_ref or "").strip():
+        blockers.append("dependency_completion_receipt_invalid")
+    if receipt.receipt_id != _completion_output_id(
+        task_id=receipt.task_id, run_id=receipt.run_id, attempt_id=receipt.attempt_id,
+        source=receipt.source, output_refs=receipt.output_refs,
+        qualification_receipt_ref=receipt.qualification_receipt_ref, created_at=receipt.created_at,
+    ):
+        blockers.append("dependency_completion_receipt_mismatch")
     if receipt.task_id != dependency_task_id:
         blockers.append("dependency_completion_task_mismatch")
     if run_id and receipt.run_id != run_id:
@@ -392,11 +434,10 @@ def completion_receipt_blockers(
     produced = parent.get("produced_evidence_refs")
     if produced is None:
         produced = parent.get("evidence_refs")
-    if isinstance(produced, Sequence) and not isinstance(produced, (str, bytes)):
-        produced_refs = {str(ref) for ref in produced if isinstance(ref, str)}
-        if receipt.source == "artifact_collection" and not set(receipt.output_refs).issubset(
-            produced_refs
-        ):
+    if receipt.source == "artifact_collection" and produced is not None:
+        if not _valid_output_refs(produced):
+            blockers.append("dependency_completion_output_invalid")
+        elif not set(receipt.output_refs).issubset(produced):
             blockers.append("dependency_completion_output_mismatch")
     return tuple(dict.fromkeys(blockers))
 

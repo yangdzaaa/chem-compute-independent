@@ -130,14 +130,44 @@ class QueueConsumerMetrics(_FrozenModel):
 
 def _dependencies_collected(
     dependencies: tuple[str, ...], lookup: Callable[[str], QueueTaskRecord | None],
+    *, checked: dict[str, bool] | None = None,
 ) -> bool:
-    for task_id in dependencies:
+    """Verify every upstream receipt, sharing results only within one read snapshot."""
+    if not dependencies:
+        return True
+    if checked is None:
+        checked = {}
+    visiting: set[str] = set()
+    stack = [(task_id, False) for task_id in dependencies]
+    while stack:
+        task_id, leaving = stack.pop()
+        if leaving:
+            visiting.remove(task_id)
+            checked[task_id] = True
+            continue
+        if checked.get(task_id):
+            continue
+        if task_id in visiting or task_id in checked:
+            break
+        visiting.add(task_id)
         record = lookup(task_id)
-        if record is None or completion_receipt_blockers(
-            record.model_dump(mode="python"), dependency_task_id=task_id,
+        if record is None or record.spec.task_id != task_id or completion_receipt_blockers(
+            {
+                "state": record.state, "run_id": record.run_id, "attempt_id": record.attempt_id,
+                "completion_receipt": record.completion_receipt,
+                "produced_evidence_refs": record.produced_evidence_refs,
+            },
+            dependency_task_id=task_id,
         ):
-            return False
-    return True
+            break
+        stack.append((task_id, True))
+        stack.extend((ancestor, False) for ancestor in record.spec.depends_on_task_ids)
+    else:
+        return True
+    # Only the open path depends on this bad or cyclic record. Preserve siblings.
+    for invalid in visiting:
+        checked[invalid] = False
+    return False
 
 
 def _checked_recovery_claim(expected: QueueTaskRecord, run_id: str) -> QueueTaskRecord:
