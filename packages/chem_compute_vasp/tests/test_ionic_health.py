@@ -163,6 +163,30 @@ def test_restarts_and_oscillation(tmp_path):
     assert segments[1]["first_windows"]["5"] is None
 
 
+@pytest.mark.parametrize("boundary", ["", "POTIM = 0.25\n", "vasp.6.4.1\n", "skip"])
+def test_recent_oscillation_uses_the_same_parameter_segment_as_monitor(tmp_path, boundary):
+    from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+
+    path = tmp_path / "OUTCAR"
+    values = (0.6, 0.4, 0.3, 0.2, 0.3, 0.2, 0.3)
+    text = "POTIM = 0.5\n" + "".join(
+        (boundary if i == 5 and boundary != "skip" else "")
+        + frame(i + int(i >= 5 and boundary == "skip"), v).replace("0 0 0 9", "0 0 0 0")
+        for i, v in enumerate(values, 1)
+    )
+    path.write_text(text)
+    for options in ({}, None):
+        metrics = stream_outcar_summary(path, 128, health_options=options)
+        trend = summarize_output_trends(metrics, None)["force_trend"]
+        assert trend["window_steps"] == (3 if boundary else 7)
+        assert trend["alternating_last_five"] is (None if boundary else True)
+        if options is not None:
+            segment = metrics["trajectory_health"]["segments"][-1]
+            assert (segment["review"] == "check_scf_optimizer_geometry_and_spin") == (not boundary)
+            if boundary:
+                assert segment["first_windows"]["5"] is None
+
+
 def test_grid_and_shift_observed_in_outcar(tmp_path):
     path = tmp_path / "OUTCAR"
     path.write_text(

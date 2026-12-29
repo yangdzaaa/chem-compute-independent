@@ -13,7 +13,6 @@ from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_w
 from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.text_output import ElectronicCycleTracker
 
-_PARAM = re.compile(r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT|LNONCOLLINEAR|LSORBIT)\s*=\s*([^;\s]+)")
 _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
 _GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
 _MAG = re.compile(r"number of electron\s+\S+\s+magnetization\s+(\S+)\s*$")
@@ -115,6 +114,8 @@ def _segment(frames, parameters, bonds):
     gaps = sum(not _adjacent(a, b) for a, b in pairwise(frames))
     differences = [b - a for a, b in pairwise(forces)] if None not in forces and not gaps else []
     turns = sum(a * b < 0 for a, b in pairwise(differences))
+    latest = _force_trend(frames[-5:], field)
+    alternating = latest and latest["alternating_last_five"]
     stall = 0
     for change in reversed(differences):
         if change != 0:
@@ -185,7 +186,9 @@ def _segment(frames, parameters, bonds):
         "steps_below_negative_ediffg": below,
         "scf_converged_steps_below_negative_ediffg": scf_below,
         "first_windows": {
-            str(n): _force_trend(frames[:n], field) if count >= n else None for n in (5, 10, 20)
+            str(n): _force_trend(frames[:n], field)
+            if len(contiguous_force_window(frames[:n])) == n else None
+            for n in (5, 10, 20)
         },
         "turning_fraction": turns / (count - 2) if count > 2 and differences else None,
         "trailing_exact_plateau_steps": stall if differences else None,
@@ -195,9 +198,9 @@ def _segment(frames, parameters, bonds):
         if all(f["repeated_geometry"] is not None for f in frames)
         else None,
         "review": "check_scf_optimizer_geometry_and_spin"
-        if failed or (turns >= 3 and turns == count - 2)
+        if failed or alternating
         else "inspect_trend",
-        "review_basis": "explicit SCF failure or >=3 successive alternating force changes, advisory only (v1)",
+        "review_basis": "explicit SCF failure or alternating last five continuous forces, advisory only (v2)",
     }
 
 
@@ -287,7 +290,7 @@ class IonicHealth:
             self.execution["NCORE"] = int(match[1])
         if match := _NBANDS.search(line):
             self.execution["NBANDS"] = int(match[1])
-        if match := _PARAM.search(line):
+        if match := ForceMetrics.SEGMENT_PARAMETER.match(line):
             name, value = match.groups()
             if self.frames and self.params.get(name) != value:
                 self._finish()

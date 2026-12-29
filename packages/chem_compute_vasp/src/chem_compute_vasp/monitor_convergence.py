@@ -47,6 +47,7 @@ def _live_window(handle: Any, size: int) -> str:
     selected = []
     table = False
     lattice_rows = 0
+    parameter = re.compile(ForceMetrics.SEGMENT_PARAMETER.pattern.encode("ascii"))
     keep = re.compile(
         rb"Iteration\s+\d+\(|EDIFF|NELM|NIONS|TOTAL-FORCE|FORCES\s+max\s+atom|"
         rb"free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
@@ -63,7 +64,7 @@ def _live_window(handle: Any, size: int) -> str:
         if b"TOTAL-FORCE" in line.upper():
             table = True
             separators = 0
-        if table or lattice_rows or keep.search(line):
+        if table or lattice_rows or keep.search(line) or (b"=" in line and parameter.match(line)):
             selected.append(line)
         if lattice_rows:
             lattice_rows -= 1

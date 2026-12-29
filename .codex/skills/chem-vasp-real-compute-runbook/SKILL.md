@@ -341,6 +341,7 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 在 `trajectory_health.segments` 分开读触及 NELM 的步数（`nelm_contact_steps`）和明确未收敛的步数（`nonconverged_steps`）。负 EDIFFG 下，`steps_below_negative_ediffg` 按全体活动自由度、吸附物与基底统计完整力表，`scf_converged_steps_below_negative_ediffg` 只计电子达标帧。无活动分量的分区记为未知。末步电子收敛且活动力达标时仍报告早期失败，勿把整条轨迹当作已收敛的力数据。全胞零磁矩仍需看逐原子投影和不同初态。
 
 初力近零时用 `absolute_change_ev_per_ang` 读带符号的末值减初值，不报相对变化。最近五步连续交替升降（`alternating_last_five`）时先复核电子收敛、离子优化器与步长。单次回升不足以支持重启，短轨迹不预测剩余步数。
+新运行、离子步缺号或已记录的优化参数变化会切断力趋势窗口。按最新连续段末五步判断交替振荡，首段不足五步时不补齐。结合 `trajectory_health.segments` 查看以前各段及电子失败记录。复核提示不触发取消或重投。缺少独立验证的预测器时，`remaining_steps` 保持 `insufficient_evidence`。
 
 若 `failure_class=earlier_electronic_nonconvergence`，先定位失败步，再核对末轮 EDIFF、活动力与停止标记。负 EDIFFG 的末态可单独评价。正 EDIFFG 还依赖相邻能量，频率需要各位移的电子收敛。若 OUTCAR 最后一个离子能量段为空、重复或含无效数，不用较早的 SCF 值补齐，重新收回同次输出。
 

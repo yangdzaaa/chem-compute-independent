@@ -1033,15 +1033,18 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
 
 
 @lru_cache(maxsize=1)
-def _convergence_reader() -> str:
+def _convergence_payload() -> str:
     """Compress only the fixed parser. Workdir arguments stay separate and quoted."""
     from chem_compute_vasp.monitor_convergence import remote_convergence_program
 
-    return _compressed_reader(remote_convergence_program(), "python3 -")
+    return _pack_reader(remote_convergence_program())
 
 
-def _compressed_reader(program: str, interpreter: str) -> str:
-    payload = base64.b64encode(zlib.compress(program.encode())).decode("ascii")
+def _pack_reader(program: str) -> str:
+    return base64.b64encode(zlib.compress(program.encode(), level=9)).decode("ascii")
+
+
+def _compressed_reader(payload: str, interpreter: str) -> str:
     unpack = "import base64,sys,zlib;sys.stdout.buffer.write(zlib.decompress(base64.b64decode(sys.argv[1])))"
     return f"python3 -I -c {quote_linux(unpack)} {payload} | {interpreter}"
 
@@ -1076,7 +1079,7 @@ def build_remote_vasp_monitor_snapshot_script(
             'root=$(readlink -f -- "$1") || exit 45\n'
             'case "$2" in "$root"/*) ;; *) exit 45 ;; esac\n'
             '[ "$(readlink -f -- "$2")" = "$2" ] || exit 45\n'
-            + _convergence_reader() + ' "$2" "$3"'
+            + _compressed_reader(_convergence_payload(), "python3 -") + ' "$2" "$3"'
         ))
         for directory in workdirs:
             path = quote_linux(directory)
@@ -1122,6 +1125,14 @@ def build_remote_vasp_monitor_snapshot_script(
     # the shared deadline. Frames remain sequential, so their bytes cannot mix.
     commands = []
     job_commands = []
+    if include_convergence_evidence and workdirs:
+        # Share the fixed reader in adaptive batches. Repeating it for every path
+        # can exceed the SSH command budget even after whole-script compression.
+        payload = _convergence_payload()
+        if adaptive_sampling:
+            commands.append("force_reader=" + quote_linux(payload))
+            payload = '"$2"'
+        convergence_reader = _compressed_reader(payload, "python3 -")
     for job_id in job_ids:
         job_commands.extend(
             [
@@ -1192,7 +1203,7 @@ def build_remote_vasp_monitor_snapshot_script(
             command = "\n".join([
                 *_guarded_workdir_prefix(workdir),
                 "if command -v python3 >/dev/null 2>&1; then",
-                f'  {_convergence_reader()} {quote_linux(workdir)} "${1:-}"',
+                f'  {convergence_reader} {quote_linux(workdir)} "${1:-}"',
                 "else",
                 "  printf '%s\\n' " + quote_linux(json.dumps({
                     "schema": "chem.compute.vasp.monitor-convergence.v1", "workdir": workdir,
@@ -1203,7 +1214,7 @@ def build_remote_vasp_monitor_snapshot_script(
             frame = _emit_command("convergence", workdir, "convergence_evidence_unavailable", command)
             if adaptive_sampling:
                 commands.append(f"monitor_force_mode {quote_linux(workdir)}")
-                frame += ' _ "$force_mode"'
+                frame += ' _ "$force_mode" "$force_reader"'
             commands.append(frame)
         if adaptive_sampling:
             commands[start:] = [f"if monitor_workdir_pending {quote_linux(workdir)}; then",
@@ -1644,7 +1655,7 @@ def _band_scan_program():
         )),
         _BAND_SCAN,
     ])
-    return _compressed_reader(program, "timeout 15 python3 -I -")
+    return _compressed_reader(_pack_reader(program), "timeout 15 python3 -I -")
 
 
 def _band_reader():

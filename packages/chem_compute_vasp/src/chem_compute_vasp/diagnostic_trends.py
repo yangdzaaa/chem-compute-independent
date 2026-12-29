@@ -171,6 +171,8 @@ def summarize_output_trends(
 def contiguous_force_window(samples: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
     """Keep the latest continuous run. Headerless logs retain force-block order."""
     for index in range(len(samples) - 1, 0, -1):
+        if samples[index].get("segment_start"):
+            return samples[index:]
         previous = samples[index - 1].get("ionic_iteration")
         current = samples[index].get("ionic_iteration")
         if previous is None and current is None:

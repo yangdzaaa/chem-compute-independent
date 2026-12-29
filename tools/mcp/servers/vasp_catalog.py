@@ -421,7 +421,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
             name="vasp_diagnose_convergence",
             description=(
                 "Classify VASP convergence or runtime failure from output files, including "
-                "force, energy, and timing trends."
+                "force, energy, and timing trends. The force window restarts at a new run, "
+                "a change of observed optimizer settings or a gap in ionic steps. "
+                "Recent oscillation warrants review only."
             ),
             input_schema=object_schema(
                 {

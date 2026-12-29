@@ -10,6 +10,11 @@ from typing import Any
 
 
 class ForceMetrics:
+    # The same class is shipped to stdlib-only monitor hosts.
+    SEGMENT_PARAMETER = re.compile(
+        r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT|LNONCOLLINEAR|LSORBIT)\s*=\s*([^;\s]+)"
+    )
+
     def __init__(
         self, mask: Sequence[Sequence[bool]] | None = None, *, capture_final_step: bool = False,
         lattice: Any = None,
@@ -25,6 +30,8 @@ class ForceMetrics:
         self.steps = 0
         self.pending_iteration: int | None = None
         self.block_iteration: int | None = None
+        self.segment_parameters: dict[str, str] = {}
+        self.segment_pending = False
         self.peak: float | None = None
         self.summary_force: float | None = None
         self.atom_count = len(self.mask) if self.mask else None
@@ -86,6 +93,7 @@ class ForceMetrics:
             self.history.append(
                 {
                     "step": self.steps,
+                    **({"segment_start": True} if self.segment_pending else {}),
                     **({"ionic_iteration": self.block_iteration} if self.block_iteration is not None else {}),
                     "max_force_ev_per_ang": value,
                     "max_force_atom_1based": values.index(value) + 1,
@@ -98,6 +106,7 @@ class ForceMetrics:
                     else None,
                 }
             )
+            self.segment_pending = False
             if self.first is None:
                 self.first = self.history[-1]
 
@@ -117,6 +126,15 @@ class ForceMetrics:
             self.pending_iteration = (int(marker[1]) or None) if marker else None
         elif "vasp." in line and re.match(r"^\s*vasp\.\d", line):
             self.pending_iteration = None
+            self.segment_parameters.clear()
+            self.segment_pending = self.steps > 0
+        elif "=" in line:
+            parameter = self.SEGMENT_PARAMETER.match(line)
+            if parameter:
+                name, value = parameter.groups()
+                if self.steps and self.segment_parameters.get(name) != value:
+                    self.segment_pending = True
+                self.segment_parameters[name] = value
         if "NIONS" in line:
             count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
             if count:

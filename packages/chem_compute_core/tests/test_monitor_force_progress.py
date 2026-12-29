@@ -70,13 +70,14 @@ def test_unbound_raw_only(tmp_path):
     assert row["force_mask_warning"] and row["raw_force_trend"]["label"] == "flat"
 
 
-def test_monitor_recent_values_follow_the_same_segment_as_the_slope(tmp_path):
+@pytest.mark.parametrize(("boundary", "step"), [("Iteration 3( 1)\n", 4), ("POTIM = 0.25\n", 3)])
+def test_monitor_recent_values_follow_the_same_segment_as_the_slope(tmp_path, boundary, step):
     from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
 
     root = _files(tmp_path)
-    text = (HEADER + "Iteration 2( 1)\n" + _step(.9)
-            + "Iteration 3( 1)\nIteration 4( 1)\n" + _step(.2)
-            + "Iteration 5( 1)\n" + _step(.1))
+    text = (HEADER + "POTIM = 0.5\nIteration 2( 1)\n" + _step(.9)
+            + boundary + f"Iteration {step}( 1)\n" + _step(.2)
+            + f"Iteration {step + 1}( 1)\n" + _step(.1))
     (tmp_path / "OUTCAR").write_text(text)
     evidence = _read_convergence(root, [], background=True)
     row = _row(root, _snapshot(root, evidence))
