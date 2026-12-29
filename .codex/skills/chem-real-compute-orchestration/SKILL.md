@@ -243,7 +243,7 @@ This skill applies before any real:
 Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末态恢复) 核对新任务。先匹配原始输入和已回收日志的起始结构，再核对末态及原子顺序。错配时核对来源，已有结果仍可单独查看。
 
 使用自定义传输客户端时，项目回收沿用 `CHEM_COMPUTE_COMMAND_SCP`。若返回 `artifact_transfer_client_unavailable`，先修复本机客户端路径，然后仅重试回收，保留原作业。
-清单已核实但传输或复核中断、尚未发布输出时，`collection_status=interrupted` 保留 `collection.expected_names`。重开后可从 `monitor.collection.expected_count` 看应收数量，按 `next_action=collect` 在原范围重试。已见文件缺失时先核实来源，不能用缩短的清单直接分析。
+清单已核实但传输或复核中断、尚未发布输出时，`collection_status=interrupted` 保留 `collection.expected_names`。客户端已运行但回执畸形时，`transfer_receipt_invalid` 保留此次传输尝试。重开后可从 `monitor.collection.expected_count` 看应收数量，按 `next_action=collect` 在原范围重试。已见文件缺失时先核实来源，不能用缩短的清单直接分析。
 
 对远端 `project_collect` 显式设置的 `timeout_seconds` 由调度状态复核、文件清单、传输和传输后复核共享。超时后不再启动下一步，复核不完整时不发布暂存文件。分析若返回 `collection_incomplete`，核对 `missing_artifacts` 并按原任务和文件范围重试回收。
 

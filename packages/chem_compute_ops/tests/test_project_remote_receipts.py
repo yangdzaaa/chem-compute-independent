@@ -223,7 +223,8 @@ def test_explicit_missing_transfer_client_never_falls_back_to_path(application, 
 
 
 @pytest.mark.parametrize("operation", ["collect", "analyze"])
-@pytest.mark.parametrize("fault", ["client", "empty", "second_probe"])
+@pytest.mark.parametrize("fault", ["client", "empty", "second_probe", "bad_status", "bad_failure", "missing_status",
+                                   "false_skip"])
 def test_failed_first_collection_retains_manifest_across_fresh_attempts(
     application, monkeypatch, tmp_path, operation, fault,
 ):
@@ -244,6 +245,14 @@ def test_failed_first_collection_retains_manifest_across_fresh_attempts(
     def transfer(**kw):
         if fault == "empty":
             return {"status": "failed", "exit_code": 255}
+        if fault == "bad_status":
+            return {"status": ["completed"], "exit_code": 0}
+        if fault == "bad_failure":
+            return {"status": "failed", "failure_class": {"reason": "partial"}}
+        if fault == "missing_status":
+            return {"exit_code": 255}
+        if fault == "false_skip":
+            return {"status": "not_required"}
         for output in kw["expected_outputs"]:
             Path(output).write_bytes(data if Path(output).name == "water.log" else b"sidecar")
         return {"status": "completed", "exit_code": 0}
@@ -255,6 +264,10 @@ def test_failed_first_collection_retains_manifest_across_fresh_attempts(
             patch.setenv("CHEM_COMPUTE_COMMAND_SCP", str(tmp_path / "no-client"))
         first = runtime.collect(args, names, require_terminal=False)
     assert first["status"] == "blocked" and not first.get("output_identity")
+    assert first["collect_executed"] is (fault != "client")
+    if fault in {"bad_status", "bad_failure", "missing_status", "false_skip"}:
+        assert first["transfer"]["status"] == "failed"
+        assert first["transfer"]["failure_class"] == "transfer_receipt_invalid"
     assert not (Path(args["workdir"]) / "water.log").exists()
     save_task_event(args, action=operation, result=first)
     with monkeypatch.context() as patch:

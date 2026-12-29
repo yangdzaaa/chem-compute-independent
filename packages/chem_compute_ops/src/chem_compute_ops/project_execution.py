@@ -177,7 +177,7 @@ def _interrupted_collection(failure: JsonDict, names: list[str], **details: Any)
         **failure, **details, "next_action": "collect", "files_written": False,
         "output_collected": False, "output_parsed": False,
         "collection_status": "interrupted",
-        "collect_executed": (details.get("transfer") or {}).get("status") not in {None, "not_required"},
+        "collect_executed": "transfer" in details and details["transfer"]["status"] != "not_required",
         "collection": {"collection_status": "interrupted", "expected_names": sorted(names)},
     }
 
@@ -831,6 +831,14 @@ class ProjectExecutionRuntime:
                 transfer_seconds = monotonic() - copy_started
                 if not isinstance(receipt, dict):
                     receipt = {"status": "failed", "failure_class": "transfer_receipt_missing"}
+                elif (
+                    not isinstance(receipt.get("status"), str)
+                    or receipt["status"] == "not_required" or not receipt["status"].strip()
+                    or (receipt.get("failure_class") is not None and not isinstance(receipt["failure_class"], str))
+                ):
+                    # The client ran. An invalid receipt cannot undo that attempt,
+                    # nor can it certify any unverified staging data.
+                    receipt = {"status": "failed", "failure_class": "transfer_receipt_invalid"}
                 transfer = {key: receipt.get(key) for key in ("status", "exit_code", "failure_class", "timed_out")}
                 if transfer["failure_class"] in {"timeout", "TimeoutExpired", "TimeoutError"}:
                     transfer["timed_out"] = True
