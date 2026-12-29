@@ -19,7 +19,13 @@ from chem_compute_vasp.calculation_analysis import (
     variable_cell,
 )
 from chem_compute_vasp.diagnostic_trends import contiguous_force_window
-from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, poscar_mask_text
+from chem_compute_vasp.force_metrics import (
+    ForceMetrics,
+    _check_projection_cell,
+    _cross,
+    _mobile_force_norms,
+    poscar_mask_text,
+)
 from chem_compute_vasp.ionic_health import _adjacent, _scf_history
 from chem_compute_vasp.text_output import (
     OUTCAR_ERROR_PATTERNS,
@@ -246,7 +252,8 @@ def remote_convergence_program() -> str:
             return node
 
     source = "\n".join(inspect.getsource(parser) for parser in (
-        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _mobile_force_norms,
+        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _cross, _check_projection_cell,
+        _mobile_force_norms,
         contiguous_force_window, _adjacent, _scf_history, recent_cycles,
         poscar_mask_text, incar_values, variable_cell, collect_ionic_mode, _live_window, _read_convergence,
     ))

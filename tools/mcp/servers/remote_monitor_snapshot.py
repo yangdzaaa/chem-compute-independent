@@ -1115,9 +1115,7 @@ def build_remote_vasp_monitor_snapshot_script(
         shared_commands = []
     elif adaptive_sampling:
         shared_commands = [
-            _emit_command("queue", "", "monitor_queue_command_failed",
-                "squeue --jobs=" + quote_linux(",".join(job_ids))
-                + " -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'"),
+            _job_queue_frame(job_ids),
             "emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''",
         ] if job_ids else ["emit_monitor_skip queue ''", "emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''"]
     # Preserve task files before a slow or large scheduler observation can use
@@ -1287,6 +1285,29 @@ def _status_frames(frames: list[JsonDict], job_ids: list[str]) -> list[JsonDict]
     return expanded
 
 
+def _job_queue_frame(job_ids: list[str]) -> str:
+    if not all(re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) for job in job_ids):
+        return _emit_command("queue", "", "monitor_queue_command_failed",
+            "squeue --jobs=" + quote_linux(",".join(job_ids))
+            + " -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'")
+    # Older Slurm versions reject --jobs if an ID has already expired.
+    # In that case filter the user's live queue remotely before framing it.
+    query = r'''
+set -o pipefail
+user=$(id -un) || exit 1
+fmt='%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'
+if rows=$(squeue -u "$user" --array --jobs="$1" -h -o "$fmt" 2>&1); then
+  printf '%s\n' "$rows"
+elif [[ "$rows" == *"Invalid job id"* || "$rows" == *"Invalid job ID"* ]]; then
+  squeue -u "$user" --array -h -o "$fmt" | awk -F'|' -v ids=",$1," 'NF != 10 {print "malformed_queue_row"; next} index(ids, "," $1 ",")'
+else
+  printf '%s\n' "$rows" >&2
+  exit 1
+fi'''
+    return ("emit_monitor_frame queue '' monitor_queue_command_failed bash -c "
+            + quote_linux(query) + " _ " + quote_linux(",".join(job_ids)))
+
+
 def _status_commands(cluster, job_ids, workdirs, lines, include_shared):
     """Use one SSH call with isolated pipes for four concurrent, read-only probes."""
     if any(not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) for job in job_ids):
@@ -1313,24 +1334,9 @@ queue_rows=
     if include_shared:
         commands.extend(["emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''"])
     if job_ids:
-        # Older Slurm versions reject --jobs if an ID has already expired.
-        # In that case filter the user's live queue remotely before framing it.
-        query = r'''
-set -o pipefail
-user=$(id -un) || exit 1
-fmt='%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'
-if rows=$(squeue -u "$user" --array --jobs="$1" -h -o "$fmt" 2>&1); then
-  printf '%s\n' "$rows"
-elif [[ "$rows" == *"Invalid job id"* || "$rows" == *"Invalid job ID"* ]]; then
-  squeue -u "$user" --array -h -o "$fmt" | awk -F'|' -v ids=",$1," 'NF != 10 || index(ids, "," $1 ",")'
-else
-  printf '%s\n' "$rows" >&2
-  exit 1
-fi'''
         commands.extend([
             "ids=(" + " ".join(job_ids) + ")",
-            "emit_monitor_frame queue '' monitor_queue_command_failed bash -c "
-            + quote_linux(query) + " _ " + quote_linux(",".join(job_ids)),
+            _job_queue_frame(job_ids),
             r'''
 queue_ok=0
 if [[ "$status" == observed ]]; then

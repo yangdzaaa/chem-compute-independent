@@ -450,6 +450,37 @@ def test_adaptive_pending_sample_skips_accounting_nodes_and_scientific_files(tmp
                                            "reply_bytes": len(completed.stdout.encode())}))
 
 
+@pytest.mark.parametrize("error", ["Invalid job id specified", "Permission denied"])
+def test_adaptive_queue_rechecks_only_expired_ids(error):
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    fixture = r"""
+squeue() {
+    if [[ "$*" == *"--jobs="* ]]; then
+        echo "slurm_load_jobs error: $QUEUE_ERROR" >&2
+        return 1
+    fi
+    [[ "$1" == -u && "$2" == "$(id -un)" ]] || return 2
+    echo "123|cpu|run|user|PENDING|0|1|Priority|/test/run|(null)"
+    echo "9123|cpu|run|user|PENDING|0|1|Priority|/unrelated|(null)"
+}
+scontrol() { echo "JobId=$3 JobState=PENDING WorkDir=/test/run"; }
+sacct() { return 1; }
+export -f squeue scontrol sacct
+"""
+    script = monitor.build_remote_vasp_monitor_snapshot_script(
+        ["123", "124"], [], 8, adaptive_sampling=True)
+    result = subprocess.run(["bash", "-c", fixture + script], capture_output=True,
+        check=True, text=True, timeout=10, env={**os.environ, "QUEUE_ERROR": error})
+    frames = {f["source_id"]: f for f in monitor.parse_remote_vasp_monitor_frames(result.stdout)}
+    assert "/unrelated" not in result.stdout
+    if error.startswith("Invalid"):
+        assert frames["queue"]["status"] == "observed"
+        assert frames["queue"]["payload"].startswith("123|")
+    else:
+        assert frames["queue"]["failure_class"] == "monitor_queue_command_failed"
+        assert error in frames["queue"]["payload"]
+
+
 def test_monitor_script_skips_remaining_accounting_after_connection_refused():
     monitor = importlib.import_module("servers.remote_monitor_snapshot")
     script = monitor.build_remote_vasp_monitor_snapshot_script(
