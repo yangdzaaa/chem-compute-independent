@@ -25,6 +25,7 @@ from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
+from chem_compute_vasp.periodic_sampling import periodic_flags
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_FIXED_STRUCTURE,
@@ -237,6 +238,12 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         matrix["kpoints_strategy"]
     )
     strategy_id = kpoints_strategy.strip().lower().replace("_", "-")
+    flags = periodic_flags(arguments.get("periodic_boundary_flags"))
+    auto_dos = (flags is not None and not arguments.get("kpoints_strategy")
+                and str(arguments.get("task_family")).strip().lower() == "dos")
+    if (flags is not None and not arguments.get("kpoints_strategy")
+            and (auto_dos or strategy_id in {"gamma", "slab-2d"})):
+        kpoints_strategy = strategy_id = ("gamma-only", "wire-1d", "slab-2d", "gamma")[sum(flags)]
     gamma_strategies = {"gamma", "gamma-only"}
     mp_strategies = {"monkhorst", "monkhorst-pack", "mp"}
     kspacing = arguments.get("vaspkit_kspacing")
@@ -259,6 +266,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         and prefer_vaspkit
         and vaspkit_found
         and strategy_id in gamma_strategies
+        and not auto_dos
         and "kpoints" not in arguments
         and "shift" not in arguments
     ):
@@ -273,6 +281,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
             or kspacing < 0
             or strategy_id not in gamma_strategies | mp_strategies
             or (strategy_id == "gamma-only" and kspacing != 0)
+            or (flags is not None and not all(flags) and kspacing != 0)
             or "kpoints" in arguments
             or "shift" in arguments
         ):
@@ -295,15 +304,21 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         grid = {}
         if "kpoints" in arguments:
             grid["mesh"] = arguments["kpoints"]
+        elif auto_dos and strategy_id == "gamma":
+            grid["mesh"] = matrix["default_kpoints"]
         elif strategy_id not in gamma_strategies | {"line", "line-mode", "band"}:
             grid["mesh"] = matrix.get("default_kpoints") or [1, 1, 1]
-            if strategy_id in {"slab", "slab-2d", "2d"}:
+            if flags is not None and strategy_id in {"wire-1d", "slab", "slab-2d", "2d"}:
+                density = max(grid["mesh"])
+                grid["mesh"] = [density if active else 1 for active in flags]
+            elif strategy_id in {"slab", "slab-2d", "2d"}:
                 grid["mesh"] = [*grid["mesh"][:2], 1]
         if "shift" in arguments:
             grid["shift"] = arguments["shift"]
         kpoints_plan = vasp_kpoints_plan(
             {
                 "strategy": kpoints_strategy,
+                "periodic_boundary_flags": flags,
                 **grid,
                 "line_path": arguments.get("line_path", DEFAULT_BAND_LINE_PATH),
                 "points_per_segment": arguments.get("points_per_segment", 20),
@@ -673,7 +688,13 @@ def _readback_compiled_inputs(
         return None, order, None
 
     input_summary = (
-        vasp_validate_input_set({"workdir": str(workdir)})
+        vasp_validate_input_set({
+            "workdir": str(workdir),
+            **{key: arguments[key] for key in (
+                "periodic_boundary_flags", "expected_kpoints", "expected_collinear_moments_mu_b",
+            )
+               if arguments.get(key) is not None},
+        })
         if workdir.exists() and not defer_potcar
         else None
     )
@@ -744,10 +765,24 @@ def _validate_and_publish_inputs(
             ) from None
         except AuthorizationTicketRootPolicyError as exc:
             raise _InputCompilationBlocked({"status": "BLOCK", "blockers": [exc.code]}) from None
+    expected = arguments.get("expected_collinear_moments_mu_b")
+    if expected is not None and not {"POSCAR", "INCAR"}.issubset(planned):
+        raise _InputCompilationBlocked({
+            "status": "BLOCK", "blockers": ["expected_magmom_requires_structure_and_incar"],
+            "files_written": False,
+        })
     if "POSCAR" in planned and "INCAR" in planned:
         structure = parse_poscar_summary_text(planned["POSCAR"].decode("utf-8", "replace"))
         tags = incar_values(planned["INCAR"].decode("utf-8", "replace"))
-        if structure and (blocker := magmom_blocker(tags, structure["atom_count"], arguments.get("vasp_version"))):
+        if expected is not None and not structure:
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": ["expected_magmom_requires_structure_and_incar"],
+                "files_written": False,
+            })
+        if structure and (blocker := magmom_blocker(
+            tags, structure["atom_count"], arguments.get("vasp_version"),
+            expected_collinear=expected,
+        )):
             raise _InputCompilationBlocked({
                 "status": "BLOCK", "blockers": [blocker], "files_written": False,
                 "atom_count": structure["atom_count"], "can_promote_to_success": False,
@@ -815,6 +850,10 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     profile = normalize_profile(family)
     matrix = VASP_TASK_FAMILY_MATRIX[family]
     defaults = dict(INCAR_PROFILE_DEFAULTS.get(profile, {}))
+    if arguments.get("periodic_boundary_flags") is not None:
+        # Profile assumes a c-normal slab. Only retain explicitly reviewed corrections.
+        defaults.pop("LDIPOL", None)
+        defaults.pop("IDIPOL", None)
     overrides = {
         str(key).upper(): str(value)
         for key, value in (arguments.get("incar_overrides") or {}).items()

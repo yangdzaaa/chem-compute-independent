@@ -18,16 +18,24 @@ _TABLE_SHA256 = "16228fddc96a928459c340d4ea3ba2d6739829b73a2bf661a277e5b2e0e4b82
 
 
 def magmom_blocker(
-    tags: Mapping[str, object], atom_count: int, vasp_version: str | None = None
+    tags: Mapping[str, object], atom_count: int, vasp_version: str | None = None,
+    *, expected_collinear: list[float] | None = None,
 ) -> str | None:
-    """Count the supplied scalar or spinor components without expanding n*value."""
+    """Count components and optionally check a selected seed without expanding n*value."""
     if "MAGMOM" not in tags:
-        return None
+        return "expected_magmom_missing" if expected_collinear is not None else None
     spinor = any(
         str(tags.get(tag, "")).strip().strip(".").upper() in {"TRUE", "T", "1", "YES"}
         for tag in ("LSORBIT", "LNONCOLLINEAR")
     )
+    if expected_collinear is not None:
+        if spinor or str(tags.get("ISPIN", "")).strip() != "2":
+            return "expected_collinear_ispin2"
+        if (len(expected_collinear) != atom_count or
+                any(type(x) not in (float, int) or not math.isfinite(x) for x in expected_collinear)):
+            return "expected_magmom_invalid"
     count = 0
+    first_difference = None
     for field in str(tags["MAGMOM"]).split():
         match = re.fullmatch(
             r"(?:(\d+)\*)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?)", field
@@ -40,9 +48,19 @@ def magmom_blocker(
             return "magmom_invalid_value"
         if repeat <= 0:
             return "magmom_invalid_value"
+        if expected_collinear is not None and first_difference is None:
+            actual = float(match[2].lower().replace("d", "e"))
+            for index in range(count, min(count + repeat, atom_count)):
+                expected = expected_collinear[index]
+                # magnetic_candidate formats manual seeds to eight significant digits.
+                if actual not in (expected, float(f"{expected:.8g}")):
+                    first_difference = index
+                    break
         count += repeat
     if count != atom_count * (3 if spinor else 1):
         return "magmom_count_mismatch"
+    if first_difference is not None:
+        return f"magmom_mismatch_at_zero_based_site:{first_difference}"
     # The LNONCOLLINEAR manual explicitly identifies this release.
     if spinor and vasp_version == "6.5.0" and str(tags.get("ISPIN", "")).strip() == "2":
         return "vasp_6_5_0_noncollinear_ispin2_magmom"
@@ -201,6 +219,45 @@ def magnetic_candidate(name: str, values: list[float]) -> dict[str, Any]:
         "requires_review": True,
         "moments_mu_b": values,
         "incar_overrides": {"ISPIN": 2, "MAGMOM": " ".join(f"{value:.8g}" for value in values)},
+    }
+
+
+def site_group_candidates(
+    symbols: list[str], groups: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Seed selected sites without identifying spin centres from the material name."""
+    if not symbols or not isinstance(groups, list) or not 1 <= len(groups) <= 16:
+        raise ValueError("require_structure_and_1_to_16_site_groups")
+    base = [0.0] * len(symbols)
+    for group in groups:
+        magnitude = group["moment_mu_b"]
+        if (type(magnitude) not in (int, float) or not math.isfinite(magnitude)
+                or magnitude <= 0 or not group["indices"]):
+            raise ValueError("require_positive_moment_and_site_indices")
+        for index in group["indices"]:
+            if type(index) is not int or not 0 <= index < len(base):
+                raise ValueError("magnetic_site_out_of_range")
+            if base[index] != 0:
+                raise ValueError("magnetic_site_assigned_twice")
+            if symbols[index] != group["symbol"]:
+                raise ValueError("magnetic_site_element_mismatch")
+            base[index] = float(magnitude)
+    candidates = [magnetic_candidate("parallel", base)]
+    # For two groups reversing either one differs only by global spin reversal.
+    if len(groups) > 1:
+        for number in range(1 if len(groups) == 2 else 0, len(groups)):
+            values = base.copy()
+            for index in groups[number]["indices"]:
+                values[index] *= -1
+            candidates.append(magnetic_candidate(f"reverse_group_{number}", values))
+    return {
+        "status": "candidate",
+        "method": "site_groups.collinear.v1",
+        "groups": groups,
+        "index_base": 0,
+        "unassigned_moment_mu_b": 0.0,
+        "exhaustive": False,
+        "candidates": candidates,
     }
 
 

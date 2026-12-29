@@ -65,7 +65,39 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。后者对应实际拟写的 POSCAR，去掉静态计算不需要的速度行或应用约束时两者可不同。遇到 `structure_identity_changed` 时先检查来源并重新预览。预览不沿用目标目录的旧验证或提交凭据。写入后检查本次生成的文件及交接结果。
 
+### 周期边界与网格
+
+从结构来源核对物理周期，按晶格 **a、b、c** 顺序传 `periodic_boundary_flags`。换轴时同步置换这三个布尔值。仅旋转整个模型不改变顺序。POSCAR 没有物理周期标记，缺省时检查 `structure_summary.boundary`。其中 `candidate_flags` 用各晶面法向的最大周期核间空隙与 8 Å 比较，孔道、缺陷、大晶胞和小真空都可能误判。标为 `provisional` 时先确认周期再生成输入。显式标记优先于 `surface_axis`，二者避免混用。
+
+```json mcp=vasp_recommend_task_settings case=wire_c
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/wire","task_family":"adsorption","periodic_boundary_flags":[false,false,true],"maximum_reciprocal_spacing_inv_angstrom":0.15}}
+```
+
+把 `recommendation.kpoints.plan_arguments` 传给 `vasp_kpoints_plan`。示例间距单位 Å⁻¹，按含 2π 的倒格矢长度除以间距向上取整，不能直接当作 VASPKIT 的 Kspacing。分子三向只取 Γ。链用 `wire-1d`，两真空向各一个点且零偏移，沿链比较 `convergence_meshes` 中的能量差与力，另测横向真空。二维用 `slab-2d`，核对法向和面内密度。晶体、三维周期缺陷都传三个 true。网格建议仅作起点。
+
+间距也可逐轴传入，真空方向填 `null`，例如上例可用 `[null,null,0.15]`。周期方向填 `null` 时保留模板起始值。核对返回的三轴上限和实际间距，再交给收敛检查。
+
+用 `vasp_task_family_check` 做 `task_family=convergence`、`mode=preflight` 预检。固定几何的 `modeling_request.axis=kpoints` 可用一维或二维原始快照，保持 `source_structure.pbc` 和内容哈希。将候选网格序列作为 `values`，核对每点的 `input_bundle_arguments`。每个真空方向始终只有一个零偏移点。该流程限固定超胞单点能量比较，不生成表面参照态。预检通过后仍需检查各点真实计算和收敛回执。
+
+检查 `application_plan.preview_parameters`，补本地 `workdir` 与同源 `poscar_path` 后传给 `vasp_input_bundle_compile`。预览保留结构哈希及网格预期。检查写入依据后再物化，用同一 `periodic_boundary_flags` 和 `expected_kpoints` 调 `vasp_validate_input_set`，核对 `input_settings` 的网格、偏移、INCAR 和约束数。材料维度不能单独决定偶极修正。直接编译时给出周期标记会移除模板假定的 c 向修正，采用前需明确传入已核实的覆盖值。
+
+态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
+
+已有逐轴约束按原样保留。链、管壁与无可动支撑层的单层不自动固定。二维支撑层从最大周期间隙之后沿正倒格法向分组，层内投影容差 0.35 Å。最大间隙并列时需人工指定层的起点。核对朝向、重构、层数及吸附物身份，再决定是否使用预览里的零基约束组。吸附体系需提供 `adsorbate_indices` 或 `slab_indices`。
+
+显式结构接口 `vasp_input_render` 使用 `request.canonical_structure.periodic_boundary_flags`，同时提供三个非共面的晶格矢量和明确的 `kpoints`。物理真空方向仍有周期镜像，须另测胞间隔。用 `vasp_input_restore` 和原始 `receipt_sha256` 核对结构标记和渲染内容。该回执仅验证内存渲染，不授权执行。
+
 ### Magnetic seed preview
+
+下例按 Fe、Fe、O、O 的 POSCAR 顺序指定两个磁性中心。磁组始终从 0 编号，独立于支撑层编号。元素、范围或分组冲突时先检查排序。未指定的位点以零为初值，可单独给配体或缺陷附近位点设组。
+
+```json mcp=vasp_recommend_task_settings case=oxide_sites
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/oxide","task_family":"slab","periodic_boundary_flags":[false,true,true],"maximum_reciprocal_spacing_inv_angstrom":0.32,"magnetic_order":{"mode":"site_groups","site_groups":[{"symbol":"Fe","indices":[0],"moment_mu_b":4},{"symbol":"Fe","indices":[1],"moment_mu_b":4}]}}}
+```
+
+从 `recommendation.magnetic_order.candidates` 逐个合并 `incar_overrides` 到预览参数的同名字段，保留其他已核实的设置。将所选候选的 `moments_mu_b` 原样传入编译和预检的 `expected_collinear_moments_mu_b`，复查 `input_settings.collinear_seed_matches`。位点不符时按从 0 开始的索引核对符号与排序。未传期望值时该项为空。
+
+候选只覆盖平行及单组反向的共线初值，不能推定氧化态、U 值或基态。SOC 需按自旋基底另给矢量。比较独立启动、同结构同方法的收敛解，检查末态局域磁矩、总磁矩、能量和几何。未完成的候选保留待查。
 
 下例把[双原子 Fe 共线候选](../vasp-calculation-brain/SKILL.md#adsorption-and-magnetic-controls)中的反平行初值交给输入预览。核对 `files.INCAR.content` 的位点顺序，`defer_potcar` 下缺少 PAW 文件，不能提交。这组网格只用于演示参数传递。
 

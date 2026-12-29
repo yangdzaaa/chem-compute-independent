@@ -47,6 +47,7 @@ from chem_compute_vasp.incar_annotations import (
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
+from chem_compute_vasp.periodic_sampling import grid_problems, periodic_flags
 from chem_compute_vasp.task_families import (
     ForbiddenSideEffectError,
     QualificationBoundaryError,
@@ -306,6 +307,11 @@ class VaspExplicitInputRenderingRequest(BaseModel):
             raw = value.get(key)
             if isinstance(raw, Mapping) and set(raw) - model.model_fields.keys():
                 raise ValueError(f"{key} has unsupported fields")
+        structure = value.get("canonical_structure")
+        if isinstance(structure, Mapping):
+            # Do not let Pydantic turn strings such as "false" into a declared vacuum axis.
+            flags = structure.get("periodic_boundary_flags")
+            periodic_flags(list(flags) if isinstance(flags, tuple) else flags)
         kpoints = value.get("kpoints")
         if isinstance(kpoints, Mapping):
             mesh = kpoints.get("mesh", [])
@@ -1516,7 +1522,16 @@ def _validate_render_structure(
         raise ValueError("canonical_structure.coordinate_ref must match coordinate_set")
     if request.canonical_structure.element_symbols != request.coordinate_set.atom_labels:
         raise ValueError("canonical_structure.element_symbols must match coordinate_set labels")
-    if request.canonical_structure.periodic_boundary_flags != (True, True, True):
+    flags = request.canonical_structure.periodic_boundary_flags
+    if isinstance(request, VaspExplicitInputRenderingRequest):
+        # Here the caller supplies all three cell vectors and an explicit regular grid.
+        # Physical vacuum axes remain in the receipt, even though VASP repeats the cell.
+        if flags is None:
+            raise ValueError("VASP input rendering requires explicit periodic boundary flags")
+        problems = grid_problems(flags, request.kpoints.mesh, request.kpoints.shift)
+        if problems:
+            raise ValueError(", ".join(problems))
+    elif flags != (True, True, True):
         raise ValueError("VASP input rendering requires fully periodic boundary flags")
     if request.coordinate_mode != request.coordinate_set.coordinate_system.lower():
         raise ValueError("coordinate_mode must match coordinate_set.coordinate_system")

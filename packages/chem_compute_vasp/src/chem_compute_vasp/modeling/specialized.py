@@ -23,6 +23,7 @@ from chem_compute_vasp.modeling.defects import DefectModelingRequest, enumerate_
 from chem_compute_vasp.modeling.elastic import ElasticStrainRequest, build_elastic_strain_candidates
 from chem_compute_vasp.modeling.phonon import PhononDisplacementRequest, build_phonon_displacements
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
+from chem_compute_vasp.periodic_sampling import grid_problems
 
 SPECIALIZED_POLICY = "static-specialized-series.v1"
 _METHOD_TAGS = (
@@ -166,8 +167,18 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     if not isinstance(values, list) or not 3 <= len(values) <= 32:
         raise ValueError("convergence_requires_3_to_32_points")
     source = LocalStructureSnapshot.model_validate(request["source_structure"])
-    if not all(source.pbc) or not source.species:
+    # Only a fixed-cell mesh scan can reuse low-dimensional snapshots directly.
+    # Surface references and cell transformations have their own geometry contracts.
+    if not source.species or (not all(source.pbc) and (
+        axis != "kpoints" or not any(source.pbc) or observable
+    )):
         raise ValueError("periodic_source_required")
+    if not all(source.pbc):
+        if np.linalg.matrix_rank(source.lattice_angstrom) != 3:
+            raise ValueError("convergence_requires_full_supercell")
+        limits = parameters.get("maximum_reciprocal_spacing_inv_angstrom")
+        if limits and any(not active and limit is not None for active, limit in zip(source.pbc, limits, strict=True)):
+            raise ValueError("vacuum_axis_spacing_limit_must_be_null")
     if observable:
         reference = LocalStructureSnapshot.model_validate(parameters["reference_structure"])
         if not all(reference.pbc) or not reference.species:
@@ -193,6 +204,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
         if axis in ("kpoints", "supercell"):
             if not isinstance(value, list) or len(value) != 3 or any(type(n) is not int or n < 1 for n in value):
                 raise ValueError("positive_integer_triplet_required")
+            if issues := grid_problems(source.pbc, value, (0, 0, 0)):
+                raise ValueError(issues[0])
             point = value
         else:
             if not _positive(value) or (axis == "layers" and type(value) is not int):
@@ -399,6 +412,9 @@ def point_input(entry: dict[str, Any]) -> dict[str, Any]:
     if axis == "encut":
         return {"incar_overrides": {"ENCUT": value}}
     if axis == "kpoints":
+        flags = entry.get("structure", {}).get("pbc")
+        if flags and not all(flags):
+            return {"kpoints": value, "periodic_boundary_flags": list(flags)}
         return {"kpoints": value}
     if axis == "encut_kpoints":
         return {"incar_overrides": {"ENCUT": value["encut"]}, "kpoints": value["kpoints"]}
@@ -1489,6 +1505,10 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
                 or not np.array_equal(planned_mesh.kpts, run.kpoints.kpts)
                 or not np.allclose(planned_mesh.kpts_shift, run.kpoints.kpts_shift, rtol=0, atol=1e-10)):
             raise ValueError("convergence_collected_kpoints_mismatch")
+        if axis == "kpoints" and not all(expected.pbc):
+            for grid in (planned_mesh, run.kpoints):
+                if issues := grid_problems(expected.pbc, grid.kpts[0], grid.kpts_shift):
+                    raise ValueError(issues[0])
     contcar = read_poscar("CONTCAR")
 
     def constraint_mask(structure_file: Poscar) -> NDArray[np.bool_]:
