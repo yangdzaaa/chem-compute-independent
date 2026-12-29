@@ -48,24 +48,32 @@ def _research_blocked(
     }
 
 
+def _declared_root(value: object) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("research_project_root_required")
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError("project_root_invalid") from exc
+    if path.is_symlink():
+        raise ValueError("project_root_invalid")
+    return path.resolve()
+
+
 def _research_project_root(arguments: JsonDict) -> str:
-    resources = arguments.get("available_resources") or {}
-    declared = [
-        value
-        for value in (
-            arguments.get("project_root"),
-            resources.get("project_root"),
-            resources.get("workspace_root"),
-        )
-        if value
-    ]
+    resources = arguments.get("available_resources", {})
+    if not isinstance(resources, dict):
+        raise ValueError("available_resources_invalid")
+    # Explicit empty or malformed declarations cannot fall through to a
+    # different project inherited from the server process.
+    declared = [source[key] for source, key in (
+        (arguments, "project_root"), (resources, "project_root"), (resources, "workspace_root"),
+    ) if key in source]
     if not declared:
         declared = [os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or ""]
-    if any(not isinstance(value, str) or not value.strip() for value in declared):
-        raise ValueError("research_project_root_required")
-    if len({str(Path(value).expanduser().resolve()) for value in declared}) != 1:
+    if len({_declared_root(value) for value in declared}) != 1:
         raise ValueError("research_project_root_conflict")
-    return declared[0]
+    return str(declared[0])
 
 
 def _research_persistence_error(exc: Exception) -> JsonDict:
@@ -144,12 +152,15 @@ def _research_local_output_identity(arguments: JsonDict, root: Path) -> JsonDict
     return identity
 
 
+def _research_validate_arguments_scope(arguments: JsonDict, root: Path) -> None:
+    if "project_root" in arguments and _declared_root(arguments["project_root"]) != root:
+        raise ValueError("research_project_root_conflict")
+
+
 def _research_validate_step_scope(steps: list[Any], project_root: str) -> None:
     root = Path(project_root).expanduser().resolve()
     for step in steps:
-        declared = step.arguments.get("project_root")
-        if declared and Path(str(declared)).expanduser().resolve() != root:
-            raise ValueError("research_project_root_conflict")
+        _research_validate_arguments_scope(step.arguments, root)
 
 
 def _research_contains_redacted(value: Any) -> bool:
@@ -181,8 +192,12 @@ def _research_bind_task(plan: JsonDict, tool_name: str, arguments: JsonDict) -> 
     return {**arguments, **expected}
 
 
-def _revised_research_scope(store: Any, plan: JsonDict, branch_ref: str | None = None) -> JsonDict | None:
+def _revised_research_scope(
+    store: Any, plan: JsonDict, branch_ref: str | None = None, *, require_same_goal: bool = False,
+) -> JsonDict | None:
     """Check the saved scientific scope before dispatching another stage."""
+    from chem_compute_campaign.research_goal_classification import research_execution_conflict
+
     objective_ref = plan.get("objective_ref")
     if not objective_ref:
         return None
@@ -204,9 +219,15 @@ def _revised_research_scope(store: Any, plan: JsonDict, branch_ref: str | None =
         reason = "research_objective_missing"
     elif branch_ref and (objective["branch_states"].get(branch_ref) or {}).get("status") == "deferred":
         reason = "research_plan_branch_deferred"
-    elif branch_scope(saved) != branch_scope(scope) or (
-        not branch_ref and plan.get("goal_revision") != objective["goal_revision"]
+    elif (require_same_goal and saved != scope) or branch_scope(saved) != branch_scope(scope):
+        reason = "research_plan_scope_revised"
+    elif plan.get("goal_revision") != objective["goal_revision"] and (
+        require_same_goal or not branch_ref or saved == scope
+        or research_execution_conflict(objective["user_goal_text"])
     ):
+        # Only a localized change to sibling branches can leave this branch
+        # runnable after a goal revision. Reusing the entire old manifest
+        # does not demonstrate which branch the user changed.
         reason = "research_plan_scope_revised"
     if reason is None:
         return None
