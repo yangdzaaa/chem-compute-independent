@@ -251,6 +251,10 @@ def _mapped_adsorbate(candidate: JsonDict, mapping: list[int]) -> JsonDict | Non
             raise ValueError("candidate_adsorbate_record_index_invalid")
         if all("atom_id" in p for p in props):
             result["source_atom_ids"] = [p["atom_id"] for p in props]
+        if all("parent_source_index" in p for p in props):
+            result["parent_source_indices"] = [p["parent_source_index"] for p in props]
+        if all("id" in p for p in props):
+            result["source_ids"] = [p["id"] for p in props]
     return result
 
 

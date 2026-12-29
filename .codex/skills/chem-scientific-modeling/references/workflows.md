@@ -245,6 +245,18 @@
 
 帧号从零开始，−1 表示末帧。零振幅应保持第一帧结构不变。真实位移按原子顺序给笛卡尔向量，核对向量归一化和振幅单位，使乘积为 Å。正负扰动后分别核对连通性与端点，不能仅凭位移确定反应路径。
 
+从多帧 XYZ 提取带电子态的末帧时，保留原始头行和坐标，核对 `resolved_frame_index`、`output_sha256` 与 `declared_state`。带 Properties、晶胞或周期标记的帧要把输出名改成 `.extxyz`。下面用 H₂ 的两帧普通 XYZ，末帧声明 `Charge=1 Multiplicity=2`，参考端点亦为同一电荷和多重度。示例的行映射要求已确认两行氢的对应关系。
+
+```json mcp=structure_extract_scan_endpoint case=selected_state
+{"server":"structure","tool":"structure_extract_scan_endpoint","arguments":{"trajectory_path":"/project/scan.xyz","frame_index":-1,"output_path":"/project/product.xyz"}}
+```
+
+```json mcp=structure_align_qst_endpoints case=declared_endpoints
+{"server":"structure","tool":"structure_align_qst_endpoints","arguments":{"reactant_path":"/project/reactant.xyz","product_path":"/project/product.xyz","product_atom_mapping":[1,0],"output_dir":"/project/aligned"}}
+```
+
+QST 各端点已声明的电荷和多重度必须相容。遇到 `qst_declared_state_mismatch` 时回到原记录核对体系及电子态，再用空目录重试。缺值仍未知，对齐完成后仍要检查计算输入。
+
 ```json mcp=structure_build_surface_adsorbate case=finite_cluster
 {"server":"structure","tool":"structure_build_surface_adsorbate","arguments":{"slab_path":"/project/Cu4.xyz","adsorbate_path":"/project/CO.xyz","output_dir":"/project/cluster","site_types":["top","bridge","hollow"],"height":1.8}}
 ```
@@ -261,6 +273,14 @@
 
 路径替换为已有输入和未占用的输出。通过 `chem_compute_call_tool` 读取 `result`。记录和原子行均从 0 开始，`frame=-1` 取末条。只选一帧时多记录文件必须指定 `frame`，检查返回的 `frame_index` 和 `frame_count`。追加整段轨迹用 `append_input_paths`，与选帧互斥。
 
+```json mcp=structure_check_connectivity case=state_frame
+{"server":"structure","tool":"structure_check_connectivity","arguments":{"structure_path":"/project/scan.xyz","frame":-1}}
+```
+
+对上述 H₂ 末帧核对 `identity_record.charge.value=1` 和 `spin_multiplicity.value=2`。XYZ 中 `charge`、`multiplicity`（或 `spin_multiplicity`）忽略键名大小写，可用引号。普通注释中的描述不能提供电荷。只在已知电荷、元素齐全的有限分子上核对电子数、多重度上限和奇偶性。SD 图按形式电荷和未列出的氢计数。周期结构不做孤立分子推断。重复声明、矛盾状态或非 Å 长度单位要回查原输入，确认单位后换算坐标及晶格，勿只改标签。未声明的多重度不能从键长猜测。
+
+有 `atom_id` 或 `id` 的轨迹用 ExtXYZ 或 ASE traj 追加并核对 `identity_round_trip=verified`。各帧元素、周期和逐行 ID 必须一致，已声明的状态不得冲突。遇到映射失效时从未改动的源帧恢复，按每帧实际原子顺序重新建映射。POSCAR 需另存转换回执，在 `atom_mapping` 中区分 `output_to_source`（当前输入行）、`output_atom_ids`、`output_ids` 和 `output_source_indices`（上游父行），按 `potcar_order` 配赝势。核对 `source_declared_state`，POSCAR 本身不携带这些电子态字段。
+
 ```json mcp=structure_check_connectivity case=graph_record
 {"server":"structure","tool":"structure_check_connectivity","arguments":{"structure_path":"/project/ligand.sdf","frame":0}}
 ```
@@ -276,6 +296,10 @@ SDF/MOL 的 `identity_record.scope=declared_molecular_graph` 使用 RDKit 解析
 ```
 
 ExtXYZ 头包含选中记录的完整 SD 内容，包括原有属性。只在可共享相同数据的范围内传递。检查 `sd_record_sha256` 与恢复文件的 `output_sha256` 一致。坐标、顺序、约束或记录不匹配时保留原件，改用对应真实新几何的分子记录。普通 XYZ 不能恢复键级。
+
+`sd_origin_check=consistent` 表明来源摘要、选帧、总帧数及记录摘要内部一致，不能证明签发身份。旧文件可能返回 `legacy_unverified`，应与原始 SD 文件及其选帧核对。
+
+有限 XYZ 或 ExtXYZ 通过 `structure_convert_with_ase` 显式指定 `output_format="xyz"` 时，会在第二行写回已知的电荷和多重度，核对 `state_round_trip=verified`。粒子属性另见回执 `source_particle_columns`。普通 XYZ 不承载固定轴、晶胞和 SD 图，需保留这些信息时选用对应的扩展或原生格式。工作台中保留的原子换序时要同时移动其 ID 及父行索引，绑定 SD 图的文件应先恢复到 SD 记录。
 
 用 `structure_conformer_search` 或 `structure_mmff_optimize` 处理多记录 SDF 也要选帧。普通 XYZ 要提供显式氢顺序匹配的 SMILES。收到 `candidate_connectivity_changed` 或 `candidate_stereochemistry_changed` 时核对行号、距离和手性，距离判据不适用时用含真实键表的 SDF。保存为 SDF，核对 `output_to_source`，补加的 H 没有原始行号。构象优化不会沿用原记录的能量。
 

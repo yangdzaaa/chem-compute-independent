@@ -110,6 +110,7 @@ from ase.io.formats import filetype, get_compression, open_with_compression
 import json
 from hashlib import file_digest, sha256
 from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, selected_frame, xyz_frame_offsets
+from chem_compute_core.project_structure_io import bind_trajectory_columns, declared_state, particle_columns, restore_trajectory_columns
 input_path, output_path, input_format, output_format, frame, receipt = sys.argv[1:7]
 append_paths = sys.argv[7:]
 report = {}
@@ -139,20 +140,29 @@ def snapshots(source):
                 raise ValueError("append_requires_unbound_trajectory")
             yield image
     else:
-        yield from iread(source,index=":",format=fmt)
+        for image in iread(source,index=":",format=fmt):
+            if fmt=="traj":
+                restore_trajectory_columns(image)
+            yield image
 if append_paths:
     if output_type in {"vasp","sdf","mol"} or checked_format(input_path) in {"sdf","mol"}:
         raise ValueError("trajectory_target_or_source_not_supported")
     atoms = []
     identity = None
+    known_state = {}
     for source in [input_path, *append_paths]:
         count = 0
         for snapshot in snapshots(source):
             count += 1
             require_ordered_ase_sites(snapshot)
-            signature = (tuple(snapshot.numbers), tuple(snapshot.pbc),tuple(snapshot.arrays.get("atom_id",())))
+            signature = (tuple(snapshot.numbers), tuple(snapshot.pbc),particle_columns(snapshot))
             if identity is not None and identity != signature:
                 raise ValueError("trajectory_atoms_or_periodicity_changed")
+            for field, value in declared_state(snapshot).items():
+                if known_state.setdefault(field, value) != value:
+                    raise ValueError("trajectory_declared_state_changed")
+            if output_type not in {"extxyz","traj"} and (known_state or signature[2]):
+                raise ValueError("trajectory_identity_requires_extxyz_or_traj")
             identity = signature
             atoms.append(snapshot)
             if len(atoms) > 10000:
@@ -173,6 +183,7 @@ else:
                       frame_index=metadata["frame_index"], frame_count=metadata["frame_count"])
         source_sd = bound_sd_record(atoms)
         if source_sd:
+            report["sd_origin_check"]=metadata.get("sd_origin_check","consistent")
             if output_type not in {"sdf","extxyz"}:
                 raise ValueError("sd_graph_requires_extxyz_or_sdf")
             report.update(sd_record_sha256=sha256(source_sd[0]).hexdigest(),
@@ -189,6 +200,7 @@ else:
                 count = len(trajectory)
                 index = selected_frame(count,selected,"multiple_structure_frames_require_explicit_frame_selection")
                 atoms = trajectory[index]
+                restore_trajectory_columns(atoms)
                 after = os.stat(input_path)
                 if (not os.path.samestat(before,after) or before.st_size != after.st_size
                         or before.st_mtime_ns != after.st_mtime_ns):
@@ -203,6 +215,15 @@ else:
         else:
             atoms = read(input_path, format=fmt, index=selected)
     require_ordered_ase_sites(atoms)
+    if fmt in {"xyz","extxyz","traj","sdf","mol"}:
+        state=declared_state(atoms)
+        if source_sd:
+            state={"charge":source_sd[1]["charge"]["value"],
+                   "multiplicity":source_sd[1]["spin_multiplicity"]["value"]}
+        if state:
+            report["source_declared_state"]=state
+        if output_type not in {"vasp","traj","extxyz"} and particle_columns(atoms):
+            report["source_particle_columns"]=particle_columns(atoms)
     coordinate_export = output_type == "vasp" and fmt in {"xyz","extxyz","traj"}
     if group_by_element is not None and not coordinate_export:
         raise ValueError("element_grouping_requires_xyz_or_traj_to_vasp")
@@ -225,24 +246,50 @@ if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
     for image in images:
         image.set_momenta(None)
 verify = None
+write_options = {}
+plain_state = (output_type == "xyz" and not append_paths and not atoms.pbc.any()
+               and report.get("source_declared_state"))
+if plain_state:
+    write_options["comment"]=" ".join(f"{k}={v}" for k,v in plain_state.items())
 constrained = any(image.constraints for image in images)
-if constrained or "atom_mapping" in report or source_sd:
+if output_type=="traj":
+    for image in images:
+        bind_trajectory_columns(image)
+check_identity = output_type in {"traj","extxyz"} and any(
+    particle_columns(image) or declared_state(image) for image in images)
+if constrained or "atom_mapping" in report or source_sd or check_identity or plain_state:
     from chem_compute_core.project_constraints import (
         prepare_constrained_export, verify_constrained_export,
     )
     for image in images:
         prepare_constrained_export(image, output_type)
     def verify(staged):
+        if plain_state:
+            with open_with_compression(staged,"rb") as stream:
+                exported,_ = read_xyz_record(stream.read(),0)
+            if declared_state(exported)!=plain_state:
+                raise ValueError("identity_round_trip_mismatch")
+            report["state_round_trip"]="verified"
+            report["output_sha256"]=sha256(staged.read_bytes()).hexdigest()
+            Path(receipt).write_text(json.dumps(report),encoding="utf-8")
+            return
         frames = iread(staged, index=":", format=output_type)
         for before, after in zip(images, frames, strict=True):
             verify_constrained_export(before, after, output_type)
+            if check_identity:
+                if output_type=="traj":
+                    restore_trajectory_columns(after)
+                if particle_columns(before)!=particle_columns(after) or declared_state(before)!=declared_state(after):
+                    raise ValueError("identity_round_trip_mismatch")
             if source_sd and source_sd != bound_sd_record(after):
                 raise ValueError("bound_sd_record_round_trip_mismatch")
-        if source_sd or "atom_mapping" in report:
+        if check_identity:
+            report["identity_round_trip"]="verified"
+        if source_sd or "atom_mapping" in report or check_identity:
             report["output_sha256"] = sha256(staged.read_bytes()).hexdigest()
             Path(receipt).write_text(json.dumps(report),encoding="utf-8")
 Path(receipt).write_text(json.dumps(report), encoding="utf-8")
-write(output_path, atoms, format=output_type, verify=verify)
+write(output_path, atoms, format=output_type, verify=verify, **write_options)
 if constrained:
     print("constraint_round_trip_verified")
 print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(atoms)} atoms")
@@ -302,6 +349,28 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "bound_sd_record_geometry_or_mapping_changed",
             "bound_sd_record_state_changed",
             "invalid_or_duplicate_atom_id",
+            "invalid_or_duplicate_id",
+            "invalid_or_duplicate_source_index",
+            "duplicate_extxyz_key",
+            "duplicate_sd_field",
+            "duplicate_trajectory_key",
+            "invalid_extxyz_properties",
+            "invalid_extxyz_move_mask",
+            "invalid_extxyz_pbc",
+            "invalid_xyz_vectors",
+            "invalid_extxyz_header",
+            "unsupported_coordinate_unit",
+            "invalid_electronic_state",
+            "invalid_declared_charge",
+            "invalid_declared_multiplicity",
+            "conflicting_native_multiplicity",
+            "bound_sd_record_origin_changed",
+            "trajectory_particle_mapping_changed",
+            "unexpected_trajectory_mapping",
+            "trajectory_atoms_or_periodicity_changed",
+            "trajectory_declared_state_changed",
+            "trajectory_identity_requires_extxyz_or_traj",
+            "identity_round_trip_mismatch",
         ):
             if reason in (result.get("stderr") or ""):
                 result.update(blockers=[reason], output_written=False)

@@ -686,6 +686,8 @@ def _check_source(
     capabilities = candidate_operation_capabilities(source)
     unsupported = next((item for item in capabilities if not item["supported"]), None)
     common = source.get("metadata") or {}
+    if "bound_sd_record_requires_graph_aware_export" in source.get("blockers", []):
+        raise ScientificEditError("bound_sd_record_requires_graph_aware_export")
     if common.get("is_ordered") is False or common.get("partial_occupancy"):
         raise ScientificEditError("ordered_full_occupancy_structure_required")
     if common.get("frames", 1) != 1:

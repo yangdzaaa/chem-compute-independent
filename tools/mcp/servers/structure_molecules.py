@@ -24,8 +24,8 @@ from servers.structure_surface_builders import (
     unique_site_requests,
 )
 from servers.structure_values import (
+    plain_xyz_record,
     read_single_xyz,
-    read_xyz_frames,
     safe_name,
     structure_boundary,
     write_xyz_frame,
@@ -66,49 +66,84 @@ def structure_align_atom_order(arguments: JsonDict, *, process_executor) -> Json
 
 def structure_align_qst_endpoints(arguments: JsonDict, *, process_executor) -> JsonDict:
     output_dir = Path(str(arguments["output_dir"])).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    outputs = []
-    for key, name, mapping_key in [
+    inputs = [
         ("reactant_path", "reactant.xyz", None),
         ("product_path", "product.xyz", "product_atom_mapping"),
-        ("ts_guess_path", "ts_guess.xyz", "ts_guess_atom_mapping"),
-    ]:
-        if arguments.get(key):
-            target = output_dir / name
-            bridge_arguments = {
-                "reference_path": arguments["reactant_path"],
-                "target_path": arguments[key],
-                "output_path": str(target),
-            }
-            if key == "reactant_path":
-                bridge_arguments["atom_mapping"] = list(
-                    range(len(read_single_xyz(Path(arguments[key]))))
+    ]
+    if arguments.get("ts_guess_path"):
+        inputs.append(("ts_guess_path", "ts_guess.xyz", "ts_guess_atom_mapping"))
+    targets = [output_dir / name for _, name, _ in inputs]
+    outputs = []
+    try:
+        records = [plain_xyz_record(Path(arguments[key])) for key, _, _ in inputs]
+        states = [state for _, state in records]
+        for field in ("charge", "multiplicity"):
+            if len({s[field] for s in states if field in s}) > 1:
+                raise ValueError("qst_declared_state_mismatch")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with candidate_stage(targets[:-1], targets[-1]) as stage:
+            for (key, name, mapping_key), target, state in zip(
+                inputs, targets, states, strict=True
+            ):
+                bridge_arguments = {
+                    "reference_path": arguments["reactant_path"],
+                    "target_path": arguments[key],
+                    "output_path": str(stage / name),
+                }
+                if key == "reactant_path":
+                    bridge_arguments["atom_mapping"] = list(range(len(records[0][0])))
+                elif mapping_key and arguments.get(mapping_key) is not None:
+                    bridge_arguments["atom_mapping"] = arguments[mapping_key]
+                payload = run_rdkit_bridge(
+                    "align_atom_order", bridge_arguments, process_executor=process_executor
                 )
-            elif mapping_key and arguments.get(mapping_key) is not None:
-                bridge_arguments["atom_mapping"] = arguments[mapping_key]
-            payload = run_rdkit_bridge(
-                "align_atom_order", bridge_arguments, process_executor=process_executor
-            )
-            if key == "reactant_path":
-                payload["mapping_basis"] = "same_reference_source_identity"
-            outputs.append(payload)
-    blockers = [item for item in outputs if item.get("status") == "BLOCK"]
+                if payload.get("status") != "ok":
+                    raise ValueError(", ".join(payload.get("blockers") or ["qst_alignment_failed"]))
+                if plain_xyz_record(stage / name)[1] != state:
+                    raise ValueError("qst_declared_state_changed")
+                if key == "reactant_path":
+                    payload["mapping_basis"] = "same_reference_source_identity"
+                payload.update(
+                    output_path=str(target), output_refs=[str(target)], declared_state=state
+                )
+                outputs.append(payload)
+    except (OSError, ValueError) as exc:
+        reason = "local_output_exists" if isinstance(exc, FileExistsError) else str(exc)
+        return structure_boundary(
+            {"output_dir": str(output_dir), "outputs": [], "blockers": [reason]},
+            status="BLOCK",
+            side_effect_level="P0_readonly",
+        )
     return structure_boundary(
         {"output_dir": str(output_dir), "outputs": outputs},
-        status="BLOCK" if blockers else "ok",
+        status="ok",
         side_effect_level="P2_local_file_write",
     )
 
 
 def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
+    from chem_compute_core.file_output import publish_new_bytes
+    from chem_compute_core.project_structure_io import (
+        declared_state,
+        read_xyz_record,
+        xyz_frame_offsets,
+    )
+
     trajectory = Path(str(arguments["trajectory_path"])).resolve()
     output = Path(str(arguments["output_path"])).absolute()
-    frames = read_xyz_frames(trajectory)
+    raw = trajectory.read_bytes()
+    frames = list(xyz_frame_offsets(raw))
     frame_index = arguments.get("frame_index", -1)
     if type(frame_index) is not int or not -len(frames) <= frame_index < len(frames):
         raise ValueError("frame_index outside XYZ trajectory")
-    frame = frames[frame_index]
-    write_xyz_frame(output, frame)
+    start, end = frames[frame_index]
+    frame = raw[start:end]
+    atoms, meta = read_xyz_record(frame, 0)
+    if (
+        meta.get("extended_properties") or meta.get("declared_boundary") or atoms.pbc.any()
+    ) and output.suffix.lower() != ".extxyz":
+        raise ValueError("plain XYZ required; choose an .extxyz output to retain extended fields")
+    publish_new_bytes(output, frame)
     return structure_boundary(
         {
             "trajectory_path": str(trajectory),
@@ -116,6 +151,9 @@ def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
             "frame_index": frame_index,
             "resolved_frame_index": frame_index % len(frames),
             "frame_count": len(frames),
+            "source_sha256": hashlib.sha256(raw).hexdigest(),
+            "output_sha256": hashlib.sha256(frame).hexdigest(),
+            "declared_state": declared_state(atoms),
         },
         status="ok",
         side_effect_level="P2_local_file_write",
@@ -125,7 +163,7 @@ def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
 def structure_displace_along_imaginary_mode(arguments: JsonDict) -> JsonDict:
     structure_path = Path(str(arguments["structure_path"])).resolve()
     output_path = Path(str(arguments["output_path"])).absolute()
-    atoms = read_single_xyz(structure_path)
+    atoms, state = plain_xyz_record(structure_path)
     vectors = arguments.get("mode_vectors") or []
     amplitude = float(arguments.get("amplitude", 0.1))
     if not math.isfinite(amplitude) or any(
@@ -154,7 +192,7 @@ def structure_displace_along_imaginary_mode(arguments: JsonDict) -> JsonDict:
                 ],
             )
         )
-    write_xyz_frame(output_path, displaced)
+    write_xyz_frame(output_path, displaced, state=state)
     return structure_boundary(
         {"output_path": str(output_path), "atom_count": len(displaced), "amplitude": amplitude},
         status="ok",
@@ -523,7 +561,8 @@ def _bridge_structure(path: Path, input_format: str | None, action: str, frame: 
             "atom_properties": [{"move_mask_direct": mask} for mask in parsed["selective_flags"]],
         }
     if action == "align_atom_order" and fmt == "xyz":
-        return read_single_xyz(path), {"input_format": "xyz", "periodic": False, "lattice": None}
+        rows, state = plain_xyz_record(path)
+        return rows, {"input_format": "xyz", "periodic": False, "lattice": None, "state": state}
     if action == "align_atom_order" or fmt not in {"sdf", "mol", "xyz", "extxyz"}:
         raise ValueError(f"unsupported_structure_format:{fmt}")
     content = path.read_bytes()
@@ -707,7 +746,7 @@ try:
             "identity_record": {
                 "record_version": "chem.structure.connectivity_identity.v1",
                 "scope": "declared_molecular_graph" if declared is not None else "all_input_atoms_distance_derived_connectivity_only",
-                **{key:structure_info[key] for key in ("source_sha256","frame_index","frame_count","sd_source","sd_frame","canonical_smiles","coordinate_dimension","donor_idx0") if key in structure_info},
+                **{key:structure_info[key] for key in ("source_sha256","frame_index","frame_count","sd_source","sd_frame","sd_origin_check","canonical_smiles","coordinate_dimension","donor_idx0") if key in structure_info},
                 "structure_kind": (
                     "unclassified_periodic_cell"
                     if structure_info["periodic"]
@@ -761,7 +800,7 @@ try:
         }, status="ok" if not blockers else "REVIEW", side_effect_level="P0_readonly")))
         sys.exit(0)
     if action == "align_atom_order":
-        (reference, _), (target, _) = request["structures"]
+        (reference, _), (target, target_info) = request["structures"]
         ref_symbols = [symbol for symbol, _coord in reference]
         if len(target) != len(reference):
             print(json.dumps(boundary({"blockers": ["atom_count_mismatch"]}, status="BLOCK", side_effect_level="P0_readonly")))
@@ -800,7 +839,8 @@ try:
         path = Path(args["output_path"])
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as output:
-            print(len(aligned), "generated by Chem Compute RDKit bridge", sep="\n", file=output)
+            comment=" ".join(f"{k}={v}" for k,v in target_info["state"].items())
+            print(len(aligned), comment or "generated by Chem Compute RDKit bridge", sep="\n", file=output)
             for symbol, coord in aligned:
                 print(f"{symbol} {coord[0]:.10f} {coord[1]:.10f} {coord[2]:.10f}", file=output)
         print(json.dumps(boundary({

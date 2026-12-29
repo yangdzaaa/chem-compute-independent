@@ -6,9 +6,9 @@ import base64
 import io
 import json
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from chem_compute_core.project_constraints import (
     apply_geometry_constraints,
@@ -23,6 +23,13 @@ from chem_compute_core.project_scientific import (
     source_site_ids,
     structure_capabilities,
     structure_dto,
+)
+from chem_compute_core.project_structure_declarations import (
+    check_molecular_state,
+    check_sd_fields,
+    normalize_trajectory_info,
+    xyz_boolean,
+    xyz_header,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +74,7 @@ def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes
         or not np.isfinite(mol.GetConformer().GetPositions()).all()
     ):
         raise ValueError("invalid_molecular_geometry")
+    check_sd_fields(block, mol)
     return mol, block, index, len(ends)
 
 
@@ -110,6 +118,11 @@ def sd_identity(mol: Mol) -> dict[str, Any]:
     spin = int(mol.GetProp("multiplicity")) if mol.HasProp("multiplicity") else None
     if spin is not None and spin < 1:
         raise ValueError("invalid_multiplicity")
+    unlisted_h = sum(a.GetTotalNumHs() for a in mol.GetAtoms())
+    if all(a.GetAtomicNum() for a in mol.GetAtoms()):
+        check_molecular_state(
+            sum(a.GetAtomicNum() for a in mol.GetAtoms()) + unlisted_h, charge, spin
+        )
     donors = None
     if mol.HasProp("donor_idx0"):
         donors = [int(x) for x in mol.GetProp("donor_idx0").split(",")]
@@ -119,7 +132,7 @@ def sd_identity(mol: Mol) -> dict[str, Any]:
         **_conformer_parent(mol),
         "coordinate_dimension": 3 if mol.GetConformer().Is3D() else 2,
         "component_count": len(Chem.GetMolFrags(mol)),
-        "unrepresented_hydrogen_count": sum(a.GetTotalNumHs() for a in mol.GetAtoms()),
+        "unrepresented_hydrogen_count": unlisted_h,
         "canonical_smiles": Chem.MolToSmiles(mol, isomericSmiles=True),
         "donor_idx0": donors,
         "charge": {"value": charge, "presence": "formal_charge_sum"},
@@ -148,6 +161,17 @@ def sd_identity(mol: Mol) -> dict[str, Any]:
     }
 
 
+def _sd_binding(info: Mapping[str, Any]) -> str:
+    # A consistency check for the record's declared location, not authentication.
+    parts = [
+        info["cc_sd_source"],
+        int(info["cc_sd_frame"]),
+        int(info["cc_sd_count"]),
+        info["cc_sd_digest"],
+    ]
+    return "sha256:" + sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
 def sd_atoms(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
     """Bind the selected record, not the entire library, to a lossless ExtXYZ carrier."""
     import numpy as np
@@ -168,6 +192,7 @@ def sd_atoms(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
         cc_sd_count=count,
         cc_sd_source="sha256:" + sha256(content).hexdigest(),
     )
+    atoms.info["cc_sd_binding"] = _sd_binding(atoms.info)
     return atoms, dict(identity, frame_index=index, frame_count=count)
 
 
@@ -189,6 +214,10 @@ def bound_sd_record(atoms: Atoms) -> tuple[bytes, dict[str, Any]] | None:
         or not re.fullmatch("sha256:[a-f0-9]{64}", str(atoms.info.get("cc_sd_source")))
     ):
         raise ValueError("invalid_bound_sd_origin")
+    if "cc_sd_binding" in atoms.info and (
+        "cc_sd_digest" not in atoms.info or atoms.info["cc_sd_binding"] != _sd_binding(atoms.info)
+    ):
+        raise ValueError("bound_sd_record_origin_changed")
     encoded = atoms.info["cc_sd_record"]
     if not isinstance(encoded, str) or not encoded.startswith("b64:"):
         raise ValueError("invalid_bound_sd_record")
@@ -201,6 +230,7 @@ def bound_sd_record(atoms: Atoms) -> tuple[bytes, dict[str, Any]] | None:
         or atoms.cell.any()
         or atoms.constraints
         or "cc_source_index" not in atoms.arrays
+        or atoms.arrays["cc_source_index"].dtype.kind not in "iu"
         or not np.array_equal(atoms.arrays["cc_source_index"], np.arange(len(atoms)))
         or atoms.numbers.tolist() != [a.GetAtomicNum() for a in mol.GetAtoms()]
         or not np.allclose(atoms.positions, mol.GetConformer().GetPositions(), rtol=0, atol=6e-9)
@@ -239,36 +269,59 @@ def _xyz_block(content: bytes, frame: int | None) -> tuple[bytes, int, int]:
     return content[start:end], index, len(offsets)
 
 
-def _check_xyz_columns(lines: list[str]) -> bool:
+def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
     """ASE can supply zero positions or discard trailing fields. Require the actual geometry."""
-    from ase.io.extxyz import key_val_str_to_dict
-
-    parse_header: Callable[[str], dict[str, object]] = key_val_str_to_dict
-    header = parse_header(lines[1])
     properties = header.get("Properties", "species:S:1:pos:R:3")
     columns = str(properties).split(":")
     if len(columns) % 3:
         raise ValueError("invalid_extxyz_properties")
     offsets: dict[str, int] = {}
     width = 0
-    for name, size in zip(columns[::3], columns[2::3], strict=True):
+    mask_slice = None
+    for i in range(0, len(columns), 3):
+        name, kind, size = columns[i : i + 3]
+        lower = name.casefold()
+        if lower in {
+            "id",
+            "atom_id",
+            "source_index",
+            "cc_source_index",
+            "move_mask",
+            "species",
+            "pos",
+            "symbols",
+            "numbers",
+        }:
+            name = columns[i] = lower
         name = {"species": "symbols", "Z": "numbers", "pos": "positions"}.get(name, name)
         n = int(size)
         if (
-            name in offsets
+            not name
+            or name in offsets
             or n < 1
             or (name in {"symbols", "numbers"} and n != 1)
             or (name == "positions" and n != 3)
+            or (name in {"source_index", "cc_source_index", "numbers"} and (n != 1 or kind != "I"))
+            or (name in {"atom_id", "id"} and (n != 1 or kind not in {"I", "S"}))
+            or (name == "move_mask" and (kind != "L" or n not in {1, 3}))
         ):
             raise ValueError("invalid_extxyz_properties")
+        if name == "move_mask":
+            mask_slice = slice(width, width + n)
         offsets[name] = width
         width += n
     if "positions" not in offsets or not {"numbers", "symbols"}.intersection(offsets):
         raise ValueError("xyz_elements_and_positions_required")
-    for line in lines[2 : 2 + int(lines[0])]:
+    for row in range(2, 2 + int(lines[0])):
+        line = lines[row]
         values = line.split()
         if len(values) != width:
             raise ValueError("xyz_column_count_mismatch")
+        if mask_slice:
+            values[mask_slice] = [
+                "T" if xyz_boolean(v, field="move_mask") else "F" for v in values[mask_slice]
+            ]
+            lines[row] = " ".join(values)
         if "numbers" in offsets and "symbols" in offsets:
             from ase.data import atomic_numbers
 
@@ -276,7 +329,105 @@ def _check_xyz_columns(lines: list[str]) -> bool:
                 values[offsets["numbers"]]
             ):
                 raise ValueError("extxyz_species_number_mismatch")
-    return "Properties" in header
+    if "Properties" in header:
+        header["Properties"] = ":".join(columns)
+
+
+def particle_columns(atoms: Atoms) -> dict[str, list[int | str]]:
+    """IDs and parent indices stay separate from physical rows and from each other."""
+    return particle_properties(atoms.arrays, len(atoms))
+
+
+def particle_properties(properties: Mapping[str, Any], count: int) -> dict[str, list[int | str]]:
+    columns: dict[str, list[int | str]] = {}
+    for field in ("id", "atom_id", "source_index"):
+        if field not in properties:
+            continue
+        ids = properties[field]
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        # Multiple descendants of one parent require independent particle IDs.
+        parent = field == "source_index"
+        unique = not parent or not columns
+        if (
+            not isinstance(ids, list)
+            or len(ids) != count
+            or not (
+                all(type(i) is int for i in ids)
+                or (not parent and all(type(i) is str and i.strip() for i in ids))
+            )
+            or (parent and any(i < 0 for i in ids))
+            or (unique and len(set(ids)) != len(ids))
+        ):
+            raise ValueError(f"invalid_or_duplicate_{field}")
+        columns[field] = ids
+    return columns
+
+
+def _particle_digest(atoms: Atoms, columns: Mapping[str, object]) -> str:
+    """Detect stale row labels after an external edit or reordering of a trajectory."""
+    source = [atoms.numbers.tolist(), atoms.positions.tolist(), columns]
+    return sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def bind_trajectory_columns(atoms: Atoms) -> None:
+    """ASE traj drops custom arrays. Bind a copy to this exact snapshot in its info."""
+    if "cc_particle_mapping" in atoms.info:
+        raise ValueError("unexpected_trajectory_mapping")
+    if columns := particle_columns(atoms):
+        atoms.info["cc_particle_mapping"] = {
+            "columns": columns,
+            "digest": _particle_digest(atoms, columns),
+        }
+
+
+def restore_trajectory_columns(atoms: Atoms) -> None:
+    import numpy as np
+
+    normalize_trajectory_info(atoms.info)
+    if "cc_particle_mapping" not in atoms.info:
+        return
+    mapping = atoms.info.pop("cc_particle_mapping")
+    columns = mapping.get("columns") if isinstance(mapping, dict) else None
+    if (
+        not isinstance(columns, dict)
+        or not columns
+        or set(columns) - {"id", "atom_id", "source_index"}
+        or mapping.get("digest") != _particle_digest(atoms, columns)
+    ):
+        raise ValueError("trajectory_particle_mapping_changed")
+    for key, values in columns.items():
+        if key in atoms.arrays or not isinstance(values, list) or len(values) != len(atoms):
+            raise ValueError("trajectory_particle_mapping_changed")
+        atoms.arrays[key] = np.asarray(values)
+    if particle_columns(atoms) != columns:
+        raise ValueError("trajectory_particle_mapping_changed")
+
+
+def declared_state(atoms: Atoms) -> dict[str, int]:
+    import numpy as np
+
+    state = {}
+    for key in ("charge", "multiplicity"):
+        if key not in atoms.info:
+            continue
+        value = atoms.info[key]
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not float(value).is_integer()
+            or (key == "multiplicity" and value < 1)
+        ):
+            raise ValueError(f"invalid_declared_{key}")
+        state[key] = int(value)
+    if (
+        "cc_sd_record" not in atoms.info
+        and not atoms.pbc.any()
+        and "charge" in state
+        and (atoms.numbers > 0).all()
+    ):
+        check_molecular_state(int(atoms.numbers.sum()), state["charge"], state.get("multiplicity"))
+    return state
 
 
 def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
@@ -286,8 +437,30 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
     try:
         block, index, count = _xyz_block(content, frame)
         text = block.decode()
-        extended = _check_xyz_columns(text.splitlines())
-        atoms = read(io.StringIO(text), format="extxyz")
+        lines = text.splitlines()
+        header = xyz_header(lines[1])
+        _check_xyz_columns(lines, header)
+        # With VEC rows ASE unconditionally drops the header, including IDs and masks.
+        # Lift the cell into the same representation used by the ExtXYZ reader.
+        end = 2 + int(lines[0])
+        vectors = lines[end:]
+        if vectors:
+            if len(vectors) > 3 or "Lattice" in header:
+                raise ValueError("invalid_xyz_vectors")
+            cell = np.zeros((3, 3))
+            for axis, vector in enumerate(vectors):
+                parts = vector.split()
+                if len(parts) != 4 or parts[0] != f"VEC{axis + 1}":
+                    raise ValueError("invalid_xyz_vectors")
+                cell[axis] = parts[1:]
+            pbc = np.arange(3) < len(vectors)
+            if "pbc" in header and not np.all(pbc == header["pbc"]):
+                raise ValueError("invalid_xyz_vectors")
+            header.update(Lattice=cell.T, pbc=pbc.tolist())
+            lines[1] = lines[1].strip() or "VEC"
+        if vectors or "move_mask" in str(header.get("Properties", "")):
+            text = "\n".join(lines[:end]) + "\n"
+        atoms = read(io.StringIO(text), format="extxyz", properties_parser=lambda _: header.copy())
         if isinstance(atoms, list):
             raise ValueError("select a single XYZ frame with frame")
         if (
@@ -302,33 +475,42 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
         ):
             raise ValueError("periodic_axes_require_independent_lattice_vectors")
         metadata: dict[str, Any] = {"frame_index": index, "frame_count": count}
-        if extended:
+        if "pbc" in header or "Lattice" in header:
+            metadata["declared_boundary"] = True
+        if "Properties" in header:
             metadata["extended_properties"] = True
-        for key, name in (("charge", "charge"), ("multiplicity", "spin_multiplicity")):
-            if key in atoms.info:
-                value = atoms.info[key]
-                if (
-                    isinstance(value, (bool, np.bool_))
-                    or not isinstance(value, (int, float, np.integer, np.floating))
-                    or not float(value).is_integer()
-                    or (key == "multiplicity" and value < 1)
-                ):
-                    raise ValueError(f"invalid_declared_{key}")
-                metadata[name] = {"value": int(value), "presence": "declared"}
-        if "atom_id" in atoms.arrays:
-            ids = _plain(atoms.arrays["atom_id"])
-            if any(type(i) not in (int, str) for i in ids) or len(set(ids)) != len(ids):
-                raise ValueError("invalid_or_duplicate_atom_id")
-            metadata["atom_properties"] = [{"atom_id": i} for i in ids]
+        for key, value in declared_state(atoms).items():
+            name = "spin_multiplicity" if key == "multiplicity" else key
+            metadata[name] = {"value": value, "presence": "declared"}
+        for field, ids in particle_columns(atoms).items():
+            if "atom_properties" not in metadata:
+                metadata["atom_properties"] = [{} for _ in ids]
+            for prop, v in zip(metadata["atom_properties"], ids, strict=True):
+                prop["parent_source_index" if field == "source_index" else field] = v
         if bound := bound_sd_record(atoms):
             for key in ("charge", "spin_multiplicity"):
                 if key in metadata and metadata[key]["value"] != bound[1][key]["value"]:
                     raise ValueError("bound_sd_record_state_changed")
+            props = metadata.get("atom_properties", [])
             metadata.update(bound[1])
+            if props:
+                for prop, extra in zip(metadata["atom_properties"], props, strict=True):
+                    prop.update(extra)
             metadata["sd_source"] = atoms.info.get("cc_sd_source")
             metadata["sd_frame"] = int(atoms.info["cc_sd_frame"])
+            metadata["sd_origin_check"] = (
+                "consistent" if "cc_sd_binding" in atoms.info else "legacy_unverified"
+            )
         return atoms, metadata
-    except (IndexError, KeyError, TypeError, RuntimeError, StopIteration, OSError) as exc:
+    except (
+        IndexError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        StopIteration,
+        OSError,
+        OverflowError,
+    ) as exc:
         raise ValueError("xyz_structure_parse_failed") from exc
 
 
@@ -381,6 +563,7 @@ def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
     constraints = constraints_from_ase(atoms, source_site_ids(content, len(atoms)))
     fixed = bool(
         atoms.constraints
+        or declared_state(atoms)
         or (not plain and atoms.info)
         or set(atoms.arrays) - {"numbers", "positions"}
     )
@@ -453,7 +636,10 @@ def write_xyz_structure(
         raise ScientificEditError("xyz_geometry_edit_blocked", blockers=original["blockers"])
     atoms, _, plain = _read(content)
     fixed = bool(
-        original["metadata"]["site_properties"] or atoms.constraints or (not plain and atoms.info)
+        original["metadata"]["site_properties"]
+        or atoms.constraints
+        or declared_state(atoms)
+        or (not plain and atoms.info)
     )
     if fixed:
         require_fixed_sites(original, proposed)
@@ -514,26 +700,15 @@ def write_xyz_structure(
 
 
 def _read(content: bytes) -> tuple[Any, int, bool]:
-    import numpy as np
-    from ase import Atoms
-    from ase.io import read
-
     try:
-        block, _, count = _xyz_block(content, 0)
-        text = block.decode("utf-8")
-        _check_xyz_columns(text.splitlines())
-        frames = cast(list[Atoms], read(io.StringIO(text), index=":", format="extxyz"))
-        if (
-            not frames
-            or not len(frames[0])
-            or not np.isfinite(frames[0].positions).all()
-            or not np.isfinite(frames[0].cell.array).all()
-        ):
-            raise ValueError("empty or non-finite structure")
-        first_lines = text.splitlines()
-        plain = not any(
-            key in first_lines[1] for key in ("Properties=", "Lattice=", "pbc=")
-        ) and all(len(line.split()) == 4 for line in first_lines[2 : 2 + len(frames[0])])
+        atoms, metadata = read_xyz_record(content, 0)
+        count = metadata["frame_count"]
+        plain = not (
+            metadata.get("extended_properties")
+            or metadata.get("declared_boundary")
+            or atoms.cell.any()
+            or atoms.pbc.any()
+        )
     except (
         ValueError,
         IndexError,
@@ -544,7 +719,7 @@ def _read(content: bytes) -> tuple[Any, int, bool]:
         OSError,
     ) as exc:
         raise ScientificEditError("xyz_structure_parse_failed") from exc
-    return frames[0], count, plain
+    return atoms, count, plain
 
 
 def _plain(value: Any) -> Any:
