@@ -238,6 +238,9 @@ def _mapped_adsorbate(candidate: JsonDict, mapping: list[int]) -> JsonDict | Non
                 result["declared_bond_pairs"], record["declared_bonds"], strict=True
             )
         ]
+    for key in ("charge", "spin_multiplicity", "sd_spin"):
+        if key in record:
+            result[key] = record[key]
     if parent := record.get("declared_parent"):
         result["declared_parent"] = {
             **parent,
@@ -249,6 +252,24 @@ def _mapped_adsorbate(candidate: JsonDict, mapping: list[int]) -> JsonDict | Non
     if props := record.get("atom_properties"):
         if len(props) != len(targets):
             raise ValueError("candidate_adsorbate_record_index_invalid")
+        if "declared_bonds" in record and all("atom_map_number" in p for p in props):
+            # CTAB map numbers can be sparse and are not coordinate row indices.
+            # Chiral tags refer to the input graph's neighbour order.
+            fields = (
+                "atom_map_number",
+                "isotope",
+                "formal_charge",
+                "radical_electrons",
+                "chiral_tag",
+            )
+            result["source_ctab_atoms"] = [
+                {
+                    "source_index": i,
+                    "target_index": targets[i],
+                    **{key: prop[key] for key in fields if key in prop},
+                }
+                for i, prop in enumerate(props)
+            ]
         if all("atom_id" in p for p in props):
             result["source_atom_ids"] = [p["atom_id"] for p in props]
         if all("parent_source_index" in p for p in props):
@@ -370,6 +391,10 @@ def classify_endpoint(
                     events.append(f"hydrogen_owner_changed:{h + 1}")
     changed = comparison["identity"] == "changed"
     known = comparison["identity"] == "graph_preserved"
+    for stage in ("initial", "final"):
+        for reason in ("lost_contacts", "unexpected_contacts", "uncontacted_fragments"):
+            if comparison[stage].get(reason):
+                events.append(f"{stage}_{reason}")
     if (
         changed
         or set(events) - {"bond_evidence_gap"}
@@ -377,7 +402,12 @@ def classify_endpoint(
         or comparison["endpoint_contact_state"] == "no_contact"
     ):
         retain = False
-    elif known and comparison["contact_history_complete"] and comparison["initial"]["contacts"]:
+    elif (
+        known
+        and comparison["contact_history_complete"]
+        and comparison["initial"]["contacts"]
+        and not comparison["final"].get("fragment_partition_missing")
+    ):
         retain = True
     else:
         retain = None

@@ -184,6 +184,9 @@ else:
         source_sd = bound_sd_record(atoms)
         if source_sd:
             report["sd_origin_check"]=metadata.get("sd_origin_check","consistent")
+            for key in ("declared_parent","sd_spin"):
+                if key in metadata:
+                    report[key]=metadata[key]
             if output_type not in {"sdf","extxyz"}:
                 raise ValueError("sd_graph_requires_extxyz_or_sdf")
             report.update(sd_record_sha256=sha256(source_sd[0]).hexdigest(),
@@ -343,11 +346,18 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "trajectory_changed_during_read",
             "element_grouping_requires_xyz_or_traj_to_vasp",
             "invalid_conformer_parent_mapping",
+            "invalid_assembly_parent_mapping",
+            "invalid_donor_idx0",
+            "invalid_multiplicity",
+            "conflicting_sd_spin",
+            "declared_charge_disagrees_with_graph",
             "structure_frame_out_of_range",
             "sd_graph_requires_extxyz_or_sdf",
             "sdf_requires_bound_molecular_graph",
             "bound_sd_record_geometry_or_mapping_changed",
             "bound_sd_record_state_changed",
+            "bound_sd_record_parent_redeclared",
+            "bound_sd_record_donors_changed",
             "invalid_or_duplicate_atom_id",
             "invalid_or_duplicate_id",
             "invalid_or_duplicate_source_index",

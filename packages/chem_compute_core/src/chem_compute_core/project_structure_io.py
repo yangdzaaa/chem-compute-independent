@@ -25,6 +25,8 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 from chem_compute_core.project_structure_declarations import (
+    SD_CHARGE_FIELDS,
+    SD_PARENT_FIELDS,
     check_molecular_state,
     check_sd_fields,
     normalize_trajectory_info,
@@ -78,13 +80,102 @@ def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes
     return mol, block, index, len(ends)
 
 
+def _source_record(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("invalid_assembly_parent_mapping")
+    return fields
+
+
+def _assembly_parent(mol: Mol) -> dict[str, Any]:
+    """The assembly writer conserves every parent atom, including coproducts."""
+    from rdkit import Chem
+
+    error = "invalid_assembly_parent_mapping"
+    if not mol.HasProp("output_to_source"):
+        raise ValueError(error)
+    try:
+        records = json.loads(mol.GetProp("source_records"), object_pairs_hook=_source_record)
+        rows = json.loads(mol.GetProp("output_to_source"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if (
+        not isinstance(records, list)
+        or not records
+        or not isinstance(rows, list)
+        or len(rows) != mol.GetNumAtoms()
+    ):
+        raise ValueError(error)
+    sources = []
+    for item in records:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("frame")) is not int
+            or item["frame"] < 0
+            or any(
+                not isinstance(item.get(key), str) or not re.fullmatch("[a-f0-9]{64}", item[key])
+                for key in ("source_sha256", "record_sha256")
+            )
+        ):
+            raise ValueError(error)
+        sources.append({k: item[k] for k in ("frame", "source_sha256", "record_sha256")})
+    groups: list[set[int]] = [set() for _ in sources]
+    for index, row in enumerate(rows):
+        if row is None:
+            # Coordination appends exactly one new dative acceptor to a single ligand.
+            if (
+                len(sources) != 1
+                or index != len(rows) - 1
+                or not any(
+                    b.GetBondType() == Chem.BondType.DATIVE and b.GetEndAtomIdx() == index
+                    for b in mol.GetBonds()
+                )
+            ):
+                raise ValueError(error)
+            continue
+        if (
+            not isinstance(row, list)
+            or len(row) != 2
+            or any(type(v) is not int or v < 0 for v in row)
+            or row[0] >= len(groups)
+            or row[1] in groups[row[0]]
+        ):
+            raise ValueError(error)
+        groups[row[0]].add(row[1])
+    if any(not group or max(group) != len(group) - 1 for group in groups):
+        raise ValueError(error)
+    return {"declared_parent": {"source_records": sources, "output_to_source": rows}}
+
+
+def _sd_integer(value: str) -> int:
+    # Python's int("0_1") silently selects row 1. SD indices are decimal fields.
+    if not re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        raise ValueError("invalid_sd_integer")
+    return int(value)
+
+
 def _conformer_parent(mol: Mol) -> dict[str, Any]:
     """Read the RDKit preparation receipt as a declaration, not proof of the parent."""
-    if not all(mol.HasProp(k) for k in ("source_sha256", "source_frame", "output_to_source")):
+    required = ("source_sha256", "source_frame", "output_to_source")
+    if mol.HasProp("source_records"):
+        if any(mol.HasProp(k) for k in ("source_sha256", "source_frame", "source_component_index")):
+            raise ValueError("invalid_conformer_parent_mapping")
+        return _assembly_parent(mol)
+    if not any(mol.HasProp(k) for k in (*required, "source_component_index")):
         return {}
+    if not all(mol.HasProp(k) for k in required):
+        raise ValueError("invalid_conformer_parent_mapping")
     digest = mol.GetProp("source_sha256")
-    frame = int(mol.GetProp("source_frame"))
-    rows = json.loads(mol.GetProp("output_to_source"))
+    try:
+        frame = _sd_integer(mol.GetProp("source_frame"))
+        rows = json.loads(mol.GetProp("output_to_source"))
+        component = (
+            _sd_integer(mol.GetProp("source_component_index"))
+            if mol.HasProp("source_component_index")
+            else None
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_conformer_parent_mapping") from exc
     if (
         not re.fullmatch("[0-9a-f]{64}", digest)
         or frame < 0
@@ -99,25 +190,77 @@ def _conformer_parent(mol: Mol) -> dict[str, Any]:
         if type(row) is not int or row < 0 or row in assigned:
             raise ValueError("invalid_conformer_parent_mapping")
         assigned.add(row)
+    # The conformer writer adds only implicit Hs. Only an explicitly selected
+    # component can have gaps in the source row space.
+    if not assigned or (component is None and max(assigned) != len(assigned) - 1):
+        raise ValueError("invalid_conformer_parent_mapping")
     parent = {"source_sha256": digest, "frame": frame, "output_to_source": rows}
-    if mol.HasProp("source_component_index"):
-        component = int(mol.GetProp("source_component_index"))
+    if component is not None:
         if component < 0:
             raise ValueError("invalid_conformer_parent_mapping")
         parent["component_index"] = component
     return {"declared_parent": parent}
 
 
+def _check_spin_annotation(spin: int, value: str) -> None:
+    """An unqualified spin tag may denote S, 2S or multiplicity. Never infer it."""
+    from decimal import Decimal, InvalidOperation
+
+    names = (
+        "singlet",
+        "doublet",
+        "triplet",
+        "quartet",
+        "quintet",
+        "sextet",
+        "septet",
+        "octet",
+        "nonet",
+    )
+    label = value.strip().casefold()
+    if label in names:
+        if spin != names.index(label) + 1:
+            raise ValueError("conflicting_sd_spin")
+        return
+    try:
+        annotation = Decimal(value)
+    except InvalidOperation:
+        return  # Opaque third-party annotation.
+    if (
+        "_" in value
+        or not annotation.is_finite()
+        or annotation not in (spin, spin - 1, Decimal(spin - 1) / 2)
+    ):
+        raise ValueError("conflicting_sd_spin")
+
+
 def sd_identity(mol: Mol) -> dict[str, Any]:
     """Keep CTAB bond direction, explicit atoms and SD declarations distinct."""
+    from decimal import Decimal, InvalidOperation
+
     from rdkit import Chem
 
     charge = Chem.GetFormalCharge(mol)
-    if mol.HasProp("charge") and int(mol.GetProp("charge")) != charge:
-        raise ValueError("declared_charge_disagrees_with_graph")
-    spin = int(mol.GetProp("multiplicity")) if mol.HasProp("multiplicity") else None
-    if spin is not None and spin < 1:
-        raise ValueError("invalid_multiplicity")
+    for field in SD_CHARGE_FIELDS:
+        if mol.HasProp(field):
+            try:
+                value = mol.GetProp(field)
+                if "_" in value:
+                    raise ValueError("invalid_declared_charge")
+                declared = Decimal(value)
+            except InvalidOperation as exc:
+                raise ValueError("invalid_declared_charge") from exc
+            if not declared.is_finite() or declared != charge:
+                raise ValueError("declared_charge_disagrees_with_graph")
+    try:
+        spin = _sd_integer(mol.GetProp("multiplicity")) if mol.HasProp("multiplicity") else None
+    except ValueError as exc:
+        raise ValueError("invalid_multiplicity") from exc
+    if spin is not None:
+        if spin < 1:
+            raise ValueError("invalid_multiplicity")
+        if mol.HasProp("spin"):
+            _check_spin_annotation(spin, mol.GetProp("spin"))
     unlisted_h = sum(a.GetTotalNumHs() for a in mol.GetAtoms())
     if all(a.GetAtomicNum() for a in mol.GetAtoms()):
         check_molecular_state(
@@ -125,11 +268,15 @@ def sd_identity(mol: Mol) -> dict[str, Any]:
         )
     donors = None
     if mol.HasProp("donor_idx0"):
-        donors = [int(x) for x in mol.GetProp("donor_idx0").split(",")]
+        try:
+            donors = [_sd_integer(x) for x in mol.GetProp("donor_idx0").split(",")]
+        except ValueError as exc:
+            raise ValueError("invalid_donor_idx0") from exc
         if len(set(donors)) != len(donors) or any(i < 0 or i >= mol.GetNumAtoms() for i in donors):
             raise ValueError("invalid_donor_idx0")
     return {
         **_conformer_parent(mol),
+        **({"sd_spin": mol.GetProp("spin")} if mol.HasProp("spin") else {}),
         "coordinate_dimension": 3 if mol.GetConformer().Is3D() else 2,
         "component_count": len(Chem.GetMolFrags(mol)),
         "unrepresented_hydrogen_count": unlisted_h,
@@ -236,7 +383,50 @@ def bound_sd_record(atoms: Atoms) -> tuple[bytes, dict[str, Any]] | None:
         or not np.allclose(atoms.positions, mol.GetConformer().GetPositions(), rtol=0, atol=6e-9)
     ):
         raise ValueError("bound_sd_record_geometry_or_mapping_changed")
-    return block, sd_identity(mol)
+    identity = sd_identity(mol)
+    _check_carrier_fields(atoms.info, identity)
+    return block, identity
+
+
+def _check_carrier_fields(header: Mapping[str, Any], identity: Mapping[str, Any]) -> None:
+    """Never allow a carrier annotation to replace the selected SD record's lineage."""
+    import numpy as np
+
+    seen: set[str] = set()
+    for name, value in header.items():
+        key = name.casefold()
+        if key in SD_PARENT_FIELDS:
+            raise ValueError("bound_sd_record_parent_redeclared")
+        if key not in (
+            *SD_CHARGE_FIELDS,
+            "multiplicity",
+            "spin_multiplicity",
+            "spin",
+            "donor_idx0",
+        ):
+            continue
+        if key in seen:
+            raise ValueError("duplicate_extxyz_key:" + key)
+        seen.add(key)
+        if key == "donor_idx0":
+            rows = np.atleast_1d(value)
+            if rows.dtype.kind not in "iu" or rows.tolist() != identity[key]:
+                raise ValueError("bound_sd_record_donors_changed")
+        elif key == "spin":
+            if identity["spin_multiplicity"]["value"] is not None:
+                _check_spin_annotation(identity["spin_multiplicity"]["value"], str(value))
+            elif str(value) != identity.get("sd_spin"):
+                raise ValueError("bound_sd_record_state_changed")
+        else:
+            expected = identity["charge" if key in SD_CHARGE_FIELDS else "spin_multiplicity"][
+                "value"
+            ]
+            if (
+                isinstance(value, (bool, np.bool_))
+                or not isinstance(value, (int, float, np.integer, np.floating))
+                or value != expected
+            ):
+                raise ValueError("bound_sd_record_state_changed")
 
 
 def xyz_frame_offsets(content: bytes) -> Iterator[tuple[int, int]]:
@@ -488,9 +678,6 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
             for prop, v in zip(metadata["atom_properties"], ids, strict=True):
                 prop["parent_source_index" if field == "source_index" else field] = v
         if bound := bound_sd_record(atoms):
-            for key in ("charge", "spin_multiplicity"):
-                if key in metadata and metadata[key]["value"] != bound[1][key]["value"]:
-                    raise ValueError("bound_sd_record_state_changed")
             props = metadata.get("atom_properties", [])
             metadata.update(bound[1])
             if props:

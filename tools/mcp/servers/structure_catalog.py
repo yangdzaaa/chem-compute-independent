@@ -82,7 +82,7 @@ def _fixed_layer_indices() -> JsonDict:
 def _candidate_manifest() -> JsonDict:
     return {
         "type": "string",
-        "description": "Path to adsorption_candidates.json. Match the exact POSCAR digest, or a full reference.path with mapped target_indices. Derive groups and fixed rows from the verified atom map.",
+        "description": "Path to adsorption_candidates.json. Match the exact POSCAR digest, or a full reference.path with mapped target_indices. Derive groups and fixed rows from the verified atom map. For SD sources, mapped_adsorbate.source_ctab_atoms links original atom labels to target rows.",
     }
 
 
@@ -454,12 +454,13 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 "Validate adsorption POSCAR geometry, layout, flags and bonds without editing. "
                 "Measure height along the c-positive surface normal after cutting at the largest "
                 "periodic vacuum gap. Lateral repeat is the shortest same-atom a/b image distance."
+                " Check declared contacts independently of observed reference contacts."
             ),
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
-                    "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates. Use fragments (disjoint ordered index arrays covering all adsorbate atoms) for separate molecule-image and cross-molecule distances."},
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), pair_ranges by sorted i-j, required_contacts as unique [adsorbate,slab] pairs, reference_coordinates. Supply fragments as ordered disjoint lists covering all adsorbate atoms for coadsorption. Review missing fragment partitions and uncontacted_fragments. molecule_count cannot exceed adsorbate atom count."},
                     "reference": {"type":"object","description":"Reference POSCAR/CONTCAR path and target_indices (zero-based target atom for each reference atom), optional clean_slab=true."},
                     "structure_path": {"type": "string"},
                     "potcar_path": {"type": "string"},
@@ -491,9 +492,9 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. This does not filter candidates or transfer energies."},
-                    "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, supply candidate_id, rigid_A and fitted_A as ordered adsorbate Cartesian arrays for each candidate. Never infer endpoint equivalence from rigid seeds."},
+                    "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, provide each unique candidate_id (nonblank string or nonnegative integer) and numeric rigid_A and fitted_A Cartesian rows in adsorbate index order. Never infer endpoint equivalence from rigid seeds."},
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
-                    "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review}],cases:[{task_id,parent_task_id}]}. Use empty structure_paths and adsorbate_indices to classify children only."},
+                    "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review,original_species_status,retain_original_label,reconstruction}],cases:[{task_id,parent_task_id}]}. Require explicit numerical and identity acceptance. Unconfirmed species or raw donor ratios alone cannot qualify. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
@@ -899,7 +900,8 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Return declared SDF/MOL bonds or XYZ, ExtXYZ and POSCAR/CONTCAR distance-derived candidates "
                 "and connected components. Inspect explicit frame state and parent indices in identity_record. "
-                "This does not establish chemical identity, charge, spin, tautomer, or a name."
+                "Check SD charge, multiplicity, donor rows and declared_parent against source records. "
+                "Distances do not establish chemical identity, charge, spin, tautomer, or a name."
             ),
             input_schema=object_schema(
                 {
@@ -1007,7 +1009,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_reaction_complex",
-            description="Translate XYZ fragments, use periodic_search for a two-fragment rigid search, or use assembly for balanced reaction SMARTS or declared coordination from SDF/MOL to new SDF. No energetic qualification.",
+            description="Translate XYZ fragments, use periodic_search for a two-fragment rigid search, or use assembly for balanced reaction SMARTS or declared coordination from SDF/MOL to new SDF. Coordination returns unrelaxed geometry and coordination_energy.status=not_evaluated.",
             input_schema=object_schema(
                 {
                     "fragment_paths": {"type": "array", "items": {"type": "string"}},
