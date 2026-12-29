@@ -5,8 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +15,8 @@ from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
 from chem_compute_core.runtime_support import quote_linux
 
+from chem_compute_vasp.endpoint_identity import classify_endpoint
+from chem_compute_vasp.endpoint_identity import parent_geometry as check_parent_geometry
 from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
@@ -53,9 +54,10 @@ _NATIVE_FAMILIES = (_FREQUENCY_FAMILIES | _RELAXATION_FAMILIES | {
 
 def project_endpoint_scalars(
     summary: dict[str, Any], *, fallback_energy: float | None = None,
+    prepared_settings: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Keep raw finite-difference steps out of single-structure observations."""
-    settings = summary.get("ionic_settings") or {}
+    settings = {**(prepared_settings or {}), **(summary.get("ionic_settings") or {})}
     if str(settings.get("IBRION")) in {"5", "6"} and str(settings.get("NSW")) != "0":
         return {"energy_ev": None, "max_force_ev_per_ang": None,
                 "scalar_scope": "finite_difference_series"}
@@ -186,20 +188,6 @@ def _defect_charge_evidence(contents: dict[str, bytes], spec: dict[str, Any],
             "expected_nelect": expected, "potential_datasets": datasets}
 
 
-def _parent_geometry(contents: dict[str, bytes], spec: dict[str, Any]) -> dict[str, Any]:
-    expected = spec.get("vasp_parent_geometry")
-    if expected is None:
-        return {}
-    if (not isinstance(expected, dict) or set(expected) != {"sha256", "bytes"}
-            or not isinstance(expected["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", expected["sha256"])
-            or type(expected["bytes"]) is not int or expected["bytes"] <= 0):
-        raise ValueError("vasp_parent_geometry_requires_output_sha256_and_bytes")
-    raw = contents["POSCAR"]
-    if len(raw) != expected["bytes"] or hashlib.sha256(raw).hexdigest() != expected["sha256"]:
-        raise ValueError("vasp_parent_geometry_poscar_bytes_mismatch")
-    return {"child_input": "POSCAR", **expected}
-
-
 def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, structure: Any,
                        kpoints: Any, family: str) -> dict[str, Any]:
     spec = arguments.get("scientific_spec") or {}
@@ -239,32 +227,37 @@ def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, s
         observed[name] = {"sha256": digest, "bytes": len(raw)}
     if "CHGCAR" in selected:
         import numpy as np
+        from ase import Atoms
+        from ase.io import ParseError
         from ase.io.vasp import read_vasp_configuration
+        from numpy.typing import NDArray
 
+        read_parent: Callable[[TextIOWrapper], Atoms] = read_vasp_configuration
         try:
             with TextIOWrapper(BytesIO(contents["CHGCAR"]), encoding="utf-8") as stream:
-                parent = read_vasp_configuration(stream)
+                parent = read_parent(stream)
                 grid = next(line.split() for line in stream if line.strip())
                 if len(grid) != 3 or any(int(size) <= 0 for size in grid):
                     raise ValueError("invalid_grid")
                 first_value = next(line.split()[0] for line in stream if line.strip())
                 if not math.isfinite(float(first_value)):
                     raise ValueError("invalid_grid_data")
-        except (IndexError, StopIteration, ValueError) as exc:
+        except (IndexError, StopIteration, ValueError, ParseError) as exc:
             raise ValueError("vasp_chgcar_geometry_or_grid_header_invalid") from exc
         if (list(parent.symbols) != [site.specie.symbol for site in structure.structure]
                 or not np.allclose(parent.cell.array, structure.structure.lattice.matrix, rtol=0, atol=1e-6)):
             raise ValueError("vasp_chgcar_cell_or_species_mismatch")
-        delta = parent.get_scaled_positions(wrap=False) - structure.structure.frac_coords
+        scaled: Callable[[bool], NDArray[np.float64]] = parent.get_scaled_positions
+        delta = scaled(False) - structure.structure.frac_coords
         if np.any(abs(delta - np.rint(delta)) > 1e-5):
             raise ValueError("vasp_chgcar_geometry_mismatch")
     return observed
 
 
 def _native_method_observation(workdir: Path, family: str, prepared: dict[str, Any], summary: dict[str, Any],
-                               contents: dict[str, bytes]) -> dict[str, Any]:
+                               contents: dict[str, bytes], *, scientific_spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Report evidence for a single run without assigning series or scientific qualification."""
-    blockers = []
+    blockers: list[str] = []
     result: dict[str, Any] = {
         "task_family": family, "blockers": blockers, "qualification_ceiling": "not_qualified",
     }
@@ -321,7 +314,18 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
             else:
                 initial, final = (contents[name].decode("utf-8") for name in ("POSCAR", "CONTCAR"))
                 variable_cell = incar.get("ISIF") in {3, 4, 5, 6, 7, 8}
-                geometry = compare_geometry_text(initial, final, {}, allow_cell_change=variable_cell)
+                # Parse only in-memory identity rules. Reading external parent
+                # paths belongs to the separate, source-bound assessment.
+                rules = {k: v for k, v in (scientific_spec or {}).items()
+                         if k in {"bonds", "hydrogen_owners", "adsorbate_indices_1based", "surface_contact"}}
+                geometry = compare_geometry_text(initial, final, rules, allow_cell_change=variable_cell)
+                result["endpoint_identity"] = classify_endpoint(geometry, scientific_spec or {})
+                result["endpoint_identity"].update(
+                    reference_sha256=hashlib.sha256(contents["POSCAR"]).hexdigest(),
+                    source_poscar_sha256=hashlib.sha256(contents["CONTCAR"]).hexdigest(),
+                )
+                if rules:
+                    result["endpoint_checks"] = geometry
                 blockers.extend(geometry["blockers"])
                 blockers.extend(_check_relaxation_geometry(step, initial, final, allow_cell_change=variable_cell))
                 result["final_geometry"] = {key: step.get(key) for key in (
@@ -410,7 +414,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
         blockers.append("static_parent_final_force_geometry_unavailable")
     else:
         poscar = contents["POSCAR"]
-        if hashlib.sha256(poscar).hexdigest() != parent["sha256"]:
+        if len(poscar) != parent["bytes"] or hashlib.sha256(poscar).hexdigest() != parent["sha256"]:
             blockers.append("static_parent_input_hash_mismatch")
         initial = poscar.decode("utf-8")
         blockers.extend(_check_relaxation_geometry(step, initial, initial, allow_cell_change=False))
@@ -512,7 +516,7 @@ class VaspProjectEngine(NativeProjectEngine):
             blockers.append("vasp_prepared_input_conflicts_with_output:" + ",".join(sorted(conflicts)))
         parent_inputs = _electronic_inputs(contents, arguments, incar, structure, kpoints, family)
         scientific_spec = arguments.get("scientific_spec") or {}
-        parent_geometry = _parent_geometry(contents, scientific_spec)
+        parent_geometry = check_parent_geometry(contents["POSCAR"], scientific_spec.get("vasp_parent_geometry"))
         charge_evidence = (_defect_charge_evidence(contents, scientific_spec, incar, structure)
                            if family == "defect" else {})
         method_errors = _native_method_blockers(family, incar, structure, arguments)
@@ -707,15 +711,25 @@ class VaspProjectEngine(NativeProjectEngine):
             capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
             capture_initial_geometry=family in _FREQUENCY_FAMILIES and bool(prepared.get("parent_geometry")),
         )
-        analysis = {**project_endpoint_scalars(summary), "outcar_summary": summary,
+        scalars = project_endpoint_scalars(
+            summary, prepared_settings=prepared.get("incar_tags") if family in _FREQUENCY_FAMILIES else None,
+        )
+        analysis = {**scalars, "outcar_summary": summary,
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
         if analysis.get("scalar_scope") == "finite_difference_series":
             analysis["scientific_warnings"].append("vasp_finite_difference_no_endpoint")
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
-            analysis["specialized_observation"] = _native_method_observation(
-                workdir, family, prepared, summary, contents)
+            observation = _native_method_observation(
+                workdir, family, prepared, summary, contents, scientific_spec=arguments.get("scientific_spec"))
+            analysis["specialized_observation"] = observation
+            if "endpoint_identity" in observation:
+                analysis["endpoint_identity"] = observation["endpoint_identity"]
+                analysis["original_species_metric_eligible"] = False
+                analysis["scientific_warnings"].extend(
+                    observation.get("endpoint_checks", {}).get("blockers", [])
+                )
         if bound_static:
             analysis["parent_geometry_observation"] = _static_parent_observation(prepared, contents, summary)
         summary.pop("initial_geometry", None)
@@ -723,9 +737,13 @@ class VaspProjectEngine(NativeProjectEngine):
             step.pop("positions_ang", None)
             step.pop("input_positions_direct", None)
         geometry = workdir / "CONTCAR"
+        snapshot = contents.get("CONTCAR")
+        if ("_analysis_bytes" not in arguments and not geometry.is_symlink()
+                and geometry.is_file() and geometry.stat().st_size <= 2_000_000):
+            snapshot = geometry.read_bytes()
         structures = ([{"role": "observed", "format": "vasp", "source_name": "CONTCAR",
-                        "data": contents["CONTCAR"].decode("utf-8") if "CONTCAR" in contents else geometry.read_text(encoding="utf-8")}]
-                      if geometry.is_file() and geometry.stat().st_size <= 2_000_000 else [])
+                        "data": snapshot.decode("utf-8")}]
+                      if snapshot and len(snapshot) <= 2_000_000 else [])
         return {"status": "analyzed", "result": payload, "details": {"analysis": payload},
                 "analysis_result": analysis,
                 "visualization_structures": structures,

@@ -37,6 +37,29 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 ### 项目来源与电荷核验
 
+#### 先核对弛豫末态
+
+以下为 Cu、Cu、O、H 顺序的受控示例，按实际项目替换目录、任务、方法、原子行号和距离范围。使用计算时的 POSCAR、同一作业的 CONTCAR 和 OUTCAR。示例的 2.3 Å 只用于这个几何测试。多原子吸附物按一个连通片段声明内部键或氢归属，未选中的行均视为基底。表面接触按晶胞前两个方向的最小镜像和全部接触对比较。体相体系不要套用该表面规则。
+
+```json mcp=chem_compute_project_vasp_assess case=adsorbate_endpoint
+{
+  "project_root": "/path/to/project", "task_id": "intact",
+  "source_dir": "/path/to/project/intact", "stage": "relax", "execute": true,
+  "scientific_spec": {
+    "method_profile": "OH-contact-demo", "method_version": "1",
+    "force_threshold_ev_per_ang": 0.05,
+    "adsorbate_indices_1based": [3, 4],
+    "surface_contact": {"max_distance_angstrom": 2.3},
+    "bonds": [{"i_1based": 3, "j_1based": 4, "min_ang": 0.8, "max_ang": 1.2}],
+    "hydrogen_owners": [{"h_1based": 4, "owner_1based": 3, "max_ang": 1.2}]
+  }
+}
+```
+
+先看 `result_readable`、`numerical_convergence` 与 `endpoint_structure.matches_output_frame`，再看 `endpoint_identity.changes` 和 `evidence_gaps`。用 `geometry` 中的初末键长、氢归属和接触对复核。仅在有独立对称性依据时才在 `surface_contact` 增加 `"equivalent_sites_1based":[[1,2]]`。同元素或最近邻次序改变本身不能证明位点等价或迁移。若模型已声明吸附物但返回 `surface_contact_not_declared`，补充原子分组及有依据的接触距离后重评。内部键完整仍可能已经脱附。
+
+`original_species_metric_eligible` 只检查本次文件与所声明的规则。项目指标还须有 `project_original_species_metric_eligible=true`，并核实任务、参照和方法。保留符合条件的 `original_species_energy_ev` 的 OUTCAR σ→0 定义。向上面的自由能工具交接时，逐行一并传递 `endpoint_identity`、`original_species_metric_eligible` 和项目资格字段。原始电子能不能代填缺失热修正。静态和频率子任务用 `vasp_parent_geometry` 的 `sha256`、`bytes` 核对继承的 POSCAR，另用 `parent_path` 指回原始结构核对位点。频率按未位移帧匹配，末次位移能量不作静态能。
+
 用实际 `PROCAR` 与同一任务的 `vasprun.xml` 复核投影时，替换路径、两个 SHA-256、费米能和所选原子及轨道。静态网格只能报告采样带隙，绘制高对称路径能带还需要路径计算。下例用 `observation` 直接读取文件。默认入口只探测 PyProcar 和输入，不能由此推断已经生成图片。
 
 ```json mcp=pyprocar_band_dos_render case=procar_xml_scalar

@@ -7,7 +7,7 @@ import io
 import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from fractions import Fraction
 from importlib.resources import files
 from itertools import pairwise
@@ -17,6 +17,14 @@ from typing import Any
 from chem_compute_core.log_stream import scan_text_log
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_vasp.endpoint_identity import (
+    check_metric_evidence,
+    classify_endpoint,
+    hydrogen_assignments,
+    image_distances,
+    parent_geometry,
+    surface_contacts,
+)
 from chem_compute_vasp.force_metrics import (
     check_hessian_subspace,
     poscar_free_mask,
@@ -57,13 +65,13 @@ def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool
         return outcar_scalar_setting_matches(requested, actual)
 
     def numeric_array(value: str) -> list[float]:
-        result = []
+        result: list[float] = []
         for token in value.split():
-            count, separator, number = token.partition("*")
+            count, separator, raw_number = token.partition("*")
             repeat = int(count) if separator else 1
             if not 0 < repeat <= 4096 - len(result):
                 raise ValueError("unsupported_method_array_size")
-            number = float(number if separator else token)
+            number = float(raw_number if separator else token)
             if not math.isfinite(number):
                 raise ValueError("nonfinite_method_array")
             result.extend([number] * repeat)
@@ -298,6 +306,19 @@ def _read_single_vasp(source: Any) -> Any:
     return atoms
 
 
+def _read_endpoint(text: str) -> Any:
+    from ase.io import ParseError
+
+    if not text.strip():
+        return None
+    try:
+        return _read_single_vasp(io.StringIO(text))
+    except (ParseError, ValueError, IndexError, KeyError, StopIteration, AssertionError):
+        # ASE read_velocities_if_present asserts the row length for each atom.
+        # An incomplete CONTCAR does not invalidate independently read energies.
+        return None
+
+
 def _atom_index(value: Any, error: str) -> int:
     if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[0-9]+", value)):
         return int(value) - 1
@@ -328,7 +349,7 @@ def _geometry_tolerance(spec: JsonDict, key: str) -> float:
 def _distance_bounds(rule: JsonDict, *, hydrogen: bool = False) -> tuple[float, float]:
     lower, upper = 0 if hydrogen else rule.get("min_ang"), rule.get("max_ang")
     try:
-        if isinstance(lower, bool) or isinstance(upper, bool):
+        if lower is None or upper is None or isinstance(lower, bool) or isinstance(upper, bool):
             raise ValueError
         lo, hi = float(lower), float(upper)
     except (ValueError, TypeError, OverflowError) as exc:
@@ -346,12 +367,14 @@ def compare_geometry_text(
     from ase.geometry import find_mic
 
     parent = _read_single_vasp(io.StringIO(reference))
-    atoms = _read_single_vasp(io.StringIO(current))
+    atoms = parent if current == reference else _read_endpoint(current)
+    if atoms is None:
+        return {"blockers": ["endpoint_structure_unreadable"]}
     cell_tol = _geometry_tolerance(spec, "cell_tolerance_ang")
     frozen_tol = _geometry_tolerance(spec, "frozen_tolerance_ang")
     blockers: list[str] = []
     mobile = poscar_mask_text(reference, project_lattice=True)
-    if mobile != poscar_mask_text(current, project_lattice=True):
+    if parent is not atoms and mobile != poscar_mask_text(current, project_lattice=True):
         blockers.append("selective_dynamics_mask_changed")
     if parent.get_chemical_symbols() != atoms.get_chemical_symbols():
         return {"blockers": ["structure_species_or_order_changed"]}
@@ -368,7 +391,7 @@ def compare_geometry_text(
     # Remove mobile components first, then wrap only the frozen sublattice.
     delta = atoms.get_scaled_positions(wrap=False) - parent.get_scaled_positions(wrap=False)
     if fixed_geometry:
-        _, motion = find_mic(delta @ atoms.cell.array, atoms.cell, pbc=True)
+        motion = image_distances(delta @ atoms.cell.array, atoms.cell)
         if np.max(motion) > 2e-5:
             blockers.append("static_input_geometry_mismatch")
     frozen = np.logical_not(mobile)
@@ -384,8 +407,10 @@ def compare_geometry_text(
         blockers.append("frozen_parent_coordinates_changed")
     parent_mapping = spec.get("frozen_parent_map") or []
     if spec.get("frozen_parent_path") or spec.get("frozen_parent_text"):
-        if not isinstance(parent_mapping, list) or not parent_mapping:
+        if not isinstance(parent_mapping, list):
             raise ValueError("explicit_frozen_parent_atom_mapping_required")
+        if not parent_mapping:
+            blockers.append("explicit_frozen_parent_atom_mapping_required")
         mother = _read_single_vasp(
             io.StringIO(spec["frozen_parent_text"])
             if spec.get("frozen_parent_text") else spec["frozen_parent_path"]
@@ -394,6 +419,8 @@ def compare_geometry_text(
             mother.cell, atoms.cell, atol=cell_tol, rtol=0
         ):
             blockers.append("frozen_mother_cell_changed")
+        mapped_parent: set[int] = set()
+        mapped_current: set[int] = set()
         for pair in parent_mapping:
             error = "frozen_parent_atom_mapping_invalid"
             if not isinstance(pair, dict):
@@ -405,46 +432,76 @@ def compare_geometry_text(
                 or i >= len(mother)
                 or j >= len(atoms)
                 or mother[i].symbol != atoms[j].symbol
+                or i in mapped_parent or j in mapped_current
             ):
                 raise ValueError("frozen_parent_atom_mapping_invalid")
+            mapped_parent.add(i)
+            mapped_current.add(j)
             _, motion = find_mic(  # type: ignore[no-untyped-call]
                 atoms.positions[j] - mother.positions[i], mother.cell, pbc=True
             )
             if not np.isfinite(motion) or float(motion) > frozen_tol:
                 blockers.append(f"frozen_mother_coordinate_changed:{j + 1}")
+    elif parent_mapping:
+        blockers.append("frozen_parent_reference_missing")
     distances: list[dict[str, Any]] = []
-    assignments: list[dict[str, Any]] = []
-    for rule in spec.get("bonds", []):
-        i, j = _pair_indices(rule)
+    bonds = spec.get("bonds", [])
+    if not isinstance(bonds, list) or not isinstance(spec.get("hydrogen_owners", []), list):
+        raise ValueError("endpoint_checks_must_be_lists")
+    pairs = [_pair_indices(rule) for rule in bonds]
+    for i, j in pairs:
         if i == j or min(i, j) < 0 or max(i, j) >= len(atoms):
             raise ValueError("bond_atom_index_invalid")
-        distance = float(atoms.get_distance(i, j, mic=True))
-        distances.append({**rule, "distance_ang": distance})
+    if pairs:
+        first, second = np.asarray(pairs).T
+        before = image_distances(parent.positions[second] - parent.positions[first], parent.cell)
+        after = before if parent is atoms else image_distances(atoms.positions[second] - atoms.positions[first], atoms.cell)
+    for n, (i, j) in enumerate(pairs):
+        rule = bonds[n]
+        distance, initial = float(after[n]), float(before[n])
         lo, hi = _distance_bounds(rule)
-        if not lo <= distance <= hi:
+        if lo <= initial <= hi and distance > hi:
+            state = "broken"
+        elif initial > hi and lo <= distance <= hi:
+            state = "formed"
+        elif lo <= distance <= hi and lo <= initial <= hi:
+            state = "retained"
+        else:
+            state = "out_of_range"
+        distances.append({**rule, "distance_ang": distance, "initial_distance_ang": initial, "state": state})
+        if state != "retained":
             blockers.append(f"chemical_bond_changed:{i + 1}:{j + 1}")
+    owners = []
+    assigned: set[int] = set()
     for rule in spec.get("hydrogen_owners", []):
         h, owner = _pair_indices(rule, hydrogen=True)
         if min(h, owner) < 0 or max(h, owner) >= len(atoms) or atoms[h].symbol != "H" or h == owner:
             raise ValueError("hydrogen_owner_index_invalid")
-        neighbors = [j for j in range(len(atoms)) if j != h]
-        distances_h = atoms.get_distances(h, neighbors, mic=True)
-        nearest_index = int(np.argmin(distances_h))
-        nearest = neighbors[nearest_index]
-        distance = float(distances_h[neighbors.index(owner)])
-        assignments.append(
-            {"h_1based": h + 1, "owner_1based": nearest + 1, "distance_ang": float(distances_h[nearest_index]),
-             "expected_owner_1based": owner + 1, "expected_distance_ang": distance}
-        )
+        if h in assigned:
+            raise ValueError("duplicate_hydrogen_owner_rule")
+        assigned.add(h)
         _, upper = _distance_bounds(rule, hydrogen=True)
-        if nearest != owner or distance > upper:
-            blockers.append(f"hydrogen_owner_changed:{h + 1}")
-    return {
+        owners.append((h, owner, upper))
+    assignments = list(hydrogen_assignments(parent, atoms, owners))
+    for assignment in assignments:
+        if assignment["state"] == "ambiguous":
+            blockers.append(f"hydrogen_owner_ambiguous:{assignment['h_1based']}")
+        elif assignment["state"] != "retained":
+            blockers.append(f"hydrogen_owner_changed:{assignment['h_1based']}")
+    result: JsonDict = {
         "blockers": blockers,
         "frozen_max_displacement_ang": frozen_motion,
         "bonds": distances,
         "hydrogen_assignments": assignments,
     }
+    if "surface_contact" in spec:
+        contact = surface_contacts(parent, atoms, spec)
+        result["surface_contact"] = contact
+        if contact["state"] not in {"retained", "declared_equivalent"}:
+            blockers.append("surface_contact_" + contact["state"])
+        if contact.get("internal_graph_connected") is False:
+            blockers.append("incomplete_adsorbate_checks")
+    return result
 
 
 def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
@@ -624,7 +681,9 @@ def render_incar_stage(text: str, updates: dict[str, Any]) -> str:
     return "\n".join(f"{key} = {value}" for key, value in values.items()) + "\n"
 
 
-def _electronic_collector(observe: Any = None):
+def _electronic_collector(
+    observe: Callable[[str], None] | None = None,
+) -> tuple[Callable[[str], None], Callable[[JsonDict], JsonDict]]:
     sigma = None
     cycles = ElectronicCycleTracker()
     modes: dict[int, dict[str, Any]] = {}
@@ -681,7 +740,6 @@ def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
 def frequency_reference_blockers(observed: JsonDict, poscar: str) -> list[str]:
     """Check the undisplaced geometry only. The last force block can be a displacement."""
     import numpy as np
-    from ase.geometry import find_mic
 
     atoms = _read_single_vasp(io.StringIO(poscar))
     cell, positions = observed.get("cell_ang"), observed.get("positions_direct")
@@ -694,7 +752,7 @@ def frequency_reference_blockers(observed: JsonDict, poscar: str) -> list[str]:
         if np.shape(positions) != (len(atoms), 3) or not np.isfinite(positions).all():
             blockers.append("frequency_parent_executed_geometry_unavailable")
         else:
-            distances = find_mic(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)[1]
+            distances = image_distances(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)
             if not np.isfinite(distances).all() or np.max(distances) > 2e-5:
                 blockers.append("frequency_parent_executed_positions_mismatch")
     return blockers
@@ -704,9 +762,12 @@ def _check_relaxation_geometry(
     step: dict[str, Any], original: str, final: str, *, allow_cell_change: bool
 ) -> list[str]:
     import numpy as np
-    from ase.geometry import find_mic
 
-    atoms = _read_single_vasp(io.StringIO(final))
+    atoms = _read_endpoint(final)
+    if atoms is None or not math.isfinite(atoms.cell.volume) or atoms.cell.volume <= 0:
+        step.pop("positions_ang", None)
+        step.pop("input_positions_direct", None)
+        return ["relaxation_final_force_geometry_unavailable"]
     inputs = _read_single_vasp(io.StringIO(original))
     blockers = []
     # Native OUTCAR prints force positions to five decimal places in angstroms.
@@ -725,10 +786,9 @@ def _check_relaxation_geometry(
         if len(input_positions) != len(inputs):
             blockers.append("relaxation_outcar_input_geometry_incomplete")
         else:
-            _, initial_distances = find_mic(  # type: ignore[no-untyped-call]
+            initial_distances = image_distances(
                 np.asarray(input_positions) @ inputs.cell - inputs.positions,
                 inputs.cell,
-                pbc=True,
             )
             step["input_geometry_matches"] = bool(np.max(initial_distances) <= tolerance)
             if not step["input_geometry_matches"]:
@@ -746,9 +806,7 @@ def _check_relaxation_geometry(
     positions = step.pop("positions_ang")
     if len(positions) != len(atoms) or not np.isfinite(atoms.positions).all():
         return [*blockers, "relaxation_final_force_geometry_unavailable"]
-    _, distances = find_mic(  # type: ignore[no-untyped-call]
-        np.asarray(positions) - atoms.positions, atoms.cell, pbc=True
-    )
+    distances = image_distances(np.asarray(positions) - atoms.positions, atoms.cell)
     atom_index = int(np.argmax(distances))
     step["max_position_delta_ang"] = float(distances[atom_index])
     step["max_position_delta_atom_1based"] = atom_index + 1
@@ -825,7 +883,6 @@ def _check_static_execution(
 ) -> list[str]:
     """Bind a single-point energy to the input structure, even for nearly degenerate runs."""
     import numpy as np
-    from ase.geometry import find_mic
 
     blockers = []
     step = summary.pop("final_ionic_step")
@@ -867,7 +924,7 @@ def _check_static_execution(
     positions = frame["fractional_positions"]
     if positions is not None and (
         np.shape(positions) != atoms.positions.shape
-        or np.max(find_mic(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)[1]) > 2e-5
+        or np.max(image_distances(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)) > 2e-5
     ):
         blockers.append("static_vasprun_geometry_mismatch")
     return blockers
@@ -924,7 +981,12 @@ def assess_directory(
             raise ValueError("scientific_input_missing_or_symlink:" + name)
     reference = Path(spec.get("parent_path") or inputs_directory / "POSCAR")
     current = directory / "CONTCAR" if stage == "relax" else inputs_directory / "POSCAR"
-    inputs = [reference, current, inputs_directory / "POSCAR", inputs_directory / "INCAR"]
+    missing_endpoint = stage == "relax" and not current.exists()
+    if current.is_symlink() or (not missing_endpoint and not current.is_file()):
+        raise ValueError("scientific_input_missing_or_symlink:" + current.name)
+    inputs = [reference, inputs_directory / "POSCAR", inputs_directory / "INCAR"]
+    if not missing_endpoint:
+        inputs.append(current)
     kpoints = inputs_directory / "KPOINTS"
     if stage == "static" and (kpoints.exists() or kpoints.is_symlink()):
         if kpoints.is_symlink() or not kpoints.is_file():
@@ -932,10 +994,10 @@ def assess_directory(
         inputs.append(kpoints)
     if spec.get("frozen_parent_path"):
         inputs.append(Path(spec["frozen_parent_path"]))
-    hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
+    hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in dict.fromkeys(inputs)}
     original_poscar = inputs_directory / "POSCAR"
-    final = current.read_text()
-    if stage == "relax" and not final.strip():
+    final = "" if missing_endpoint else current.read_text()
+    if stage == "relax" and not missing_endpoint and not final.strip():
         raise ValueError("scientific_output_empty:CONTCAR")
     values = incar_values((inputs_directory / "INCAR").read_text())
     thresholds = {}
@@ -945,11 +1007,30 @@ def assess_directory(
     )
     if stage == "relax" and reference != original_poscar:
         # A second reference can add constraints, never replace those in the actual POSCAR.
-        tolerances = {k: spec[k] for k in ("cell_tolerance_ang", "frozen_tolerance_ang") if k in spec}
-        actual = compare_geometry_text(original_poscar.read_text(), final, tolerances,
+        actual = compare_geometry_text(original_poscar.read_text(), final, spec,
                                        allow_cell_change=allow_cell_change)
-        geometry["blockers"].extend(actual["blockers"])
-        geometry["input_frozen_max_displacement_ang"] = actual.get("frozen_max_displacement_ang")
+        actual["input_frozen_max_displacement_ang"] = actual.get("frozen_max_displacement_ang")
+        actual["additional_reference"] = geometry
+        actual["blockers"].extend(geometry["blockers"])
+        geometry = actual
+    if missing_endpoint:
+        geometry["blockers"].append("scientific_output_missing:CONTCAR")
+    # A child POSCAR compared to itself cannot establish that the intended
+    # adsorption site survived the parent relaxation, even with an exact digest.
+    endpoint = classify_endpoint(geometry, spec, has_site_reference=stage == "relax" or reference != current)
+    if "additional_reference" in geometry:
+        extra = classify_endpoint(geometry["additional_reference"], spec)
+        if endpoint["retain_original_label"] is True and extra["retain_original_label"] is not True:
+            endpoint = extra
+            endpoint["comparison_reference"] = "parent_path"
+    comparison_source = original_poscar if stage == "relax" and "comparison_reference" not in endpoint else reference
+    endpoint.update(reference_sha256=hashes[str(comparison_source)], source_poscar_sha256=hashes.get(str(current)))
+    parent = {}
+    if spec.get("vasp_parent_geometry") is not None:
+        try:
+            parent = parent_geometry(original_poscar.read_bytes(), spec["vasp_parent_geometry"])
+        except ValueError as exc:
+            geometry["blockers"].append(str(exc))
     # Both observers see exactly the same stable byte stream and source digest.
     observed: dict[str, str] = {}
 
@@ -974,9 +1055,10 @@ def assess_directory(
     electronic = electronic_snapshot(identity)
     blockers = list(geometry["blockers"])
     warnings: list[str] = []
-    changed = any(b.startswith(("chemical_bond_changed:", "hydrogen_owner_changed:",
-                                "structure_species_or_order_changed")) for b in blockers)
-    checked = bool(geometry.get("bonds") or geometry.get("hydrogen_assignments"))
+    if "surface_site_reference_missing" in endpoint["evidence_gaps"]:
+        warnings.append("surface_site_reference_missing")
+    frame_matches = False
+    ionic_converged = None
     if summary["run_header_count"] > 1:
         blockers.append("outcar_multiple_run_headers")
     health = summary.get("trajectory_health") or {}
@@ -1039,6 +1121,12 @@ def assess_directory(
         blockers.extend(_check_static_execution(
             final, values, geometry, summary, observed, parsed_xml if xml["status"] == "complete" else None,
         ))
+        frame_matches = geometry["static_outcar_max_position_delta_ang"] is not None and not any(
+            b.startswith(("static_final_force_", "static_outcar_input_", "static_vasprun_cell_mismatch",
+                          "static_vasprun_geometry_mismatch", "static_vasprun_species_mismatch")) for b in blockers
+        )
+        if parent and not frame_matches:
+            blockers.append("static_parent_geometry_unverified")
     # A companion XML scan can outlast the completed OUTCAR scan.
     final_stat = outcar.stat()
     if not summary["source_unchanged"] or any(
@@ -1055,6 +1143,14 @@ def assess_directory(
     ):
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
+        settings = summary["ionic_settings"]
+        if "IBRION" in settings and (
+            settings["IBRION"] not in {1, 2, 3}
+            or ("IBRION" in values and not outcar_scalar_setting_matches(values["IBRION"], str(settings["IBRION"])))
+        ):
+            blockers.append("relaxation_outcar_setting_mismatch:IBRION")
+        if settings.get("NSW") == 0:
+            blockers.append("relaxation_outcar_setting_mismatch:NSW")
         if "EDIFFG" in observed and "EDIFFG" in values and not outcar_scalar_setting_matches(
             values["EDIFFG"], observed["EDIFFG"]
         ):
@@ -1066,15 +1162,18 @@ def assess_directory(
         thresholds = {"force_threshold_ev_per_ang": threshold, "force_threshold_source": source}
         if summary["complete_force_blocks"] > electronic["cycles"]:
             blockers.append("final_force_electronic_cycle_unverified")
+        ionic_converged = True
         if effective is not None:
             if ediffg is None:
                 raise ValueError("force_threshold_invalid_ediffg")
             stop = ionic_stop_check(ediffg, summary["ionic_stop"], summary)
             blockers.extend(stop["blockers"])
+            ionic_converged = not stop["blockers"]
         force = summary["active_max_force_ev_per_ang"]
         step = summary["final_ionic_step"]
         if not any(any(row) for row in poscar_free_mask(original_poscar, project_lattice=True)):
             blockers.append("relaxation_has_no_active_degrees_of_freedom")
+            ionic_converged = False
         if (
             force is None
             or force > threshold
@@ -1082,15 +1181,19 @@ def assess_directory(
             or not summary["latest_force_block_complete"]
         ):
             blockers.append("ionic_or_active_force_not_converged")
+            ionic_converged = False
         if not step.get("force_table_complete") or not step.get("force_table_is_final"):
             step.pop("positions_ang", None)
             step.pop("input_positions_direct", None)
             blockers.append("relaxation_final_ionic_step_incomplete")
+            ionic_converged = False
         else:
-            blockers.extend(
-                _check_relaxation_geometry(
-                    step, original_poscar.read_text(), final, allow_cell_change=allow_cell_change
-                )
+            frame_errors = _check_relaxation_geometry(
+                step, original_poscar.read_text(), final, allow_cell_change=allow_cell_change
+            )
+            blockers.extend(frame_errors)
+            frame_matches = not frame_errors and not any(
+                b.startswith("relaxation_outcar_setting_mismatch:") for b in blockers
             )
             energies = step["energies_ev"]
             energy = energies.get("free_energy_ev")
@@ -1119,6 +1222,9 @@ def assess_directory(
         geometry["frequency_reference_verified"] = (
             not geometry_errors and initial["cell_ang"] is not None and initial["positions_direct"] is not None
         )
+        frame_matches = geometry["frequency_reference_verified"]
+        if parent and not frame_matches:
+            blockers.append("frequency_parent_geometry_unverified")
         if not geometry_errors and not geometry["frequency_reference_verified"]:
             warnings.append("frequency_reference_geometry_unverified")
         settings = {**observed, **summary["ionic_settings"]}
@@ -1186,24 +1292,52 @@ def assess_directory(
         for path, digest in hashes.items()
     ):
         blockers.append("scientific_geometry_or_parameters_changed")
+        thermochemistry = None
     comparison = {}
     if "endpoint_alignment" in spec:
         if stage != "relax":
             raise ValueError("endpoint_alignment_requires_relaxation")
-        comparison["endpoint_alignment"] = {
-            **align_endpoint(final, spec), "dft_gate_passed": not blockers
-        }
+        if "endpoint_structure_unreadable" not in blockers:
+            comparison["endpoint_alignment"] = {
+                **align_endpoint(final, spec), "dft_gate_passed": not blockers
+            }
+    stable = (
+        summary["source_unchanged"] and "scientific_output_changed_during_assessment" not in blockers
+        and "scientific_geometry_or_parameters_changed" not in blockers and summary["run_header_count"] <= 1
+    )
+    readable = bool(stable and electronic["energy_sigma0_ev"] is not None
+                    and math.isfinite(electronic["energy_sigma0_ev"]))
+    frame_matches = bool(frame_matches and stable and "bonds" in geometry)
+    electronic_converged = bool(
+        electronic["last_cycle_converged"] and electronic["all_cycles_converged"]
+        and "unconverged_electronic_steps_in_relaxation" not in blockers
+    )
+    eligible = bool(
+        not blockers and readable and stage != "frequency" and frame_matches and electronic_converged
+        and endpoint["retain_original_label"] is True
+    )
     return {
         "status": "accepted" if not blockers else "blocked",
         "blockers": sorted(set(blockers)),
         "warnings": warnings,
-        "result_readable": bool(
-            summary["source_unchanged"] and electronic["energy_sigma0_ev"] is not None
-            and math.isfinite(electronic["energy_sigma0_ev"])
-            and "scientific_output_changed_during_assessment" not in blockers
-        ),
-        "original_species_status": "changed" if changed else "declared_checks_passed" if checked else "not_evaluated",
-        "retain_original_label": False if changed else True if checked else None,
+        "result_readable": readable,
+        "original_species_status": endpoint["original_species_status"],
+        "retain_original_label": endpoint["retain_original_label"],
+        "endpoint_identity": endpoint,
+        "endpoint_structure": {
+            "name": current.name, "sha256": hashes.get(str(current)),
+            "matches_output_frame": frame_matches, "reusable_as_new_structure": frame_matches,
+            "parent_geometry_verified": (
+                bool(parent and frame_matches)
+                if stage != "relax" and spec.get("vasp_parent_geometry") is not None else None
+            ),
+        },
+        "numerical_convergence": {"electronic": electronic_converged, "ionic": ionic_converged},
+        "original_species_metric_eligible": eligible,
+        "project_original_species_metric_eligible": False,
+        "original_species_energy_ev": electronic["energy_sigma0_ev"] if eligible else None,
+        "original_species_energy_source": "OUTCAR.energy_sigma0_ev" if eligible else None,
+        "complete_free_energy_available": False,
         "method_profile_source": "registered" if method else "caller_declared",
         **thresholds,
         "input_sha256": hashes,
@@ -1262,6 +1396,9 @@ def free_energy_components(
             or state.get("temperature_k") != temperature_k
         ):
             raise ValueError("free_energy_comparability_or_unit_mismatch")
+        # Plain signed component arithmetic remains available. Once an endpoint
+        # assessment accompanies a row, a failed or incomplete check is binding.
+        check_metric_evidence(state)
         ids.add(name)
         keys = ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
         if any(type(state.get(key)) not in (int, float, str) for key in keys):

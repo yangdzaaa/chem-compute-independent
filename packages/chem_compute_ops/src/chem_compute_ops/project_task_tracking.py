@@ -385,8 +385,35 @@ def release_undispatched_submission(
             "submission_uncertain": False, "retry_permitted": True, "persistence_status": "saved"}
 
 
+def _project_endpoint_eligible(result: JsonDict, record: JsonDict) -> bool:
+    """Require the same prepared input, collected endpoint and output energy."""
+    endpoint = result.get("endpoint_structure") or {}
+    identity = result.get("endpoint_identity") or {}
+    summary = result.get("summary") or {}
+    stage = result.get("stage")
+    inputs = record.get("input_identity") or {}
+    outputs = record.get("output_identity") or {}
+    original = inputs.get("POSCAR", {}).get("sha256")
+    name = "CONTCAR" if stage == "relax" else "POSCAR"
+    files = outputs if stage == "relax" else inputs
+    return bool(
+        stage in {"relax", "static"} and result.get("status") == "accepted" and not result.get("blockers")
+        and result.get("scientific_qualification_passed") is True and not result.get("simulation_only")
+        and result.get("source_mode") in {None, "real.local", "real.remote"}
+        and summary.get("completed") is True and summary.get("source_sha256")
+        and summary["source_sha256"] == outputs.get("OUTCAR", {}).get("sha256")
+        and result.get("original_species_metric_eligible") is True and result.get("retain_original_label") is True
+        and result.get("original_species_status") == "declared_checks_passed"
+        and original and (stage != "relax" or identity.get("reference_sha256") == original)
+        and endpoint.get("matches_output_frame") is True and endpoint.get("name") == name
+        and endpoint.get("sha256") and identity.get("source_poscar_sha256") == endpoint["sha256"]
+        and endpoint["sha256"] == files.get(name, {}).get("sha256")
+    )
+
+
 def _project_retained_assessment(result: JsonDict, saved: JsonDict) -> None:
     """Project the local check of pinned files, without implying a new scheduler run."""
+    result["project_original_species_metric_eligible"] = False
     assessment = tasks._assessment_summary(saved)
     summary = result.get("summary") or {}
     digest = summary.get("source_sha256")
@@ -402,6 +429,7 @@ def _project_retained_assessment(result: JsonDict, saved: JsonDict) -> None:
         or digest != assessment["output_identity"].get("OUTCAR", {}).get("sha256")
     ):
         return
+    result["project_original_species_metric_eligible"] = _project_endpoint_eligible(result, assessment)
     result["stage_response"] = build_stage_response(
         stage=result.get("stage"),
         source_mode="real.local",
@@ -420,6 +448,8 @@ def _project_retained_assessment(result: JsonDict, saved: JsonDict) -> None:
 
 
 def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any], record: Any, reservation: Any, retained_pin: Any) -> Any:
+    if action == "assess" and "original_species_metric_eligible" in result:
+        result["project_original_species_metric_eligible"] = False
     if action == "submit" and (
         tasks._completed_mlip_batch(result, tasks._submission_request_arguments(hydrated))
         or tasks._completed_local_mlip(result, tasks._submission_request_arguments(hydrated))
@@ -428,6 +458,10 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
     outcome = dict(result)
     if retained_pin is not None:
         outcome["_retained_vasp_collection_pin"] = retained_pin
+        if action == "assess" and record and retained_pin.get("calculation_id") == record.get("calculation_id"):
+            # Save the same qualification in the pinned event. The public result
+            # stays false until that exact event is read back successfully.
+            outcome["project_original_species_metric_eligible"] = _project_endpoint_eligible(result, record)
     if (
         action == "analyze" or "intermediate_observation_status" in result
     ) and not result.get("output_identity"):
