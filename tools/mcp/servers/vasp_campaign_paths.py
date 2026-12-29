@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from chem_compute_core.slurm_queue import normalize_scheduler_workdir
 from chem_mcp_shared import JsonDict, optional_string, quote_linux, run_remote_process
 
 from servers import vasp_remote_audit
@@ -206,9 +207,8 @@ def remote_squeue_jobs_for_campaign(arguments: JsonDict, target: str) -> list[Js
     payload = remote_cluster.remote_slurm_queue(
         {
             "target": target,
-            "project_filter": optional_string(arguments.get("project_root"))
-            or optional_string(arguments.get("manifest_path"))
-            or "",
+            "workdir_prefix": optional_string(arguments.get("project_root")) or "",
+            "project_filter": "" if arguments.get("project_root") else optional_string(arguments.get("manifest_path")) or "",
             "timeout_seconds": int(arguments.get("scheduler_timeout_seconds") or 30),
         }
     )
@@ -226,12 +226,13 @@ def apply_scheduler_state_to_campaign_tasks(
     )
     from servers.vasp_values import path_name
 
+    jobs_by_path = _scheduler_jobs_by_path(jobs)
     known_workdirs = {
         normalize_scheduler_workdir(str(task.get("source_workdir") or task.get("workdir") or ""))
         for task in tasks
     }
     for task in tasks:
-        match = matching_scheduler_job(task, jobs)
+        match = _indexed_match(task, jobs_by_path)
         if not match:
             continue
         state = str(match.get("state") or "").upper()
@@ -256,8 +257,13 @@ def apply_scheduler_state_to_campaign_tasks(
             task["state"] = "pending"
     if not add_scheduler_only_tasks:
         return
-    for job in jobs:
-        job_workdir = normalize_scheduler_workdir(str(job.get("workdir") or ""))
+    targets = {task["target"] for task in tasks if task.get("target")}
+    for job_workdir, rows in jobs_by_path.items():
+        if len(rows) != 1:
+            continue
+        job = rows[0]
+        if len(targets) > 1 or (job.get("target") and targets and job["target"] not in targets):
+            continue
         if not job_workdir or job_workdir in known_workdirs:
             continue
         if not scheduler_job_belongs_to_campaign(job_workdir, known_workdirs):
@@ -295,24 +301,36 @@ def scheduler_job_belongs_to_campaign(job_workdir: str, known_workdirs: set[str]
     )
 
 
-def matching_scheduler_job(task: JsonDict, jobs: list[JsonDict]) -> JsonDict | None:
-    task_workdir = str(task.get("source_workdir") or task.get("workdir") or "")
-    task_name = str(task.get("name") or "")
-    normalized_task_workdir = normalize_scheduler_workdir(task_workdir)
+def _scheduler_jobs_by_path(jobs: list[JsonDict]) -> dict[str, list[JsonDict]]:
+    """Index a single queue observation. Never resolve a repeated ID by row order."""
+    unique: dict[tuple[str, str], JsonDict | None] = {}
     for job in jobs:
-        job_workdir = normalize_scheduler_workdir(str(job.get("workdir") or ""))
-        job_name = str(job.get("name") or "")
-        if job_workdir:
-            if normalized_task_workdir == job_workdir:
-                return job
-            continue
-        if task_name and job_name and task_name == job_name:
-            return job
-    return None
+        key = (str(job.get("target") or ""), str(job.get("job_id") or ""))
+        if key[1]:
+            unique[key] = None if key in unique else job
+    indexed: dict[str, list[JsonDict]] = {}
+    for row in unique.values():
+        if row is not None:
+            path = normalize_scheduler_workdir(str(row.get("workdir") or ""))
+            if path:
+                indexed.setdefault(path, []).append(row)
+    return indexed
 
 
-def normalize_scheduler_workdir(value: str) -> str:
-    return value.replace("\\", "/").rstrip("/")
+def _indexed_match(task: JsonDict, indexed: dict[str, list[JsonDict]]) -> JsonDict | None:
+    path = normalize_scheduler_workdir(str(task.get("source_workdir") or task.get("workdir") or ""))
+    expected = task.get("scheduler_job_id") or task.get("job_id")
+    target = task.get("target")
+    matches = [
+        row for row in indexed.get(path, ())
+        if (not target or not row.get("target") or target == row["target"])
+        and (not expected or str(expected) == str(row["job_id"]))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def matching_scheduler_job(task: JsonDict, jobs: list[JsonDict]) -> JsonDict | None:
+    return _indexed_match(task, _scheduler_jobs_by_path(jobs))
 
 
 def merge_remote_file_metadata_into_task(task: JsonDict, remote_files: list[JsonDict]) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 
@@ -27,6 +28,31 @@ def idle_cpu_upper_bound(cpu_state: object, nominal: int, capacity: int) -> int 
     return max(0, min(idle, capacity - allocated))
 
 
+def normalize_scheduler_workdir(value: str) -> str:
+    """Lexical Slurm directory key. Never resolve a remote path on the client."""
+    if not value or any(char in value for char in "\n\r\0|"):
+        return ""
+    # A parent component may traverse a symlink. Do not infer identity from it.
+    if ".." in value.split("/"):
+        return ""
+    if value.startswith("/"):
+        value = "/" + value.lstrip("/")
+    return posixpath.normpath(value)
+
+
+def workdir_conflict_reason(requested: str, observed: str) -> str | None:
+    """Admission is conservative even where attribution is impossible."""
+    expected = normalize_scheduler_workdir(requested)
+    actual = normalize_scheduler_workdir(observed)
+    if not expected:
+        return "workdir_ambiguous"
+    if actual == expected:
+        return "same_workdir"
+    if not actual or (expected.startswith("/") and not actual.startswith("/")):
+        return "workdir_ambiguous"
+    return None
+
+
 def active_queue_command(*, count_nodes: bool) -> str:
     """Keep reservations for suspended jobs, requeues and unrecognized states.
 
@@ -34,15 +60,41 @@ def active_queue_command(*, count_nodes: bool) -> str:
     old clients. Only discard rows with a complete, unambiguous terminal state.
     PREEMPTED alone cannot rule out a requeue.
     """
-    columns = "%i|%Z|%D|%j|%u" if count_nodes else "%j|%Z"
     terminal = "|".join(sorted(SLURM_TERMINAL_STATES))
-    select = (
-        f"NF == {columns.count('|') + 2} " + "{ "
-        f"if ($NF ~ /^({terminal})$/) next; " + 'sub(/[|][^|]*$/, "") } {print}'
-    )
+    # Keep the old two/five-column receipts. Refuse an ambiguous delimiter
+    # instead of comparing a truncated directory. Preserve spaces and literals.
+    select = r"""
+BEGIN { OFS="|" }
+NF == 0 { next }
+NF == 6 || (!capped && NF == 3) {
+    if ($NF ~ terminal) next
+    NF--
+}
+(NF != 5 && (capped || NF != 2)) || $2 !~ /^\// || $2 ~ /(^|\/)\.\.(\/|$)/ { exit 1 }
+{
+    gsub(/\/+/, "/", $2)
+    while (sub(/\/\.\//, "/", $2)) {}
+    sub(/\/\.$/, "", $2)
+    sub(/\/$/, "", $2)
+    if (!$2) $2="/"
+    if (!capped && NF == 5) print $4, $2
+    else print
+}"""
+    # Compare inode identity on the login host, inside the reservation. Do
+    # not stat unrelated queue paths outside the project or spawn per-job ssh.
+    physical = r"""while IFS= read -r row; do
+    dir=${row#*|}; dir=${dir%%|*}
+    if [[ -n "${path:-}" && "$dir" == "${root%/}"/* && "$dir" -ef "$path" ]]; then
+        suffix=""
+        if [[ "$row" == *"|"*"|"* ]]; then suffix="|${row#*|*|}"; fi
+        row="${row%%|*}|$path$suffix"
+    fi
+    printf "%s\n" "$row"
+done"""
     return (
-        "set -o pipefail; squeue --noheader " + ("--array " if count_nodes else "")
-        + f"--states=all --format='{columns}|%T' | awk -F '[|]' " + shlex.quote(select)
+        "set -o pipefail; squeue --noheader --local --array --states=all --format='%i|%Z|%D|%j|%u|%T'"
+        f" | awk -F '[|]' -v capped={int(count_nodes)} -v terminal='^({terminal})$' "
+        + shlex.quote(select) + " | " + physical
     )
 
 

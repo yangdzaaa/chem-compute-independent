@@ -10,11 +10,12 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.project_engine import clock_duration_seconds
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, workdir_conflict_reason
 from chem_compute_gaussian.input_validation import _input_checks as _input_checks
 from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
 from chem_compute_gaussian.input_validation import slurm_memory
 from chem_compute_ops.job_execution import (
+    active_queue_guard,
     resolve_partition_walltime,
     submission_receipt_owned_by_caller,
     submit_job_script,
@@ -209,12 +210,17 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
         or not isinstance(queue.get("jobs"), list)
     ):
         blockers.append("scheduler_observation_failed")
-    elif any(
-        str(job.get("workdir") or "").rstrip("/") == workdir.rstrip("/")
-        and str(job.get("state") or "").upper() not in SLURM_TERMINAL_STATES
-        for job in queue.get("jobs") or []
-    ):
-        blockers.append("existing_active_job_same_workdir")
+    else:
+        reasons = {
+            workdir_conflict_reason(workdir, str(job.get("workdir") or ""))
+            for job in queue["jobs"]
+            if str(job.get("state") or "").upper() not in SLURM_TERMINAL_STATES
+            and (not job.get("target") or not target or job["target"] == target)
+        }
+        if "same_workdir" in reasons:
+            blockers.append("existing_active_job_same_workdir")
+        if "workdir_ambiguous" in reasons:
+            blockers.append("scheduler_workdir_ambiguous")
     if blockers:
         return result
     script = gaussian.render_gaussian_batch_sbatch(
@@ -297,6 +303,7 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
                 input_hashes={name: hashlib.sha256(raw).hexdigest()},
                 protected_outputs=[log_name, *checkpoints, "stdout", "stderr"],
                 protected_symlink_paths=(".scratch",),
+                pre_submit_guard=active_queue_guard(workdir),
                 maximum_project_nodes=(authorization.get("resource_limits") or {}).get("max_concurrent_nodes"),
                 requested_nodes=int(resources.get("nodes", 1)),
                 timeout_seconds=int(arguments.get("timeout_seconds") or 120),

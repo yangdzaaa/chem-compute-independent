@@ -9,7 +9,11 @@ from datetime import UTC, datetime
 from heapq import nsmallest
 from pathlib import Path
 
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, idle_cpu_upper_bound
+from chem_compute_core.slurm_queue import (
+    SLURM_TERMINAL_STATES,
+    idle_cpu_upper_bound,
+    workdir_conflict_reason,
+)
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import positive_int as positive_int
@@ -607,8 +611,6 @@ def vasp_active_submit_conflict(
 ) -> JsonDict:
     from mcp_operation_values import execution_status_ok
 
-    from servers.vasp_campaign_paths import normalize_scheduler_workdir
-
     _nodes, jobs, execution = (
         scheduler_snapshot
         if scheduler_snapshot is not None
@@ -616,19 +618,19 @@ def vasp_active_submit_conflict(
     )
     if execution.get("status") == "missing_fixture":
         return {"status": "PASS", "blockers": [], "jobs": [], "execution": execution}
-    normalized_workdir = normalize_scheduler_workdir(workdir)
     conflicts = []
     for job in jobs:
+        if target and job.get("target") and job["target"] != target:
+            continue
         state = str(job.get("state") or "").upper()
         if state in SLURM_TERMINAL_STATES:
             continue
-        job_workdir = normalize_scheduler_workdir(str(job.get("workdir") or ""))
+        reason = workdir_conflict_reason(workdir, str(job.get("workdir") or ""))
         job_name = str(job.get("name") or "")
-        same_workdir = bool(normalized_workdir and job_workdir == normalized_workdir)
         same_logical_id = bool(logical_task_id and job_name == logical_task_id)
-        if same_workdir or same_logical_id:
+        if reason or same_logical_id:
             conflict = dict(job)
-            conflict["match_reason"] = "same_workdir" if same_workdir else "same_logical_task_id"
+            conflict["match_reason"] = reason or "same_logical_task_id"
             conflicts.append(conflict)
     blockers = []
     if not execution_status_ok(execution) or (
@@ -637,6 +639,8 @@ def vasp_active_submit_conflict(
         )
     ):
         blockers.append("queue_snapshot_unavailable")
+    if any(job.get("match_reason") == "workdir_ambiguous" for job in conflicts):
+        blockers.append("scheduler_workdir_ambiguous")
     if any(job.get("match_reason") == "same_workdir" for job in conflicts):
         blockers.append("existing_active_job_same_workdir")
     if any(job.get("match_reason") == "same_logical_task_id" for job in conflicts):

@@ -18,12 +18,14 @@ from servers import vasp_remote_audit
 from servers.vasp_remote_audit import remote_path_name, safe_snapshot_dir_name
 
 
-def classify_vasp_campaign(arguments: JsonDict) -> JsonDict:
+def classify_vasp_campaign(
+    arguments: JsonDict, *, scheduler_jobs: list[JsonDict] | None = None,
+) -> JsonDict:
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
     if is_remote_backend(backend):
-        return classify_vasp_campaign_remote(arguments)
+        return classify_vasp_campaign_remote(arguments, scheduler_jobs=scheduler_jobs)
     return classify_vasp_campaign_local(arguments)
 
 
@@ -48,11 +50,18 @@ def classify_vasp_campaign_local(arguments: JsonDict) -> JsonDict:
     }
 
 
-def classify_vasp_campaign_dag(arguments: JsonDict) -> JsonDict:
-    from servers.vasp_campaign_paths import join_remote_or_local_path
+def classify_vasp_campaign_dag(
+    arguments: JsonDict, *, scheduler_jobs: list[JsonDict] | None = None,
+) -> JsonDict:
+    from servers.vasp_campaign_paths import (
+        _scheduler_jobs_by_path,
+        join_remote_or_local_path,
+        normalize_scheduler_workdir,
+    )
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
-    campaign = classify_vasp_campaign(arguments)
+    campaign = classify_vasp_campaign(arguments, scheduler_jobs=scheduler_jobs)
+    by_path = _scheduler_jobs_by_path(campaign.get("scheduler_jobs") or [])
     stage_rules = normalize_vasp_stage_rules(
         arguments.get("stage_rules"),
         include_defaults=bool(arguments.get("include_default_derived_stages")),
@@ -87,7 +96,7 @@ def classify_vasp_campaign_dag(arguments: JsonDict) -> JsonDict:
                 stage_classify_workdir,
                 task_family=str(rule["task_family"]),
                 finish_policy=finish_policy,
-                scheduler_jobs=list(campaign.get("scheduler_jobs") or []),
+                scheduler_jobs=by_path.get(normalize_scheduler_workdir(stage_workdir), []),
                 display_workdir=stage_workdir,
                 backend=backend,
                 target=target,
@@ -217,7 +226,7 @@ def classify_vasp_stage_path(
 
     source_workdir = display_workdir or workdir
     match = matching_scheduler_job(
-        {"workdir": source_workdir, "source_workdir": source_workdir}, scheduler_jobs
+        {"workdir": source_workdir, "target": target}, scheduler_jobs
     )
     scheduler_state = None
     if match:
@@ -246,6 +255,7 @@ def classify_vasp_stage_path(
                 scheduler_jobs=scheduler_jobs,
                 display_workdir=source_workdir,
                 backend="local",
+                target=target,
             )
             local_payload["workdir"] = source_workdir
             local_payload["source_workdir"] = source_workdir
@@ -406,7 +416,9 @@ def next_vasp_stage_action(state: str) -> str:
     }.get(state, "review")
 
 
-def classify_vasp_campaign_remote(arguments: JsonDict) -> JsonDict:
+def classify_vasp_campaign_remote(
+    arguments: JsonDict, *, scheduler_jobs: list[JsonDict] | None = None,
+) -> JsonDict:
     import tempfile
 
     from servers.vasp_campaign_paths import (
@@ -424,7 +436,9 @@ def classify_vasp_campaign_remote(arguments: JsonDict) -> JsonDict:
     if optional_string(arguments.get("remote_fixture_mode")) != "local_snapshot" and all(
         not Path(str(remote_workdir)).exists() for remote_workdir in remote_task_dirs
     ):
-        result = classify_vasp_campaign_remote_fast(arguments, target, remote_task_dirs)
+        result = classify_vasp_campaign_remote_fast(
+            arguments, target, remote_task_dirs, scheduler_jobs=scheduler_jobs,
+        )
         result["snapshot_root"] = str(snapshot_parent)
         return result
     task_arguments = dict(arguments)
@@ -455,7 +469,8 @@ def classify_vasp_campaign_remote(arguments: JsonDict) -> JsonDict:
         task["workdir"] = source_workdir
         task["remote_files"] = snapshot.get("files", [])
         merge_remote_file_metadata_into_task(task, snapshot.get("files", []))
-    scheduler_jobs = remote_squeue_jobs_for_campaign(arguments, target)
+    if scheduler_jobs is None:
+        scheduler_jobs = remote_squeue_jobs_for_campaign(arguments, target)
     if scheduler_jobs:
         apply_scheduler_state_to_campaign_tasks(
             result["tasks"],
@@ -473,7 +488,8 @@ def classify_vasp_campaign_remote(arguments: JsonDict) -> JsonDict:
 
 
 def classify_vasp_campaign_remote_fast(
-    arguments: JsonDict, target: str, remote_task_dirs: list[str]
+    arguments: JsonDict, target: str, remote_task_dirs: list[str],
+    *, scheduler_jobs: list[JsonDict] | None = None,
 ) -> JsonDict:
     from servers.vasp_campaign_paths import (
         apply_scheduler_state_to_campaign_tasks,
@@ -489,7 +505,8 @@ def classify_vasp_campaign_remote_fast(
         int(arguments.get("scheduler_timeout_seconds") or 30),
         finish_policy,
     )
-    scheduler_jobs = remote_squeue_jobs_for_campaign(arguments, target)
+    if scheduler_jobs is None:
+        scheduler_jobs = remote_squeue_jobs_for_campaign(arguments, target)
     if scheduler_jobs:
         apply_scheduler_state_to_campaign_tasks(
             tasks,

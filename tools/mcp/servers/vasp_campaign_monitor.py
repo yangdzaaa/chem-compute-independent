@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 
@@ -17,7 +18,10 @@ def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
     else:
         target = normalize_remote_target(optional_string(arguments.get("target")))
         queue, nodes = _scheduler_snapshot(arguments, target)
-    dag = classify_vasp_campaign_dag({**arguments, "include_scheduler_state": not local_only})
+    dag = classify_vasp_campaign_dag(
+        {**arguments, "include_scheduler_state": not local_only},
+        scheduler_jobs=queue["jobs"] if queue.get("status") == "ok" else [],
+    )
     return _monitor_result(dag, target, queue, nodes)
 
 
@@ -28,7 +32,8 @@ def _scheduler_snapshot(arguments: JsonDict, target: str) -> tuple[JsonDict, Jso
         {
             "target": target,
             "fixture_stdout": arguments.get("fixture_squeue_stdout"),
-            "project_filter": optional_string(arguments.get("project_root")) or "",
+            "workdir_prefix": optional_string(arguments.get("project_root")) or "",
+            "timeout_seconds": int(arguments.get("scheduler_timeout_seconds") or 30),
         }
     )
     nodes = remote_cluster.remote_node_status(
@@ -49,17 +54,19 @@ def _monitor_result(dag: JsonDict, target: str | None, queue: JsonDict, nodes: J
         for node in nodes.get("nodes", [])
         if node.get("eligible_for_full_node_submit") is True
     ]
-    queue_summary = queue_jobs_to_vasp_task_state_summary(queue.get("jobs", []))
-    dag_summary = dict(dag.get("summary") or {})
-    for state, count in queue_summary.items():
-        dag_summary[state] = max(int(dag_summary.get(state, 0) or 0), int(count or 0))
-    dag["summary"] = dag_summary
+    # Keep the stage and job populations separate. A queue can include jobs
+    # outside the manifest or multiple attempts for one stage.
+    queue_view = {"status": queue.get("status"), "jobs": queue.get("jobs", [])}
+    if queue.get("status") != "not_requested":
+        queue_view.update(completeness=queue.get("completeness"),
+                          summary=queue_jobs_to_vasp_task_state_summary(queue_view["jobs"]))
+    dag["summary"] = {"running_pending": 0, "not_started": 0, **(dag.get("summary") or {})}
     return {
         "status": "ok",
         "backend": dag["backend"],
         "target": target,
         "side_effect_level": "P3_remote_read" if target is not None else "P0_readonly",
-        "queue": {"status": queue.get("status"), "jobs": queue.get("jobs", [])},
+        "queue": queue_view,
         "nodes": {"status": nodes.get("status"), "nodes": nodes.get("nodes", [])},
         "idle_nodes": idle_nodes,
         "campaign_classification": dag,
@@ -72,22 +79,19 @@ def _monitor_result(dag: JsonDict, target: str | None, queue: JsonDict, nodes: J
 
 def queue_jobs_to_vasp_task_state_summary(jobs: list[JsonDict]) -> JsonDict:
     summary = {
-        "finished": 0,
+        "awaiting_review": 0,
         "running": 0,
         "pending": 0,
         "running_pending": 0,
-        "continuable": 0,
-        "not_started": 0,
-        "blocked": 0,
     }
     for job in jobs:
         state = str(job.get("state") or job.get("job_state") or "").upper()
         if state in {"RUNNING", "R"}:
             summary["running"] += 1
-        elif state in {"PENDING", "PD", "CONFIGURING", "COMPLETING"}:
+        elif state in {"PENDING", "PD"}:
             summary["pending"] += 1
-        elif state in {"COMPLETED", "CD"}:
-            summary["finished"] += 1
+        elif state in SLURM_TERMINAL_STATES or state == "CD":
+            summary["awaiting_review"] += 1
         elif state:
             summary["running_pending"] += 1
     return summary
@@ -113,13 +117,7 @@ def collect_vasp_campaign_failures(dag: JsonDict) -> list[JsonDict]:
 
 def monitor_vasp_warnings(queue: JsonDict, nodes: JsonDict, dag: JsonDict) -> list[str]:
     warnings = []
-    if queue.get("status") in {
-        "parse_empty",
-        "scheduler_mismatch",
-        "remote_unreachable",
-        "permission_denied",
-        "failed",
-    }:
+    if queue.get("status") not in {"ok", "no_jobs", "not_requested"}:
         warnings.append("queue_probe_failed")
     if nodes.get("status") not in {"ok", "not_requested", None}:
         warnings.append("node_probe_failed")

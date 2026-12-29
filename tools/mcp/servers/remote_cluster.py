@@ -3,11 +3,13 @@ from __future__ import annotations
 import posixpath
 import re
 import stat
-from datetime import datetime
+from collections import Counter
+from datetime import UTC, datetime
 from heapq import nsmallest
 from pathlib import Path
 from time import monotonic
 
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, normalize_scheduler_workdir
 from chem_compute_core.transport_observation import (
     TransportExecutionLocation,
     TransportKind,
@@ -105,6 +107,19 @@ fi""",
     return "bash -c " + quote_linux(script)
 
 
+def _normalize_allocation_directory(job: JsonDict) -> bool:
+    """Preserve the source spelling. Missing paths differ from ambiguous paths."""
+    raw = job.get("WorkDir")
+    if not raw:
+        return True
+    path = normalize_scheduler_workdir(raw)
+    if not path.startswith("/"):
+        return False
+    if raw != path:
+        job.update(WorkDirRaw=raw, WorkDir=path)
+    return True
+
+
 def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
     """Use a unique dated allocation, never a job step, partial row or ambiguous ID."""
     lines = payload.splitlines()
@@ -130,6 +145,8 @@ def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
             confirmed.pop(job, None)
             continue
         seen.add(job)
+        if not row.get("WorkDir") or not _normalize_allocation_directory(row):
+            continue
         try:
             start, submit = (
                 datetime.strptime(row[key], "%Y-%m-%dT%H:%M:%S")
@@ -147,11 +164,63 @@ def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
     return confirmed
 
 
+_QUEUE_CLOCK = "__CHEM_QUEUE_UTC__"
+
+
+def _queue_site_time(stdout: str) -> tuple[str, datetime | None]:
+    """Use the site clock for %V; the client clock may differ by minutes."""
+    if not stdout.startswith(_QUEUE_CLOCK):
+        return stdout, None
+    header, _, payload = stdout.partition("\n")
+    try:
+        stamp = datetime.strptime(header.strip(), _QUEUE_CLOCK + "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return payload, None
+    return payload, stamp.replace(tzinfo=UTC)
+
+
+def _expected_job_summary(
+    expected: JsonDict, verified: list[JsonDict], observed_at: dict[str, datetime],
+) -> JsonDict:
+    """Only directory-bound observations can contribute to this cohort."""
+    counts = dict(running=0, pending=0, awaiting_review=0, other=0,
+                  unobserved=len(expected) - len(verified))
+    waits = []
+    for job in verified:
+        state = job["state"].upper()
+        if state in {"RUNNING", "R"}:
+            counts["running"] += 1
+        elif state in {"PENDING", "PD"}:
+            counts["pending"] += 1
+            # %M is elapsed runtime, not pending time. Old snapshots lack %V.
+            try:
+                observed = observed_at[job["job_id"]]
+                submitted = datetime.strptime(job["submitted_utc"], "%Y-%m-%dT%H:%M:%S")
+            except (KeyError, ValueError):
+                continue
+            # Rechecking other missing IDs may consume the rest of the budget.
+            # Don't extend this job's wait beyond the read that saw it pending.
+            seconds = int((observed - submitted.replace(tzinfo=UTC)).total_seconds())
+            if seconds >= 0:
+                waits.append(seconds)
+        elif state in SLURM_TERMINAL_STATES:
+            counts["awaiting_review"] += 1
+        else:
+            counts["other"] += 1
+    latest = max(observed_at.values(), default=None)
+    return dict(**counts, observed_at=latest.isoformat() if latest else None,
+                open_wait_s=sum(waits) if waits else None,
+                open_wait_unknown=counts["pending"] - len(waits))
+
+
 def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     project_filter = optional_string(arguments.get("project_filter"))
     engine = optional_string(arguments.get("engine"))
     job_name_prefix = optional_string(arguments.get("job_name_prefix"))
     workdir_prefix = optional_string(arguments.get("workdir_prefix"))
+    if workdir_prefix and not normalize_scheduler_workdir(workdir_prefix).startswith("/"):
+        return {"status": "BLOCK", "blockers": ["invalid_workdir_prefix"], "jobs": [],
+                "completeness": "unknown", "can_promote_to_success": False}
     user = optional_string(arguments.get("user"))
     if user and re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}", user) is None:
         return {
@@ -173,7 +242,14 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     if any(not re.fullmatch(r"\d+(?:[_+]\d+)?", key) for key in expected):
         return {"status": "BLOCK", "blockers": ["invalid_expected_job_id"], "jobs": []}
     fields = "'%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'"
-    command = f"squeue {user_filter}-h -o {fields}"
+    query = f"squeue {user_filter}"
+    if expected:
+        # Expand array elements and keep the observation in UTC. The tagged
+        # extension cannot be mistaken for a positional dependency field.
+        fields = fields[:-1] + "|submitted:%V'"
+        query = (f"date -u '+{_QUEUE_CLOCK}%Y-%m-%dT%H:%M:%S' || :; "
+                 "TZ=UTC0 SLURM_TIME_FORMAT=standard " + query + "--local --array ")
+    command = f"{query}-h -o {fields}"
     account_ids = arguments.get("accounting_job_ids")
     if account_ids is not None:
         if (
@@ -212,14 +288,16 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         else:
             execution.update(status="failed", failure_class=execution.get("failure_class") or "queue_read_failed")
         execution["command_preview"] = "squeue (own jobs), sacct (absent requested IDs)"
+    stdout, observed = _queue_site_time(stdout) if expected else (stdout, None)
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     jobs, parse_failures = parse_squeue_rows_with_diagnostics(stdout)
+    observed_at = {j["job_id"]: observed for j in jobs if observed and j["job_id"] in expected}
     for row in jobs:
         accounting.pop(row["job_id"], None)
     rechecks = []
     unseen = sorted(expected.keys() - {j["job_id"] for j in jobs})
-    if (arguments.get("fixture_stdout") is None and execution.get("status") == "completed"
-            and not execution.get("stdout_truncated")):
+    execution_ok = complete_remote_receipt(execution, allow_fixture=True, require_exit_code=False)
+    if arguments.get("fixture_stdout") is None and execution_ok and execution.get("status") == "completed":
         for offset in range(0, len(unseen), 128):
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -228,14 +306,19 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
             batch = unseen[offset:offset + 128]
             extra, receipt = remote_text_or_fixture(
                 {**arguments, "timeout_seconds": remaining, "_read_deadline": deadline},
-                f"squeue {user_filter}--jobs={','.join(batch)} -h -o {fields}",
+                f"{query}--jobs={','.join(batch)} -h -o {fields}",
                 tool_id="squeue", side_effect_level="P3_remote_probe", preserve_stdout=True,
             )
             rechecks.append(receipt)
-            if receipt.get("status") != "completed" or receipt.get("stdout_truncated"):
+            if not complete_remote_receipt(receipt, require_exit_code=False):
                 break
+            extra, observed = _queue_site_time(extra)
             added, errors = parse_squeue_rows_with_diagnostics(extra)
-            jobs.extend(j for j in added if j["job_id"] in batch)
+            requested = set(batch)
+            found = [j for j in added if j["job_id"] in requested]
+            if observed:
+                observed_at.update({j["job_id"]: observed for j in found})
+            jobs.extend(found)
             parse_failures.extend(errors)
     raw_scheduler_stdout = arguments.get("scheduler_stdout")
     scheduler_jobs = (
@@ -247,6 +330,7 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     if scheduler_match_count is None and scheduler_jobs is not None:
         scheduler_match_count = len(scheduler_jobs)
     parsed_job_count = len(jobs)
+    occurrences = Counter(job["job_id"] for job in jobs)
     if user:
         jobs = [job for job in jobs if str(job.get("user")) == user]
     if engine:
@@ -258,10 +342,11 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
             if str(job.get("name", "")).lower().startswith(job_name_prefix.lower())
         ]
     if workdir_prefix:
+        prefix = normalize_scheduler_workdir(workdir_prefix)
         jobs = [
-            job
-            for job in jobs
-            if str(job.get("workdir", "")).lower().startswith(workdir_prefix.lower())
+            job for job in jobs
+            if prefix and (path := normalize_scheduler_workdir(job["workdir"]))
+            and (path == prefix or path.startswith(prefix.rstrip("/") + "/"))
         ]
     if project_filter:
         needle = project_filter.lower()
@@ -275,11 +360,15 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         jobs = [job for job in jobs if str(job.get("state", "")).upper() in states]
     seen = {j["job_id"]: j["workdir"] for j in jobs}
     missing = sorted(expected.keys() - seen.keys())
-    mismatched = sorted(key for key in expected.keys() & seen.keys() if expected[key] != seen[key])
-    incomplete = bool(missing or mismatched or len(seen) != len(jobs) or (
+    ambiguous = {key for key in seen.keys() | expected.keys() if occurrences[key] > 1}
+    mismatched = sorted(
+        key for key in (expected.keys() & seen.keys()) - ambiguous
+        if not (path := normalize_scheduler_workdir(seen[key]))
+        or path != normalize_scheduler_workdir(expected[key])
+    )
+    incomplete = bool(missing or mismatched or ambiguous or (
         scheduler_match_count is not None and int(scheduler_match_count) != len(jobs)
     ))
-    execution_ok = execution.get("status") in {"fixture", "completed"}
     truncated = bool(execution.get("stdout_truncated"))
     if truncated:
         status = "partial"
@@ -301,9 +390,16 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         status = "no_jobs"
     else:
         status = "ok"
+    cohort = {}
+    if expected:
+        eligible = expected.keys() - ambiguous - set(mismatched)
+        verified = [job for job in jobs if job["job_id"] in eligible] if execution_ok else []
+        cohort["expected_job_summary"] = _expected_job_summary(expected, verified, observed_at)
     return {
         "status": status,
         "missing_job_ids": missing,
+        "ambiguous_job_ids": sorted(ambiguous),
+        **cohort,
         "workdir_mismatch_job_ids": mismatched,
         **({"terminal_allocations": accounting} if account_ids and status in {"ok", "no_jobs"} else {}),
         "rechecks": rechecks,
@@ -747,6 +843,9 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         if len(parsed_jobs) > 1 or execution.get("failure_class") == "scheduler_job_duplicate":
             execution.update(status="failed", failure_class="scheduler_job_duplicate")
             continue
+        directory_clear = not parsed_jobs or _normalize_allocation_directory(parsed_jobs[0])
+        if not directory_clear:
+            execution.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
         if parsed_jobs:
             jobs.extend(enrich_job_detail_paths(parsed_jobs))
             if not arguments.get("include_sacct"):
@@ -781,7 +880,10 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             sacct_jobs = [j for j in parse_sacct_jobs(sacct_stdout) if j["JobId"] == job_id]
             if len(sacct_jobs) > 1:
                 sacct_execution.update(status="failed", failure_class="scheduler_job_duplicate")
-            elif sacct_jobs and allocation_conflicts(parsed_jobs[0] if parsed_jobs else {"JobId": job_id}, sacct_jobs[0]):
+            elif sacct_jobs and (
+                not directory_clear or not _normalize_allocation_directory(sacct_jobs[0])
+                or allocation_conflicts(parsed_jobs[0] if parsed_jobs else {"JobId": job_id}, sacct_jobs[0])
+            ):
                 sacct_execution.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
             elif parsed_jobs:
                 jobs[-1]["accounting"] = sacct_jobs[0] if sacct_jobs else None
@@ -1182,10 +1284,25 @@ def parse_squeue_rows_with_diagnostics(stdout: str) -> tuple[list[JsonDict], lis
         if not line.strip():
             continue
         parts = line.split("|")
+        submitted = None
+        if len(parts) == 11 and parts[-1].startswith("submitted:"):
+            submitted = parts.pop().removeprefix("submitted:").strip()
         if len(parts) not in {len(keys), len(keys) + 1} or not parts[0].strip():
             parse_failures.append(line)
             continue
         row = {key: parts[index].strip() for index, key in enumerate(keys)}
+        directory = normalize_scheduler_workdir(row["workdir"])
+        if not directory.startswith("/") or parts[8] != row["workdir"]:
+            # Keep the row for diagnostics but never use missing/ambiguous
+            # paths to certify an empty directory or attach a job to a task.
+            parse_failures.append(line)
+            row["workdir_raw"] = parts[8]
+            row["workdir"] = ""
+        elif directory != row["workdir"]:
+            row["workdir_raw"] = row["workdir"]
+            row["workdir"] = directory
+        if submitted:
+            row["submitted_utc"] = submitted
         dependency = parts[9].strip() if len(parts) == 10 else None
         row["dependency"] = dependency
         row["dependency_status"] = (
@@ -1472,12 +1589,11 @@ def classify_submission_wrapper_failure(job: JsonDict) -> None:
         return
     actual_workdir = str(job.get("WorkDir") or "")
     expected_workdir = command_workdir
-    if normalize_remote_path(command_workdir) == (
-        normalize_remote_path(actual_workdir) + "/submit"
-    ):
+    actual = normalize_remote_path(actual_workdir)
+    if actual and normalize_remote_path(command_workdir) == actual.rstrip("/") + "/submit":
         expected_workdir = actual_workdir
     blockers: list[str] = []
-    if normalize_remote_path(actual_workdir) != normalize_remote_path(expected_workdir):
+    if not actual or actual != normalize_remote_path(expected_workdir):
         blockers.append("slurm_workdir_mismatch")
     stdio_paths = [str(job.get(key) or "") for key in ["StdOut", "StdErr"]]
     stdio_paths = [path for path in stdio_paths if path]
@@ -1504,14 +1620,14 @@ def remote_command_workdir(command: str) -> str | None:
 
 
 def normalize_remote_path(path: str) -> str:
-    return path.strip().rstrip("/")
+    return normalize_scheduler_workdir(path.strip())
 
 
 def remote_path_under(path: str, parent: str) -> bool:
     normalized_path = normalize_remote_path(path)
     normalized_parent = normalize_remote_path(parent)
-    return normalized_path == normalized_parent or normalized_path.startswith(
-        normalized_parent + "/"
+    return bool(normalized_parent and normalized_path) and (
+        normalized_path == normalized_parent or normalized_path.startswith(normalized_parent.rstrip("/") + "/")
     )
 
 
