@@ -63,8 +63,13 @@ def _stopped_optimization(segment: str, parsed: dict[str, Any], last_scf: int) -
     )
 
 
-def read_state(text: str, index: int | None, *, for_restart: bool = False) -> dict[str, Any]:
-    segment, previous, source = selected_segment(text, index, include_previous=True, trim_next_entry=True)
+def read_state(
+    text: str, index: int | None, *, for_restart: bool = False,
+    _bounds: tuple[list[tuple[int, int]], int] | None = None,
+) -> dict[str, Any]:
+    segment, previous, source = selected_segment(
+        text, index, include_previous=True, trim_next_entry=True, _bounds=_bounds,
+    )
     source["segment_sha256"] = hashlib.sha256(segment.encode()).hexdigest()
     parsed = parse_gaussian_text(segment)
     if parsed.get("foreign_engine_output"):
@@ -110,8 +115,15 @@ def read_state(text: str, index: int | None, *, for_restart: bool = False) -> di
     if internal:
         route = _parent_route(previous, route, record)
         result["parent_segment_index"] = int(source["segment_index"]) - 1
-        if previous and "checkpoint" not in result:
-            result.update(checkpoint_links(previous))
+        if previous:
+            # The internal step may reuse the working Chk. An OldChk
+            # identifies the optimizer's input, never the child's source.
+            inherited = checkpoint_links(previous).get("checkpoint")
+            if inherited:
+                result.setdefault("checkpoint", inherited)
+                result.setdefault("restart_file", result["checkpoint"])
+                if result["restart_file"] != inherited:
+                    issues.append("restart_parent_filename_mismatch")
     model = _route_metadata(route)
     method = (model.get("method") or "").upper()
     reference = scf[-1][1].upper()
@@ -130,6 +142,15 @@ def read_state(text: str, index: int | None, *, for_restart: bool = False) -> di
         issues.append("mixed_electron_counts")
     # Stable=Opt optimizes the orbitals at fixed nuclei, not the geometry.
     optimization = bool(re.search(r"(?i)(?<!\S)opt\b", route))
+    if optimization and not internal and not result.get("checkpoint"):
+        # G16 can run Opt/Freq without %Chk. During optimization the guess
+        # echoed *after* the first SCF is the working copy, not the initial seed.
+        echoes = set(re.findall(
+            r'(?im)^[ \t]*Initial guess from the checkpoint file:[ \t]*"([^"\r\n]+)"[ \t\r]*$',
+            segment[scf[0].end():],
+        ))
+        if len(echoes) == 1:
+            result["optimization_guess_echo"] = echoes.pop()
     frequency = bool(internal or parsed["frequency_count"] or (
         not optimization and re.search(r"(?i)\bfreq\b", route)
     ))

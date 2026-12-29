@@ -202,13 +202,21 @@ def starts_job(line: str, state: dict[str, bool]) -> bool:
     return new
 
 
-def current_segment(text: str, segment_index: int | None = None) -> tuple[str, dict[str, Any]]:
+def segment_boundaries(text: str) -> tuple[list[tuple[int, int]], int]:
+    """Character offsets and preceding line counts in one decoded snapshot."""
     state: dict[str, bool] = {}
     boundaries = [(0, 0)]
     line_count = 0
     for line_count, line in enumerate(_OUTPUT_LINE.finditer(text), 1):
         if starts_job(line[0].strip(), state) and line.start():
             boundaries.append((line.start(), line_count - 1))
+    return boundaries, line_count
+
+
+def current_segment(
+    text: str, segment_index: int | None = None, *, _bounds: tuple[list[tuple[int, int]], int] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    boundaries, line_count = _bounds or segment_boundaries(text)
     selected = len(boundaries) - 1 if segment_index is None else segment_index
     if type(selected) is not int or not 0 <= selected < len(boundaries):
         raise ValueError("orca_segment_index_out_of_range")

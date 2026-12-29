@@ -9,6 +9,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 分别准备过候选坐标时，在候选内另给 `geometry_path`，与外层参照对齐后再读结果。需要指定参考时用 `model.reference` 核对打印的 `HFTyp`。例如，用 UKS 进行 DFT 时，`method` 填泛函名称，保留原输出中的参考标签。
 
+H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩展文件，第二行可写 `Properties="species:S:1:pos:R:3" pbc="F F F" charge=0 multiplicity=1`。三列坐标用 Å。扩展列、原子 ID、单位和候选声明的检查规则见[固定几何的候选电子态](../chem-gaussian-real-compute-runbook/SKILL.md#固定几何的候选电子态)。重复 `pbc` 或 `Properties` 时先核实原件。公共几何冲突阻止比较，单个候选冲突仍可查看其他候选。核对求能时与末帧几何、`pairs[].reason` 和 `comparable_pairs`，同一日志多个段按索引分别取证。
+
+```json mcp=gaussian_compare_electronic_states case=orca_ordered_geometry
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.05,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"geometry_path":"candidate.extxyz","source":{"engine":"orca","path":"state0.log","role":"single_point"}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"orca","path":"state1.log","role":"single_point"}}]}}
+```
+
 在 `gaussian` 域调用共用的分子态比较工具，选 `engine=orca`。以下用水的 HF/STO-3G 末段和有序 XYZ 验证闭壳层，未提供三重态结果，预期返回 `review`。缺少文件先核对项目路径，不能用早一段补齐末段。需要回查时显式选零基 `segment_index`。
 
 ```json mcp=gaussian_compare_electronic_states case=orca_water_state_review
@@ -70,6 +76,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 5. 按任务分列计算状态、已解析观察量、质量限制和下一项最有信息量的检查。
 
 **续算身份和扫描中断**。以下 H₂ 例从父输出的 `%base "parent"` 或原输入名 `NAME = parent.inp` 对照子输出的 `MOREAD` 和 `%moinp "parent.gbw"`。检查 `restart_filename_matches` 与候选状态。文件名冲突、输入输出同名覆盖或声明含混时，先查原始输入和归档 GBW。没有文件名证据时保持未知，几何、能量或文件名相同均不能证明 GBW 来源。与 Gaussian 的 CHK 凭据分开处理。
+
+同档多任务需逐段核对 GBW。中间段也声明同名输出时查看 `restart_parent_checkpoint_reused`，中间输出名未知时查看 `restart_intervening_output_unknown`。核实实际父段，保留当时的输入和 GBW，避免按首尾同名认定来源。
 
 ```json mcp=gaussian_compare_electronic_states case=orca_restart_state
 {"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.00001,"spin_tolerance":0.01,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"parent":{"engine":"orca","path":"state0.log","role":"single_point"},"source":{"engine":"orca","path":"child.log","role":"single_point"}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"orca","path":"state1.log","role":"single_point"}}]}}

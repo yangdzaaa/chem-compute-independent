@@ -13,7 +13,19 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 ## 固定几何的候选电子态
 
-组装后先用一个有序 XYZ 或单帧、四列的 extxyz 做参照。将同一结构的 2–24 个候选写入 `candidates`，逐个指定唯一 `id`、电荷和多重度。没有结果时省略 `source`，只检查总核电荷减分子电荷得到的电子数及多重度奇偶性。xTB 预优化几何可以作参照，不能混入目标方法的能差。
+组装后先用一个有序、非周期、单帧的 XYZ 或 extxyz 做参照。将同一结构的 2–24 个候选写入 `candidates`，逐个指定唯一 `id`、电荷和多重度。没有结果时省略 `source`，只检查电子数、多重度与所给几何。xTB 预优化几何可以作参照，不能混入目标方法的能差。
+
+普通 XYZ 逐行给出元素符号和三个笛卡尔坐标，单位 Å。扩展格式可用 `Properties="species:S:1:pos:R:3" pbc="F F F"`，也可用 `Z:I:1` 标识元素。按声明顺序排列各列，可额外给出 `forces:R:3`、`vel:R:3` 或唯一的 `atom_id:I:1`、`atom_id:S:1`。两边都有 ID 时核对顺序。含 `Lattice` 时须声明非周期，接受单值 `pbc=F` 或三个明确的假值（`F`、`False`、`0`）。重复 `pbc`、重复 `Properties`、分数坐标或单位不符时，核实原始文件后重新导出，不能靠取第一项或最后一项消除冲突。
+
+以下 H₂ 示例用 `h2.xyz` 作公共参照，另用 `candidate.extxyz` 核对单重态。公共文件的电荷和多重度只记录在 `geometry_evidence` 中。候选单独指定几何或摘要时，其中声明的电荷和多重度必须与该候选一致。公共参照含混返回 `BLOCK`，局部冲突只排除涉及该候选的配对。核对 `candidates[].blockers`，还原正确文件和独立摘要后重试。
+
+```json mcp=gaussian_compare_electronic_states case=ordered_xyz_candidates
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.05,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"geometry_path":"candidate.extxyz","source":{"engine":"gaussian","path":"state0.log","role":"single_point"}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"gaussian","path":"state1.log","role":"single_point"}}]}}
+```
+
+同一调用按文件内容和引擎建立段索引，分别用 `distinct_geometries_read`、`distinct_logs_indexed`、`distinct_segments_read` 核对读取范围。配对的 `rmsd_angstrom` 取两侧求能帧、末帧、已核实 FCHK 和所给候选坐标间的最大对齐偏差，不能只看各自到参照的距离。
+
+同一日志跨段续算时，核对中间各段写出的文件。若中间任务也声明写入父检查点（`restart_parent_checkpoint_reused`），或无法查清中间输出（`restart_intervening_output_unknown`），先定位实际来源和原始归档，不要按首尾文件名直接接续。
 
 以下 OH 例用气相 UHF/STO-3G 日志的末段频率和第 0 段优化核对二重态。另两个候选没有输出，预期 `status=review`。项目内文件可用 `geometry_sha256` 和各来源的 `sha256` 绑定。原子顺序固定，几何比较仅允许平移和旋转。示例容差只适用于本次核对。
 
@@ -22,7 +34,7 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 ```
 
 - `source.role` 按输出选 `single_point`、`optimization`、`frequency` 或 `scan_endpoint`。默认末段，单独审查前段才传零基 `segment_index`。扫描指定总点数 `scan_points`，逐点核查收敛。末点摘要能量与 SCF 默认要求相等，按原表打印精度可显式给出 `scan_energy_tolerance_hartree`。不要因不符而任意放宽。
-- 在同一几何读取轨道或检查点时将前一输出放入 `parent`，例如填入扫描末点，再用 `source` 检查重启频率。父子必须同态、同方法与同参考，核查打印几何不证明二进制检查点来源。G16 自动分出的频率段会核对紧邻的优化。检查 `imaginary_count`，有虚频也可以读电子能，不能自动当作极小值。
+- 在同一几何读取轨道或检查点时将前一输出放入 `parent`，例如填入扫描末点，再用 `source` 检查重启频率。父子必须同态、同方法与同参考。G16 自动分出的频率段会核对紧邻优化的工作 `%chk`，不继承优化起始的 `%oldchk`。没有显式工作文件名时，`restart_filename_evidence=internal_optimization_echo` 表示优化首次 SCF 后回显唯一的猜测文件名，与内部频率段回显路径一致。该线索不能确证二进制来源。检查 `imaginary_count`，有虚频也可以读电子能，不能自动当作极小值。
 - 开壳层或非限制解需提供 `spin_tolerance`，分别核对消去前后 ⟨S²⟩ 与 S(S+1)。对局域态，按零基原子号设置 `local_spins` 的符号 −1、0 或 1，另填正的 `local_spin_threshold`。先确认 Mulliken 表完整且自旋和符合多重度。疑似塌缩、局域重排、整体翻转与未收敛分开标识，缺证据时保持未知。布居依赖基组，不能据此指派氧化态或证明波函数稳定。参见 [GQ03](references/decisions.md)。
 - 同电荷、相同引擎与电子模型、同参考、几何和证据相符时才读 `pairs[].delta_e_hartree`（右减左，Eh）。同多重度还需相同原子集合上有可区分的自旋图样。溶液要明确 `environment` 中的溶剂名及 `solvation_model`。不同电荷需要电子库参考，禁止用裸能量排序。若有 `blockers`，先复核原始段、几何与参考态。结果不给出基态或自由能结论。
 

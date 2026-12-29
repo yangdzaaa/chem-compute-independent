@@ -86,6 +86,37 @@ def test_state_skill_missing_output_still_checks_charge(gaussian, tmp_path, skil
     assert "state_source_unreadable" in result["candidates"][0]["blockers"]
 
 
+@pytest.mark.parametrize(("skill", "case", "engine"), [
+    ("chem-gaussian-real-compute-runbook", "ordered_xyz_candidates", "gaussian"),
+    ("chem-orca", "orca_ordered_geometry", "orca"),
+])
+def test_ordered_geometry_skill_keeps_valid_pairs_and_recovers(gaussian, tmp_path, skill, case, engine):
+    from packages.chem_compute_gaussian.tests.test_state_comparison import hydrogen, orca, setup
+
+    name = "gaussian_compare_electronic_states"
+    example = skill_example(skill, name, case=case)
+    assert (example["server"], example["tool"]) == ("gaussian", name)
+    setup(tmp_path, hydrogen if engine == "gaussian" else orca)
+    args = dict(example["arguments"], project_root=str(tmp_path))
+    candidate = tmp_path / args["candidates"][0]["geometry_path"]
+    header = 'Properties="species:S:1:pos:R:3" pbc="F F F" charge=0 multiplicity=1'
+    good = f"2\n{header}\nH 0 0 0\nH 0 0 .74\n"
+    candidate.write_text(good)
+    result = gaussian("compare_electronic_states", **args)
+    assert result["comparable_pairs"] == 1 and result["pairs"][0]["delta_e_hartree"] == pytest.approx(0.3)
+    candidate.write_text(good.replace(header, header + ' pbc="T T T"'))
+    extra = dict(args["candidates"][0], id="control")
+    extra.pop("geometry_path")
+    args["candidates"].append(extra)
+    result = gaussian("compare_electronic_states", **args)
+    assert result["candidates"][0]["blockers"] == ["duplicate_xyz_pbc"]
+    assert result["comparable_pairs"] == 1 and "delta_e_hartree" in result["pairs"][-1]
+    assert "delta_e_hartree" not in result["pairs"][0]
+    candidate.write_text(good)
+    args["candidates"].pop()
+    assert gaussian("compare_electronic_states", **args)["comparable_pairs"] == 1
+
+
 def test_fchk_reads_coordinates_and_frontier_without_log_claim(gaussian, tmp_path):
     path = tmp_path / "h2.fchk"
     path.write_text(FCHK)
