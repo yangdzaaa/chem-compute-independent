@@ -42,16 +42,32 @@ def _submission_result(payload: JsonDict) -> JsonDict:
     return result if isinstance(result, dict) else payload
 
 
-def mcp_business_result_status(payload: JsonDict) -> str:
+# These report a pending judgment or missing observation, not a handler
+# error. A cancellation request is not evidence of a terminal job state.
+_PENDING_RESULTS = frozenset({
+    "review", "unavailable", "cancel_requested", "cancel_unconfirmed", "cancellation_requested",
+})
+
+
+def _domain_status(payload: JsonDict) -> str:
+    """Resolve the requested operation without descending into optional observations."""
+    status = str(payload.get("status") or "").strip().lower()
+    call = str(payload.get("call_status") or "").strip().lower()
+    if status or call not in {"", "ok"}:
+        return status or call
     gate = payload.get("gate")
     gate_status = gate.get("status") if isinstance(gate, dict) else None
-    raw_status = (
-        str(payload.get("status") or payload.get("call_status") or gate_status or payload.get("gate_status") or "")
-        .strip()
-        .lower()
-    )
+    return str(gate_status or payload.get("gate_status") or call).strip().lower()
+
+
+def pending_result(payload: object) -> bool:
+    return isinstance(payload, dict) and _domain_status(payload) in _PENDING_RESULTS
+
+
+def mcp_business_result_status(payload: JsonDict) -> str:
+    raw_status = _domain_status(payload)
     if raw_status in {
-        "block", "blocked", "denied", "not_ready", "retrieval_gate_empty",
+        "block", "blocked", "denied", "not_ready", "needs_configuration", "retrieval_gate_empty",
         "retrieval_gate_blocked_unknown_slice", "ambiguous_frequency_source",
     }:
         return "blocked"
@@ -89,8 +105,9 @@ def mcp_business_result_status(payload: JsonDict) -> str:
     } or target == "failed_after_submit":
         return "failed"
     if (
-        raw_status
-        in {
+        raw_status in _PENDING_RESULTS
+        or target in _PENDING_RESULTS
+        or raw_status in {
             "timeout",
             "interrupted",
             "in_progress",
@@ -353,6 +370,10 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 "job_id",
                 "observed_at",
                 "scheduler_terminal_confirmed",
+                "status_evidence_blockers",
+                "status_evidence_complete",
+                "accounting_unavailable",
+                "monitoring_evidence_status",
                 "job_summary",
                 "quality_status",
                 "blockers",
@@ -369,7 +390,20 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             )
             if k in payload
         }
-        diagnosis = (payload.get("details") or {}).get("failure_diagnosis")
+        details = payload.get("details") or {}
+        if pending_result(payload):
+            for key in ("reason", "failure_reason", "next_step"):
+                if key in payload:
+                    receipt[key] = payload[key]
+            observation = {
+                k: details[k] for k in (
+                    "status_evidence_complete", "status_evidence_blockers", "monitoring_evidence_status",
+                    "target_status", "target_call_status", "target_error",
+                ) if details.get(k) is not None
+            }
+            if observation:
+                receipt["details"] = observation
+        diagnosis = details.get("failure_diagnosis")
         if diagnosis:
             receipt["failure_diagnosis"] = {
                 k: diagnosis[k]
@@ -606,6 +640,7 @@ def mcp_success_call_result(
                 "server",
                 "canonical_tool",
                 "run_id",
+                "call_status",
                 "result_status",
                 "stage_response",
                 "selection",
@@ -677,6 +712,7 @@ def project_local_batch_versions(
             and item.get("result_status", "ok") == "ok"
             and (item.get("handler_executed") or item.get("execution_reused"))
             and isinstance(body, dict)
+            and not pending_result(body)
         ):
             try:
                 identity = [binding, project_roots.get(item["id"]), item["id"]]

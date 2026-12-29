@@ -11,11 +11,13 @@ import sys
 import tempfile
 import zlib
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from threading import Lock
 
 import mcp.types as types
+from mcp_results import pending_result
 
 # The host truncated ~40 kB text outputs in long monitoring sessions. Leave space
 # for SDK envelopes, JSON escaping and combining a couple of short observations.
@@ -38,7 +40,7 @@ _REF = re.compile(r"[0-9a-f]{64}")
 _READ = "chem_compute_call_tool"
 
 
-def _json(value):
+def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -121,9 +123,27 @@ class _MissingPath(ValueError):
             self.detail = dict(index=index, expected="object_key" if isinstance(parent, dict) else "end_of_path")
 
 
-def _frequency_diagnostics(value: object) -> tuple[str, ...]:
+def _evidence_gap(value: dict[str, object]) -> bool:
+    return pending_result(value) or value.get("status") == "needs_configuration" or (
+        value.get("status") in ("BLOCK", "blocked") and any(
+            key in value for key in ("missing", "missing_inputs", "missing_evidence", "unverified_evidence")
+        )
+    )
+
+
+def _status_diagnostics(value: object) -> tuple[str, ...]:
     if not isinstance(value, dict):
         return ()
+    if _evidence_gap(value):
+        return (
+            "reason", "failure_reason", "required_configuration", "configuration_error",
+            "missing", "missing_inputs", "missing_evidence",
+            "unverified_evidence", "node_inventory", "mechanism", "mechanism_evidence",
+            "gate_status", "scientific_gate_status", "publication_ready", "scientific_qualification_status",
+            "monitoring_evidence_status", "status_evidence_blockers",
+            "status_evidence_complete", "accounting_unavailable", "scheduler_terminal_confirmed",
+            "remote_scheduler_mutation_executed", "next_action", "retry_permitted",
+        )
     if value.get("status") == "ambiguous_frequency_source":
         return ("candidates",)
     if value.get("status") in ("missing_frequencies", "invalid_frequencies"):
@@ -153,7 +173,8 @@ def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, s
             "id", "candidate_id", "server", "tool", "call_with", "handler_executed",
             "result_reused", "result_version", "execution_reused", "execution_cache_available",
             "unsuccessful_ids", "missing_count", "SchedulerJobId", "ArrayJobId", "ArrayTaskId",
-            "status", "result_status", "task_id", "job_id", "job_ids", "JobId", "workdir",
+            "status", "call_status", "result_status", "task_id", "job_id", "job_ids", "JobId", "workdir",
+            "scientific_gate_status", "publication_ready", "mechanism_evidence", "scientific_qualification_status",
             "source_status", "observed_at", "blockers", "errors", "warnings", "issues", "error",
             "submission_uncertain", "retry_permitted", "execution_performed", "submission_attempted",
             "missing_task_ids", "missing_job_ids", "missing_fields", "missing_evidence", "limitations",
@@ -167,7 +188,7 @@ def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, s
             "scientific_warnings", "uncertainty", "quality_status", "newer_force_block_incomplete",
             "recording_error", "scheduler_accepted", "scheduler_request_sent", "submission_state",
             "submission_performed", "next_action", "next_step", *_SUBMISSION_EVIDENCE,
-            *_frequency_diagnostics(value), *_frequency_diagnostics(document.get("result")),
+            *_status_diagnostics(value), *_status_diagnostics(document.get("result")),
         })
         value = {"data": selected, "selection": selection}
     raw = _json(value) if path or fields else data.decode()
@@ -270,7 +291,7 @@ def read_result(arguments: dict) -> dict:
 _CRITICAL = (
     *_SUBMISSION_EVIDENCE,
     "scheduler_timezone", "estimated_start_time",
-    "contract_version", "status", "call_status", "result_status", "handler_executed", "server",
+    "contract_version", "status", "call_status", "result_status", "source_status", "handler_executed", "server",
     "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
     "submission_uncertain", "submission_attempted", "execution_performed", "scheduler_request_sent",
     "scheduler_accepted", "retry_permitted", "recording_error", "blockers", "error", "warnings",
@@ -328,8 +349,62 @@ _EVIDENCE = (
 )
 
 
-def _pick(data: dict, keys: tuple, limit: int) -> dict:
-    return {k: data[k] for k in keys if k in data and len(_json(data[k]).encode()) <= limit}
+def _pick(
+    data: Mapping[str, object], keys: tuple[str, ...], limit: int, *, budget: int | None = None,
+) -> dict[str, object]:
+    picked = {}
+    for key in keys:
+        if key not in data or key in picked:
+            continue
+        size = len(_json(data[key]).encode())
+        if size > limit:
+            continue
+        if budget is not None:
+            # All projection keys are constant ASCII names. Count quotes, colon and comma.
+            size += len(key) + 4
+            if size > budget:
+                continue
+            budget -= size
+        picked[key] = data[key]
+    return picked
+
+
+def _gap_summary(data: dict[str, object]) -> dict[str, object]:
+    # Keep the identity and reconciliation rules even if the supporting evidence
+    # is too long to duplicate in text. Larger values remain in the original.
+    summary = _pick(data, (
+        "status", "job_id", "task_id", "can_promote_to_success", "scheduler_terminal_confirmed",
+        "retry_permitted", "submission_uncertain", "next_action", *_SUBMISSION_EVIDENCE, "next_step",
+        "scientific_gate_status", "scientific_qualification_status", "publication_ready",
+        "warnings", "blockers", *_status_diagnostics(data),
+    ), 256, budget=1536)
+    if "status" not in data and isinstance(gate := data.get("gate"), dict):
+        summary["gate"] = _pick(gate, ("status", "blockers", "warnings"), 256)
+    return summary
+
+
+def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
+    """Keep a bounded reason beside a pending status in text-only clients."""
+    summary = _pick(data, ("status", "call_status", "result_status", "action", "task_id", "job_id"), 128)
+    result = data.get("result")
+    if isinstance(result, dict) and "result_ref" in result and "source_status" in result:
+        # An intact cache read can still contain an incomplete or failed observation.
+        summary["result"] = _pick(result, ("status", "source_status", "can_promote_to_success"), 256)
+    elif isinstance(result, dict) and _evidence_gap(result):
+        summary["result"] = _gap_summary(result)
+    elif isinstance(result, dict) and result.get("unsuccessful_ids"):
+        summary["result"] = _batch_failures(result, budget=1024)
+    if _evidence_gap(data):
+        summary.update(_gap_summary(data))
+    return summary
+
+
+def _essential_status(data: dict[str, object]) -> dict[str, object]:
+    # A pending result can carry several independent, long evidence lists.
+    # The fallback must keep the flags and cache reference within the wire limit.
+    essential = _pick(data, _CRITICAL, 66)
+    essential.update(_pick(data, _status_diagnostics(data), 128 if _evidence_gap(data) else 1536))
+    return essential
 
 
 def _row(row: dict, *, snapshot: bool) -> dict:
@@ -411,17 +486,16 @@ def _error_preview(error: dict) -> dict:
     return dict(result, truncated=True)
 
 
-def _batch_failures(data: dict) -> dict:
+def _batch_failures(data: dict[str, object], *, budget: int = 4096) -> dict[str, object]:
     items, unsuccessful = data.get("items"), data.get("unsuccessful_ids")
     if not isinstance(items, list) or not isinstance(unsuccessful, list) or not unsuccessful:
         return {}
     failures = {item for item in unsuccessful if isinstance(item, str)}
     rows = []
-    budget = 4096
     for index, item in enumerate(items):
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] not in failures:
             continue
-        row = dict(index=index, **_pick(item, ("id", "server", "tool", "status", "handler_executed"), 520))
+        row = dict(index=index, **_pick(item, ("id", "server", "tool", "status", "result_status", "handler_executed"), 520))
         error = item.get("error")
         if isinstance(error, dict):
             if isinstance(code := error.get("code"), str):
@@ -430,7 +504,7 @@ def _batch_failures(data: dict) -> dict:
             if isinstance(details, dict) and isinstance(errors := details.get("schema_errors"), list):
                 row["schema_errors"] = [e[:256] for e in errors[:2] if isinstance(e, str)]
         if isinstance(result := item.get("result"), dict):
-            row.update(_pick(result, ("blockers", "failure_class"), 512))
+            row.update(_pick(result, ("blockers", "warnings", "failure_class", "reason"), 512))
         budget -= len(_json(row).encode()) + 1
         if budget < 0:
             break
@@ -440,7 +514,7 @@ def _batch_failures(data: dict) -> dict:
 
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
-    preview.update(_pick(data, _frequency_diagnostics(data), 1536))
+    preview.update(_pick(data, _status_diagnostics(data), 1536))
     if "error" not in preview and isinstance(data.get("error"), dict):
         preview["error"] = _error_preview(data["error"])
     if data.get("contract_version") == "chem.mcp.discovery.v1":
@@ -470,6 +544,7 @@ def _preview(data: dict, *, snapshot=False) -> dict:
             preview.update(_pick(jobs, ("requested_job_ids", "errors_by_job"), 512))
             if isinstance(jobs.get("lookup_by_job"), dict):
                 groups["lookup_by_job"] = jobs["lookup_by_job"]
+    row_previews = {}
     for name, rows in groups.items():
         inspection_rows = name == "tasks" and data.get("inspection_schema") == "vasp.run-inspection.v1"
         budget = (17_000 if inspection_rows else 9600) // len(groups)
@@ -482,7 +557,9 @@ def _preview(data: dict, *, snapshot=False) -> dict:
             if not item or budget < 0:
                 break
             shown.append(item)
-        preview.setdefault("row_previews", {})[name] = dict(rows=shown, omitted=len(rows) - len(shown))
+        row_previews[name] = dict(rows=shown, omitted=len(rows) - len(shown))
+    if row_previews:
+        preview["row_previews"] = row_previews
     return preview
 
 
@@ -501,7 +578,7 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     body = _json(data).encode()
     text = getattr(reply.content[0], "text", "") if reply.content else ""
     if len(body) > 1024 and not full_text and len(text.encode()) >= len(body):
-        summary = _pick(data, ("status", "result_status", "action", "task_id", "job_id"), 128)
+        summary = _receipt_summary(data)
         summary["full_result"] = "structuredContent"
         reply = reply.model_copy(update={"content": [
             types.TextContent(type="text", text=_json(summary)), *reply.content[1:],
@@ -540,20 +617,19 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     if isinstance(data.get("result"), dict):
         preview["result"] = _preview(data["result"], snapshot=snapshot)
     preview.update(delivery=delivery, can_promote_to_success=False)
-    message = dict(**_pick(data, ("status", "result_status"), 128), delivery=delivery)
+    message = dict(**_receipt_summary(data), delivery=delivery)
     compact = _short_reply(message, preview, reply.isError)
     if len(compact.model_dump_json(by_alias=True).encode()) > WIRE_LIMIT:
         # Include JSON quotation marks around 64-character digests.
-        essential = _pick(data, _CRITICAL, 66)
-        essential.update(_pick(data, _frequency_diagnostics(data), 1536))
+        essential = _essential_status(data)
         if data.get("contract_version") == "chem.mcp.discovery.v1":
             essential.update(_discovery_controls(data))
         essential.update(_batch_progress(data, 256))
         if isinstance(data.get("result"), dict):
-            essential["result"] = _pick(data["result"], _CRITICAL, 66)
-            essential["result"].update(_pick(data["result"], _frequency_diagnostics(data["result"]), 1536))
-            essential["result"].update(_batch_progress(data["result"], 256))
-            essential["result"].update(_batch_failures(data["result"]))
+            nested = _essential_status(data["result"])
+            nested.update(_batch_progress(data["result"], 256))
+            nested.update(_batch_failures(data["result"]))
+            essential["result"] = nested
         essential.update(delivery=delivery, can_promote_to_success=False)
         compact = _short_reply(message, essential, reply.isError)
     return compact

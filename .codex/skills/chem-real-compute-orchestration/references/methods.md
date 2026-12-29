@@ -150,7 +150,25 @@ This example is for an isolated adapter test with the submission factory disable
 {"server":"vasp","tool":"submit_canonical_vasp_task","arguments":{"request_id":"test-monitor-options","submission_locator":"test-only/nonexistent","submission_ref":{"ref_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref_type":"vasp_submission_request"},"project_root":"/project","background_monitor":false,"monitor_max_seconds":600,"monitor_poll_seconds":60,"monitor_options":{"stall_after":5}}}
 ```
 
-For a tool returning `needs_attention`, the router preserves its diagnostics and reports `result_status="partial"` even when the call itself succeeded. Resolve each affected item before using its result downstream. Do not resubmit a job based on this status alone.
+### Check the evidence behind a successful call
+
+`call_status="ok"` means the call completed. Check `handler_executed` and `execution_reused` for fresh execution, then inspect `result_status` and the domain's own `result.status`. The following read intentionally leaves the requirements unspecified.
+
+```json mcp=method_advisor_missing_evidence case=unspecified-requirements
+{"server":"method-advisor","tool":"method_advisor_missing_evidence","arguments":{},"fields":["missing"]}
+```
+
+Expect `result_status="partial"`, `result.status="REVIEW"` and `required_refs_unspecified` in `result.warnings`. An empty `missing` list here establishes nothing about completeness. Supply the actual `required_refs` and checked `evidence_refs`. Missing references give `BLOCK`. A `PASS` confirms inventory coverage only. Check scientific suitability separately.
+
+When the requested operation reports `review`, `unavailable` or `needs_attention`, the business result is partial. Read the cause in `structuredContent` or follow the supplied cache call. On a successful cache read, check `result.source_status` for the original outcome. A missing optional observation, such as unavailable accounting, does not establish job failure. Reconcile `cancel_requested` and `cancel_unconfirmed` with the scheduler for the exact job before retrying. Neither confirms termination.
+
+The following local profile read checks a synthetic alias in an isolated environment without a default project root. It never opens an SSH connection.
+
+```json mcp=remote_cluster_profile case=offline-site-binding
+{"server":"remote-cluster","tool":"remote_cluster_profile","arguments":{"target":"offline-fixture"},"fields":["remote_root","evidence","live_probe_performed"]}
+```
+
+Expect `needs_configuration` and `result_status="blocked"` when the root is missing. Check `required_configuration` and `configuration_error`. Repeat with the verified target and its `remote_root`. A profile with `evidence="unverified"` and `live_probe_performed=false` only describes local settings. It cannot establish availability, authorization or job failure.
 
 For `visualization_molecular_analysis` with `operation="output_summaries"`, inspect `source_counts` on the summary or save receipt. Counts cover the requested page before `changed_only` filtering. The router returns `result_status="partial"` for mixed availability and `"blocked"` when no source is usable. Keep available rows. Inspect the affected rows without the change filter for causes. A saved file can contain blocked rows.
 
