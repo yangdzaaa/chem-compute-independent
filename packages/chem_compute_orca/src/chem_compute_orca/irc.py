@@ -21,6 +21,7 @@ from .results import (
     printed_symmetry_number,
     printed_vibrations,
     thermal_records,
+    thermal_reference_issue,
     without_credits,
 )
 
@@ -373,9 +374,9 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         elif enthalpies:
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
         energies = list(final_energy_records(segment))
-        if not energies or energies[-1][1] is None:
+        if not energies or (final_energy := energies[-1][1]) is None:
             raise ValueError("orca_final_energy_missing")
-        record["electronic"] = energies[-1][1]
+        record["electronic"] = final_energy
         record["energy_evidence"] = {
             "value_hartree": record["electronic"],
             "source": "FINAL SINGLE POINT ENERGY",
@@ -386,14 +387,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             "unit": "cm^-1",
             "source": "VIBRATIONAL FREQUENCIES",
         }
-        thermochemical_energies = re.findall(
-            rf"(?im)^[ \t]*Electronic energy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b", thermal,
-        )
-        if thermochemical_energies and (
-            len(set(thermochemical_energies)) != 1
-            or abs(float(re.sub(r"[dD]", "E", thermochemical_energies[0])) - record["electronic"]) > 2e-6
-        ):
-            raise ValueError("orca_thermal_electronic_reference_mismatch")
+        if reason := thermal_reference_issue(printed, final_energy):
+            raise ValueError(reason)
         inner_energies = re.findall(
             rf"(?im)^[ \t]*Total thermal energy[ \t.]+({NUMBER})[ \t]+Eh\b", thermal,
         )

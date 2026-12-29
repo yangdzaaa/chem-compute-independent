@@ -148,8 +148,8 @@ def test_source_replacement_during_read_blocks_conformer_preview(native_installa
     moved.translate([1, 0, 0])
     write(revised, moved)
 
-    def replace_after_read(path):
-        parsed = original(path)
+    def replace_after_read(path, **kwargs):
+        parsed = original(path, **kwargs)
         revised.replace(source)
         return parsed
 

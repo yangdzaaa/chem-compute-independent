@@ -20,7 +20,7 @@ def tools() -> Any:
     return [
         ToolSpec(
             name="gaussian_prepare_conformers",
-            description="Prepare a molecule with local xTB and optional bounded CREST search; return deduplicated XYZ candidates and optional Gaussian inputs. Preview by default.",
+            description="Prepare a molecule with xTB and optional CREST. Screen ordered connectivity before returning XYZ candidates and Gaussian inputs. Changed frames stay in the native ensemble. Preview by default.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
@@ -41,6 +41,10 @@ def tools() -> Any:
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 32},
                     "rmsd_angstrom": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    "bond_scale": {
+                        "type": "number", "exclusiveMinimum": 0, "default": 1.2,
+                        "description": "Multiplier of summed ASE covalent radii for nonperiodic connectivity review.",
+                    },
                     "md_length_ps": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
                     "gaussian_route": {
                         "type": "string",
@@ -77,6 +81,8 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     from ase import Atoms
     from ase.build import minimize_rotation_and_translation
     from ase.io import iread, read, write
+    from chem_compute_core.molecular_irc import molecular_bonds, species_changes
+    from chem_compute_core.project_structure_io import declared_state, read_xyz_record
 
     root = Path(arguments["project_root"]).expanduser().resolve(strict=True)
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
@@ -86,14 +92,32 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     if workdir.exists() or not workdir.parent.is_dir():
         raise ValueError("conformer_workdir_must_be_new_with_existing_parent")
     revision = _revision(source)
-    molecule = cast(Atoms, read(source))
-    input_sha256 = _digest(source)
+    if source.suffix.lower() in {".xyz", ".extxyz"}:
+        # ASE alone selects the last frame and collapses repeated metadata.
+        content = source.read_bytes()
+        molecule, _ = read_xyz_record(content, None)
+        input_sha256 = hashlib.sha256(content).hexdigest()
+    else:
+        molecule = cast(Atoms, read(source))
+        input_sha256 = _digest(source)
     if _revision(source) != revision:
         raise ValueError("conformer_source_changed_during_read")
+    if molecule.constraints:
+        raise ValueError("conformer_constraints_not_supported")
+    for key, value in declared_state(molecule).items():
+        if value != arguments[key]:
+            raise ValueError("conformer_" + key + "_mismatch")
     if any(molecule.pbc) or not 1 <= len(molecule) <= 128:
         raise ValueError("conformer_preparation_requires_nonperiodic_1_to_128_atoms")
     if not np.isfinite(molecule.positions).all():
         raise ValueError("conformer_nonfinite_input_geometry")
+    scale = arguments.get("bond_scale", 1.2)
+    if isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("invalid_conformer_bond_scale")
+    numbers = molecule.numbers.tolist()
+    if any(n < 1 for n in numbers):
+        raise ValueError("invalid_conformer_element")
+    expected = molecular_bonds(numbers, molecule.positions, scale)
     charge, multiplicity = arguments["charge"], arguments["multiplicity"]
     if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
         raise ValueError("invalid_charge_or_multiplicity")
@@ -162,6 +186,10 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     result.update({
         "status": "preview",
         "protocol_version": "chem.conformer-preparation.v1",
+        "species_screen": {"version": "ase.covalent_radii.v1", "bond_scale": scale,
+                           "reference_bonds": expected, "index_base": 0, "bond_order_assessed": False},
+        "excluded_species_count": 0,
+        "excluded_species": [],
         "input_sha256": input_sha256,
         "workdir": str(workdir),
         "charge": charge,
@@ -217,13 +245,25 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             }
         )
 
-    def require_ordered_geometry(frame):
-        if not np.array_equal(frame.numbers, molecule.numbers):
-            raise ValueError("native_conformer_changed_atom_order_or_composition")
+    def same_species(frame: Atoms, path: Path, digest: str, index: int) -> bool:
         if any(frame.pbc):
             raise ValueError("native_conformer_periodic_geometry")
         if not np.isfinite(frame.positions).all():
             raise ValueError("native_conformer_nonfinite_geometry")
+        observed = frame.numbers.tolist()
+        edges = molecular_bonds(numbers, frame.positions, scale) if observed == numbers else []
+        change = species_changes(numbers, expected, observed, edges)
+        if change["status"] == "same_connectivity":
+            return True
+        result["excluded_species_count"] += 1
+        if len(result["excluded_species"]) < 32:
+            result["excluded_species"].append({
+                **change, "excluded_from_target": True, "path": str(path),
+                "sha256": digest, "native_frame_index": index,
+            })
+        if numbers != observed:
+            raise ValueError("native_conformer_changed_atom_order_or_composition")
+        return False
 
     def distinct_from(frame, previous):
         aligned = frame.copy()
@@ -237,7 +277,8 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     best = xtb_dir / "xtbopt.xyz"
     optimized_revision = _revision(best)
     optimized = cast(Atoms, read(best))
-    require_ordered_geometry(optimized)
+    if not same_species(optimized, best, _digest(best), 0):
+        raise ValueError("xtb_target_connectivity_changed")
     if arguments.get("export_molden"):
         wave = xtb_dir / "molden.input"
         if not wave.is_file() or not wave.stat().st_size:
@@ -294,7 +335,8 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     count = 0
     for index, frame in enumerate(frames):
         count += 1
-        require_ordered_geometry(frame)
+        if search and not same_species(frame, ensemble, ensemble_sha256, index):
+            continue
         for previous, cluster in zip(retained, clusters, strict=True):
             if not distinct_from(frame, previous):
                 cluster["observed_members"] += 1
@@ -303,13 +345,18 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             if len(retained) == top_k:
                 unassigned += 1
                 continue
-            frame.info.update(charge=charge, spin=multiplicity, native_ensemble_sha256=f"sha256:{ensemble_sha256}",
-                              native_frame_index=index)
+            # xTB comments are not typed ExtXYZ fields. Keep them in the native
+            # ensemble instead of exporting fragments such as "(conda-forge)=T".
+            frame = Atoms(numbers=frame.numbers, positions=frame.positions)
+            frame.info.update(charge=charge, spin=multiplicity, multiplicity=multiplicity,
+                              native_ensemble_sha256=f"sha256:{ensemble_sha256}", native_frame_index=index)
             retained.append(frame)
             clusters.append({"candidate_index": len(retained) - 1, "native_frame_index": index, "observed_members": 1})
     if _revision(ensemble) != ensemble_revision:
         raise ValueError("native_conformer_source_changed_during_read")
     if not retained:
+        if result["excluded_species_count"]:
+            raise ValueError("no_conformers_with_target_connectivity")
         raise ValueError("native_conformer_frames_missing")
     output = workdir / "candidates.extxyz"
     write(output, retained, format="extxyz")

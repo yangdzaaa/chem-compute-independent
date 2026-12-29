@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from collections import Counter
 from itertools import pairwise
 
 import numpy as np
 from ase import Atoms
 from ase.build import minimize_rotation_and_translation
 from ase.data import chemical_symbols, covalent_radii
+from numpy.typing import ArrayLike
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import pdist
 
 from .molecular_analysis import finite
@@ -114,14 +118,63 @@ def _rmsd(numbers, left, right):
     return float(np.sqrt(np.mean(np.sum((a.positions - b.positions) ** 2, axis=1))))
 
 
-def _graph(numbers, xyz, scale):
+def molecular_bonds(numbers: list[int], xyz: ArrayLike, scale: float) -> list[list[int]]:
+    """Use the same ordered, nonperiodic ASE covalent-radius screen as IRC."""
     radii = covalent_radii[numbers]
     pairs = np.triu_indices(len(numbers), 1)
     distances = pdist(xyz)
     if np.any(distances < 1e-6):
         raise ValueError("coincident_atoms")
     mask = distances <= scale * (radii[pairs[0]] + radii[pairs[1]])
-    return np.column_stack(pairs)[mask].tolist()
+    return [[int(i), int(j)] for i, j in zip(pairs[0][mask], pairs[1][mask], strict=True)]
+
+
+def species_changes(
+    numbers: list[int], expected: list[list[int]], observed_numbers: list[int], observed: list[list[int]],
+) -> dict[str, object]:
+    """Describe changes in mapped connectivity, without assigning a bond order or charge."""
+    before, after = Counter(numbers), Counter(observed_numbers)
+    if list(numbers) != list(observed_numbers):
+        return {
+            "status": "composition_changed" if before != after else "atom_order_changed",
+            "balanced": before == after,
+            "missing_atoms": {chemical_symbols[z]: n for z, n in (before - after).items()},
+            "extra_atoms": {chemical_symbols[z]: n for z, n in (after - before).items()},
+        }
+    old = {(min(i, j), max(i, j)) for i, j in expected}
+    new = {(min(i, j), max(i, j)) for i, j in observed}
+    if old == new:
+        return {"status": "same_connectivity", "balanced": True}
+
+    def fragments(edges: set[tuple[int, int]]) -> tuple[list[list[int]], set[tuple[int, ...]]]:
+        rows, cols = zip(*edges, strict=True) if edges else ((), ())
+        graph = coo_matrix((np.ones(len(edges)), (rows, cols)), shape=(len(numbers), len(numbers)))
+        count, labels = connected_components(graph, directed=False)
+        components: list[list[int]] = [[] for _ in range(count)]
+        for atom, label in enumerate(labels):
+            components[label].append(atom)
+        degrees = Counter((*rows, *cols))
+        waters = {tuple(group) for group in components
+                  if len(group) == 3 and sorted(numbers[i] for i in group) == [1, 1, 8]
+                  and all(degrees[i] == (2 if numbers[i] == 8 else 1) for i in group)}
+        return components, waters
+
+    previous, water_before = fragments(old)
+    current, water_after = fragments(new)
+    water = water_after - water_before
+    split = len(current) > len(previous)
+    broken, formed = old - new, new - old
+    # A change of contact at one common center can leave a molecule intact.
+    # Report only the indices, never infer a surface site or an oxidation state.
+    switching = len(broken) == len(formed) == 1 and set(next(iter(formed))).intersection(next(iter(broken)))
+    return {
+        "status": "water_formed" if water else "dissociated" if split else
+                  "attachment_changed" if switching else "connectivity_changed",
+        "balanced": True, "dissociated": split, "fragments": current,
+        "broken_bonds": [list(edge) for edge in sorted(broken)],
+        "formed_bonds": [list(edge) for edge in sorted(formed)],
+        "new_water_atoms": [list(ids) for ids in sorted(water)],
+    }
 
 
 def check_spin(record, tolerance):
@@ -312,7 +365,7 @@ def _match(params, read, result):
             "atom_map": mapping,
             "frame_count": len(xyz),
             "last_angstrom": last.tolist(),
-            "bonds": _graph(numbers, last, scale),
+            "bonds": molecular_bonds(numbers, last, scale),
         }
         if role in ROLES[:2]:
             records[role]["first_angstrom"] = xyz[0].tolist()
@@ -324,6 +377,9 @@ def _match(params, read, result):
             if any(len(edge) != 2 or any(type(i) is not int for i in edge) for edge in edges):
                 raise ValueError(role + "_invalid_expected_bonds")
             if sorted(sorted(edge) for edge in edges) != records[role]["bonds"]:
+                records[role]["connectivity_change"] = species_changes(
+                    numbers, edges, numbers, records[role]["bonds"],
+                )
                 raise ValueError(role + "_expected_connectivity_mismatch")
     result.pop("failed_source")
     scopes = {record.get("energy_scope", "molecular") for record in records.values()}
@@ -387,7 +443,9 @@ def _match(params, read, result):
     if expected is not None and assignment != expected:
         result["observed_assignment"] = assignment
         raise ValueError("irc_endpoint_assignment_mismatch")
-    result.update(status="matched", assignment=assignment)
+    result.update(status="matched", assignment=assignment, connectivity_change=species_changes(
+        numbers, records["reactant"]["bonds"], numbers, records["product"]["bonds"],
+    ))
 
 
 def check_initial_direction(data, mode_cm1, frame, order, path, limit):

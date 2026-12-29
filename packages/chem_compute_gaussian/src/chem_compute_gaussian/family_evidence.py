@@ -7,6 +7,11 @@ import re
 from typing import Any
 
 NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[DEde][+-]?\d+)?"
+_SCAN_VALUE = re.compile(NUMBER)
+_SCAN_HEADER = re.compile(
+    rf"summary of (?:optimized|the) potential surface scan"
+    rf"(?:\s*\(\s*add\s+({NUMBER})\s+to\s+energies\s*\))?\s*:?"
+)
 _EXCITED_LABEL = re.compile(r"^[ \t]*Excited State[ \t]+\d+[ \t]*:", re.I | re.M)
 _EXCITED = re.compile(
     rf"^[ \t]*Excited State[ \t]+(\d+)[ \t]*:[^\r\n]*?[ \t]({NUMBER})[ \t]+eV"
@@ -53,6 +58,23 @@ def finite_numbers(text: str) -> list[float]:
         float(value.replace("D", "E").replace("d", "e")) for value in re.findall(NUMBER, text)
     ]
     return [value for value in values if math.isfinite(value)]
+
+
+def _scan_values(text: str) -> list[float]:
+    """Allow adjacent signed fixed-width fields, never split a second decimal point."""
+    values = []
+    end = 0
+    for match in _SCAN_VALUE.finditer(text):
+        if text[end:match.start()].strip() or (
+            end and match.start() == end and match[0][0] not in "+-"
+        ):
+            return []
+        value = float(match[0].lower().replace("d", "e"))
+        if not math.isfinite(value) or (not value and re.search("[1-9]", re.split("[edED]", match[0])[0])):
+            return []
+        values.append(value)
+        end = match.end()
+    return [] if text[end:].strip() else values
 
 
 def _extract_chunk_evidence(text: str) -> dict[str, Any]:
@@ -251,9 +273,12 @@ class FamilyEvidenceScanner:
             self._irc_explicit_step = False
 
     def _scan_line(self, line: str) -> None:
-        if "on scan point" in line and (
-            step := re.search(r"on scan point\s+(\d+)\s+out of\s+(\d+)", line)
-        ):
+        if "on scan point" in line:
+            step = re.search(r"on scan point\s+(\d{1,9})\s+out of\s+(\d{1,9})\b(?!\.\d)", line)
+            if step is None:
+                self._scan_inventory_changed = True
+                self._table = None
+                return
             point, expected = map(int, step.groups())
             self._point_gap |= point != 1 if self._point is None else point not in (self._point, self._point + 1)
             self._scan_inventory_changed |= (
@@ -272,7 +297,9 @@ class FamilyEvidenceScanner:
             ("summary of optimized potential surface scan", "summary of the potential surface scan")
         ):
             optimized = "optimized" in line
-            offset = _last_value(line, rf"add\s+({NUMBER})\s+to energies") if "add" in line else 0.0
+            header = _SCAN_HEADER.fullmatch(line)
+            offsets = _scan_values(header[1] or "0") if header else []
+            offset = offsets[0] if offsets else None
             self._table = {
                 "format": "optimized" if optimized else "unrelaxed",
                 "offset_hartree": offset,
@@ -307,12 +334,11 @@ class FamilyEvidenceScanner:
                 self._coordinate_rows = []
                 table["malformed"] = True
                 return
-            if self._coordinate_rows and (coord := re.fullmatch(r"([a-z]+\d+)\s+(.+)", line)):
+            if self._coordinate_rows and (coord := re.fullmatch(r"([a-z]+\d+)(?:\s+(.+))?", line)):
                 name = coord[1].upper()
-                values = finite_numbers(coord[2])
+                values = _scan_values(coord[2] or "")
                 if (
                     len(values) != len(self._coordinate_rows)
-                    or re.sub(NUMBER, "", coord[2]).strip()
                     or name in self._coordinate_rows[0]["coordinates"]
                 ):
                     table["invalid_row"] = True
@@ -320,19 +346,22 @@ class FamilyEvidenceScanner:
                 for row, number in zip(self._coordinate_rows, values, strict=True):
                     row["coordinates"][name] = number
                 return
-            if not re.match(r"^eigenvalues\s+--", line) or not self._columns:
+            if not re.match(r"^eigenvalues\s+--", line):
+                return
+            if not self._columns:
+                table["invalid_row"] = True
                 return
             numbers = line.split("--", 1)[1]
-            values = finite_numbers(numbers)
+            values = _scan_values(numbers)
             ids = self._columns
             self._columns = []
-            if len(values) != len(ids) or re.sub(NUMBER, "", numbers).strip():
+            if len(values) != len(ids):
                 table["invalid_row"] = True
                 return
             table["malformed"] = table["offset_hartree"] is None
         elif row := re.fullmatch(r"(\d+)\s+(.+)", line):
             tokens = row[2].split()
-            values = finite_numbers(row[2])
+            values = _scan_values(row[2])
             if (
                 len(values) < 2 or len(values) != len(tokens)
                 or any(not re.fullmatch(NUMBER, token) for token in tokens)
@@ -466,7 +495,7 @@ class FamilyEvidenceScanner:
             }
         result.update(
             scan_summary=bool(self._segments),
-            scan_pending=self._point is not None,
+            scan_pending=self._point is not None or self._scan_inventory_changed,
             scan_energy_count=len(energies),
             scan_energy_preview_hartree=energies[-12:],
             scan_segments=self._segments,

@@ -19,12 +19,13 @@ from chem_compute_gaussian.toolkit import (
     contains_orca_output,
     parse_gaussian_text,
     parse_spin_diagnostics,
+    thermal_reference_issue,
 )
 
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v37"
+VERSION = "gaussian.scientific-reader.v38"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -52,6 +53,8 @@ def _summary_thermochemistry(parsed: dict[str, Any]) -> dict[str, Any]:
         return dict(status="partial", reason="gaussian_rotational_temperature_overflow", **values)
     if parsed.get("invalid_thermal_fields"):
         return dict(status="partial", reason="gaussian_invalid_thermal_record", **values)
+    if reason := thermal_reference_issue(parsed):
+        return dict(status="partial", reason=reason, **values)
     return dict(status="available" if complete else "partial" if values else "unavailable", **values)
 
 

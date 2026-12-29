@@ -60,8 +60,8 @@ def state_tool() -> ToolSpec:
             "Screen charges and multiplicities at one ordered nonperiodic XYZ/extxyz geometry (angstrom). "
             "Candidate state declarations must match that candidate. Optionally verify Gaussian or ORCA "
             "logs, parent endpoints, printed spin, local Mulliken signs and pinned Gaussian checkpoint evidence. "
-            "Only comparable pairs get an "
-            "electronic energy difference. No execution, ground-state claim or cross-charge ranking."
+            "Invalid scan fields or incompatible FCHK orbitals exclude the affected state. Only comparable pairs "
+            "get an electronic energy difference. No execution, ground-state claim or cross-charge ranking."
         ),
         input_schema=object_schema({
             "project_root": {"type": "string", "minLength": 1},
@@ -207,9 +207,11 @@ _XYZ_ALIASES = {
     **dict.fromkeys(XYZ_UNIT_KEYS, "unit"),
     **dict.fromkeys(XYZ_COORDINATE_KEYS, "coordinates"),
     "charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity",
+    "native_ensemble_sha256": "native_ensemble_sha256", "native_frame_index": "native_frame_index",
+    "spin": "spin",
 }
 _XYZ_FIELD = re.compile(
-    r"""(?P<key>[\w.:-]+)\s*=\s*(?:"(?P<double>(?:[^"\\]|\\.)*)"|'(?P<single>(?:[^'\\]|\\.)*)'"""
+    r"""(?P<key>[\w.:-]+|\([\w.-]+\))\s*=\s*(?:"(?P<double>(?:[^"\\]|\\.)*)"|'(?P<single>(?:[^'\\]|\\.)*)'"""
     r"""|\[(?P<square>[^\[\]]*)\]|\{(?P<brace>[^{}]*)\}|(?P<bare>[^\s'"\[\]{}\\=]+))(?=\s|$)"""
 )
 _XYZ_WORD = re.compile(r"\S+")
@@ -272,6 +274,21 @@ def _xyz_evidence(comment: str) -> JsonDict:
             if not integral or (key == "multiplicity" and int(integral[1]) < 1):
                 raise ValueError("invalid_xyz_" + key)
             result[key] = int(integral[1])
+    if "native_ensemble_sha256" in fields:
+        # Older native exports also contain ASE tags such as (conda-forge)=T.
+        # Only our indexed native frames define spin as a multiplicity.
+        digest = fields["native_ensemble_sha256"].removeprefix("sha256:")
+        frame = fields.get("native_frame_index", "")
+        if not re.fullmatch(r"[A-Fa-f0-9]{64}", digest) or not re.fullmatch("[0-9]+", frame):
+            raise ValueError("invalid_native_frame_identity")
+        result["declared_native_frame"] = {"ensemble_sha256": digest.lower(), "frame_index": int(frame)}
+        if "spin" in fields:
+            if not re.fullmatch(r"[1-9][0-9]*", fields["spin"]):
+                raise ValueError("invalid_xyz_multiplicity")
+            spin = int(fields["spin"])
+            if result.get("multiplicity", spin) != spin:
+                raise ValueError("conflicting_native_multiplicity")
+            result["multiplicity"] = spin
     return result
 
 
@@ -595,7 +612,9 @@ def _bind_checkpoint(
     if versions != tuple(_version(p) for p in paths):
         raise ValueError("checkpoint_sources_changed")
     receipt = binding, snapshot.get("_positions_angstrom")
-    if binding["verified"]:
+    # A reproducible defect in the same pinned bytes need not be parsed
+    # again for every alias in this request. Keep its original blockers.
+    if binding["digests_matched"]:
         sources.bindings[key] = receipt
     return receipt
 

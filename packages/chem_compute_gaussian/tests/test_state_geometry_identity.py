@@ -152,6 +152,38 @@ def test_repeated_proof_is_scoped_to_one_request_and_each_claim(tmp_path, adapte
     assert "chk_sha256_mismatch" in z["candidates"][0]["blockers"]
 
 
+def test_repeated_damaged_fchk_is_checked_once_without_hiding_recovery(tmp_path, adapter, monkeypatch):
+    from packages.chem_compute_gaussian.tests.test_checkpoint_state_binding import files, pins
+
+    from chem_compute_gaussian import checkpoint_binding
+
+    args = setup(tmp_path, hydrogen)
+    paths = files(tmp_path)
+    parent = args["candidates"][0]
+    args["candidates"].extend(dict(parent, id=f"copy{i}") for i in range(6))
+    original = checkpoint_binding.checkpoint_geometry
+    reads = []
+
+    def counted(*args, **kwargs):
+        reads.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_binding, "checkpoint_geometry", counted)
+    pristine = paths[1].read_text()
+    for n, raw in enumerate((pristine.replace("1 0 0 1", "0 0 0 0", 1), pristine), 1):
+        paths[1].write_text(raw)
+        keys = pins(paths)
+        parent["source"].update(path="job.log", sha256=keys["log_sha256"], checkpoint_evidence={
+            "chk_path": "job.chk", "fchk_path": "job.fchk", "chk_sha256": keys["chk_sha256"],
+            "fchk_sha256": keys["fchk_sha256"], "energy_tolerance_hartree": 1e-7,
+        })
+        result = adapter.compare_states(args)
+        assert reads == [paths[1]] * n
+        assert result["comparable_pairs"] == (0 if n == 1 else 7)
+        assert result["candidates"][1]["status"] == "verified"
+        assert ("fchk_zero_mo_vector" in result["candidates"][-1]["blockers"]) == (n == 1)
+
+
 def test_global_charge_is_source_metadata_and_not_a_candidate_override(tmp_path, adapter):
     args = setup(tmp_path, hydrogen)
     put(tmp_path / "h2.xyz", "charge=0 multiplicity=1")

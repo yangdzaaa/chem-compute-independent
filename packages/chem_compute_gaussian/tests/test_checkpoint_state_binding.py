@@ -242,6 +242,25 @@ def test_orca_interrupted_scan_reports_only_converged_prefix(tmp_path, adapter):
     assert "scan_sequence_incomplete" in row["blockers"]
 
 
+@pytest.mark.parametrize("bad", ["STEP 2.5", "STEP 2\n * Bond ( 0, 1) : **** *", "STEP *****\nSTEP 2"])
+def test_bad_orca_point_record_never_becomes_a_restart_parent(tmp_path, adapter, bad):
+    from packages.chem_compute_gaussian.tests.test_state_comparison import orca_scan
+
+    _, states = adapter
+    args = setup(tmp_path, orca)
+    step = args["candidates"][0]["source"]
+    step.update(role="scan_endpoint", scan_points=2)
+    path = tmp_path / step["path"]
+    path.write_text(orca_scan().replace("STEP 2", bad))
+    z = states.compare_states(args)
+    assert not z["comparable_pairs"]
+    record = z["candidates"][0]["source"]
+    assert record["scan_progress"]["completed_prefix"] == 1
+    assert "scan_endpoint" not in record
+    path.write_text(orca_scan())
+    assert states.compare_states(args)["comparable_pairs"] == 1
+
+
 def test_empty_binary_never_becomes_verified_even_if_digest_matches(tmp_path, adapter):
     _, states = adapter
     args = setup(tmp_path, hydrogen)

@@ -557,6 +557,22 @@ def test_nbo_rejects_partial_asymmetric_or_superseded_matrices(gaussian):
         assert not partial["wiberg_complete"] and not partial["wiberg"]
 
 
+def test_scan_skill_retains_valid_points_and_blocks_a_damaged_tail(gaussian, tmp_path):
+    from packages.chem_compute_gaussian.tests.test_scan_checkpoint_scope import scan13
+
+    path = tmp_path / "scan.log"
+    path.write_text(scan13())
+    result = gaussian("parse_scan", case="offset_scan", path=str(path))
+    family = result["parsed"]["family_evidence"]
+    assert family["scan_energy_count"] == 13
+    assert family["scan_segments"][0]["points"][-1]["energy_hartree"] == pytest.approx(-8221.56020, abs=1e-10)
+    assert gaussian("gate_scan", case="offset_check", path=str(path))["status"] == "PASS"
+    path.write_text(scan13().replace("-0.56020", "-0.56D+"))
+    damaged = gaussian("gate_scan", case="offset_check", path=str(path))
+    assert damaged["status"] == "BLOCK" and "scan_table_incomplete" in damaged["blockers"]
+    assert damaged["parsed"]["family_evidence"]["scan_segments"][0]["points"][0]["point"] == 1
+
+
 def test_checkpoint_skill_strict_continuation_and_interrupted_scan(gaussian, tmp_path):
     from packages.chem_compute_gaussian.tests.test_checkpoint_state_binding import (
         files,

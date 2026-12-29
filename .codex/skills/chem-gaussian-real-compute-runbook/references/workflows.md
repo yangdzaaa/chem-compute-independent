@@ -302,6 +302,14 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 {"structure":"/path/to/project/water.xyz","project_root":"/path/to/project","workdir":"/path/to/project/prepare","charge":0,"multiplicity":1,"search":false,"threads":1,"dry_run":true,"timeout_seconds":60,"export_molden":true,"gaussian_route":"# HF/STO-3G Opt Freq"}
 ```
 
+以完整 NH₂OH 为目标时，先核实起始结构及原子顺序。下例预览通过后，获授权计算时改用 `dry_run=false`。默认 `bond_scale=1.2`，按 ASE 共价半径之和筛查非周期连接，索引从 0 开始。核实 `species_screen.reference_bonds` 与预期一致。这个筛查不判定键级，在配合物、弱相互作用或反应路径上需要逐帧核实。
+
+```json mcp=gaussian_prepare_conformers case=hydroxylamine_species
+{"structure":"/path/to/project/nh2oh.xyz","project_root":"/path/to/project","workdir":"/path/to/project/prepare","charge":0,"multiplicity":1,"bond_scale":1.2,"search":false,"threads":1,"dry_run":true,"timeout_seconds":60,"gaussian_route":"# HF/STO-3G Opt Freq"}
+```
+
+先核实 `excluded_species_count` 与 `excluded_species`（最多显示前 32 帧），再用 `candidates.extxyz`。初次优化连通性改变会停止，CREST 搜索中的连接变化帧单独排除，元素顺序或组成改变时停止。解离、成水、漏氢或接触端改变可按原生文件摘要和帧号回查。保留原始输入和分离后的候选，另核物种、配平与电荷，勿作为完整 NH₂OH 继续提交或统计。
+
 核对 `commands` 和 `resource_limits`，准备执行时在原预览参数中设置 `dry_run=false`，工作目录须尚不存在。核对退出码、优化收敛、`integrity_passed` 和 `wavefunction` 中的几何及文件摘要。若读回期间文件被替换，保留失败现场，核查写入进程，在新目录重新生成。生成的 Gaussian 输入尚未执行。
 
 实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。将返回的 `output` 作为项目相对 `source_path` 交给 `conformer_inputs`，指定 `output_stem`。Gaussian 的 `parameters` 给出 `route`、`nprocshared` 和 `memory`，ORCA 给出 `keywords`、`nprocs` 和每核 `maxcore_mb`。返回的 `declared_native_frame` 随候选保留。帧数反映搜索采样。集合热化学的 `degeneracy` 用独立确认的等价势阱数，分子转动对称数核对频率输出中纳入的 RRHO 约定，避免重复计入。Boltzmann 权重使用精修自由能。 [CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)

@@ -13,7 +13,7 @@ from .results import (
     OPTIMIZATION_FAILURE,
     SCAN_FAILURE,
     SCAN_STEP,
-    scan_coordinate,
+    observe_scan_coordinate,
     starts_job,
 )
 
@@ -68,10 +68,16 @@ def advance(state, raw):
         if m := SCAN_STEP.match(line):
             _finish_scan_point(state, p)
             p.setdefault("scan_energy_count", 0)
-            p["scan_point"] = int(m[1])
-            state["scan_step"] = {"point": p["scan_point"]}
-        if "scan_step" in state and (coordinate := scan_coordinate(line)):
-            state["scan_step"].setdefault("coordinates", []).append(coordinate)
+            p["scan_point"] = int(m[1]) if m[1] else None
+            if p["scan_point"]:
+                state["scan_step"] = {"point": p["scan_point"]}
+            else:
+                p["scan_failure"] = "orca_scan_step_unverified"
+        if "scan_step" in state:
+            observe_scan_coordinate(state["scan_step"], line)
+            if error := state["scan_step"].get("coordinate_error"):
+                p["scan_failure"] = error
+                state.pop("scan_step")
         if OPTIMIZATION_FAILURE.search(line):
             p["optimization_converged"] = False
         if OPTIMIZATION_CONVERGED in line:
