@@ -1,19 +1,98 @@
 """Block estimates for observations sampled on an irregular time grid."""
 
 import numpy as np
+from numpy.typing import NDArray
 
 
-def tick_indices(times, first, tick, max_interval):
-    tolerance = max(1e-7, 2 * float(np.spacing(np.float32(np.abs(times).max()))))
+def _ulp(times: NDArray[np.float64], single: bool) -> NDArray[np.float64]:
+    """Precision of the source timestamps, not of a later working array."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = np.abs(times)
+        return np.asarray(np.spacing(values.astype(np.float32) if single else values), float)
+
+
+def aligned_times(
+    grid: NDArray[np.float64], times: NDArray[np.float64], *, single: bool, atol: float
+) -> bool:
+    """Match an auxiliary trace to frames, never to a neighbouring observation."""
+    if grid.shape != times.shape or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
+        return False
+    limit = np.diff(times).min() / 4
+    tolerance = np.minimum(limit, atol + (_ulp(times, single) + _ulp(grid, False)) / 2)
+    return bool(np.all(np.abs(grid - times) <= tolerance))
+
+
+def check_cadence(
+    times: NDArray[np.float64], state: dict[str, float], *, single: bool = False
+) -> None:
+    """Intersect feasible periods from one fixed origin, also across resumed reads.
+
+    A rounded offset has at most half a storage ULP at each endpoint.
+    The previous 1e-7 ps allowance for decimal input is bounded by the
+    reader's relative interval tolerance, independently of absolute time.
+    """
+    count = int(state.get("count", 0))
+    first = state.setdefault("first", float(times[0]))
+    previous = state.get("previous")
+    joined = times if previous is None else np.r_[previous, times]
+    state.update(count=count + len(times), previous=float(times[-1]))
+    if len(joined) < 2:
+        return
+    gaps = np.diff(joined)
+    if np.any(gaps <= 0) or not np.isfinite(gaps).all():
+        raise ValueError("require uniformly increasing frame times without time reset")
+    ulps = _ulp(joined, single)
+    pair_ulp = (ulps[:-1] + ulps[1:]) / 2
+    if not np.isfinite(ulps).all() or np.any(pair_ulp >= gaps / 2):
+        raise ValueError(
+            "time precision cannot distinguish saved frames; supply a verified step_clock"
+        )
+    delta = state.setdefault("initial_gap", float(gaps[0]))
+    elapsed = joined[1:] - first
+    index = np.arange(max(1, count), count + len(times), dtype=float)
+    rounding = (ulps[1:] + state.setdefault("first_ulp", float(ulps[0]))) / 2
+    allowance = min(1e-7, delta * 1e-5)
+    tolerance = rounding + allowance + np.spacing(elapsed)
+    # A local jump can be inconsistent even when both endpoints separately
+    # look consistent with the first record. Intersect both sets of bounds.
+    local = pair_ulp + allowance + np.spacing(gaps)
+    lower = max(
+        state.get("lower", 0.0),
+        float(np.max((elapsed - tolerance) / index)),
+        float(np.max(gaps - local)),
+    )
+    upper = min(
+        state.get("upper", np.inf),
+        float(np.min((elapsed + tolerance) / index)),
+        float(np.min(gaps + local)),
+    )
+    if not np.isfinite([lower, upper]).all() or lower > upper:
+        raise ValueError(
+            "require uniformly increasing frame times; time reset or missing saved frame"
+        )
+    state.update(lower=lower, upper=upper)
+
+
+def tick_indices(
+    times: NDArray[np.float64],
+    first: float,
+    tick: float,
+    max_interval: float,
+    *,
+    single: bool = False,
+) -> NDArray[np.float64]:
+    source = _ulp(np.r_[first, times], single)
+    tolerance = (source[0] + source[1:]) / 2 + min(1e-7, tick * 1e-5)
     offsets = times - first
     ticks = np.rint(offsets / tick)
     if (
-        tolerance >= tick / 2
+        not np.isfinite(tolerance).all()
+        or np.any(tolerance >= tick / 2)
         or np.any(np.diff(ticks) <= 0)
-        or np.any(np.diff(times) > max_interval + tolerance)
+        or np.any(np.diff(ticks) * tick > max_interval + np.spacing(max_interval))
         or not np.allclose(offsets, ticks * tick, rtol=0, atol=tolerance)
     ):
-        raise ValueError("time outside declared tick grid or gap bound")
+        raise ValueError("time outside declared tick grid or gap bound (possible missing frame)")
     return ticks
 
 
@@ -112,7 +191,9 @@ def residence_error(times, starts, durations, width, elapsed=False):
     count = (len(times) + width - 1) // width
     ids = (
         np.searchsorted(
-            np.linspace(times[0], times[-1], count + 1)[1:-1], times[starts], side="right"
+            np.linspace(0.0, times[-1] - times[0], count + 1)[1:-1],
+            times[starts] - times[0],
+            side="right",
         )
         if elapsed
         else starts // width
@@ -135,7 +216,8 @@ def residence_error(times, starts, durations, width, elapsed=False):
 
 def elapsed_blocks(times, samples, count):
     """Integrate left-held samples over equal durations inside the observed span."""
-    boundaries = np.linspace(times[0], times[-1], count + 1)
+    times = times - times[0]
+    boundaries = np.linspace(0.0, times[-1], count + 1)
     index = np.clip(np.searchsorted(times, boundaries, side="right") - 1, 0, len(times) - 2)
     delta = np.diff(times)[:, None]
     integral = np.concatenate(

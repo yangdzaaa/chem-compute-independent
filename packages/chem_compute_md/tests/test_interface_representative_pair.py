@@ -409,10 +409,8 @@ def test_openmm_paired_snapshot_skill_and_replica_isolation(tmp_path):
                 assert partial["status"] == "partial" and "ensemble" not in partial
                 assert [r["seed"] for r in partial["replicas"]] == [11]
                 assert partial["failed_replicas"][0]["seed"] == 19
-            density = {
-                k: v for k, v in args.items() if k not in ("molecules", "extract", "site_tracking")
-            }
-            density.update(detail="density", msd_block_max_lag_frames=10)
+            clocked = example_for(analysis, "clocked_resume") | a["interface_inputs"]
+            density = {k: v for k, v in clocked.items() if k != "growing"}
             # A new pathname/inode must not count as an independent trajectory.
             copied = []
             for n, path in enumerate(args["paths"]):
@@ -430,18 +428,41 @@ def test_openmm_paired_snapshot_skill_and_replica_isolation(tmp_path):
             assert legacy["unverified_openmm_seeds"] == [19]
             assert (await call(analysis, density))["openmm_binding"]["status"] == "verified"
             await call(analysis, density | dict(seed=19), error="binding mismatch")
-            growing = density | dict(growing=True)
+            growing = clocked.copy()
             del growing["expected_last_step"]
             prefix = await call(analysis, growing | dict(paths=args["paths"][:1]))
             assert (
                 prefix["frames"] == 100 and prefix["openmm_binding"]["status"] == "verified_prefix"
             )
-            continued = await call(analysis, growing | dict(resume_state=prefix["resume_state"]))
+            continued = await call(
+                analysis, clocked | dict(resume_state=prefix["resume_state"], extract=[99, 100])
+            )
             assert (
                 continued["new_frames"] == 100
                 and continued["openmm_binding"]["status"] == "verified"
             )
             assert continued["block_msd"] == (await call(analysis, density))["block_msd"]
+            assert continued["block_msd"]["diffusion_status"] == "unassessed"
+            assert continued["block_msd"]["directional"]["fit_lag_ps"] == [
+                i / 50 for i in range(5, 11)
+            ]
+            assert continued["recovery"]["replayed_time_ps"] == [2.32, 4.3]
+            seam = continued["indexed_snapshots"]
+            assert [f["step"] for f in seam] == [1150, 1160]
+            assert [f["time_ps"] for f in seam] == [2.3, 2.32]
+            full = {f["frame"]: f for f in observed["snapshots"]}
+            for frame in seam:
+                for key in ("step", "time_ps", "atom_indices", "xyz_nm", "cell_nm"):
+                    assert frame[key] == full[frame["frame"]][key]
+            await call(
+                analysis,
+                clocked
+                | dict(
+                    resume_state=prefix["resume_state"],
+                    step_clock=clocked["step_clock"] | dict(origin_ps=0.02),
+                ),
+                error="does not match analysis settings",
+            )
             await call(analysis, growing | dict(paths=bad["paths"][:1]), error="binding mismatch")
             await call(
                 analysis,

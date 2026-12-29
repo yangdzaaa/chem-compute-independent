@@ -8,7 +8,11 @@
 
 `md_analysis_interface` 的 `discard_ps` 保留起点帧。XTC/TRR 提供 `step_clock` 时按积分步选帧。例如 `origin_ps=0`、`dt_ps=0.0005`、从步 0 起每 20 步保存，指定 0.03 ps 时从步 60 开始，指定 0.0300000001 ps 时从步 80 开始，再应用 `stride`。未提供时钟时按单精度时间比较，可能无法区分这两个起点。
 
-续段重叠区必须逐帧匹配时间、步号、坐标和晶胞。即使不声明步距，也不能把相同时间和坐标、步号不同的记录当作重复帧删除。遇到 `conflicting overlap` 时回查副本、检查点和源文件顺序。旧增量状态可能重读一次，查看 `discard_precision_changed` 或 `overlap_steps_unverified`，复核起始步、保留帧数和完整分块数。
+等间隔分析同时核对相邻间隔和相对首帧的累计时间。大时间原点下，XDR 的舍入误差可能接近保存间隔。提供实测 `step_clock` 后先按存储精度核对全部原始时间和整数步号，再按积分步计算时间、分块滞后和续读窗口。原始时间若已重合或倒退，先找回可区分的生产记录。无时钟且时间分辨率不足时，不能凭文件帧序号补时间。
+
+例如保存时刻为 0、1、3、4 ps，整体平移也不能按等间隔分析。若这是预定的不等间隔输出，设 `sampling_tick_ps=1`、`max_interval_ps=2`、`stride=1` 并去掉固定步距和按帧滞后的参数。舍弃段同样检查。若计划每 1 ps 保存，则先恢复缺帧。外部热力学量须逐帧匹配裁剪后、抽样前的时刻，变电荷则匹配抽样后保留的时刻。
+
+续段重叠区必须逐帧匹配时间、步号、坐标和晶胞。即使不声明步距，也不能把相同时间和坐标、步号不同的记录当作重复帧删除。遇到 `conflicting overlap` 时回查副本、检查点和源文件顺序。旧增量状态可能重读一次，查看 `cadence_unverified`、`discard_precision_changed` 或 `overlap_steps_unverified`，复核起始步、保留帧数和完整分块数。
 
 距离直方图按输入的十进制分箱，含左端、不含右端。下例的 0.3 落入 [0.3, 0.4)，0.4 不计入。输入距离须已应用所需的周期边界处理，所有长度取同一单位。原始计数尚未按球壳体积和粒子密度归一化。
 
@@ -23,6 +27,8 @@
 5. `md_analysis_bias` 的 `trajectory_windows` 按中心递增，每项含 path、center（nm）、k（kJ/mol/nm²）。同时传共同 topology、distance_pair、time_range_ps、edges 和 temperature_k。设置 min_overlap，检查邻窗重叠、有效样本和时间范围。PLUMED 输入用具名 COLVAR 字段及 rbias、时间单位和能量单位。请求 blocks、reference_bin 时，区间依据各等长独立块对同一参考箱的自由能差。PMF 以所给网格内的归一化概率密度为基础，最小值移至零，未加径向雅可比修正。保留来源哈希、单位和缺采样箱。
 
 模式示例使用本地隔离夹具。用实际轨迹和拓扑替换路径，按照文件中的步号与时间核对两段的重复边界。
+
+对 OpenMM DCD、LAMMPS 和 AIMD，按声明的十进制步长和单位生成帧时间。把 `snapshots[].time_ps` 原样作为 `discard_ps` 回传会保留该帧。时间稍晚即从下一帧开始。核对 `joined_frame` 与原始步号，尤其是跨续段或将 fs 换成 ps 时。声明网格只表明时间的换算依据，仍需核对原始步号、日志和可用的文件头。
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
@@ -844,6 +850,8 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt`。全拓扑分析用全体系 XTC 或 TRR。将 `interface_inputs` 的 `step_clock`、`step_interval`、`expected_last_step` 一起传给 `md_analysis_interface`，核对首帧、每帧时间、保存间隔和末帧。完整分析选择能整除保留帧数的块长。密度模式允许不完整的尾块。增长轨迹首段只有一帧时，跨段间隔也参与检查。若确实变频，在核实时间轴后显式给出 `sampling_tick_ps` 和 `max_interval_ps`。
 
 恒定保存间隔的分块 MSD 同时提供 `step_clock` 和 `step_interval` 时，以核验后的 `dt_ps × step_interval × stride` 计算滞后时间。检查 `block_msd.lag_ps` 后选取至少三个滞后点用于方向拟合。若时钟冲突，核对原始步号、积分步长和输出间隔，避免通过扩大拟合区间掩盖缺帧。
+
+未提供积分时钟时，分块 MSD 用已选帧首末时差除以间隔数估计周期。若首个间隔的舍入偏差使在线累积和最终拟合选中的滞后点不同，需核对并提供积分时钟后从原轨迹重读。用 [OpenMM 分段示例](interface-pairs.md#按积分步复核续算) 检查索引帧、拟合滞后和全帧结果。
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 

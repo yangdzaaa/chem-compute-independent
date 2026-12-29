@@ -216,7 +216,9 @@ def analyze_frames(
     max_interval_ps=None,
     charge_profile=None,
     surface_motion=False,
+    _step_lags_ps=None,
 ):
+    single = np.asarray(times_ps).dtype == np.float32
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
     if box.shape == (n, 3):
@@ -253,22 +255,22 @@ def analyze_frames(
             )
         from chem_compute_md.time_statistics import tick_indices
 
-        ticks = tick_indices(t, t[0], tick, max_interval_ps)
-    elif np.any(np.diff(t) <= 0) or not np.allclose(
-        t - t[0],
-        np.arange(n) * (t[-1] - t[0]) / (n - 1),
-        rtol=0,
-        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
-    ):
-        raise ValueError("require uniformly increasing frame times")
+        ticks = tick_indices(t, t[0], tick, max_interval_ps, single=single)
+    else:
+        from chem_compute_md.time_statistics import check_cadence
+
+        check_cadence(t, {}, single=single)
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
     if thermo:
         from chem_compute_md.solvent_shell import equilibrium
 
-        balance = equilibrium(thermo, t)
+        balance = equilibrium(thermo, t, single=single)
+    # Keep absolute metadata for frame pairing. Durations from verified
+    # integer steps do not lose low-order bits at a large time origin.
+    lags = t - t[0] if _step_lags_ps is None else _step_lags_ps
     disp, unfolded = _unwrap(x, box)
     if transport_fit_ps is not None:
-        raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
+        raw_t, raw_x, raw_box, raw_disp = lags, x, box, disp
     molecular, continuous = (
         _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
     )
@@ -283,7 +285,7 @@ def analyze_frames(
             raise ValueError(
                 "require a positive hydrogen bond lag below saved frame count and at most 100 million origin comparisons"
             )
-        ht, hbox, hx = t, box, x
+        ht, hbox, hx = lags, box, x
     t, box, x = t[::stride], box[::stride], x[::stride]
     n = len(t)
     if block_frames < 1 or n < 2 * block_frames or n % block_frames:
@@ -328,7 +330,7 @@ def analyze_frames(
         .tolist(),
         nonaffine_msd_nm2=(disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist(),
         time_ps=t.tolist(),
-        lag_ps=(t - t[0]).tolist(),
+        lag_ps=lags[::stride].tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
         **profiles,
@@ -360,6 +362,7 @@ def analyze_frames(
             transport_fit_ps,
             block_frames * stride,
             tick,
+            step_lags=_step_lags_ps is not None,
         )
         increments = np.diff(raw_disp[:, mobile], axis=0)
         shortest_height = 1 / np.linalg.norm(np.linalg.inv(raw_box[1:]), axis=1).max(axis=1)
@@ -450,6 +453,7 @@ def analyze_frames(
             joint=result.get("joint_blocks"),
             contact=(contact, joint_contact_nm) if contact is not None else None,
             frame_times=t,
+            single=single,
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
@@ -1175,6 +1179,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         history,
         max_interval_ps=options.get("max_interval_ps"),
         step_clock=step_clock,
+        cadence={"tick_ps": options.get("sampling_tick_ps")},
     )
     parts = []
     start = total = 0
@@ -1198,7 +1203,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     parts.clear()
     removed = sum(row[1] for row in history)
     precision = options.pop("precision", None)
-    result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    from chem_compute_md.online import analysis_times
+
+    result = analyze_frames(
+        times_ps=analysis_times(steps, step_clock) if step_clock else times.astype(np.float32),
+        _step_lags_ps=analysis_times(steps - steps[0], step_clock, relative=True)
+        if step_clock
+        else None,
+        boxes_nm=cells,
+        xyz_nm=xyz,
+        stride=stride,
+        **options,
+    )
     if step_clock is not None:
         result["validated_step_clock"] = step_clock
     if precision:

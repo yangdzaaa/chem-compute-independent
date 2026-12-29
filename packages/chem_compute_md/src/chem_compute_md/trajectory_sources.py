@@ -4,7 +4,6 @@ import hashlib
 import json
 import math
 from fractions import Fraction
-from math import ceil
 from pathlib import Path
 
 import numpy as np
@@ -461,6 +460,7 @@ def distance_windows(specs, topology, pair, time_range):
     import mdtraj as md
 
     from chem_compute_md.interface import _vectors
+    from chem_compute_md.online import analysis_times
     from chem_compute_md.sampling_diagnostics import sampling_diagnostics
     from chem_compute_md.trajectory_stream import blocks, update_xdr_digest, xdr_discard_step
 
@@ -575,7 +575,7 @@ def distance_windows(specs, topology, pair, time_range):
             outside += int(np.count_nonzero(distance > radii))
             # XDR stores single-precision times. After blocks validates every
             # frame, avoid differencing rounded times for the uniform-grid test.
-            times = t[keep] if clock is None else clock["origin_ps"] + selected * clock["dt_ps"]
+            times = t[keep] if clock is None else analysis_times(selected, clock)
             batches.append(np.column_stack([times, distance]))
         if "openmm_source" in spec:
             expected = umbrella_window_digest(spec, hashes, order, ensemble)
@@ -600,9 +600,6 @@ def distance_windows(specs, topology, pair, time_range):
             raise ValueError("reused umbrella trajectory: identical selected coordinates and cells")
         seen_frames.add(identity)
         points = np.concatenate(batches)
-        if clock is not None:
-            points[0, 0] = float(origin + first_step * dt)
-            points[-1, 0] = float(origin + last_step * dt)
         diag = sampling_diagnostics(
             points,
             sample_count=len(points),
@@ -639,9 +636,17 @@ def distance_windows(specs, topology, pair, time_range):
     return rows, sources
 
 
-def _declared_start(discard_ps, first_ps, interval_ps):
-    """Use the declared decimal grid once, before subsampling the floating trace."""
-    return max(0, ceil((Fraction(str(discard_ps)) - first_ps) / interval_ps))
+def _declared_grid(
+    count: int, discard_ps: float, first_ps: Fraction, interval_ps: Fraction
+) -> tuple[int, NDArray[np.float64], NDArray[np.float64]]:
+    """Return the retained times and lags on the same decimal grid as XDR."""
+    from chem_compute_md.online import analysis_times, grid_start
+
+    start = min(count, max(0, grid_start(discard_ps, first_ps, interval_ps)))
+    indices = np.arange(start, count, dtype=np.int64)
+    clock = {"origin_ps": first_ps, "dt_ps": interval_ps}
+    times = analysis_times(indices, clock)
+    return start, times, analysis_times(indices - start, clock, relative=True)
 
 
 def _check_openmm_dcd(path):
@@ -725,11 +730,15 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
         raise ValueError("missing native frames or unexpected final step")
     if options.pop("step_interval", step) != step:
         raise ValueError("inconsistent native step interval")
-    time = (first + step * np.arange(len(x))) * dt
     grid_dt = Fraction(str(spec["dt"])) / (1000 if engine == "lammps_real" else 1)
-    start = _declared_start(discard, first * grid_dt, step * grid_dt)
+    start, times, lags = _declared_grid(len(x), discard, first * grid_dt, step * grid_dt)
     result = analyze(
-        times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
+        times_ps=times,
+        boxes_nm=cells[start:],
+        xyz_nm=x[start:],
+        stride=stride,
+        _step_lags_ps=lags,
+        **options,
     )
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
@@ -1078,14 +1087,19 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     target = options.pop("expected_last_step", None)
     if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
         raise ValueError("AIMD frame count differs from the declared final step")
-    times = spec.get("first_time_ps", 0) + np.arange(len(xyz)) * interval
-    start = _declared_start(
+    start, times, lags = _declared_grid(
+        len(xyz),
         discard,
         Fraction(str(spec.get("first_time_ps", 0))),
         Fraction(str(spec["frame_interval_fs"])) / 1000,
     )
     result = analyze(
-        times_ps=times[start:], xyz_nm=xyz[start:], boxes_nm=cells[start:], stride=stride, **options
+        times_ps=times,
+        xyz_nm=xyz[start:],
+        boxes_nm=cells[start:],
+        stride=stride,
+        _step_lags_ps=lags,
+        **options,
     )
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:

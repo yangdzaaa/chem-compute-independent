@@ -6,12 +6,12 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import partial
-from math import ceil
 from pathlib import Path
 
 import numpy as np
 
 from chem_compute_md.layer_pairs import layer_populations
+from chem_compute_md.online import grid_start, step_time
 from chem_compute_md.trajectory_state import json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
@@ -36,10 +36,7 @@ def xdr_discard_step(discard_ps: float, clock: Mapping[str, float] | None) -> in
     validate_step_clock(clock)
     origin = Fraction(str(clock["origin_ps"]))
     dt = Fraction(str(clock["dt_ps"]))
-    first = ceil((Fraction(str(discard_ps)) - origin) / dt)
-    if float(origin + (first - 1) * dt) == discard_ps:
-        first -= 1
-    return first
+    return grid_start(discard_ps, origin, dt)
 
 
 def _read(stream, count, atoms, read_stats=None):
@@ -176,21 +173,23 @@ def blocks(
     max_interval_ps=None,
     read_stats=None,
     step_clock=None,
+    cadence=None,
 ):
     import mdtraj as md
 
-    from chem_compute_md.online import check_step_clock, check_trr_records, validate_step_clock
+    from chem_compute_md.online import check_trr_records, validate_step_clock, validate_time_batch
 
     validate_step_clock(step_clock)
+    if cadence is None:
+        cadence = {}
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
         raise ValueError("invalid chunk size or step interval")
     chunk = min(chunk_frames, max(1, 500000 // atoms))
     read = partial(_read, read_stats=read_stats)
-    previous = last_step = dt = None
+    previous = last_step = None
     if prior:
         previous = history[-1][-1]
         last_step = prior["last_step"]
-        dt = prior["interval"]
     for path in map(str, paths):
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
@@ -216,26 +215,11 @@ def blocks(
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
                 xyz, t, s, box = read(f, min(chunk, count - i), atoms)
-                if step_clock is not None:
-                    check_step_clock(t, s, last_step, step_clock)
+                validate_time_batch(
+                    t, s, previous, last_step, max_interval_ps, step_interval, step_clock, cadence
+                )
                 if i == overlap:
                     first = t[0]
-                times = t if previous is None else np.r_[previous, t]
-                steps = s if last_step is None else np.r_[last_step, s]
-                delta = np.diff(times)
-                if len(delta):
-                    if dt is None:
-                        dt = delta[0]
-                    tol = np.maximum(1e-7, 2 * np.spacing(np.abs(times[1:]).astype(np.float32)))
-                    valid = (
-                        np.all(delta <= max_interval_ps + tol)
-                        if max_interval_ps is not None
-                        else np.allclose(delta, dt, atol=tol, rtol=1e-5)
-                    )
-                    if np.any(delta <= 0) or not valid:
-                        raise ValueError("time reset or missing saved frame")
-                    if step_interval and np.any(np.diff(steps) != step_interval):
-                        raise ValueError("missing or inconsistent integrator step")
                 previous, last_step = t[-1], s[-1]
                 yield xyz, t, s, box
             history.append((path, overlap, count - overlap, float(first), float(previous)))
@@ -260,6 +244,7 @@ def _rolling(
     prefix_digest=None,
     join_tail=None,
     step_clock=None,
+    cadence=None,
 ):
     import mdtraj as md
 
@@ -268,7 +253,6 @@ def _rolling(
     prior = state
     trail = join_tail if join_tail is not None else []
     read = partial(_read, read_stats=read_stats)
-    dt = state.get("interval")
     previous = state.get("cursor", {}).get("time")
     last = state.get("last_step")
     begin = max(0, len(history) - 1)
@@ -318,7 +302,7 @@ def _rolling(
                         if read_stats is not None:
                             read_stats["overlap_reread_frames"] += skip
                     offset = skip
-            prior = {"interval": dt, "last_step": last}
+            prior = {"last_step": last}
             prefix_digest = None
         cursor.clear()
         for batch in growing_blocks(
@@ -337,14 +321,11 @@ def _rolling(
             start_at=overlap_end,
             step_clock=step_clock,
             previous_time=previous,
+            cadence=cadence,
         ):
             times = batch[1]
             if first is None:
                 first = float(times[0])
-            if dt is None and previous is not None:
-                dt = float(times[0]) - previous
-            if dt is None and len(times) > 1:
-                dt = float(times[1] - times[0])
             last = int(batch[2][-1])
             previous = float(times[-1])
             count += len(times)
@@ -457,7 +438,7 @@ def _segment_page(page, state, summarize):
     )
 
 
-def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None):
+def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None, clock=None):
     if open_cursor:
         # Byte anchors are located only while decoding complete records.
         from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
@@ -480,6 +461,8 @@ def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None):
                             frame.time
                         ):
                             raise ValueError("time anchor lies outside the validated XDR prefix")
+                        if clock is not None:
+                            return step_time(frame.step, clock)
                         return frame.time
 
                     previous = bisect_right(keys, left_time, key=time_at) - 1
@@ -522,13 +505,15 @@ def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None):
             yield xyz[0], time[0], step[0], box[0]
 
 
-def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
+def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None, clock=None):
     """Stream consecutive records in native batches where file length is validated."""
     from itertools import batched
 
     size = min(128, max(1, 100000 // atoms))
     if open_cursor:
-        source = _read_indices(path, range(start, stop), atoms, open_cursor, counters, left_time)
+        source = _read_indices(
+            path, range(start, stop), atoms, open_cursor, counters, left_time, clock
+        )
         try:
             for batch in batched(source, size):
                 yield tuple(map(np.asarray, zip(*batch, strict=True)))
@@ -543,12 +528,14 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
 
             def time_at(index):
                 stream.seek(index)
-                _, time, _, _ = _read(stream, 1, atoms)
+                _, time, steps, _ = _read(stream, 1, atoms)
                 counters["time_search_reads"] += 1
                 counters["indexed_frames_decoded"] += 1
+                if clock is not None:
+                    return step_time(steps[0], clock)
                 return time[0]
 
-            start += bisect_right(range(start, stop), left_time, key=time_at) - 1
+            start += max(0, bisect_right(range(start, stop), left_time, key=time_at) - 1)
         if start or left_time is not None:
             stream.seek(start)
         for offset in range(start, stop, size):
@@ -559,7 +546,7 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
 
 
 def _indexed_frames(
-    history, frames, topology, atoms, selected, discard_count, stride, cursor, seed
+    history, frames, topology, atoms, selected, discard_count, stride, cursor, seed, step_clock
 ):
     """Use the validated frame map to reopen only the requested segments."""
     from itertools import groupby
@@ -603,7 +590,7 @@ def _indexed_frames(
                 source_frame=local,
                 source_path=path,
                 topology=str(topology),
-                time_ps=float(time),
+                time_ps=(step_time(step, step_clock) if step_clock else float(time)),
                 step=int(step),
                 xyz_nm=xyz.tolist(),
                 cell_nm=box.tolist(),
@@ -624,7 +611,12 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         electrode_mask,
         integrate_charge,
     )
-    from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
+    from chem_compute_md.online import (
+        analysis_times,
+        elapsed_rdf_report,
+        integrate_rdf,
+        pair_counts,
+    )
 
     full = summary["elapsed"]
     for left, right in windows:
@@ -649,6 +641,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0, time_search_reads=0
     )
     boundary_indices = sorted(map(int, summary["checkpoints"]))
+    clock = options.get("step_clock")
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
@@ -702,10 +695,13 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 cursor,
                 counters,
                 left_time if i == start else None,
+                clock,
             )
             replayed.add(i)
             try:
-                for xyz, times, _, cell in source:
+                for xyz, times, steps, cell in source:
+                    if clock is not None:
+                        times = analysis_times(steps, clock)
                     pos = 0
                     while pos < len(times) and stop is not None:
                         take = int(np.searchsorted(times, stop, side="right"))
@@ -867,8 +863,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     horizon = options.pop("residence_horizon_ps", None)
-    from chem_compute_md.online import advance_digest, observe, report, validate_step_clock
-    from chem_compute_md.time_statistics import tick_indices
+    from chem_compute_md.online import (
+        advance_digest,
+        analysis_times,
+        observe,
+        report,
+        validate_step_clock,
+    )
 
     vectors = options.pop("_vectors")
     validate_bins = options.pop("_bins")
@@ -1145,12 +1146,15 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     ):
         replay_reason = "trr_coordinates_unverified"
     old_segments = state.get("segments", [])
+    old_times = state.get("segment_times_ps", [row[2:] for row in old_segments])
     if (
         not replay_reason and not step_clock and not interval
         and not state.get("overlap_steps_checked")
         and any(row[0] for row in old_segments)
     ):
         replay_reason = "overlap_steps_unverified"
+    if state and not replay_reason and "cadence" not in state:
+        replay_reason = "cadence_unverified"
     matching = 0
     for old, current in zip(old_files, files, strict=False):
         if old != current:
@@ -1212,6 +1216,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             else ("added_segments" if len(files) > done else "unchanged")
         )
     history = [(str(paths[i]), *row) for i, row in enumerate(state.get("segments", []))]
+    # Raw XDR time is needed for byte-level joins. Scientific windows,
+    # including replay diagnostics, must use the verified physical times.
+    spans = list(old_times[:done]) if step_clock else []
     if not growing and len(history) != done:
         raise ValueError("invalid state segment count")
     shape = (2, len(edges) - 1)
@@ -1223,11 +1230,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     initial = selected
     last = state.get("last_step")
     first = state.get("first_time")
+    cadence = dict(state.get("cadence", {}))
     dt = state.get("interval")
     total = sum(row[2] for row in history)
     cursor = {}
-    stats = dict(state.get("observables", {}))
+    # RDF and MSD update nested moments before the final frame check. A
+    # failed append must leave the caller's receipt and checksum usable for retry.
+    stats = deepcopy(state.get("observables", {}))
     msd_state = dict(state.get("block_msd", {}))
+    for key in ("adjacent", "directional"):
+        if key in msd_state:
+            msd_state[key] = deepcopy(msd_state[key])
     if lag is not None and interval and step_clock:
         # XDR timestamps are rounded. Use the verified integration clock for
         # lag labels and fit endpoints while still checking all saved times.
@@ -1251,7 +1264,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         elapsed = dict(
             integral=np.zeros(shape).tolist(), first_time=None, last_time=None, last_density=None
         )
-    last_observed = history[-1][-1] if history else None
+    if tick:
+        cadence["tick_ps"] = tick
     if growing:
         total = state.get("total", 0)
     read_stats = dict(
@@ -1274,6 +1288,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             raw=raw,
             selected=selected,
             first_time=first,
+            cadence=cadence.copy(),
             last_step=last,
             interval=dt,
             mean=mean.tolist(),
@@ -1346,6 +1361,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             prefix_digest,
             join_tail,
             step_clock,
+            cadence,
         )
         if growing
         else blocks(
@@ -1359,9 +1375,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             max_interval,
             read_stats,
             step_clock,
+            cadence,
         )
     )
     reused_selected = selected
+    replay_start = None
     for batch in reader:
         if batch is None:
             segment_reads.append(
@@ -1375,13 +1393,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             continue
         xyz, t, s, box = batch
         last = int(s[-1])
+        if step_clock:
+            t = analysis_times(s, step_clock)
+            index = len(history)
+            if index == len(spans):
+                spans.append([float(t[0]), float(t[-1])])
+            else:  # Extending a growing terminal segment
+                spans[index] = [spans[index][0], float(t[-1])]
+        if replay_start is None:
+            replay_start = float(t[0])
+        if step_clock and lag is not None and "step_interval" in cadence:
+            msd_state.setdefault("dt", step_clock["dt_ps"] * cadence["step_interval"] * stride)
         if first is None:
             first = float(t[0])
-        if tick:
-            tick_indices(
-                t if last_observed is None else np.r_[last_observed, t], first, tick, max_interval
-            )
-            last_observed = float(t[-1])
         total += len(t)
         if total > 1:
             dt = (float(t[-1]) - first) / (total - 1)
@@ -1512,6 +1536,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             stride,
             cursor if cursor.get("pending_bytes") or cursor.get("frame_anchors") else None,
             seed,
+            step_clock,
         )
         if extract is not None
         else (None, {})
@@ -1530,6 +1555,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         checkpoints=checkpoints,
         segments=[row[1:] for row in history],
     )
+    if step_clock:
+        summary["segment_times_ps"] = spans
+        history = [(*row[:3], *span) for row, span in zip(history, spans, strict=True)]
     queried = (
         _elapsed_query(
             requested_windows,
@@ -1569,17 +1597,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             first_changed_segment=matching if changed else None,
             processed_segments=list(range(done - int(grows_in_place), len(files))),
             segment_reads=segment_reads,
-            invalidated_previous_time_ps=[old_segments[matching][2], old_segments[-1][3]]
+            invalidated_previous_time_ps=[old_times[matching][0], old_times[-1][1]]
             if changed
             else None,
             previous_dependency_time_ps=[
-                old_segments[matching - 1][3] if matching else old_segments[0][2],
-                old_segments[-1][3],
+                old_times[matching - 1][1] if matching else old_times[0][0],
+                old_times[-1][1],
             ]
             if changed
             else None,
-            replayed_time_ps=[history[segment_reads[0]["index"]][3], history[-1][-1]]
-            if segment_reads
+            replayed_time_ps=[replay_start, history[-1][-1]]
+            if replay_start is not None
             else None,
             checkpoint_count=len(checkpoints),
             checkpoint_bytes=checkpoint_size,
@@ -1720,7 +1748,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if lag is not None:
         from chem_compute_md.online import report_msd
 
-        result["block_msd"] = report_msd(msd_state, width, lag, direction=direction)
+        verified_lags = None
+        if step_clock:
+            steps = np.arange(1, lag + 1, dtype=np.int64) * cadence["step_interval"] * stride
+            verified_lags = analysis_times(steps, step_clock, relative=True)
+        result["block_msd"] = report_msd(
+            msd_state, width, lag, direction=direction, verified_lags=verified_lags
+        )
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

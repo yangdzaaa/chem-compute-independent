@@ -111,7 +111,7 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
     )
 
 
-def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
+def transport(z, edges, t, disp, normal, selections, window, block, tick=None, *, step_lags=False):
     params = MsdFitParameters(
         dimensions=2, time_unit="ps", msd_unit="nm^2", fit_start=window[0], fit_end=window[1]
     )
@@ -119,7 +119,7 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
     limit = int(np.floor(params.fit_end / dt + 1e-6))
     if (limit >= block and tick is None) or limit < 2 or len(edges) * limit * z.size > 200000000:
         raise ValueError("require 3+ lags within each block and bounded region count")
-    lags = (dt * np.arange(limit + 1)).tolist()
+    lags = (t[: limit + 1] if step_lags and tick is None else dt * np.arange(limit + 1)).tolist()
     # Fit the actual sample grid when the requested endpoints fall between samples.
     selected = [v for v in lags if window[0] - dt * 1e-6 <= v <= window[1] + dt * 1e-6]
     if len(selected) < 3:
