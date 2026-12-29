@@ -4,6 +4,8 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
+For `classify_vasp_campaign`, batches keep ordered electronic and ionic events within the same transport limit as individual checks. On `campaign_completion_evidence_oversized` or `remote_summary_invalid_events`, inspect only that task with a fresh bounded read or the collected outputs. Check stderr for actual runtime errors. An MPI banner or an ordinary ZBRENT iteration alone does not indicate failure.
+
 For a remote task, bind the target and the same absolute project `remote_root` for the parser, parameter recommendation (including `chem_compute_recommend_engine_settings`), queue estimate and preflight. Each parser requests just the named file. A confirmed absence is `remote_parser_file_missing`. For `remote_parser_file_incomplete`, inspect the read status and size. Collect the file for local parsing if it exceeds the snapshot limit. A read failure does not establish that inputs are missing or need to be staged.
 
 ```json mcp=vasp_parse_oszicar case=bounded_remote_log

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 import re
+import zlib
 from pathlib import Path
 
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
@@ -14,6 +16,7 @@ from chem_compute_vasp.input_validation import summarize_outcar_tail as summariz
 from chem_compute_vasp.text_output import (
     NELM_REACHED_PATTERNS,
     OUTCAR_ERROR_PATTERNS,
+    STDERR_ERROR_PATTERNS,
     ElectronicCycleTracker,
     collect_outcar_error_markers,
     detect_nelm_reached,
@@ -23,6 +26,7 @@ from chem_mcp_shared import JsonDict, quote_linux, remote_python_functions, run_
 from servers.vasp_remote_audit import remote_path_name
 
 REMOTE_CAMPAIGN_SUMMARY_BATCH_SIZE = 8
+_SUMMARY_BYTES = 19_000
 
 
 def fetch_remote_campaign_task_summaries(
@@ -105,6 +109,7 @@ def remote_campaign_summary_row_is_valid(row: JsonDict) -> bool:
         "oszicar_tail",
         "stderr_tail",
         "outcar_static_events",
+        "outcar_events_zlib",
         "outcar_tail_sha256",
         "family_error",
     ):
@@ -174,24 +179,31 @@ def build_remote_campaign_summary_script(remote_task_dirs: list[str]) -> str:
         *((pattern.pattern, pattern.flags) for _, pattern in OUTCAR_ERROR_PATTERNS),
     ]
     event_patterns_json = json.dumps(event_patterns)
+    stderr_json = json.dumps([
+        (name, pattern.pattern, pattern.flags) for name, pattern in STDERR_ERROR_PATTERNS
+    ])
     summary_helpers = remote_python_functions(
         read_campaign_input_text,
         read_campaign_family_inputs,
         last_finite_record_float,
     )
     return f"""python3 - <<'PY'
+import base64
 import hashlib
 import json
 import math
 import os
 import re
 import stat
+import zlib
 from pathlib import Path
 
 {summary_helpers}
 
 task_dirs = json.loads({dirs_json!r})
 event_patterns = [re.compile(pattern, flags) for pattern, flags in json.loads({event_patterns_json!r})]
+stderr_patterns = [(name, re.compile(pattern, flags)) for name, pattern, flags in json.loads({stderr_json!r})]
+row_budget = {_SUMMARY_BYTES} // max(1, len(task_dirs))
 file_names = ["INCAR", "POSCAR", "POTCAR", "KPOINTS", "OUTCAR", "OSZICAR", "CONTCAR", "vasp.err"]
 def static_events(text):
     spans = sorted({{match.span() for pattern in event_patterns for match in pattern.finditer(text)}})
@@ -236,18 +248,7 @@ for raw in task_dirs:
     oszicar_tail = tail_text("OSZICAR", 65536)
     stderr_tail = tail_text("vasp.err", 65536)
     outcar_lower = outcar_tail.lower()
-    stderr_lower = stderr_tail.lower()
-    stderr_markers = []
-    for marker, needle in {{
-        "zbrent_fatal_error": "zbrent",
-        "walltime_stop": "walltime",
-        "slurm_cancelled": "cancelled",
-        "segmentation_fault": "segmentation fault",
-        "out_of_memory": "out of memory",
-        "mpi_error": "mpi",
-    }}.items():
-        if needle in stderr_lower:
-            stderr_markers.append(marker)
+    stderr_markers = sorted(name for name, pattern in stderr_patterns if pattern.search(stderr_tail))
     oszicar_steps = sum(1 for line in oszicar_tail.splitlines() if re.match(r"\\s*\\d+\\s+", line))
     try:
         family_inputs = read_campaign_family_inputs(workdir)
@@ -278,13 +279,20 @@ for raw in task_dirs:
             "ediffg": None,
         }},
     }}
-    encoded = json.dumps(row, ensure_ascii=False)
-    # The shared process transport retains at most 20,000 output characters.
-    # Keep every row whole; excessive evidence remains unverified, not clipped.
-    if len(encoded.encode()) + 1 > 19000 // max(1, len(task_dirs)):
+    encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+    # A batch shares one bounded response. Preserve the exact ordered events
+    # when the full record fits a single call but not its share of a batch.
+    size = len(encoded.encode()) + 1
+    if row_budget < size <= {_SUMMARY_BYTES}:
+        events = row.pop("outcar_static_events")
+        row["outcar_events_zlib"] = base64.b64encode(zlib.compress(events.encode())).decode("ascii")
+        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode()) + 1 > row_budget:
+        row.pop("outcar_events_zlib", None)
         row["outcar_static_events"] = ""
-        encoded = json.dumps(row, ensure_ascii=False)
-    if len(encoded.encode()) + 1 > 19000 // max(1, len(task_dirs)):
+        row["completion_evidence"] = "oversized"
+        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode()) + 1 > row_budget:
         continue
     print(encoded)
 PY"""
@@ -303,6 +311,20 @@ def remote_campaign_summary_error_task(remote_workdir: str, error: object) -> Js
         "reached_required_accuracy": False,
         "remote_error": str(error or "remote_summary_failed"),
     }
+
+
+def _completion_events(row: JsonDict, tail: str) -> str:
+    if "outcar_events_zlib" not in row:
+        return str(row.get("outcar_static_events") or "") if "outcar_static_events" in row else tail
+    data = row["outcar_events_zlib"]
+    if (not isinstance(data, str) or len(data) > _SUMMARY_BYTES
+            or "outcar_static_events" in row or "outcar_tail" in row):
+        raise ValueError("ambiguous_campaign_events")
+    decoder = zlib.decompressobj()
+    events = decoder.decompress(base64.b64decode(data, validate=True), _SUMMARY_BYTES + 1)
+    if len(events) > _SUMMARY_BYTES or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError("invalid_campaign_events")
+    return events.decode()
 
 
 def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> JsonDict:
@@ -344,9 +366,12 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
         dict(family_inputs.get("metadata") or {}),
         parse_incar_text(str(family_inputs.get("incar_text") or "")),
     )
-    completion_text = (
-        str(row.get("outcar_static_events") or "") if "outcar_static_events" in row else outcar_tail
-    )
+    if row.get("completion_evidence") == "oversized":
+        return remote_campaign_summary_error_task(workdir, "campaign_completion_evidence_oversized")
+    try:
+        completion_text = _completion_events(row, outcar_tail)
+    except (ValueError, zlib.error):
+        return remote_campaign_summary_error_task(workdir, "remote_summary_invalid_events")
     if family == "static":
         outcar_summary["_static_completion_verified"] = static_campaign_output_is_finished(
             completion_text
@@ -473,20 +498,7 @@ def read_campaign_outcar_tail(path: Path, max_bytes: int = 262_144) -> str:
 
 
 def summarize_vasp_stderr_text(text: str) -> JsonDict:
-    markers = []
-    lower = text.lower()
-    marker_patterns = {
-        "zbrent_fatal_error": "zbrent",
-        "walltime_stop": "walltime",
-        "slurm_cancelled": "cancelled",
-        "segmentation_fault": "segmentation fault",
-        "out_of_memory": "out of memory",
-        "mpi_error": "mpi",
-    }
-    for marker, needle in marker_patterns.items():
-        if needle in lower:
-            markers.append(marker)
-    return {"markers": markers}
+    return {"markers": sorted(name for name, pattern in STDERR_ERROR_PATTERNS if pattern.search(text))}
 
 
 def parse_oszicar_last_free_energy_from_text(text: str) -> float | None:

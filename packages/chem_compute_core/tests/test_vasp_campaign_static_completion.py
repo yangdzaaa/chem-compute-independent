@@ -1,8 +1,10 @@
 """A static campaign stage needs current, complete electronic evidence."""
 
+import base64
 import json
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -191,6 +193,58 @@ def test_excessive_static_events_leave_completion_unknown_instead_of_truncating(
 
     assert len(stdout.encode("utf-8")) <= 19_000
     assert vasp.classify_remote_campaign_summary(rows[0], {})["state"] != "finished"
+
+
+def test_many_electronic_steps_have_the_same_completion_alone_and_in_a_batch(tmp_path):
+    # VASP writes a provisional TOTEN per electronic iteration. A final EDIFF
+    # record followed by the last energy must survive the per-task byte limit.
+    iterations = "".join(
+        f" Iteration      1({n:4d})\n free energy    TOTEN  =  {-2.5 + 0.4/n:.8f} eV\n"
+        for n in range(1, 43)
+    )
+    text = HEADER + iterations + EDIFF + ENERGY + FOOTER
+    workdirs = []
+    for i in range(8):
+        parent = tmp_path / f"sample-{i}"
+        parent.mkdir()
+        workdirs.append(_run_dir(parent, text if i < 7 else text + ITERATION))
+    single = vasp.classify_remote_campaign_summary(_remote_row(workdirs[0]), {})
+    assert single["state"] == "finished"
+    stdout, rows = _remote_rows(workdirs)
+    assert len(stdout.encode()) <= 19_000 and len(rows) == 8
+    tasks = [vasp.classify_remote_campaign_summary(row, {}) for row in rows]
+    assert [task["state"] for task in tasks[:7]] == [single["state"]] * 7
+    assert tasks[7]["state"] != "finished"
+    assert all(task["metrics"] == single["metrics"] for task in tasks[:7])
+
+
+def test_unreadable_or_ambiguous_event_stream_cannot_inherit_completion(tmp_path):
+    original = _remote_row(_run_dir(tmp_path, COMPLETE))
+    data = zlib.compress(original.pop("outcar_static_events").encode())
+    for raw in (data[:-1], data + data, b"invalid", zlib.compress(b"x" * 20_000)):
+        task = vasp.classify_remote_campaign_summary({
+            **original, "outcar_events_zlib": base64.b64encode(raw).decode(),
+        }, {})
+        assert task["state"] == "blocked" and task["remote_error"] == "remote_summary_invalid_events"
+    original["outcar_events_zlib"] = base64.b64encode(data).decode()
+    assert vasp.classify_remote_campaign_summary(original, {})["state"] == "finished"
+    assert vasp.classify_remote_campaign_summary({**original, "outcar_static_events": ""}, {})["state"] == "blocked"
+
+
+@pytest.mark.parametrize("stderr,blocked", [
+    ("Intel MPI environment\nZBRENT: interpolating\nwalltime remaining 300\n", False),
+    ("mpirun noticed that process rank 0 exited on signal 11\n", True),
+    ("SIGSEGV\n", True),
+    ("ZBRENT: fatal error in bracketing\n", True),
+])
+def test_remote_stderr_markers_match_local_vasp(stderr, blocked, tmp_path):
+    workdir = _run_dir(tmp_path, COMPLETE)
+    (workdir / "vasp.err").write_text(stderr)
+    local = vasp.classify_vasp_task_dir(workdir, {})
+    remote = vasp.classify_remote_campaign_summary(_remote_row(workdir), {})
+    assert local["state"] == ("blocked" if blocked else "finished")
+    assert remote["state"] == local["state"]
+    assert set(remote["stderr_markers"]) == set(local["stderr_markers"])
 
 
 def test_remote_events_keep_multiline_nelm_between_other_static_events(tmp_path):
