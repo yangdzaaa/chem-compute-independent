@@ -705,7 +705,7 @@ def test_vasp_mcp_outcar_summary_detects_explicit_failures(tmp_path: Path) -> No
         process.kill()
 
 
-def test_vasp_dag_canonical_and_cost_keep_remote_paths_unresolved() -> None:
+def test_vasp_dag_canonical_and_cost_keep_remote_paths_unresolved(tmp_path: Path) -> None:
     remote_workdir = "/home/gengzi/yzw/vasp/projects/con2c_h2o_ads_static"
     remote_parent = "/home/gengzi/yzw/vasp/projects/con2c_h2o_ads_relax"
     process = start_mcp_server("vasp")
@@ -744,14 +744,26 @@ def test_vasp_dag_canonical_and_cost_keep_remote_paths_unresolved() -> None:
         assert canonical["canonical_workdir"] == remote_workdir
         assert canonical["canonical_name"] == "con2c_h2o_ads_static"
 
-        cost = call_mcp_tool(
+        blocked = call_mcp_tool(
             process,
             "vasp_cost_queue_strategy",
-            {"backend": "remote", "workdir": remote_workdir, "task_family": "static"},
+            {"backend": "remote", "workdir": remote_workdir, "remote_root": "/other/allowed-root",
+             "task_family": "static"},
             3,
         )
+        assert blocked["status"] == "BLOCK" and blocked["workdir"] == remote_workdir
+        assert blocked["blockers"] == ["remote_snapshot_incomplete"]
+        assert not blocked.get("missing_inputs") and blocked["confirmed_missing"] == []
+        assert "remote_path_outside_configured_root" in blocked["remote"]["execution"]["blockers"]
+
+        cost = call_mcp_tool(
+            process, "vasp_cost_queue_strategy",
+            {"backend": "remote", "workdir": str(tmp_path), "remote_fixture_mode": "local_snapshot",
+             "task_family": "static"},
+            4,
+        )
         assert cost["status"] == "REVIEW"
-        assert cost["workdir"] == remote_workdir
+        assert cost["workdir"] == str(tmp_path)
         assert set(cost["missing_inputs"]) >= {"POSCAR", "KPOINTS"}
         assert cost["queue_strategy"]["requires_manual_budget_review"] is True
     finally:
@@ -948,6 +960,106 @@ def test_vasp_dependency_dag_blocks_required_accepted_dependency_unknown() -> No
         )
     finally:
         process.kill()
+
+
+def test_remote_readers_request_only_their_own_inputs(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    from servers import vasp_remote_audit
+
+    seen = []
+
+    def unavailable(**kwargs):
+        seen.append((kwargs.get("remote_root"), kwargs.get("filenames")))
+        return {"status": "failed", "failure_class": "timeout"}
+
+    monkeypatch.setattr(vasp_remote_audit, "fetch_remote_vasp_files", unavailable)
+    root = "/scratch/isolated"
+    task = f"{root}/static"
+    base = {"backend": "remote", "remote_root": root, "target": "test-cluster"}
+    for tool, name in (
+        (vasp.vasp_parse_outcar_summary, "OUTCAR"),
+        (vasp.vasp_parse_oszicar, "OSZICAR"),
+        (vasp.vasp_parse_vasprun, "vasprun.xml"),
+    ):
+        reply = tool({**base, "path": f"{task}/{name}"})
+        assert reply["failure_class"] == "remote_snapshot_failed"
+        assert reply["transport_receipt"]["observations"][0]["exists"] is None
+        assert seen.pop() == (root, [name])
+    settings = vasp.vasp_recommend_task_settings({**base, "workdir": task, "structure_path": "CONTCAR"})
+    assert settings["status"] == "BLOCK"
+    assert seen.pop() == (root, ["CONTCAR"])
+    cost = vasp.vasp_cost_queue_strategy({**base, "workdir": task})
+    assert cost["status"] == "BLOCK" and cost["confirmed_missing"] == []
+    assert not cost.get("missing_inputs") and cost.get("cost_score") is None
+    assert seen.pop() == (root, ["POSCAR", "KPOINTS"])
+    vasp.vasp_cost_queue_strategy({**base, "workdir": task, "atom_count": 6})
+    assert seen.pop() == (root, ["KPOINTS"])
+    result = vasp.vasp_cost_queue_strategy({
+        **base, "workdir": task, "atom_count": 6, "kpoints": [1, 1, 7],
+        "resources": {"nodes": 2, "cores_per_node": 21},
+    })
+    assert not seen
+    assert result["status"] == "ok" and result["cost_score"] == 1
+    assert result["backend"] == "remote" and result["remote"]["status"] == "not_requested"
+
+
+@pytest.mark.parametrize("size, status, exists", [
+    (None, "remote_parser_file_missing", False),
+    (2048, "remote_parser_file_incomplete", True),
+    (64, None, True),
+])
+def test_remote_parser_distinguishes_absence_and_partial_content(tmp_path, size, status, exists):
+    vasp = import_vasp_server()
+    path = tmp_path / "OSZICAR"
+    if size is not None:
+        path.write_bytes(b" 1 F= -1.0 E0= -1.0 d E =-.1\n".rjust(size))
+    (tmp_path / "OUTCAR").write_text("unrelated output")
+    result = vasp.vasp_parse_oszicar({
+        "backend": "remote", "remote_fixture_mode": "local_snapshot",
+        "path": str(path), "remote_max_file_bytes": 1024, "target": "test-cluster",
+    })
+    observation = result["transport_receipt"]["observations"][0]
+    assert observation["exists"] is exists
+    assert result.get("failure_class") == status
+    assert [entry["name"] for entry in result["remote"]["files"]] == ["OSZICAR"]
+    if status:
+        assert result["status"] == "BLOCK" and not result["can_promote_to_success"]
+        assert observation["status"] == ("failed" if exists else "missing")
+    else:
+        assert result["status"] == "ok"
+        assert not (Path(result["snapshot_workdir"]) / "OUTCAR").exists()
+
+
+@pytest.mark.parametrize("override", [
+    {"atom_count": 0}, {"atom_count": True}, {"kpoints": [0, 1, 2]},
+    {"kpoints": [1, 1]}, {"kpoints_mesh": [3, 3, 1]}, {"kpoint_mesh": [True, 1, 7]},
+])
+def test_cost_invalid_or_conflicting_inputs_never_recommend_a_queue(tmp_path, override):
+    result = import_vasp_server().vasp_cost_queue_strategy({
+        "workdir": str(tmp_path), "atom_count": 6, "kpoints": [1, 1, 7], **override,
+    })
+    assert result["status"] == "BLOCK" and result["blockers"]
+    assert result.get("cost_score") is None
+
+
+def test_static_mesh_review_does_not_ask_to_generate_movement_flags(tmp_path):
+    task = tmp_path / "static"
+    write_minimal_vasp_input_set(task)
+    vasp = import_vasp_server()
+    request = {
+        "workdir": str(task), "backend": "remote", "target": "test-cluster",
+        "remote_root": str(tmp_path), "remote_fixture_mode": "local_snapshot",
+        "task_family": "static", "periodic_boundary_flags": [True, True, True],
+    }
+    reply = vasp.vasp_recommend_task_settings(request)
+    flags = reply["recommendation"]["selective_dynamics"]
+    assert flags["strategy"] == "not_applicable" and flags["requires_user_review"] is False
+    assert "selective_dynamics_not_recommended_for:static" not in reply["warnings"]
+    assert reply["can_apply_automatically"] is False
+    (task / "KPOINTS").write_text("unreadable k-mesh\n")
+    estimate = vasp.vasp_cost_queue_strategy(request)
+    assert estimate["status"] == "REVIEW" and not estimate["missing_inputs"]
+    assert estimate["unparseable_inputs"] == ["KPOINTS"] and estimate["cost_score"] is None
 
 
 def test_vasp_cost_queue_strategy_estimates_from_poscar_and_kpoints(tmp_path: Path) -> None:

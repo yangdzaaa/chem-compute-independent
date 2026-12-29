@@ -59,6 +59,7 @@ def snapshot_remote_single_vasp_workdir(
     inputs_only: bool = False,
     bound_input_names: tuple[str, ...] = (),
     structure_name: str | None = None,
+    selected_files: tuple[str, ...] = (),
 ) -> JsonDict:
     import tempfile
 
@@ -67,6 +68,8 @@ def snapshot_remote_single_vasp_workdir(
     options: JsonDict = {}
     if structure_name is not None:
         options["selected_structure"] = structure_name
+    elif selected_files:
+        options["selected_files"] = selected_files
     elif bound_input_names:
         options["bound_input_names"] = bound_input_names
     # Resolve so macOS /var -> /private/var matches paths resolved elsewhere.
@@ -81,7 +84,7 @@ def snapshot_remote_single_vasp_workdir(
         collect_dependencies=collect_task_dependencies,
         arguments=options,
         remote_root=remote_root,
-        inputs_only=inputs_only or structure_name is not None,
+        inputs_only=inputs_only or structure_name is not None or bool(selected_files),
     )
 
 

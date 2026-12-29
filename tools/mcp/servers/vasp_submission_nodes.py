@@ -33,23 +33,60 @@ from chem_mcp_shared import (
 from servers.slurm_node_memory import MEMORY_EXCEEDED, NodeMemory, node_memory_request
 
 
+def _invalid_cost_inputs(arguments: JsonDict) -> list[str]:
+    issues = []
+    atoms = arguments.get("atom_count")
+    if atoms is not None and (type(atoms) is not int or atoms <= 0):
+        issues.append("invalid_atom_count")
+    meshes = [
+        arguments[key] for key in ("kpoints", "kpoints_mesh", "kpoint_mesh")
+        if arguments.get(key) is not None
+    ]
+    if any(
+        not isinstance(mesh, (list, tuple)) or len(mesh) != 3
+        or any(type(n) is not int or n <= 0 for n in mesh)
+        for mesh in meshes
+    ):
+        issues.append("invalid_kpoints_mesh")
+    elif len({tuple(mesh) for mesh in meshes}) > 1:
+        issues.append("conflicting_kpoints_mesh")
+    return issues
+
+
 def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_compute_audit import parse_vasp_audit_kpoints, parse_vasp_audit_poscar
     from servers.vasp_recovery import explicit_kpoints_mesh, normalize_vasp_resource_hints
+    from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
     from servers.vasp_values import is_remote_backend, path_display
 
     remote_backend = is_remote_backend(arguments.get("backend"))
     raw_workdir = str(arguments["workdir"])
-    if remote_backend:
-        target = normalize_remote_target(optional_string(arguments.get("target")))
+    if issues := _invalid_cost_inputs(arguments):
+        return {
+            "status": "BLOCK", "workdir": raw_workdir, "blockers": issues,
+            "cost_score": None, "can_promote_to_success": False,
+        }
+    explicit_mesh = explicit_kpoints_mesh(arguments)
+    needed = tuple(
+        name for name, value in (("POSCAR", arguments.get("atom_count")), ("KPOINTS", explicit_mesh))
+        if value is None
+    )
+    target = normalize_remote_target(optional_string(arguments.get("target"))) if remote_backend else None
+    if target is not None and needed:
         snapshot = snapshot_remote_single_vasp_workdir(
             source_workdir=raw_workdir,
             target=target,
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_cost_",
+            remote_root=optional_string(arguments.get("remote_root")),
+            selected_files=needed,
         )
+        observed = {row.get("name") for row in snapshot.get("files", [])}
+        if incomplete_snapshot(snapshot) or not snapshot.get("local_workdir") or not observed.issuperset(needed):
+            return {**snapshot_gap(snapshot, raw_workdir, target), "cost_score": None,
+                    "can_promote_to_success": False}
         local_arguments = dict(arguments)
         local_arguments["backend"] = "local"
         local_arguments["workdir"] = str(snapshot["local_workdir"])
@@ -67,9 +104,8 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
         return result
     workdir = Path(raw_workdir).resolve() if not remote_backend else None
     family = normalize_task_family(str(arguments.get("task_family") or "static"))
-    parsed_poscar = parse_vasp_audit_poscar(workdir / "POSCAR") if workdir is not None else {}
-    parsed_kpoints = parse_vasp_audit_kpoints(workdir / "KPOINTS") if workdir is not None else {}
-    explicit_mesh = explicit_kpoints_mesh(arguments)
+    parsed_poscar = parse_vasp_audit_poscar(workdir / "POSCAR") if workdir and "POSCAR" in needed else {}
+    parsed_kpoints = parse_vasp_audit_kpoints(workdir / "KPOINTS") if workdir and "KPOINTS" in needed else {}
     missing_inputs = []
     if arguments.get("atom_count") is None and not parsed_poscar.get("atom_count"):
         missing_inputs.append("POSCAR")
@@ -78,6 +114,10 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
     atom_count = int(arguments.get("atom_count") or parsed_poscar.get("atom_count") or 0)
     mesh = [int(value) for value in explicit_mesh or parsed_kpoints.get("mesh") or []]
     if missing_inputs:
+        unparseable = [
+            name for name, parsed in (("POSCAR", parsed_poscar), ("KPOINTS", parsed_kpoints))
+            if name in missing_inputs and parsed.get("exists")
+        ]
         return {
             "status": "REVIEW",
             "workdir": path_display(raw_workdir, workdir),
@@ -86,7 +126,8 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
             "atom_count": atom_count,
             "kpoints_mesh": mesh,
             "kpoint_count": 0,
-            "missing_inputs": missing_inputs,
+            "missing_inputs": [name for name in missing_inputs if name not in unparseable],
+            "unparseable_inputs": unparseable,
             "family_multiplier": None,
             "resource_assumption": {},
             "cost_score": None,
@@ -117,8 +158,9 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
     }.get(family, 1.5)
     node_count = positive_int(resources.get("nodes"), default=1)
     ntasks = positive_int(resources.get("ntasks") or resources.get("cores"), default=0)
+    per_node = positive_int(resources.get("cores_per_node_assumption"), default=32)
     task_units = max(1, atom_count) * max(1, kpoint_count) * family_multiplier
-    parallel_units = max(1, ntasks or node_count * 32)
+    parallel_units = ntasks or node_count * per_node
     cost_score = round(task_units / parallel_units, 3)
     if family in {"hybrid", "neb", "aimd", "phonon"} or cost_score >= 25:
         priority = "very_expensive"
@@ -131,6 +173,8 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
         queue_hint = "short or normal queue is appropriate after audit pass"
     return {
         "status": "ok",
+        **({"target": target, "source_workdir": raw_workdir, "remote": {"status": "not_requested", "files": []}}
+           if remote_backend else {}),
         "workdir": path_display(raw_workdir, workdir),
         "backend": "remote" if remote_backend else "local",
         "task_family": family,
@@ -142,12 +186,8 @@ def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
         "resource_assumption": {
             "nodes": node_count,
             "ntasks": ntasks or None,
-            "cores_per_node_assumption": positive_int(
-                resources.get("cores_per_node_assumption"),
-                default=32,
-            )
-            if resources.get("cores_per_node_assumption") is not None
-            else (None if ntasks else 32),
+            "cores_per_node_assumption": per_node if resources.get("cores_per_node_assumption") is not None
+            or not ntasks else None,
         },
         "cost_score": cost_score,
         "queue_strategy": {

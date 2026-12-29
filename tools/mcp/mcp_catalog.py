@@ -2090,6 +2090,7 @@ def advice_tools(_handlers) -> list[ToolSpec]:
                     "bare_slab_workdir": {"type": "string"},
                     "slab_match_distance_angstrom": {"type": "number", "exclusiveMinimum": 0},
                     "aimd_temperature_schedule": {"type": "object"},
+                    "remote_root": {"type": "string", "minLength": 1},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
                 },

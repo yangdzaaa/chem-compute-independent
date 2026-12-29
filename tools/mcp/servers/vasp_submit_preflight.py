@@ -157,6 +157,7 @@ def build_vasp_submit_preflight(
             "backend": backend,
             "target": arguments.get("target"),
             "workdir": workdir,
+            "remote_root": arguments.get("remote_root"),
             "remote_fixture_mode": arguments.get("remote_fixture_mode"),
             "remote_max_file_bytes": arguments.get("remote_max_file_bytes"),
         }
@@ -169,7 +170,7 @@ def build_vasp_submit_preflight(
             for item in remote_file_metadata
             if isinstance(item, dict)
             and item.get("name") in required_input_names
-            and not item.get("exists")
+            and item.get("exists") is False
         )
         if remote_backend
         and (input_summary.get("remote") or {}).get("status") == "ok"

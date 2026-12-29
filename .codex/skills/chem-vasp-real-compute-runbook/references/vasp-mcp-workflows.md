@@ -4,6 +4,18 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
+For a remote task, bind the target and the same absolute project `remote_root` for the parser, parameter recommendation (including `chem_compute_recommend_engine_settings`), queue estimate and preflight. Each parser requests just the named file. A confirmed absence is `remote_parser_file_missing`. For `remote_parser_file_incomplete`, inspect the read status and size. Collect the file for local parsing if it exceeds the snapshot limit. A read failure does not establish that inputs are missing or need to be staged.
+
+```json mcp=vasp_parse_oszicar case=bounded_remote_log
+{"server":"vasp","tool":"vasp_parse_oszicar","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","path":"/scratch/project/calculations/static_01/OSZICAR"}}
+```
+
+```json mcp=vasp_cost_queue_strategy case=bounded_remote_cost
+{"server":"vasp","tool":"vasp_cost_queue_strategy","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","workdir":"/scratch/project/calculations/static_01","task_family":"static","resources":{"ntasks":2}}}
+```
+
+The cost estimate reads only the POSCAR or KPOINTS needed to fill omitted inputs. With a positive atom count and a three-component positive integer mesh it skips transport. Give only one consistent mesh across aliases. Total tasks take precedence over nodes times cores per node. Check unparseable inputs separately from missing files. A static single point needs no new movement constraints. Keep existing flags and review the method, structure and sampling independently.
+
 Check the task, allocation and working directory in `chem_compute_project_status` before passing the observed [Slurm state](https://slurm.schedmd.com/job_state_codes.html) to the stage diagnosis. The example uses a confirmed memory termination. Bind the actual project root and task path for remote reads.
 
 ```json mcp=diagnose_vasp_stage_failure case=remote_memory

@@ -138,7 +138,10 @@ def test_compute_router_exposes_vasp_recommend_task_settings(tmp_path: Path) -> 
             },
             2,
         )
-        assert routed["status"] == "ok"
+        assert routed["call_status"] == "ok" and routed["handler_executed"] is True
+        assert routed["status"] == routed["result_status"] == "partial"
+        assert routed["result"]["status"] == "REVIEW"
+        assert routed["result"]["can_apply_automatically"] is False
         assert routed["result"]["tool"] == "vasp_recommend_task_settings"
         assert routed["result"]["recommendation"]["selective_dynamics"]["strategy"]
     finally:

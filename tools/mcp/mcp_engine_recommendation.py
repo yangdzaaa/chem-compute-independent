@@ -244,6 +244,7 @@ def vasp_recommendation_delegate_arguments(arguments: JsonDict) -> JsonDict:
         "slab_match_distance_angstrom",
         "aimd_temperature_schedule",
         "remote_fixture_mode",
+        "remote_root",
         "remote_max_file_bytes",
     }
     return {

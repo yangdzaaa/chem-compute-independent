@@ -72,9 +72,12 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_recommend_",
+            remote_root=optional_string(arguments.get("remote_root")),
             structure_name=path.name,
         )
-        if snapshot.get("status") != "ok" or not snapshot.get("local_workdir"):
+        if snapshot.get("status") != "ok" or not snapshot.get("local_workdir") or not (
+            Path(snapshot["local_workdir"]) / path.name
+        ).is_file():
             return {
                 "status": "BLOCK",
                 "tool": "vasp_recommend_task_settings",
@@ -107,10 +110,13 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
                 max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
                 prefix="chem_compute_vasp_bare_slab_",
+                remote_root=optional_string(arguments.get("remote_root")),
                 structure_name="POSCAR",
             )
             local_arguments["bare_slab_workdir"] = (
-                bare_snapshot.get("local_workdir") if bare_snapshot.get("status") == "ok" else None
+                bare_snapshot["local_workdir"]
+                if bare_snapshot.get("status") == "ok" and bare_snapshot.get("local_workdir")
+                and (Path(bare_snapshot["local_workdir"]) / "POSCAR").is_file() else None
             )
         result = vasp_recommend_task_settings(local_arguments)
         if bare_snapshot is not None and not local_arguments["bare_slab_workdir"]:
@@ -596,11 +602,12 @@ def vasp_recommend_selective_dynamics(
                 "strategy": "not_applicable",
                 "fixed_atom_indices": [],
                 "mobile_atom_indices": all_indices,
-                "requires_user_review": True,
-                "confidence": "low",
-                "reason": f"Selective dynamics generation is not recommended for {family}.",
+                "requires_user_review": family != "static",
+                "confidence": "high" if family == "static" else "low",
+                "reason": "A static calculation does not move ions." if family == "static"
+                else f"Selective dynamics generation is not recommended for {family}.",
             },
-            "warnings": [f"selective_dynamics_not_recommended_for:{family}"],
+            "warnings": [] if family == "static" else [f"selective_dynamics_not_recommended_for:{family}"],
             "assumptions": [],
         }
     if not atom_count or not coordinates:

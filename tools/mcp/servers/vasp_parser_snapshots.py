@@ -94,6 +94,8 @@ def _remote_parser_snapshot(
                 arguments.get("remote_max_file_bytes") or MAX_REMOTE_SNAPSHOT_FILE_BYTES
             ),
             prefix="chem_compute_vasp_remote_parser_",
+            remote_root=optional_string(arguments.get("remote_root")),
+            selected_files=(logical_name,),
         )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return (
@@ -119,10 +121,16 @@ def _remote_parser_snapshot(
         (item for item in files if isinstance(item, dict) and item.get("name") == logical_name),
         {},
     )
-    if snapshot_status != "ok" or local_path is None or not local_path.is_file():
-        failure_class = (
-            "remote_snapshot_failed" if snapshot_status != "ok" else "remote_parser_file_missing"
-        )
+    read_status = file_metadata.get("read_status")
+    complete = read_status == "complete" or (read_status is None and file_metadata.get("fetched") is True)
+    if snapshot_status != "ok" or not complete or local_path is None or not local_path.is_file():
+        missing = snapshot_status == "ok" and read_status == "missing" and file_metadata.get("exists") is False
+        if snapshot_status != "ok":
+            failure_class = "remote_snapshot_failed"
+        elif missing:
+            failure_class = "remote_parser_file_missing"
+        else:
+            failure_class = "remote_parser_file_incomplete"
         observation = TransportPathObservation(
             logical_name=logical_name,
             path_domain=TransportPathDomain.REMOTE_POSIX,
@@ -130,14 +138,12 @@ def _remote_parser_snapshot(
             resolved_path=None,
             local_materialization_path=None,
             missing_policy=TransportMissingPolicy.REQUIRED,
-            status=TransportPathStatus.FAILED
-            if snapshot_status != "ok"
-            else TransportPathStatus.MISSING,
-            exists=False if snapshot_status == "ok" else None,
-            error=TransportObservationError(
+            status=TransportPathStatus.MISSING if missing else TransportPathStatus.FAILED,
+            exists=file_metadata.get("exists") if snapshot_status == "ok" else None,
+            error=None if missing else TransportObservationError(
                 failure_class=failure_class,
                 message="remote parser input was not materialized",
-                retryable=failure_class == "remote_snapshot_failed",
+                retryable=failure_class == "remote_snapshot_failed" or read_status == "timeout",
             ),
         )
         return (
