@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -72,9 +71,10 @@ def _check_frame(
         or not np.isfinite(atoms.positions).all()
     ):
         raise ValueError("candidate_atom_mapping_invalid")
+    # read_xyz_record already resolves native ensemble spin into multiplicity.
+    # Generic XYZ spin has no unique convention and may denote S or 2S.
     for key, expected in (
         ("charge", charge),
-        ("spin", multiplicity),
         ("multiplicity", multiplicity),
     ):
         declared = atoms.info.get(key, expected)
@@ -163,7 +163,7 @@ def candidates(raw, parameters):
             raise ValueError("positive_degeneracy_per_frame_required")
         order = list(range(len(z))) if maps is None else maps[i]
         try:
-            atoms, _ = read_xyz_record(raw[start:end], 0)
+            atoms, metadata = read_xyz_record(raw[start:end], 0)
             atoms = _check_frame(atoms, order, mol, canonical, z, q, m)
         except (TypeError, ValueError) as exc:
             if not skip_invalid:
@@ -182,13 +182,8 @@ def candidates(raw, parameters):
             charge=q,
             multiplicity=m,
         )
-        native_sha = atoms.info.get("native_ensemble_sha256")
-        native_index = atoms.info.get("native_frame_index")
-        if (
-            isinstance(native_sha, str) and re.fullmatch("sha256:[a-f0-9]{64}", native_sha)
-            and isinstance(native_index, (int, np.integer)) and not isinstance(native_index, bool) and native_index >= 0
-        ):
-            row["declared_native_frame"] = {"ensemble_sha256": native_sha[7:], "frame_index": int(native_index)}
+        if "declared_native_frame" in metadata:
+            row["declared_native_frame"] = metadata["declared_native_frame"]
         for previous, previous_frame, other in kept:
             distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
             if distance < threshold:

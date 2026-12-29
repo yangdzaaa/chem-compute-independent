@@ -23,7 +23,12 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 from chem_compute_core.project_structure_candidates import _check_source, geometry_from_source
-from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS, particle_properties
+from chem_compute_core.project_structure_declarations import XYZ_STATE_FIELDS, ase_state_info
+from chem_compute_core.project_structure_io import (
+    XYZ_RESULT_KEYS,
+    is_site_charge_column,
+    particle_properties,
+)
 
 
 def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any, dict[str, Any]]:
@@ -78,15 +83,28 @@ def _check_retained_particles(original: Mapping[str, Any], proposed: Mapping[str
         old = particle_properties(original["site_properties"], len(original["site_ids"]))
     except ValueError as exc:
         raise ScientificEditError(str(exc)) from exc
-    if not old:
+    charges = [name for name in original["site_properties"] if is_site_charge_column(name)]
+    if not old and not charges:
         return
     indices = {site: i for i, site in enumerate(original["site_ids"])}
     for i, site in enumerate(proposed["site_ids"]):
-        if site in indices and any(
+        if site not in indices:
+            continue
+        if any(
             key not in columns or columns[key][i] != values[indices[site]]
             for key, values in old.items()
         ):
             raise ScientificEditError("candidate_particle_mapping_changed")
+        if any(
+            key not in proposed["site_properties"]
+            or (
+                indices[site] != i
+                and proposed["site_properties"][key][i]
+                != original["site_properties"][key][indices[site]]
+            )
+            for key in charges
+        ):
+            raise ScientificEditError("candidate_local_charge_mapping_changed")
 
 
 def serialize_structure_candidate(
@@ -158,6 +176,14 @@ def serialize_structure_candidate(
             expected["pbc"] = [True, True, True]
     expected["constraints"], constraint_losses = target_constraints(expected, format)
     losses.extend(constraint_losses)
+    state = _retained_xyz_state(source, expected, format)
+    info = (source.get("metadata") or {}).get("info") or {}
+    if info and (
+        not state
+        or not isinstance(info, Mapping)
+        or any(key.casefold() not in XYZ_STATE_FIELDS for key in info)
+    ):
+        losses.append("source_non_geometric_header_properties_removed")
     properties = copy.deepcopy(expected.get("site_properties", {}))
     if properties and format != "extxyz":
         losses.append("site_properties_not_representable_in_target")
@@ -192,6 +218,7 @@ def serialize_structure_candidate(
             positions=expected["positions"],
             cell=expected["cell"],
             pbc=expected["pbc"],
+            info=state,
         )
         apply_geometry_constraints(atoms, expected["constraints"], expected["site_ids"])
         for key, values in expected["site_properties"].items():
@@ -213,6 +240,9 @@ def serialize_structure_candidate(
                         expected[field] = [expected[field][i] for i in order]
                     regeneration.extend(["per_atom_parameters", "species_potentials_and_basis"])
                 write_vasp(buffer, atoms, direct=True, sort=False, vasp5=True)
+            elif format == "xyz":
+                comment = " ".join(f"{key}={value}" for key, value in state.items())
+                write(buffer, atoms, format=format, comment=comment)
             else:
                 write(buffer, atoms, format=format)
             content = buffer.getvalue().encode("utf-8")
@@ -222,6 +252,8 @@ def serialize_structure_candidate(
     except (ValueError, TypeError, RuntimeError, KeyError, OSError) as exc:
         raise ScientificEditError("candidate_cannot_be_serialized_losslessly") from exc
     if format != "cif":
+        if state and dto["metadata"]["info"] != state:
+            raise ScientificEditError("candidate_state_round_trip_mismatch")
         comparison = _source_ids_for_comparison(dto, expected["site_ids"])
         if not same_geometry(comparison, expected, atol=1e-8):
             raise ScientificEditError("candidate_geometry_round_trip_mismatch")
@@ -258,6 +290,28 @@ def serialize_structure_candidate(
     }
 
 
+def _retained_xyz_state(
+    source: Mapping[str, Any], expected: Mapping[str, Any], target: str
+) -> dict[str, int]:
+    """Preserve only declared state and only across a site-preserving edit."""
+    if (
+        source["format"] not in {"xyz", "extxyz"}
+        or target not in {"xyz", "extxyz"}
+        or source["pbc"] != expected["pbc"]
+        or dict(zip(source["site_ids"], source["symbols"], strict=True))
+        != dict(zip(expected["site_ids"], expected["symbols"], strict=True))
+    ):
+        return {}
+    info = (source.get("metadata") or {}).get("info") or {}
+    if not isinstance(info, Mapping):
+        return {}
+    # Persisted workbench records may predate alias normalization on read.
+    try:
+        return ase_state_info(dict(info))
+    except ValueError as exc:
+        raise ScientificEditError(str(exc)) from exc
+
+
 def _source_losses(
     source: Mapping[str, Any], geometry: Mapping[str, Any]
 ) -> tuple[list[str], list[str]]:
@@ -286,8 +340,6 @@ def _source_losses(
     if metadata.get("has_calculation_labels"):
         losses.append("source_calculation_labels_removed")
         regeneration.append("reference_calculation_labels")
-    if metadata.get("info"):
-        losses.append("source_non_geometric_header_properties_removed")
     if geometry["symbols"] != source.get("symbols") or geometry["site_ids"] != source.get(
         "site_ids"
     ):

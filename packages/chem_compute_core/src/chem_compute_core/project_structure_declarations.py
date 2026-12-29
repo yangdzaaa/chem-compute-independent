@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
+from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -21,6 +22,9 @@ def check_molecular_state(nuclear_charge: int, charge: int, multiplicity: int | 
 
 
 _STATE = {"charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity"}
+_CHARGE_ALIASES = ("total_charge", "net_charge")
+_XYZ_STATE = {**_STATE, **{name: name for name in _CHARGE_ALIASES}}
+XYZ_STATE_FIELDS = frozenset(_XYZ_STATE)
 XYZ_COORDINATE_KEYS = frozenset({
     "coordinates", "coords", "coordinate_mode", "coordinate_type", "coord_type", "coord_mode",
 })
@@ -59,7 +63,7 @@ _SD_FIELDS = {
     },
 }
 _HEADER = {
-    **_STATE,
+    **_XYZ_STATE,
     "properties": "Properties",
     "lattice": "Lattice",
     "pbc": "pbc",
@@ -229,8 +233,20 @@ def xyz_header(line: str) -> dict[str, Any]:
         declared.add(canonical)
         if not key:
             continue
-        if canonical in {"charge", "multiplicity"}:
-            header[canonical] = _integer_state(canonical, value)
+        if canonical in _XYZ_STATE:
+            header[canonical] = _integer_state(
+                "multiplicity" if canonical == "multiplicity" else "charge", value
+            )
+            continue
+        if canonical == "native_ensemble_sha256":
+            # A digit-only digest must not go through ASE numeric inference.
+            header[canonical] = _unquote(value)
+            continue
+        if canonical == "native_frame_index":
+            token = _unquote(value)
+            if not re.fullmatch(r"[0-9]+", token):
+                raise ValueError("invalid_native_frame_identity")
+            header[canonical] = int(token)
             continue
         if lower in SD_CHARGE_FIELDS or lower == "spin":
             sd_annotations[canonical] = value
@@ -262,7 +278,9 @@ def xyz_header(line: str) -> dict[str, Any]:
         raise ValueError("cartesian_xyz_required")
     for name in XYZ_UNIT_KEYS.intersection(header):
         _check_units(name, header[name])
-    _native_multiplicity(header)
+    if "native_ensemble_sha256" in header and "spin" in sd_annotations:
+        header["spin"] = _integer_state("multiplicity", sd_annotations["spin"])
+    _resolve_state(header)
     return header
 
 
@@ -275,25 +293,80 @@ def normalize_trajectory_info(info: dict[str, Any]) -> None:
             # ASE traj does not retain the required cc_source_index array.
             raise ValueError("sd_graph_requires_extxyz_or_sdf")
         if (
-            lower not in _STATE
+            lower not in _XYZ_STATE
             and lower not in XYZ_UNIT_KEYS
             and lower not in {"spin", "native_ensemble_sha256", "native_frame_index"}
         ):
             continue
-        key = _STATE.get(lower, lower)
+        key = _XYZ_STATE.get(lower, lower)
         if key in seen or (name != key and key in info):
             raise ValueError(f"duplicate_trajectory_key:{key}")
         seen.add(key)
         _check_units(key, info[name])
         if key != name:
             info[key] = info.pop(name)
-    _native_multiplicity(info)
+    _resolve_state(info)
 
 
-def _native_multiplicity(header: dict[str, Any]) -> None:
+def _typed_integer(name: str, value: object) -> int:
+    import numpy as np
+
+    if not isinstance(value, (int, float, np.integer, np.floating)) or isinstance(value, bool):
+        raise ValueError(f"invalid_declared_{name}")
+    try:
+        number = int(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid_declared_{name}") from exc
+    if value != number or abs(number) > 2**53 or (name == "multiplicity" and number < 1):
+        raise ValueError(f"invalid_declared_{name}")
+    return number
+
+
+def ase_state_info(info: dict[str, Any]) -> dict[str, int]:
+    """Validate raw typed ASE metadata too, without mutating the caller's frame."""
+    if not info:
+        return {}
+    if not info.keys() <= {"charge", "multiplicity"}:
+        # Pass only state fields. A graph carrier has its own separate checks.
+        info = {
+            k: v
+            for k, v in info.items()
+            if k.casefold() in _XYZ_STATE
+            or k.casefold() in {"native_ensemble_sha256", "native_frame_index", "spin"}
+        }
+        normalize_trajectory_info(info)
+    return {
+        name: _typed_integer(name, info[name])
+        for name in ("charge", "multiplicity")
+        if name in info
+    }
+
+
+def _resolve_state(header: dict[str, Any]) -> None:
+    """Coalesce independent *frame* declarations only after checking agreement."""
+    for alias in _CHARGE_ALIASES:
+        if alias not in header:
+            continue
+        value = _typed_integer("charge", header.pop(alias))
+        charge = _typed_integer("charge", header.setdefault("charge", value))
+        if charge != value:
+            raise ValueError("conflicting_declared_charge")
+    if "native_ensemble_sha256" not in header and "native_frame_index" not in header:
+        return
     # The native conformer writer uses spin as a multiplicity. Generic XYZ
     # spin has no such universal convention.
-    if "native_ensemble_sha256" in header and "spin" in header:
-        if "multiplicity" in header and header["multiplicity"] != header["spin"]:
+    if "spin" in header:
+        spin = _typed_integer("multiplicity", header["spin"])
+        if _typed_integer("multiplicity", header.setdefault("multiplicity", spin)) != spin:
             raise ValueError("conflicting_native_multiplicity")
-        header["multiplicity"] = header["spin"]
+    digest = header.get("native_ensemble_sha256")
+    frame = header.get("native_frame_index")
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest)
+        or isinstance(frame, bool)
+        or not isinstance(frame, Integral)
+        or frame < 0
+    ):
+        raise ValueError("invalid_native_frame_identity")
+    header["native_ensemble_sha256"] = "sha256:" + digest.removeprefix("sha256:").lower()
