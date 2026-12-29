@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
+from sys import float_info
 from typing import Annotated, Any, Literal
 
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from chem_compute_core.reaction_bookkeeping import (
+    ReactionBookkeepingSpec,
+    ReactionReservoir,
+    ReactionSpecies,
+    evaluate_reaction_bookkeeping,
+)
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .free_energy_checks import check_energy_context
 
 
 class _ProfileInput(BaseModel):
@@ -89,12 +99,213 @@ class Consumption(_ProfileInput):
     protons: Annotated[int, Field(ge=0)]
 
 
+_Name = Annotated[str, Field(min_length=1, pattern=r"^\S(?:.*\S)?$")]
+
+
+class ReactionStep(_ProfileInput):
+    step_id: _Name
+    stoichiometry: dict[_Name, float] = Field(
+        min_length=2, max_length=24,
+        description="Signed state coefficients, products positive. H+ and e- follow from cumulative counts.",
+    )
+
+    @model_validator(mode="after")
+    def directed(self) -> ReactionStep:
+        values = self.stoichiometry.values()
+        if 0 in values or not min(values) < 0 < max(values):
+            raise ValueError("che_step_requires_nonzero_reactants_and_products")
+        return self
+
+
+class ReactionPath(_ProfileInput):
+    path_id: _Name
+    steps: list[ReactionStep] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def connected(self) -> ReactionPath:
+        if len({s.step_id for s in self.steps}) != len(self.steps):
+            raise ValueError("che_duplicate_step_id")
+        for left, right in zip(self.steps, self.steps[1:], strict=False):
+            if not any(n > 0 and right.stoichiometry.get(k, 0) < 0
+                       for k, n in left.stoichiometry.items()):
+                raise ValueError("che_steps_require_shared_intermediate")
+        return self
+
+
 class CHEProfile(_ProfileInput):
     basis: Literal["cumulative_from_common_reference"]
     reference: Reservoir
     reference_ref: str = Field(min_length=1, max_length=256, pattern=r"\S")
     conditions: list[Reservoir] = Field(min_length=1, max_length=6)
     counts: dict[str, Consumption] = Field(min_length=2, max_length=24)
+    pathways: list[ReactionPath] = Field(
+        default_factory=list, max_length=16,
+        description="Optional ordered paths. Supply net_formula, charge, sites, reference_state, "
+        "converged and imaginary_modes for each state. Thermodynamics only, no selectivity.",
+    )
+
+
+def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str | None:
+    """An explicit failure cannot be rescued by a finite energy."""
+    from .periodic_handoff import check_energy_flags
+
+    try:
+        check_energy_flags(state)
+    except ValueError as exc:
+        return str(exc)
+    if pathway_reference is not None:
+        if state.get("reference_state") != pathway_reference:
+            return "che_reference_state_mismatch"
+        if state.get("delta_static_ev") is None:
+            return "missing_static_energy"
+        if state.get("delta_reference_ev") is None:
+            return "missing_reference_correction"
+        if state.get("delta_frequency_ev") is None:
+            return "missing_frequency_correction"
+        if state.get("converged") is not True:
+            return "convergence_unknown"
+        if type(state.get("imaginary_modes")) is not int or state["imaginary_modes"] != 0:
+            return "minimum_not_verified"
+    return None
+
+
+def _carrier(role: str, consumed: float, reference: str) -> ReactionReservoir:
+    electron = role == "electron"
+    return ReactionReservoir(
+        role="electron" if electron else "proton", coefficient=-consumed,
+        species=ReactionSpecies(
+            species_ref=f"CHE/{role}", element_counts={} if electron else {"H": 1.0},
+            charge_e=-1 if electron else 1, identity_ref=role, composition_source_ref=reference,
+        ),
+        # The input levels already contain the reference terms exactly once.
+        chemical_potential_ev=0.0, chemical_potential_source_ref=reference,
+        reference_state_ref=reference,
+    )
+
+
+def _net_consumption(terms: list[Fraction]) -> float:
+    """Suppress cancellation at input precision, not a small reaction extent."""
+    total = sum(terms, Fraction(0))
+    magnitude = sum(map(abs, terms), Fraction(0))
+    if abs(total) <= Fraction.from_float(float_info.epsilon) * magnitude:
+        return 0.0
+    return float(total)
+
+
+def _step_evidence(
+    step: ReactionStep, rows: dict[str, dict[str, Any]], config: CHEProfile,
+    unavailable: dict[str, str], method: str,
+) -> dict[str, Any]:
+    from ase.formula import Formula
+
+    terms = step.stoichiometry
+    result = step.model_dump()
+    issues = {k: unavailable.get(k, "missing_state") for k in terms if k not in rows}
+    if issues:
+        return dict(result, status="unresolved", state_issues=issues)
+    try:
+        check_energy_context(rows[key] for key in terms)
+    except ValueError as exc:
+        return dict(result, status="unresolved", blockers=[str(exc)])
+    species = []
+    sites: dict[str, Fraction] = {}
+    electron_terms, proton_terms = [], []
+    for name, coefficient in terms.items():
+        state = rows[name]
+        issue = state_issue(state, pathway_reference=config.reference_ref)
+        if issue:
+            issues[name] = issue
+            continue
+        pools = state.get("sites")
+        if (not isinstance(pools, dict) or any(
+            not k.strip() or k != k.strip() or type(n) is not int or n <= 0 for k, n in pools.items()
+        ) or type(state.get("charge")) is not int or not state.get("net_formula")):
+            issues[name] = "che_composition_charge_or_sites_missing"
+            continue
+        factor = Fraction(str(coefficient))
+        for pool, count in pools.items():
+            sites[pool] = sites.get(pool, Fraction(0)) + count * factor
+        electron_terms.append(factor * config.counts[name].electrons)
+        proton_terms.append(factor * config.counts[name].protons)
+        composition = Formula(state["net_formula"], strict=True).count()
+        species.append(ReactionSpecies(
+            species_ref=name, element_counts={element: float(n) for element, n in composition.items()},
+            charge_e=state["charge"], identity_ref=name, composition_source_ref=state["evidence"][0],
+        ))
+    if issues:
+        return dict(result, status="unresolved", state_issues=issues)
+    electrons = _net_consumption(electron_terms)
+    protons = _net_consumption(proton_terms)
+    carriers = tuple(_carrier(role, amount, config.reference_ref)
+                     for role, amount in (("electron", electrons), ("proton", protons)) if amount)
+    # Scale down the absolute tolerance too, so tiny coefficients cannot evade balance.
+    tolerance = 1e-12 * min(1.0, max(map(abs, terms.values())))
+    checked = evaluate_reaction_bookkeeping(
+        ReactionBookkeepingSpec(method_profile_ref=method, balance_tolerance=tolerance,
+                                state_species=tuple(species), reservoirs=carriers),
+        stoichiometry=terms,
+    )
+    blockers = list(checked.gate.blockers)
+    if any(abs(v) > tolerance for v in sites.values()):
+        blockers.append("reaction_site_imbalance")
+    return dict(result, status="unresolved" if blockers else "balanced", blockers=blockers,
+                electrons_consumed=electrons, protons_consumed=protons,
+                charge_residual_e=checked.charge_residual_e, element_residuals=checked.element_residuals,
+                site_residuals={k: float(v) for k, v in sites.items()})
+
+
+def _path_at_condition(
+    name: str, steps: list[dict[str, Any]], levels: dict[str, float], target: Reservoir,
+) -> dict[str, Any]:
+    # Fixed pH: each step imposes dG(U) + n_e * (U' - U) <= 0.
+    evaluated: list[dict[str, Any]] = []
+    upper: dict[str, float] = {}
+    lower: dict[str, float] = {}
+    uphill: list[str] = []
+    complete = True
+    for step in steps:
+        if step["status"] != "balanced":
+            complete = False
+            evaluated.append(step)
+            continue
+        terms = step["stoichiometry"]
+        delta = math.fsum(n * levels[k] for k, n in terms.items())
+        electrons = step["electrons_consumed"]
+        key = step["step_id"]
+        if not math.isfinite(delta):
+            raise ValueError("che_nonfinite_step")
+        if electrons:
+            bound = target.potential_v - delta / electrons
+            if not math.isfinite(bound):
+                raise ValueError("che_nonfinite_limit")
+            (upper if electrons > 0 else lower)[key] = bound
+        elif delta > 1e-12 * max(map(abs, terms.values())):
+            uphill.append(key)
+        evaluated.append(dict(step, delta_g_ev=delta))
+    lo = max(lower.values(), default=None)
+    hi = min(upper.values(), default=None)
+    impossible = bool(uphill) or (lo is not None and hi is not None and lo > hi + 1e-12)
+    output: dict[str, Any] = dict(path_id=name, steps=evaluated, potential_independent_uphill=uphill,
+                                  limiting_potential_v=None, limiting_steps=[])
+    if not complete:
+        return dict(output, status="unresolved")
+    output["net_delta_g_ev"] = math.fsum(step["delta_g_ev"] for step in evaluated)
+    output["net_stoichiometry"] = {
+        key: value for key in levels
+        if (value := math.fsum(s["stoichiometry"].get(key, 0) for s in evaluated))
+    }
+    if impossible:
+        return dict(output, status="no_feasible_potential")
+    if lo is not None and hi is not None and lo > hi:
+        lo = hi = hi + (lo - hi) / 2  # The same bound to within 1e-12 V.
+    output["potential_interval_v"] = [lo, hi]
+    if bool(upper) != bool(lower):
+        limit = hi if upper else lo
+        assert limit is not None
+        output.update(limiting_potential_v=limit, bound="upper" if upper else "lower",
+                      limiting_steps=[k for k, v in (upper or lower).items()
+                                      if math.isclose(v, limit, abs_tol=1e-12, rel_tol=0)])
+    return dict(output, status="resolved")
 
 
 def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
@@ -113,9 +324,32 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     if len(set(config.conditions)) != len(config.conditions):
         raise ValueError("che_duplicate_condition")
     rows = baseline["rows"]
-    labels = [row["state_id"] for row in rows]
-    if len(labels) != len(config.counts) or set(labels) != set(config.counts):
+    supplied = {row["state_id"] for row in rows}
+    unavailable = dict(baseline.get("unavailable_states", {}))
+    declared = {key for path in config.pathways for step in path.steps for key in step.stoichiometry}
+    # Only named path participants can be missing on one side of the join.
+    unmatched = (supplied | unavailable.keys()) ^ config.counts.keys()
+    if len(supplied) != len(rows) or unmatched - declared:
         raise ValueError("che_counts_must_match_states")
+    unshifted = supplied - config.counts.keys()
+    if unshifted:
+        unavailable.update(dict.fromkeys(unshifted, "che_counts_missing"))
+        rows = [row for row in rows if row["state_id"] not in unshifted]
+        if not rows:
+            raise ValueError("che_counts_must_match_states")
+    labels = [row["state_id"] for row in rows]
+    if len({p.path_id for p in config.pathways}) != len(config.pathways):
+        raise ValueError("che_duplicate_path_id")
+    lookup = dict(zip(labels, rows, strict=True))
+    try:
+        paths = {
+            path.path_id: [
+                _step_evidence(step, lookup, config, unavailable, baseline["method_profile"])
+                for step in path.steps
+            ] for path in config.pathways
+        }
+    except ArithmeticError as exc:
+        raise ValueError("che_nonfinite_step") from exc
     temperature = baseline["temperature_k"]
     reference = config.reference
     series = []
@@ -158,6 +392,14 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 "condition": target.model_dump(), "temperature_k": temperature,
             }
         series.append({"condition": target.model_dump(), "energies_ev": energies, "shifts": shifts})
+        if paths:
+            levels = dict(zip(labels, energies, strict=True))
+            try:
+                series[-1]["pathways"] = [
+                    _path_at_condition(name, steps, levels, target) for name, steps in paths.items()
+                ]
+            except ArithmeticError as exc:
+                raise ValueError("che_nonfinite_step") from exc
         datasets.append(PlotDataset(
             dataset_id=f"che-{index + 1}", points=points, y_unit="eV",
             label=f"{target.potential_v:g} V vs {target.scale}, pH {target.ph:g}",
@@ -179,6 +421,9 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     )
     return {
         "basis": config.basis, "reference": reference.model_dump(), "reference_ref": config.reference_ref,
+        **({"kinetics_evaluated": False, "selectivity_evaluated": False,
+            "pathway_model": "fixed_charge_che.v1"} if paths else {}),
+        **({"unshifted_states": sorted(unshifted)} if unshifted else {}),
         "state_order": labels, "series": series, "unit": "eV", "temperature_k": temperature,
         "document": document.model_dump(mode="json"),
         "figure_identity": document.identity(),

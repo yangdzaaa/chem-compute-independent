@@ -1,6 +1,36 @@
 """Shared checks for assembling and replaying signed free-energy rows."""
 
+from collections.abc import Iterable, Mapping
 from fractions import Fraction
+
+
+def check_energy_context(rows: Iterable[Mapping[str, object]]) -> None:
+    """Do not combine conflicting explicit reference scales or identities for one site pool."""
+    seen: dict[tuple[str, str], object] = {}
+
+    def check(field: str, value: object, pool: str = "") -> None:
+        if (not isinstance(value, str) or not value.strip()
+                or seen.setdefault((field, pool), value) != value):
+            raise ValueError(f"reaction_reference_mismatch:{field}")
+
+    for row in rows:
+        for field in ("energy_reference", "method_version"):
+            if field in row:
+                check(field, row[field])
+        sources = row.get("static_sources")
+        if isinstance(sources, dict) and isinstance(sources.get("adsorbed"), dict):
+            # The other points were compared with this one by check_static_sources.
+            check("energy_reference", sources["adsorbed"].get("energy_reference"))
+            check("static_energy_kind", sources["adsorbed"].get("energy_kind"))
+        sites = row.get("sites")
+        pools = set(sites) if isinstance(sites, dict) else set()
+        site = row.get("site")
+        if isinstance(site, str):
+            pools.add(site.strip())
+        for field in ("support_id", "system_ref"):
+            if field in row:
+                for pool in pools:
+                    check(field, row[field], pool)
 
 
 def _endpoint_bonds(endpoint, name):

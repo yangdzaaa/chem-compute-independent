@@ -1,0 +1,463 @@
+"""CHE paths, explicit evidence ceilings and kinetic handoffs via the source MCP."""
+
+import math
+from copy import deepcopy
+from itertools import count
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from scipy.constants import Boltzmann, elementary_charge
+from test_kinetic_replay_boundaries import FREE, TOOL, example
+from test_kinetic_replay_boundaries import run as run
+from test_periodic_neb_handoff import network, receipt
+from test_reaction_bookkeeping import _evaluate, _spec
+
+
+@pytest.fixture(scope="module")
+def invoke(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("pathways"))
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": root, "CHEM_COMPUTE_EVIDENCE_ROOT": root}
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        ids = count(3)
+
+        def call(name, args):
+            return call_mcp_tool(process, name, args, next(ids))
+
+        assert call("chem_compute_list_servers", {"compact": True})["status"] == "ok"
+        for tool in (FREE, TOOL):
+            schema = call("chem_compute_list_tools", {
+                "server": "compute", "tool": tool, "detail": "full",
+            })["tools"][0]["inputSchema"]
+            assert schema["required"]
+            if tool == FREE:
+                assert "pathways" in schema["properties"]["che_profile"]["properties"]
+        yield call
+
+
+def peroxide():
+    doc = skill_example("chem-electrocatalysis", FREE, case="peroxide-paths")
+    paths = doc["che_profile"]["pathways"]
+    paths.append({"path_id": "concerted", "steps": [
+        {"step_id": "two", "stoichiometry": {"O2+*": -1, "H2O2+*": 1}},
+    ]})
+    return doc
+
+
+@pytest.mark.parametrize(("shift", "limit", "limiting"), [
+    (0, 0.70, ["form", "release"]), (-0.2, 0.50, ["release"]), (0.2, 0.50, ["form"]),
+])
+def test_peroxide_and_reverse(invoke, shift, limit, limiting):
+    doc = peroxide()
+    doc["states"][1]["delta_static_ev"] += shift
+    config = doc["che_profile"]
+    steps = config["pathways"][0]["steps"]
+    config["pathways"].append({"path_id": "back", "steps": [
+        dict(s, stoichiometry={k: -v for k, v in s["stoichiometry"].items()})
+        for s in reversed(steps)
+    ]})
+    offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
+    config["conditions"].append({"scale": "SHE", "potential_v": 0.6 - offset, "ph": 7})
+    result = invoke(FREE, doc)
+    assert result["status"] == "ok" and not result["publication_ready"]
+    assert result["rows"][1]["delta_g_ev"] == pytest.approx(4.22 + shift)
+    profile = result["che_profile"]
+    assert not profile["kinetics_evaluated"] and not profile["selectivity_evaluated"]
+    assert len(profile["series"]) == 3
+    for row in profile["series"]:
+        forward, other, direct, reverse = row["pathways"]
+        expected = limit - (offset if row["condition"]["scale"] == "SHE" else 0)
+        assert forward["limiting_potential_v"] == pytest.approx(expected, abs=1e-10)
+        assert forward["limiting_steps"] == limiting and forward["bound"] == "upper"
+        assert [s["delta_g_ev"] for s in forward["steps"]] == pytest.approx(
+            [-0.1 + shift, -0.1 - shift], abs=1e-10
+        )
+        assert reverse["limiting_potential_v"] == pytest.approx(
+            expected + 2 * abs(shift), abs=1e-10
+        )
+        assert reverse["bound"] == "lower"
+        assert reverse["net_delta_g_ev"] == pytest.approx(0.2)
+        assert forward["net_stoichiometry"] == direct["net_stoichiometry"] == {"O2+*": -1, "H2O2+*": 1}
+        assert direct["net_delta_g_ev"] == pytest.approx(-0.2)
+        assert direct["steps"][0]["electrons_consumed"] == 2
+        assert other["status"] == "unresolved" and other["limiting_potential_v"] is None
+        assert other["steps"][0]["state_issues"] == {"O*+H2O": "missing_state"}
+
+
+def test_cancellation_does_not_create_a_spurious_electrode_response(invoke):
+    doc = peroxide()
+    doc["states"] = [
+        dict(doc["states"][1], state_id=k, delta_static_ev=x, evidence=[k])
+        for k, x in zip("ABC", [1, 1.1, 1.3], strict=True)
+    ]
+    doc["reference_stoichiometry"] = {k: doc["reference_stoichiometry"]["OOH*"] for k in "ABC"}
+    doc["che_profile"].update(
+        counts={k: dict(electrons=1, protons=1) for k in "ABC"},
+        pathways=[dict(path_id="reorder", steps=[
+            dict(step_id="mix", stoichiometry=dict(A=-0.1, B=-0.2, C=0.1 + 0.2)),
+        ])],
+    )
+    result = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"][0]
+    step = result["steps"][0]
+    assert step["electrons_consumed"] == step["protons_consumed"] == 0
+    assert step["delta_g_ev"] == pytest.approx(0.07)
+    assert result["limiting_potential_v"] is None and result["status"] == "no_feasible_potential"
+
+
+def test_small_extent_and_mixed_directions(invoke):
+    doc = peroxide()
+    steps = doc["che_profile"]["pathways"][0]["steps"]
+    doc["che_profile"]["pathways"] = [
+        dict(path_id="cycle", steps=[steps[0], dict(step_id="back", stoichiometry={"OOH*": -1, "O2+*": 1})]),
+        dict(path_id="small", steps=[dict(step_id="form", stoichiometry={"O2+*": -1e-18, "OOH*": 1e-18})]),
+    ]
+    cycle, small = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
+    assert cycle["limiting_potential_v"] is None and cycle["net_stoichiometry"] == {}
+    assert cycle["potential_interval_v"] == pytest.approx([0.7, 0.7])
+    assert small["steps"][0]["electrons_consumed"] == 1e-18
+    assert small["limiting_potential_v"] == pytest.approx(0.7)
+
+
+def test_separate_proton_and_electron_and_chemical_limit(invoke):
+    doc = peroxide()
+    names = ["*", "H*+", "H*"]
+    doc["reference_stoichiometry"] = {
+        "*": {"Pt": -1}, "H*+": {"Pt": -1, "H2": -0.5}, "H*": {"Pt": -1, "H2": -0.5},
+    }
+    for i, state in enumerate(doc["states"]):
+        state.update(state_id=names[i], net_formula="PtH" if i else "Pt", charge=int(i == 1),
+                     delta_static_ev=[0, -0.1, -0.5][i], delta_frequency_ev=0)
+    doc["che_profile"].update(
+        counts={k: {"electrons": int(i == 2), "protons": int(i > 0)} for i, k in enumerate(names)},
+        conditions=[{"scale": "SHE", "potential_v": 0.2, "ph": x} for x in (0, 7)],
+        pathways=[{"path_id": "split", "steps": [
+            {"step_id": "p", "stoichiometry": {"*": -1, "H*+": 1}},
+            {"step_id": "e", "stoichiometry": {"H*+": -1, "H*": 1}},
+        ]}],
+    )
+    acid, neutral = [s["pathways"][0] for s in invoke(FREE, doc)["che_profile"]["series"]]
+    assert [s["delta_g_ev"] for s in acid["steps"]] == pytest.approx([-0.1, -0.2])
+    assert acid["limiting_potential_v"] == pytest.approx(0.4)
+    assert neutral["status"] == "no_feasible_potential" and neutral["limiting_potential_v"] is None
+    assert neutral["potential_independent_uphill"] == ["p"]
+    offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
+    assert [s["delta_g_ev"] for s in neutral["steps"]] == pytest.approx([-0.1 + offset, -0.2])
+
+
+@pytest.mark.parametrize(("key", "value", "reason"), [
+    ("delta_frequency_ev", None, "missing_frequency_correction"),
+    ("converged", False, "source_not_converged"),
+    ("scf_converged", False, "electronic_not_converged"),
+    ("imaginary_modes", 1, "minimum_not_verified"),
+    ("reference_state", "foreign", "che_reference_state_mismatch"),
+    ("unit", "Ha", "free_energy_comparability_or_unit_mismatch"),
+    ("energy_unit", "Ha", "free_energy_comparability_or_unit_mismatch"),
+    ("status", "failed", "periodic_source_not_verified"),
+    ("net_formula", "PtO2", "target_atom_balance_mismatch"),
+    ("dissociated", True, "target_species_changed"),
+])
+def test_candidate_issues_are_local(invoke, key, value, reason):
+    doc = peroxide()
+    middle = doc["states"][1]
+    if value is None:
+        del middle[key]
+    else:
+        middle[key] = value
+    result = invoke(FREE, doc)
+    assert result["status"] == "partial"
+    assert reason in result["unavailable_states"]["OOH*"]
+    assert set(result["state_checks"]) == {"O2+*", "H2O2+*"}
+    target, _, direct = result["che_profile"]["series"][0]["pathways"]
+    assert target["status"] == "unresolved" and "net_delta_g_ev" not in target
+    assert direct["limiting_potential_v"] == pytest.approx(0.7)
+
+
+@pytest.mark.parametrize("kind", ["charge", "site", "element"])
+def test_stoichiometry_not_silently_repaired(invoke, kind):
+    doc = peroxide()
+    if kind == "charge":
+        doc["states"][1]["charge"] = 1
+    elif kind == "site":
+        doc["states"][1]["sites"] = {"N": 1}
+    else:
+        doc["che_profile"]["counts"]["OOH*"].update(electrons=0, protons=0)
+    for step in doc["che_profile"]["pathways"][0]["steps"]:
+        step["stoichiometry"] = {k: n / 2 for k, n in step["stoichiometry"].items()}
+    path, _, direct = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
+    assert path["status"] == "unresolved" and direct["status"] == "resolved"
+    for step in path["steps"]:
+        assert step["blockers"] == [f"reaction_{kind}_imbalance"]
+        assert "delta_g_ev" not in step
+
+
+@pytest.mark.parametrize("field", ["support_id", "energy_reference", "method_version", "system_ref"])
+def test_conflicting_identity_excludes_only_affected_paths(invoke, field):
+    doc = peroxide()
+    for index, row in enumerate(doc["states"]):
+        row[field] = "foreign" if index == 1 else "common"
+    stepwise, _, direct = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
+    assert stepwise["status"] == "unresolved"
+    assert stepwise["steps"][0]["blockers"] == [f"reaction_reference_mismatch:{field}"]
+    assert direct["limiting_potential_v"] == pytest.approx(0.70)
+
+
+def test_missing_states_and_missing_reservoir_counts_are_distinct(invoke):
+    doc = peroxide()
+    doc["che_profile"]["counts"]["O*+H2O"] = dict(electrons=2, protons=2)
+    path, incomplete, _ = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
+    assert path["status"] == "resolved"
+    assert incomplete["steps"][0]["state_issues"] == {"O*+H2O": "missing_state"}
+    for missing in ("state", "counts"):
+        data = deepcopy(doc)
+        if missing == "state":
+            del data["states"][1]
+        else:
+            del data["che_profile"]["counts"]["OOH*"]
+        response = invoke(FREE, data)
+        profile = response["che_profile"]
+        assert profile["state_order"] == ["O2+*", "H2O2+*"]
+        path, _, direct = profile["series"][0]["pathways"]
+        reason = "missing_state" if missing == "state" else "che_counts_missing"
+        assert path["steps"][0]["state_issues"] == {"OOH*": reason}
+        assert direct["limiting_potential_v"] == pytest.approx(0.7)
+        if missing == "counts":
+            assert response["rows"][1]["delta_g_ev"] == pytest.approx(4.22)
+            assert profile["unshifted_states"] == ["OOH*"]
+    doc["che_profile"]["counts"]["typo"] = dict(electrons=0, protons=0)
+    assert "che_counts_must_match_states" in invoke(FREE, doc)["blockers"]
+
+
+def test_extreme_json_coefficient():
+    import numpy as np
+
+    with pytest.raises(ValueError, match="finite"):
+        _evaluate(_spec(), {"water": 1 << 1500, "oxygen": -1, "hydrogen": -2})
+    coefficients = {"water": np.float64(2), "oxygen": -1, "hydrogen": -2}
+    assert _evaluate(_spec(), coefficients).gate.status == "pass"
+
+
+def test_reference_and_convergence_checked_at_both_boundaries(invoke):
+    doc = skill_example("chem-electrocatalysis", FREE, case="adsorption-backfill")
+    original = invoke(FREE, doc)
+
+    def review(row):
+        return invoke(TOOL, {"task": {"task_family": "periodic_review", "gate_status": "PASS",
+                                     "task_id": "ads", "handoff": row}})
+
+    assert review(original)["status"] == "ok"
+    for key in ("adsorbed", "support", "references"):
+        request, replay = deepcopy(doc), deepcopy(original)
+        for row in (request["states"][0], replay["rows"][0]):
+            source = row["static_sources"][key]
+            if key == "references":
+                source = source["H2"]
+            source["scf_converged"] = False
+        assert invoke(FREE, request)["status"] == "blocked"
+        assert review(replay)["status"] == "BLOCK"
+    doc["states"][0]["delta_static_ev"] += 0.01
+    assert "periodic_static_component_mismatch" in invoke(FREE, doc)["blockers"]
+
+
+def test_final_state_evidence_controls_mechanism_review(invoke):
+    name = "reaction_profile_missing_nodes"
+    doc = skill_example("chem-reaction-kinetics", name, case="path-evidence")
+    assert invoke("chem_compute_list_tools", {
+        "server": doc["server"], "tool": name, "detail": "full",
+    })["tools"][0]["inputSchema"]["properties"]["hypotheses"]
+    nodes = doc["arguments"]["nodes"]
+    call = "chem_compute_call_tool"
+    assert invoke(call, doc)["result"]["missing"] == ["C"]
+    nodes.append(dict(label="C"))
+    assert invoke(call, doc)["result"]["status"] == "REVIEW"
+    nodes[-1].update(verified=True, evidence_ref="C.log")
+    product = next(n for n in nodes if n["label"] == "P")
+    for flag in ({"missing_output": True}, {"output_present": False}, {"connectivity_verified": False},
+                 {"excluded_from_target": True}, {"scf_converged": False}):
+        product["parsed"] = flag
+        result = invoke(call, doc)["result"]
+        assert result["status"] == "BLOCK" and result["excluded_nodes"] == ["P"]
+        assert result["mechanism_evidence"] == "insufficient_evidence"
+    del product["parsed"]
+    product["dissociated"] = True  # The intended product can be a dissociated state.
+    product["identity_valid"] = True
+    ready = invoke(call, doc)["result"]
+    assert ready["status"] == "PASS" and ready["mechanism"] == "not_evaluated"
+
+
+def test_thermal_table_rejects_conflicting_metadata(invoke):
+    name = "reaction_profile_energy_table"
+    args = skill_example("chem-reaction-kinetics", name, case="matched-thermal-table")
+    assert invoke("chem_compute_list_tools", {
+        "server": args["server"], "tool": name, "detail": "full",
+    })["tools"][0]["inputSchema"]["properties"]["nodes"]
+    call = "chem_compute_call_tool"
+    for change in ({"reference_state": "1M"}, {"energy_unit": "eV"}, {"status": "failed"},
+                   {"blockers": ["missing"]}, {"parsed": {"reference_state": "1M"}},
+                   {"parsed": {"verified": False}}, {"parsed": {"scientific_gate_status": "BLOCK"}},
+                   {"scf_converged": False}, {"parsed": {"normal_termination": False}}):
+        bad = deepcopy(args)
+        bad["arguments"]["nodes"][1].update(change)
+        result = invoke(call, bad)["result"]
+        assert result["status"] == "BLOCK" and not result["table"]
+    good = invoke(call, args)["result"]
+    assert good["table"][1]["relative_kj_mol"] == pytest.approx(26.2549962)
+
+
+def test_neb_frequency_failure_and_direction(invoke):
+    report = receipt()
+    for key, state in report["harmonic_barriers"]["states"].items():
+        state["modes"] = [dict(index=1, imaginary=False, cm1=161.31, energy_ev=0.02)]
+        if key == "transition":
+            state["modes"].append(dict(index=2, imaginary=True, cm1=80.65, energy_ev=0.01))
+            state["excluded_imaginary_mode_indices"] = [2]
+
+    def run(doc):
+        return invoke(TOOL, {"task": {"task_family": "microkinetics", "gate_status": "PASS",
+                                     "task_id": "migrate", "handoff": doc}})
+
+    def review(doc):
+        return invoke(TOOL, {"task": {"task_family": "periodic_review", "gate_status": "PASS",
+                                     "task_id": "path", "handoff": {
+                                         "system_ref": "H-site", "neb_qualification": doc,
+                                     }}})
+
+    assert review(report)["status"] == "ok"
+    for change in ("failed", "blocked", "zero", "barrier", "source", "harmonic"):
+        broken = deepcopy(report)
+        harmonic = broken["harmonic_barriers"]
+        ts = harmonic["states"]["transition"]
+        if change == "zero":
+            ts["modes"][1]["cm1"] = 0
+        elif change == "barrier":
+            harmonic["reverse"]["harmonic_free_energy_barrier_ev"] += 0.04
+        elif change == "blocked":
+            ts["blockers"] = ["unresolved"]
+        else:
+            {"source": broken, "harmonic": harmonic, "failed": ts}[change]["scf_converged"] = False
+        assert review(broken)["status"] == "BLOCK"
+        assert run(network(broken))["status"] == "BLOCK"
+    for reverse in (False, True):
+        doc = network(report)
+        step = doc["steps"][-1]
+        if reverse:
+            step["neb"]["direction"] = "reverse"
+            step["reactants"], step["products"] = step["products"], step["reactants"]
+        rate = run(doc)["required_followups"][0]["rates"][-1]
+        assert rate["forward_barrier_ev"] == pytest.approx(0.63 if reverse else 0.83)
+        assert rate["reverse_barrier_ev"] == pytest.approx(0.83 if reverse else 0.63)
+
+
+def test_closed_network_does_not_drop_failed_source_flags(invoke):
+    skill = "chem-reaction-kinetics"
+    doc = skill_example(skill, TOOL, case="fast-isomerization")
+    result = invoke(FREE, skill_example(skill, FREE, case="fast-isomerization-free-energies"))
+    doc["task"]["handoff"]["free_energy"] = result
+    for row in result["rows"]:
+        row["support_id"] = "Pt-111"
+    for change in ({"energy_unit": "kJ/mol"}, {"scf_converged": False}, {"converged": False},
+                   {"blockers": ["unresolved"]}, {"static_sources": {}}, {"support_id": "Pt-100"}):
+        broken = deepcopy(doc)
+        ts = broken["task"]["handoff"]["free_energy"]["rows"][-1]
+        assert ts["state_id"] == "TS"
+        ts.update(change)
+        blocked = invoke(TOOL, broken)
+        assert blocked["status"] == "BLOCK" and not blocked["required_followups"]
+    valid = invoke(TOOL, doc)["required_followups"][0]
+    rate = valid["rates"][0]
+    assert rate["forward_barrier_ev"] - rate["reverse_barrier_ev"] == pytest.approx(0.02)
+    assert sum(valid["coverage"].values()) == pytest.approx(1.0)
+    ratio = math.exp(0.02 * elementary_charge / (300 * Boltzmann))
+    assert valid["coverage"]["B"] == pytest.approx(1 / (1 + ratio))
+
+
+def test_cantera_dissociation_from_balanced_thermodynamics(invoke, run):
+    pytest.importorskip("cantera")
+    assert "network" in run({"cantera_schema": "mapped"})["properties"]
+    doc = peroxide()
+    refs = {"H2_g": {"H2": -1}, "s": {"Pt": -1}, "H_s": {"Pt": -1, "H2": -0.5}}
+    doc.update(temperature_k=300, reference_stoichiometry=refs)
+    for row, key, formula in zip(doc["states"], refs, ["H2", "Pt", "PtH"], strict=True):
+        row.update(state_id=key, net_formula=formula, sites={} if key == "H2_g" else {"M": 1},
+                   reference_state="1 bar", temperature_k=300, delta_frequency_ev=0,
+                   delta_static_ev=-0.015 if key == "H_s" else 0)
+    doc["che_profile"].update(
+        reference_ref="1 bar", counts={k: dict(electrons=0, protons=0) for k in refs},
+        pathways=[dict(path_id="dissociation", steps=[
+            dict(step_id="split", stoichiometry={"s": -2, "H2_g": -1, "H_s": 2}),
+        ])],
+    )
+    result = invoke(FREE, doc)
+    path = result["che_profile"]["series"][0]["pathways"][0]
+    assert path["status"] == "resolved" and path["limiting_potential_v"] is None
+    step = path["steps"][0]
+    assert step["delta_g_ev"] == pytest.approx(-0.03)
+    # Remove the Pt site marker, already represented by M in the kinetic model.
+    pressure = 10**-0.2
+    species = {}
+    context = dict(unit="eV", temperature_k=300, reference_state="1 bar", method_profile=doc["method_profile"])
+    for row in result["rows"]:
+        species[row["state_id"]] = dict(
+            context, formula=row["net_formula"].removeprefix("Pt"), sites=row["sites"],
+            charge=row["charge"], g_ev=row["delta_g_ev"], evidence=row["evidence"][0],
+        )
+    species["H2_g"].update(pressure_bar=pressure, standard_pressure_bar=1)
+    terms = step["stoichiometry"]
+    saddle = dict(context, ts=step["step_id"], imaginary_modes=1, forward_barrier_ev=0.76,
+                  reactants={k: int(-v) for k, v in terms.items() if v < 0},
+                  products={k: int(v) for k, v in terms.items() if v > 0},
+                  connectivity_evidence="independent synthetic H-H saddle")
+    net = dict(model="open", pools={"M": 1}, initial={"s": 1, "H_s": 0}, species=species,
+               steps=[saddle], time_s=50, sample_times_s=[0, 45, 50], residual_tolerance_s_inv=1e-8)
+    native = run({"cantera_mapped": dict(
+        network=net, site_density_mol_cm2=2e-9, site_density_ref="synthetic", source="H2 dissociation",
+    )})
+    internal = run(net)
+    assert internal["rates"][0]["reverse_barrier_ev"] == pytest.approx(0.79)
+    assert native["steady"]["status"] == "within_endpoint_tolerance"
+    assert internal["steady_window"] == "within_tolerance"
+    ratio = math.sqrt(pressure) * math.exp(0.015 * elementary_charge / (300 * Boltzmann))
+    for state in (native["endpoint"], internal):
+        assert state["coverage"]["H_s"] == pytest.approx(ratio / (1 + ratio), abs=1e-9)
+        assert sum(state["coverage"].values()) == pytest.approx(1, abs=1e-10)
+
+
+def test_catmap_disputed_reference_never_implies_full_selectivity(run):
+    assert "comparison" in run({"catmap_schema": "readback"})["properties"]
+    args = example("catmap-data-export")
+    net = example("cantera-pathway")["cantera_mapped"]["network"]
+    for gas in ("A", "B"):
+        net["species"][gas].update(standard_pressure_bar=1, pressure_bar=1)
+    net.update(sample_times_s=[0, 45, 50])
+    args["catmap_export"].update(
+        species_names=list(net["species"]), coverage_species=["X"], temperature_k=300,
+        pressure_bar=2, gas_partial_pressures_bar={"A": 1, "B": 1},
+        descriptor_values=[[-0.2], [0.3]], selectivity_products=["B"],
+        steps=[dict(id=s["ts"], reactants=s["reactants"], products=s["products"],
+                    forward_barrier_ev=s["forward_barrier_ev"], reverse_barrier_ev=s["forward_barrier_ev"],
+                    evidence="analytic") for s in net["steps"]],
+    )
+    export = run(args)
+    receipt = {k: export[k] for k in ("payload", "payload_sha256")}
+    receipt["comparison"] = dict(network=net, flux_tolerance_per_site_s=1e-7)
+    for theta, product, reason in (
+        (0.12, 0.1, "comparison_unresolved"), (0.5, 0.1, "comparison_unresolved"),
+        (0.5, 1e-12, "unresolved_denominator"),
+    ):
+        point = dict(descriptor=[-0.2], coverage={"X": theta}, net_gas_flux_per_site_s={"A": -product, "B": product})
+        receipt["result"] = dict(source_version="fixture", source_sha256="1" * 64, points=[point])
+        result = run({"catmap_readback": receipt})
+        flow = result["readback"]["non_equilibrium"]
+        assert result["result"]["points"] == [point]
+        assert flow["status"] == "net_flux_unresolved"
+        assert flow["selectivity"][0]["status"] == reason
+        assert flow["selectivity"][0]["values"] is None
+        if reason == "comparison_unresolved":
+            assert flow["excluded_descriptor"] == [-0.2]
+        else:
+            assert result["comparison"]["flow_status"] == "within_tolerance"
+            assert result["comparison"]["flux_discrepancy_floor_per_site_s"]["B"] >= product
+    receipt["result"]["points"].append(dict(
+        descriptor=[0.3], coverage={"X": 0.4}, net_gas_flux_per_site_s={"A": -0.1, "B": 0.1},
+    ))
+    rows = run({"catmap_readback": receipt})["readback"]["non_equilibrium"]["selectivity"]
+    assert rows[0]["values"] is None and rows[1]["values"] == {"B": 1.0}

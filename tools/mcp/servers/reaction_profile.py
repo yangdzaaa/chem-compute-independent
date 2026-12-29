@@ -124,7 +124,8 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
         "nodes": {
             "type": "array", "items": {"type": "object"},
             "description": "Use unique labels. For G or H tables supply explicit energy_hartree "
-            "and a common positive temperature_k. Never infer thermal values from SCF.",
+            "and a common positive temperature_k. Declared energy units must be Hartree and "
+            "reference_state must be shared. Never infer thermal values from SCF.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},
     }
@@ -393,12 +394,26 @@ def _isotope_case_evidence(run):
     return (graphs, models), masses
 
 
+def _sources(node):
+    parsed = node.get("parsed")
+    return (node, parsed) if isinstance(parsed, dict) else (node,)
+
+
 def _excluded(node):
-    return (
-        node.get("verified", True) is not True
-        or node.get("identity_valid", True) is not True
-        or str(node.get("scientific_gate_status", "")).strip().upper()
-        in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED"}
+    return any(
+        source.get("blockers")
+        or source.get("missing_output")
+        or source.get("excluded_from_target")
+        or any(source.get(key, True) is not True for key in (
+            "converged", "scf_converged", "electronic_converged", "optimization_converged",
+            "normal_termination", "verified", "identity_valid", "output_present", "connectivity_verified",
+        ))
+        or any(
+            str(source.get(key, "")).strip().upper()
+            in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED", "NOT_CONVERGED", "UNCONVERGED"}
+            for key in ("status", "scientific_gate_status", "gate_status", "scf_status")
+        )
+        for source in _sources(node)
     )
 
 
@@ -418,7 +433,7 @@ def _reference_matches(key, expected, actual):
     elif key == "temperature_k":
         if not _finite_number(expected) or not _finite_number(actual) or expected <= 0:
             return False
-    elif key in {"method", "energy_kind", "geometry_hash"}:
+    elif key in {"method", "energy_kind", "geometry_hash", "reference_state"}:
         if not isinstance(expected, str) or not expected.strip():
             return False
     return expected is not None and expected != "" and expected == actual
@@ -447,6 +462,22 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     ]
     if raw and _thermal_node(raw[0]) and "temperature_k" not in raw[0]:
         mixed.append("temperature_k")
+    references = [
+        [source["reference_state"] for source in _sources(node) if "reference_state" in source]
+        for node in raw
+    ]
+    if any(references) and (not all(references) or not all(
+        _reference_matches("reference_state", references[0][0], ref)
+        for group in references for ref in group
+    )):
+        mixed.append("reference_state")
+    if any(
+        str(source.get(key, "hartree")).strip().lower() not in {"hartree", "eh", "ha"}
+        for node in raw
+        for source in _sources(node)
+        for key in ("unit", "energy_unit")
+    ):
+        mixed.append("energy_unit")
     if mixed:
         return boundary(
             {"blockers": ["incomparable_reference_data"], "fields": mixed, "table": []},

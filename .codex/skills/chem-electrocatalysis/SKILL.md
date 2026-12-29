@@ -92,7 +92,47 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 }
 ```
 
-每个候选单独调用，读取本例 ΔE = −0.05 eV、ΔG = −0.01 eV 和 `state_checks`。先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
+每个候选单独调用，读取本例 ΔE = −0.05 eV、ΔG = −0.01 eV 和 `state_checks`。有 `static_sources` 时，入口和回放都要复算吸附态减裸表面加有符号参考项。任一来源明确标注 `scf_converged=false`、能量单位冲突或总和不符时，回到该构型的原始电子能及其日志重新核对。
+
+先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
+
+## 按反应计量求分步自由能和限制电位
+
+先查 `chem_compute_project_free_energy` 的完整 schema。选用 `che_profile.pathways` 时，`states` 各行采用同一温度、方法和参考态，`reference_state` 与 `reference_ref` 一致。写明 `net_formula`、整数 `charge`、占用的位点池 `sites`（体相为 `{}`）、收敛记录 `converged`、极小值虚频数 `imaginary_modes` 和可追溯证据。三项有符号能量均用 eV，零修正必须有依据。每步 `stoichiometry` 中反应物为负，产物为正，可用分数系数。各态的 `counts` 从共同原点累计，程序按计量求差得到本步净消耗的 H⁺ 与电子，负数表示释放。请勿在能量中重复加入目标电位和 pH 的位移。
+
+若提供 `method_version`、`energy_reference`，各态需使用一致的非空字符串。共用位点池的 `support_id`、`system_ref` 也要一致。出现 `reaction_reference_mismatch` 时从同一方法和体系取得可比数据。缺少标识不能证明体系相同。
+
+下面是两电子还原的合成对照。以 Pt 代表同一裸位点，O₂、OOH*、H₂O₂ 均计入该位点，4.92 和 3.52 eV 为本例给定的端点。缺少 O* 与水的组合态，解离分支应保持未决。
+
+```json mcp=chem_compute_project_free_energy case=peroxide-paths
+{
+  "method_profile":"synthetic-CHE", "temperature_k":298.15,
+  "reference_stoichiometry":{"O2+*":{"Pt":-1,"H2O":-2,"H2":2},"OOH*":{"Pt":-1,"H2O":-2,"H2":1.5},"H2O2+*":{"Pt":-1,"H2O":-2,"H2":1}},
+  "states":[
+    {"state_id":"O2+*","method_profile":"synthetic-CHE","temperature_k":298.15,"unit":"eV","reference_state":"water-H2","net_formula":"PtO2","sites":{"M":1},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":4.92,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["fixture-0"]},
+    {"state_id":"OOH*","method_profile":"synthetic-CHE","temperature_k":298.15,"unit":"eV","reference_state":"water-H2","net_formula":"PtO2H","sites":{"M":1},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":4.12,"delta_frequency_ev":0.1,"delta_reference_ev":0,"evidence":["fixture-1"]},
+    {"state_id":"H2O2+*","method_profile":"synthetic-CHE","temperature_k":298.15,"unit":"eV","reference_state":"water-H2","net_formula":"PtO2H2","sites":{"M":1},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":3.52,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["fixture-2"]}
+  ],
+  "che_profile":{
+    "basis":"cumulative_from_common_reference", "reference_ref":"water-H2",
+    "reference":{"scale":"RHE","potential_v":0,"ph":0},
+    "conditions":[{"scale":"RHE","potential_v":0.6,"ph":0},{"scale":"RHE","potential_v":0.6,"ph":7}],
+    "counts":{"O2+*":{"electrons":0,"protons":0},"OOH*":{"electrons":1,"protons":1},"H2O2+*":{"electrons":2,"protons":2}},
+    "pathways":[
+      {"path_id":"peroxide","steps":[{"step_id":"form","stoichiometry":{"O2+*":-1,"OOH*":1}},{"step_id":"release","stoichiometry":{"OOH*":-1,"H2O2+*":1}}]},
+      {"path_id":"cleavage","steps":[{"step_id":"split","stoichiometry":{"OOH*":-1,"O*+H2O":1}}]}
+    ]
+  }
+}
+```
+
+逐个读取 `che_profile.series[].pathways`。在 0.60 V vs RHE，pH 0 与 7 下两步均为 −0.10 eV，限制电位上界为 0.70 V，两个步骤并列。把 OOH* 的静态项分别改为 4.32、3.92 eV，保持振动项 +0.10 eV，较差步骤分别为形成、释放，均为 +0.10 eV，上界降至 0.50 V。该 0.20 eV 扰动只用于敏感性检查。
+
+依据[电催化判断 EC06](references/decisions.md)，在固定 pH 下求各步 ΔG(U) + nₑ(U′−U) ≤ 0 的交集。消耗电子给上界，释放电子给下界，混合方向读 `potential_interval_v`，空端点表示该侧不受限。纯化学上坡步可能使交集为空。模型 `fixed_charge_che.v1` 采用 10⁻¹² V 判别数值并列，按最大计量系数缩放 10⁻¹² eV 作为化学步数值容差。对电子和质子分别求和，正负项抵消后的余量若不超过双精度机器精度乘以各项绝对值之和，按零处理。另行评估能量不确定性。
+
+缺振动修正或未收敛时，`partial` 的 `unavailable_states` 说明哪些行被排除。全部不可用时返回 `blocked`。即使能量表为 `ok`，也要逐路径核对 `status`。缺态或不守恒时返回 `unresolved`，根据 `state_issues` 或 `blockers` 补齐同一构型和参考态的资料。热力学上不存在可行电位时返回 `no_feasible_potential`。只使用已闭合的分支，不能用未决分支推断竞争选择性。每步自由能不提供活化能，进入动力学前按[反应动力学 Skill](../chem-reaction-kinetics/SKILL.md)另核对过渡态、方向与速率来源。
+
+有已声明路径时，缺能量行的物种标为 `missing_state`。已知能量但缺累计计数的物种标为 `che_counts_missing`，保留基准态能量，列入 `unshifted_states`。按 `state_order` 读取各条件下的能量，不能按原始行号猜测。无关的计数标签仍须纠正。
 
 ## 分步质子和电子转移
 

@@ -180,9 +180,13 @@ def catmap_readback(data):
     canonical = catmap_export(checked.model_dump(mode="json"))
     if canonical["payload"] != root or canonical["payload_sha256"] != receipt.payload_sha256:
         raise ValueError("catmap_readback_payload_digest_mismatch")
+    if receipt.comparison is not None:
+        canonical["comparison"] = dict(status="reference_descriptor_result_missing")
     if receipt.result is not None:
         expected = {tuple(row) for row in checked.descriptor_values}
         seen = set()
+        unresolved_reference = None
+        reference_floor = {}
         for row in receipt.result.points:
             descriptor = tuple(row.descriptor)
             if descriptor not in expected or descriptor in seen:
@@ -197,6 +201,15 @@ def catmap_readback(data):
                 or row.net_gas_flux_per_site_s.keys() != checked.gas_partial_pressures_bar.keys()
             ):
                 raise ValueError("catmap_result_requires_fluxes_for_declared_gas_species")
+            if receipt.comparison is not None and row.descriptor == checked.barrier_reference_descriptor:
+                try:
+                    compared = _compare_reference(checked, row, receipt.comparison)
+                except (ValueError, ArithmeticError) as exc:
+                    compared = dict(status="comparison_failed", reason=str(exc))
+                canonical["comparison"] = compared
+                reference_floor = compared.get("flux_discrepancy_floor_per_site_s", {})
+                if row.net_gas_flux_per_site_s is not None and compared.get("flow_status") != "within_tolerance":
+                    unresolved_reference = row.descriptor
         canonical["result"] = receipt.result.model_dump(mode="json", exclude_none=True)
         canonical["readback"].update(
             status="external_coverage_replayed",
@@ -205,11 +218,14 @@ def catmap_readback(data):
             evaluated_points=len(seen),
             missing_points=len(expected - seen),
         )
+        # Retain the original observations in result. A contradicted reference
+        # cannot establish net production or selectivity for that descriptor.
         fluxes = [
             value
             for row in receipt.result.points
-            if row.net_gas_flux_per_site_s is not None
-            for value in row.net_gas_flux_per_site_s.values()
+            if row.net_gas_flux_per_site_s is not None and row.descriptor != unresolved_reference
+            for name, value in row.net_gas_flux_per_site_s.items()
+            if row.descriptor != checked.barrier_reference_descriptor or abs(value) > reference_floor.get(name, 0)
         ]
         selectivity = []
         if checked.selectivity_products:
@@ -219,16 +235,24 @@ def catmap_readback(data):
                     status = "missing_flux"
                     denominator = None
                     values = None
+                elif row.descriptor == unresolved_reference:
+                    status = "comparison_unresolved"
+                    denominator = None
+                    values = None
                 else:
                     product_flux = {
                         name: flux[name] for name in checked.selectivity_products
                     }
                     denominator = math.fsum(product_flux.values())
+                    floor = (
+                        math.fsum(reference_floor.get(name, 0) for name in product_flux)
+                        if row.descriptor == checked.barrier_reference_descriptor else 0
+                    )
                     status = (
                         "negative_net_product"
                         if any(value < 0 for value in product_flux.values())
                         else "unresolved_denominator"
-                        if denominator <= 1e-14
+                        if denominator <= max(1e-14, floor)
                         else "resolved"
                     )
                     values = (
@@ -253,26 +277,8 @@ def catmap_readback(data):
             "flux_unit": "per_reference_site_s",
             "selectivity": selectivity if checked.selectivity_products else None,
         }
-    if receipt.comparison is not None:
-        point = (
-            next(
-                (
-                    row
-                    for row in receipt.result.points
-                    if row.descriptor == checked.barrier_reference_descriptor
-                ),
-                None,
-            )
-            if receipt.result is not None
-            else None
-        )
-        if point is None:
-            canonical["comparison"] = dict(status="reference_descriptor_result_missing")
-        else:
-            try:
-                canonical["comparison"] = _compare_reference(checked, point, receipt.comparison)
-            except (ValueError, ArithmeticError) as exc:
-                canonical["comparison"] = dict(status="comparison_failed", reason=str(exc))
+        if unresolved_reference is not None:
+            canonical["readback"]["non_equilibrium"]["excluded_descriptor"] = unresolved_reference
     return dict(
         canonical,
         type="catmap_data_readback",
@@ -362,6 +368,7 @@ def _compare_reference(export, point, comparison):
     # while leaving both surface residuals below tolerance. Check the signed
     # gas flux at the supplied state as well as at the integrated endpoint.
     flux_delta = state_delta = None
+    discrepancy = {}
     flow_status = "not_supplied"
     if point.net_gas_flux_per_site_s is not None:
         flux_delta = {}
@@ -371,10 +378,11 @@ def _compare_reference(export, point, comparison):
             value = point.net_gas_flux_per_site_s[name]
             flux_delta[name] = value - solved["reservoir_production_per_site_s"][name]
             state_delta[name] = value - flux
-            if max(
+            discrepancy[name] = max(
                 abs(flux_delta[name]), abs(state_delta[name]), floor,
                 solved["flux_resolution_per_site_s"][name],
-            ) > comparison.flux_tolerance_per_site_s:
+            )
+            if discrepancy[name] > comparison.flux_tolerance_per_site_s:
                 flow_status = "unresolved_or_disagrees"
     return dict(
         status="compared",
@@ -384,6 +392,7 @@ def _compare_reference(export, point, comparison):
         net_gas_flux_external_minus_internal_per_site_s=flux_delta,
         net_gas_flux_external_minus_at_supplied_coverage_per_site_s=state_delta,
         flow_status=flow_status,
+        flux_discrepancy_floor_per_site_s=discrepancy,
         flux_tolerance_per_site_s=comparison.flux_tolerance_per_site_s,
         internal_residual_s_inv=solved["residual_s_inv"],
         external_residual_s_inv=external_residual,

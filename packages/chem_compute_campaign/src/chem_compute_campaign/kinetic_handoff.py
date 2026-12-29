@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.linalg import expm
 
-from .free_energy_checks import check_elements, check_trajectory
+from .free_energy_checks import check_elements, check_energy_context, check_trajectory
 
 Name = Annotated[str, Field(min_length=1)]
 
@@ -348,6 +348,19 @@ def kinetic_transient(data):
         return cantera_surface_transient(data["cantera_surface"])
     network = Network.model_validate(data)
     states, reference = _checked_states(network)
+    # Energy and State intentionally retain only fields used by the solver.
+    # Check the original receipt too, before extra metadata disappears.
+    from .periodic_handoff import check_energy_flags, check_static_sources
+
+    raw = data["free_energy"]
+    if isinstance(raw, dict):
+        check_energy_flags(raw)
+        for row in raw["rows"]:
+            if isinstance(row, dict):
+                check_energy_flags(row)
+                if "static_sources" in row:
+                    check_static_sources(row)
+        check_energy_context(row for row in raw["rows"] if isinstance(row, dict))
     energy = network.free_energy
     thermal = Boltzmann * energy.temperature_k
     index = {name: i for i, name in enumerate(network.initial)}

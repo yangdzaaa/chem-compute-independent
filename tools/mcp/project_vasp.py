@@ -1793,29 +1793,61 @@ class _ProjectVaspActions:
 
     def free_energy(self, arguments):
         from chem_compute_campaign.free_energy_checks import check_elements, check_trajectory
+        from chem_compute_campaign.free_energy_profile import state_issue
+        from chem_compute_campaign.periodic_handoff import check_static_sources
         from chem_compute_vasp.calculation_analysis import free_energy_components
 
-        result = free_energy_components(
-            arguments["states"],
-            arguments["reference_stoichiometry"],
-            method_profile=arguments["method_profile"],
-            temperature_k=arguments["temperature_k"],
-        )
+        pathways = bool(arguments.get("che_profile", {}).get("pathways"))
+        unavailable = {}
         checks = {}
+        rows = []
+        result = None
+        seen = set()
         for state in arguments["states"]:
-            name = state["state_id"]
+            name = state.get("state_id")
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                raise ValueError("free_energy_comparability_or_unit_mismatch")
+            seen.add(name)
+            issue = state_issue(
+                state, pathway_reference=arguments["che_profile"]["reference_ref"] if pathways else None
+            )
+            if issue:
+                if not pathways:
+                    raise ValueError(f"{issue}:{name}")
+                unavailable[name] = issue
+                continue
             health = state.get("trajectory")
-            if state.get("excluded_from_target") or state.get("dissociated"):
-                raise ValueError(f"target_species_changed:{name}")
-            if health is not None:
-                check_trajectory(health, name)
             formula = state.get("net_formula")
-            if formula is not None:
-                check_elements(name, formula, state.get("reference_formulas", {}),
-                               arguments["reference_stoichiometry"][name])
+            try:
+                components = free_energy_components(
+                    [state], arguments["reference_stoichiometry"],
+                    method_profile=arguments["method_profile"],
+                    temperature_k=arguments["temperature_k"],
+                )
+                row = components["rows"][0]
+                if "static_sources" in row:
+                    check_static_sources(row)
+                if health is not None:
+                    check_trajectory(health, name)
+                if formula is not None:
+                    check_elements(name, formula, state.get("reference_formulas", {}),
+                                   arguments["reference_stoichiometry"][name])
+            except (ArithmeticError, ValueError) as exc:
+                if not pathways:
+                    raise ValueError(str(exc)) from exc
+                unavailable[name] = str(exc)
+                continue
+            result = components
+            rows.append(row)
             checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
                             "element_balance": "balanced" if formula else "not_evaluated"}
+        if result is None:
+            return {"status": "blocked", "unavailable_states": unavailable,
+                    "blockers": ["no_usable_free_energy_states"]}
+        result["rows"] = rows
         result["state_checks"] = checks
+        if unavailable:
+            result.update(status="partial", unavailable_states=unavailable)
         if "site_comparison" in arguments:
             from chem_compute_campaign.free_energy_profile import site_comparison
 

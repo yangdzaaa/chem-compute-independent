@@ -37,6 +37,9 @@ stays unknown. Check method, basis, charge, multiplicity and stationary point in
 Here C is both a required node and a control. Missing C gives `BLOCK`. Appending only
 `{"label":"C"}` gives `REVIEW`. Complete it with
 `"verified":true,"evidence_ref":"C.log"` to obtain `PASS` and `mechanism=not_evaluated`.
+Check the final structure against the intended product, including dissociated products where
+appropriate. Missing output, a failed connectivity check or an explicit `excluded_from_target`
+flag on the node or its parsed record keeps that product out of the verified inventory.
 Supply typed `reference_requirements` for quantitative comparisons, including integer charge,
 positive integer multiplicity and temperature in K for G or H. Supply each thermal value as
 `energy_hartree` with the same `temperature_k` and `energy_kind` on all nodes. Keep the
@@ -62,6 +65,25 @@ When replaying `molecular.reaction.v1`, recover the original conformer inventory
 observed pressure and temperature, integer charge/spin and both IRC endpoints. Regenerate a failed
 report from the source logs. For a unimolecular step compare each rate in s⁻¹ with
 `(kBT/h) exp(−1000 ΔG‡/(RT))` for ΔG‡ in kJ/mol before adding isotope or tunnelling corrections.
+
+Use a common energy kind, method and reference state for each molecular energy table.
+Supply thermal values in Hartree at the same positive temperature. An explicit failed
+SCF or optimization invalidates that node even if a finite energy was printed.
+Resolve a unit or reference conflict from the original calculation before retrying.
+
+```json mcp=reaction_profile_energy_table case=matched-thermal-table
+{"server":"reaction-profile","tool":"reaction_profile_energy_table","arguments":{
+ "required_labels":["A","B"],"nodes":[
+  {"label":"A","energy_kind":"G","temperature_k":300,"energy_unit":"hartree","energy_hartree":-2.0,"method":"fixture","reference_state":"1bar","scf_converged":true},
+  {"label":"B","energy_kind":"G","temperature_k":300,"energy_unit":"hartree","energy_hartree":-1.99,"method":"fixture","reference_state":"1bar","scf_converged":true}
+ ]}}
+```
+
+Expect about 26.255 kJ/mol for B relative to A. This difference gives no activation barrier.
+For electrode reactions, use [the CHE pathway example](../chem-electrocatalysis/SKILL.md)
+to resolve each signed step and its potential limits. Supply an independent barrier in the same
+reference state before constructing a kinetic step. Check the reverse barrier against the signed
+reaction energy. Keep missing channels separate from zero measured production.
 
 ## Inspect the cost of a kinetic input
 
@@ -1162,6 +1184,8 @@ For a kinetic NEB handoff, keep the producer's qualification ID, image order and
 
 Pass the versioned electronic report unchanged. On `neb_qualification_identity_mismatch`, retrieve the original qualification from the same source snapshot. Requalify changed data at the producer. If supplied, reaction coordinates start at zero and increase strictly in image order. Read `rates[].neb_evidence.energy_convention` for `toten` or `sigma_to_zero`. Leave the convention unknown when a compact historical report omits it.
 
+Both `periodic_review` and the kinetic consumer recheck a supplied thermal profile. An explicit SCF failure, a zero wavenumber in a numeric saddle spectrum, or a reverse barrier inconsistent with the final minimum invalidates that profile. Recover spectra and thermal terms for the same images and temperature. A compact observation without spectra cannot establish the magnitude of the imaginary mode.
+
 For cost attribution, replay `allocation-observations` in the [orchestration workflows](../chem-real-compute-orchestration/references/workflows.md) through `chem_compute_campaign_evidence_matrix`. The two cumulative observations describe one allocation worth 2 core-hours. Match any allocation segments to that job, directory and allocation epoch, excluding step records. A conflicting task in a nested analysis or collection result blocks attribution. Recover the matching receipt. If a submission acknowledgement is contradictory or uncertain, reconcile the task, directory and job before retrying. Scheduler acceptance, successful parsing and scientific qualification are separate observations.
 
 For a periodic saddle whose interpretation depends on verified relaxation towards both endpoints, apply this fragment to its existing NEB binding. The bridge checks the two direction records and their distinct OUTCAR digests, along with thermal closure and both nonnegative activation free energies in eV. In an exploratory run the response reports whether downhill evidence was supplied and checked. For strict replay, obtain both producer receipts and replace the failed binding before retry. A caller-supplied grand-free-energy grid supports interpolation on its declared potential reference. Set `potential_response.require_verified_constant_potential=true` when independently verified constant-potential barriers are required. The grid alone leaves that requirement blocked.
@@ -1381,6 +1405,10 @@ To reproduce the external run and round trip with CatMAP 0.3.1 at `ed04f914`, ru
 
 For `selectivity_products`, explicitly include every selected gas in `gas_partial_pressures_bar`, including zero-pressure products. An omitted coverage can be a vacancy. The comparison returns its reconstructed value in `inferred_coverage`. The signed flux must match both the internally integrated endpoint and the mass-action rates at the supplied coverage. Inspect `net_gas_flux_external_minus_at_supplied_coverage_per_site_s` on disagreement. A small surface residual alone can hide a different stationary branch or inactive population.
 
+When a requested comparison fails at the reference point, the replay retains its raw fluxes in `result.points`. The flow summary omits `excluded_descriptor` from the counts and marks its selectivity `comparison_unresolved`. Other descriptors remain caller-supplied observations. For a matched reference, `flux_discrepancy_floor_per_site_s` takes the larger of the two flux discrepancies and the two numerical resolutions per gas. The selected total must exceed the sum of those floors and 10⁻¹⁴ per reference site per second. Otherwise `unresolved_denominator` withholds the fractions. A lone unresolved trace product cannot establish full selectivity.
+
+For a temperature sweep with frozen thermochemistry, repeat the reference point in a fresh CatMAP model at each temperature. The [CatMAP 0.3.1 rate cache](https://github.com/SUNCAT-Center/catmap/blob/ed04f9146a787b0e63b6febd96d8fe3b314c251b/catmap/solvers/steady_state_solver.py#L64-L78) can reuse a rate across temperatures when all energies are unchanged. For H₂ + 2* ⇌ 2H*, check θ/(1−θ) = √(p/p°) exp[−ΔG°/(2kBT)] using the same standard state and the [solver's Boltzmann constant](https://github.com/SUNCAT-Center/catmap/blob/ed04f9146a787b0e63b6febd96d8fe3b314c251b/catmap/model.py#L180). A discrepancy below the coverage display precision can still violate the kinetic residual tolerance. Report that comparison as unresolved.
+
 For an analytic replay, start with the `cantera-pathway` network above. Set A to 1.5 bar, B to 0 bar and both gas standards to 1 bar. Export both steps with equal forward and reverse barriers, a single descriptor at the reference point and `coverage_species=["X"]`. Read back θ = 1.5 k₁/(2.5 k₁+k₂) and signed A,B fluxes −k₂θ,+k₂θ with the source digest and `flux_tolerance_per_site_s=1e-7`. If an inert species occupies half the sites, halve θ and both fluxes and put that population in the initial state. Reusing the original fluxes should give `unresolved_or_disagrees`. For reactions with multiple copies of the same gas, verify stoichiometric factors from individual rates before replay. The [CatMAP 0.3.1 turnover function](https://github.com/SUNCAT-Center/catmap/blob/ed04f9146a787b0e63b6febd96d8fe3b314c251b/catmap/solvers/mean_field_solver.py) assigns a single signed contribution per gas in each reaction.
 
 ```json mcp=chem_compute_campaign_plan_followups case=catmap-data-export
@@ -1405,7 +1433,7 @@ The closed transient warning applies to `closed_single_site_transient`.
 
 ### Fast closed reactions from a free-energy receipt
 
-Use the following synthetic reversible pair to check very fast interconversion. Request `chem_compute_project_free_energy` first. Insert its entire successful result as `task.handoff.free_energy` in the second request. Keep state identifiers, references, atom counts and endpoint connectivity together.
+Use the following synthetic reversible pair to check very fast interconversion. Request `chem_compute_project_free_energy` first. Insert its entire successful result as `task.handoff.free_energy` in the second request. Keep state identifiers, references, atom counts and endpoint connectivity together. Replay checks source failures, energy units and supplied electronic components. When provided, use consistent nonblank strings for `method_version`, `energy_reference`, `support_id` and `system_ref` throughout this single-site network. If the receipt contradicts its source, rebuild it from the corrected records before solving.
 
 ```json mcp=chem_compute_project_free_energy case=fast-isomerization-free-energies
 {"temperature_k":300,"method_profile":"test",
