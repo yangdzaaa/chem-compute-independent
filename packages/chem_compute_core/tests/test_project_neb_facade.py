@@ -568,6 +568,29 @@ def neb_collection(neb_facade, monkeypatch):
     return case
 
 
+def assert_reusable_observation(result):
+    from chem_compute_vasp.neb_observation import VaspNebObservation
+
+    raw = result["analysis_result"]
+    assert "chem-output-parse-" not in json.dumps(raw)
+    if isinstance(raw["transport_receipt"]["observations"], dict):
+        assert raw["transport_receipt"]["observations"]["record_ref"]
+        assert raw["requested_workdir"] == "."
+        assert all(row["requested_workdir"] == row["image_id"] for row in raw["images"])
+        return
+    parsed = VaspNebObservation.model_validate(raw)
+    assert "paths_relative_to_verified_snapshot" in parsed.limitations
+    assert parsed.requested_workdir == "."
+    assert all(image.requested_workdir == image.image_id for image in parsed.images)
+    for item in parsed.transport_receipt.observations:
+        if item.requested_path:
+            assert not PurePosixPath(item.requested_path).is_absolute()
+            assert ".." not in PurePosixPath(item.requested_path).parts
+        if item.exists is False:
+            assert item.resolved_path is None
+    assert (Path(result["source_dir"]) / parsed.images[1].requested_workdir / "OUTCAR").is_file()
+
+
 def test_neb_nested_collection_reaches_actual_parser_and_reuses_retained_bytes(neb_collection):
     case = neb_collection
     collected = case.server.chem_compute_project_collect(case.collection_arguments)
@@ -581,11 +604,12 @@ def test_neb_nested_collection_reaches_actual_parser_and_reuses_retained_bytes(n
     # A new session may only know the task ID. Keep the image tree and
     # never downgrade the calculation to a scalar read of the root INCAR.
     restored = {k: case.collection_arguments[k] for k in ("project_root", "task_id", "execute")}
-    for request in (case.collection_arguments, restored, {**restored, "analysis_kind": "output"}):
+    for request in (case.collection_arguments, restored, {**restored, "analysis_kind": "output", "receipt_detail": "full"}):
         result = case.server.chem_compute_project_analyze(request)
         assert result["status"] == "ok", result
         assert result["output_origin"] == "collected"
         assert result["parser_contract"] == "chem_compute_vasp.neb_observation.v1"
+        assert_reusable_observation(result)
         assert result["source_mode"] == "real.local"
         assert result["output_parsed"] is True
         assert result["analysis_result"]["status"] == "completed"
@@ -612,6 +636,7 @@ def test_neb_readable_images_remain_diagnostic_only(neb_collection, separate_end
     result = case.server.chem_compute_project_analyze(case.collection_arguments)
     assert result["status"] == "partial"
     assert result["output_parsed"] is True and result["output_parse_scope"] == "internal_images"
+    assert_reusable_observation(result)
     assert result["neb_readout"] == {
         "common_step": 7, "internal_image_count": 1,
         "missing_endpoint_outputs": ["00", "02"] if separate_endpoints else [],
@@ -684,6 +709,7 @@ def test_neb_local_import_reaches_actual_parser_with_optional_missing_root_files
             "backend": "local",
             "analysis_kind": "neb",
             "vasp_output_dir": str(imported),
+            "receipt_detail": "full",
             "execute": True,
         }
     )
@@ -691,6 +717,7 @@ def test_neb_local_import_reaches_actual_parser_with_optional_missing_root_files
     assert result["output_origin"] == "local_import"
     assert result["analysis_result"]["status"] == "completed"
     assert len(result["analysis_result"]["images"]) == 3
+    assert_reusable_observation(result)
     assert result["scientific_qualification_passed"] is False
     assert not case.calls
 

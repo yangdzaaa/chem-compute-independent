@@ -329,6 +329,41 @@ def _restore_neb_images(project_root, task_id, collection, snapshot):
     return restored
 
 
+def _neb_snapshot_observation(observation: JsonDict, root: Path) -> JsonDict:
+    """Represent paths within the verified view, including any reconstructed POSCARs."""
+    if not observation.get("requested_workdir"):
+        return observation
+
+    def relative(row, keys):
+        result = dict(row)
+        for key in keys:
+            path = row.get(key)
+            if path is None:
+                continue
+            if not isinstance(path, str) or ".." in Path(path).parts or not Path(path).is_relative_to(root):
+                raise ValueError("neb_parser_snapshot_path_mismatch")
+            result[key] = Path(path).relative_to(root).as_posix()
+        return result
+
+    result = relative(observation, ("requested_workdir",))
+    result["images"] = [
+        relative(row, ("requested_workdir", "resolved_workdir")) for row in observation.get("images", [])
+    ]
+    if result["requested_workdir"] != "." or any(
+        row.get("requested_workdir") != row.get("image_id")
+        or row.get("resolved_workdir") not in (None, row.get("image_id")) for row in result["images"]
+    ):
+        raise ValueError("neb_parser_snapshot_path_mismatch")
+    receipt = observation.get("transport_receipt")
+    if isinstance(receipt, dict):
+        result["transport_receipt"] = {**receipt, "observations": [
+            relative(row, ("requested_path", "resolved_path", "local_materialization_path"))
+            for row in receipt.get("observations", [])
+        ]}
+    result["limitations"] = [*observation.get("limitations", []), "paths_relative_to_verified_snapshot"]
+    return result
+
+
 def _neb_internal_readout(observation: JsonDict, image_ids: list[str]) -> JsonDict | None:
     """Expose a same-step diagnostic without accepting a barrier or a damaged snapshot."""
     if observation.get("status") != "partial" or len(image_ids) < 3:
@@ -427,7 +462,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                 tool="vasp_parse_neb",
                 arguments={"workdir": str(snapshot.directory), "backend": "local"},
             )
-            observation = _project_facade_result_payload(delegated)
+            observation = _neb_snapshot_observation(_project_facade_result_payload(delegated), snapshot.directory)
             blockers = list(observation.get("parser_blockers") or [])
             complete = observation.get("status") == "completed" and not blockers
             readout = _neb_internal_readout(observation, image_ids)
