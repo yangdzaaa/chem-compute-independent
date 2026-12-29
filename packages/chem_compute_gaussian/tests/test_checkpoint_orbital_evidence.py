@@ -8,6 +8,21 @@ from packages.chem_compute_core.tests.test_ester_fchk_reference import FCHK
 from packages.chem_compute_gaussian.tests.test_checkpoint_state_binding import files, pins
 
 
+def test_geometry_excerpt_has_no_method_and_a_count_like_title_is_not_a_field(tmp_path):
+    path = tmp_path / "geometry.fchk"
+    excerpt = f"Number of atoms{' ' * 95}I 2\nCurrent cartesian coordinates R N= 6\n0 0 0 0 0 1.4\n"
+    path.write_text(excerpt)
+    geometry = checkpoint_geometry(path, buffer_bytes=128, include_state=True)
+    assert geometry["coordinate_count_matches_atoms"] and geometry["atom_count"] == 2
+    assert not geometry["wavefunction"]["method"] and not geometry["wavefunction"]["basis"]
+    path.write_text("Number of atoms I 8\nSP RHF STO-3G\n" + excerpt)
+    titled = checkpoint_geometry(path, include_state=True)
+    assert titled["coordinate_count_matches_atoms"] and titled["atom_count"] == 2
+    assert titled["wavefunction"]["method"] == "RHF"
+    path.write_text("Number of atoms I 8\n" + excerpt)
+    assert not checkpoint_geometry(path)["coordinate_count_matches_atoms"]
+
+
 def bind(paths):
     return inspect_binding(*paths, expected=pins(paths), segment_index=0)[0]
 
