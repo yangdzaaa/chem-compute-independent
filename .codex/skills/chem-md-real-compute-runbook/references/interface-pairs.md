@@ -107,7 +107,28 @@ MIX 1
 
 分段密度读取可使用上述回执的 `paths` 前缀、`detail="density"` 和 `growing=true`，去掉 `expected_last_step`、`molecules`、`site_tracking`、`extract`。保留原始完整 `openmm_binding`。仅接受从第一段起按序提交的完整 TRR 文件。检查 `verified_prefix` 和 `verified_segments`，追加文件后使用上次的 `resume_state`，读完回执内全部段后应返回 `verified`。若生产端又提交了新段，则改用同一种子的新回执并从第一段列出所有路径。状态只核实回执覆盖的部分，仍要回查生产端的 `complete`。
 
+## 按积分步复核续算
+
+把同一副本的完整 `interface_inputs` 合并到下例，使用其中的绝对路径和绑定。先只保留第一个文件、去掉 `expected_last_step`，核对 100 帧。再用两个文件、原末步和上次的 `resume_state` 请求下例。若更换时间原点、积分步长或采样配置，重新读取原轨迹。
+
+```json mcp=md_analysis_interface case=clocked_resume
+{
+  "paths":["production/seed-11/production-000001150/trajectory.trr",
+           "production/seed-11/production-000002150/trajectory.trr"],
+  "topology":"mixture.gro","seed":11,"step_interval":10,"expected_last_step":2150,
+  "step_clock":{"first_step":160,"dt_ps":0.002,"origin_ps":0,"max_step_gap":10},
+  "discard_ps":0,"stride":1,"block_frames":20,"detail":"density","growing":true,
+  "surface":[0,1,2],"carbon":[3,5],"nitrogen":[4],"edges_nm":[-1,0,1],
+  "msd_block_max_lag_frames":10,
+  "msd_directional":{"drift_atoms":[0,1,2],"fit_ps":[0.1,0.2]}
+}
+```
+
+第二次可加 `extract=[99,100]`。核对 `new_frames=100` 和 `indexed_snapshots`，应为步 1150、1160，时间 2.3、2.32 ps，与同一副本整读的 `snapshots` 一致。将任一时刻原样传给 `discard_ps` 后应保留该帧，注意调整分块长度。方向拟合用 6 个滞后点，检查 `block_msd.directional.fit_lag_ps`。短程斜率只用于核对时间和单位，不能证明达到扩散区间。
+
 ## 读取和复查
+
+续读时，`recovery.replayed_time_ps` 给出这次实际送入分析的完整原始帧时间范围，包含后续被裁剪或跳采的帧。只补齐一帧时两端相同。若文件只追加了半帧，该范围为空，待尾帧写完再传上次状态续读。原生 OpenMM 绑定要求完整段，半帧恢复只适用于单独分析的增长轨迹。
 
 - `extract` 为平衡段裁剪和采样后的零基帧号，不能重复。下游保留种子、原始路径、原文件帧号、拼接帧号、步号及时间。用唯一最近位点和结合原子距锚点的上限选择合格帧。阈值只约束声明的结合原子，不保证其他组分也在吸附。无匹配帧时返回 `no_matching_frame`，不自动改阈值。
 - `substrate_indices` 指原子，另外两组索引指 `molecules` 中的整分子，均从零开始。先按键图重建分子，再整分子移到局部锚点附近。结合分子以结合原子为准，其他分子以最小原子索引为准。把所有客体原子在各帧局部基底下的坐标等权平均，选与平均构型均方距离最小的实际帧，平局取早帧。该选择依赖抽样和位点定义。

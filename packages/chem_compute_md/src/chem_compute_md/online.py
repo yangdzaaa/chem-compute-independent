@@ -2,10 +2,14 @@
 
 import hashlib
 import struct
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from functools import lru_cache
+from math import ceil, lcm
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 FRAME_ANCHOR_INTERVAL = 128
 MAX_FRAME_ANCHORS = 8192
@@ -108,24 +112,84 @@ def check_trr_records(path, atoms, *, first_only=False, allow_partial=False):
     return count
 
 
-def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_interval):
-    observed_times = times if previous is None else np.r_[previous, times]
-    delta = np.diff(observed_times)
-    if len(delta):
-        if dt is None:
-            dt = float(delta[0])
-        tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(observed_times[1:]).astype(np.float32)))
-        allowed = (
-            delta <= max_interval + tolerance
-            if max_interval is not None
-            else np.isclose(delta, dt, atol=tolerance)
+def grid_start(discard_ps: float, origin: Fraction, dt: Fraction) -> int:
+    """Keep an exact returned endpoint, but not its next representable float."""
+    first = ceil((Fraction(str(discard_ps)) - origin) / dt)
+    return first - 1 if float(origin + (first - 1) * dt) == discard_ps else first
+
+
+@lru_cache(maxsize=64)
+def _clock_scale(origin_ps: float | Fraction, dt_ps: float | Fraction) -> tuple[int, int, int]:
+    """Use the same decimal convention as xdr_discard_step, rounding only once."""
+    origin, dt = Fraction(str(origin_ps)), Fraction(str(dt_ps))
+    unit = lcm(origin.denominator, dt.denominator)
+    return int(origin * unit), int(dt * unit), unit
+
+
+def step_time(step: int, clock: Mapping[str, float]) -> float:
+    origin, dt, unit = _clock_scale(clock["origin_ps"], clock["dt_ps"])
+    return (origin + int(step) * dt) / unit
+
+
+def analysis_times(
+    steps: NDArray[np.int64],
+    clock: Mapping[str, float | Fraction],
+    *,
+    relative: bool = False,
+) -> NDArray[np.float64]:
+    """Convert an ordered series of integrator steps to physical times or lags."""
+    if not len(steps):
+        return np.empty(0, dtype=float)
+    origin, dt, unit = _clock_scale(0.0 if relative else clock["origin_ps"], clock["dt_ps"])
+    # Steps are ordered integer labels. In the usual case every
+    # operand fits in a binary64 significand, so only the division rounds.
+    largest = max(abs(int(steps[0])), abs(int(steps[-1])))
+    if max(unit, dt, abs(origin) + largest * dt) <= 2**53:
+        return np.asarray((origin + steps.astype(np.int64, copy=False) * dt) / unit, float)
+    return np.fromiter(
+        ((origin + int(s) * dt) / unit for s in steps), dtype=float, count=len(steps)
+    )
+
+
+def validate_time_batch(
+    times: NDArray[np.float64],
+    steps: NDArray[np.int64],
+    previous: float | None,
+    last: int | None,
+    max_interval: float | None,
+    step_interval: int | None,
+    clock: Mapping[str, float] | None,
+    cadence: dict[str, float],
+) -> None:
+    from chem_compute_md.time_statistics import check_cadence, tick_indices
+
+    t = check_step_clock(times, steps, last, clock) if clock is not None else times
+    if (previous is not None and times[0] <= previous) or np.any(np.diff(times) <= 0):
+        raise ValueError("time reset or insufficient time precision in saved frames")
+    observed_steps = steps if last is None else np.r_[last, steps]
+    gaps = np.diff(observed_steps)
+    if step_interval and np.any(gaps != step_interval):
+        raise ValueError("missing saved frame or inconsistent integrator step")
+    if max_interval is None:
+        if clock is not None and len(gaps):
+            uniform = cadence.setdefault("step_interval", int(gaps[0]))
+            if np.any(gaps != uniform):
+                raise ValueError("nonuniform time grid or missing saved frame")
+        check_cadence(t, cadence, single=clock is None)
+    else:
+        # Validate the complete stream, including the discarded prefix.
+        first = cadence.setdefault("first", float(t[0]))
+        tick = cadence.get("tick_ps")
+        if not tick or not 0 < tick <= max_interval or not np.isfinite(max_interval):
+            raise ValueError("irregular sampling needs positive tick and gap bound")
+        tick_indices(
+            np.r_[cadence["previous"], t] if "previous" in cadence else t,
+            first,
+            tick,
+            max_interval,
+            single=clock is None,
         )
-        if np.any(delta <= 0) or not np.all(allowed):
-            raise ValueError("time gap in growing trajectory")
-        observed_steps = steps if last is None else np.r_[last, steps]
-        if step_interval and np.any(np.diff(observed_steps) != step_interval):
-            raise ValueError("step gap in growing trajectory")
-    return float(times[-1]), int(steps[-1]), dt
+        cadence["previous"] = float(t[-1])
 
 
 def validate_step_clock(spec: Mapping[str, float] | None) -> None:
@@ -139,21 +203,30 @@ def validate_step_clock(spec: Mapping[str, float] | None) -> None:
         raise ValueError("step_clock needs a finite origin, positive dt and a positive integer gap")
 
 
-def check_step_clock(times, steps, previous_step, clock):
+def check_step_clock(
+    times: NDArray[np.float64],
+    steps: NDArray[np.int64],
+    previous_step: int | None,
+    clock: Mapping[str, float],
+) -> NDArray[np.float64]:
     """Check actual XDR step labels even when the save cadence changes."""
     steps = np.asarray(steps, dtype=np.int64)
     if previous_step is None and "first_step" in clock and steps[0] != clock["first_step"]:
         raise ValueError(
             f"XDR first integrator step differs from requested step {clock['first_step']}"
         )
-    expected = clock["origin_ps"] + steps * clock["dt_ps"]
-    tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(times).astype(np.float32)))
-    if not np.isfinite(expected).all() or np.any(np.abs(times - expected) > tolerance):
-        raise ValueError("XDR time disagrees with integrator step clock")
-    steps = steps if previous_step is None else np.r_[previous_step, steps]
-    spacing = np.diff(steps)
+    observed = steps if previous_step is None else np.r_[previous_step, steps]
+    spacing = np.diff(observed)
     if np.any((spacing <= 0) | (spacing > clock["max_step_gap"])):
         raise ValueError("invalid or missing integrator step on variable save cadence")
+    expected = analysis_times(steps, clock)
+    # Compare against the actual stored value. A tolerance of several XDR
+    # ULPs can otherwise admit an entirely different step at large origins.
+    rounded = expected.astype(np.float32).astype(float)
+    tolerance = min(1e-7, clock["dt_ps"] * 1e-5)
+    if not np.isfinite(rounded).all() or np.any(np.abs(times - rounded) > tolerance):
+        raise ValueError("XDR time disagrees with integrator step clock")
+    return expected
 
 
 def growing_blocks(
@@ -172,6 +245,7 @@ def growing_blocks(
     start_at=0,
     step_clock=None,
     previous_time=None,
+    cadence=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -192,25 +266,26 @@ def growing_blocks(
     # On a new segment there is no byte cursor. Include the join in the very
     # first batch so even a one-frame prefix establishes the save cadence.
     previous = old.get("time", previous_time)
-    dt, last = state.get("interval"), state.get("last_step")
+    last = state.get("last_step")
+    if cadence is None:
+        cadence = {}
     size = min(chunk, max(1, 500000 // atoms))
 
     def checked_batch(frames):
-        nonlocal previous, last, dt
-        batch = tuple(map(np.asarray, zip(*frames, strict=True)))
+        nonlocal previous, last
+        xyz, times, steps, cells = zip(*frames, strict=True)
+        batch = (
+            np.asarray(xyz),
+            np.asarray(times, dtype=np.float64),
+            np.asarray(steps, dtype=np.int64),
+            np.asarray(cells),
+        )
         if not np.isfinite(batch[0]).all() or not np.isfinite(batch[3]).all():
             raise ValueError("nonfinite XDR coordinates or periodic cell")
-        if step_clock is not None:
-            check_step_clock(batch[1], batch[2], last, step_clock)
-        previous, last, dt = _validate_time_batch(
-            batch[1],
-            batch[2],
-            previous,
-            last,
-            dt,
-            max_interval_ps,
-            interval,
+        validate_time_batch(
+            batch[1], batch[2], previous, last, max_interval_ps, interval, step_clock, cadence
         )
+        previous, last = float(batch[1][-1]), int(batch[2][-1])
         return batch
 
     with p.open("rb") as raw, p.open("rb") as headers:
@@ -385,20 +460,28 @@ def _msd_moment(state, name, shape):
     return np.asarray(state[name], dtype=float) if name in state else np.zeros(shape)
 
 
+def _fit_mask(times: NDArray[np.float64], dt: float, fit: Sequence[float]) -> NDArray[np.bool_]:
+    tolerance = dt * 1e-6
+    mask = (fit[0] - tolerance <= times) & (times <= fit[1] + tolerance)
+    if mask.sum() < 3 or fit[1] > times[-1] + tolerance:
+        raise ValueError(
+            "MSD fit_ps requires three sampled lags within the available lag grid; "
+            "supply a verified step_clock for rounded timestamps"
+        )
+    return mask
+
+
 def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, direction=None):
     """Use only origin pairs inside a complete frame block."""
     if not np.isfinite(coords).all():
         raise ValueError("nonfinite MSD coordinates or drift reference")
+    state.setdefault("first_time", float(time[0]))
     checked_time = np.r_[state["last_time"], time] if "last_time" in state else time
     spacing = np.diff(checked_time)
     if len(spacing):
+        # The reader validates the complete raw grid before stride and discard.
         dt = state.setdefault("dt", float(spacing[0]))
-        tolerance = max(1e-7, 2 * float(np.spacing(np.float32(np.abs(checked_time).max()))))
-        if (
-            dt <= tolerance
-            or np.any(spacing <= 0)
-            or not np.allclose(spacing, dt, rtol=1e-5, atol=tolerance)
-        ):
+        if dt <= 0 or np.any(spacing <= 0):
             raise ValueError("block MSD requires uniformly spaced selected frames")
     state["last_time"] = float(time[-1])
     if state.get("pending_time"):
@@ -423,14 +506,11 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
         directional_m2 = _msd_moment(directional, "m2", directional_mean.shape)
         fit = direction.get("fit_ps")
         if fit is not None and "dt" in state:
-            times = state["dt"] * np.arange(1, lag_count + 1)
-            tolerance = state["dt"] * 1e-6
-            fit_lags = (fit[0] - tolerance <= times) & (times <= fit[1] + tolerance)
-            if fit_lags.sum() < 3 or fit[1] > times[-1] + tolerance:
-                raise ValueError(
-                    "MSD fit_ps requires three sampled lags within the available lag grid"
-                )
-            centered = times[fit_lags] - times[fit_lags].mean()
+            # Accumulate per-frame slopes. Convert once when the whole
+            # selected span is known, never mixing units across checkpoints.
+            indices = np.arange(1, lag_count + 1)
+            fit_lags = _fit_mask(indices * state["dt"], state["dt"], fit)
+            centered = indices[fit_lags] - indices[fit_lags].mean()
             slope_weights = centered / (centered @ centered)
             slope_mean = _msd_moment(directional, "slope_mean", (2, 3))
             slope_m2 = _msd_moment(directional, "slope_m2", slope_mean.shape)
@@ -472,7 +552,7 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
         directional.update(mean=directional_mean.tolist(), m2=directional_m2.tolist())
         if fit is not None and "dt" in state:
             directional.update(
-                fit_lags=times[fit_lags].tolist(),
+                fit_indices=indices[fit_lags].tolist(),
                 slope_mean=slope_mean.tolist(),
                 slope_m2=slope_m2.tolist(),
                 slope_adjacent=slope_adjacent,
@@ -536,20 +616,30 @@ def _msd_correlation(adjacent):
     return result.tolist()
 
 
-def _directional_report(state, count, direction, mobile, origins):
+def _directional_report(state, count, direction, mobile, origins, lag_ps):
     mean = np.asarray(state["mean"])
     sem = np.sqrt(np.maximum(state["m2"], 0) / (count * (count - 1))) if count > 1 else None
     rows = {}
     slopes = state.get("slope_mean")
+    fit_lags = None
     if slopes is not None:
         from scipy.stats import t
 
-        slopes = np.asarray(slopes)
+        indices = np.arange(1, len(origins) + 1)
+        dt = float(lag_ps[0])
+        mask = _fit_mask(lag_ps, dt, direction["fit_ps"])
+        if not np.array_equal(indices[mask], state["fit_indices"]):
+            raise ValueError(
+                "rounded times change MSD fit lag support; supply a verified step_clock"
+            )
+        fit_lags = lag_ps[mask].tolist()
+        slopes = np.asarray(slopes) / dt
         slope_ci = None
         if count > 1:
             radius = np.sqrt(np.maximum(state["slope_m2"], 0) / (count * (count - 1))) * t.ppf(
                 0.975, count - 1
             )
+            radius /= dt
             slope_ci = np.stack((slopes - radius, slopes + radius), axis=-1)
         correlation = _msd_correlation(state["slope_adjacent"])
     for i, system in enumerate(("lab", "nonaffine")):
@@ -577,13 +667,13 @@ def _directional_report(state, count, direction, mobile, origins):
         **rows,
         drift_reference_atom_indices=direction.get("drift_atoms", []),
         origin_atom_pairs_per_block=(origins * mobile).tolist(),
-        fit_lag_ps=state.get("fit_lags"),
+        fit_lag_ps=fit_lags,
         plane="Origin frame a cross b; parallel and normal squared displacement sum to total",
         uncertainty="Student t across complete blocks; overlapping origins within a block do not provide independent slopes",
     )
 
 
-def report_msd(state, width, lag_count, *, direction=None):
+def report_msd(state, width, lag_count, *, direction=None, verified_lags=None):
     mean = np.asarray(state["mean"])
     count = state["blocks"]
     sem = (
@@ -592,11 +682,15 @@ def report_msd(state, width, lag_count, *, direction=None):
         else None
     )
     lags = np.arange(1, lag_count + 1)
+    lag_ps = verified_lags
+    if lag_ps is None:
+        samples = count * width + len(state["pending_time"])
+        lag_ps = lags * ((state["last_time"] - state["first_time"]) / (samples - 1))
     adjacent = state["adjacent"]
     pairs = adjacent.get("count", 0)
     correlation = _msd_correlation(adjacent)
     return dict(
-        lag_ps=(lags * state["dt"]).tolist(),
+        lag_ps=lag_ps.tolist(),
         origins_per_block=(width - lags).tolist(),
         lab_msd_nm2=mean[0].tolist(),
         nonaffine_msd_nm2=mean[1].tolist(),
@@ -611,7 +705,7 @@ def report_msd(state, width, lag_count, *, direction=None):
             scope="Within blocks; wrapped coordinates can conceal extra crossings",
         ),
         adjacent_block_dependence=dict(
-            lag_ps=float(lag_count * state["dt"]),
+            lag_ps=float(lag_ps[-1]),
             pairs=pairs,
             lab=correlation[0],
             nonaffine=correlation[1],
@@ -621,7 +715,12 @@ def report_msd(state, width, lag_count, *, direction=None):
         **(
             {
                 "directional": _directional_report(
-                    state["directional"], count, direction, state["mobile_atoms"], width - lags
+                    state["directional"],
+                    count,
+                    direction,
+                    state["mobile_atoms"],
+                    width - lags,
+                    lag_ps,
                 )
             }
             if direction is not None

@@ -41,14 +41,17 @@ def combine_shells(runs):
     )
 
 
-def equilibrium(spec, time):
+def equilibrium(spec, time, *, single=False):
+    from chem_compute_md.time_statistics import aligned_times, elapsed_blocks
+
     grid = np.asarray(spec["time_ps"], float)
-    if len(time) < 4 or grid.shape != time.shape or not np.allclose(grid, time, rtol=0, atol=1e-6):
+    if len(time) < 4 or not aligned_times(grid, time, single=single, atol=1e-6):
         raise ValueError(
             "thermodynamic time grid must match all retained raw frames (minimum four)"
         )
     from chem_compute_md.sampling_diagnostics import MIN_ROWS
-    from chem_compute_md.time_statistics import elapsed_blocks
+
+    time = time - time[0]
 
     weighting = spec.get("weighting", "saved_frames")
     count = spec.get("elapsed_blocks")

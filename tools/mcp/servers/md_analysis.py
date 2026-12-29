@@ -252,7 +252,7 @@ def tools() -> list[ToolSpec]:
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with the ordered paths, either unpacked or as the prior packed receipt."},
+                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths, unpacked or packed. States without cadence evidence require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
                         "enum": ["full", "delta"],
@@ -262,7 +262,7 @@ def tools() -> list[ToolSpec]:
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "surface_motion": {"type": "boolean", "description": "Track the selected reference plane's periodic fractional height and candidate nonaffine normal displacement; requires stride=1."},
                     "step_clock": step_clock | {
-                        "description": "Validate each XTC/TRR frame against time=origin_ps+dt_ps*step and bound gaps. May accompany the irregular time grid for variable save cadence.",
+                        "description": "Check each XTC/TRR timestamp against origin_ps + dt_ps * step at stored precision, including before discard. Use verified steps for frame times, lag fits and window replay. Raw times must still increase. Variable cadence needs sampling_tick_ps and max_interval_ps.",
                     },
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
@@ -317,7 +317,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "msd_block_max_lag_frames": {
                         "type": "integer", "minimum": 1, "maximum": 64,
-                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
+                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames. Lag spacing uses the verified step clock or the mean selected interval. Supply step_clock if rounding changes fit support.",
                     },
                     "msd_directional": object_schema({
                         "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
@@ -357,7 +357,7 @@ def tools() -> list[ToolSpec]:
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
                     "layer_geometry":{"enum":["lateral","slab"],"description":"Default lateral. Slab uses 3D distances and clips shells at both layer boundaries."},
-                    "sampling_tick_ps": {"type":"number","exclusiveMinimum":0,"description":"Optional irregular time grid tick. Requires max_interval_ps and stride 1. H-bond lag counts then refer to ticks. Frame summaries remain observation-weighted."},
+                    "sampling_tick_ps": {"type":"number","exclusiveMinimum":0,"description":"Optional explicit irregular time grid. Requires max_interval_ps and stride 1. All frames must resolve to distinct ticks before discard. H-bond lags refer to ticks. Frame summaries remain observation-weighted."},
                     "max_interval_ps": {"type":"number","exclusiveMinimum":0,"description":"Maximum admissible time gap on the declared tick grid."},
                     "layer_rdf_edges_nm": {**edges, "description":"Full detail only. Same-layer lateral C-N annuli from zero, nm. Includes intramolecular pairs."},
                     "hbonds": object_schema(

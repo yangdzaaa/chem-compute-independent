@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from chem_compute_md.time_statistics import elapsed_blocks
+from chem_compute_md.time_statistics import aligned_times, elapsed_blocks
 
 
 def charge_vector(spec, atoms):
@@ -115,7 +115,7 @@ def describe_charge(spec, charges, edges, mean, *, net_charge=None):
     )
 
 
-def _dynamic_charges(spec, charges, times):
+def _dynamic_charges(spec, charges, times, single):
     if times is None:
         raise ValueError("time-dependent electrode charges require frame time evidence")
     indices = spec["atom_indices"]
@@ -130,16 +130,7 @@ def _dynamic_charges(spec, charges, times):
     ):
         raise ValueError("Time-dependent charges require finite, frame-aligned topology columns")
     source_times = np.asarray(spec["time_ps"], dtype=float)
-    tolerance = min(
-        float(np.diff(times).min()) / 4,
-        max(1e-7, 2 * float(np.spacing(np.float32(np.abs(times).max())))),
-    )
-    if (
-        source_times.shape != times.shape
-        or not np.isfinite(source_times).all()
-        or np.any(np.diff(source_times) <= 0)
-        or not np.allclose(source_times, times, atol=tolerance, rtol=0)
-    ):
+    if not aligned_times(source_times, times, single=single, atol=1e-7):
         raise ValueError("Time-dependent charge timestamps must match the retained frames")
     columns = np.full(len(charges), -1, dtype=int)
     columns[indices] = np.arange(len(indices))
@@ -148,13 +139,23 @@ def _dynamic_charges(spec, charges, times):
 
 
 def analyze_charge(
-    spec, z, edges, area, block, times=None, joint=None, contact=None, *, frame_times=None
+    spec,
+    z,
+    edges,
+    area,
+    block,
+    times=None,
+    joint=None,
+    contact=None,
+    *,
+    frame_times=None,
+    single=False,
 ):
     charges = charge_vector(spec, z.shape[1])
     dynamic, net = None, None
     evidence = spec.get("time_dependent")
     if evidence is not None:
-        dynamic, net = _dynamic_charges(evidence, charges, frame_times)
+        dynamic, net = _dynamic_charges(evidence, charges, frame_times, single)
     frames = charge_moments(
         z, edges, area, charges, electrode_mask(spec, len(charges)), dynamic=dynamic
     )
