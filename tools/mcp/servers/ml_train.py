@@ -291,6 +291,9 @@ def tools() -> list[ToolSpec]:
                 "scores using the established ML proposal contract. Return a replayable JSON "
                 "snapshot without training, inference, saving or queueing tasks. "
                 "request contains bridge parameters without training_preview; it is derived here. "
+                "Optional request.round_budget limits cost and new parents, excludes held-out groups "
+                "and can rank by prediction target. Check snapshot.bridge.round_decision.stop_reason "
+                "before proposing work. Costs and independent confirmation are caller-reported. "
                 "Explicit artifact_read_root admits historical model/prediction files, never sources/pools."
             ),
             input_schema=_artifact_scope_schema(_ranking_schema(restore=False)),
