@@ -12,6 +12,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING
 
+from chem_compute_core.energy_evidence import energy_evidence_issue, species_metric_issue
 from chem_compute_core.runtime_support import JsonDict
 
 if TYPE_CHECKING:
@@ -266,31 +267,10 @@ def classify_endpoint(geometry: JsonDict, spec: JsonDict, *, has_site_reference:
 
 def check_metric_evidence(state: JsonDict) -> None:
     """Reject contradictory endpoint evidence before combining signed components."""
-    keys = {"original_species_status", "retain_original_label", "endpoint_identity",
-            "original_species_metric_eligible", "project_original_species_metric_eligible"}
-    if keys.isdisjoint(state):
-        return
     name = state["state_id"]
-    endpoint = state.get("endpoint_identity")
-    if (not isinstance(endpoint, dict) or endpoint.get("classification") != "intact"
-            or endpoint.get("retain_original_label") is not True
-            or endpoint.get("original_species_status") != "declared_checks_passed"
-            or endpoint.get("changes") != [] or endpoint.get("evidence_gaps") != []
-            or endpoint.get("geometry_blockers") != []):
-        raise ValueError(f"target_species_changed_or_unverified:{name}")
-    if (state.get("original_species_status", "declared_checks_passed") != "declared_checks_passed"
-            or state.get("retain_original_label", True) is not True
-            or state.get("original_species_metric_eligible") is not True
-            or state.get("project_original_species_metric_eligible", True) is not True):
-        raise ValueError(f"original_species_metric_ineligible:{name}")
-    if "numerical_convergence" in state:
-        convergence = state["numerical_convergence"]
-        if (not isinstance(convergence, dict) or convergence.get("electronic") is not True
-                or (convergence.get("ionic") is not None and convergence["ionic"] is not True)
-                or (state.get("stage") == "relax" and convergence.get("ionic") is not True)):
+    if issue := species_metric_issue(state):
+        raise ValueError(f"{issue}:{name}")
+    if issue := energy_evidence_issue(state):
+        if "endpoint_identity" in state and issue in {"source_not_converged", "electronic_not_converged"}:
             raise ValueError(f"original_species_metric_ineligible:{name}")
-    if "endpoint_structure" in state:
-        structure = state["endpoint_structure"]
-        if (not isinstance(structure, dict) or structure.get("matches_output_frame") is not True
-                or not structure.get("sha256") or structure["sha256"] != endpoint.get("source_poscar_sha256")):
-            raise ValueError(f"endpoint_structure_mismatch:{name}")
+        raise ValueError(f"{issue}:{name}")

@@ -8,6 +8,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.energy_evidence import endpoint_preserved, energy_evidence_issue
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_core.stage_response import build_stage_response
@@ -409,7 +410,10 @@ def _project_endpoint_eligible(result: JsonDict, record: JsonDict) -> bool:
     name = "CONTCAR" if stage == "relax" else "POSCAR"
     files = outputs if stage == "relax" else inputs
     return bool(
-        stage in {"relax", "static"} and result.get("status") == "accepted" and not result.get("blockers")
+        stage in {"relax", "static"} and result.get("status") == "accepted"
+        and energy_evidence_issue(result) is None
+        and isinstance(identity, dict) and endpoint_preserved(identity, require_complete=False)
+        and isinstance(endpoint, dict)
         and result.get("scientific_qualification_passed") is True and not result.get("simulation_only")
         and result.get("source_mode") in {None, "real.local", "real.remote"}
         and summary.get("completed") is True and summary.get("source_sha256")

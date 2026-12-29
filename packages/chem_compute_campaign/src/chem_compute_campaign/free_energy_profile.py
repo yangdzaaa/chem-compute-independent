@@ -68,6 +68,7 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
         state = by_id[name]
         monomer = config.monomers[metal]
         single = by_id[monomer]
+        check_energy_context((single, state))
         if info[monomer][2] != reference or not math.isclose(
             state["delta_reference_ev"] / size, single["delta_reference_ev"], rel_tol=0, abs_tol=1e-8
         ):
@@ -337,6 +338,10 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         rows = [row for row in rows if row["state_id"] not in unshifted]
         if not rows:
             raise ValueError("che_counts_must_match_states")
+    # Named pathways check each step independently below. A plain diagram
+    # puts all levels on one axis and has no smaller comparison group.
+    if not config.pathways:
+        check_energy_context(rows)
     labels = [row["state_id"] for row in rows]
     if len({p.path_id for p in config.pathways}) != len(config.pathways):
         raise ValueError("che_duplicate_path_id")

@@ -73,6 +73,63 @@ def profile():
                          case="che-profile", reference="methods.md")["available_resources"]["free_energy"]
 
 
+def test_comparisons_reject_conflicting_references_without_losing_components(tmp_path):
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        counter = iter(range(2, 30))
+        for case, operation in [("site-comparison", "site_comparison"), ("che-profile", "che_profile")]:
+            doc = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                                case=case, reference="methods.md")["available_resources"]["free_energy"]
+            for field in ("energy_reference", "method_version"):
+                request = deepcopy(doc)
+                for row in request["states"]:
+                    row[field] = "same"
+                result = call_mcp_tool(proc, "chem_compute_project_free_energy", request, next(counter))
+                assert result["status"] == "ok" and operation in result
+                request["states"][1][field] = "other"
+                result = call_mcp_tool(proc, "chem_compute_project_free_energy", request, next(counter))
+                assert result["status"] == "blocked" and f"reaction_reference_mismatch:{field}" in result["blockers"]
+                del request[operation]
+                result = call_mcp_tool(proc, "chem_compute_project_free_energy", request, next(counter))
+                assert len(result["rows"]) == len(request["states"])
+
+
+def test_source_flags_survive_component_and_project_handoff(tmp_path):
+    from chem_compute_campaign.periodic_handoff import check_energy_flags
+    from chem_compute_vasp.calculation_analysis import free_energy_components
+
+    row = dict(state_id="OH", unit="eV", method_profile="test", temperature_k=300,
+               delta_static_ev=.5, delta_frequency_ev=-.1, delta_reference_ev=.2, evidence=["example"])
+    common = dict(method_profile="test", temperature_k=300)
+    refs = {"OH": {"H2": -.5}}
+    bad = [
+        {"numerical_convergence": {"electronic": False}, "converged": True},
+        {"stage": "relax", "numerical_convergence": {"electronic": True, "ionic": False}},
+        {"stage": "relax", "numerical_convergence": {"electronic": True}},
+        {"numerical_convergence": {"electronic": 1}}, {"numerical_convergence": None},
+        {"electronic_converged": False, "numerical_convergence": {"electronic": True}},
+        {"ionic_converged": False}, {"stage": "relax", "ionic_converged": None},
+        {"status": "error"}, {"status": "completed_unverified"}, {"verified": False},
+    ]
+    good = [{}, {"stage": "static", "numerical_convergence": {"electronic": True, "ionic": None}},
+            {"stage": "relax", "numerical_convergence": {"electronic": True, "ionic": True}}]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        for index, flags in enumerate(bad + good, 2):
+            state = {**row, **flags}
+            reply = call_mcp_tool(proc, "chem_compute_project_free_energy",
+                                  dict(states=[state], reference_stoichiometry=refs, **common), index)
+            if index < len(bad) + 2:
+                assert reply["status"] == "blocked" and not reply.get("rows"), flags
+                with pytest.raises(ValueError):
+                    check_energy_flags(state)
+                with pytest.raises(ValueError):
+                    free_energy_components([state], refs, **common)
+            else:
+                check_energy_flags(state)
+                assert reply["rows"][0]["delta_g_ev"] == pytest.approx(.6)
+
+
 def test_che_in_research_and_plot_mcp(tmp_path):
     request = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
                             case="che-profile", reference="methods.md")

@@ -12,6 +12,7 @@ from typing import Protocol, TypeGuard
 
 import numpy as np
 from ase.io import read
+from chem_compute_core.energy_evidence import energy_evidence_issue, species_metric_issue
 
 
 def periodic_plan(selected, settings, result, render):
@@ -1014,30 +1015,15 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
 def _check_periodic_flags(data: object) -> None:
     if not isinstance(data, dict):
         raise ValueError("periodic_record_required")
-    if data.get("blockers"):
-        raise ValueError("source_blocked:" + str(data["blockers"]))
-    if data.get("missing_output") or data.get("output_present", True) is not True:
-        raise ValueError("missing_static_output")
-    if (
-        any(data.get(k, True) is not True
-            for k in ("electronic_converged", "last_cycle_converged", "scf_converged"))
-        or str(data.get("scf_status", "converged")).strip().lower() != "converged"
-    ):
-        raise ValueError("electronic_not_converged")
-    if any(data.get(k, True) is not True for k in ("converged", "optimization_converged", "normal_termination")):
-        raise ValueError("source_not_converged")
-    if any(data.get(k, True) is not True for k in ("verified", "identity_valid")) or any(
-        str(data.get(key, "")).strip().upper() in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED"}
-        for key in ("scientific_gate_status", "status")
-    ):
-        raise ValueError("periodic_source_not_verified")
-    if data.get("dissociated") or data.get("excluded_from_target"):
-        raise ValueError("target_species_changed")
+    if issue := energy_evidence_issue(data):
+        raise ValueError(issue)
 
 
 def check_energy_flags(record: dict[str, object]) -> None:
     """Apply explicit evidence failures before narrowing a free-energy record."""
     _check_periodic_flags(record)
+    if issue := species_metric_issue(record):
+        raise ValueError(issue)
     if record.get("energy_unit", "eV") != "eV":
         raise ValueError("free_energy_comparability_or_unit_mismatch")
 

@@ -127,6 +127,8 @@ def test_candidates_fail_independently_from_electronic_through_steady_selectivit
     assert original["status"] == "ok"
     cases = {
         "good": {}, "split": {"dissociated": True},
+        "nested": {"numerical_convergence": {"electronic": False}},
+        "moved": {"original_species_metric_eligible": False},
         "scf": {"electronic_converged": False}, "missing": {"missing_output": True},
     }
     items = []
@@ -138,6 +140,7 @@ def test_candidates_fail_independently_from_electronic_through_steady_selectivit
     assert result["status"] == "partial"
     details = result["details"]
     for name, reason in (("split", "target_species_changed"), ("scf", "electronic_not_converged"),
+                         ("nested", "electronic_not_converged"), ("moved", "target_species_changed_or_unverified"),
                          ("missing", "missing_static_output")):
         assert details[name]["status"] == "BLOCK" and reason in str(details[name]["caveats"])
         assert "dependency_failed" in str(details[name + "-grid"]["caveats"])
