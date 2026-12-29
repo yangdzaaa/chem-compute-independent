@@ -333,6 +333,9 @@ MD steps can report forces without an optimization threshold. If multiple
 allocations share a directory, use the individual job receipts to identify
 the output before interpreting it. A job leaving the live queue is not a
 reason to resubmit. Check accounting and the matching terminal observation.
+If a scheduler reply conflicts with the selected site, job or directory,
+the snapshot keeps it under `unmatched_job_observations`. Inspect
+`scheduler_mismatch` and reconcile that allocation before declaring it terminal.
 Slurm accounting can show a cancelled allocation with `exit_code="0:0"`.
 When available, `batch_exit_code` reports the separate, uniquely matched
 `.batch` step. A zero allocation code cannot override cancellation.

@@ -902,6 +902,29 @@ def test_monitor_never_promotes_ambiguous_completion(tmp_path, queue_calls, conf
     assert all(e["event_type"] != "scientific_converged" for e in background._load_events(tmp_path))
 
 
+@pytest.mark.parametrize("conflict", ["target", "job", "workdir", "error"])
+def test_conflicting_terminal_observation_waits_for_reconciliation(tmp_path, queue_calls, conflict):
+    state = quiet_state()
+    state["settings"]["target"] = snapshot()["target"]
+    state["terminal_jobs"] = {"41544": "COMPLETED"}
+    value = snapshot(job_state="COMPLETED")
+    if conflict == "target":
+        value["target"] = "other-site"
+    elif conflict == "error":
+        value["jobs"]["errors_by_job"]["41544"] = {"failure_class": "scheduler_job_identity_mismatch"}
+    else:
+        key = "WorkDir" if conflict == "workdir" else "JobId"
+        value["jobs"]["lookup_by_job"]["41544"][key] = "/unrelated" if key == "WorkDir" else "41545"
+    background.monitor_tick(tmp_path, state, lambda _: value)
+    assert not state["terminal_jobs"] and state.get("completion_reason") != "all_jobs_terminal"
+    assert not state["last_summary"]["job_states"].get("41544")
+    events = background._load_events(tmp_path)
+    assert any(event["event_type"] == "scheduler_mismatch" for event in events)
+    assert all(event["event_type"] != "terminal" for event in events)
+    background.monitor_tick(tmp_path, state, lambda _: snapshot(job_state="COMPLETED"))
+    assert state["terminal_jobs"] == {"41544": "COMPLETED"}
+
+
 def test_failed_delivery_remains_retryable_under_notification_policy(tmp_path, monkeypatch):
     state = quiet_state(abnormal_min_consecutive=1)
     codes = iter([1, 0])

@@ -946,14 +946,22 @@ Direct
     )
 
     first = snapshot(job_state="RUNNING")
+    first["jobs"]["lookup_by_job"]["41544"]["WorkDir"] = workdir
     first["logs"] = [parser_log("POSCAR", poscar), parser_log("CONTCAR", damaged_one)]
     first["observed_at"] = "2026-11-08T01:00:00+00:00"
+    from project_monitor_observation import _apply_scientific_profile
+
+    mismatched = dict(snapshot(job_state="RUNNING"), logs=first["logs"])
+    _apply_scientific_profile(state, mismatched)
+    assert mismatched["scientific_classification"]["status"] == "unknown"
+    assert not state.get("scientific_monitoring")
     background.monitor_tick(directory, state, lambda _arguments: first)
     first_events = background._load_events(directory)
     assert [event["event_type"] for event in first_events] == ["scientific_identity_suspect"]
     assert first_events[0]["details"]["automatic_remote_action"] == "none"
 
     second = snapshot(job_state="RUNNING")
+    second["jobs"]["lookup_by_job"]["41544"]["WorkDir"] = workdir
     second["logs"] = [parser_log("POSCAR", poscar), parser_log("CONTCAR", damaged_two)]
     second["observed_at"] = "2026-11-08T01:01:00+00:00"
     state = background.monitor_tick(directory, state, lambda _arguments: second)

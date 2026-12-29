@@ -19,6 +19,39 @@ from quantum_job_status import _PENDING, allocation_job_id
 from servers.remote_slurm_monitor import cancelled_before_start
 
 
+def reconcile_monitor_jobs(settings: JsonDict, snapshot: JsonDict) -> JsonDict:
+    """Separate conflicting replies before status, notifications and terminal caching."""
+    jobs = snapshot.get("jobs") or {}
+    lookup = jobs.get("lookup_by_job") or {}
+    errors = dict(jobs.get("errors_by_job") or {})
+    target = settings.get("target")
+    paths = set(settings.get("workdirs") or ()) if settings.get("monitor_kind", "vasp") == "vasp" else set()
+    rejected = {}
+    for key in settings["job_ids"]:
+        row = lookup.get(key)
+        if not isinstance(row, dict):
+            continue
+        if target and snapshot.get("target") and snapshot["target"] != target:
+            reason = "monitor_target_mismatch"
+        elif (row.get("JobId") or row.get("JobID")) and allocation_job_id(row) != key:
+            reason = "scheduler_job_identity_mismatch"
+        elif paths and row.get("WorkDir") and row["WorkDir"] not in paths:
+            reason = "monitor_job_directory_mismatch"
+        elif errors.get(key):
+            reason = "scheduler_conflicting_observations"
+        else:
+            continue
+        rejected[key] = row
+        previous = errors.get(key)
+        errors[key] = {"failure_class": reason, "original_error": previous}
+    if not rejected:
+        return snapshot
+    matched = {job: row for job, row in lookup.items() if job not in rejected}
+    return dict(snapshot, status="partial" if snapshot.get("status") in {"ok", "completed"} else snapshot.get("status"),
+                jobs=dict(jobs, lookup_by_job=matched, errors_by_job=errors),
+                unmatched_job_observations=rejected)
+
+
 def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
     from chem_compute_vasp.monitor_convergence import assess_monitor_convergence
     from project_status_overview_evidence import _native_evidence, _original_inputs
@@ -112,8 +145,10 @@ def _apply_scientific_profile(state: JsonDict, snapshot: JsonDict) -> None:
         return
 
     lookup = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}
-    if any(isinstance(job, dict) and job.get("WorkDir") == profile.workdir
-           and (_state_name(job) in _PENDING or cancelled_before_start(job)) for job in lookup.values()):
+    matches = [(key, job) for key, job in lookup.items()
+               if isinstance(job, dict) and job.get("WorkDir") == profile.workdir]
+    if (len(matches) != 1 or matches[0][0] not in state["settings"]["job_ids"]
+            or _state_name(matches[0][1]) in _PENDING or cancelled_before_start(matches[0][1])):
         state.pop("scientific_monitoring", None)
         snapshot["scientific_classification"] = {
             "profile_id": ADSORBATE_IDENTITY_PROFILE_ID,
@@ -132,9 +167,12 @@ def _apply_scientific_profile(state: JsonDict, snapshot: JsonDict) -> None:
     profile_payload = profile.model_dump(mode="json")
     profile_sha256 = hashlib.sha256(_json_bytes(profile_payload)).hexdigest()
     state_profile = state.setdefault("scientific_monitoring", {})
-    if state_profile.get("profile_sha256") != profile_sha256:
+    job_id, job = matches[0]
+    allocation = [job_id, job.get("allocation_epoch") or job.get("StartTime"), job.get("SubmitTime")]
+    if state_profile.get("profile_sha256") != profile_sha256 or state_profile.get("allocation") != allocation:
         state_profile.clear()
         state_profile.update(
+            allocation=allocation,
             profile_sha256=profile_sha256,
             input_poscar_sha256=None,
             last_contcar_sha256=None,

@@ -478,7 +478,10 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
             # bridge two missing-job streaks into a mismatch notification.
             if failure != "scheduler_job_not_found" or status != "completed":
                 missing_counts.pop(job_id, None)
-            if (
+            if job_id in (snapshot.get("unmatched_job_observations") or {}):
+                add("scheduler_mismatch", "error", f"{job_id}:{failure}",
+                    {"job_id": job_id, "failure_class": failure})
+            elif (
                 state["settings"].get("monitor_kind", "vasp") == "vasp"
                 and (
                     job_id in queue_by_job

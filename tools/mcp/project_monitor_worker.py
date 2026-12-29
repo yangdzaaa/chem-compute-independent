@@ -18,6 +18,7 @@ from project_monitor_observation import (
     _apply_convergence_evidence,
     _apply_scientific_profile,
     _snapshot_provider,
+    reconcile_monitor_jobs,
 )
 from project_monitor_process import _block_changed_worker, _source_fingerprint, _worker_failure_key
 from project_monitor_store import (
@@ -135,6 +136,7 @@ def monitor_tick(
         return state
     if _reload_monitor_settings(directory, state) and observation_revision != state.get("observation_revision"):
         return state
+    snapshot = reconcile_monitor_jobs(state["settings"], snapshot)
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         _apply_scientific_profile(state, snapshot)
         snapshot["scientific_progress"] = _vasp_scientific_progress(snapshot, state["settings"])
