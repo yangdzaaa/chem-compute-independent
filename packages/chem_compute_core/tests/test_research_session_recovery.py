@@ -115,7 +115,8 @@ def test_reclassified_direct_plan_preserves_last_receipt(entry, monkeypatch):
     original = store.read(first["plan_id"])
     calls.clear()
     for module in (autonomous_orchestration, research_goal_classification):
-        monkeypatch.setattr(module, "research_execution_conflict", lambda _: "read_only_request_excludes_execution")
+        monkeypatch.setattr(module, "research_execution_conflict",
+                            lambda _, **kw: "read_only_request_excludes_execution")
     result = server.chem_compute_research_continue(_resume(store.project_root, first, execute=True))
     assert "read_only_request_excludes_execution" in result["blockers"] and not calls
     assert store.read(first["plan_id"]) == original
@@ -123,6 +124,7 @@ def test_reclassified_direct_plan_preserves_last_receipt(entry, monkeypatch):
 
 @pytest.mark.parametrize(("question", "change_sibling"), [
     ("Cu screening, preview only", True), ("只看队列, 不要提交计算", False),
+    ("Cu screening, no jobs should be launched", True), ("Cu screening, 先不跑", True),
 ])
 def test_revised_read_only_goal_cannot_run_unchanged_branch(project, screening_arguments, question, change_sibling):
     server = load_chem_mcp_server()

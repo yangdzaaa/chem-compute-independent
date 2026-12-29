@@ -33,29 +33,85 @@ def _positive_goal(text: str) -> str:
     )
 
 
+# Match the governed action, not a negation somewhere else in the request.
+# Keep the modifier windows bounded and never span unrelated clauses.
+_ZH_STOP = r"(?:不要|不需要|不允许|不必|不再|无需|不用|(?<![分特识])别|勿|禁止|不得|不能|不|暂缓|暂且不|推迟|暂停)"
+_ZH_MODIFIERS = r"(?:\s*(?:再|重新|再次|重复|去|自动|立即|直接|马上|实际|真正|真的|正式|擅自)){0,3}\s*"
+_EN_STOP = r"\b(?:do\s+not|don['\u2019]t|never|without|no\s+need\s+to|hold\s+off\s+on)\s+"
+_EN_MODIFIERS = r"(?:(?:actually|really|yet|automatically|immediately|directly|currently)\s+){0,3}"
 _EXCLUDED_RUN = re.compile(
-    r"(?:不要|不需要|不必|不再|无需|不用|别|禁止|不得|不)\s*(?:再|重新|再次)?\s*"
-    r"(?:启动|运行|执行|开展|进行|重启|续算|重跑)|"
-    r"\b(?:do not|don['\u2019]t|never|without|no need to)\s+(?:re)?"
-    r"(?:run(?:ning)?|start(?:ing)?|launch(?:ing)?|simulat(?:e|ing)|resum(?:e|ing))\b",
+    rf"{_ZH_STOP}{_ZH_MODIFIERS}(?:启动|运行|执行|开展|进行|重启|续算|重跑|跑|重算|重做|计算|算)|"
+    rf"{_EN_STOP}{_EN_MODIFIERS}(?:re)?"
+    r"(?:run(?:ning)?|start(?:ing)?|launch(?:ing)?|simulat(?:e|ing)|resum(?:e|ing)|"
+    r"execut(?:e|ing)|calculat(?:e|ing)|comput(?:e|ing))\b",
     re.I,
 )
+
+_EN_JOB = r"(?:jobs?|calculations?|workflows?|runs?)"
+_EN_JOB_END = r"\b\s*(?=$|[.,;!\u3002\uff0c\uff1b\uff01]|for now\b|until\b|yet\b|before\b)"
+_EN_LAUNCHED = r"(?:launched|started|submitted|run|executed|dispatched|queued)\b"
+_EN_APPROVAL = r"(?:confirmation|approval|permission|authorization)"
+_EN_WAIT = (
+    rf"wait(?:ing)?\s+(?:for\s+(?:(?:my\s+)?{_EN_APPROVAL}|me\s+to\s+(?:confirm|approve))|"
+    r"until\s+I\s+(?:confirm|approve))"
+)
+_ZH_APPROVAL = r"(?:我(?:的)?\s*)?(?:明确|核对)?(?:批准|确认|同意|许可|授权)"
+_LAUNCH_HOLD = re.compile(
+    rf"{_ZH_STOP}{_ZH_MODIFIERS}(?:提交|投递|重投|派发|调度)|"
+    rf"{_EN_STOP}{_EN_MODIFIERS}(?:re)?(?:submit(?:ting)?|dispatch(?:ing)?|submission|queu(?:e|ing))\b|"
+    rf"{_EN_STOP}allow\s+(?:any\s+)?{_EN_JOB}\s+to\s+be\s+{_EN_LAUNCHED}|"
+    r"\bno\s+(?:(?:new|actual|more|further)\s+)?(?:(?:job|calculation|workflow)\s+)?"
+    r"(?:submissions?|execution|launch(?:es)?|running|reruns?)\b|"
+    rf"\bno\s+(?:(?:new|more|further)\s+)?{_EN_JOB}{_EN_JOB_END}|"
+    rf"\b(?:no\s+(?:(?:new|more|further)\s+)?{_EN_JOB}\s+"
+    r"(?:(?:should|shall|must|may|can|will|are\s+to|is\s+to)\s+)?|"
+    rf"{_EN_JOB}\s+(?:should|shall|must|may|can|will)\s+not\s+)"
+    rf"{_EN_MODIFIERS}(?:be\s+{_EN_MODIFIERS}{_EN_LAUNCHED}|(?:run|start|launch){_EN_JOB_END})|"
+    rf"(?:等(?:待)?|待|须经|未经)\s*{_ZH_APPROVAL}|"
+    rf"(?<!已)经\s*{_ZH_APPROVAL}(?:之后|以后|后|再|才|方可)|"
+    rf"\b(?:{_EN_WAIT}|only\s+(?:(?:start|run|submit|launch|execute)\s+)?"
+    rf"(?:after|once)\s+(?:my\s+{_EN_APPROVAL}|I\s+(?:confirm|approve)))\b",
+    re.I,
+)
+
+
+def _intent_scope(question: str) -> str:
+    """An instruction not to wait or not to *just* preview is not a hold."""
+    # Unicode word boundaries alone miss an English restriction pasted
+    # immediately after Chinese text. Leave the stored question unchanged.
+    question = re.sub(r"(?<=[\u3400-\u9fff])(?=[a-zA-Z])|(?<=[a-zA-Z])(?=[\u3400-\u9fff])", " ", question)
+    return re.sub(
+        rf"(?:无需|不用|不必|不要|别|不)\s*等(?:待)?{_ZH_APPROVAL}|"
+        r"(?:不是|不要|别|不应)(?:只|仅)(?:做|看|给出)?(?:预览|计划|方案)|"
+        r"\b(?:do\s+not|don['\u2019]t|no\s+need\s+to|without)\s+"
+        rf"(?:{_EN_WAIT}|"
+        r"(?:just|only)\s+(?:preview|show\s+the\s+plan))\b",
+        " ", question, flags=re.I,
+    )
 
 
 def preview_only(question: str) -> bool:
     """An explicit preview limits execution even when reusing a saved resource scope."""
     return bool(re.search(
-        r"(?:只|仅)(?:做|需|要|限|列出|给出|生成|看|给我看看?)?(?:预览|计划|方案)|"
+        r"(?:只|仅)(?:做|需|要|限|列出|给出|生成|保存|看|给我看看?)?(?:预览|计划|方案)|"
+        r"预览(?:就好|就行|即可|便可)|"
         r"\b(?:(?:preview|plan)\s+only|(?:just|only)\s+(?:show\s+(?:the\s+)?plan|preview)|dry[- ]run)\b",
-        question, re.I,
+        _intent_scope(question), re.I,
     ))
 
 
 _STAGE_EXCLUSION = re.compile(
-    r"(?:不(?:要|用|需要|再|必)?|无需|跳过|略过|取消|省略|别|禁止)\s*"
-    r"(?:(?:再|重新)?(?:做|算|跑|计算|进行|运行))?\s*(?:结构|几何|振动)?\s*$|"
-    r"\b(?:skip|omit|without|exclude|no|do not|don['\u2019]t|never)\s+"
-    r"(?:(?:the|a|an|performing|running|calculating|compute|calculate|geometry|vibrational)\s+)*$"
+    rf"(?:{_ZH_STOP}|跳过|略过|取消|省略){_ZH_MODIFIERS}"
+    r"(?:做|算|跑|计算|进行|运行|执行|提交|启动)?\s*(?:结构|几何|振动)?\s*$|"
+    rf"(?:{_EN_STOP}|\b(?:skip|omit|exclude|no)\s+){_EN_MODIFIERS}"
+    r"(?:(?:the|a|an|performing|run|running|calculating|compute|calculate|geometry|vibrational|"
+    r"submit|execute|start|launch)\s+){0,5}$"
+)
+_STAGE_DEFERRED = re.compile(
+    r"[ \t]*(?P<stage>(?:这一步|阶段|计算)[ \t]*)?(?:先)?"
+    r"(?:(?P<hold>暂缓|不跑|不算)|跳过|取消|省略|不做|别算)|"
+    r"\s+(?:(?:step|stage|calculation)\s+)?(?:should|must|shall)\s+not\s+be\s+"
+    r"(?:run|performed|started|submitted)\b"
 )
 
 
@@ -68,11 +124,63 @@ def _vasp_stages(goal: str) -> tuple[list[str], bool]:
         r"(?P<static>静态|单点|\b(?:static|single[- ]point)\b)|"
         r"(?P<frequency>频率|\bfrequenc(?:y|ies)\b)", goal,
     ):
-        if _STAGE_EXCLUSION.search(goal[max(0, match.start() - 64):match.start()]):
+        after = goal[match.end():match.end() + 64]
+        deferred = _STAGE_DEFERRED.match(after)
+        if (deferred and deferred["hold"] and not deferred["stage"]
+                and match.lastgroup == "frequency" and stages == ["relax", "static"]):
+            # A launch instruction appended to the last stage can lack a
+            # sentence break. Keep that stage in the disabled preview.
+            rest = after[deferred.end():].lstrip(" \t,.\uff0c\u3002")
+            if _LAUNCH_HOLD.match(after, deferred.start("hold")) or _LAUNCH_HOLD.match(rest):
+                deferred = None
+        if deferred or _STAGE_EXCLUSION.search(goal[max(0, match.start() - 64):match.start()]):
             excluded = True
         if match.lastgroup and (not stages or stages[-1] != match.lastgroup):
             stages.append(match.lastgroup)
     return stages, excluded
+
+
+def launch_restricted(question: str, steps: Sequence[AutonomousToolStep] | None) -> bool:
+    """Distinguish a deferred launch from excluding NEB in a different calculation."""
+    question = _intent_scope(question)
+    excludes_neb = False
+    for match in _EXCLUDED_RUN.finditer(question):
+        if steps is None or not re.match(
+            r"\s*(?:ci-?)?neb(?![a-z0-9_])", question[match.end():match.end() + 32], re.I,
+        ):
+            return True
+        excludes_neb = True
+    if excludes_neb and steps:
+        # An automatic plan has no steps yet. Check again after generation.
+        # Never treat an unbound submission as an unrelated calculation.
+        prepared = {
+            step.step_id: step.arguments.get("task_id")
+            for step in steps if step.tool_name == "chem_compute_project_prepare"
+        }
+        for step in steps:
+            args = step.arguments
+            raw_family = args.get("task_family")
+            family = raw_family.strip().casefold() if isinstance(raw_family, str) else ""
+            if "neb" in family or family == "diffusion":
+                return True
+            if step.tool_name == "chem_compute_project_prepare" and not family:
+                return True
+            if step.tool_name == "chem_compute_project_submit":
+                task = args.get("task_id")
+                if not isinstance(task, str) or not task.strip() or not any(
+                    prepared.get(parent) == task for parent in step.depends_on
+                ):
+                    return True
+            if step.tool_name == "chem_compute_project_workflow":
+                if args.get("action") == "status":
+                    continue
+                if args.get("action") != "create" or not args.get("branches"):
+                    return True
+    return bool(_LAUNCH_HOLD.search(question) or re.search(
+        r"只(?:分析|检查|查看|读|看|提取|解析|生成输入|预览)|怎么计算|如何计算|"
+        r"\bno\s+submit(?:ting)?\b|"
+        r"\b(?:read[- ]only|dry[- ]run|how (?:do I|to) calculate)\b", question, re.I,
+    ))
 
 
 def submission_conflict(
@@ -84,13 +192,7 @@ def submission_conflict(
     A queued recipe has no inspectable project steps at this boundary. It can
     still be observed, but never dispatched on a no-submission instruction.
     """
-    if not (_EXCLUDED_RUN.search(question) or re.search(
-        r"(?:不要|不允许|无需|禁止|不得|不再|不用|不必|不需要|别|不)\s*(?:重新|再次|自动|再)?\s*(?:提交|投递|重投|运行计算)|"
-        r"只(?:分析|检查|查看|读|看|提取|解析|生成输入|预览)|怎么计算|如何计算|"
-        r"(?:不要|不必|禁止|不再|不要再|不用|别|无需)\s*(?:跑|重算|重做|计算|执行)(?!\s*(?:ci-?)?neb)|"
-        r"\b(?:do not|don['\u2019]t|never|without|no|hold off on)\s+(?:submit(?:ting)?|submission|running|rerun)|"
-        r"\b(?:read[- ]only|dry[- ]run|how (?:do I|to) calculate)\b", question, re.I,
-    )):
+    if not launch_restricted(question, steps):
         return False
     if steps is None:
         return True
@@ -564,7 +666,7 @@ def _new_quantum_run_requested(goal: str) -> bool:
         r"\b(?:do not|don't|no need to)\s+(?:recalculate|calculate|run|submit)\b[^,.;]*|"
         r"(?:不需要|不必|不要|无需|不再|不)\s*(?:重新|再次)?(?:计算|运行|提交)[^,\uff0c。;\uff1b]*",
         "",
-        _EXCLUDED_RUN.sub(" ", goal),
+        _LAUNCH_HOLD.sub(" ", _EXCLUDED_RUN.sub(" ", goal)),
     )
     return bool(
         re.search(

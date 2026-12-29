@@ -86,20 +86,27 @@ def _research_plan_view(plan: JsonDict) -> JsonDict:
 
 def _research_nonexecution_metadata(plan: JsonDict, *, execute_requested: bool) -> JsonDict:
     """Explain why a derived plan was returned without dispatching a project tool."""
-    from chem_compute_campaign.research_goal_classification import preview_only
+    from chem_compute_campaign.research_goal_classification import preview_only, submission_conflict
 
     needs_information = list(plan.get("needs_information") or [])
     blockers = list(plan.get("blockers") or [])
+    question = str(plan.get("research_question") or "")
     if blockers:
         reason = "blocked"
         next_action = "先处理 blockers 中的阻塞项,再重新生成研究计划;当前没有调用项目工具。"
+    elif "read_only_request_excludes_execution" in needs_information:
+        reason = "needs_information"
+        next_action = (
+            "当前指令限制执行。本次未派发任务,没有生成续做令牌。可以只读查看已有回执。"
+            "若执行范围已改变,请先核对已有作业并按新指令重新规划。"
+        )
     elif needs_information:
         reason = "needs_information"
         next_action = (
             "补充 information_requests 中列出的信息后重新调用科研入口;"
             "当前没有调用项目工具,也没有生成可继续执行的 resume_token。"
         )
-    elif preview_only(str(plan.get("research_question") or "")):
+    elif preview_only(question) or submission_conflict(question, None):
         reason = "preview_only"
         next_action = "已按要求仅生成预览。若要执行, 请另行明确要执行的步骤并重新生成计划。"
     elif execute_requested:
