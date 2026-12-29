@@ -16,10 +16,16 @@ from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from chem_compute_ml.feature_domain import feature_support
-from chem_compute_ml.grouped_regression import Candidate, Column, _Record
+from chem_compute_ml.grouped_regression import (
+    GROUP_KEYS,
+    Candidate,
+    Column,
+    _Record,
+    missing_group_label,
+)
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import _score_forest, versions
@@ -35,7 +41,8 @@ _LINKS = {
     "rotation_group": "R",
 }
 _IDENTITIES = ("sample_id", *_LINKS)
-_UNKNOWN = {"?", "unknown", "n/a", "none"}
+# New eligibility rules need new ranks, but not new predictions.
+_RANK_VERSION = "v2"
 _SUPPORT = ("inside", "unverified", "outside")
 _MAX_ROWS = 8192
 _MAX_PAGE = 1000
@@ -83,6 +90,11 @@ class _Row(Candidate):
     material_class: _ID | None = None
     species: _ID | None = None
 
+    @field_validator("element", "material_class", mode="before")
+    @classmethod
+    def _blank_category(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
 
 class _Partition(_Record):
     count: int = Field(gt=0)
@@ -120,6 +132,29 @@ class _Progress:
 
 
 _Chunk = tuple[int, list[_Row], Iterator[tuple[int, *tuple[float, ...]]]]
+
+
+def _check_holdout(model: _Forest, seen: dict[str, set[str]]) -> None:
+    """Check what can be established from the exported sets before reopening any scores."""
+    axis, held = model.leave_out_by, model.held_out_categories
+    parts = model.dataset_version.partitions
+    if not axis or "test" not in parts:
+        if held:
+            raise ValueError("unexpected_holdout_categories")
+        return
+    # _check_groups forbids a class appearing in both calibration and test.
+    if (
+        not 2 <= len(held) <= parts["calibration"].count + parts["test"].count
+        or len(set(held)) != len(held)
+        or any(missing_group_label(x) or x != x.strip() for x in held)
+        or (axis in GROUP_KEYS and not seen[axis].issuperset(held))
+    ):
+        raise ValueError("incomplete_holdout_categories")
+    if axis == "element":
+        from ase.data import atomic_numbers
+
+        if any(not atomic_numbers.get(x) for x in held):
+            raise ValueError("invalid_element_holdout_categories")
 
 
 def _models(
@@ -177,14 +212,14 @@ def _models(
     first = models[0]
     seen = {key: set(first.seen[key]) for key in _IDENTITIES}
     if any(
-        not group or any(not x or x.lower() in _UNKNOWN for x in group) for group in seen.values()
+        not group or any(missing_group_label(x) or x != x.strip() for x in group)
+        for group in seen.values()
     ):
         raise ValueError("incomplete_model_identities")
     parts = first.dataset_version.partitions
     if set(parts) not in ({"train", "test", "calibration"}, {"grouped_cv"}):
         raise ValueError("incomplete_model_partitions")
-    if bool(first.held_out_categories) != bool(first.leave_out_by and "test" in parts):
-        raise ValueError("incomplete_holdout_categories")
+    _check_holdout(first, seen)
     total = sum(p.count for p in parts.values())
     if any(len(seen[key]) != total for key in _UNIQUE_KEYS):
         raise ValueError("incomplete_model_identities")
@@ -275,7 +310,7 @@ def _batch(
         try:
             row = _Row.model_validate(parse_json_record(raw.decode("utf-8")))
             if len(row.values) != width or any(
-                getattr(row, k).lower() in _UNKNOWN for k in _IDENTITIES
+                missing_group_label(getattr(row, k)) for k in _IDENTITIES
             ):
                 raise ValueError("bad_identity_or_width")
         except (ValueError, RecursionError, OverflowError) as exc:
@@ -386,7 +421,7 @@ def _ingest(
     first, rows, scores = chunk
     items = []
     edges = []
-    if held and category == "element":
+    if category == "element":
         # Match _check_groups in grouped_regression. Unknown symbols must
         # not count as evidence that this row is outside a held-out category.
         from ase.data import atomic_numbers
@@ -396,10 +431,14 @@ def _ingest(
             raise ValueError("invalid_stream_prediction")
         key = row.sample_id
         protected = any(getattr(row, field) in prior for field, prior in seen.items())
-        if held and category:
-            value = getattr(row, category)
-            protected |= not value or value.lower() in _UNKNOWN or value in held
-            if category == "element" and not atomic_numbers.get(value):
+        value = getattr(row, category) if category else None
+        if category:
+            if missing_group_label(value) or (
+                category == "element" and not atomic_numbers.get(value or "")
+            ):
+                protected = True
+                value = None
+            elif value in held:
                 protected = True
         prediction = math.fsum(votes) / len(votes)
         items.append(
@@ -414,9 +453,11 @@ def _ingest(
             )
         )
         for field, prefix in _LINKS.items():
-            edges.append((key, prefix + getattr(row, field)))
+            edges.append(
+                (key, prefix + getattr(row, field), value if field in GROUP_KEYS else None)
+            )
     db.executemany("INSERT INTO entries VALUES (?,?,?,?,?,?,?)", items)
-    db.executemany("INSERT INTO links VALUES (?,?)", edges)
+    db.executemany("INSERT INTO links VALUES (?,?,?)", edges)
 
 
 class _Index(_Record):
@@ -430,6 +471,7 @@ class _Index(_Record):
     conflicting_ids: int
     directly_protected_ids: int
     ambiguous_task_or_source_keys: int
+    conflicting_group_keys: int
     excluded_component_ids: int
     outside_or_unverified_ids: int
     eligible_count: int = Field(ge=0)
@@ -437,7 +479,7 @@ class _Index(_Record):
 
 
 def _index_name(request: StreamingRequest, start: int | None = None) -> str:
-    prefix = f"order-v1-{request.direction}-{request.outside}"
+    prefix = f"order-{_RANK_VERSION}-{request.direction}-{request.outside}"
     return prefix + (".meta" if start is None else f"-{start}.bin")
 
 
@@ -567,17 +609,22 @@ def _rank(
     db.executescript("""
         CREATE INDEX by_sample ON entries(id, sha);
         CREATE INDEX by_owner ON links(id);
-        CREATE INDEX by_tag ON links(tag, id);
+        CREATE INDEX by_tag ON links(tag, id, category);
         CREATE TABLE pool AS
           SELECT id, COUNT(DISTINCT sha) AS variants, MAX(protected) AS protected,
                  MIN(line) AS line FROM entries GROUP BY id;
-        CREATE TABLE aliases AS
-          SELECT tag FROM links WHERE tag GLOB 'T*' OR tag GLOB 'S*'
-          GROUP BY tag HAVING MIN(id) <> MAX(id);
+        -- A category constrains each group key. It is never itself a link.
+        -- NULL labels are already protected, or the axis is not applicable.
+        CREATE TABLE conflicts AS
+          SELECT tag, 0 AS grouped FROM links WHERE tag GLOB '[ST]*'
+          GROUP BY tag HAVING MIN(id) <> MAX(id)
+          UNION ALL
+          SELECT tag, 1 FROM links WHERE category IS NOT NULL
+          GROUP BY tag HAVING MIN(category) <> MAX(category);
         CREATE TABLE excluded AS
           WITH RECURSIVE blocked(kind, key) AS (
             SELECT 0, id FROM pool WHERE variants > 1 OR protected
-            UNION SELECT 1, tag FROM aliases
+            UNION SELECT 1, tag FROM conflicts
             UNION SELECT 1, tag FROM blocked JOIN links ON id = key WHERE kind = 0
             UNION SELECT 0, id FROM blocked JOIN links ON tag = key WHERE kind = 1
           )
@@ -623,7 +670,12 @@ def _rank(
         duplicate_rows=request.expected_rows - variants,
         conflicting_ids=conflicts,
         directly_protected_ids=known,
-        ambiguous_task_or_source_keys=db.execute("SELECT COUNT(*) FROM aliases").fetchone()[0],
+        ambiguous_task_or_source_keys=db.execute(
+            "SELECT COUNT(*) FROM conflicts WHERE NOT grouped"
+        ).fetchone()[0],
+        conflicting_group_keys=db.execute(
+            "SELECT COUNT(*) FROM conflicts WHERE grouped"
+        ).fetchone()[0],
         excluded_component_ids=blocked,
         outside_or_unverified_ids=outside,
         eligible_count=eligible,
@@ -648,7 +700,7 @@ def _build_index(
             PRAGMA cache_size=-4096;
             CREATE TABLE entries(id TEXT,sha BLOB,line INTEGER PRIMARY KEY,score REAL,
                                  support INTEGER,protected INTEGER,offset INTEGER);
-            CREATE TABLE links(id TEXT,tag TEXT);
+            CREATE TABLE links(id TEXT,tag TEXT,category TEXT);
         """)
         # Bounded calls verify earlier binary blocks without reparsing or
         # indexing the whole prefix each time. Only a complete run can rank.
@@ -689,6 +741,7 @@ def _screen(
     result: dict[str, object] = dict(
         **binding,
         binding_sha256=token,
+        eligibility_policy=f"group_consistency_{_RANK_VERSION}",
         target=model.target.model_dump(),
         interval_status="not_validated_for_pool",
         qualification_ceiling="screening_only",
@@ -743,7 +796,10 @@ def screen_file(request: StreamingRequest) -> dict[str, object]:
         if result["complete"]:
             # A lost reply must never require overwriting a previous rank file.
             # Keep transient progress and machine-specific paths out of it.
-            name = f"ranking-{request.direction}-{request.outside}-{request.rank_offset}-{request.top_k}.json"
+            name = (
+                f"ranking-{_RANK_VERSION}-{request.direction}-{request.outside}"
+                f"-{request.rank_offset}-{request.top_k}.json"
+            )
             data = json.dumps(result, sort_keys=True, allow_nan=False).encode() + b"\n"
             existing = _cached(directory, name, len(data))
             if existing is None:
