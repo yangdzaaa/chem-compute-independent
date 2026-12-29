@@ -34,13 +34,17 @@ def fetch_remote_campaign_task_summaries(
     remote_task_dirs: list[str],
     timeout_seconds: int,
     finish_policy: JsonDict,
+    *,
+    remote_root: str | None = None,
 ) -> list[JsonDict]:
     if not remote_task_dirs:
         return []
     tasks: list[JsonDict] = []
     for batch in chunked(remote_task_dirs, REMOTE_CAMPAIGN_SUMMARY_BATCH_SIZE):
         tasks.extend(
-            fetch_remote_campaign_task_summary_batch(target, batch, timeout_seconds, finish_policy)
+            fetch_remote_campaign_task_summary_batch(
+                target, batch, timeout_seconds, finish_policy, remote_root=remote_root
+            )
         )
     return tasks
 
@@ -50,9 +54,14 @@ def fetch_remote_campaign_task_summary_batch(
     remote_task_dirs: list[str],
     timeout_seconds: int,
     finish_policy: JsonDict,
+    *,
+    remote_root: str | None = None,
 ) -> list[JsonDict]:
     requested_dirs = list(dict.fromkeys(remote_task_dirs))
-    command = build_remote_campaign_summary_script(requested_dirs)
+    command = (
+        build_remote_campaign_summary_script(requested_dirs, remote_root=remote_root)
+        if remote_root else build_remote_campaign_summary_script(requested_dirs)
+    )
     result = run_remote_process(
         target=target,
         remote_command="bash -lc " + quote_linux(command),
@@ -160,7 +169,9 @@ def chunked(values: list[str], size: int) -> list[list[str]]:
     return [values[index : index + size] for index in range(0, len(values), size)]
 
 
-def build_remote_campaign_summary_script(remote_task_dirs: list[str]) -> str:
+def build_remote_campaign_summary_script(
+    remote_task_dirs: list[str], *, remote_root: str | None = None,
+) -> str:
     from servers.vasp_campaign_classification import (
         read_campaign_family_inputs,
         read_campaign_input_text,
@@ -201,6 +212,7 @@ from pathlib import Path
 {summary_helpers}
 
 task_dirs = json.loads({dirs_json!r})
+project_root = {remote_root!r}
 event_patterns = [re.compile(pattern, flags) for pattern, flags in json.loads({event_patterns_json!r})]
 stderr_patterns = [(name, re.compile(pattern, flags)) for name, pattern, flags in json.loads({stderr_json!r})]
 row_budget = {_SUMMARY_BYTES} // max(1, len(task_dirs))
@@ -217,18 +229,41 @@ def static_events(text):
 
 for raw in task_dirs:
     workdir = Path(raw)
+    if project_root:
+        try:
+            root = Path(project_root).resolve(strict=True)
+            actual = workdir.resolve(strict=True)
+            if (not workdir.is_absolute() or ".." in workdir.parts or not root.is_dir()
+                    or not actual.is_dir() or (actual != root and root not in actual.parents)):
+                raise ValueError()
+            for name in file_names + ["metadata.json", "run_metadata.json"]:
+                path = workdir / name
+                if path.is_symlink() and root not in path.resolve(strict=True).parents:
+                    raise ValueError()
+        except (OSError, RuntimeError, ValueError) as error:
+            reason = "remote_path_outside_configured_root" if isinstance(error, ValueError) else "remote_campaign_path_unverified"
+            encoded = json.dumps({{"workdir": raw, "family_error": reason}}, ensure_ascii=False)
+            if len(encoded.encode()) + 1 <= row_budget:
+                print(encoded)
+            continue
     files = {{}}
+    read_errors = []
     for name in file_names:
         path = workdir / name
         try:
-            files[name] = {{"exists": path.exists(), "size": path.stat().st_size if path.exists() and path.is_file() else None}}
-        except OSError:
+            info = path.stat()
+            files[name] = {{"exists": True, "size": info.st_size if stat.S_ISREG(info.st_mode) else None}}
+            if not stat.S_ISREG(info.st_mode):
+                read_errors.append(name)
+        except FileNotFoundError:
             files[name] = {{"exists": False, "size": None}}
+        except OSError:
+            read_errors.append(name)
     def tail_text(name, max_bytes):
         path = workdir / name
+        if not files.get(name, {{}}).get("exists") or files[name]["size"] is None:
+            return ""
         try:
-            if not path.exists() or not path.is_file():
-                return ""
             with path.open("rb") as handle:
                 before = os.fstat(handle.fileno())
                 offset = max(0, before.st_size - max_bytes)
@@ -238,11 +273,13 @@ for raw in task_dirs:
             current = path.stat()
             identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             if identity(before) != identity(after) or identity(before) != identity(current):
+                read_errors.append(name)
                 return ""
             if offset:
                 raw = raw.partition(b"\\n")[2]
             return raw.decode("utf-8", errors="replace")
         except OSError:
+            read_errors.append(name)
             return ""
     outcar_tail = tail_text("OUTCAR", 262144)
     oszicar_tail = tail_text("OSZICAR", 65536)
@@ -261,7 +298,7 @@ for raw in task_dirs:
         "name": workdir.name,
         "files": files,
         "family_inputs": family_inputs,
-        "family_error": family_error,
+        "family_error": family_error or ("remote_campaign_files_unverified:" + ",".join(read_errors) if read_errors else None),
         "outcar_static_events": static_events(outcar_tail),
         "outcar_tail_sha256": hashlib.sha256(outcar_tail.encode()).hexdigest(),
         "outcar_summary": {{
@@ -546,7 +583,7 @@ def classify_vasp_task_state_from_file_info(
     ):
         return "continuable"
     if file_info_exists(files, "OUTCAR") or file_info_exists(files, "OSZICAR"):
-        if file_info_exists(files, "OSZICAR") and file_info_size(files, "OSZICAR") == 0:
+        if not file_info_size(files, "OUTCAR") and not file_info_size(files, "OSZICAR"):
             return "not_started"
-        return "running_pending"
+        return "unverified"
     return "not_started"

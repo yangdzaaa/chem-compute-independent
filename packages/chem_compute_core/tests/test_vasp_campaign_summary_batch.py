@@ -2,6 +2,7 @@
 
 import copy
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,6 +31,126 @@ def _healthy_row(workdir):
         "metrics": {"ionic_steps": 1, "energy_toten_ev": -2.5},
         "family_inputs": {"metadata": {"task_family": "relax"}, "incar_text": "NSW=40"},
     }
+
+
+def test_progress_files_are_not_a_live_scheduler_observation(tmp_path):
+    directory = tmp_path / "static"
+    directory.mkdir()
+    (directory / "INCAR").write_text("NSW=0\n")
+    (directory / "OUTCAR").write_text("Iteration 1( 1)\n")
+    (directory / "OSZICAR").write_text("DAV:   1 -2.2\n")
+    local = vasp.classify_vasp_task_dir(directory, {})
+    remote = vasp.classify_remote_campaign_summary({
+        "workdir": str(directory), "files": local["files"], "metrics": local["metrics"],
+    }, {})
+    for task in (local, remote):
+        assert task["state"] == "unverified"
+        assert vasp.next_vasp_stage_action(task["state"]) == "check_job_status"
+        vasp.apply_scheduler_state_to_campaign_tasks([task], [
+            {"workdir": str(directory), "job_id": "7", "state": "RUNNING"},
+        ])
+        assert task["state"] == "running"
+
+
+def test_explicit_empty_manifest_never_expands_to_project(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "INCAR").write_text("NSW=0\n")
+    manifest = tmp_path / "empty.tsv"
+    manifest.write_text("task_id\tworkdir\n")
+    args = dict(target="test-cluster", backend="remote", remote_fixture_mode="local_snapshot",
+                remote_root=str(tmp_path), project_root=str(tmp_path), manifest_path=str(manifest))
+    for backend in ("remote", "local"):
+        result = vasp.classify_vasp_campaign({**args, "backend": backend})
+        assert not result["tasks"] and result["count"] == 0
+
+
+@pytest.mark.parametrize("transport", [
+    {"status": "failed", "failure_class": "timeout"},
+    {"status": "completed", "stdout": "/project/a", "stdout_truncated": True},
+    {"status": "completed", "stdout": "\n".join(f"/project/run-{i}" for i in range(501))},
+])
+def test_campaign_discovery_never_certifies_incomplete_inventory(transport, monkeypatch):
+    from servers import vasp_campaign_paths
+
+    monkeypatch.setattr(vasp_campaign_paths, "run_remote_process", lambda **_: transport)
+    result = vasp.classify_vasp_campaign_dag({
+        "backend": "remote", "target": "test-cluster", "project_root": "/project",
+        "remote_root": "/project", "include_scheduler_state": False,
+    })
+    assert result["status"] == "BLOCK" and result["blockers"] == ["campaign_inventory_unverified"]
+    assert not result["tasks"]
+
+
+def test_same_basename_isolated_between_remote_snapshot_tasks(tmp_path):
+    from _mcp_test_helpers import write_completed_vasp_task, write_minimal_vasp_input_set
+
+    first, second = (tmp_path / name / "static" for name in ("support", "adsorbate"))
+    write_completed_vasp_task(first, task_family="static", logical_task_id="slab")
+    write_minimal_vasp_input_set(second)
+    args = dict(target="test-cluster", backend="remote", remote_fixture_mode="local_snapshot",
+                remote_root=str(tmp_path), task_dirs=[str(first), str(second)])
+    result = vasp.classify_vasp_campaign(args)
+    assert result["count"] == 2
+    a, b = result["tasks"]
+    assert (a["workdir"], b["workdir"]) == (str(first), str(second))
+    assert a["state"] == "finished" and b["state"] == "not_started"
+    assert a["snapshot_workdir"] != b["snapshot_workdir"]
+    assert not b["files"]["OUTCAR"]["exists"]
+
+
+def test_remote_campaign_limits_resolved_reads_and_keeps_healthy_siblings(tmp_path, monkeypatch):
+    from servers import vasp_campaign_snapshot
+
+    project = tmp_path / "project"
+    static = project / "static"
+    static.mkdir(parents=True)
+    (static / "INCAR").write_text("NSW=0\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "OUTCAR").write_text("inaccessible\n")
+    linked = project / "linked"
+    linked.symlink_to(outside, target_is_directory=True)
+    mixed = project / "mixed"
+    mixed.mkdir()
+    (mixed / "OUTCAR").symlink_to(outside / "OUTCAR")
+    script = vasp.build_remote_campaign_summary_script(
+        list(map(str, (static, linked, mixed))), remote_root=str(project)
+    )
+    stdout = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True, timeout=30).stdout
+    assert "inaccessible" not in stdout
+    monkeypatch.setattr(vasp_campaign_snapshot, "run_remote_process",
+                        lambda **kwargs: {"status": "completed", "stdout": stdout})
+    tasks = vasp.fetch_remote_campaign_task_summaries(
+        "test-cluster", list(map(str, (static, linked, mixed))), 20, {}, remote_root=str(project),
+    )
+    assert tasks[0]["state"] == "not_started"
+    assert [row["remote_error"] for row in tasks[1:]] == ["remote_path_outside_configured_root"] * 2
+
+
+def test_monitor_offline_selection_skips_scheduler_and_isolates_missing_observation(tmp_path, monkeypatch):
+    from servers import vasp_campaign_monitor, vasp_campaign_paths
+
+    task = tmp_path / "relax"
+    task.mkdir()
+    (task / "INCAR").write_text("NSW=3\n")
+    args = dict(target="test-cluster", backend="remote", remote_fixture_mode="local_snapshot",
+                remote_root=str(tmp_path), task_dirs=[str(task)], include_scheduler_state=False,
+                stage_rules=[{"stage": "static", "path": "static", "task_family": "static"}])
+    monkeypatch.setattr(vasp_campaign_monitor, "_scheduler_snapshot",
+                        lambda *_: pytest.fail("scheduler explicitly disabled"))
+
+    def timeout(**kwargs):
+        assert kwargs["remote_root"] == str(tmp_path)
+        return {"status": "failed", "execution": {"failure_class": "timeout"}}
+
+    monkeypatch.setattr(vasp_campaign_paths, "snapshot_remote_single_vasp_workdir", timeout)
+    result = vasp.monitor_vasp_campaign_readonly(args)
+    assert result["queue"]["status"] == result["nodes"]["status"] == "not_requested"
+    assert result["status"] == result["stage_dag"]["status"] == "partial"
+    stage = result["stage_dag"]["tasks"][0]["stages"][1]
+    assert stage["state"] == "unverified" and stage["next_action"] == "retry_observation"
+    assert stage["remote_error"] == "timeout"
 
 
 @pytest.fixture

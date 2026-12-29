@@ -4,6 +4,14 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
+Use explicit task directories or a manifest for a selected batch. An empty manifest leaves the selection empty. With more than 500 discovered directories or incomplete discovery, use a complete, bounded manifest and verify the returned count. The remote classifier uses batched tails by default. Request `remote_max_file_bytes` only when per-directory snapshots are needed. Set `include_scheduler_state=false` to skip node and queue probes in the monitor.
+
+```json mcp=monitor_vasp_campaign_readonly case=selected_outputs
+{"server":"vasp","tool":"monitor_vasp_campaign_readonly","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","task_dirs":["/scratch/project/calculations/static_01","/scratch/project/calculations/static_02"],"include_scheduler_state":false}}
+```
+
+`unverified` with `check_job_status` means partial output alone cannot identify an active or terminated job. Match the project task, scheduler allocation and working directory before continuing. For `retry_observation`, restore the read first. A missing stage can justify preparing inputs only when absence was confirmed. A finished file check alone does not authorize the next calculation.
+
 For `classify_vasp_campaign`, batches keep ordered electronic and ionic events within the same transport limit as individual checks. On `campaign_completion_evidence_oversized` or `remote_summary_invalid_events`, inspect only that task with a fresh bounded read or the collected outputs. Check stderr for actual runtime errors. An MPI banner or an ordinary ZBRENT iteration alone does not indicate failure.
 
 For a remote task, bind the target and the same absolute project `remote_root` for the parser, parameter recommendation (including `chem_compute_recommend_engine_settings`), queue estimate and preflight. Each parser requests just the named file. A confirmed absence is `remote_parser_file_missing`. For `remote_parser_file_incomplete`, inspect the read status and size. Collect the file for local parsing if it exceeds the snapshot limit. A read failure does not establish that inputs are missing or need to be staged.

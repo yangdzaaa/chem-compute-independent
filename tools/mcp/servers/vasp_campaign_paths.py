@@ -17,7 +17,7 @@ def resolve_campaign_task_dirs(arguments: JsonDict) -> list[Path]:
     manifest_path = optional_string(arguments.get("manifest_path"))
     if manifest_path:
         task_dirs.extend(read_campaign_manifest_task_dirs(Path(manifest_path).resolve()))
-    if not task_dirs:
+    if not task_dirs and not manifest_path and arguments.get("project_root"):
         project_root = Path(str(arguments["project_root"])).resolve()
         task_dirs = [
             path
@@ -33,6 +33,13 @@ def resolve_remote_campaign_task_dirs(
     from servers.vasp_values import path_parent
 
     manifest_path = optional_string(arguments.get("manifest_path"))
+    root = optional_string(arguments.get("remote_root"))
+    if root:
+        if not normalize_scheduler_workdir(root) or normalize_scheduler_workdir(root) == "/":
+            raise ValueError("remote_root_invalid")
+        for source in (root, manifest_path, optional_string(arguments.get("project_root"))):
+            if source and (issue := vasp_remote_audit.remote_read_path_blocker(source, remote_root=root)):
+                raise ValueError(issue)
     base = optional_string(arguments.get("project_root")) or (
         path_parent(manifest_path) if manifest_path else ""
     )
@@ -43,7 +50,7 @@ def resolve_remote_campaign_task_dirs(
     if manifest_path:
         manifest_text = read_campaign_manifest_text(arguments, snapshot_parent, target)
         task_dirs.extend(read_campaign_manifest_task_dirs_from_text(manifest_text, manifest_path))
-    if not task_dirs and arguments.get("project_root"):
+    if not task_dirs and not manifest_path and arguments.get("project_root"):
         task_dirs.extend(discover_remote_vasp_task_dirs(arguments, target))
     return list(dict.fromkeys(task_dirs))
 
@@ -106,6 +113,7 @@ def read_campaign_manifest_text(arguments: JsonDict, snapshot_parent: Path, targ
         max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
         timeout_seconds=60,
         tool_id="remote-vasp-campaign-manifest",
+        remote_root=optional_string(arguments.get("remote_root")),
     )
     local_manifest = snapshot_parent / "manifest" / manifest_name
     if result.get("status") != "completed" or not local_manifest.exists():
@@ -392,9 +400,10 @@ def discover_remote_vasp_task_dirs(arguments: JsonDict, target: str) -> list[str
         # Real campaigns commonly group task directories under wave/recovery
         # folders, so the task file is often five levels below project_root.
         # Keep discovery bounded while covering that layout.
+        f"set -o pipefail; test -d {quote_linux(project_root)} || exit 64; "
         f"find {quote_linux(project_root)} -maxdepth 6 -type f "
         "\\( -name INCAR -o -name POSCAR -o -name OUTCAR -o -name OSZICAR \\) "
-        "-printf '%h\\n' 2>/dev/null | sort -u | head -n 500"
+        "-printf '%h\\n' | sort -u | head -n 501"
     )
     if optional_string(arguments.get("remote_fixture_mode")) == "local_snapshot":
         root = Path(project_root)
@@ -403,6 +412,12 @@ def discover_remote_vasp_task_dirs(arguments: JsonDict, target: str) -> list[str
             for path in sorted(root.iterdir())
             if path.is_dir() and looks_like_vasp_task_dir(path)
         ]
+    if root := optional_string(arguments.get("remote_root")):
+        command = (
+            f"root=$(readlink -f -- {quote_linux(root)}) || exit 64; "
+            f"path=$(readlink -f -- {quote_linux(project_root)}) || exit 64; "
+            'case "$path" in "$root"|"$root"/*) ;; *) exit 64 ;; esac; '
+        ) + command
     result = run_remote_process(
         target=target,
         remote_command="bash -lc " + quote_linux(command),
@@ -410,9 +425,12 @@ def discover_remote_vasp_task_dirs(arguments: JsonDict, target: str) -> list[str
         tool_id="remote-vasp-campaign-discover",
         side_effect_level="P3_remote_read",
     )
-    if result.get("status") != "completed":
-        return []
-    return [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+    if result.get("status") != "completed" or result.get("stdout_truncated") or result.get("truncated"):
+        raise RuntimeError("campaign_discovery_incomplete")
+    rows = [line for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+    if len(rows) > 500:
+        raise RuntimeError("campaign_discovery_limit_use_manifest")
+    return rows
 
 
 def looks_like_vasp_task_dir(path: Path) -> bool:

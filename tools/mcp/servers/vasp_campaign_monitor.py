@@ -8,21 +8,22 @@ from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_classification import classify_vasp_campaign_dag
-    from servers.vasp_values import resolve_vasp_backend
+    from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
-    local_only = arguments.get("include_scheduler_state") is False and resolve_vasp_backend(arguments) == "local"
-    if local_only:
-        target = None
+    skip_scheduler = arguments.get("include_scheduler_state") is False
+    if skip_scheduler:
+        target = (normalize_remote_target(optional_string(arguments.get("target")))
+                  if is_remote_backend(resolve_vasp_backend(arguments)) else None)
         queue = {"status": "not_requested", "jobs": []}
         nodes = {"status": "not_requested", "nodes": []}
     else:
         target = normalize_remote_target(optional_string(arguments.get("target")))
         queue, nodes = _scheduler_snapshot(arguments, target)
     dag = classify_vasp_campaign_dag(
-        {**arguments, "include_scheduler_state": not local_only},
+        {**arguments, "include_scheduler_state": not skip_scheduler},
         scheduler_jobs=queue["jobs"] if queue.get("status") == "ok" else [],
     )
-    return _monitor_result(dag, target, queue, nodes)
+    return dag if dag.get("status") == "BLOCK" else _monitor_result(dag, target, queue, nodes)
 
 
 def _scheduler_snapshot(arguments: JsonDict, target: str) -> tuple[JsonDict, JsonDict]:
@@ -62,7 +63,7 @@ def _monitor_result(dag: JsonDict, target: str | None, queue: JsonDict, nodes: J
                           summary=queue_jobs_to_vasp_task_state_summary(queue_view["jobs"]))
     dag["summary"] = {"running_pending": 0, "not_started": 0, **(dag.get("summary") or {})}
     return {
-        "status": "ok",
+        "status": dag.get("status", "ok"),
         "backend": dag["backend"],
         "target": target,
         "side_effect_level": "P3_remote_read" if target is not None else "P0_readonly",

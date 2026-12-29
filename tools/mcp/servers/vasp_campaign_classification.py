@@ -61,6 +61,8 @@ def classify_vasp_campaign_dag(
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     campaign = classify_vasp_campaign(arguments, scheduler_jobs=scheduler_jobs)
+    if campaign.get("status") == "BLOCK":
+        return campaign
     by_path = _scheduler_jobs_by_path(campaign.get("scheduler_jobs") or [])
     stage_rules = normalize_vasp_stage_rules(
         arguments.get("stage_rules"),
@@ -100,6 +102,7 @@ def classify_vasp_campaign_dag(
                 display_workdir=stage_workdir,
                 backend=backend,
                 target=target,
+                remote_root=optional_string(arguments.get("remote_root")),
                 remote_fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
                 remote_max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             )
@@ -126,7 +129,9 @@ def classify_vasp_campaign_dag(
             }
         )
     return {
-        "status": "ok",
+        "status": "partial" if campaign.get("status") == "partial" or any(
+            stage.get("remote_error") for task in tasks for stage in task["stages"]
+        ) else "ok",
         "backend": campaign.get("backend", "local"),
         "target": campaign.get("target"),
         "project_root": campaign.get("project_root") or campaign.get("source_project_root"),
@@ -213,6 +218,7 @@ def classify_vasp_stage_path(
     display_workdir: str | None = None,
     backend: str = "local",
     target: str | None = None,
+    remote_root: str | None = None,
     remote_fixture_mode: str | None = None,
     remote_max_file_bytes: int = 2_000_000,
 ) -> JsonDict:
@@ -222,7 +228,7 @@ def classify_vasp_stage_path(
         snapshot_remote_single_vasp_workdir,
     )
     from servers.vasp_failures import fatal_vasp_stage_failure
-    from servers.vasp_values import is_absolute_remote_path, is_remote_backend
+    from servers.vasp_values import is_remote_backend
 
     source_workdir = display_workdir or workdir
     match = matching_scheduler_job(
@@ -236,15 +242,13 @@ def classify_vasp_stage_path(
         elif state in {"PENDING", "PD", "CONFIGURING", "COMPLETING"}:
             scheduler_state = "pending"
 
-    should_snapshot_remote_stage = is_remote_backend(backend) and (
-        is_absolute_remote_path(source_workdir) or remote_fixture_mode == "local_snapshot"
-    )
-    if should_snapshot_remote_stage:
+    if is_remote_backend(backend):
         snapshot = snapshot_remote_single_vasp_workdir(
             source_workdir=source_workdir,
             target=target or normalize_remote_target(None),
             fixture_mode=remote_fixture_mode,
             max_file_bytes=remote_max_file_bytes,
+            remote_root=remote_root,
             prefix="chem_compute_vasp_stage_",
         )
         if snapshot.get("status") == "ok":
@@ -283,11 +287,14 @@ def classify_vasp_stage_path(
                 local_payload["scheduler_state"] = scheduler_state
                 local_payload["scheduler_job"] = match
             return local_payload
+        reason = snapshot.get("execution", {}).get("failure_class") or "remote_snapshot_failed"
+        missing = reason == "remote_required_workdir_missing"
         return {
             "workdir": source_workdir,
             "source_workdir": source_workdir,
             "task_family": task_family,
-            "state": scheduler_state or "missing",
+            "state": scheduler_state or ("missing" if missing else "unverified"),
+            **({} if missing else {"remote_error": reason}),
             "files": {},
             "scheduler_job": match,
             "scheduler_state": scheduler_state,
@@ -382,13 +389,13 @@ def build_vasp_stage_record(
 
     normalized_state = "failed" if state == "failed" else state
     failure = None
-    if normalized_state in {"blocked", "failed"}:
+    if normalized_state in {"blocked", "failed"} and not task_payload.get("remote_error"):
         failure = (
             fatal_vasp_stage_failure(Path(workdir))
             if not is_absolute_remote_path(workdir)
             else {"failure_family": "unknown"}
         )
-    next_action = next_vasp_stage_action(normalized_state)
+    next_action = "retry_observation" if task_payload.get("remote_error") else next_vasp_stage_action(normalized_state)
     return {
         "stage": stage,
         "workdir": workdir,
@@ -396,6 +403,7 @@ def build_vasp_stage_record(
         "state": normalized_state,
         "parent_stage": parent_stage,
         "next_action": next_action,
+        **({"remote_error": task_payload["remote_error"]} if task_payload.get("remote_error") else {}),
         "failure": failure,
         "metrics": task_payload.get("metrics", {}),
         "scheduler_state": task_payload.get("scheduler_state"),
@@ -409,6 +417,7 @@ def next_vasp_stage_action(state: str) -> str:
         "ready": "submit",
         "running": "monitor",
         "pending": "monitor_queue",
+        "unverified": "check_job_status",
         "finished": "advance_downstream",
         "continuable": "prepare_restart",
         "failed": "diagnose_failure",
@@ -428,14 +437,29 @@ def classify_vasp_campaign_remote(
         resolve_remote_campaign_task_dirs,
         summarize_vasp_campaign_tasks,
     )
+    from servers.vasp_campaign_snapshot import remote_campaign_summary_error_task
     from servers.vasp_compute_audit import collect_task_dependencies, read_vasp_metadata
 
     target = normalize_remote_target(optional_string(arguments.get("target")))
     snapshot_parent = Path(tempfile.mkdtemp(prefix="chem_compute_vasp_campaign_")).resolve()
-    remote_task_dirs = resolve_remote_campaign_task_dirs(arguments, snapshot_parent, target)
-    if optional_string(arguments.get("remote_fixture_mode")) != "local_snapshot" and all(
-        not Path(str(remote_workdir)).exists() for remote_workdir in remote_task_dirs
-    ):
+    fixture = optional_string(arguments.get("remote_fixture_mode")) == "local_snapshot"
+    remote_root = optional_string(arguments.get("remote_root"))
+    try:
+        if not fixture and not remote_root:
+            remote_root, root_error = vasp_remote_audit.remote_project_root_for_target(target)
+            if root_error:
+                raise ValueError(root_error)
+        arguments = {**arguments, "remote_root": remote_root}
+        remote_task_dirs = resolve_remote_campaign_task_dirs(arguments, snapshot_parent, target)
+    except (ValueError, OSError, RuntimeError) as error:
+        return {
+            "status": "BLOCK", "backend": "remote", "target": target, "tasks": [],
+            "blockers": ["campaign_inventory_unverified"], "reason": str(error),
+            "summary": summarize_vasp_campaign_tasks([]), "can_promote_to_success": False,
+        }
+    # An explicit snapshot byte budget requests bounded per-file snapshots.
+    # The presence of a same-named path on this client is irrelevant.
+    if not fixture and arguments.get("remote_max_file_bytes") is None:
         result = classify_vasp_campaign_remote_fast(
             arguments, target, remote_task_dirs, scheduler_jobs=scheduler_jobs,
         )
@@ -446,8 +470,8 @@ def classify_vasp_campaign_remote(
     task_arguments.pop("manifest_path", None)
     task_arguments.pop("project_root", None)
     snapshots: list[JsonDict] = []
-    for remote_workdir in remote_task_dirs:
-        snapshot_root = snapshot_parent / safe_snapshot_dir_name(remote_path_name(remote_workdir))
+    for index, remote_workdir in enumerate(remote_task_dirs):
+        snapshot_root = snapshot_parent / str(index) / safe_snapshot_dir_name(remote_path_name(remote_workdir))
         snapshot = vasp_remote_audit.snapshot_remote_vasp_workdir(
             source_workdir=remote_workdir,
             snapshot_root=snapshot_root,
@@ -457,13 +481,24 @@ def classify_vasp_campaign_remote(
             read_metadata=read_vasp_metadata,
             collect_dependencies=collect_task_dependencies,
             arguments={},
+            remote_root=remote_root,
         )
         snapshots.append(snapshot)
         task_arguments["task_dirs"].append(str(snapshot["local_workdir"]))
-    result = classify_vasp_campaign_local(task_arguments)
+    result = classify_vasp_campaign_local(task_arguments) if snapshots else {
+        "status": "ok", "tasks": [], "count": 0, "summary": summarize_vasp_campaign_tasks([]),
+        "finish_policy": dict(arguments.get("finish_policy") or {}),
+    }
     for task, source_workdir, snapshot in zip(
-        result["tasks"], remote_task_dirs, snapshots, strict=False
+        result["tasks"], remote_task_dirs, snapshots, strict=True
     ):
+        if snapshot.get("status") != "ok":
+            task.clear()
+            task.update(remote_campaign_summary_error_task(
+                source_workdir, snapshot.get("execution", {}).get("failure_class")
+            ))
+            result["status"] = "partial"
+            continue
         task["source_workdir"] = source_workdir
         task["snapshot_workdir"] = str(snapshot["local_workdir"])
         task["workdir"] = source_workdir
@@ -477,7 +512,7 @@ def classify_vasp_campaign_remote(
             scheduler_jobs,
             add_scheduler_only_tasks=bool(arguments.get("include_scheduler_state")),
         )
-        result["summary"] = summarize_vasp_campaign_tasks(result["tasks"])
+    result["summary"] = summarize_vasp_campaign_tasks(result["tasks"])
     result["backend"] = "remote"
     result["target"] = target
     result["source_manifest_path"] = optional_string(arguments.get("manifest_path"))
@@ -504,6 +539,7 @@ def classify_vasp_campaign_remote_fast(
         remote_task_dirs,
         int(arguments.get("scheduler_timeout_seconds") or 30),
         finish_policy,
+        remote_root=optional_string(arguments.get("remote_root")),
     )
     if scheduler_jobs is None:
         scheduler_jobs = remote_squeue_jobs_for_campaign(arguments, target)
@@ -514,9 +550,10 @@ def classify_vasp_campaign_remote_fast(
             add_scheduler_only_tasks=bool(arguments.get("include_scheduler_state")),
         )
     return {
-        "status": "ok",
+        "status": "partial" if any(task.get("remote_error") for task in tasks) else "ok",
         "backend": "remote",
         "target": target,
+        "count": len(tasks),
         "source_manifest_path": optional_string(arguments.get("manifest_path")),
         "source_project_root": optional_string(arguments.get("project_root")),
         "summary": summarize_vasp_campaign_tasks(tasks),
@@ -639,9 +676,9 @@ def classify_vasp_task_state(
     ):
         return "continuable"
     if files["OUTCAR"].exists() or files["OSZICAR"].exists():
-        if files["OSZICAR"].exists() and files["OSZICAR"].stat().st_size == 0:
+        if not any(files[key].exists() and files[key].stat().st_size for key in ("OUTCAR", "OSZICAR")):
             return "not_started"
-        return "running_pending"
+        return "unverified"
     return "not_started"
 
 
