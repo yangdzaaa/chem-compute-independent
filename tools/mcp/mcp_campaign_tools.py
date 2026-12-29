@@ -144,7 +144,10 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
         return int(text) if text.isascii() and text.isdecimal() and len(text) <= 9 else 0
 
     classes = policy.get("allowed_node_classes", [])
+    minimum_memory = policy.get("minimum_real_memory_mib")
     try:
+        if "minimum_real_memory_mib" in policy and (type(minimum_memory) is not int or minimum_memory <= 0):
+            raise ValueError("invalid_minimum_real_memory_mib")
         if not isinstance(classes, list) or not all(map(cpu_class, classes)):
             raise ValueError("invalid_node_classes")
         allowed_classes = set(map(cpu_class, classes))
@@ -167,6 +170,12 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
         effective = node.get("effective_cpus")
         idle = node.get("schedulable_idle_cpus")
         capacity = node_class if effective is None else effective
+        memory = node.get("slurm_real_memory_mib")
+        if minimum_memory is not None:
+            if type(memory) is not int or memory <= 0:
+                reasons.append("node_real_memory_unknown")
+            elif memory < minimum_memory:
+                reasons.append("node_memory_request_exceeds_real_memory")
         if type(capacity) is not int or not 0 < capacity <= node_class:
             reasons.append("invalid_effective_cpus")
         elif idle is not None:

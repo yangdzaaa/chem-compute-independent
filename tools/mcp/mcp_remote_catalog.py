@@ -228,7 +228,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_node_status",
-            description="Return Slurm nodes. cpus and cpu_state are raw sinfo values. For ordinary allocations use effective_cpus and schedulable_idle_cpus (null if unknown). Set dedupe=false for partition rows, include_gpu=true for raw GRES and usage. Check parse_status and query.parse_failure_count. Missing GRES usage is unknown.",
+            description="Return Slurm nodes. cpus and cpu_state are raw sinfo values. For ordinary allocations use effective_cpus and schedulable_idle_cpus (null if unknown). slurm_real_memory_mib is configured RealMemory, not free RAM or guaranteed capacity. Set dedupe=false for partition rows, include_gpu=true for raw GRES and usage. Check parse_status and query.parse_failure_count. Missing GRES usage is unknown.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

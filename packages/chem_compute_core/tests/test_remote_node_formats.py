@@ -78,6 +78,35 @@ def test_cpu_evidence_does_not_mask_a_partial_or_changed_snapshot(monkeypatch, b
     assert node["cpu_state"] == "20/4/0/24" and node["schedulable_idle_cpus"] is None
 
 
+def test_slurm_configured_memory_is_independent_of_free_ram_and_cpu_specialization():
+    remote = load_mcp_module("servers.remote_cluster")
+    control = ("NodeName=old RealMemory=1 FreeMem=160000\n"
+               "NodeName=full RealMemory=191200 FreeMem=210\n"
+               "NodeName=bad RealMemory=N/A\n"
+               "NodeName=dup RealMemory=2000\nNodeName=dup RealMemory=1000")
+    info = "\n".join(f"{name}|idle|4|0/4/0/4|batch|none" for name in ("old", "full", "bad", "dup"))
+    nodes = remote.remote_node_status({"fixture_stdout": info + "\n__CHEM_NODE_CPU__\n" + control})["nodes"]
+    assert [n["slurm_real_memory_mib"] for n in nodes] == [1, 191200, None, None]
+    assert all(n["effective_cpus"] is None for n in nodes)
+
+
+def test_memory_policy_requires_a_positive_integer_and_verified_capacity(tmp_path):
+    tool = "chem_compute_campaign_evaluate_resource_policy"
+    args = skill_example("chem-real-compute-orchestration", tool, case="memory-capacity",
+                         reference="workflows.md")
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as p:
+        initialize_mcp(p)
+        response = call_mcp_tool(p, tool, args, 2)
+        assert [node["node"] for node in response["eligible_nodes"]] == ["big"]
+        assert [r["reasons"] for r in response["rejected_nodes"]] == [
+            ["node_memory_request_exceeds_real_memory"], ["node_real_memory_unknown"],
+        ]
+        args["policy"]["minimum_real_memory_mib"] = True
+        assert call_mcp_tool(p, tool, args, 3)["status"] == "BLOCK"
+        args["policy"].pop("minimum_real_memory_mib")
+        assert len(call_mcp_tool(p, tool, args, 4)["eligible_nodes"]) == 3
+
+
 def test_fixed_width_requires_exact_padding_and_complete_cpu_fields():
     remote = load_mcp_module("servers.remote_cluster")
     damaged = [_row()[:-1], _row() + "x", _row().replace("0/64/0/64", "0/64/x/64"), _row(name="x"*64)]

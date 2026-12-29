@@ -207,7 +207,7 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
             validation = "blocked"
         if not remote_dir:
             task_blockers.append("missing_remote_dir")
-        idle = effective = None
+        idle = effective = real_memory = None
         availability = "not_requested"
         if eligible_nodes is not None:
             availability = "unverified"
@@ -215,6 +215,9 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                 task_blockers.append("node_not_idle_full_node")
             else:
                 snapshot = eligible_nodes[node]
+                real_memory = snapshot.get("slurm_real_memory_mib")
+                if type(real_memory) is int and real_memory > 0 and mem and _memory_mb(mem) > real_memory:
+                    task_blockers.append("node_memory_request_exceeds_real_memory")
                 idle = snapshot.get("schedulable_idle_cpus")
                 effective = snapshot.get("effective_cpus")
                 limits = (idle, effective, snapshot.get("cpus"))
@@ -286,6 +289,7 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                     "effective_cpus": effective,
                     "schedulable_idle_cpus": idle,
                     "cpu_availability": availability,
+                    "slurm_real_memory_mib": real_memory,
                 },
                 "status": status_value,
                 "job_id": job_id,

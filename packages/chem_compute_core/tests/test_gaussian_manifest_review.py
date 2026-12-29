@@ -79,6 +79,18 @@ def test_only_idle_preserves_unknown_separately_from_zero(preview, idle, expecte
         assert row["resource_contract"]["cpu_availability"] == "unverified"
 
 
+@pytest.mark.parametrize("memory,expected", [(1, "BLOCK"), (512, "planned"), (None, "planned")])
+def test_gaussian_idle_cpu_does_not_override_slurm_memory_limit(preview, memory, expected):
+    node = dict(node="gpu-02", cpus=4, schedulable_idle_cpus=4, slurm_real_memory_mib=memory)
+    result = preview(only_idle_nodes=True, nodes=dict(status="ok", parse_status="valid", nodes=[node]))
+    row, = result["submissions"]
+    assert row["status"] == expected
+    assert row["resource_contract"]["slurm_real_memory_mib"] == memory
+    if expected == "BLOCK":
+        assert "node_memory_request_exceeds_real_memory" in row["blockers"]
+        assert not row["slurm_script"]
+
+
 def test_node_filter_uses_the_slurm_full_node_decoder(manifest, monkeypatch):
     import_vasp_server()
     module = importlib.import_module("servers.gaussian_batch_tools")

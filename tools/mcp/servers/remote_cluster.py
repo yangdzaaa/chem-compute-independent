@@ -347,12 +347,12 @@ _CPU_MARKER = "__CHEM_NODE_CPU__"
 
 
 def node_cpu_command(sinfo_command: str) -> str:
-    """One SSH round trip. Only project CPU metadata from the controller."""
+    """Project CPU and configured memory in the existing controller round trip."""
     return (
         sinfo_command + " && { printf '\\n" + _CPU_MARKER + "\\n'; "
         "(set -o pipefail; scontrol show node -o | awk '"
         "{for(i=1;i<=NF;i++) if ($i ~ /^(NodeName|CPUAlloc|CPUTot|CPUEfctv|CoreSpecCount|"
-        "CPUSpecList|ThreadsPerCore)=/) printf \"%s \",$i; print \"\"}') "
+        "CPUSpecList|ThreadsPerCore|RealMemory)=/) printf \"%s \",$i; print \"\"}') "
         "|| printf '__CPU_UNAVAILABLE__\\n'; }"
     )
 
@@ -417,6 +417,10 @@ def _apply_node_capacity(nodes: list[JsonDict], control: str) -> None:
             capacity, idle = _effective_capacity(node, records[node["node"]])
         except (KeyError, ValueError):
             capacity = idle = None
+        # RealMemory is an upper bound, independent of CPU specialization.
+        # Older sites can expose 1 MiB despite ample OS-reported FreeMem.
+        memory = records.get(node["node"], {}).get("RealMemory", "")
+        node["slurm_real_memory_mib"] = int(memory) if re.fullmatch(r"[1-9][0-9]{0,14}", memory) else None
         node.update(effective_cpus=capacity, schedulable_idle_cpus=idle)
 
 

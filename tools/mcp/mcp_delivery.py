@@ -304,6 +304,7 @@ _ROW = (
     "local_batch", "execution_reuse_available", "execution_reused", "execution_cache_available",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
     "node", "state", "cpu_state", "effective_cpus", "schedulable_idle_cpus",
+    "slurm_real_memory_mib",
     "partitions", "eligible_for_full_node_submit", "eligible_reason",
     "gres", "gres_used",
     "scheduler_terminal_confirmed", "status", "result_status", "previous_status", "binding_change",

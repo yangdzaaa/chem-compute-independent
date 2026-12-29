@@ -280,6 +280,8 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 
 `dry_run=true` 不提交。仅在有权查询集群时启用 `only_idle_nodes` 或 `avoid_nodes_with_running_jobs`，预览时这些选项也会读取现场快照。两种筛选都须逐项指定 `node`。后者可用 `avoid_job_name_regex` 限定作业名。快照缺失、解析不完整或筛选条件无效时先修正再查。`resource_contract.schedulable_idle_cpus` 为零时不能安排该项，未知时 `cpu_availability="unverified"`，不能据此宣称立即可用。
 
+指定节点并启用 `only_idle_nodes` 时，若申请内存超过节点配置的 `slurm_real_memory_mib`，该项返回 `node_memory_request_exceeds_real_memory`，不生成脚本或暂存。核实分区和节点条件后重新预览，不能只调低调度内存而保留更大的 Link 0 请求。未取得节点容量时保留未知。
+
 ```json mcp=remote_submit_gaussian_batch_from_manifest case=manifest_preview
 {"server":"gaussian","tool":"remote_submit_gaussian_batch_from_manifest","arguments":{"target":"cluster","manifest_path":"/path/to/project/manifest.json","authorization_ticket_path":"/path/to/authorization.yaml","dry_run":true,"max_submissions":1,"canonical_molecule_ref":"molecule:oh","charge_spin_readiness_ref":"state:neutral-doublet","charge_spin_readiness_status":"PASS"}}
 ```

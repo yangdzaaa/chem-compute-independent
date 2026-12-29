@@ -1420,7 +1420,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_evaluate_resource_policy",
-            description="Evaluate generic node/resource policy constraints against normalized node and job snapshots.",
+            description="Evaluate node/resource policy against normalized node and job snapshots. Optional policy.minimum_real_memory_mib requires a positive integer and excludes nodes with missing or insufficient Slurm RealMemory.",
             input_schema=object_schema(
                 {
                     "nodes": {"type": "array", "items": {"type": "object"}},
