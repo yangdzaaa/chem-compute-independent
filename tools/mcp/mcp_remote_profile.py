@@ -29,8 +29,13 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
         root_error = root_error or blocker
     if root_error:
         effective_root = ""
+    unverified = {
+        "audit_path": None, "evidence": "unverified", "scheduler_commands": [],
+        "module_hints": [], "science_commands": [], "live_probe_performed": False,
+    }
     if not effective_target or not effective_root:
         return {
+            **unverified,
             "status": "needs_configuration",
             "profile_id": REMOTE_PROFILE_ID,
             "default_target": effective_target or None,
@@ -40,7 +45,6 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
                 "CHEM_REMOTE_PROJECT_ROOTS or CHEM_REMOTE_PROJECT_ROOT",
             ],
             "configuration_error": root_error,
-            "live_probe_performed": False,
             "can_promote_to_success": False,
         }
     try:
@@ -57,15 +61,16 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
     except ValueError:
         # The explicit client can fail resolution before profile validation.
         return {
+            **unverified,
             "status": "needs_configuration",
             "profile_id": REMOTE_PROFILE_ID,
+            "default_target": effective_target,
             "configuration_error": "invalid_transport_profile",
             "required_configuration": [
                 "CHEM_COMPUTE_COMMAND_SSH must name an OpenSSH client (ssh or ssh.exe)",
                 "Use a valid SSH target and a bounded absolute remote_root",
             ],
             "remote_root": effective_root,
-            "live_probe_performed": False,
             "can_promote_to_success": False,
         }
     target_aliases = dict(REMOTE_TARGET_ALIASES)

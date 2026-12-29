@@ -586,7 +586,12 @@ class ProjectExecutionRuntime:
         states, resources = [], {}
         for job in jobs:
             row = lookup.get(str(job))
-            if not row or str(job) in errors:
+            error = errors.get(str(job)) or {}
+            historical = (row and not expected.get("owner")
+                          and error.get("failure_class") == "scheduler_terminal_state_unconfirmed"
+                          and str(row.get("JobId")) == str(job) and row.get("WorkDir")
+                          and row["WorkDir"] == arguments.get("remote_workdir"))
+            if not row or (str(job) in errors and not historical):
                 states.append("UNKNOWN")
                 continue
             # Keep observed resource facts visible even when an older task
@@ -595,6 +600,8 @@ class ProjectExecutionRuntime:
             resources[str(job)] = scheduler_resources({**accounting, **row})
             if not expected.get("owner"):
                 errors[str(job)] = {"failure_class": "scheduler_submission_identity_not_bound"}
+                if historical:
+                    errors[str(job)]["observation_error"] = error
                 states.append("UNKNOWN")
                 continue
             owner = str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]

@@ -288,7 +288,9 @@ def test_interrupted_monitor_does_not_promote_an_uncommitted_snapshot(tmp_path, 
         background._atomic_json(directory / "process.json", {"pid": child.pid})
         path = directory / "latest_snapshot.json"
         if damage in {"none", "changed"}:
-            background.monitor_tick(directory, state, lambda _: fixtures.snapshot(job_state="RUNNING"))
+            background.monitor_tick(directory, state, lambda _: {
+                **fixtures.snapshot(job_state="RUNNING"), "target": state["settings"]["target"],
+            })
         background._atomic_json(directory / "state.json", state)
         if damage == "changed":
             # Process died between publication of a new sample and its state receipt.

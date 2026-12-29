@@ -250,7 +250,8 @@ def test_status_only_running_job_excludes_stale_signals_before_classification(st
     assert result["tasks"][0]["status"] == "partial"
 
 
-def test_status_only_accounting_exact_allocation_and_missing_identity():
+@pytest.mark.parametrize("dated", [True, False])
+def test_status_only_accounting_exact_allocation_and_missing_identity(dated):
     cluster = importlib.import_module("servers.remote_cluster")
     frames = (
         monitor_snapshot_frame(source="queue", payload="999_1|compute|x|user|RUNNING|0|1|cn1|/else|\n12")
@@ -259,8 +260,10 @@ def test_status_only_accounting_exact_allocation_and_missing_identity():
         + "".join(monitor_snapshot_frame(source="scontrol", key=job, payload="", status="missing")
                   for job in ("1", "2", "3_1"))
         + monitor_snapshot_frame(source="sacct", key="1,2,3_1", payload=(
-            "JobID|State|ExitCode|WorkDir\n1|COMPLETED|0:0|/test/1\n2.batch|FAILED|1:0|/test/2\n"
-            "3_1|CANCELLED|0:15|/test/3\n3_1|FAILED|1:0|/test/3\n"))
+            "JobID|State|ExitCode|WorkDir|Submit|Start\n"
+            f"1|COMPLETED|0:0|/test/1|2026-11-25T12:00:00|{'2026-11-25T12:01:00' if dated else ''}\n"
+            "2.batch|FAILED|1:0|/test/2||\n"
+            "3_1|CANCELLED|0:15|/test/3||\n3_1|FAILED|1:0|/test/3||\n"))
     )
     result = cluster.remote_vasp_monitor_snapshot({
         "status_only": True, "job_ids": ["1", "2", "3_1"], "fixture_stdout": frames,
@@ -269,7 +272,12 @@ def test_status_only_accounting_exact_allocation_and_missing_identity():
     assert not result["queue"]["jobs"]
     assert result["queue"]["completeness"] == "partial"
     assert result["queue"]["parse_failures"] == ["12"]
-    assert result["jobs"]["lookup_by_job"]["1"]["JobState"] == "COMPLETED"
+    if dated:
+        assert result["jobs"]["lookup_by_job"]["1"]["JobState"] == "COMPLETED"
+    else:
+        assert result["jobs"]["lookup_by_job"]["1"] is None
+        assert result["jobs"]["accounting_by_job"]["1"]["reconciliation_required"]
+        assert result["jobs"]["errors_by_job"]["1"]["failure_class"] == "scheduler_terminal_state_unconfirmed"
     assert result["jobs"]["lookup_by_job"]["2"] is None
     assert result["jobs"]["errors_by_job"]["2"]["failure_class"] == "scheduler_job_not_found"
     assert result["jobs"]["errors_by_job"]["3_1"]["failure_class"] == "scheduler_job_duplicate"

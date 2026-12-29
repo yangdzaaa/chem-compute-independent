@@ -845,6 +845,8 @@ def read_vasp_metadata(workdir: Path, raw_path: object | None) -> JsonDict:
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return {"_metadata_read_error": str(path)}
         except json.JSONDecodeError:
             return {"_metadata_parse_error": str(path)}
         return data if isinstance(data, dict) else {"_metadata_type": type(data).__name__}
@@ -1055,6 +1057,8 @@ def find_duplicate_logical_task_dirs(
     duplicates: list[str] = []
     scanned = 0
     for metadata_path in campaign_root.rglob("metadata.json"):
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            continue
         scanned += 1
         if scanned > 2000:
             break

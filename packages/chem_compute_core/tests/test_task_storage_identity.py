@@ -260,6 +260,7 @@ def test_workbench_reopens_worker_storage_and_respects_stop_after_two_days(datab
             return issued.astimezone(tz) + advance
 
     monkeypatch.setattr(observer, "datetime", Clock)
+    monkeypatch.setattr("chem_compute_ops.workbench_service.datetime", Clock)
     observed = []
     for days in [0, 2, 3]:
         advance = timedelta(days=days)
@@ -276,8 +277,11 @@ def test_workbench_reopens_worker_storage_and_respects_stop_after_two_days(datab
                     "monitor_id": "m1", "status": "monitoring", "settings_revision": 1,
                     "last_sampled_at": issued.isoformat(),
                     "deadline": (issued + timedelta(days=4)).timestamp(),
-                    "last_summary": {"scientific_progress": [{
+                    "last_summary": {"observed_at": issued.isoformat(), "status": "completed",
+                                     "scientific_progress": [{
                         "workdir": args["remote_workdir"], "job_id": "41", "max_force_ev_per_ang": 0.42,
+                        "max_force_atom_1based": 1, "active_max_force_atom_1based": 2,
+                        "latest_force_block_complete": True,
                         "active_max_force_ev_per_ang": 0.019, "force_threshold_ev_per_ang": 0.02,
                         "force_to_threshold_ratio": 0.95, "force_criterion_status": "below_threshold",
                     }]},
@@ -302,6 +306,9 @@ def test_workbench_reopens_worker_storage_and_respects_stop_after_two_days(datab
             force = row["scientific_progress"]
             assert listed["scientific_progress"] == detail["scientific_progress"] == force
             assert force["active_max_force_ev_per_ang"] == 0.019
+            assert force["active_max_force_atom_1based"] == 2
+            assert force["stale"] is bool(days)
+            assert force["force_criterion_status"] == ("unknown" if days else "below_threshold")
             assert force["sampled_at"] == issued.isoformat()
             assert not row["scientific_qualification_passed"]
             assert app.task(args["task_id"]) == original

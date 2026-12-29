@@ -932,6 +932,8 @@ def test_static_preflight_only_defers_an_undeclared_parent(tmp_path: Path) -> No
 @pytest.mark.parametrize("backend", ["local", "remote"])
 def test_preflight_distinguishes_empty_checkpoints_from_observed_files(tmp_path: Path, backend: str):
     vasp = import_vasp_server()
+    # A neighbouring calculation can contain a broken metadata entry.
+    (tmp_path.parent / (tmp_path.name + "-sibling") / "metadata.json").mkdir(parents=True)
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW = 0\nIBRION = -1\n")
     for name in ("WAVECAR", "CHGCAR"):

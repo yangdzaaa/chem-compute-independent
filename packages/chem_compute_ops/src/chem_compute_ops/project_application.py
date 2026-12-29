@@ -794,7 +794,11 @@ class ProjectApplication:
                 "error": job_error, "query_status": query_status,
                 "last_attempt": attempt, "last_successful_observed_at": observed.get("observed_at"),
                 "stale": attempt.get("status") in {"unknown", "blocked", "error"},
-                "identity_verified": identity_verified, "diagnostics": diagnostics,
+                # An unqueried task can still have an independently bound worker sample.
+                # Keep an explicit rejection distinct from the absence of a query.
+                "identity_verified": (None if query_status == "not_observed"
+                                      and "scheduler_identity_verified" not in observed else identity_verified),
+                "diagnostics": diagnostics,
             }
             logs = observed.get("logs")
             if isinstance(logs, list):
