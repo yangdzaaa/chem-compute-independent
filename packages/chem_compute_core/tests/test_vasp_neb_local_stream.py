@@ -1,0 +1,133 @@
+"""Local VASP/NEB terminal evidence across the bounded transport window."""
+
+from itertools import count
+
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from jsonschema import Draft202012Validator
+
+STRUCTURE = "H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n1\nDirect\n0 0 0\n"
+HEADER = " vasp.6.2.1\n executed on Linux\n"
+PADDING = " bounded padding\n" * 20000
+FRAME = """ Iteration 15( 1)
+ POSITION TOTAL-FORCE
+ ---
+ 0 0 0 0.2 0 0
+ ---
+ total drift: 0 0 0
+ free energy TOTEN = -2 eV
+ energy(sigma->0) = -2
+ NEB: projections on to tangent (spring, REAL) 0.03 0.2
+ FORCES: max atom, RMS 0.03 0.02
+"""
+END = " General timing and accounting informations for this job:\n Voluntary context switches: 12\n"
+
+
+def test_local_terminal_images(tmp_path):
+    workdir = tmp_path / "band"
+    workdir.mkdir()
+    (workdir / "INCAR").write_text("IMAGES=1\n")
+    for name in ("00", "01", "02"):
+        (workdir / name).mkdir()
+        (workdir / name / "POSCAR").write_text(STRUCTURE)
+    (workdir / "01/CONTCAR").write_text(STRUCTURE)
+    osz = workdir / "01/OSZICAR"
+    osz.write_text("15 F= -2 E0= -2\n")
+    req = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_neb", case="local_terminal_images")
+    assert (req["server"], req["tool"]) == ("vasp", "vasp_parse_neb")
+    req["arguments"]["workdir"] = str(workdir)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+        schema = call_mcp_tool(proc, "chem_compute_list_tools",
+                               {"server": "vasp", "tool": "vasp_parse_neb", "detail": "full"}, 2)
+        Draft202012Validator(schema["tools"][0]["inputSchema"]).validate(req["arguments"])
+        calls = count(3)
+
+        def read(text):
+            (workdir / "01/OUTCAR").write_text(text)
+            result = call_mcp_tool(proc, "chem_compute_call_tool", req, next(calls))["result"]
+            first, row, last = result["images"]
+            assert first["parser_blockers"] == last["parser_blockers"] == ["endpoint_output_missing"]
+            assert result["status"] == "partial"
+            return row
+
+        prior = " Iteration 14( 2)\n reached required accuracy\n"
+        original = HEADER + prior + PADDING + FRAME + END
+        row = read(original)
+        assert row["parser_blockers"] == ["internal_image_accuracy_not_reached"]
+        assert row["runtime_fatal_status"] == "none_observed"
+        assert row["ionic_step"] == 15 and row["final_energy_ev"] == -2
+        assert row["neb_optimizer_max_force_ev_per_ang"] == 0.03 and row["tangent_force_ev_per_ang"] == 0.2
+        assert read(original.replace("bounded padding", " VERY BAD NEWS!", 1))["runtime_fatal_markers"] == [
+            "very_bad_news"
+        ]
+        assert read(original) == row
+        reached = original.replace(END, " reached required accuracy\n" + END)
+        assert read(reached)["parser_blockers"] == []
+        conflict = read(reached.replace(" Iteration 15( 1)", FRAME + " Iteration 15( 2)"))
+        assert "duplicate_ionic_force_table" in conflict["parser_blockers"]
+        assert conflict.get("neb_optimizer_max_force_ev_per_ang") is None
+        for bad in (reached[:-4], HEADER + reached, reached + HEADER, reached.replace(PADDING, "")[:-4],
+                    HEADER + "x" * 300000 + "\n" + FRAME + END):
+            damaged = read(bad)
+            assert damaged["runtime_fatal_status"] == damaged["required_accuracy"] == "unknown"
+            assert "outcar_truncated_before_runtime_fatal_evidence" in damaged["parser_blockers"]
+        appended = read(reached + " Iteration 15( 2)\n")
+        assert appended["max_force_ev_per_ang"] is None and appended["required_accuracy"] == "unknown"
+        osz.write_text("15 F= -2 E0= -2")
+        assert "oszicar_last_ionic_step_invalid" in read(original)["parser_blockers"]
+        osz.write_text("15 F= -2 E0= -2\n")
+        assert read(original) == row
+
+
+def test_vtst_workbook_uses_only_the_terminal_force_pair(tmp_path):
+    from openpyxl import load_workbook
+
+    (tmp_path / "neb.dat").write_text("0 0\n1 0.3\n2 0.1\n")
+    for i in range(3):
+        (tmp_path / f"{i:02d}").mkdir()
+    old = FRAME.replace("15(", "14(").replace("0.03 0.02", "0.11 0.05").replace(
+        " NEB:", " NEB: forces: par spring, perp REAL, dneb 0 0.22 0\n NEB:", 1,
+    )
+    (tmp_path / "01/OUTCAR").write_text(HEADER + old + FRAME + END)
+    req = skill_example("chem-vasp-real-compute-runbook", "vtst_neb_summarize", case="export_band")
+    req["arguments"]["workdir"] = str(tmp_path)
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+        result = call_mcp_tool(proc, "chem_compute_call_tool", req, 2)["result"]
+    assert result["status"] == "ok"
+    assert result["images"][1]["recent_perpendicular_and_optimizer_ev_per_ang"] == [[0.22, 0.11]]
+    book = load_workbook(tmp_path / "neb-report/profile.xlsx")
+    assert book.active["F3"].value is None
+    assert book.active["G3"].value == 0.03
+    assert book.active["I3"].value == 15
+    book.close()
+
+
+def test_local_scan_budget_changed_file_and_broken_encoding(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    from chem_compute_core import log_stream
+
+    reader = load_mcp_module("servers.vasp_neb_observation")
+    scan = log_stream.scan_text_log
+    path = tmp_path / "OUTCAR"
+    text = HEADER + PADDING + FRAME + END
+    path.write_text(text)
+    size = path.stat().st_size
+    scans = {}
+
+    def mutate(*args, **kwargs):
+        return {**scan(*args, **kwargs), "source_unchanged": False}
+
+    monkeypatch.setattr(log_stream, "scan_text_log", mutate)
+    tail, _ = reader._local_neb_parser_file(path, "OUTCAR", scans=scans, scan_budget=size-1)
+    assert tail.truncated and tail.text.endswith(END) and scans == {}
+    changed, _ = reader._local_neb_parser_file(path, "OUTCAR", scans=scans, scan_budget=size)
+    assert changed.truncated and not changed.text and not scans[tmp_path.name].complete
+    monkeypatch.setattr(log_stream, "scan_text_log", scan)
+    good, _ = reader._local_neb_parser_file(path, "OUTCAR", scans=scans, scan_budget=size)
+    assert good.truncated and good.text.endswith(END) and scans[tmp_path.name].complete
+    path.write_bytes(HEADER.encode() + b"\xff\n" + (FRAME + END).encode())
+    broken, _ = reader._local_neb_parser_file(path, "OUTCAR", scans=scans, scan_budget=size)
+    assert broken.exists and not scans[tmp_path.name].complete and broken.text.endswith(END)

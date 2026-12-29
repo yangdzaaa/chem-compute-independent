@@ -26,7 +26,7 @@ def image_sequence(root: Path, images: str | None) -> tuple[dict[int, Path], lis
     found: dict[int, Path] = {}
     unexpected: list[str] = []
     for path in sorted(root.iterdir()):
-        if not re.fullmatch(r"[0-9]{1,3}", path.name) or not (path.is_dir() or path.is_symlink()):
+        if not re.fullmatch(r"[0-9]+", path.name) or not (path.is_symlink() or path.is_dir()):
             continue
         index = int(path.name)
         if path.is_symlink() or index not in expected or index in found or len(path.name) != 2:

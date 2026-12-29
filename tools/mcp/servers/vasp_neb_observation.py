@@ -37,6 +37,7 @@ from chem_compute_vasp.neb_barrier_qualification import (
 )
 from chem_compute_vasp.neb_observation import (
     NEB_OBSERVATION_MAX_IMAGES,
+    LocalOutcarScan,
     RuntimeFatalState,
     VaspNebImageInput,
     VaspNebObservation,
@@ -46,6 +47,7 @@ from chem_compute_vasp.neb_observation import (
     VaspNebParserFile,
     parse_neb_structure_fingerprint,
     parse_vasp_neb_observation,
+    scan_local_outcar,
 )
 from chem_mcp_shared import (
     PROJECT_ROOT,
@@ -389,9 +391,10 @@ def _remote_vasp_neb_observation(
 
 def _indexed_observation(
     request: VaspNebObservationRequest, path_blockers: Iterable[str] = (),
+    *, local_scans: dict[str, LocalOutcarScan] | None = None,
 ) -> VaspNebObservation:
     """Check holes visible even without an INCAR, keeping individual image results."""
-    observation = parse_vasp_neb_observation(request)
+    observation = parse_vasp_neb_observation(request, local_scans=local_scans)
     blockers = list(path_blockers)
     indices = [int(image.image_id) for image in observation.images]
     if indices:
@@ -410,7 +413,8 @@ def _indexed_observation(
 
 
 def _local_neb_parser_file(
-    path: Path, logical_name: VaspNebParserLogicalName
+    path: Path, logical_name: VaspNebParserLogicalName, *,
+    scans: dict[str, LocalOutcarScan] | None = None, scan_budget: int = 0,
 ) -> tuple[VaspNebParserFile, TransportPathObservation]:
     requested_path = str(path)
     if path.is_symlink():
@@ -454,11 +458,18 @@ def _local_neb_parser_file(
         return parser_file, observation
     full_size = path.stat().st_size
     limit = VASP_NEB_PARSER_FILE_LIMITS[logical_name]
-    with path.open("rb") as handle:
-        if full_size > limit:
-            handle.seek(full_size - limit)
-        raw = handle.read(limit)
-    text = raw.decode("utf-8", errors="ignore")
+    stream = logical_name == "OUTCAR" and scans is not None and limit < full_size <= scan_budget
+    raw = None
+    if not stream:
+        with path.open("rb") as handle:
+            if full_size > limit:
+                handle.seek(full_size - limit)
+            raw = handle.read(limit)
+    text = (raw or b"").decode("utf-8", errors="ignore")
+    if logical_name == "OUTCAR" and scans is not None and (stream or full_size <= limit):
+        text, scan = scan_local_outcar(path, full_size, limit, contents=raw)
+        if scan is not None:
+            scans[path.parent.name] = scan
     observed_size = len(text.encode("utf-8"))
     parser_file = VaspNebParserFile(
         logical_name=logical_name,
@@ -609,6 +620,8 @@ def _local_vasp_neb_observation(
     )
     path_observations.append(stderr_observation)
     image_inputs: list[VaspNebImageInput] = []
+    scans: dict[str, LocalOutcarScan] = {}
+    scan_budget = 128_000_000  # additional streaming budget for the entire local band
     if declared is None and not path_blockers and image_dirs:
         final_index = int(image_dirs[-1].name)
     for image_dir in image_dirs:
@@ -628,7 +641,11 @@ def _local_vasp_neb_observation(
             parser_file, path_observation = _local_neb_parser_file(
                 image_dir / logical_name,
                 logical_name,
+                scans=scans, scan_budget=scan_budget,
             )
+            if (logical_name == "OUTCAR" and image_dir.name in scans
+                    and (parser_file.full_size_bytes or 0) > VASP_NEB_PARSER_FILE_LIMITS[logical_name]):
+                scan_budget -= parser_file.full_size_bytes or 0
             files.append(parser_file)
             path_observations.append(path_observation)
         image_inputs.append(
@@ -672,7 +689,7 @@ def _local_vasp_neb_observation(
         snapshot_runtime_fatal_markers=snapshot_fatal_markers,
         snapshot_runtime_fatal_status=snapshot_fatal_status,
     )
-    return _indexed_observation(request, path_blockers)
+    return _indexed_observation(request, path_blockers, local_scans=scans)
 
 
 def vasp_parse_neb(arguments: JsonDict) -> JsonDict:

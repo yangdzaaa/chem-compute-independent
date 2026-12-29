@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
+from collections import deque
 from itertools import pairwise
 from pathlib import Path
 
+from chem_compute_vasp.neb_band_reader import _ITER, optimizer_summary
+from chem_compute_vasp.neb_progress import _perpendicular
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
@@ -14,36 +16,83 @@ class BandTrace:
     """Consume the same stream as ForceMetrics without a second OUTCAR scan."""
 
     def __init__(self):
-        self.history = []
+        self._reset()
+
+    def _reset(self):
+        self.history = deque(maxlen=10)
+        self._pairs = 0
+        self._step = self._scf = None
         self.climbing = None
         self.elapsed = 0.0
         self.samples = 0
-        self._projection = None
+        self._begin_frame()
+
+    def _begin_frame(self):
+        self._table = False
+        self._invalid = False
+        self._neb_line = ""
+        self._projection = self._optimizer = None
+        self._has_projection = self._has_summary = False
+
+    def _pair(self):
+        if self._invalid or not self._has_summary or (self._step and not self._table):
+            return [None, None]
+        return [self._projection, self._optimizer]
+
+    def _complete_frame(self):
+        pair = self._pair()
+        if None not in pair:
+            self.history.append(pair)
+            self._pairs += 1
+        self._begin_frame()
 
     def consume(self, line):
-        if "NEB:" in line:
+        if line.lstrip().startswith("vasp."):
+            self._reset()
+        elif "Iteration" in line and (iteration := _ITER.search(line)):
+            step, scf = int(iteration[1]), int(iteration[2])
+            if self._step is not None and (
+                step < self._step or (step == self._step and (scf == 1 or scf < self._scf))
+            ):
+                self._reset()
+            if step != self._step:
+                self._complete_frame()
+            elif self._table:
+                self._invalid = True
+            self._step, self._scf = step, scf
+        elif "TOTAL-FORCE" in line:
+            if self._step is None:
+                self._complete_frame()
+            elif self._table:
+                self._invalid = True
+            else:
+                self._begin_frame()
+            self._table = True
+        elif "NEB:" in line:
             if match := re.search(r"NEB:\s+LCLIMB\s+([TF])\b", line):
                 self.climbing = match[1] == "T"
-            if match := re.search(r"forces: par spring, perp REAL, dneb\s+\S+\s+(\S+)", line):
-                self._projection = match[1]
-        elif "TOTAL-FORCE" in line:
-            self._projection = None
-        elif self._projection is not None and "FORCES: max atom," in line:
-            try:
-                perp = float(self._projection)
-                maximum = float(line.split("RMS", 1)[1].strip(" =").split()[0])
-                if all(math.isfinite(v) and v >= 0 for v in (perp, maximum)):
-                    self.history.append([perp, maximum])
-            except (IndexError, ValueError):
-                pass
-            self._projection = None
+            self._neb_line = line
+            if re.match(r"\s*NEB:\s*forces:", line):
+                self._invalid |= self._has_projection or self._has_summary
+                self._projection = _perpendicular(line)
+                self._has_projection = True
+        elif "FORCES:" in line and re.match(r"\s*FORCES:\s*max atom\b", line):
+            self._invalid |= self._has_summary
+            self._has_summary = True
+            if summary := optimizer_summary(self._neb_line + line):
+                self._optimizer = summary[1]
         if "LOOP:" in line and (sample := parse_outcar_loop_seconds(line)):
             self.elapsed += sample[1]
             self.samples += 1
 
     def summary(self):
-        return dict(lclimb_reported=self.climbing, force_samples=len(self.history),
-                    recent_perpendicular_and_optimizer_ev_per_ang=self.history[-10:],
+        latest = self._pair()
+        complete = None not in latest
+        history = list(self.history) + ([latest] if complete else [])
+        return dict(lclimb_reported=self.climbing, force_samples=self._pairs + int(complete),
+                    latest_ionic_step=self._step,
+                    latest_perpendicular_and_optimizer_ev_per_ang=latest,
+                    recent_perpendicular_and_optimizer_ev_per_ang=history[-10:],
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 

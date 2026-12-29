@@ -49,14 +49,14 @@ def report_files(analysis: dict) -> dict[str, bytes]:
     sheet.title = "Sampled NEB"
     sheet.freeze_panes = "B2"
     sheet.append(["Image", "Coordinate" + unit, "Energy (eV)", "Relative (eV)", "Tangent (eV/Å)",
-                  "Perp. (eV/Å)", "Optimizer max (eV/Å)", "Mean LOOP (s)"])
+                  "Perp. (eV/Å)", "Optimizer max (eV/Å)", "Mean LOOP (s)", "OUTCAR ionic step"])
     for i, point in enumerate(data["points"]):
         image = analysis["images"][i] if analysis["images"] else {}
-        trace = image.get("recent_perpendicular_and_optimizer_ev_per_ang") or [[None, None]]
+        latest = image.get("latest_perpendicular_and_optimizer_ev_per_ang") or [None, None]
         sheet.append([i, x[i], point["energy"], f"=C{i+2}-$C$2", point.get("tangent_force_ev_per_ang"),
-                      *trace[-1], image.get("mean_loop_seconds")])
+                      *latest, image.get("mean_loop_seconds"), image.get("latest_ionic_step")])
     end = len(y)+1
-    sheet.auto_filter.ref = f"A1:H{end}"
+    sheet.auto_filter.ref = f"A1:I{end}"
     sheet.append([])
     sheet.append(["Sampled only", "Energy (eV)"])
     sheet.append(["Forward", f"=MAX(C2:C{end})-C2"])

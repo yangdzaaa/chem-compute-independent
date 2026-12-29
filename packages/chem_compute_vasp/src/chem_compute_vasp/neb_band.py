@@ -2,11 +2,11 @@
 import hashlib
 import io
 import math
-import re
 from itertools import pairwise
 
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
+from chem_compute_vasp.neb_band_reader import tangent_projection
 
 
 def _structure(text):
@@ -19,6 +19,19 @@ def _structure(text):
             or not np.isfinite(atoms.cell.array).all() or atoms.cell.volume <= 0):
         raise ValueError("neb_geometry_invalid")
     return atoms, mask
+
+
+def check_terminal_geometry(image, row, atoms):
+    import numpy as np
+    from ase.geometry import find_mic
+
+    if row.get("terminal_positions") is None:
+        return
+    observed = np.asarray(row["terminal_positions"], dtype=float)
+    # The norm of half a unit in each of three five-place Cartesian coordinates.
+    if (observed.shape != atoms.positions.shape or not np.isfinite(observed).all()
+            or np.max(find_mic(observed - atoms.positions, atoms.cell)[1]) > 9e-6):
+        raise ValueError("neb_restart_contcar_frame_mismatch:"+image)
 
 
 def restart_path(snapshot, expected_step):
@@ -51,6 +64,8 @@ def restart_path(snapshot, expected_step):
                 raise ValueError("neb_restart_atom_order_or_cell_mismatch:"+image)
             if fixed and not np.allclose(atoms.positions[fixed], reference.positions[fixed], rtol=0, atol=1e-6):
                 raise ValueError("neb_restart_fixed_atom_moved:"+image)
+        if internal:
+            check_terminal_geometry(image, row, atoms)
         return snapshot_from_ase(atoms, structure_id=name, constraints=(tuple(fixed),) if fixed else ())
 
     request = NebInterpolationRequest(
@@ -104,14 +119,26 @@ def _project(row, image, tags, top_atoms):
     if frame.count("NEB: Tangent") != 1:
         return "tangent_unavailable"
     tangent_text = frame.partition("NEB: Tangent")[2]
-    tangent = _table(tangent_text, 3, len(atoms))
-    values = re.findall(r"projections on to tangent\s*\(spring,\s*REAL\)\s+(\S+)\s+(\S+)", tangent_text)
-    if len(values) != 1:
+    try:
+        tangent = _table(tangent_text, 3, len(atoms))
+    except ValueError:
+        return "invalid_projection"
+    values = tangent_projection(tangent_text)
+    if values is None:
         return "projections_unavailable"
-    spring, real = map(float, values[0])
+    spring, real = values
     norm = math.sqrt(sum(x*x for vector in tangent for x in vector))
     if not math.isfinite(spring-real) or abs(norm-1) > 1e-3:
         return "invalid_projection"
+    # Agreement of the maximum alone cannot detect a common offset in both
+    # projections. Account for five-place tangents and six-place forces.
+    dot = rounding = 0.0
+    for force, tau in zip(forces, tangent, strict=True):
+        for x, t in zip(force, tau, strict=True):
+            dot += x*t
+            rounding += abs(x)*5e-6 + abs(t)*5e-7 + 2.5e-12
+    if not math.isclose(dot, real, rel_tol=0, abs_tol=rounding + 5.1e-7):
+        return "tangent_projection_mismatch"
     projected = [tuple(x+(spring-real)*t for x, t in zip(force, tau, strict=True))
                  for force, tau in zip(forces, tangent, strict=True)]
     metrics = ForceMetrics(mask, lattice=atoms.cell.array)

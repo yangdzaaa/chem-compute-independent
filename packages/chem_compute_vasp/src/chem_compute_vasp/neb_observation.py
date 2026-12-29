@@ -9,8 +9,8 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from functools import lru_cache
-from pathlib import PurePosixPath
-from typing import Literal
+from pathlib import Path, PurePosixPath
+from typing import Literal, NamedTuple
 
 from chem_compute_core.transport_observation import (
     TransportObservationReceipt,
@@ -21,10 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_vasp.checkpoint_probe import scaled_lattice
 from chem_compute_vasp.neb_band_reader import (
+    _ITER,
     frame_energy,
     ionic_footer,
     optimizer_summary,
     oszicar_matches,
+    tangent_projection,
 )
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
@@ -37,31 +39,39 @@ LocalMomentsState = Literal["observed", "missing", "incomplete", "unknown"]
 
 _FLOAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
 _NUMBER_PATTERN = re.compile(_FLOAT)
+_FRAME_MARKERS = re.compile(_ITER.pattern + r"|\bTOTAL-FORCE\b")
 
-_OUTCAR_FATAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("zbrent_fatal_error", re.compile(r"\bZBRENT:\s*fatal error\b", re.IGNORECASE)),
-    ("edddav_error", re.compile(r"\bERROR\s+EDDDAV\b", re.IGNORECASE)),
-    ("eddrmm_error", re.compile(r"\bERROR\s+EDDRMM\b", re.IGNORECASE)),
-    ("very_bad_news", re.compile(r"\bVERY BAD NEWS!\b", re.IGNORECASE)),
+# Each ASCII marker must contain one of its literal hints. Avoid a dozen
+# case-insensitive regex scans of long numeric tables on the common clean path.
+_OUTCAR_FATAL_PATTERNS: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
+    ("zbrent_fatal_error", ("zbrent",), re.compile(r"\bZBRENT:\s*fatal error\b", re.IGNORECASE)),
+    ("edddav_error", ("edddav",), re.compile(r"\bERROR\s+EDDDAV\b", re.IGNORECASE)),
+    ("eddrmm_error", ("eddrmm",), re.compile(r"\bERROR\s+EDDRMM\b", re.IGNORECASE)),
+    ("very_bad_news", ("very bad news!",), re.compile(r"\bVERY BAD NEWS!", re.IGNORECASE)),
     (
         "brmix_serious",
+        ("brmix",),
         re.compile(r"\bBRMIX:\s+very serious problems\b", re.IGNORECASE),
     ),
-    ("zhegv_failed", re.compile(r"\b(?:call to\s+)?ZHEGV\s+failed\b", re.IGNORECASE)),
+    ("zhegv_failed", ("zhegv",), re.compile(r"\b(?:call to\s+)?ZHEGV\s+failed\b", re.IGNORECASE)),
     (
         "internal_error",
+        ("internal error",),
         re.compile(r"\binternal error in subroutine\b", re.IGNORECASE),
     ),
     (
         "segmentation_fault",
+        ("segmentation fault", "sigsegv"),
         re.compile(r"\bsegmentation fault\b|\bSIGSEGV\b", re.IGNORECASE),
     ),
     (
         "walltime_stop",
+        ("exceeded", "time limit"),
         re.compile(r"\bwall\s*time\b.*\bexceeded\b|\btime limit\b", re.IGNORECASE),
     ),
     (
         "out_of_memory",
+        ("memory", "oom"),
         re.compile(
             r"\bout of memory\b|\bOOM\b|\bcannot allocate memory\b",
             re.IGNORECASE,
@@ -69,13 +79,103 @@ _OUTCAR_FATAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "mpi_abort",
+        ("mpi_abort", "mpirun noticed"),
         re.compile(r"\bMPI_Abort\b|\bMPI_ABORT\b|\bmpirun noticed\b", re.IGNORECASE),
     ),
     (
         "forrtl_error",
+        ("forrtl",),
         re.compile(r"\bforrtl:\s*(?:severe|error)\b", re.IGNORECASE),
     ),
 )
+
+
+def _fatal_markers(text: str) -> tuple[str, ...]:
+    lower = text.lower() if text.isascii() else None
+    return tuple(
+        name for name, hints, pattern in _OUTCAR_FATAL_PATTERNS
+        if (lower is None or any(hint in lower for hint in hints)) and pattern.search(text)
+    )
+
+
+class LocalOutcarScan(NamedTuple):
+    """Private cache key for a local stream, never accepted in the transport schema."""
+
+    sha256: str
+    complete: bool
+    multiple_runs: bool
+    fatal_markers: tuple[str, ...]
+    duplicate_force_table: bool = False
+
+
+def scan_local_outcar(
+    path: Path, size: int, limit: int, *, contents: bytes | None = None,
+) -> tuple[str, LocalOutcarScan | None]:
+    """Keep the same bounded tail while checking the whole immutable local log."""
+    if contents is not None and size <= limit and not re.search(rb"(?im)^[ \t]*executed on\s+", contents):
+        # Preserve compact exports lacking the native timing footer convention.
+        return contents.decode("utf-8", errors="ignore"), None
+    try:
+        return _scan_outcar(path, size, limit, contents)
+    except (ValueError, OSError):
+        # A changing file or unbounded line must not suppress other images.
+        return "", LocalOutcarScan("", False, False, ())
+
+
+def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> tuple[str, LocalOutcarScan]:
+    from chem_compute_core.log_stream import scan_text_log
+
+    markers: set[str] = set()
+    headers = previous = electronic = consumed = tables = 0
+    reset = False
+    tail = ""
+    carry = ""
+    clean = True
+
+    def consume(block: str) -> None:
+        nonlocal headers, previous, electronic, reset, tail, consumed, clean, carry, tables
+        consumed += len(block)
+        if consumed > size:
+            raise ValueError("neb_outcar_changed_during_scan")
+        if "\ufffd" in block or "\0" in block:
+            # Preserve token boundaries and byte limits without allowing a
+            # replacement character (three UTF-8 bytes) to expand the receipt.
+            clean = False
+            block = block.replace("\ufffd", "?").replace("\0", "?")
+        headers += len(re.findall(r"(?im)^[ \t]*vasp\.\d", block))
+        for match in _FRAME_MARKERS.finditer(block):
+            if match[1] is None:
+                tables += 1
+                continue
+            step, scf = int(match[1]), int(match[2])
+            if step != previous:
+                tables = 0
+            if step < previous or (step == previous and (scf == 1 or scf < electronic)):
+                reset = True
+            previous, electronic = step, scf
+        # Some fatal patterns allow whitespace across a line boundary.
+        markers.update(_fatal_markers(carry + block))
+        if stripped := block.rstrip():
+            carry = stripped.rpartition("\n")[2] + "\n"
+        tail = (tail + block)[-limit:]
+
+    identity = scan_text_log(path, consume, buffer_bytes=limit, contents=contents)
+    if not identity["source_unchanged"] or identity["source_bytes"] != size or path.is_symlink():
+        raise ValueError("neb_outcar_changed_during_scan")
+    # Ignore any partial line at the head of the bounded tail, including
+    # the suffix of a number or a marker split by the byte limit.
+    text = tail.encode()[-limit:].partition(b"\n")[2].decode("utf-8") if size > limit else tail
+    iterations = list(_ITER.finditer(text))
+    last = text[iterations[-1].end():] if iterations else ""
+    complete = bool(
+        clean and headers == 1 and not reset and previous > 0
+        and re.search(r"(?im)^[ \t]*General timing and accounting\b", last)
+        and re.search(r"(?im)^[ \t]*Voluntary context switches:\s*\d+[ \t]*\r?\n\s*\Z", last)
+    )
+    return text, LocalOutcarScan(
+        identity["source_sha256"], complete, headers > 1 or reset,
+        tuple(name for name, _, _ in _OUTCAR_FATAL_PATTERNS if name in markers), tables > 1,
+    )
 
 
 class VaspNebObservationStatus(StrEnum):
@@ -249,6 +349,9 @@ class VaspNebImageObservation(BaseModel):
     neb_optimizer_max_force_ev_per_ang: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None,
     )
+    tangent_force_ev_per_ang: float | None = Field(
+        default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
+    )
     required_accuracy: Literal["reached", "not_reached", "unknown"]
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
@@ -295,7 +398,9 @@ class VaspNebObservation(BaseModel):
     can_promote_to_success: Literal[False] = False
 
 
-def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObservation:
+def parse_vasp_neb_observation(
+    request: VaspNebObservationRequest, *, local_scans: dict[str, LocalOutcarScan] | None = None,
+) -> VaspNebObservation:
     if request.transport_receipt.status in {
         TransportReceiptStatus.BLOCKED,
         TransportReceiptStatus.FAILED,
@@ -336,7 +441,8 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
                 )
             ),
         )
-    images = tuple(_cached_image(image) for image in request.images)
+    scans = local_scans if request.path_domain == TransportPathDomain.LOCAL_FILESYSTEM else None
+    images = tuple(_cached_image(image, (scans or {}).get(image.image_id)) for image in request.images)
     if request.snapshot_runtime_fatal_markers:
         images = tuple(
             image
@@ -359,6 +465,9 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
     blockers = tuple(
         f"image:{image.image_id}:{blocker}" for image in images for blocker in image.parser_blockers
     )
+    steps = {image.ionic_step for image in images if image.role == "internal" and image.ionic_step}
+    if len(steps) > 1:
+        blockers = (*blockers, "internal_ionic_step_mismatch")
     if request.snapshot_runtime_fatal_markers:
         blockers = (*blockers, "snapshot_runtime_fatal_markers_observed")
     return VaspNebObservation(
@@ -389,19 +498,19 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
 
 
 @lru_cache(maxsize=32)
-def _cached_image(image: VaspNebImageInput) -> VaspNebImageObservation:
+def _cached_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) -> VaspNebImageObservation:
     """Reuse only immutable file observations. Snapshot failures are applied separately."""
-    return _parse_image(image)
+    return _parse_image(image, scan) if scan else _parse_image(image)
 
 
-def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
+def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) -> VaspNebImageObservation:
     files: dict[str, VaspNebParserFile] = {item.logical_name: item for item in image.files}
     oszicar = files.get("OSZICAR")
     outcar = files.get("OUTCAR")
     oszicar_text = oszicar.text if oszicar is not None and oszicar.exists else ""
     outcar_text = outcar.text if outcar is not None and outcar.exists else ""
     # Old runs and prior ionic cycles cannot supply a restarted image's final forces.
-    boundaries = list(re.finditer(r"(?im)^[ \t]*vasp\.\d|\bIteration\s+\d+\s*\(\s*1\s*\)", outcar_text))
+    boundaries = list(re.finditer(r"(?im)^[ \t]*vasp\.\d|" + _ITER.pattern, outcar_text))
     final_cycle = outcar_text[boundaries[-1].start():] if boundaries else outcar_text
     ionic_step, oszicar_energy, oszicar_e0, pending = _parse_latest_oszicar(oszicar_text)
     # The final SCF iteration often has exactly the same energy as the ionic
@@ -418,14 +527,26 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         final_cycle,
         expected_atom_count=structure.atom_count if structure is not None else None,
     )
-    required_accuracy = _required_accuracy(outcar, final_cycle)
-    fatal_markers, fatal_status = _runtime_fatals(outcar)
+    if scan:
+        fatal_markers = scan.fatal_markers
+        fatal_status = "observed" if fatal_markers else "none_observed" if scan.complete else "unknown"
+        if scan.complete:
+            required_accuracy = "reached" if _accuracy_marker(final_cycle) else "not_reached"
+        else:
+            required_accuracy = "unknown"
+    else:
+        required_accuracy = _required_accuracy(outcar, final_cycle)
+        fatal_markers, fatal_status = _runtime_fatals(outcar)
     local_moments, local_moments_status = _parse_local_moments(
         outcar,
         structure,
         final_cycle,
     )
     blockers: list[str] = []
+    if scan and not scan.sha256:
+        blockers.append("outcar_stream_unreadable_or_changed")
+    if scan and scan.multiple_runs:
+        blockers.append("outcar_contains_multiple_runs")
     if ionic_step is None:
         blockers.append("oszicar_has_no_ionic_step")
     elif oszicar_energy is None or oszicar_e0 is None:
@@ -458,12 +579,30 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     if image.role != "internal" and not outcar_text and not oszicar_text and structure is not None:
         blockers = ["endpoint_output_missing"]
     optimizer_max = None
+    tangent = None
+    if image.role == "internal" and iterations and (
+        final_cycle.count("TOTAL-FORCE") > 1 or (scan and scan.duplicate_force_table)
+    ):
+        blockers.append("duplicate_ionic_force_table")
+    if image.role == "internal" and scan and scan.complete and "NEB:" not in tail:
+        blockers.append("neb_optimizer_summary_missing")
     if image.role == "internal" and max_force is not None and "NEB:" in tail:
         summary = optimizer_summary(tail)
         if summary is not None:
             optimizer_max = summary[1]
         elif re.search(r"(?m)^[ \t]*FORCES:[ \t]*max atom\b", tail):
             blockers.append("neb_optimizer_summary_invalid")
+        elif iterations:
+            blockers.append("neb_optimizer_summary_missing")
+        if projection := tangent_projection(tail):
+            tangent = projection[1]
+        elif "projections on to tangent" in tail:
+            blockers.append("neb_tangent_projection_invalid")
+        elif scan and scan.complete:
+            blockers.append("neb_tangent_projection_missing")
+        if any(b.startswith("oszicar_") or b in {"duplicate_ionic_force_table", "latest_cycle_energy_missing"}
+               for b in blockers):
+            optimizer_max = tangent = None
     return VaspNebImageObservation(
         image_id=image.image_id,
         role=image.role,
@@ -474,6 +613,7 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         energy_sigma0_ev=sigma0,
         max_force_ev_per_ang=max_force,
         neb_optimizer_max_force_ev_per_ang=optimizer_max,
+        tangent_force_ev_per_ang=tangent,
         required_accuracy=required_accuracy,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,
@@ -487,8 +627,8 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
 def _parse_latest_oszicar(text: str) -> tuple[int | None, float | None, float | None, bool]:
     """Retain the last observed step but never fall back past a torn ionic footer."""
     pending = False
-    for line in reversed(text.splitlines()):
-        if re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
+    for line in reversed(text.splitlines(keepends=True)):
+        if re.match(r"^\s*(DAV|RMM|CG|CGA)\s*:", line):
             pending = True
         else:
             try:
@@ -496,6 +636,8 @@ def _parse_latest_oszicar(text: str) -> tuple[int | None, float | None, float | 
             except ValueError:
                 return None, None, None, pending
             if footer is not None:
+                if not line.endswith("\n"):
+                    return footer[0], None, None, pending
                 return *footer, pending
     return None, None, None, pending
 
@@ -539,10 +681,14 @@ def _parse_last_complete_force(
     return None
 
 
+def _accuracy_marker(text: str) -> bool:
+    return bool(re.search(r"(?im)^[ \t]*reached required accuracy\b", text))
+
+
 def _required_accuracy(outcar: VaspNebParserFile | None, final_cycle: str) -> RequiredAccuracyState:
     if outcar is None or not outcar.exists:
         return "unknown"
-    if "reached required accuracy" in final_cycle.casefold():
+    if _accuracy_marker(final_cycle):
         return "reached"
     return "unknown" if outcar.truncated else "not_reached"
 
@@ -552,9 +698,7 @@ def _runtime_fatals(
 ) -> tuple[tuple[str, ...], RuntimeFatalState]:
     if outcar is None or not outcar.exists:
         return (), "unknown"
-    markers = tuple(
-        marker for marker, pattern in _OUTCAR_FATAL_PATTERNS if pattern.search(outcar.text)
-    )
+    markers = _fatal_markers(outcar.text)
     if markers:
         return markers, "observed"
     if outcar.truncated:

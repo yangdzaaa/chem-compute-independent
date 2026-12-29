@@ -390,6 +390,18 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 
 ## 路径与逐像诊断
 
+检查回收的本地路径时，先逐图读取末步。
+
+```json mcp=vasp_parse_neb case=local_terminal_images
+{"server":"vasp","tool":"vasp_parse_neb","arguments":{"backend":"local","workdir":"/path/to/collected-neb"}}
+```
+
+本地 OUTCAR 超过 256 KiB 尾窗时，按整条带额外最多 128,000,000 字节流式核对完整日志。单段、正常结尾但未达精度的内图会报告 `internal_image_accuracy_not_reached`，可读同一步的能量和力。截断、拼接、扫描期间有变化或超出预算时，缺失证据保持未知。远端尾窗不能替代本地全日志。发现致命标记先核实作业与输出来源。缺证、异常或未收敛的路径不报告势垒或过渡态。
+
+逐像进展只在同一作业、同一分配周期、编号连续且唯一的前后快照间比较。电子步推进不代表完成离子步。垂直力与优化器最大力分别核对同一步，缺项不从旧步补。若 OUTCAR 已有更新的离子能量表而 OSZICAR 滞后，等文件同步后重读。切向投影缺失或不一致时保留独立可核对的优化器摘要，暂停逐原子归因和势垒判定。
+
+续算预览核对所有内图的步号。有原生终态 OUTCAR 时，还会将最后力表的坐标与 CONTCAR 作周期最小镜像比较。没有离子日志的独立几何暂存无法证明步号。核对 `checkpoint_step`、端点和各图结构哈希后再决定是否继续。几何重启可用不代表路径达标。
+
 本地回收后检查编号缺口、各像的 `parser_blockers` 和最新完整离子步。缺 INCAR 时仍能检出可见编号间的缺像，但无法证明末端之后没有缺像。OSZICAR 末条损坏或有新电子步时，先补齐该像同一轮日志。保留的旧能量仅供诊断。
 
 遇到 `oszicar_last_ionic_step_invalid` 或 `oszicar_outcar_step_mismatch`，先核对 OSZICAR 同一步的 F、E0 和 OUTCAR 迭代号。`latest_cycle_energy_missing` 时查看力表后的离子步 TOTEN（eV），不能用先前的电子步能量补齐。`neb_optimizer_summary_invalid` 时核对该步投影力摘要是否唯一且完整。仅重新回收受影响图像的对应文件再复核，缺端点能量或路径未收敛时不据此给出势垒。
@@ -398,7 +410,7 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_check","arguments":{"backend":"local","workdir":"/path/to/collected-neb"}}
 ```
 
-项目资格复核使用当前计算任务引用和与之绑定的完整证据。只有通过项目上下文、逐文件哈希、路径与势垒等检查才可能返回 `internal_review_candidate`。核对 `energy_convention`，勿混用 TOTEN 和 σ→0。缺证时恢复原任务快照，不能把 MLIP 路径或模型能量当成 VASP 端点及中间像。
+项目资格复核使用当前计算任务引用和与之绑定的完整证据。只有通过项目上下文、逐文件哈希、路径与势垒等检查才可能返回 `internal_review_candidate`。若报 `observation_image_sequence_invalid`，核对每张图的数字编号是否唯一、连续、按路径递增。核对 `energy_convention`，勿混用 TOTEN 和 σ→0。缺证时恢复原任务快照，不能把 MLIP 路径或模型能量当成 VASP 端点及中间像。
 
 ```json mcp=vasp_neb_qualify_project case=bound_neb
 {"server":"vasp","tool":"vasp_neb_qualify_project","arguments":{"project_root":"/path/to/project","task_ref":{"ref_id":"task.vasp.neb","ref_type":"calculation_task"}}}
@@ -438,7 +450,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 {"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}
 ```
 
-根据实际依据填写变更理由。继承时若父 INCAR 缺少会被模板自动加入的参数，按 neb_inheritance_requires_explicit_profile_values 提示核对后显式选择。查看 prepare_stages.local_generation.missing_incar_parameter_reasons 补足缺项。band_history 按共同步列出最大力和最大相邻磁矩差，逐原子排名只对应最新完整步。
+对照 `neb_restart.incar_overrides` 的 before 和 after 填写实际变更理由。沿用父参数时省略示例中的覆盖项和对应理由。继承时若父 INCAR 缺少会被模板自动加入的参数，按 neb_inheritance_requires_explicit_profile_values 提示核对后显式选择。查看 prepare_stages.local_generation.missing_incar_parameter_reasons 补足缺项。band_history 按共同步列出最大力和最大相邻磁矩差，逐原子排名只对应最新完整步。
 
 生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
 
@@ -462,9 +474,11 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 {"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/path/to/retry/00/POSCAR","final_poscar":"/path/to/retry/09/POSCAR","neb_images":8,"incar":{"IMAGES":8,"LSCALAPACK":".FALSE."},"recovery_source_dir":"/path/to/original"}}
 ```
 
-For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.
+本地 [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) 的 `sampled_only` 结果仅给出采样峰相对两端的能差。核对正反方向、编号、几何和步号。目录别名、符号链接或重复 IMAGES 声明会阻断采样峰判定。即使采样曲线完整，也需另核对整带收敛及势垒资格。
 
-用 output_activity 筛查长时间无输出。仅对同一运行中的作业比较连续快照。静默超过 900 秒且超过已知最近电子步耗时的十倍时，按全部或部分图像提示。同步等待、缓冲和慢步都可能引起静默。不得据此自动取消。完整日志的 recent_perpendicular_and_optimizer_ev_per_ang 每行依次为垂直力与优化器最大力，取最近十次完整记录。lclimb_reported 仅表示 VASP 打印的设置。
+用 output_activity 筛查长时间无输出。仅对同一运行中的作业比较连续快照。静默超过 900 秒且超过已知最近电子步耗时的十倍时，按全部或部分图像提示。同步等待、缓冲和慢步都可能引起静默。不得据此自动取消。
+
+VTST 回执的 `recent_perpendicular_and_optimizer_ev_per_ang` 是最近十对完整记录，每对依次为垂直力和优化器最大力。核对当前帧时看 `latest_ionic_step` 和 `latest_perpendicular_and_optimizer_ev_per_ang`。Excel 的 F、G 列只采用当前帧，缺值留空，I 列列出可读的 OUTCAR 步号。逐像步号不一致或无法与 neb.dat 对齐时，不用这些力判断整带收敛。`lclimb_reported` 仅表示 VASP 打印的设置。
 
 ## 路径导出与鞍点候选
 
