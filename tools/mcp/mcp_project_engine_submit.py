@@ -4,10 +4,12 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+from chem_compute_ops.remote_observation import submission_acknowledged, unconfirmed_job_ids
 from chem_mcp_shared import JsonDict
 from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import _project_facade_projection as _project_facade_projection
+from mcp_project_context import _project_submission_job_id
 from mcp_vasp_prepare import prepared_vasp_inputs_match
 from servers.authorization import (
     authorization_record_execution,
@@ -155,6 +157,24 @@ def _project_facade_engine_submit(
             "exception_type": type(exc).__name__,
             "retry_permitted": False,
         }
+    if project_authorization is not None or ticket is not None:
+        # The execution log is itself a recovery source. Check the acknowledgement
+        # before recording a job, not just when presenting the project response.
+        if not isinstance(result, dict) or not result.get("status"):
+            result = {"status": "uncertain", "submission_attempted": True, "submission_uncertain": True,
+                      "retry_permitted": False, "next_action": "reconcile",
+                      "blockers": ["scheduler_receipt_unconfirmed"],
+                      "unconfirmed_job_ids": unconfirmed_job_ids(result if isinstance(result, dict) else {})}
+        job_id = _project_submission_job_id(result)
+        if (result.get("submission_performed") is True or result.get("status") == "submitted"
+                or result.get("job_id") or result.get("scheduler_job_id")) and (
+            not job_id or not submission_acknowledged(job_id, result)
+        ):
+            hints = unconfirmed_job_ids(result)
+            result = {k: v for k, v in result.items() if k not in ("job_id", "scheduler_job_id", "job_ids")}
+            result.update(status="uncertain", submission_attempted=True, submission_performed=False,
+                          submission_uncertain=True, scheduler_accepted=None, retry_permitted=False,
+                          next_action="reconcile", unconfirmed_job_ids=hints, can_submit=False)
     if project_authorization is not None and not result.get("execution_record"):
         try:
             result["execution_record"] = record_project_execution(

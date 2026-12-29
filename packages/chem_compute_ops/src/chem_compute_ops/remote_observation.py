@@ -19,6 +19,7 @@ from chem_compute_core.runtime_support import (
     run_remote_snapshot_process,
 )
 from chem_compute_core.slurm_queue import (
+    SLURM_CLUSTER_SUFFIX,
     SLURM_JOB_NUMBER,
     SLURM_TERMINAL_STATES,
     normalize_scheduler_workdir,
@@ -293,26 +294,23 @@ def submission_guard_rejection(result: JsonDict, target: str | None = None) -> s
     return None
 
 
-def scheduler_receipt_conflict(receipt: JsonDict, job_id: str | None, target: str | None = None) -> bool:
-    """Check corroboration of one job. Never promote a metadata-only ID."""
-    if not job_id or submission_requires_reconciliation(receipt, "submitted"):
+def submission_identity_conflict(receipt: JsonDict, job_id: str, *, reused: bool = False) -> bool:
+    """Validate a single scheduler handle, independent of post-submit bookkeeping."""
+    if (receipt.get("submission_uncertain") or receipt.get("submission_simulated")
+            or receipt.get("unconfirmed_job_ids") or receipt.get("simulation_only")
+            or str(receipt.get("status", "")).lower() in {
+                "uncertain", "submission_uncertain", "submission_result_unknown",
+            }):
         return True
-    if not scheduler_transport_matches(receipt, target):
-        return True
-    if str(receipt.get("persistence_status")).strip().lower() == "failed":
+    confirmations = ("scheduler_accepted", "scheduler_submit_outcome_known", "scheduler_submission_confirmed")
+    if not reused:
+        confirmations += ("scheduler_request_sent", "submission_attempted", "submission_performed",
+                          "scheduler_submit_attempted")
+    if any(receipt[key] is not True for key in confirmations if key in receipt):
         return True
     if "exit_code" in receipt and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
         return True
-    if any(receipt.get(k) for k in (
-        "timed_out", "stdout_truncated", "stderr_truncated", "retry_permitted", "resubmission_permitted",
-    )):
-        return True
-    if any(receipt.get(key) is not True for key in (
-        "scheduler_request_sent", "scheduler_accepted", "submission_attempted", "submission_performed",
-        "scheduler_submit_outcome_known", "scheduler_submission_confirmed", "scheduler_submit_attempted",
-    ) if key in receipt):
-        return True
-    if any(receipt.get(k) for k in ("recording_error", "blockers", "failure_class", "unconfirmed_job_ids")):
+    if any(receipt.get(k) for k in ("timed_out", "stdout_truncated", "stderr_truncated")):
         return True
     for key in ("job_id", "scheduler_job_id", "job_ids"):
         if key not in receipt:
@@ -321,6 +319,47 @@ def scheduler_receipt_conflict(receipt: JsonDict, job_id: str | None, target: st
         if (not isinstance(values, (list, tuple)) or len(values) != 1
                 or type(values[0]) not in (str, int) or str(values[0]) != job_id):
             return True
+    return False
+
+
+def submission_acknowledged(job_id: str, *receipts: JsonDict, reused: bool = False) -> bool:
+    """Check envelope and transport identities before recording a job or attaching its monitor."""
+    for receipt in receipts:
+        if submission_identity_conflict(receipt, job_id, reused=reused):
+            return False
+        if receipt.get("call_status") == "error" or receipt.get("target_call_status") == "error":
+            return False
+        reasons = receipt.get("blockers")
+        if isinstance(reasons, (tuple, list)) and "scheduler_receipt_unconfirmed" in reasons:
+            return False
+        for key in ("execution", "execution_summary"):
+            process = receipt.get(key)
+            if not isinstance(process, dict):
+                continue
+            if (submission_identity_conflict(process, job_id, reused=reused)
+                    or process.get("status") in ("failed", "timeout", "unknown", "blocked")
+                    or process.get("failure_class")):
+                return False
+            stdout = str(process.get("stdout") or "").strip()
+            match = re.fullmatch(rf"(?:Submitted batch job )?({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}", stdout)
+            if (match and match.group(1) != job_id) or (not match and "Submitted batch job" in stdout):
+                return False
+    return True
+
+
+def scheduler_receipt_conflict(receipt: JsonDict, job_id: str | None, target: str | None = None) -> bool:
+    """Check corroboration of one job. Never promote a metadata-only ID."""
+    if not job_id or submission_requires_reconciliation(receipt, "submitted"):
+        return True
+    if not scheduler_transport_matches(receipt, target):
+        return True
+    if str(receipt.get("persistence_status")).strip().lower() == "failed":
+        return True
+    if submission_identity_conflict(receipt, job_id):
+        return True
+    if any(receipt.get(k) for k in ("retry_permitted", "resubmission_permitted",
+                                    "recording_error", "blockers", "failure_class")):
+        return True
     # A login shell or a site wrapper can print warnings alongside a valid
     # receipt. Explicit scheduler failures or a second acknowledgement differ.
     stderr = str(receipt.get("stderr") or "")

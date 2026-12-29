@@ -32,6 +32,15 @@ def test_lifecycle_preflight_requires_explicit_success(monkeypatch, result):
 
 @pytest.mark.parametrize(("receipt", "status", "confirmed", "known"), [
     ({"status": "submitted", "job_id": "381"}, "submitted", True, True),
+    *[({"status": "REVIEW", "job_id": "381", "blockers": [reason],
+        "scheduler_accepted": True, "scheduler_request_sent": True, "next_action": "reconcile",
+        "submission_attempted": True, "resubmission_permitted": False}, "REVIEW", True, True)
+      for reason in ("recovery_attempt_record_failed", "gaussian_provenance_update_failed",
+                     "gaussian_execution_record_failed")],
+    *[({"status": "submitted", "job_id": "381", **conflict}, "REVIEW", False, False)
+      for conflict in ({"scheduler_accepted": False}, {"submission_uncertain": True},
+                       {"job_ids": ["381", "382"]}, {"scheduler_job_id": "382"},
+                       {"scheduler_request_sent": False}, {"scheduler_submit_outcome_known": False})],
     ({"status": "REVIEW", "job_id": "381", "blockers": ["post_submit_verification_failed"]},
      "REVIEW", True, True),
     ({"status": "REVIEW", "blockers": ["scheduler_receipt_unconfirmed"],
@@ -70,6 +79,29 @@ def test_lifecycle_gaussian_acknowledgement_controls_monitor(
     if not known:
         assert outcome["resubmission_permitted"] is False
         assert outcome["next_action"] == "reconcile"
+
+
+def test_simulated_submission_does_not_attach_a_live_monitor(monkeypatch, tmp_path):
+    submit = load_mcp_module("mcp_lifecycle_submit")
+    monkeypatch.setattr(submit, "validate_project_lease_scope", lambda *a, **kw: {
+        "status": "authorized", "lease_path": str(tmp_path / "lease"), "lease_id": "test",
+    })
+    monkeypatch.setattr(submit, "lifecycle_delegate_tool", lambda **kw: {
+        "call_status": "ok",
+        "result": {"status": "submitted", "job_id": "381", "submission_simulated": True},
+    })
+    monkeypatch.setattr(load_mcp_module("project_background"), "register_submission_monitor",
+                        lambda *a, **kw: pytest.fail("simulation registered a real monitor"))
+    args = {"engine": "gaussian", "project_root": str(tmp_path), "execute": True,
+            "submit_arguments": {"workdir": "/scratch/project/one"}}
+    reply = submit.chem_compute_real_run_submit(args)
+    assert reply["simulation_only"] and not reply["scheduler_submit_attempted"]
+    assert not reply["scheduler_submission_confirmed"] and reply["status"] != "submitted"
+    result = load_mcp_module("mcp_project_context")._project_facade_projection(
+        action="submit", project_root=tmp_path, task_id="fixture", engine="gaussian",
+        workdir=tmp_path, backend="remote", execution_allowed=True, delegated=reply,
+    )
+    assert result["simulation_only"] and not result["scheduler_accepted"] and not result.get("job_id")
 
 
 @pytest.mark.parametrize("receipt", [

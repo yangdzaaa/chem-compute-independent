@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from chem_compute_ops.remote_observation import submission_acknowledged
 from chem_mcp_shared import JsonDict
 from mcp_lifecycle_preflight import real_run_submit_target
 from mcp_lifecycle_values import (
@@ -183,6 +184,10 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
         unconfirmed = valid_blockers and "scheduler_receipt_unconfirmed" in blockers
         post_submit = valid_blockers and (
             "post_submit_verification_failed" in blockers or "recovery_lineage_write_failed" in blockers
+            or (result.get("scheduler_accepted") is True and any(key in blockers for key in (
+                "gaussian_execution_record_failed", "gaussian_provenance_update_failed",
+                "recovery_attempt_record_failed",
+            )))
         )
         scheduler_submitted = (
             call_ok and job_id is not None and valid_blockers and not unconfirmed
@@ -193,6 +198,11 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
                 "submitted", "submission_result_unknown", "uncertain",
             ) or result.get("submission_attempted") is True
         )
+    simulated = submitted.get("submission_simulated") is True or result.get("submission_simulated") is True
+    if simulated:
+        scheduler_submit_attempted = scheduler_submitted = False
+    elif scheduler_submitted and job_id is not None:
+        scheduler_submitted = submission_acknowledged(job_id, result, submitted)
     submission_result_unknown = scheduler_submit_attempted and not scheduler_submitted
     blocked = lifecycle_target_result_is_blocking(
         call_status=delegated.get("call_status"),
@@ -230,8 +240,13 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
         "claim_release_performed": False,
         **lifecycle_boundary_fields(),
     }
-    if submission_result_unknown:
+    if simulated:
+        response.update(submission_simulated=True, simulation_only=True)
+    elif submission_result_unknown:
         response.update(resubmission_permitted=False, next_action="reconcile")
+    elif scheduler_submitted and (result.get("next_action") == "reconcile"
+                                  or result.get("persistence_status") == "failed"):
+        response.update(resubmission_permitted=False, retry_permitted=False, next_action="reconcile")
     # Direct router submissions have no project-task decorator. When the
     # caller explicitly enables the shared follow-up, register only the exact
     # scheduler ID returned by the submitter; never discover account jobs.

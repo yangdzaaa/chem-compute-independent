@@ -937,7 +937,8 @@ def test_project_status_includes_observed_job_progress(project, monkeypatch):
     assert result["details"]["progress"]["electronic_steps"] == 7
 
 
-def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(project, monkeypatch):
+@pytest.mark.parametrize("fault", ["timeout", "id_mismatch", "not_accepted", "receipt_missing"])
+def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(project, monkeypatch, fault):
     server, args, evidence = project
     from servers import authorization, vasp_submission
 
@@ -952,8 +953,17 @@ def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(proje
         }
     )
 
+    attempts = []
+
     def uncertain(_):
-        raise TimeoutError("no response")
+        attempts.append(True)
+        if fault == "timeout":
+            raise TimeoutError("no response")
+        if fault == "receipt_missing":
+            return None
+        conflict = {"scheduler_job_id": "124"} if fault == "id_mismatch" else {"scheduler_accepted": False}
+        return {"status": "submitted", "job_id": "123", "submission_attempted": True,
+                "submission_performed": True, **conflict}
 
     monkeypatch.setattr(vasp_submission, "submit_vasp_job", uncertain)
     result = server.chem_compute_project_submit({**args, "execute": True})
@@ -968,3 +978,10 @@ def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(proje
         for line in path.read_text().splitlines()
     ]
     assert {row["status"] for row in records} == {"started", "uncertain"}
+    assert not any(r.get("job_id") or r.get("job_ids") for r in records)
+    assert not any(result.get(k) for k in ("job_ids", "job_id", "scheduler_accepted"))
+    assert not result.get("background_monitor", {}).get("monitor_id")
+    if fault == "id_mismatch":
+        assert set(result["details"]["submission"]["unconfirmed_job_ids"]) == {"123", "124"}
+    retry = server.chem_compute_project_submit({**args, "execute": True})
+    assert retry["next_action"] == "reconcile" and len(attempts) == 1

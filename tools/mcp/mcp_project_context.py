@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.execution_mode import active_execution_mode, configured_execution_mode
+from chem_compute_ops.remote_observation import submission_acknowledged
 from chem_mcp_shared import JsonDict, remote_project_root_for_target
 from mcp_operation_values import optional_string as optional_string
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION as PROJECT_FACADE_CONTRACT_VERSION
@@ -729,7 +730,7 @@ def _project_facade_projection(
             or delegated.get("scheduler_submit_attempted") is True
             or "gromacs_scheduler_submit_failed_check_lock_before_retry" in blockers
         )
-        if job_id and confirmed:
+        if job_id and confirmed and submission_acknowledged(job_id, job_context, delegated, reused=reused):
             job_ids = [job_id]
             status = "already_running" if reused else "submitted"
             if reused:
@@ -738,10 +739,18 @@ def _project_facade_projection(
                     status = raw_status
             extra_payload["scheduler_accepted"] = True
             extra_payload["submit_executed"] = not reused
+            if (job_context.get("persistence_status") == "failed" or job_context.get("recording_error")
+                    or job_context.get("next_action") == "reconcile" or delegated.get("next_action") == "reconcile"):
+                extra_payload.update(next_action="reconcile", retry_permitted=False)
         else:
             job_id, job_ids = None, []
-            extra_payload.pop("job_id", None)
-            if attempted or raw_status in {"submission_result_unknown", "uncertain"}:
+            for key in ("job_id", "job_ids", "scheduler_job_id"):
+                extra_payload.pop(key, None)
+            if job_context.get("submission_simulated") is True or delegated.get("submission_simulated") is True:
+                status = "review"
+                extra_payload.update(scheduler_accepted=False, submit_executed=False, simulation_only=True)
+            elif (attempted or raw_status in {"submission_result_unknown", "uncertain"}
+                  or job_context.get("submission_uncertain") or job_context.get("scheduler_request_sent") is True):
                 status = "uncertain"
                 extra_payload.update(
                     submission_uncertain=True, next_action="reconcile", retry_permitted=False,
@@ -839,6 +848,8 @@ def _project_facade_projection(
         "next_step": (
             "提交结果尚未确认, 先查询远端锁和队列, 不要重复提交。"
             if status == "uncertain"
+            else "调度已受理, 请按现有作业号核实提交记录, 不要重复提交。"
+            if status == "submitted" and extra_payload.get("next_action") == "reconcile"
             else "项目并发额度已满, 本次未提交。额度释放后仅重试未提交的任务。"
             if extra_payload.get("next_action") == "retry_when_project_capacity_available"
             else "作业已提交, 使用返回的作业编号查看进度, 完成后收回结果。"

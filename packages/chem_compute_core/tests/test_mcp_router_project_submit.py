@@ -45,3 +45,26 @@ def test_compute_router_untrusted_submit_job_keeps_submission_uncertain(
     assert result["next_action"] == "reconcile"
     assert "job_id" not in result
     assert "job_ids" not in result
+
+
+@pytest.mark.parametrize("conflict", [
+    {"job_id": "123", "scheduler_job_id": "124"}, {"job_id": "123", "job_ids": ["124"]},
+    {"job_id": "123", "job_ids": ["123", "124"]}, {"job_id": "123", "submission_uncertain": True},
+    {"job_id": "123", "scheduler_accepted": False}, {"job_id": "123", "scheduler_request_sent": False},
+    {"job_id": "123", "scheduler_submit_outcome_known": False}, {"job_id": "123", "exit_code": 1},
+    {"job_id": "123", "execution": {"status": "completed", "stdout": "124;site", "exit_code": 0}},
+    {"job_id": "123", "execution": {"status": "completed", "stdout": "123", "stderr_truncated": True}},
+    {"job_id": "123", "execution": {"status": "failed", "stdout": "123", "exit_code": 1}},
+])
+def test_project_contradictory_submit_keeps_hints_only(tmp_path, conflict):
+    delegated = {"status": "submitted", **conflict}
+    result = load_mcp_module("mcp_project_context")._project_facade_projection(
+        action="submit", project_root=tmp_path, task_id="trial", engine="orca", workdir=tmp_path,
+        backend="remote", execution_allowed=True, execute_requested=True,
+        delegated={"result": delegated},
+    )
+    assert result["status"] == "uncertain" and result["next_action"] == "reconcile"
+    assert result["retry_permitted"] is False and result["submit_executed"] is False
+    assert result["scheduler_accepted"] is not True and not result.get("execution_allowed")
+    assert "job_id" not in result and "job_ids" not in result
+    assert result["details"]["submission"] == delegated

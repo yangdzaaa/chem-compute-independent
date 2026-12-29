@@ -134,7 +134,7 @@ def test_full_array_streams_one_guarded_request_without_argv_expansion(project, 
                 assert result.returncode and not (control / "submitted").exists()
                 assert not list(tmp_path.glob("*/.chem-compute-daily-submit.lock"))
         assert result.returncode == 0, result.stderr
-        return {"status": "completed", "stdout": result.stdout}
+        return {"status": "completed", "stdout": result.stdout, "exit_code": result.returncode}
 
     result = submit_job_script(
         target="test-cluster", workdir=str(control), remote_root=str(tmp_path), new_array_control=True,
@@ -666,7 +666,7 @@ def test_shared_submit_transport_uses_its_actual_signature(submission_case, monk
 
     def executor(**values):
         signature.bind(**values)
-        return {"status": "completed", "stdout": "456\n"}
+        return {"status": "completed", "stdout": "456\n", "exit_code": 0}
 
     result = submit_job_script(
         target="test-cluster",

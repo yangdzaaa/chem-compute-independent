@@ -20,6 +20,19 @@ from .test_project_application import prepare_gaussian
 
 @pytest.mark.parametrize("execution", [
     None,
+    {"status": "completed", "stdout": "123"},
+    {"status": "completed", "stdout": 123, "exit_code": 0},
+    {"status": "completed", "stdout": "123", "exit_code": False},
+    {"status": "completed", "stdout": "123", "exit_code": 0, "stderr_truncated": True},
+    {"status": "completed", "stdout": "123", "exit_code": 0, "scheduler_accepted": False},
+    {"status": "completed", "stdout": "123;site", "exit_code": 0, "job_id": "456"},
+    {"status": "completed", "stdout": "123", "exit_code": 0, "failure_class": "timeout"},
+    {"status": "completed", "stdout": "123", "exit_code": 0, "target": "other"},
+    {"status": "completed", "stdout": "123", "exit_code": 0, "stderr": "sbatch: error: failed"},
+    {"status": "failed", "stdout": "", "exit_code": 69, "scheduler_request_sent": True,
+     "stderr": "CHEM_COMPUTE_SUBMIT_BLOCKED:project_concurrency_limit_reached"},
+    {"status": "failed", "stdout": "", "exit_code": 69,
+     "stderr": "sbatch: error: failed\nCHEM_COMPUTE_SUBMIT_BLOCKED:project_concurrency_limit_reached"},
     {"status": "completed", "stdout": "123", "exit_code": 1},
     {"status": "completed", "stdout": "123", "exit_code": 0, "timed_out": True},
     {"status": "completed", "stdout": "0", "exit_code": 0},
@@ -38,6 +51,8 @@ def test_contradictory_dispatch_receipts_require_reconciliation(execution):
     assert result["status"] == "uncertain" and result["job_id"] is None
     assert result["submission_uncertain"] and result["next_action"] == "reconcile"
     assert not result["retry_permitted"]
+    if execution and execution.get("job_id") == "456":
+        assert set(result["unconfirmed_job_ids"]) == {"123", "456"}
 
 
 def _observation(monkeypatch, *, identity=None, log=None, state="COMPLETED"):

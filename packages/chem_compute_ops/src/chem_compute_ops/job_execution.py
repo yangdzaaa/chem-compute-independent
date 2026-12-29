@@ -28,6 +28,14 @@ from chem_compute_ops.project_authorization import (
     configured_authorization_context,
     resolve_project_root,
 )
+from chem_compute_ops.remote_observation import (
+    complete_remote_receipt,
+    dispatch_may_have_started,
+    scheduler_receipt_conflict,
+    scheduler_transport_matches,
+    submission_guard_rejection,
+    unconfirmed_job_ids,
+)
 from chem_compute_ops.task_record_storage import EXECUTION_SCOPE, SUBMIT_LOCK
 
 _JOB_EXECUTION_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -592,28 +600,22 @@ def submit_job_script(
         execution = {"status": "unknown", "error": type(exc).__name__}
     if not isinstance(execution, dict):
         execution = {"status": "unknown", "error": "submission_receipt_missing"}
-    stdout = str(execution.get("stdout") or "").strip()
+    stdout = execution["stdout"].strip() if isinstance(execution.get("stdout"), str) else ""
     match = re.fullmatch(f"({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}", stdout) if len(stdout) <= 128 else None
-    blocked = re.findall(
-        r"^CHEM_COMPUTE_SUBMIT_BLOCKED:([a-z_]+)$",
-        str(execution.get("stderr") or ""),
-        re.MULTILINE,
-    )
-    intact = not execution.get("stdout_truncated") and not execution.get("timed_out")
-    complete = (
-        intact and execution.get("status") == "completed" and execution.get("exit_code", 0) == 0
-        and not blocked
-    )
-    job_id = match.group(1) if not prepare_only and complete and match else None
-    if prepare_only and complete and stdout == "CHEM_COMPUTE_SCRIPT_GENERATED":
+    complete = complete_remote_receipt(execution)
+    candidate = match.group(1) if match else None
+    job_id = (candidate if not prepare_only and complete
+              and not scheduler_receipt_conflict(execution, candidate, target) else None)
+    if (prepare_only and complete and stdout == "CHEM_COMPUTE_SCRIPT_GENERATED"
+            and scheduler_transport_matches(execution, target) and not dispatch_may_have_started(execution)
+            and "CHEM_COMPUTE_SUBMIT_BLOCKED:" not in str(execution.get("stderr") or "")):
         status, blockers = "generated", []
     elif prepare_only:
         status, blockers = "blocked", ["jobsub_generation_failed"]
     elif job_id is not None:
         status, blockers = "submitted", []
-    elif (execution.get("exit_code") == 69 and len(blocked) == 1 and intact
-          and not stdout and not execution.get("stderr_truncated")):
-        status, blockers = "blocked", blocked
+    elif rejection := submission_guard_rejection(execution, target):
+        status, blockers = "blocked", [rejection]
     else:
         status, blockers = "uncertain", ["submission_not_confirmed_check_remote_lock_before_retry"]
     result = {
@@ -630,6 +632,8 @@ def submit_job_script(
     }
     if status == "uncertain":
         result.update(retry_permitted=False, next_action="reconcile")
+        if hints := unconfirmed_job_ids(execution, candidate):
+            result["unconfirmed_job_ids"] = hints
     elif blockers == ["project_concurrency_limit_reached"]:
         result.update(retry_permitted=True, next_action="retry_when_project_capacity_available")
     return result
