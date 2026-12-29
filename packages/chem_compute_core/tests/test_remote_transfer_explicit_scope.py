@@ -10,6 +10,38 @@ from test_remote_offline_routes import CLUSTER, TRANSFER, _admitted
 from test_remote_offline_routes import router as router
 
 
+@pytest.mark.parametrize("roots", [
+    '{"fixture.invalid":"/a","fixture.invalid":"/b"}',
+    '{"fixture.invalid":"/a","fixture\\u002einvalid":"/a"}',
+    '{"fixture.invalid":"//ambiguous/scope"}',
+    '{"fixture.invalid":"/./"}',
+])
+def test_ambiguous_remote_roots_fail_before_client(monkeypatch, roots):
+    from chem_compute_core.runtime_support import remote_project_root_for_target
+
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", roots)
+    assert remote_project_root_for_target("fixture.invalid") == (None, "remote_project_roots_invalid")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local POSIX client fixture")
+def test_root_conflicts_block_all_four_live_routes_before_transport(router):
+    call, local, remote = router
+    clients = remote.parent / "calls"
+    initial = clients.read_bytes()
+    outside = str(remote / "project-other")
+    for domain, name, args in [
+        (CLUSTER, "remote_run_shell", dict(command="pwd", workdir=outside)),
+        (CLUSTER, "remote_scheduler", dict(scheduler_command="squeue", workdir=outside)),
+        (TRANSFER, "remote_checksum", dict(location="remote", path=outside + "/output")),
+        (TRANSFER, "remote_transfer_get", dict(remote_path=outside + "/output",
+                                               allowed_local_root=str(local), local_path=str(local / "out"))),
+    ]:
+        blocked = call(domain, name, remote_root=str(remote / "project"), **args)
+        assert blocked["status"] == "BLOCK" and blocked["side_effects_executed"] is False
+        assert blocked["blockers"] == ["remote_path_outside_configured_root"]
+    assert not (local / "out").exists() and initial == clients.read_bytes()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="local POSIX client fixture")
 def test_project_root_remains_bounded_through_unified_mcp(router):
     call, local, remote = router

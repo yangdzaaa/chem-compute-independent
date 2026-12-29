@@ -240,6 +240,13 @@ def normalize_remote_target(target: str | None) -> str:
     return resolved
 
 
+def _unique_remote_roots(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    roots = dict(pairs)
+    if len(roots) != len(pairs):
+        raise ValueError("duplicate remote target")
+    return roots
+
+
 def remote_project_root_for_target(
     target: str | None, *, fallback_root: str | None = REMOTE_PROJECT_ROOT
 ) -> tuple[str | None, str | None]:
@@ -253,8 +260,8 @@ def remote_project_root_for_target(
     roots: dict[str, str] = {}
     if raw:
         try:
-            configured = json.loads(raw)
-        except json.JSONDecodeError:
+            configured = json.loads(raw, object_pairs_hook=_unique_remote_roots)
+        except (ValueError, RecursionError):
             return None, "remote_project_roots_invalid"
         if not isinstance(configured, dict):
             return None, "remote_project_roots_invalid"
@@ -264,11 +271,12 @@ def remote_project_root_for_target(
             if (
                 not isinstance(configured_root, str)
                 or not configured_root.startswith("/")
+                or configured_root.startswith("//")
                 or "\x00" in configured_root
                 or configured_root != configured_root.strip()
             ):
                 return None, "remote_project_roots_invalid"
-            if ".." in configured_root.split("/") or configured_root.rstrip("/") == "":
+            if ".." in configured_root.split("/") or posixpath.normpath(configured_root) == "/":
                 return None, "remote_project_roots_invalid"
             try:
                 normalized = normalize_remote_target(configured_target)
