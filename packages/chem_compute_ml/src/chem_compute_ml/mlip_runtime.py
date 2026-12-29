@@ -176,7 +176,8 @@ def tools() -> list[ToolSpec]:
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 128,
-                        "description": "With weight_refs, retain each weight's top k including boundary ties (default 5).",
+                        "description": "With weight_refs, retain each weight's top k including boundary ties. "
+                        "An explicit k cannot exceed the selected frame count. Default up to 5.",
                     },
                     "tie_tolerance_ev": {
                         "type": "number",
@@ -336,7 +337,14 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_compare_model_agreement",
-            description="Compare within-model relative energies and tie-aware ranks for equal-composition comparison_group sets including polymorphs. Optional result_rows supported_elements checks declared coverage. For DFT supply model_ref (including head), geometry.species, ordered geometry_sha256 and constraints_sha256 on model rows; optional raw forces_ev_per_angstrom with force_basis=raw on both sides.",
+            description=(
+                "Compare relative energies and tie-aware ranks within each model and equal-composition "
+                "comparison_group, including polymorphs. Optional result_rows supported_elements checks "
+                "declared coverage. For DFT supply model_ref (including head), geometry.species, ordered "
+                "geometry_sha256 and constraints_sha256 on model rows. Optional forces_ev_per_angstrom "
+                "requires force_basis=raw on both sides. Conflicting source or SCF flags prevent a DFT "
+                "comparison. For screens they leave the label unverified. Use real family IDs for calibration."
+            ),
             input_schema=object_schema(
                 {
                     "result_rows": {

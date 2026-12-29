@@ -13,11 +13,11 @@ from chem_compute_ml.mlp_fitting import PotentialArtifact, _failure, load_mlp_ca
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     AtomIndex,
+    GroupName,
     MlpElectronicState,
     MlpError,
     MlpGeometry,
     MlpInput,
-    Name,
     Vector,
     digest,
     geometry_key,
@@ -166,10 +166,10 @@ def relax_mlp_geometry(settings, artifact, model_sha256):
 
 
 class DynamicsRequest(MlpInput):
-    trajectory_id: Name
-    parent_id: Name
-    metal_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
-    rotation_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    trajectory_id: GroupName
+    parent_id: GroupName
+    metal_group: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
+    rotation_group: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
     geometry: MlpGeometry
     electronic_state: MlpElectronicState | None = Field(
         default=None, exclude_if=lambda value: value is None

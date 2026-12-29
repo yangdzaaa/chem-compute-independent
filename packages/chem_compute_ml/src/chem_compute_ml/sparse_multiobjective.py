@@ -18,12 +18,11 @@ from chem_compute_ml.grouped_regression import (
     _metrics,
     _Record,
     grouped_regression,
+    missing_group_label,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
 from chem_compute_ml.regression_acquisition import _pareto_ranks
 from chem_compute_ml.split_calibration import components
-
-_UNKNOWN = {"?", "unknown", "none", "n/a"}
 
 
 class SparseSubject(_Record):
@@ -74,7 +73,7 @@ def _partition(subjects: list[SparseSubject]) -> dict[str, str]:
         if len({getattr(s, column) for s in subjects}) != len(subjects):
             raise ValueError("duplicate_subject_" + column)
     for s in subjects:
-        if any(v.lower() in _UNKNOWN for v in (
+        if any(missing_group_label(v) for v in (
             s.sample_id, s.task_id, s.parent_id, s.material_id, s.rotation_group
         )):
             raise ValueError("incomplete_subject_identity:" + s.sample_id)
@@ -141,7 +140,7 @@ def _observations(
     owners: dict[tuple[str, str], str] = {}
     seen = set()
     for key, layer in layers.items():
-        if any(value.lower() in _UNKNOWN for value in (
+        if any(missing_group_label(value) for value in (
             layer.key, layer.fidelity, layer.settings_hash, layer.reference,
             layer.target.name, layer.target.unit, layer.target.source,
         )):
@@ -163,7 +162,7 @@ def _observations(
             if abs(row.label) > bound:
                 raise ValueError("sparse_label_exceeds_metric_range:" + key)
             evidence = row.label_evidence
-            if evidence.observation_id.lower() in _UNKNOWN or evidence.method.lower() in _UNKNOWN:
+            if missing_group_label(evidence.observation_id) or missing_group_label(evidence.method):
                 raise ValueError("sparse_missing_observation_identity:" + sid)
             token = (evidence.artifact_sha256, evidence.observation_id)
             identity = (layer.target.name.casefold(), token)
@@ -305,7 +304,7 @@ def _evaluate(
         if not calibration or not test:
             support = {"status": "missing_calibration_labels" if not calibration else "missing_test_labels"}
         elif any(
-            not value or value.lower() in _UNKNOWN
+            missing_group_label(value)
             for s in train + calibration + test for value in (s.element, s.species)
         ):
             support = {"status": "missing_interval_context"}

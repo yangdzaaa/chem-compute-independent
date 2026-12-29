@@ -62,6 +62,7 @@ from chem_compute_ml.mlp_fitting import (
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     FrameBinding,
+    GroupName,
     MlpElectronicState,
     MlpError,
     MlpGeometry,
@@ -85,7 +86,7 @@ from chem_compute_ml.mlp_registered import (
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
-AIMD_IMPORT_REVISION = 16
+AIMD_IMPORT_REVISION = 17
 GENERATION_COMPARISON_REVISION = 3
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
@@ -267,11 +268,11 @@ class RelaxOperation(MlpInput):
 
 class AimdEventRef(MlpInput):
     selection: FileRef
-    parent_id: Name
-    trajectory_id: Name
+    parent_id: GroupName
+    trajectory_id: GroupName
     electronic_state: MlpElectronicState
-    metal_group: Name | None = None
-    rotation_group: Name | None = None
+    metal_group: GroupName | None = None
+    rotation_group: GroupName | None = None
 
 
 class PlanOperation(MlpInput):
@@ -466,7 +467,12 @@ def _invalid_constant(value):
 
 
 def _read_ref(project, scope, reference, *, max_bytes=MAX_ARTIFACT_BYTES):
-    path = worker_local_input(reference.path, project_root=project, artifact_read_root=scope)
+    try:
+        path = worker_local_input(reference.path, project_root=project, artifact_read_root=scope)
+    except ValueError as exc:
+        if str(exc) == "explicit_existing_local_file_required":
+            raise MlpError("mlp_source_file_required") from exc
+        raise
     with PinnedOutputDirectory(path.parent) as directory:
         raw, _ = directory.read_bytes(path.name, max_bytes=max_bytes)
     if _file_sha(raw) != reference.sha256:
@@ -1430,6 +1436,8 @@ def run_mlp_workflow(arguments, *, project: Path):
             isinstance(operation, PlanOperation) and operation.neb_paths
         ):
             request_data["neb_version"] = NEB_VERSION
+        if isinstance(operation, PlanOperation):
+            request_data["relabel_eligibility_revision"] = 1
         if isinstance(operation, NebOperation):
             # Keep v2 checkpoints restorable while refreshing old summaries.
             request_data["neb_endpoint_force_revision"] = 1
@@ -1459,7 +1467,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
             # Earlier receipts may predate SCF, unit and AIMD binding checks.
-            request_data["ase_label_revision"] = 3
+            request_data["ase_label_revision"] = 4
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

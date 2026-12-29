@@ -6,6 +6,10 @@ Use [shared scientific execution](../../chem-real-compute-orchestration/SKILL.md
 
 ## MLP and MLMD
 
+Keep the original parent, trajectory and rotation group across imports and retries. Each belongs to a single split. A held-out label can be evaluated on its reserved split. Failed or contradictory source and SCF flags block training even when energies and raw forces are present. A numeric zero is a measurement. A missing file, a placeholder method or a boolean convergence surrogate cannot establish one. If `mlp_source_file_required` is returned, restore the original regular file inside the authorized input scope and verify its digest. Reimport the original report to check legacy receipts against these rules.
+
+For `plan_relabel`, declare a positive cost per label in the same units as the budget. Check `excluded_protected_holdout`, `excluded_ineligible` when present and `planned_cost` before requesting labels. A stopped trajectory may still supply earlier good frames. An unconverged NEB can identify geometries for new labels without establishing a barrier. Carry previous plans and verified scoring receipts into the next round.
+
 For the local `ml-train` examples, discover the live tool schema and replace each
 `<…>` with a value from this run. Use absolute paths for the project and an
 existing, dedicated evidence root containing the receipts and labels to read.

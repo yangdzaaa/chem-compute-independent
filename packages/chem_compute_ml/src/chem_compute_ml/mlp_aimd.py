@@ -5,14 +5,18 @@ from __future__ import annotations
 import io
 import math
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Annotated, Literal
 
+from chem_compute_core.candidate_eligibility import candidate_exclusion
 from pydantic import Field, FiniteFloat, TypeAdapter
 
+from chem_compute_ml.candidate_eligibility import candidate_parent, verified_identifier
 from chem_compute_ml.local_worker import finite_json_number
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
+    GroupName,
     MlpElectronicState,
     MlpError,
     MlpGeometry,
@@ -22,6 +26,7 @@ from chem_compute_ml.mlp_fitting_data import (
     Voigt,
     _aimd_digest,
     canonical_labels,
+    check_label_binding,
     digest,
     frame_groups,
     geometry_key,
@@ -51,10 +56,10 @@ class AimdStressLabel(MlpInput):
 
 class AimdFrameBinding(MlpInput):
     frame_id: SHA256
-    parent_id: Name
-    trajectory_id: Name
-    metal_group: Name | None = None
-    rotation_group: Name | None = None
+    parent_id: GroupName
+    trajectory_id: GroupName
+    metal_group: GroupName | None = None
+    rotation_group: GroupName | None = None
     structure_class: Name | None = None
     split: Literal["train", "validation", "test"]
     electronic_state: MlpElectronicState
@@ -65,10 +70,10 @@ class AimdFrameBinding(MlpInput):
 
 class RelabelBudget(MlpInput):
     max_candidates: Annotated[int, Field(strict=True, ge=1, le=128)]
-    budget: Annotated[FiniteFloat, Field(gt=0, le=1e12)]
-    cost_per_label: Annotated[FiniteFloat, Field(gt=0, le=1e12)]
-    cost_unit: Name
-    minimum_spacing_fs: Annotated[FiniteFloat, Field(ge=0)] = 0
+    budget: Annotated[FiniteFloat, Field(strict=True, gt=0, le=1e12)]
+    cost_per_label: Annotated[FiniteFloat, Field(strict=True, gt=0, le=1e12)]
+    cost_unit: GroupName
+    minimum_spacing_fs: Annotated[FiniteFloat, Field(strict=True, ge=0)] = 0
     max_scored_candidates: Annotated[int, Field(strict=True, ge=1, le=64)] = 32
 
 
@@ -196,6 +201,7 @@ def import_aimd_labels(
     else:
         planned = None
     frames = []
+    qualifiers = {k: v for k, v in report.items() if k != "status"}
     for row in accepted:
         frame_id, frame, label = row["frame_id"], row["frame"], row["label"]
         binding = by_id[frame_id]
@@ -222,6 +228,9 @@ def import_aimd_labels(
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
+        bound = binding.model_dump()
+        for record in (qualifiers, row, frame, label):
+            check_label_binding(record, bound)
         if not finite_json_number(label["energy_ev"]):
             raise MlpError("aimd_label_invalid_energy", frame_id)
         origin = source.get("trajectory_id") or source["task_ref"]
@@ -356,6 +365,7 @@ def import_aimd_labels(
         missing = planned.keys() - accepted_ids - unresolved_rejections
     # The same trajectory must keep its group even across partial returns.
     groups = {}
+    partitions: dict[tuple[str, str], str] = {}
     source_frames = set()
     for row in frames:
         source = row["source"]
@@ -366,6 +376,9 @@ def import_aimd_labels(
         )
         if groups.setdefault(origin, group) != group:
             raise MlpError("aimd_source_trajectory_group_mismatch", origin)
+        for kind, identity in frame_groups(MlpLabeledFrame.model_validate(row)):
+            if partitions.setdefault((kind, identity), row["split"]) != row["split"]:
+                raise MlpError(f"cross_split_{kind}_leakage", identity)
         key = source["source_sha256"], source["source_frame_index"]
         if key in source_frames:
             raise MlpError("duplicate_source_frame", row["frame_id"])
@@ -521,7 +534,7 @@ def _neb_proposals(bands):
                 "candidate_ref": f"{band['path_sha256']}:image-{image}", "image": image,
             }
             frame_id = _aimd_digest({"geometry": geometry, "source": source})
-            yield {
+            yield band, candidate, {
                 "frame_id": frame_id, "geometry": geometry, "source": source,
                 "geometry_sha256": _aimd_digest(geometry), "atom_index_base": 0,
                 "step": image, "time_fs": None, "path_distance_angstrom": row["path_distance_angstrom"],
@@ -544,6 +557,36 @@ def _protected_candidate(row, origin, split_key, protected_groups, protected_geo
             for kind, field in OPTIONAL_HOLDOUT_GROUPS.items()
         )
     )
+
+
+def _relabel_exclusion(
+    row: Mapping[str, object], origin: Mapping[str, object] | None = None
+) -> str | None:
+    """Check provenance even on older receipts, before applying a quota."""
+    family = origin if origin is not None else row
+    try:
+        parent = candidate_parent(row, family)
+        if not parent or parent != family.get("parent_id"):
+            raise ValueError("missing parent")
+        for field in ("trajectory_id", *OPTIONAL_HOLDOUT_GROUPS.values()):
+            if field not in family and field != "trajectory_id" and field not in row:
+                continue
+            value = family.get(field)
+            if not isinstance(value, str) or value.strip() != value or row.get(field, value) != value:
+                raise ValueError("invalid family binding")
+            verified_identifier(value)
+    except ValueError as exc:
+        raise MlpError("candidate_segment_identity_mismatch") from exc
+    reason = candidate_exclusion(row)
+    if origin is None:
+        return reason
+    # An unconverged band and the last good frame of a stopped trajectory
+    # can both be relabeled. Neither is a confirmed DFT result.
+    source = {k: v for k, v in origin.items() if k != "converged"}
+    if source.get("status") == "stopped":
+        source.pop("status")
+    upstream = candidate_exclusion(source)
+    return "held_out" if "held_out" in (upstream, reason) else upstream or reason
 
 
 def plan_relabel_candidates(
@@ -609,9 +652,33 @@ def plan_relabel_candidates(
                 boundaries[key] = reason
                 candidates[key] = (segment, candidate)
     cost = Decimal(str(budget.cost_per_label))
-    limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
+    available = Decimal(str(budget.budget))
+    limit = budget.max_candidates
+    if cost * limit > available:
+        limit = int(available // cost)
     frames, eligible, seen, previous = [], [], set(), {}
     protected_groups = {group for model in protected_models for group in model.held_out_groups}
+    excluded: Counter[str] = Counter()
+
+    def admissible(row: Mapping[str, object], origin: Mapping[str, object] | None = None) -> bool:
+        reason = _relabel_exclusion(row, origin)
+        if reason == "held_out":
+            protected_groups.add(("parent", (origin or row)["parent_id"]))
+        elif reason:
+            excluded[reason] += 1
+            return False
+        return True
+
+    # Resolve every family holdout before selecting even the first frame.
+    event_rows = _event_candidates(aimd_events)
+    neb_rows = list(_neb_proposals(neb_bands))
+    pool_count = len(candidates) + len(event_rows) + len(neb_rows)
+    candidates = {
+        key: (segment, row) for key, (segment, row) in candidates.items() if admissible(row, segment)
+    }
+    event_rows = [row for row in event_rows if admissible(row)]
+    neb_rows = [proposal for band, row, proposal in neb_rows if admissible(row, band)]
+    retry_frames = [row for row in retry_frames if admissible(row)]
     protected_geometries = {
         key for model in protected_models for key in model.held_out_geometry_sha256
     }
@@ -670,7 +737,6 @@ def plan_relabel_candidates(
         if row.get("time_fs") is not None:
             times.append(row["time_fs"])
     limit -= len(retried)
-    event_rows = _event_candidates(aimd_events)
     for row in event_rows:
         split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
         origin = _selection_origin(row)
@@ -750,7 +816,6 @@ def plan_relabel_candidates(
             frames.append(proposal)
         seen.add(dedup_key)
         previous[run] = candidate["time_fs"]
-    neb_rows = list(_neb_proposals(neb_bands))
     for row in neb_rows:
         origin = _selection_origin(row)
         split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
@@ -796,7 +861,8 @@ def plan_relabel_candidates(
             else "geometry_deduplication_and_chronological_spacing"
         ),
         **({"comparison": comparison, "scoring": scoring} if comparison is not None else {}),
-        "pool_count": len(candidates) + len(event_rows) + len(neb_rows),
+        "pool_count": pool_count,
+        **({"excluded_ineligible": dict(excluded)} if excluded else {}),
         **({"retried_frames": len(retried)} if retry_ids else {}),
         "excluded_duplicate_or_previously_planned": excluded_previous,
         "excluded_protected_holdout": excluded_holdout,

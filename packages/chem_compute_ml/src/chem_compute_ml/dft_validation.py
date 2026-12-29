@@ -17,6 +17,9 @@ import numpy as np
 from ase.geometry import find_mic
 from scipy.stats import spearmanr
 
+from chem_compute_ml.candidate_eligibility import reference_exclusion
+from chem_compute_ml.grouped_regression import missing_group_label
+
 
 def _array(value, shape):
     data = np.asarray(value, dtype=float)
@@ -443,6 +446,7 @@ def screening(data):
         or not data["model_version"]
         or type(k) is not int
         or not 1 <= k <= len(rows)
+        or type(tol) not in (int, float)
         or tol < 0
         or not isfinite(tol)
         or len({r["candidate_id"] for r in rows}) != len(rows)
@@ -454,6 +458,16 @@ def screening(data):
         rows = [row for row in rows if row["candidate_id"] not in duplicates]
         if k > len(rows):
             raise ValueError("top_k_exceeds_unique_screening_pool")
+    # Keep the sampling frame and cost denominator fixed. A failed reference
+    # is missing evidence, not a scientifically invalid structure.
+    invalid_labels = {
+        r["candidate_id"] for r in rows if r.get("valid") is not None and reference_exclusion(r)
+    }
+    if invalid_labels:
+        rows = [
+            dict(r, valid=None, dft_ev=None) if r["candidate_id"] in invalid_labels else r
+            for r in rows
+        ]
     strata = defaultdict(list)
     stages = data.get("selection_stages")
     independent_draw = data.get("sampling") == "independent_bernoulli"
@@ -474,6 +488,10 @@ def screening(data):
         if (
             type(r["kept"]) is not bool
             or not r["candidate_id"]
+            or any(
+                r.get(key) is not None and (type(r[key]) not in (int, float) or not isfinite(r[key]))
+                for key in ("ml_ev", "dft_ev")
+            )
             or any(
                 r.get(f, data[f]) != data[f]
                 for f in ("composition", "dft_settings_hash", "model_version")
@@ -594,6 +612,8 @@ def screening(data):
     }
     if duplicates:
         result.update(input_count=original_count, duplicates_removed=len(duplicates))
+    if invalid_labels:
+        result["limitations"].append("unverified_reference_labels")
     page = data.get("detail_page")
     if page is not None:
         ordered = sorted(rows, key=lambda row: str(row["candidate_id"]))
@@ -999,7 +1019,7 @@ def _calibration(rows, frames, plan):
     for row, result in zip(rows, frames, strict=True):
         test = row["metal"] in held
         parent = row["parent_id"]
-        if not parent or not row["metal"]:
+        if missing_group_label(parent) or missing_group_label(row["metal"]):
             raise ValueError("missing_calibration_split_identity")
         if splits.setdefault(parent, test) != test:
             raise ValueError("calibration_parent_leakage")
@@ -1026,7 +1046,8 @@ def _calibration(rows, frames, plan):
             applicability = ml.get("applicability") or {}
             if (
                 dft.get("converged") is not True
-                or not dft.get("settings_hash")
+                or reference_exclusion(dft)
+                or missing_group_label(dft.get("settings_hash"))
                 or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
                 or "magnetic_state_uncontrolled" in applicability.get("limitations", ())
                 or any(

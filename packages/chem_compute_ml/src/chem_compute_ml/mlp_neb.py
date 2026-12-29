@@ -11,11 +11,11 @@ from pydantic import Field, FiniteFloat, model_validator
 from chem_compute_ml.mlp_fitting import PotentialArtifact, _failure, load_mlp_calculator
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
+    GroupName,
     MlpElectronicState,
     MlpError,
     MlpGeometry,
     MlpInput,
-    Name,
     Vector,
     digest,
     geometry_key,
@@ -26,10 +26,10 @@ Positive = Annotated[FiniteFloat, Field(gt=0)]
 
 
 class NebRequest(MlpInput):
-    trajectory_id: Name
-    parent_id: Name
-    metal_group: Name | None = None
-    rotation_group: Name | None = None
+    trajectory_id: GroupName
+    parent_id: GroupName
+    metal_group: GroupName | None = None
+    rotation_group: GroupName | None = None
     initial: MlpGeometry
     final: MlpGeometry
     electronic_state: MlpElectronicState | None = None

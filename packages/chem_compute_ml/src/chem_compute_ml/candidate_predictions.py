@@ -11,6 +11,7 @@ from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.local_engine_files import local_reference_path, verify_artifact_file
 from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import PARENT_KEYS, candidate_parent, protect_siblings
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
 from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.prediction_evaluation import (
@@ -459,13 +460,14 @@ def import_ml_candidate_predictions(
         raise ValueError("candidate predictions must cover complete pool within budget")
     imported = {}
     withheld: dict[str, str] = {}
+    parents: dict[str, str] = {}
     for raw in predictions:
         # Keep the strict numeric schema and the digest of the entire file.
         # Qualification annotations cannot relax complete-pool validation.
         if not isinstance(raw, dict):
             raise ValueError("candidate prediction row must be an object")
         item = _CandidatePredictionRow.model_validate(
-            {k: v for k, v in raw.items() if k not in QUALIFICATION_FIELDS}
+            {k: v for k, v in raw.items() if k not in QUALIFICATION_FIELDS and k not in PARENT_KEYS}
         )
         if item.candidate_ref not in pool or item.candidate_ref in imported:
             raise ValueError("candidate predictions must match unique pool candidates")
@@ -474,10 +476,13 @@ def import_ml_candidate_predictions(
             raise ValueError("candidate prediction input row hash mismatch")
         if request.label_identity_spec is not None:
             request.label_identity_spec.structures_for(row)
-        reason = candidate_exclusion(row, csv=True) or candidate_exclusion(raw)
+        reasons = candidate_exclusion(row, csv=True), candidate_exclusion(raw)
+        reason = "held_out" if "held_out" in reasons else reasons[0] or reasons[1]
         identities = {key: row[key] for key in request.identity_columns}
-        parent = row.get("parent_ref")
-        if parent is not None and (not parent or parent != parent.strip()):
+        parent = candidate_parent(row, raw)
+        if parent:
+            parents[item.candidate_ref] = parent
+        elif parent == "":
             reason = reason or "unverified"
         if reason:
             withheld[item.candidate_ref] = reason
@@ -485,6 +490,10 @@ def import_ml_candidate_predictions(
             **item.model_dump(), identity_refs=identities, eligible=False if reason else None,
             parent_ref=parent if "parent_ref" not in identities else None,
         )
+    protect_siblings(parents, withheld)
+    for ref in withheld:
+        if imported[ref].eligible is not False:
+            imported[ref] = imported[ref].model_copy(update={"eligible": False})
     exclusions = (
         _known_label_exclusions(request, snapshot, pool, imported)
         if request.known_label_exclusion

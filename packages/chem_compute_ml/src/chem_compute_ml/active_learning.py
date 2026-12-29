@@ -15,7 +15,11 @@ from chem_compute_core.contracts import (
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from chem_compute_ml.candidate_eligibility import benchmark_filter
+from chem_compute_ml.candidate_eligibility import (
+    benchmark_filter,
+    candidate_parent,
+    protect_siblings,
+)
 from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionBinding,
     MlCandidatePredictionReceipt,
@@ -421,11 +425,23 @@ def build_ml_active_learning_bridge(
                 excluded_attempts=objective is not None,
             )
     if request.round_budget:
+        # Reduced price lists can omit held-out rows. Keep the actual family
+        # binding even when it appears only on a withheld prediction.
+        held_parents = {}
+        if "held_out" in withheld.values():
+            records = (
+                (row.model_dump(exclude_none=True) for row in request.candidate_predictions.candidate_scores)
+                if request.candidate_predictions else scores
+            )
+            for row in records:
+                ref = row["candidate_ref"]
+                if withheld.get(ref) == "held_out" and (parent := candidate_parent(row)):
+                    held_parents[ref] = parent
         ranked_records, decision = select_round(
             request.round_budget, ranked_records, request.top_k, preview.metric_results,
             target_column=target, metric_directions=preview.metric_directions,
             uncertainty_field=criterion.uncertainty_field,
-            eligibility_exclusions=withheld, model_unit=unit,
+            eligibility_exclusions=withheld, held_parents=held_parents, model_unit=unit,
         )
     ranked = [str(item["candidate_ref"]) for item in ranked_records if item.get("candidate_ref")]
     stopped = decision.stop_reason if decision else None
@@ -538,6 +554,7 @@ def _validate_candidates(
         raise ValueError("candidate_scores must be a list")
     seen: set[str] = set()
     rejection = benchmark_filter(payload)
+    parents: dict[str, str] = {}
     withheld = {}
     for item in candidates:
         if not isinstance(item, dict):
@@ -546,7 +563,10 @@ def _validate_candidates(
         if not isinstance(candidate, str) or not candidate or candidate != candidate.strip() or candidate in seen:
             raise ValueError("candidate_ref must be non-empty and unique with no surrounding whitespace")
         seen.add(candidate)
-        reason = rejection(item)
+        parent = candidate_parent(item)
+        if parent:
+            parents[candidate] = parent
+        reason = rejection(item) or ("unverified" if parent == "" else None)
         if reason:
             withheld[candidate] = reason
         for field in (criterion.score_field, criterion.uncertainty_field):
@@ -564,6 +584,7 @@ def _validate_candidates(
                 raise ValueError(f"candidate {field} must be finite numeric data")
             if field == criterion.uncertainty_field and value < 0:
                 raise ValueError("candidate uncertainty must be non-negative")
+    protect_siblings(parents, withheld)
     return withheld
 
 

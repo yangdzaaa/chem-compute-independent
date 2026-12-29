@@ -124,6 +124,8 @@ The following illustrative eV scores leave only b and c ranked until a is reconc
 
 ## Compare against a DFT reference
 
+Preserve source and SCF flags when transferring DFT rows. An intactness check may yield `valid=false` after a successful calculation. A failed SCF instead leaves a missing observation in `screens`, with the candidate still counted in the pool. Check `validated`, `limitations` and the sampling design before interpreting recall. Use distinct, traceable family IDs in calibration. Keep rotations together and omit unknown optional metadata instead of filling it with placeholders.
+
 Check `geometry.species` in atom order before pairing raw force arrays. A copied geometry digest cannot resolve contradictory species orders. For `ordered_species_mismatch`, recover the source geometries and use `aligned_frames` with the verified atom map. Preserve separate energy rankings while the force comparison is unresolved.
 
 Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
@@ -463,6 +465,10 @@ freezing its bond. Early identity stopping is used only when requested/configure
 If the trajectory records dissociation followed by recombination, check `endpoint_graph_matches_initial` together with the event sequence. Preserve the altered trajectory even when its final bond graph returns to the starting graph. Check `endpoint_contact_state` separately from the molecular graph. Fragment image clearance uses the source's periodic in-plane axes and is unknown when neither axis is periodic. For a mapped DFT endpoint with partially fixed axes, provide the common `mask_basis`. Endpoint energy drops and independent identity flags require verified electronic conditions.
 
 ## Local batches and paired screening
+
+With `weight_refs`, choose `top_k` within the actual frame window or initial scan grid. A request for eight out of five returns `top_k_exceeds_selected_frame_count` before inference. Correct the window or choose a smaller k. The default retains up to five with boundary ties. Keep each model's raw vectors, geometry, atom order and force units. With the outward normal, a large positive projection suggests testing a higher pose. Scan before lowering for a negative projection. Review neighboring sites for lateral force, and inspect torque and internal forces even when the net force cancels.
+
+For the [budgeted feedback loop](references/feedback.md), keep parent IDs, holdouts and source failures attached to each transferred score. Verify raw labels on one reference method before updating the training split. A change in reference method needs separate evaluation.
 
 Preserve the weight digest and any `head`, `model_modal` and `config_sha256` on each score row. Mixed settings within one model invalidate its relative ranking. For AIMNet2, verify the local directory, config.json and selected ensemble member together. A missing interpreter or dependency requires checking the recipe's Python and the availability receipt, including `dependency_missing` and `recipe_error`. A metadata probe does not import native libraries.
 
