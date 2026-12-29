@@ -6,10 +6,126 @@ import os
 from pathlib import Path
 
 import chem_compute_ops.project_execution as execution
-from chem_compute_ops.project_task_store import save_task_event
+import pytest
+from chem_compute_ops.project_task_store import latest_task, read_task_record, save_task_event
 from packages.chem_compute_ops.tests.test_project_application import prepare_gaussian
 
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
+
+
+def test_failed_snapshot_cannot_erase_dispatch_or_rewrite_history(application):
+    app, _, root, _ = application
+    prepared = prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    source = root / "inputs/water.gjf"
+    item = {**execution.file_identity(source), "snapshot_path": str(source)}
+    wrong = {"water.gjf": {**item, "bytes": 1}}
+    with pytest.raises(ValueError, match="input_snapshot_size_mismatch"):
+        save_task_event(args, action="prepare", result={"status": "prepared", "input_identity": wrong})
+    assert latest_task(args)["event_id"] == prepared["event_id"]
+    reply = {"status": "submitted", "job_id": "123", "input_identity": wrong,
+             "warnings": ["prior_warning"]}
+    reference = save_task_event(args, action="submit", result=reply)
+    record = latest_task(args)
+    assert record["job_ids"] == ["123"] and record["status"] == "submitted"
+    assert reply["warnings"] == ["prior_warning", "input_snapshot_unavailable"]
+    assert record["warnings"] == reply["warnings"]
+    details = record["input_identity"]["water.gjf"]
+    assert details["sha256"] == item["sha256"] and details["snapshot_unavailable"]
+    assert "snapshot_path" not in details and details["bytes"] == source.stat().st_size
+    assert reply["input_identity"]["water.gjf"] == details
+    save_task_event(args, action="status", result={"status": "running"})
+    assert latest_task(args)["job_ids"] == ["123"]
+    assert read_task_record(reference, args)["job_ids"] == ["123"]
+    assert not app.call("tasks", {"view": "full"})["tasks"][0]["can_submit"]
+
+
+def test_damaged_copy_does_not_stop_status_and_recovery_restores_binding(application):
+    app, _, root, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    source = root / "inputs/water.gjf"
+    item = {**execution.file_identity(source), "snapshot_path": str(source)}
+    reference = save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123", "input_identity": {"water.gjf": item},
+    })
+    original = latest_task(args)
+    stored = Path(original["input_identity"]["water.gjf"]["snapshot_path"])
+    stored.write_bytes(b"damaged")
+    reply = {"status": "running"}
+    save_task_event(args, action="status", result=reply)
+    current = latest_task(args)
+    assert "input_snapshot_unavailable" in reply["warnings"]
+    assert "snapshot_path" not in current["input_identity"]["water.gjf"]
+    assert current["calculation_id"] == original["calculation_id"]
+    assert current["job_ids"] == ["123"]
+    with pytest.raises(ValueError, match="retained_input_identity_mismatch"):
+        save_task_event(args, action="submit_intent", result={"status": "planned"})
+    assert read_task_record(reference, args)["input_identity"] == original["input_identity"]
+    stored.write_bytes(source.read_bytes())
+    save_task_event(args, action="status", result={"status": "running"})
+    repaired = latest_task(args)
+    assert repaired["input_identity"] == original["input_identity"]
+    assert repaired["calculation_id"] == current["calculation_id"]
+    assert "input_snapshot_unavailable" not in repaired["warnings"]
+
+
+def test_status_cannot_adopt_new_files_after_dispatch(application):
+    app, _, _, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    original = latest_task(args)
+    (Path(args["workdir"]) / "POSCAR").write_bytes(b"unrelated later file")
+    save_task_event(args, action="status", result={"status": "running"})
+    current = latest_task(args)
+    assert current["input_identity"] == original["input_identity"]
+    assert current["calculation_id"] == original["calculation_id"]
+
+
+@pytest.mark.parametrize("malformed", [
+    ["bad receipt"], {"../water.gjf": {"snapshot_path": "/invalid"}}, {"water.gjf": None},
+])
+def test_malformed_snapshot_does_not_lose_uncertain_dispatch(application, malformed):
+    app, _, _, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    receipt = {"status": "unknown", "submission_uncertain": True, "input_identity": malformed}
+    save_task_event(args, action="submit", result=receipt)
+    record = latest_task(args)
+    assert record["submission_uncertain"] is True
+    assert "input_snapshot_unavailable" in receipt["warnings"]
+    assert "../water.gjf" not in record["input_identity"]
+    assert all(isinstance(item, dict) for item in record["input_identity"].values())
+    assert not app.call("tasks", {"view": "full"})["tasks"][0]["can_submit"]
+
+
+def test_post_dispatch_failure_on_one_file_keeps_other_snapshot(application, monkeypatch):
+    from chem_compute_ops import project_task_events as events
+
+    app, _, root, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    source = root / "inputs/water.gjf"
+    item = {**execution.file_identity(source), "snapshot_path": str(source)}
+    publish = events.publish_new_bytes
+
+    def fail_one(path, *args, **kwargs):
+        if path.name == "second":
+            raise OSError("injected disk fault")
+        return publish(path, *args, **kwargs)
+
+    monkeypatch.setattr(events, "publish_new_bytes", fail_one)
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_ids": ["123", "124"],
+        "input_identity": {"water.gjf": item, "second": dict(item)},
+    })
+    record = latest_task(args)
+    assert record["job_ids"] == ["123", "124"]
+    details = record["input_identity"]
+    assert Path(details["water.gjf"]["snapshot_path"]).read_bytes() == source.read_bytes()
+    assert details["second"]["snapshot_unavailable"] and "snapshot_path" not in details["second"]
+    assert record["warnings"].count("input_snapshot_unavailable") == 1
 
 
 def test_listing_uses_version_signal_without_reading_input(application, monkeypatch):

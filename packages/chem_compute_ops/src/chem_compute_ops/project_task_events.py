@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
+import sys
 import time
 import uuid
 from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ops import project_task_store as tasks
@@ -49,7 +54,8 @@ def _has_prepared_inputs(action: Any, arguments: dict[str, Any], result: dict[st
             or (
                 arguments.get("engine") == "gaussian"
                 and result.get("input_file")
-                and (result.get("input_identity") or {}).get(result["input_file"])
+                and isinstance(result.get("input_identity"), dict)
+                and result["input_identity"].get(result["input_file"])
             )
         )
     )
@@ -92,31 +98,185 @@ def _event_context(action: Any, arguments: dict[str, Any], result: dict[str, Any
     return context
 
 
-def _retain_input_snapshots(directory: Any, result: dict[str, Any], previous: Any) -> Any:
-    identity = deepcopy(result.get("input_identity") or previous.get("input_identity", {}))
-    # Copy trusted engine snapshots into the durable task record directory.
-    for name, details in identity.items():
-        snapshot = details.get("snapshot_path")
-        digest = str(details.get("sha256") or "")
-        if not snapshot or Path(name).name != name or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
-            continue
-        source = Path(snapshot)
-        if source.is_file() and not source.is_symlink() and source.stat().st_size <= 128_000_000:
-            with source.open("rb") as handle:
-                actual = hashlib.file_digest(handle, "sha256").hexdigest()
-            if actual != digest:
-                raise ValueError("input_snapshot_identity_mismatch")
-            destination = directory / "inputs" / digest / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists():
-                from chem_compute_core.file_output import write_new_bytes
+_MAX_INPUT_BYTES = 128_000_000
 
-                with suppress(FileExistsError):
-                    write_new_bytes(destination, source.read_bytes())
-            with destination.open("rb") as handle:
-                if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
-                    raise ValueError("retained_input_identity_mismatch")
-            details["snapshot_path"] = str(destination)
+
+def _snapshot_path(path: Path) -> Path:
+    # Darwin's temporary roots use system aliases. Never resolve a user-controlled
+    # component, including the task directory or any component below it.
+    if sys.platform == "darwin" and path.parts[:2] in (("/", "tmp"), ("/", "var")):
+        return Path("/private", *path.parts[1:])
+    return path
+
+
+def _file_stamp(value: os.stat_result) -> tuple[int, ...]:
+    # Same fields as the identity returned by PinnedOutputDirectory.read_bytes.
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns, value.st_nlink)
+
+
+def _snapshot_stamp(parent: PinnedOutputDirectory, name: str) -> tuple[int, ...]:
+    value = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1
+            or value.st_size > _MAX_INPUT_BYTES):
+        raise ValueError("input_snapshot_not_single_regular_file")
+    return _file_stamp(value)
+
+
+def _incar_text(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+@lru_cache(maxsize=512)
+def _retained_digest(path: Path, stamp: tuple[int, ...]) -> tuple[str, str]:
+    """Cache only locally read digests, never bytes or caller-supplied claims."""
+    with PinnedOutputDirectory(path.parent) as parent:
+        data, actual = parent.read_bytes(path.name, max_bytes=_MAX_INPUT_BYTES)
+        if actual != stamp:
+            raise ValueError("retained_input_changed")
+        digest = hashlib.sha256(data).hexdigest()
+        # The parser also consumes the inline INCAR. read_text normalizes
+        # line endings, so its UTF-8 digest may differ from the file digest.
+        if path.name == "INCAR" and len(data) <= 1_000_000 and (b"\r" in data or not data.isascii()):
+            return digest, hashlib.sha256(_incar_text(data).encode()).hexdigest()
+        return digest, digest
+
+
+class _InvalidSnapshotSize(ValueError):
+    """The claimed size disagrees with bytes that match the claimed digest."""
+
+    def __init__(self, actual: int):
+        super().__init__("input_snapshot_size_mismatch")
+        self.actual = actual
+
+
+def _check_size(details: JsonDict, size: int) -> None:
+    for key in ("bytes", "size"):
+        if key in details and (type(details[key]) is not int or details[key] != size):
+            raise _InvalidSnapshotSize(size)
+
+
+def _publish_snapshot(directory: Path, destination: Path, data: bytes) -> None:
+    # Each mkdir is relative to a verified descriptor. Even a concurrent path
+    # substitution cannot redirect the publication into a linked directory.
+    parent = directory.parent
+    for component in destination.parent.relative_to(parent).parts:
+        with PinnedOutputDirectory(parent) as folder:
+            with suppress(FileExistsError):
+                os.mkdir(component, mode=0o700, dir_fd=folder.fd)
+            folder.verify()
+        parent /= component
+    with PinnedOutputDirectory(parent) as folder:
+        # Task event writers hold the task lock. Serialize independent publishers
+        # too, so no peer mistakes the temporary two-link phase for a hard alias.
+        import fcntl
+
+        assert folder.fd is not None
+        fcntl.flock(folder.fd, fcntl.LOCK_EX)
+        folder.verify()
+        try:
+            os.stat(destination.name, dir_fd=folder.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            with suppress(FileExistsError):
+                publish_new_bytes(
+                    Path(destination.name), data, parent_fd=folder.fd,
+                    on_staged=lambda *_: folder.verify(),
+                )
+        folder.verify()
+
+
+def _retain_snapshot(directory: Path, name: str, details: JsonDict, *, inherited: bool) -> None:
+    digest = str(details.get("sha256") or "").lower()
+    destination = directory / "inputs" / digest / name
+    snapshot = details.get("snapshot_path", str(destination))
+    if not re.fullmatch(r"[a-f0-9]{64}", digest) or not isinstance(snapshot, str) or not snapshot:
+        raise ValueError("input_snapshot_invalid")
+    source = _snapshot_path(Path(snapshot))
+    # Old records may contain expired probe paths. An observation can only
+    # reuse the task's own retained copy, never import a historical path.
+    missing_probe = inherited and source != destination
+    if not inherited and source != destination:
+        try:
+            with PinnedOutputDirectory(source.parent) as folder:
+                data, _ = folder.read_bytes(source.name, max_bytes=_MAX_INPUT_BYTES)
+        except FileNotFoundError:
+            # A retry may outlive its temporary source. Check the durable copy.
+            missing_probe = True
+        else:
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("input_snapshot_identity_mismatch")
+            _check_size(details, len(data))
+            _publish_snapshot(directory, destination, data)
+            del data
+    try:
+        with PinnedOutputDirectory(destination.parent) as folder:
+            stamp = _snapshot_stamp(folder, destination.name)
+            actual, text_digest = _retained_digest(destination, stamp)
+            if actual != digest:
+                raise ValueError("retained_input_identity_mismatch")
+            _check_size(details, stamp[3])
+            if name == "INCAR" and "text" in details:
+                text = details["text"]
+                if not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() not in {
+                    digest, text_digest,
+                }:
+                    raise ValueError("input_snapshot_text_mismatch")
+            if _snapshot_stamp(folder, destination.name) != stamp:
+                raise ValueError("retained_input_changed")
+            folder.verify()
+    except FileNotFoundError:
+        if name != "POTCAR" or not missing_probe:
+            raise
+        # Remote-only potentials can have an obsolete validation path.
+        details.pop("snapshot_path")
+        return
+    details.pop("snapshot_unavailable", None)
+    details.update(snapshot_path=str(destination), sha256=digest)
+    # A legacy record may have only "size". Adding "bytes" during a poll
+    # would change the calculation ID of an already dispatched job.
+    if not inherited:
+        details["bytes"] = stamp[3]
+
+
+def _retain_input_snapshots(
+    directory: Path, result: JsonDict, previous: JsonDict, *, allow_unavailable: bool = False,
+) -> JsonDict:
+    incoming = result.get("input_identity")
+    raw = incoming or previous.get("input_identity", {})
+    if not isinstance(raw, dict):
+        if not allow_unavailable:
+            raise ValueError("input_identity_invalid")
+        _append_warning(result, "input_snapshot_unavailable")
+        raw = previous.get("input_identity") if incoming else None
+        incoming = None
+    identity: JsonDict = {}
+    for name, item in (raw if isinstance(raw, dict) else {}).items():
+        if not isinstance(item, dict) or (
+            ("snapshot_path" in item or item.get("snapshot_unavailable"))
+            and not tasks._valid_input_name(name)
+        ):
+            if not allow_unavailable:
+                raise ValueError("input_snapshot_invalid")
+            _append_warning(result, "input_snapshot_unavailable")
+            continue
+        details = identity[name] = deepcopy(item)
+        if "snapshot_path" not in details and not details.get("snapshot_unavailable"):
+            continue
+        try:
+            _retain_snapshot(_snapshot_path(directory), name, details, inherited=not incoming)
+        except (ValueError, OSError, NotImplementedError) as exc:
+            if not allow_unavailable:
+                raise
+            # Never turn a dispatched job into a failed submission. Preserve the
+            # identity and other files but do not advertise an unsafe local copy.
+            details.pop("snapshot_path", None)
+            details["snapshot_unavailable"] = True
+            if name == "INCAR":
+                details.pop("text", None)
+            if isinstance(exc, _InvalidSnapshotSize):
+                details.pop("size", None)
+                details["bytes"] = exc.actual
+            _append_warning(result, "input_snapshot_unavailable")
     return identity
 
 
@@ -210,6 +370,10 @@ def _capture_current_inputs(record: Any, previous: Any, result: dict[str, Any], 
         prepared_inputs
         and bool(result.get("preparation_plan"))
     )
+    if previous and not refresh_local_inputs and action not in {"prepare", "submit", "adopt"}:
+        # A poll must not add files that appeared after dispatch or turn an
+        # unrelated observation into a different calculation.
+        return
     workdir = Path(context.get("workdir") or project / record["task_id"]).resolve()
     if workdir.is_relative_to(project):
         for name in (
@@ -219,29 +383,30 @@ def _capture_current_inputs(record: Any, previous: Any, result: dict[str, Any], 
             "POTCAR",
             str(context.get("input_file") or "input.gjf"),
         ):
-            path = workdir / name
-            if (
-                path.resolve().is_relative_to(workdir)
-                and path.is_file()
-                and not path.is_symlink()
-                and (
-                    (refresh_local_inputs and name not in (result.get("input_identity") or {}))
-                    or name not in record["input_identity"]
-                )
+            if name in record["input_identity"] and (
+                not refresh_local_inputs or name in (result.get("input_identity") or {})
             ):
-                before = path.stat()
+                continue
+            path = workdir / name
+            if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(workdir):
+                before = path.lstat()
+                stamp = _file_stamp(before)
+                extra = {}
                 with path.open("rb") as handle:
-                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
-                if path.stat().st_mtime_ns != before.st_mtime_ns:
+                    if _file_stamp(os.fstat(handle.fileno())) != stamp:
+                        raise ValueError("input_changed_during_identity_capture")
+                    if name == "INCAR" and before.st_size <= 1_000_000:
+                        data = handle.read(before.st_size + 1)
+                        if len(data) != before.st_size:
+                            raise ValueError("input_changed_during_identity_capture")
+                        digest = hashlib.sha256(data).hexdigest()
+                        extra["text"] = _incar_text(data)
+                    else:
+                        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                if _file_stamp(path.lstat()) != stamp:
                     raise ValueError("input_changed_during_identity_capture")
                 record["input_identity"][name] = {
-                    "sha256": digest,
-                    "bytes": before.st_size,
-                    **(
-                        {"text": path.read_text(encoding="utf-8", errors="replace")}
-                        if name == "INCAR" and before.st_size <= 1_000_000
-                        else {}
-                    ),
+                    "sha256": digest, "bytes": before.st_size, **extra,
                 }
 
 
@@ -517,16 +682,16 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
     return meaningful
 
 
-def _append_catalog_warning(returned_result: Any, authority_receipt: Any) -> None:
-    if authority_receipt.get("catalog_warning"):
-        warnings = returned_result.get("warnings")
-        if not isinstance(warnings, list):
-            if isinstance(warnings, tuple):
-                warnings = list(warnings)
-            else:
-                warnings = [] if warnings is None else [warnings]
-            returned_result["warnings"] = warnings
-        warnings.append(authority_receipt["catalog_warning"])
+def _append_warning(result: JsonDict, warning: str) -> None:
+    warnings = result.get("warnings")
+    if not isinstance(warnings, list):
+        if isinstance(warnings, tuple):
+            warnings = list(warnings)
+        else:
+            warnings = [] if warnings is None else [warnings]
+        result["warnings"] = warnings
+    if warning not in warnings:
+        warnings.append(warning)
 
 
 def _save_task_event_locked(
@@ -573,11 +738,35 @@ def _save_task_event_locked(
     job_ids = result.get("job_ids") or (
         [str(result["job_id"])] if result.get("job_id") else previous.get("job_ids", [])
     )
-    identity = _retain_input_snapshots(directory, result, previous)
+    # Preparation and intent require valid new evidence. Once dispatch may have
+    # happened, or for observations of older inputs, preserve the event first.
+    dispatched = bool(
+        result.get("job_id") or result.get("job_ids") or result.get("local_run_id")
+        or result.get("submission_uncertain") or action == "submit"
+    )
+    allow_unavailable = dispatched or (
+        not result.get("input_identity") and action not in {"submit_intent", "recover_inputs"}
+    )
+    identity = _retain_input_snapshots(
+        directory, result, previous, allow_unavailable=allow_unavailable,
+    )
+    if isinstance(result.get("warnings"), list) and "input_snapshot_unavailable" in result["warnings"]:
+        _append_warning(returned_result, "input_snapshot_unavailable")
+        if result.get("input_identity"):
+            result["input_identity"] = identity
+            returned_result["input_identity"] = deepcopy(identity)
     thread_id = tasks.task_integrations().thread_identity() or previous.get("codex_thread_id")
     record = _base_task_record(action, arguments, result, previous, project, context, job_ids, identity, thread_id)
     _preparation_values(record, previous, arguments, result, action=action, prepared_inputs=prepared_inputs)
-    _capture_current_inputs(record, previous, result, project, action=action, prepared_inputs=prepared_inputs)
+    try:
+        _capture_current_inputs(record, previous, result, project, action=action, prepared_inputs=prepared_inputs)
+    except (ValueError, OSError) as exc:
+        if not dispatched or (
+            isinstance(exc, ValueError) and str(exc) != "input_changed_during_identity_capture"
+        ):
+            raise
+        _append_warning(record, "input_snapshot_unavailable")
+        _append_warning(returned_result, "input_snapshot_unavailable")
     _submission_values(record, previous, arguments, result, action=action, prepared_inputs=prepared_inputs)
     from chem_compute_ops.retained_collection import retain_vasp_collection
 
@@ -646,7 +835,9 @@ def _save_task_event_locked(
         history_payload=task_event(record, old) if meaningful else None,
         authority_snapshot=authority,
     )
-    _append_catalog_warning(returned_result, receipt)
+    catalog_warning = receipt.get("catalog_warning")
+    if isinstance(catalog_warning, str) and catalog_warning:
+        _append_warning(returned_result, catalog_warning)
     if record.get("objective_ref") and receipt.get("status") != "superseded":
         from chem_compute_ops.research_plan_store import ResearchPlanStore
 
