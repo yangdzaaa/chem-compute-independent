@@ -9,10 +9,20 @@ hash, then use `chem_compute_project_reconcile` against the original task.
 On a transfer conflict preserve the verified copy and check the source again.
 After a cancellation request, `cancel_requested` and `cancel_unconfirmed`
 require scheduler reconciliation. Never repeat the request on that evidence.
+The same applies to `queue_update_unconfirmed`. A truncated error, a timeout,
+or a log quoting a guard message cannot establish that a request was skipped.
+Use `only_pending=true` to skip a running job and check each batch row.
 PBS requires the full server-qualified job ID, the original
 `Jobs[job_id].ctime` from JSON qstat as `pbs_ctime`, a matching physical
 working directory and authorization. Check the terminal state before any
 authorized task-specific scratch cleanup. Verify `cleanup_confirmed`.
+
+Preview an indexed pending-only cancellation with the exact project, task
+and job. This preview does not check the live queue or change it.
+
+```json mcp=chem_compute_project_cancel case=pending_only_preview
+{"project_root":"/project","task_id":"water-sp","job_id":"123","only_pending":true,"execute":false}
+```
 
 For an expired, incomplete monitor with `completion_reason=deadline_reached`,
 verify the task bindings and recover the same monitor with a new duration in

@@ -171,6 +171,17 @@ def _record_outcome(arguments: dict[str, Any], action: str, record: Any,
     return result
 
 
+def _scheduler_guard_rejection(receipt: dict[str, Any]) -> str:
+    """Only a complete exit from our pre-dispatch guard proves no mutation ran."""
+    if (receipt.get("status") != "failed" or type(receipt.get("exit_code")) is not int
+            or receipt["exit_code"] != 65
+            or receipt.get("timed_out") or receipt.get("stderr_truncated")
+            or receipt.get("stdout_truncated")):
+        return ""
+    error = receipt.get("stderr")
+    return error.strip() if isinstance(error, str) else ""
+
+
 def _reserve_action(
     arguments: dict[str, Any], job_id: str, action: str, run_id: str, *, settings: dict | None = None,
     allocation: dict[str, str] | None = None,
@@ -1347,29 +1358,34 @@ class _ProjectTaskActions:
                 side_effect_level="P5_remote_scheduler_write",
                 expected_outputs=[],
             )
+            completed = execution.get("status") == "completed"
+            stdout = execution.get("stdout", "")
+            # A banner or an echoed command can mention a marker. It must
+            # never release the pending action or permit a second scancel.
+            if completed and isinstance(stdout, str) and "SKIPPED_NOT_PENDING" in stdout:
+                status = ("skipped" if arguments.get("only_pending") is True
+                          and stdout.strip() == "SKIPPED_NOT_PENDING" else "cancel_unconfirmed")
+            else:
+                status = "cancel_requested" if completed else "blocked"
             result = {
-                "status": "skipped"
-                if execution.get("status") == "completed" and "SKIPPED_NOT_PENDING" in str(execution.get("stdout") or "")
-                else "cancel_requested"
-                if execution.get("status") == "completed"
-                else "blocked",
+                "status": status,
                 "job_id": requested,
                 "execution": execution,
-                "side_effects_executed": execution.get("status") == "completed" and "SKIPPED_NOT_PENDING" not in str(execution.get("stdout") or ""),
+                "side_effects_executed": status == "cancel_requested",
                 "scheduler_terminal_confirmed": False,
             }
             if result["status"] == "blocked":
-                stderr = str(execution.get("stderr") or "")
-                if "HISTORICAL_JOB_OWNER_MISMATCH" in stderr:
+                stderr = _scheduler_guard_rejection(execution)
+                if stderr == "HISTORICAL_JOB_OWNER_MISMATCH":
                     result["blockers"] = ["historical_job_owner_mismatch"]
-                elif "SCHEDULER_ALLOCATION_UNCONFIRMED" in stderr:
+                elif stderr == "SCHEDULER_ALLOCATION_UNCONFIRMED":
                     result["blockers"] = ["scheduler_allocation_unconfirmed"]
                     result["next_action"] = "reconcile"
-                elif "HETEROGENEOUS_COMPONENT_NOT_STARTED" in stderr:
+                elif stderr == "HETEROGENEOUS_COMPONENT_NOT_STARTED":
                     result["blockers"] = ["heterogeneous_component_cancel_requires_nonzero_started_component"]
-                elif "FEDERATED_CANCEL_SCOPE_UNVERIFIED" in stderr:
+                elif stderr == "FEDERATED_CANCEL_SCOPE_UNVERIFIED":
                     result["blockers"] = ["federated_cancel_scope_unverified"]
-                elif "JOB_OWNER_OR_WORKDIR_MISMATCH" in stderr:
+                elif stderr == "JOB_OWNER_OR_WORKDIR_MISMATCH":
                     result["blockers"] = ["job_identity_mismatch"]
             skipped = result["status"] == "skipped" or bool(result.get("blockers"))
             result.update(run_id=run_id, scheduler_request_sent=False if skipped else
@@ -1554,9 +1570,10 @@ class _ProjectTaskActions:
                 expected_outputs=[],
             )
             updated = execution.get("status") == "completed"
-            identity_rejected = "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH" in str(execution.get("stderr") or "")
-            owner_rejected = "HISTORICAL_JOB_OWNER_MISMATCH" in str(execution.get("stderr") or "")
-            allocation_rejected = "SCHEDULER_ALLOCATION_UNCONFIRMED" in str(execution.get("stderr") or "")
+            rejection = _scheduler_guard_rejection(execution)
+            identity_rejected = rejection == "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH"
+            owner_rejected = rejection == "HISTORICAL_JOB_OWNER_MISMATCH"
+            allocation_rejected = rejection == "SCHEDULER_ALLOCATION_UNCONFIRMED"
             unsent = not updated and (identity_rejected or owner_rejected or allocation_rejected)
             result = {
                 **result,

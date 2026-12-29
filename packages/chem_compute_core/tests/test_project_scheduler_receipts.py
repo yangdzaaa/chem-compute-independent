@@ -1501,6 +1501,85 @@ def test_cancel_after_send_cannot_replay_on_write_failure(project, monkeypatch, 
     assert len(calls) == 1
 
 
+@pytest.fixture
+def scheduler_action_case(project, monkeypatch):
+    from servers.authorization import authorization_create_project_lease
+
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    args = seed(args)
+    assert authorization_create_project_lease({
+        **args, "engines": ["vasp"], "allowed_operations": ["cancel"],
+        "resource_budget": "nodes<=1; ntasks<=2", "walltime_budget": "00:02:00",
+        "ttl_seconds": 600,
+    })["status"] == "ok"
+    monkeypatch.setattr(actions, "record_project_execution", lambda event: {
+        "status": "ok", "authorization": {"lease_path": "fixture"}, "lease_id": "fixture",
+    })
+    return args
+
+
+def test_pending_only_skill_previews_the_exact_job_without_dispatch(scheduler_action_case):
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_project_cancel",
+                            case="pending_only_preview", reference="workflows.md")
+    request.update({k: scheduler_action_case[k] for k in ("project_root", "task_id")})
+    preview = tool("cancel", lambda **_: pytest.fail("preview dispatched a request"))(request)
+    assert preview["status"] == "planned" and preview["side_effects_executed"] is False
+    assert preview["job_id"] == "123"
+    assert "--state=PENDING" in preview["remote_command"]
+
+
+@pytest.mark.parametrize(("action", "marker", "reason"), [
+    ("cancel", "JOB_OWNER_OR_WORKDIR_MISMATCH", "job_identity_mismatch"),
+    ("cancel", "HISTORICAL_JOB_OWNER_MISMATCH", "historical_job_owner_mismatch"),
+    ("cancel", "SCHEDULER_ALLOCATION_UNCONFIRMED", "scheduler_allocation_unconfirmed"),
+    ("cancel", "FEDERATED_CANCEL_SCOPE_UNVERIFIED", "federated_cancel_scope_unverified"),
+    ("adjust_queue", "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH", "job_not_pending_or_identity_mismatch"),
+    ("adjust_queue", "SCHEDULER_ALLOCATION_UNCONFIRMED", "scheduler_allocation_unconfirmed"),
+])
+def test_completed_scheduler_guard_diagnoses_unsent_action(scheduler_action_case, action, marker, reason):
+    request = {**scheduler_action_case, "execute": True}
+    if action == "adjust_queue":
+        request["partition"] = "free"
+    reply = tool(action, lambda **_: {"status": "failed", "exit_code": 65, "stderr": marker + "\n"})(request)
+    assert reply["blockers"] == [reason]
+    assert reply["scheduler_request_sent"] is reply["scheduler_accepted"] is False
+
+
+@pytest.mark.parametrize(("action", "only_pending", "receipt"), [
+    ("cancel", False, {"status": "completed", "stdout": "SKIPPED_NOT_PENDING\n"}),
+    ("cancel", True, {"status": "completed", "stdout": "previous: SKIPPED_NOT_PENDING\n"}),
+    ("cancel", True, {"status": "completed", "stdout": "SKIPPED_NOT_PENDING\nother output\n"}),
+    ("cancel", False, {"status": "failed", "stderr": "trace: JOB_OWNER_OR_WORKDIR_MISMATCH", "exit_code": 65}),
+    ("cancel", False, {"status": "failed", "stderr": "JOB_OWNER_OR_WORKDIR_MISMATCH", "exit_code": 65.0}),
+    ("cancel", False, {"status": "failed", "stderr": "JOB_OWNER_OR_WORKDIR_MISMATCH", "exit_code": 255}),
+    ("cancel", False, {"status": "failed", "stderr": "SCHEDULER_ALLOCATION_UNCONFIRMED",
+                       "exit_code": 65, "stderr_truncated": True}),
+    ("adjust_queue", False, {"status": "timeout", "stderr": "HISTORICAL_JOB_OWNER_MISMATCH"}),
+    ("adjust_queue", False, {"status": "failed", "stderr": "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH",
+                             "exit_code": 65, "timed_out": True}),
+    ("adjust_queue", False, {"status": "failed", "stderr": "old: JOB_NOT_PENDING_OR_IDENTITY_MISMATCH"}),
+])
+def test_ambiguous_scheduler_markers_never_release_an_armed_action(
+    scheduler_action_case, action, only_pending, receipt,
+):
+    attempts = []
+
+    def execute(**options):
+        attempts.append(options["tool_id"])
+        return receipt
+
+    request = {**scheduler_action_case, "execute": True}
+    request.update({"only_pending": only_pending} if action == "cancel" else {"partition": "free"})
+    first = tool(action, execute)(request)
+    again = tool(action, execute)(request)
+    assert len(attempts) == 1, (first, again)
+    assert first["status"] == ("cancel_unconfirmed" if action == "cancel" else "queue_update_unconfirmed")
+    assert first["scheduler_accepted"] is None and first["side_effects_executed"] is None
+    assert again["scheduler_request_sent"] is False and again["next_action"] == "reconcile"
+
+
 def test_adjustment_after_authority_write_failure(project, monkeypatch):
     from chem_compute_ops import project_task_actions as actions
 
