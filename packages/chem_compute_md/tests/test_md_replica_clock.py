@@ -111,11 +111,16 @@ def test_campaign_cannot_treat_signed_zero_reencoding_as_independent(series):
     from chem_compute_campaign.md_profile import checked_runs
 
     args, write = series
-    paths = [write(f"replica-{seed}.trr", range(6)) for seed in (17, 23)]
+    # Resegment the same samples to exercise the campaign's coordinate
+    # check independently of the upstream whole-file duplicate check.
+    replica_paths = [
+        [write("replica-17.trr", range(6))],
+        [write("replica-23-a.trr", range(3)), write("replica-23-b.trr", range(3, 6))],
+    ]
     result = analyze_segments(
-        [paths[0]],
+        replica_paths[0],
         seed=17,
-        replicas=[dict(seed=23, paths=[paths[1]])],
+        replicas=[dict(seed=23, paths=replica_paths[1])],
         extract=list(range(6)),
         **args,
     )
@@ -123,7 +128,7 @@ def test_campaign_cannot_treat_signed_zero_reencoding_as_independent(series):
     data = dict(
         result=result,
         topology=args["topology"],
-        replica_paths=[[path] for path in paths],
+        replica_paths=replica_paths,
         symbols=["Au", "C", "N", "O"],
         particle_ids=[1, 2, 3, 4],
         surface=[0],

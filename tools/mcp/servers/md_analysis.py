@@ -26,11 +26,38 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
-    indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+    digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    openmm_binding = {
+        **object_schema(
+            {
+                "ensemble_sha256": digest, "trajectory_sha256": digest, "atomic_numbers_sha256": digest,
+                "last_step": {"type": "integer", "minimum": 1},
+                "segments_sha256": {"type": "array", "minItems": 1, "maxItems": 256, "items": digest},
+            },
+            required=["ensemble_sha256", "trajectory_sha256", "last_step", "segments_sha256"],
+        ),
+        "description": "Copy from this seed's OpenMM interface_inputs. Verify seed, topology bytes, clock and ordered TRR files. Only growing density without expected_last_step accepts a committed prefix. Never shared implicitly across replicas.",
+    }
+    atom_index = {"type": "integer", "minimum": 0}
+    indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
     site_tracking = object_schema({
         "binding_index": indices["items"],
-        "axis_index": indices["items"],
+        "axis_index": {
+            **atom_index,
+            "description": "From the binding atom to this atom. Uses an explicitly connected molecule's bonded path, otherwise the shortest periodic image.",
+        },
+        "representative_pair": {
+            **object_schema({
+                "site_id": {"type": "string", "minLength": 1},
+                "max_distance_nm": {"type": "number", "exclusiveMinimum": 0},
+                "substrate_indices": {**indices, "uniqueItems": True},
+                "adsorbate_molecules": {**indices, "uniqueItems": True},
+                "environment_molecules": {**indices, "uniqueItems": True},
+                "elements": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            }, required=["site_id", "max_distance_nm", "substrate_indices", "adsorbate_molecules", "elements"]),
+            "description": "One observed pair per seed, from explicitly extracted frames at an unambiguous local site. Molecule indices refer to molecules, zero based. Provide all ordered element symbols and expected_ids. Coordinates in angstrom.",
+        },
         "expected_atom_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
         "expected_ids": {
             "type": "array", "minItems": 1, "uniqueItems": True,
@@ -160,7 +187,7 @@ def tools() -> list[ToolSpec]:
                     "enum": ["json", "gzip_base64"],
                     "description": "Optional compact transport of COLVAR segment state. Return the complete packed object on a subsequent request. Default json.",
                 },
-                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
+                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. Repeated WHAM/MBAR grids report within-replica PMF block spans and last minus first differences relative to the reference bin. Replica tolerance compares whole grids only. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
                 "contrast_bootstrap": object_schema(
@@ -181,15 +208,17 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "openmm_binding": openmm_binding,
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
-                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps.",
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse or copy segments between replicas. Supply each OpenMM receipt separately.",
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                "openmm_binding": openmm_binding,
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
                                 "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},

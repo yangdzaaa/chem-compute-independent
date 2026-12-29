@@ -404,6 +404,7 @@ def _replica_profiles(
     relative = []
     summaries = []
     all_blocks = np.ones(len(edges) - 1, dtype=bool)
+    max_block_span = np.zeros(len(edges) - 1)
     for i, group in enumerate(replicas):
         try:
             delta, overlap = solve(group)
@@ -433,10 +434,18 @@ def _replica_profiles(
             mean, sem = np.full((2, len(edges) - 1), np.nan)
             mean[supported] = matrix[:, supported].mean(axis=0)
             sem[supported] = matrix[:, supported].std(axis=0, ddof=1) / np.sqrt(blocks)
+            # Equal pooled histograms can conceal opposite temporal drift.
+            # Do not compare only the surviving blocks of a sparsely visited bin.
+            span, drift = np.full((2, len(edges) - 1), np.nan)
+            span[supported] = np.ptp(matrix[:, supported], axis=0)
+            drift[supported] = matrix[-1, supported] - matrix[0, supported]
+            max_block_span = np.maximum(max_block_span, span)
             radius = sem * t.ppf(0.975, blocks - 1)
             summary["time_blocks"] = dict(
                 count=blocks,
                 contributing_blocks=contributing.tolist(),
+                span_kj_mol=[float(v) if np.isfinite(v) else None for v in span],
+                last_minus_first_kj_mol=[float(v) if np.isfinite(v) else None for v in drift],
                 relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
                 relative_ci95_kj_mol=[
                     [float(v - w), float(v + w)] if np.isfinite(w) else None
@@ -474,6 +483,10 @@ def _replica_profiles(
             for v, w in zip(mean, interval, strict=True)
         ],
     )
+    if blocks is not None:
+        uncertainty["max_within_replica_block_span_kj_mol"] = [
+            float(v) if np.isfinite(v) else None for v in max_block_span
+        ]
     if tolerance is not None:
         any_observed = np.isfinite(differences).any(axis=0)
         missed = np.flatnonzero(any_observed & ~shared)

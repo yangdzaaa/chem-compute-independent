@@ -165,7 +165,8 @@ def tools() -> list[ToolSpec]:
                 "CHEM_COMPUTE_EVIDENCE_ROOT. Optional orthorhombic distance umbrella windows "
                 "feed md_analysis_bias. Keep bias_window.openmm_source with the ordered "
                 "segments, seed and restraint. Use distinct seeds for independent replicas. "
-                "Export final structures with export_final_frame."
+                "Keep each replica's interface_inputs.openmm_binding for md_analysis_interface. "
+                "Export final structures and bind explicit atomic numbers with export_final_frame."
             ),
             input_schema=object_schema(
                 {

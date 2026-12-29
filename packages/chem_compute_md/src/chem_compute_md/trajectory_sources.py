@@ -380,6 +380,44 @@ def umbrella_atom_order(path, expected_sha256=None):
         return order.hexdigest()
 
 
+def interface_trajectory_digest(
+    seed: int,
+    clock: dict[str, float],
+    stride: int,
+    last: int,
+    topology: str,
+    segments: list[str],
+    ensemble: str,
+    elements: str | None,
+) -> str:
+    """Bind the ordered saved trajectory, independent of analysis stride and paths."""
+    if (
+        type(seed) is not int
+        or not 0 < seed < 2**31
+        or type(stride) is not int
+        or stride < 1
+        or type(last) is not int
+        or not clock
+        or not {"first_step", "max_step_gap", "dt_ps", "origin_ps"} <= clock.keys()
+    ):
+        raise ValueError("OpenMM interface binding requires seed and complete sampling clock")
+    payload = [
+        "openmm.interface.v1",
+        seed,
+        clock["first_step"],
+        clock["max_step_gap"],
+        float(clock["dt_ps"]),
+        float(clock["origin_ps"]),
+        stride,
+        last,
+        topology,
+        segments,
+        ensemble,
+        elements,
+    ]
+    return hashlib.sha256(json.dumps(payload, allow_nan=False).encode()).hexdigest()
+
+
 def umbrella_window_digest(spec, hashes, order, ensemble):
     """Keep the restraint attached to its ordered files even after relocation."""
     if "distance_pair" not in spec or "temperature_k" not in spec:
@@ -638,7 +676,7 @@ def _check_openmm_dcd(path):
         raise ValueError("inconsistent OpenMM DCD header steps; check append cadence and origin")
 
 
-def native_frames(paths, topology, spec, discard, stride, seed, options, analyze):
+def native_frames(paths, topology, spec, discard, stride, seed, options, analyze, *, paired=False):
     import mdtraj as md
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
@@ -677,7 +715,9 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
                 cells.append(frame.triclinic_dimensions * 0.1)
         locations = [(path, i) for i in range(len(x))]
     elif engine in ("lammps_real", "lammps_metal"):
-        x, cells, identity, locations, removed, type_evidence = _join_lammps(paths, top, spec)
+        x, cells, identity, locations, removed, type_evidence = _join_lammps(
+            paths, top, spec, paired=paired
+        )
     else:
         raise ValueError("unknown engine")
     target = options.pop("expected_last_step", None)
@@ -743,7 +783,7 @@ def _same_lammps_image(
     return True
 
 
-def _join_lammps(paths, top, spec):
+def _join_lammps(paths, top, spec, *, paired=False):
     from ase.io.lammpsrun import iread_lammps_dump_text
 
     first, stride = spec["first_step"], spec["step_interval"]
@@ -846,6 +886,12 @@ def _join_lammps(paths, top, spec):
         checked_frames=all_frames,
         periodic_restart_frames=remapped,
     )
+    if paired:
+        # The topology labels can be force-field names. Use the symbols
+        # checked against all dump frames in sorted atom-ID order.
+        evidence["ordered_symbols_sha256"] = hashlib.sha256(" ".join(expected).encode()).hexdigest()
+        if typed_frames == all_frames and type_identity is not None:
+            evidence["ordered_types"] = type_identity
     if type_identity is not None:
         evidence["ordered_types_sha256"] = hashlib.sha256(
             json.dumps(type_identity, separators=(",", ":")).encode()
