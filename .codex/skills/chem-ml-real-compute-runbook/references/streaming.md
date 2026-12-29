@@ -1,0 +1,49 @@
+# 分块筛选文件候选库
+
+在 `ml-data` 的 `ml_data_stream_candidates` 上运行。使用 `chem_compute_call_tool`，仅限 assist 或 reproducible。先从 `ml_train_evaluate_predictions` 的 `grouped_regression_v1` 保存 `export_model=true` 返回的 `receipt.artifact` 为 JSON，取同一回执的 `artifact_sha256`。替换下例的项目绝对路径、文件行数、源文件字节 SHA-256 和模型摘要。新建专用空目录存放断点。
+
+```json mcp=ml_data_stream_candidates
+{
+  "server": "ml-data",
+  "tool": "ml_data_stream_candidates",
+  "execution_mode": "assist",
+  "arguments": {
+    "project_root": "/project",
+    "request": {
+      "source_path": "/project/pool.jsonl",
+      "expected_source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected_rows": 6,
+      "checkpoint_dir": "/project/scores",
+      "models": [{"path": "/project/forest.json", "expected_sha256": "1111111111111111111111111111111111111111111111111111111111111111"}],
+      "features": [{"name": "volume", "unit": "A^3", "source": "cell:v1"}],
+      "direction": "maximize",
+      "outside": "explore",
+      "top_k": 3,
+      "batch_size": 2,
+      "max_batches": 1
+    }
+  }
+}
+```
+
+## 文件和身份
+
+每行一个非空 UTF-8 JSON 对象。下面展示一行，实际填写可追溯的来源摘要和全库唯一的样本、任务标识。
+
+```json
+{"sample_id":"phase-A","task_id":"cell-17","source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","material_id":"m17","parent_id":"p17","rotation_group":"g17","element":"Fe","species":"AB","values":[3.0]}
+```
+
+- `values` 必须按模型的 `features` 顺序、单位和来源给出有限数值，最多 512 列。每行最多 128 KiB。不得拼入标签。前六个身份字段必填，使用跨批次稳定的 ID，避免逐块从零编号。另可提供 `element`、`material_class`、`species`。
+- 仅支持项目内无链接的常规文件、独立非隐藏断点目录和支持目录描述符及硬链接的本地文件系统。模型为 1 至 4 个不同的数值型 `grouped_rf_json_v1` 原始导出，每个不超过 32 MiB。不接受 pickle 或依赖电子特征矩阵预处理的模型。训练记录须提供以上身份，确保源和任务唯一。导出中的 `seen` 为各字段的集合，无法证明原始元数据真实或完整。
+- 模型须使用相同特征、目标、标签上下文、数据版本和留出规则。每行按模型列表保留预测，以目标单位计算算术平均值。已有校准摘要只描述原模型，不能推断本池或均值的区间覆盖。检查单模型分歧、适用域及独立标签，再决定后续实算。
+
+## 接续和核对
+
+`batch_size` 为每批行数上限，最大 8192，大行会提前分块。示例的 `max_batches=1` 只计算一个新块。收到 `partial` 或进程中断时，对同一文件、模型与目录重发请求，按需调整块大小或去掉 `max_batches` 完成余下批次。每次均复查全文件摘要和行数，用 `reused_rows`、`new_batches`、`processed_rows` 核对进度。重复限批调用有额外扫描开销。仅完整扫描会在临时磁盘索引中进行全局筛选。
+
+- 同 ID 同规范化行折叠。同 ID 不同行、不同 ID 共享同一任务或源、任一身份命中训练或校准或测试集、命中留出类别或缺少所需类别时，隔离整个关联分量。关联通过材料、父系、旋转组、源、任务和样本跨块传递。核查 `conflicting_ids`、`ambiguous_task_or_source_keys` 和 `excluded_component_ids`。各原因可重叠。损坏或缺少必填身份的记录阻断整个筛选。
+- `outside=exclude` 仅保留各模型都在域内的候选，`explore` 保留并标明最不利的域状态。在 `eligible_count` 内按预测值和指定方向精确全局排序，同分按样本 ID 字典升序，每页最多取 1000 项。`boundary_ties_omitted` 表示阈值同分但未入选的数量。零入选时检查隔离和域计数。该结果不执行多样性采集，也不保证真实标签的召回率。
+- `complete=true` 后检查 `ranking_path` 文件字节的 `ranking_file_sha256`，用 `top[].line` 从原文件按 1 起始行号取回候选，复核源摘要和样本 ID 后交下游。换行序时源摘要和行号会变，用新目录重跑并比较无序全库 `pool_sha256` 和排除行号的 `ranking_sha256`。改变排名方向、域策略或 K 可复用原分数。
+- 需要复核下一页或同分候选时，保持输入、方向和域策略不变，把 `next_rank_offset` 作为下一次的 `rank_offset`，直到返回 null。偏移从 0 开始，`top[].rank` 为从 1 开始的全局名次。每页最多 1000 条。每次复用预测，仍需读文件并重建临时索引。按需取页，核对 `binding_sha256`、`pool_sha256` 与排序参数，避免混用不同快照。页末同分计数包括页外的所有同分候选。
+- 目录绑定输入与模型摘要。丢回执时同参续做，已有结果仅按原内容复核。遇到 `BLOCK` 先核对输入、版本、行数、路径和块完整性。恢复原始精确字节，或在新的专用空目录重算，勿覆盖旧证据。校验和不能鉴别恶意伪造的来源。预测只供筛选，不构成收敛、科学资格或提交授权。

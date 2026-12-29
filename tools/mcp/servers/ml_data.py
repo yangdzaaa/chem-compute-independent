@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ from chem_compute_ml.dataset_ops import (
     validate_frozen_dataset_snapshot,
 )
 from chem_compute_ml.json_records import parse_json_record
+from chem_compute_ml.streaming_candidates import StreamingRequest, screen_file
 from chem_mcp_shared import (
     B_DRIVE_MAIN_PYTHON,
     JsonDict,
@@ -30,6 +32,7 @@ from pydantic import BaseModel, ValidationError
 from servers.authorization import (
     AuthorizationTicketRootPolicyError,
     assert_no_reparse_path,
+    assert_outside_runtime_roots,
     resolve_project_root,
 )
 
@@ -43,6 +46,23 @@ def tools() -> list[ToolSpec]:
     return [
         *label_update_tools(),
         *collected_label_update_tools(),
+        ToolSpec(
+            name="ml_data_stream_candidates",
+            description=(
+                "Score a project-local JSONL pool with pinned numeric grouped RF exports. "
+                "Write resumable scores and a complete ranking JSON to an existing dedicated "
+                "project directory. Each row requires sample_id, task_id, source_sha256, "
+                "material_id, parent_id, rotation_group and numeric values in features order. "
+                "Exact global top K after duplicate, conflict and known-group isolation. "
+                "Use next_rank_offset as rank_offset for the next page, holding other filters fixed. "
+                "No diversity acquisition or training. Repeat a partial request to continue. "
+                "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
+            ),
+            input_schema=_dataset_schema("request", StreamingRequest),
+            handler=ml_data_stream_candidates,
+            annotations={"readOnlyHint": False, "destructiveHint": False,
+                         "idempotentHint": False, "openWorldHint": False},
+        ),
         ToolSpec(
             name="ml_data_freeze_dataset",
             description=(
@@ -183,6 +203,47 @@ def _check_dataset_paths(project: Path, paths: set[str]) -> None:
             raise AuthorizationTicketRootPolicyError("ml_dataset_source_path_invalid") from exc
         if not path.is_file() or not path.resolve().is_relative_to(project):
             raise AuthorizationTicketRootPolicyError("ml_dataset_source_path_invalid")
+
+
+def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
+    from chem_compute_core.execution_mode import (
+        ExecutionMode,
+        active_execution_mode,
+        configured_execution_mode,
+    )
+
+    mode = active_execution_mode() or configured_execution_mode()
+    result: JsonDict = dict(
+        operation="stream_candidates", status="BLOCK", execution_mode=mode.value,
+        side_effects_executed=False, side_effect_level="P0", training_executed=False,
+        runner_dispatch_permitted=False, independent_validation=False,
+        qualification_ceiling="screening_only", origin_authenticated=False,
+    )
+    if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
+        return dict(result, blockers=["stream_requires_assist_or_reproducible"])
+    try:
+        project = resolve_project_root(arguments["project_root"])
+        request = StreamingRequest.model_validate(arguments["request"])
+        directory = Path(request.checkpoint_dir)
+        sources = [Path(request.source_path), *(Path(m.path) for m in request.models)]
+        for path in [*sources, directory]:
+            if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(project):
+                raise ValueError("invalid_stream_project_path")
+            assert_no_reparse_path(project, path)
+            assert_outside_runtime_roots(path)
+        if (directory == project or not directory.is_dir()
+                or any(part.startswith(".") for part in directory.relative_to(project).parts)
+                or any(p.is_relative_to(directory) or not p.is_file() for p in sources)):
+            raise ValueError("invalid_stream_project_path")
+        result.update(side_effects_executed=None, side_effect_level="P1_local_write")
+        return {**result, **screen_file(request)}
+    except AuthorizationTicketRootPolicyError as exc:
+        return dict(result, blockers=[exc.code])
+    except (ValidationError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
+            RecursionError, NotImplementedError, OSError, sqlite3.Error) as exc:
+        return dict(result, blockers=["stream_input_or_storage_invalid"], error_type=type(exc).__name__)
+    except ValueError as exc:
+        return dict(result, blockers=[str(exc)[:160]])
 
 
 def ml_data_freeze_dataset(arguments: JsonDict) -> JsonDict:
