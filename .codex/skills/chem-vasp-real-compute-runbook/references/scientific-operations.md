@@ -125,7 +125,7 @@ For NEB, require these before submit:
 - `LCLIMB`, `SPRING`, and VTST optimizer settings are explicit or recorded as warnings.
 - NEB output parsing never substitutes for NEB input validation.
 
-The registered `vasp_neb_input_consistency_gate` checks endpoint parseability, atom count, element order/count, and an `IMAGES` mismatch when both values are supplied. These mismatches block. Non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT` are warnings, not blockers; review them explicitly and do not describe the tool as enforcing those settings.
+The registered `vasp_neb_input_consistency_gate` checks the endpoint atom counts and species order. Supply one `IMAGES` integer from 1 through 32, excluding both endpoints. This is the supported Chem Compute path size. Duplicate keys after case normalization, invalid counts and disagreement with `neb_images` block the check. Match the directory sequence to the original input before retrying. Review warnings for non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT`.
 
 ## Monitoring Rule
 

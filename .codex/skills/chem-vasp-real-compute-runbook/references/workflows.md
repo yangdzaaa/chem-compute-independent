@@ -418,6 +418,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3,"moment_atoms_1based":[1]}}
 ```
 
+出现 `latest_complete_neb_frame_unverified` 时逐图像复查同一步的 TOTEN 与 F、零展宽能与 E0，并核对实际打印的优化器力。能量冲突时不可用该力证明路径收敛。能垒复核要求中间图像的正整数步号一致，独立端点可以来自不同步号。缺图、缺投影力或路径未收敛时保留诊断，不能用最高图像替代合格鞍点。
+
 moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对局域磁矩最大的 top_atoms 个。images[].local_moments.atoms 的 history_mu_b 按该图 history 步号排列，delta_mu_b 是最新步减前一步，neighbor_delta_mu_b 是当前图像减同一步的前一张中间图像。根级 local_moments 在所有原子中找出相邻两步和同一步相邻图像的最大绝对变化，保留后者减前者的符号。核对 observed_images 和 missing_images，缺测时仅比较有完整数据的相邻对。仅读取共线 OUTCAR magnetization (x) 的 tot 列，缺失或非共线时不以总磁矩代替。按 [VASP LORBIT](https://www.vasp.at/wiki/index.php/LORBIT) 在相同投影设置与原子对应下作定性比较。
 
 仅同一步齐全时报告优化器最大力、峰值图像和负 EDIFFG 的比值。原始力包含固定原子。普通固定晶胞 NEB 用打印的切线与平行分量重建活动方向力，按 1 起始原子序号返回排名，最大值和打印值相差超过 0.00005 eV/Å 时不返回排名。该容差只用于核对打印舍入。攀爬图像、双重投影和变胞不套用普通投影。参见 [VASP NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands) 和 ASE 的 ImprovedTangentMethod.add_image_force。history 中的 mag 是 OSZICAR 标量总磁矩（μB），对比相邻步差和同一步跨图像范围，缺值保留未知。磁矩跳变需复查自旋态，不能据此判定局域翻转、鞍点或势垒。
@@ -478,6 +480,8 @@ For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.
 
 For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN, [OSZICAR F](https://www.vasp.at/wiki/index.php/OSZICAR)). `energy_sigma0_ev` holds the OUTCAR zero-smearing extrapolation, checked against E0 when available. Use the reported `energy_convention` for both endpoints and all internal images. If one convention is incomplete, recover that output before forming the corresponding barrier.
 
+If an image has inconsistent records or a later electronic cycle pending, keep the observations for diagnosis and recheck the paired logs. On different internal step numbers, recover a common completed step before reading a peak or barrier. A missing tangent force leaves the path unqualified even when the raw Cartesian force is small.
+
 For [NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands), match ordered atom identities and fixed sites before `vasp_modeling_neb_interpolate`. Retain the reviewed path manifest locally. Project staging verifies the numbered POSCAR files on the target. Set `remote_root` to the actual authorized root for remote reads.
 
 For `IMAGES=N`, the endpoints are `00` and `N+1` with two-digit numbering. With `IMAGES=2`, directory `02` remains internal if `03` is missing. Both local and remote reads retain available images and flag `missing_neb_image:03`. Resolve unexpected directories or duplicate declarations (`neb_images_invalid`) against the original input before reusing a path.
@@ -517,7 +521,7 @@ For NEB, require these before submit:
 - `LCLIMB`, `SPRING`, and VTST optimizer settings are explicit or recorded as warnings.
 - NEB output parsing never substitutes for NEB input validation.
 
-The registered `vasp_neb_input_consistency_gate` checks endpoint parseability, atom count, element order/count, and an `IMAGES` mismatch when both values are supplied. These mismatches block. Non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT` are warnings, not blockers; review them explicitly and do not describe the tool as enforcing those settings.
+The registered `vasp_neb_input_consistency_gate` checks the endpoint atom counts and species order. Supply one `IMAGES` integer from 1 through 32, excluding both endpoints. This is the supported Chem Compute path size. Duplicate keys after case normalization, invalid counts and disagreement with `neb_images` block the check. Match the directory sequence to the original input before retrying. Review warnings for non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT`.
 
 ## 鞍点与能垒
 

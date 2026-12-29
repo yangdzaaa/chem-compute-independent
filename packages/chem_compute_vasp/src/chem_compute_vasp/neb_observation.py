@@ -20,7 +20,12 @@ from chem_compute_core.transport_observation import (
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_vasp.checkpoint_probe import scaled_lattice
-from chem_compute_vasp.neb_band_reader import frame_energy, ionic_footer, optimizer_summary
+from chem_compute_vasp.neb_band_reader import (
+    frame_energy,
+    ionic_footer,
+    optimizer_summary,
+    oszicar_matches,
+)
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 34
@@ -404,9 +409,7 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     _, force_heading, tail = final_cycle.rpartition("TOTAL-FORCE")
     iterations = re.findall(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)", final_cycle)
     ionic_output = tail if force_heading or not iterations else ""
-    outcar_energy = frame_energy(ionic_output)
-    sigma = re.findall(r"energy\(sigma->0\)[ \t]*=[ \t]*([^\r\n]*)", ionic_output)
-    sigma0 = _finite_float(sigma[0].strip()) if len(sigma) == 1 and _NUMBER_PATTERN.fullmatch(sigma[0].strip()) else None
+    outcar_energy, sigma, sigma0 = frame_energy(ionic_output)
     final_energy = outcar_energy
     if not boundaries and not iterations and not force_heading and "TOTEN" not in tail:
         final_energy = oszicar_energy
@@ -442,13 +445,9 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     if (boundaries or force_heading or "TOTEN" in tail) and outcar_energy is None:
         blockers.append("latest_cycle_energy_missing")
     # OSZICAR F is free energy (TOTEN). E0 is a separate extrapolation.
-    if outcar_energy is not None and oszicar_energy is not None and not math.isclose(
-        outcar_energy, oszicar_energy, abs_tol=1e-5, rel_tol=1e-7
-    ):
+    if outcar_energy is not None and oszicar_energy is not None and not oszicar_matches(outcar_energy, oszicar_energy):
         blockers.append("oszicar_outcar_energy_mismatch")
-    if sigma and (sigma0 is None or (oszicar_e0 is not None and not math.isclose(
-        sigma0, oszicar_e0, abs_tol=1e-5, rel_tol=1e-7
-    ))):
+    if sigma and (sigma0 is None or (oszicar_e0 is not None and not oszicar_matches(sigma0, oszicar_e0))):
         blockers.append("oszicar_outcar_sigma0_mismatch")
     if fatal_status == "unknown":
         blockers.append("outcar_truncated_before_runtime_fatal_evidence")

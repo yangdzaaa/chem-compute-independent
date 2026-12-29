@@ -8,16 +8,28 @@ from chem_mcp_shared import JsonDict
 
 
 def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.neb_band_reader import image_count
+
     from servers.vasp_compute_audit import parse_vasp_audit_poscar
     from servers.vasp_input_contracts import normalize_incar_mapping
 
     initial = parse_vasp_audit_poscar(Path(str(arguments["initial_poscar"])).resolve())
     final = parse_vasp_audit_poscar(Path(str(arguments["final_poscar"])).resolve())
-    incar = normalize_incar_mapping(arguments.get("incar") or {})
+    raw = arguments.get("incar") or {}
+    incar = normalize_incar_mapping(raw)
     blockers = []
     warnings = []
     recovery = {}
-    if arguments.get("recovery_source_dir"):
+    try:
+        if sum(str(key).strip().upper() == "IMAGES" for key in raw) > 1:
+            raise ValueError("neb_images_invalid")
+        declared = image_count(incar["IMAGES"]) if "IMAGES" in incar else None
+        requested = image_count(arguments["neb_images"]) if "neb_images" in arguments else None
+        if declared is not None and requested is not None and declared != requested:
+            blockers.append("neb_images_incar_mismatch")
+    except ValueError:
+        blockers.append("neb_images_invalid")
+    if arguments.get("recovery_source_dir") and not blockers:
         from chem_compute_vasp.neb_image_review import compare_recovery_inputs
 
         try:
@@ -38,12 +50,6 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
         blockers.append("neb_endpoint_species_order_mismatch")
     if initial.get("counts") != final.get("counts"):
         blockers.append("neb_endpoint_species_count_mismatch")
-    if (
-        "IMAGES" in incar
-        and arguments.get("neb_images") is not None
-        and str(incar["IMAGES"]) != str(arguments.get("neb_images"))
-    ):
-        blockers.append("neb_images_incar_mismatch")
     if incar.get("ISIF") and str(incar["ISIF"]) != "2":
         warnings.append("neb_usually_requires_fixed_cell_isif_2")
     if "LCLIMB" not in incar:

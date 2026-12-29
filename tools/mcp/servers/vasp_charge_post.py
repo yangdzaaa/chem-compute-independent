@@ -39,6 +39,7 @@ def _axis(value: str) -> tuple[float, ...]:
 
 def _compare_soc(root: Path, labels: list[str], axes: JsonDict | None = None) -> JsonDict:
     from chem_compute_vasp.magnetic_observation import soc_energy_resolution
+    from chem_compute_vasp.terminal_energy import local_comparison_records
     from chem_compute_vasp.text_output import stream_outcar_summary
 
     from servers.vasp_output_routes import truthy
@@ -80,6 +81,10 @@ def _compare_soc(root: Path, labels: list[str], axes: JsonDict | None = None) ->
                     or not summary["electronic_cycles"]["all_cycles_converged"]
                     or summary["total_energy_ev"] is None):
                 raise ValueError("incomplete_soc_output")
+            review, _ = local_comparison_records(directory, summary)
+            row["terminal_energy_review"] = review
+            if review["blockers"]:
+                raise ValueError(review["blockers"][0])
             observed = _axis(" ".join(actual.pop("SAXIS", "").split()[:3]))
             audit = {"details": {}, "blockers": [], "warnings": []}
             review_outcar_method(actual, tags, audit)

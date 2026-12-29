@@ -11,8 +11,9 @@ from statistics import mean
 
 from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
 from chem_compute_vasp.force_metrics import ForceMetrics
+from chem_compute_vasp.text_output import ElectronicCycleTracker
 
-_PARAM = re.compile(r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT)\s*=\s*([^;\s]+)")
+_PARAM = re.compile(r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT|LNONCOLLINEAR|LSORBIT)\s*=\s*([^;\s]+)")
 _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
 _GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
 _MAG = re.compile(r"number of electron\s+\S+\s+magnetization\s+(\S+)\s*$")
@@ -125,16 +126,28 @@ def _segment(frames, parameters, bonds):
     unknown = sum(f["scf_converged"] is None for f in frames)
     limit = _number(parameters.get("NELM"))
     threshold = _number(parameters.get("EDIFFG"))
-    met = {}
+    met: dict[str, int | None] = {}
+    below: dict[str, int | None] = {}
+    scf_below: dict[str, int | None] = {}
     if threshold is not None and threshold < 0:
         for key in (
             "active_max_force_ev_per_ang",
             "adsorbate_active_max_ev_per_ang",
             "substrate_active_max_ev_per_ang",
         ):
-            met[key] = next(
-                (f["step"] for f in frames if f.get(key) is not None and f[key] < -threshold), None
-            )
+            met[key] = None
+            observed = passed = confirmed = 0
+            for row in frames:
+                if row.get(key) is None:
+                    continue
+                observed += 1
+                if row[key] < -threshold:
+                    if met[key] is None:
+                        met[key] = row["step"]
+                    passed += 1
+                    confirmed += int(row["scf_converged"] is True)
+            below[key] = passed if observed else None
+            scf_below[key] = confirmed if observed else None
     for first, second in pairwise(frames):
         if not _adjacent(first, second):
             continue
@@ -164,10 +177,13 @@ def _segment(frames, parameters, bonds):
         "nelm_contact_fraction": sum(n >= limit for n in known) / count
         if limit and len(known) == count
         else None,
+        "nelm_contact_steps": sum(n >= limit for n in known) if limit and len(known) == count else None,
         "nonconverged_fraction": failed / count if not unknown else None,
         "nonconverged_steps": failed,
         "unknown_scf_steps": unknown,
         "first_step_below_negative_ediffg": met,
+        "steps_below_negative_ediffg": below,
+        "scf_converged_steps_below_negative_ediffg": scf_below,
         "first_windows": {
             str(n): _force_trend(frames[:n], field) if count >= n else None for n in (5, 10, 20)
         },
@@ -231,13 +247,17 @@ class IonicHealth:
 
     def _reset(self):
         self.iterations = None
-        self.converged = None
         self.energies = []
-        self.mag = None
-        self.rms = None
-        self.moments = None
-        self.reading_moments = False
         self.bound = None
+        self._reset_electronic_observations()
+
+    def _reset_electronic_observations(self) -> None:
+        self.converged: bool | None = None
+        self.mag: float | None = None
+        self.rms: float | None = None
+        self.moments: list[float | None] | None = None
+        self.reading_moments = False
+        self.vector_moments = False
 
     def _finish(self):
         if self.frames:
@@ -292,8 +312,10 @@ class IonicHealth:
                     self._finish()
                 self._reset()
                 self.ionic = ionic
+            else:
+                self._reset_electronic_observations()
             self.iterations = electronic
-        if "EDIFF was not reached" in line:
+        if ElectronicCycleTracker.failure_marker(line):
             self.converged = False
         elif "EDIFF is reached" in line:
             self.converged = True
@@ -304,10 +326,17 @@ class IonicHealth:
         if line.strip() == "magnetization (x)":
             self.moments = []
             self.reading_moments = True
-        elif self.reading_moments:
+        elif line.strip() in {"magnetization (y)", "magnetization (z)"}:
+            self.vector_moments = True
+            self.reading_moments = False
+        elif self.reading_moments and self.moments is not None:
             fields = line.split()
-            if fields and fields[0].isdigit() and int(fields[0]) == len(self.moments) + 1:
-                self.moments.append(_number(fields[-1]))
+            if fields and fields[0].isdigit():
+                if len(fields) < 2 or int(fields[0]) != len(self.moments) + 1:
+                    self.moments = None
+                    self.reading_moments = False
+                else:
+                    self.moments.append(_number(fields[-1]))
             elif self.moments:
                 self.reading_moments = False
         if energy is not None:
@@ -433,9 +462,12 @@ class IonicHealth:
             row["adsorbate_site_moments_mu_b"] = {
                 str(i): self.moments[i - 1] for i in sorted(self.ads)
             }
-            row["adsorbate_projected_moment_mu_b"] = sum(
-                row["adsorbate_site_moments_mu_b"].values()
+            vector = self.vector_moments or any(
+                self.params.get(tag, "").strip(".").upper() in {"TRUE", "T", "1"}
+                for tag in ("LNONCOLLINEAR", "LSORBIT")
             )
+            projection = "adsorbate_projected_x_mu_b" if vector else "adsorbate_projected_moment_mu_b"
+            row[projection] = sum(row["adsorbate_site_moments_mu_b"].values())
         self.frames.append(row)
         self.bound = row
 

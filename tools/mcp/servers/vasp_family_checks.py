@@ -463,6 +463,7 @@ def _family_cache(request):
         aimd_trajectory,
         calculation_analysis,
         magnetic_observation,
+        terminal_energy,
         text_output,
     )
 
@@ -480,7 +481,7 @@ def _family_cache(request):
             return None
         digest = hashlib.sha256()
         for source in (Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
-                       Path(magnetic_observation.__file__), Path(aimd_trajectory.__file__),
+                       Path(magnetic_observation.__file__), Path(terminal_energy.__file__), Path(aimd_trajectory.__file__),
                        *(Path(__file__).with_name(name) for name in (
                            "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
                            "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
@@ -756,6 +757,8 @@ def vasp_family_result(
         saddle = {"status": "blocked", "blockers": [], "images": [], "can_promote_to_success": False}
         result["details"]["saddle"] = saddle
         try:
+            if "neb_internal_ionic_step_mismatch" in result["blockers"]:
+                raise ValueError("neb_internal_ionic_step_mismatch")
             _review_saddle(workdir, family, incar, mode, options, saddle,
                            image_observations=result["details"].get("image_observations", {}))
         except (ValueError, OSError, IndexError, KeyError, TypeError, RuntimeError, StopIteration) as exc:
@@ -811,6 +814,16 @@ def vasp_family_result(
             result["warnings"].append("response_cycle_not_reference_energy")
         if family == "soc_magnetism":
             details["toten_print_resolution_ev"] = summary.get("toten_print_resolution_ev")
+            if int_or_none(incar.get("NSW", "0")) == 0 and summary.get("completed"):
+                from chem_compute_vasp.terminal_energy import local_comparison_records
+
+                try:
+                    review, _ = local_comparison_records(workdir, summary)
+                except (OSError, ValueError) as exc:
+                    result["blockers"].append(str(exc))
+                else:
+                    details["terminal_energy_review"] = review
+                    result["blockers"].extend(review["blockers"])
         if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
             result["blockers"].append("execution_evidence_incomplete")
         elif not summary["electronic_cycles"]["all_cycles_converged"]:
@@ -901,6 +914,9 @@ def vasp_family_result(
         else None
     )
     common_blockers = []
+    convergence = diagnosis.get("convergence") or {}
+    if mode == "acceptance" and convergence.get("mode") == "output_alignment":
+        common_blockers.extend(convergence["evidence"]["blockers"])
     if (result["details"].get("saddle", {}).get("potcar_identity")
             and not (workdir / "POTCAR").exists()
             and set(input_summary.get("problems", [])) == {"missing_required_files", "potcar_symbol_order_unverified"}):
@@ -1347,9 +1363,17 @@ def check_neb(
                 absent = [reason.partition(":")[2] for reason in review["blockers"]
                           if reason.startswith("missing_or_invalid:")]
                 recovery[path.name] = [f"{path.name}/{name}" for name in (absent or ["OUTCAR", "CONTCAR"])]
+                energy = review.get("terminal_energy_review", {})
+                if energy.get("blockers"):
+                    for artifact, key in (("OSZICAR", "oszicar_sha256"), ("vasprun.xml", "vasprun_sha256")):
+                        if energy.get(key):
+                            recovery[path.name].append(f"{path.name}/{artifact}")
                 blockers.append(f"neb_image_incomplete_or_unconverged:{path.name}")
             else:
                 converged.append(path.name)
+    steps = {name: row.get("final_ionic_step") for name, row in observed.items()}
+    if len({step for step in steps.values() if step is not None}) > 1:
+        blockers.append("neb_internal_ionic_step_mismatch")
     if not any((workdir / name).exists() for name in ["neb.dat", "NEB.dat"]):
         warnings.append("neb_dat_missing")
     missing_poscar = [path.name for path in image_dirs if not (path / "POSCAR").exists()]
@@ -1368,6 +1392,7 @@ def check_neb(
             "missing_image_dirs": [f"{index:02d}" for index in missing],
             "unexpected_image_dirs": unexpected,
             "image_observations": observed,
+            "internal_ionic_steps": steps,
             "missing_poscar_images": missing_poscar,
             "ibrion": incar.get("IBRION"),
             "images": incar.get("IMAGES"),

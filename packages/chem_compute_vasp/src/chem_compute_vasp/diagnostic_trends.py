@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
+from itertools import pairwise
 from statistics import median
 from typing import Any
 
@@ -198,15 +199,17 @@ def _force_trend(
     ]
     slope = median(slopes) if slopes else 0.0
     midpoint = len(recent) // 2
-    mean_change = 0.0
-    if len(recent) >= 4:
+    mean_change = None
+    if len(recent) >= 4 and recent[0] > 1e-9:
         first = sum(filtered[:midpoint]) / midpoint
         second = sum(filtered[midpoint:]) / (len(filtered) - midpoint)
         if first > 1e-9:
             mean_change = (second - first) / first
     relative_slope = (
-        slope * (len(recent) - 1) / recent[0] if len(recent) > 1 and recent[0] > 1e-12 else 0.0
+        slope * (len(recent) - 1) / recent[0] if len(recent) > 1 and recent[0] > 1e-9 else None
     )
+    deltas = [b - a for a, b in pairwise(recent[-5:])]
+    alternating = len(deltas) == 4 and all(a * b < 0 for a, b in pairwise(deltas))
     spikes = []
     for index in range(1, len(recent) - 1):
         neighbour = (recent[index - 1] + recent[index + 1]) / 2
@@ -218,7 +221,7 @@ def _force_trend(
                     "neighbour_median_ev_per_ang": neighbour,
                 }
             )
-    if len(recent) < 5:
+    if len(recent) < 5 or mean_change is None:
         label = "unknown"
     elif abs(mean_change) < 0.10:
         label = "flat"
@@ -232,6 +235,9 @@ def _force_trend(
         "label": label,
         "source_field": force_field,
         "current_max_ev_per_ang": recent[-1],
+        "absolute_change_ev_per_ang": recent[-1] - recent[0] if len(recent) > 1 else None,
+        "alternating_last_five": alternating if len(recent) >= 5 else None,
+        "suggested_review": "check_electronic_convergence_and_optimizer" if alternating else None,
         "window_steps": len(recent),
         "theil_sen_slope_ev_per_ang_per_step": slope,
         "relative_theil_sen_slope": relative_slope,

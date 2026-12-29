@@ -129,6 +129,12 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 {"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/bulk","include_site_moments":true}}
 ```
 
+固定几何的共线自旋对照只改变 MAGMOM 和任务名，按 1 起始原子编号查看片段投影。全胞零磁矩可伴随方向相反的局域磁矩。下例 2 meV/胞为示例近简并容限，需按数值精度调整并保留各解。查看各次的 `terminal_energy_review` 和 `method_check`。能量或设置冲突时保留原始读数，暂停排序，收回同一次计算的配套文件后重试。非共线的 x 分量不能单独解释为共线自旋。
+
+```json mcp=vasp_soc_magnetism_check case=paired_seeds
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/up","spin_comparison":{"other_workdirs":["/path/to/down"],"fragment_indices_1based":[2],"near_degeneracy_ev":0.002}}}
+```
+
 For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
 
 ```json mcp=vasp_soc_magnetism_check case=static_axes
@@ -332,6 +338,12 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/run","task_type":"relax"}}
 ```
 
+在 `trajectory_health.segments` 分开读触及 NELM 的步数（`nelm_contact_steps`）和明确未收敛的步数（`nonconverged_steps`）。负 EDIFFG 下，`steps_below_negative_ediffg` 按全体活动自由度、吸附物与基底统计完整力表，`scf_converged_steps_below_negative_ediffg` 只计电子达标帧。无活动分量的分区记为未知。末步电子收敛且活动力达标时仍报告早期失败，勿把整条轨迹当作已收敛的力数据。全胞零磁矩仍需看逐原子投影和不同初态。
+
+初力近零时用 `absolute_change_ev_per_ang` 读带符号的末值减初值，不报相对变化。最近五步连续交替升降（`alternating_last_five`）时先复核电子收敛、离子优化器与步长。单次回升不足以支持重启，短轨迹不预测剩余步数。
+
+若 `failure_class=earlier_electronic_nonconvergence`，先定位失败步，再核对末轮 EDIFF、活动力与停止标记。负 EDIFFG 的末态可单独评价。正 EDIFFG 还依赖相邻能量，频率需要各位移的电子收敛。若 OUTCAR 最后一个离子能量段为空、重复或含无效数，不用较早的 SCF 值补齐，重新收回同次输出。
+
 各组的活动力与全体系采用同一投影。变胞时以对应力表之前的晶格为准。遇到坏晶格或 POSCAR 与 NIONS 不符时保留原始力，活动力和跨缺口趋势未知。检查文件身份与最后一张完整的晶格和力表后再分析。显式 EDIFFG 弛豫还需核实末次 SCF，全部固定时不能以零投影判定力收敛。NSW=0 的静态计算可直接按电子判据处理。
 
 项目回收没有重复下载 POSCAR 或 KPOINTS 时，`chem_compute_project_analyze` 只复用同一任务、同一远端计算目录且字节数和哈希均匹配的留存输入。查看 `analysis_input_identity`，与 `output_identity` 区分。无法绑定时重新收回原输入。续算前复核 CONTCAR 的元素、顺序和约束，几何可读不证明数值收敛。
@@ -359,6 +371,10 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
   }
 }
 ```
+
+在 `terminal_energy_review` 核对同一离子末步的 `records`（eV）。[OSZICAR](https://vasp.at/wiki/index.php/OSZICAR) 的 F 对照 OUTCAR 的 TOTEN 和 XML 的 `e_fr_energy`，E0 对照 `energy(sigma->0)` 和 `e_0_energy`。`energy without entropy` 只对照 `e_wo_entrp`。只比较 XML 的离子记录。频率任务的末次位移值仅作输出核对。缺项不补值，未出现的文件未获核验。
+
+若报告 `sigma0_mismatch` 等冲突，先核验同一次运行的文件哈希、步号、截断尾部及 VASP 版本。[ASE 3.29.0 的读取实现](https://gitlab.com/ase/ase/-/blob/3.29.0/ase/io/vasp.py#L586-608) 记录了 XML 离子 E0 和压力项的特殊情况。此处保留冲突原值，不自动修正能量。恢复完整同源输出后重复评估。`result_readable` 为真仍须查 `blockers` 和物种资格。
 
 弛豫通过后，按绑定的末态 CONTCAR 预览静态交接。以下示例适用于使用原赝势、从原子密度重新开始的固定结构单点。复核原方法、截断能和 k 点对新目标的适用性。
 

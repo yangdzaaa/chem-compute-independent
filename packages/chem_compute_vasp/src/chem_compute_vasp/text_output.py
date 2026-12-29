@@ -96,6 +96,17 @@ class ElectronicCycleTracker:
     """Track the existing OUTCAR cycle/EDIFF observations from the consumed text."""
 
     ITERATION = re.compile(r"Iteration\s+(\d+)\(\s*(\d+)\)")
+    LIMIT_FAILURE = re.compile(
+        r"aborting loop because\s+NELM\b|\bNELM\s+(?:was\s+)?reached\b|"
+        r"electronic self-consistency was not achieved", re.I,
+    )
+
+    @classmethod
+    def failure_marker(cls, line: str) -> bool:
+        # A printed NELM setting or an iteration number alone says nothing about EDIFF.
+        return "EDIFF was not reached" in line or (
+            ("NELM" in line or "self-consistency" in line) and bool(cls.LIMIT_FAILURE.search(line))
+        )
 
     def __init__(self) -> None:
         self.cycles = 0
@@ -119,13 +130,16 @@ class ElectronicCycleTracker:
                 self.all_cycles_converged &= self.converged
             self.cycles += 1
             self.current, self.converged = True, False
-        if "EDIFF is reached" in line and self.current:
-            self.converged = True
-        if self.recent and self.last_iteration and self.recent[-1]["ionic_iteration"] == self.last_iteration[0]:
-            if "EDIFF is reached" in line:
-                self.recent[-1]["scf_converged"] = True
-            elif "EDIFF was not reached" in line:
-                self.recent[-1]["scf_converged"] = False
+        elif iteration:
+            # EDIFF belongs to the electronic iteration that emitted it.
+            self.converged = False
+            if self.recent:
+                self.recent[-1]["scf_converged"] = None
+        failed = self.failure_marker(line)
+        if self.current and (failed or "EDIFF is reached" in line):
+            self.converged = not failed
+            if self.recent and self.last_iteration and self.recent[-1]["ionic_iteration"] == self.last_iteration[0]:
+                self.recent[-1]["scf_converged"] = self.converged
 
     def result(self) -> JsonDict:
         last = bool(self.current and self.converged)
@@ -402,6 +416,7 @@ def outcar_collector(
         "version_line": None,
         "run_header_count": 0,
         "total_energy_ev": None,
+        "ionic_energy_records": {},
         "toten_print_resolution_ev": None,
         "free_energy_ev": None,
         "energy_sigma0_ev": None,
@@ -500,6 +515,15 @@ def outcar_collector(
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])
             cycles.consume_line(line)
+            if "Iteration" in line and cycles.ITERATION.search(line):
+                summary["ionic_energy_records"] = {}
+            elif "FREE ENERGIE OF THE ION-ELECTRON SYSTEM" in line:
+                # SCF energies may be almost identical to the final values. They
+                # do not fill an empty or interrupted ion-electron footer.
+                summary["ionic_energy_records"] = {"headers": summary["ionic_energy_records"].get("headers", 0) + 1}
+                for field in ("free_energy_ev", "total_energy_ev", "energy_sigma0_ev", "energy_without_entropy_ev",
+                              "toten_print_resolution_ev"):
+                    summary[field] = None
             if history_limit and (moment := _OUTCAR_MAGNETIZATION_RECORD.search(line)):
                 summary["last_reported_total_moment_mu_b"] = _finite_outcar_energy_number(moment[1])
             forces.consume_line(line)
@@ -552,6 +576,8 @@ def outcar_collector(
             elif "=" in line and "f" in line and re.match(r"^\s*\d+\s+f(?:/i)?\s*=", line):
                 frequency_issue("invalid_frequency_mode_record")
             for energy in _OUTCAR_TOTAL_ENERGY_RECORD.finditer(line):
+                if counts := summary["ionic_energy_records"]:
+                    counts["free_energy_ev"] = counts.get("free_energy_ev", 0) + 1
                 # The last record is authoritative even if it is empty or
                 # malformed: never retain an older energy or a numeric prefix.
                 summary["last_toten_cycle"] = cycles.cycles
@@ -566,6 +592,8 @@ def outcar_collector(
                 summary["energy_without_entropy_ev"] = None
             for key, pattern in _OUTCAR_OTHER_ENERGIES.items():
                 for energy in pattern.finditer(line):
+                    if counts := summary["ionic_energy_records"]:
+                        counts[key] = counts.get(key, 0) + 1
                     summary[key] = _finite_outcar_energy_number(energy[1])
             temperature = (
                 _LATTICE_TEMPERATURE.match(line)
@@ -594,7 +622,7 @@ def outcar_collector(
             summary["aimd_temperature_count"] = temperatures
             summary["force_table_pending"] = forces.rows is not None
             summary["first_force_block"] = forces.first
-            summary["last_ionic_iteration"], summary["last_electronic_iteration"] = cycles.last_iteration or (None, None)
+        summary["last_ionic_iteration"], summary["last_electronic_iteration"] = cycles.last_iteration or (None, None)
         summary.update(forces.result())
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
@@ -700,6 +728,8 @@ def stream_vasprun_summary(
     setting_length = 0
     spectral_table: str | None = None
     spectral_parts: list[str] = []
+    energy_fields: set[str] = set()
+    energy_errors: set[str] = set()
 
     def start(name: str, attributes: dict[str, str]) -> None:
         nonlocal setting_length
@@ -720,6 +750,8 @@ def stream_vasprun_summary(
                 result["spectral_rows"] = {"eigenvalues": 0, "dos": 0}
                 result["invalid_spectral_row"] = False
             calculation_energies.clear()
+            energy_fields.clear()
+            energy_errors.clear()
             calculation_energies.update(dict.fromkeys(_XML_ENERGIES.values()))
             if ionic_steps is not None:
                 frame = {"step": result["calculation_count"] + 1, "electronic_steps": 0}
@@ -758,6 +790,14 @@ def stream_vasprun_summary(
         if stack == ["modeling", "calculation", "energy", "i"]:
             energy_key = _XML_ENERGIES.get(attributes.get("name", ""))
             energy_parts.clear()
+            if energy_key:
+                if energy_key in energy_fields:
+                    energy_errors.add("duplicate_" + energy_key)
+                energy_fields.add(energy_key)
+        if stack == ["modeling", "calculation", "energy"]:
+            if "block" in energy_fields:
+                energy_errors.add("energy_ambiguous")
+            energy_fields.add("block")
         if len(stack) > 256:
             raise ValueError("vasprun_xml_depth_exceeds_limit")
         if name == "i" and attributes.get("name") == "version" and "generator" in stack:
@@ -793,6 +833,7 @@ def stream_vasprun_summary(
         if stack == ["modeling", "calculation"]:
             result["calculation_count"] += 1
             result.update(calculation_energies)
+            result["energy_value_errors"] = sorted(energy_errors)
             if ionic_steps is not None:
                 spectrum = arrays.get("forces", [])
                 magnitudes = [math.hypot(*row) for row in spectrum]
@@ -812,6 +853,8 @@ def stream_vasprun_summary(
             calculation_energies[energy_key] = _finite_outcar_energy_number(
                 "".join(energy_parts).strip()
             )
+            if calculation_energies[energy_key] is None:
+                energy_errors.add("invalid_" + energy_key)
             energy_key = None
         if name == "i" and reading_version:
             result["generator_version"] = "".join(version_parts).strip()
