@@ -47,6 +47,19 @@ original SCF, counterpoise and ONIOM records separate from the thermal table. Fo
 require unique labels, comparable finite energies in hartree and no rejected gate. A 0.01 Eh
 increase gives 26.255 kJ/mol. Resolve blocked rows before exporting to a fresh path.
 
+In `path-evidence`, a second hypothesis can list the same `ref`. Read
+`reference_usage.ref.hypotheses` for the affected paths, `requirements_matched`
+for the declared comparison and `verified` for the inventory check. These do
+not count avoided calculations. Count reuse only when a checked artifact
+actually replaced a new calculation, relative to eligible requests.
+Use the same `reference_requirements` in the energy table, Gaussian gate
+readback and plot request. A different `parsed.geometry_hash` or
+`energy_source.method` blocks a vertical comparison even if the outer label
+matches. Check atom order and constraint masks when supplied. Resolve conflicts
+from the original frame before replay. A dissociated product needs a separate
+identity confirmation (`identity_valid=true`), with evidence specific to that
+product. Check barriers, solvation and experimental controls independently.
+
 ```json mcp=qc_workflow_manifest_create case=opt-before-freq
 {"server":"qc-workflow","tool":"qc_workflow_manifest_create","arguments":{
  "manifest_path":"qc.json","tasks":[{"task_id":"opt","workdir":"opt","status":"completed"},
@@ -80,6 +93,9 @@ Resolve a unit or reference conflict from the original calculation before retryi
 ```
 
 Expect about 26.255 kJ/mol for B relative to A. This difference gives no activation barrier.
+An optional `energy_source` object describes the selected quantity. For B its G,
+method and temperature must match the declared −1.99 Eh, fixture and 300 K.
+Keep the underlying SCF value separately in `parsed.last_scf_energy_hartree`.
 For a recovery check add `"parsed":{"status":"pending"}` to B. The inner result should
 return `BLOCK` and an empty table. An explicit failure in a parsed source, SCF assessment,
 conformer or ensemble also invalidates rates that depend on it. Recheck the original output
@@ -1256,6 +1272,23 @@ temperatures inspect `neb_evidence.thermal_grid.network_tst.rows` individually.
 An explicitly failed temperature has `status="unresolved"`, a reason and null rates.
 Do not use that row in a fit. A failure at the network temperature prevents rate
 binding. After recovery, replay the original reference and each affected temperature.
+
+For a standard NEB with a TOTEN path, pass the complete inner result of
+`vasp_neb_band_diagnostics` as `band_diagnostics` beside `neb_qualification` in
+`periodic_review`, and beside `report` in the step's `neb` binding. Preserve the
+signed report. Check identical image IDs and final internal step, matching
+TOTEN, verified optimizer projections and a maximum below the reported
+threshold. For example, 0.05 eV/Å against 0.02 eV/Å blocks rate reuse even if
+the diagnostic returned `ok`. Recollect unsynchronized or incomplete images
+and rerun the band diagnostic. Do not apply this standard projection check to
+CI, DNEB or variable-cell paths. A raw Cartesian maximum, tangent component
+and projected optimizer maximum measure different quantities.
+
+Inspect `path_review` on the observation and `rates[].neb_evidence.path_review`.
+Historical receipts without a band diagnostic retain their original review
+scope with `optimizer_projection_checked=false`. A numerical match alone
+does not verify the source geometry, constraints or method. Keep the
+original artifacts for those checks.
 
 For a discrete NEB maximum, check both electronic barriers before applying thermal corrections. Supply a nonblank method version and distinct endpoint identities. If any mode in a state's spectrum supplies a numerical frequency or energy, include both columns for all modes of that state. Exact zero frequency needs a separate treatment. The bridge recomputes the zero-point energy from the real modes, excluding the imaginary saddle mode. Check `rates[].neb_evidence.zero_point_from_modes_checked` for all three states. Historical mode indices alone can establish the excluded index but cannot verify the numerical zero-point correction.
 

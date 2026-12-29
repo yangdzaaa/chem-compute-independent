@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 from fractions import Fraction
 
-from chem_compute_core.energy_evidence import energy_evidence_issue
+from chem_compute_core.energy_evidence import energy_evidence_issue, energy_source_layers
 
 
 def check_energy_context(rows: Iterable[Mapping[str, object]]) -> None:
@@ -15,14 +15,23 @@ def check_energy_context(rows: Iterable[Mapping[str, object]]) -> None:
                 or seen.setdefault((field, pool), value) != value):
             raise ValueError(f"reaction_reference_mismatch:{field}")
 
+    def check_source(source: object) -> None:
+        if isinstance(source, Mapping):
+            for layer in energy_source_layers(source):
+                for field in ("energy_reference", "method_version"):
+                    if field in layer:
+                        check(field, layer[field])
+
     for row in rows:
-        for field in ("energy_reference", "method_version"):
-            if field in row:
-                check(field, row[field])
+        check_source(row)
         sources = row.get("static_sources")
         if isinstance(sources, dict) and isinstance(sources.get("adsorbed"), dict):
-            # The other points were compared with this one by check_static_sources.
-            check("energy_reference", sources["adsorbed"].get("energy_reference"))
+            check_source(sources["adsorbed"])
+            check_source(sources.get("support"))
+            references = sources.get("references")
+            if isinstance(references, Mapping):
+                for point in references.values():
+                    check_source(point)
             check("static_energy_kind", sources["adsorbed"].get("energy_kind"))
         sites = row.get("sites")
         pools = set(sites) if isinstance(sites, dict) else set()
