@@ -40,6 +40,12 @@ def _request(suffix):
     "待我确认以后再启动", "等我确认了再提交", "先不算, 确认后再说",
     "No jobs should run", "No jobs may start until I approve",
     "Please wait for me to confirm", "Only start once I approve",
+    "暂时不要把这些任务提交到集群", "先不往集群提交\uff0c给我一个方案",
+    "在我确认前\uff0c任何任务都不要发到队列里", "请先给出计划\uff0c等我审核后再提交",
+    "先预览\uff0c等我通知再启动", "确认之后才能提交", "等我看过再运行",
+    "please don't send the jobs to the cluster", "do not put anything in the queue",
+    "get my approval before submitting", "please submit the jobs after I approve",
+    "queue the calculation once I confirm", "run it after my approval",
 ])
 def test_holds_remove_launch_intent_even_from_previously_constructed_plans(suffix):
     request = _request(suffix)
@@ -73,6 +79,10 @@ def test_hold_at_clause_or_mixed_language_boundary(suffix, separator):
 
 @pytest.mark.parametrize("suffix", [
     "Run it now", "已确认, 直接启动", "no jobs are running, launch this now",
+    "无需再等我确认\uff0c可以启动", "不用再等待我的通知\uff0c直接运行",
+    "不要把草稿发给我\uff0c立即提交", "无需等我审核\uff0c现在开始",
+    "submit now without waiting for my approval", "I approved the plan, submit now",
+    "Do not send any emails, launch the job now",
     "no need to wait for confirmation, launch it", "无需等待确认, 立即提交",
     "Do not wait for my approval, submit now", "do not just preview, run the chain",
     "不是只做预览, 现在运行", "不要只看计划, 开始计算", "不要跑 NEB, 执行这条链",

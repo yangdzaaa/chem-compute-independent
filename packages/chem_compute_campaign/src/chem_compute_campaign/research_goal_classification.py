@@ -51,14 +51,25 @@ _EN_JOB = r"(?:jobs?|calculations?|workflows?|runs?)"
 _EN_JOB_END = r"\b\s*(?=$|[.,;!\u3002\uff0c\uff1b\uff01]|for now\b|until\b|yet\b|before\b)"
 _EN_LAUNCHED = r"(?:launched|started|submitted|run|executed|dispatched|queued)\b"
 _EN_APPROVAL = r"(?:confirmation|approval|permission|authorization)"
+_EN_ACTION = r"(?:submit(?:ting)?|start(?:ing)?|launch(?:ing)?|run(?:ning)?|execut(?:e|ing)|queu(?:e|ing))"
+_EN_OBJECT = rf"(?:(?:my|the|a|this|these|any|new|all|those)\s+){{0,3}}(?:{_EN_JOB}|it|them|anything)"
 _EN_WAIT = (
     rf"wait(?:ing)?\s+(?:for\s+(?:(?:my\s+)?{_EN_APPROVAL}|me\s+to\s+(?:confirm|approve))|"
     r"until\s+I\s+(?:confirm|approve))"
 )
-_ZH_APPROVAL = r"(?:我(?:的)?\s*)?(?:明确|核对)?(?:批准|确认|同意|许可|授权)"
+_ZH_APPROVAL = r"(?:我(?:的)?\s*)?(?:明确|核对)?(?:批准|确认|同意|许可|授权|审核|通知|看过)"
+_ZH_ACTION = r"(?:提交|投递|派发|启动|运行|执行|开跑)"
+_ZH_OBJECT = r"(?:(?:把|将)\s*(?:这些|这批|这个|该|所有|任何)?(?:任务|计算|作业|流程|它们?)\s*)?"
+_ZH_LOCATION = r"(?:往|向|到|在)\s*(?:集群|队列|调度器|远端)(?:里|上)?\s*"
 _LAUNCH_HOLD = re.compile(
     rf"{_ZH_STOP}{_ZH_MODIFIERS}(?:提交|投递|重投|派发|调度)|"
+    rf"{_ZH_STOP}{_ZH_MODIFIERS}{_ZH_OBJECT}(?:(?:{_ZH_LOCATION})?{_ZH_ACTION}|(?:发|送|放){_ZH_LOCATION})|"
+    rf"{_ZH_APPROVAL}(?:之后|以后|后)\s*(?:才(?:能|可|可以)?|再|方可)\s*{_ZH_ACTION}|"
     rf"{_EN_STOP}{_EN_MODIFIERS}(?:re)?(?:submit(?:ting)?|dispatch(?:ing)?|submission|queu(?:e|ing))\b|"
+    rf"{_EN_STOP}{_EN_MODIFIERS}(?:send|put|place)\s+{_EN_OBJECT}\s+"
+    r"(?:in|on|to|into)\s+(?:the\s+)?(?:cluster|queue|scheduler)\b|"
+    rf"\b{_EN_ACTION}(?:\s+{_EN_OBJECT})?\s+(?:after|once)\s+(?:my\s+{_EN_APPROVAL}|I\s+(?:approve|confirm))\b|"
+    rf"\bmy\s+{_EN_APPROVAL}\s+before\s+{_EN_ACTION}\b|"
     rf"{_EN_STOP}allow\s+(?:any\s+)?{_EN_JOB}\s+to\s+be\s+{_EN_LAUNCHED}|"
     r"\bno\s+(?:(?:new|actual|more|further)\s+)?(?:(?:job|calculation|workflow)\s+)?"
     r"(?:submissions?|execution|launch(?:es)?|running|reruns?)\b|"
@@ -81,7 +92,7 @@ def _intent_scope(question: str) -> str:
     # immediately after Chinese text. Leave the stored question unchanged.
     question = re.sub(r"(?<=[\u3400-\u9fff])(?=[a-zA-Z])|(?<=[a-zA-Z])(?=[\u3400-\u9fff])", " ", question)
     return re.sub(
-        rf"(?:无需|不用|不必|不要|别|不)\s*等(?:待)?{_ZH_APPROVAL}|"
+        rf"(?:无需|不用|不必|不要|别|不)\s*(?:再)?等(?:待)?{_ZH_APPROVAL}|"
         r"(?:不是|不要|别|不应)(?:只|仅)(?:做|看|给出)?(?:预览|计划|方案)|"
         r"\b(?:do\s+not|don['\u2019]t|no\s+need\s+to|without)\s+"
         rf"(?:{_EN_WAIT}|"

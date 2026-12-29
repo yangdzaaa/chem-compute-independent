@@ -24,6 +24,8 @@ HOLDS = [
     "预览即可\uff0c暂缓投递",
     "no jobs should be launched",
     "Do not actually run this calculation",
+    "先不要把这批作业提交到集群",
+    "please run the jobs after I approve",
 ]
 
 
