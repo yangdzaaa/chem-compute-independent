@@ -10,11 +10,13 @@ from chem_compute_core.execution_mode import ExecutionMode
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from chem_compute_ml.dataset_ops import validate_frozen_dataset_snapshot
+from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.input_objects import MlInputObjectPreview
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationReceipt,
     validate_ml_prediction_evaluation_receipt,
 )
+from chem_compute_ml.target_units import prediction_unit, target_unit
 from chem_compute_ml.task_families import (
     FORBIDDEN_OUTPUTS,
     FORBIDDEN_SIDE_EFFECTS,
@@ -110,10 +112,25 @@ class MlModelOutputContract(BaseModel):
     model_artifact_ref: str
     prediction_schema: dict[str, str] = Field(min_length=1)
     target_column: str
+    target_unit: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None,
+        description="Prediction scale, matching target_spec.unit. Use 1 for dimensionless values.",
+    )
     feature_columns: tuple[str, ...] = Field(min_length=1)
     serialization_format: str
     registry_write_permitted: bool = False
     claim_release_permitted: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def bind_output_units(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        declared = prediction_unit(value)
+        schema = value.get("prediction_schema")
+        if isinstance(schema, dict):
+            declared = prediction_unit(schema, declared)
+        return dict(value, target_unit=declared) if declared is not None else value
 
     @field_validator("feature_columns", mode="before")
     @classmethod
@@ -256,6 +273,7 @@ def _validate_training_preparation(
     request: MlTrainingPreparationRequest | MlTrainingEvaluationPreviewRequest,
 ) -> None:
     _validate_training_dataset(request.input_preview)
+    _training_unit(request)
     require_non_empty(request.request_id, "request_id")
     require_non_empty(request.model_family, "model_family")
     require_non_empty(request.training_profile_ref, "training_profile_ref")
@@ -471,10 +489,29 @@ class MlTrainingEvaluationPreview(BaseModel):
         return self
 
 
+def _training_unit(
+    request: MlTrainingPreparationRequest | MlTrainingEvaluationPreviewRequest,
+) -> str | None:
+    unit = request.model_output_contract.target_unit
+    if request.model_output_contract.target_column == TARGET_COLUMN:
+        unit = target_unit("eV", unit)
+    if isinstance(request, MlTrainingEvaluationPreviewRequest) and request.prediction_evaluation:
+        intervals = request.prediction_evaluation.request.interval_spec
+        if intervals:
+            unit = target_unit(intervals.target_unit, unit)
+    unit = prediction_unit(request.input_preview.target_spec, unit)
+    # The input or validation interval may be the only source of the scale.
+    return prediction_unit(request.model_output_contract.prediction_schema, unit)
+
+
 def compile_ml_training_evaluation_preview(
     request: MlTrainingEvaluationPreviewRequest,
 ) -> MlTrainingEvaluationPreview:
     request = MlTrainingEvaluationPreviewRequest.model_validate(request.model_dump())
+    contract = request.model_output_contract
+    if contract.target_unit is None and (unit := _training_unit(request)):
+        # The ranking snapshot keeps the output contract but not the input preview.
+        contract = contract.model_copy(update={"target_unit": unit})
     metric_evidence = _build_metric_evidence(request)
     feature_artifact_ref = f"{request.request_id}.feature-preview"
     split_artifact_ref = f"{request.request_id}.split-manifest"
@@ -497,7 +534,7 @@ def compile_ml_training_evaluation_preview(
             "benchmark_metric_targets": request.benchmark_metric_targets,
             "resource_profile": request.resource_profile.model_dump(mode="json"),
             "stop_conditions": [item.model_dump(mode="json") for item in request.stop_conditions],
-            "model_output_contract": request.model_output_contract.model_dump(mode="json"),
+            "model_output_contract": contract.model_dump(mode="json"),
             **(
                 {"prediction_evaluation": request.prediction_evaluation.model_dump(mode="json")}
                 if request.prediction_evaluation is not None
@@ -588,7 +625,7 @@ def compile_ml_training_evaluation_preview(
         benchmark_metric_targets=dict(request.benchmark_metric_targets),
         resource_profile=request.resource_profile,
         stop_conditions=tuple(request.stop_conditions),
-        model_output_contract=request.model_output_contract,
+        model_output_contract=contract,
         metric_evidence=tuple(metric_evidence),
         metric_evidence_record=metric_evidence_record,
         determinism_key=determinism_key,

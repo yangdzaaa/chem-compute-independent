@@ -22,6 +22,7 @@ from chem_compute_ml.candidate_predictions import (
     validate_ml_candidate_prediction_receipt,
 )
 from chem_compute_ml.round_budget import RoundBudget, RoundDecision, select_round
+from chem_compute_ml.target_units import prediction_unit, target_unit, validate_prediction_pool
 from chem_compute_ml.task_families import (
     MlForbiddenSideEffectError,
     MlQualificationBoundaryError,
@@ -383,12 +384,34 @@ def build_ml_active_learning_bridge(
              if request.round_budget else request.top_k)
     ranked_records = _ranked_candidate_records(request.benchmark_payload, limit, criterion.score_field)
     decision = None
+    preview = request.training_preview
+    unit = preview.model_output_contract.target_unit
+    if preview.prediction_evaluation and preview.prediction_evaluation.request.interval_spec:
+        unit = target_unit(preview.prediction_evaluation.request.interval_spec.target_unit, unit)
+    if request.candidate_predictions:
+        unit = target_unit(request.candidate_predictions.request.target_unit, unit)
+    objective = request.round_budget.objective if request.round_budget else None
+    target = preview.model_output_contract.target_column
+    scores = request.benchmark_payload.get("candidate_scores", [])
+    if objective or any("prediction" in row for row in scores):
+        if request.benchmark_payload.get("target_column", target) != target:
+            raise ValueError("benchmark target differs from model output target")
+        unit = prediction_unit(request.benchmark_payload, unit)
+        if objective:
+            for metadata in (preview.model_output_contract.prediction_schema, request.benchmark_payload):
+                if "uncertainty_unit" in metadata:
+                    target_unit(metadata["uncertainty_unit"], objective.unit)
+        else:
+            validate_prediction_pool(
+                (row for row in scores if "prediction" in row), target_column=target,
+                model_unit=unit, metrics=preview.metric_results,
+            )
     if request.round_budget:
         ranked_records, decision = select_round(
-            request.round_budget, ranked_records, request.top_k, request.training_preview.metric_results,
-            target_column=request.training_preview.model_output_contract.target_column,
-            metric_directions=request.training_preview.metric_directions,
+            request.round_budget, ranked_records, request.top_k, preview.metric_results,
+            target_column=target, metric_directions=preview.metric_directions,
             uncertainty_field=criterion.uncertainty_field,
+            model_unit=unit,
         )
     ranked = [str(item["candidate_ref"]) for item in ranked_records if item.get("candidate_ref")]
     stopped = decision.stop_reason if decision else None

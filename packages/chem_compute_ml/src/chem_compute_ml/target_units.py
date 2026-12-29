@@ -1,0 +1,51 @@
+"""Resolve declared label and prediction scales without converting observations."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+
+
+def target_unit(unit: object, expected: str | None = None) -> str:
+    """Preserve the declared scale. Only the two dimensionless names are equivalent."""
+    if (
+        not isinstance(unit, str) or not unit or unit != unit.strip()
+        or not unit.isprintable() or unit.casefold() in {"unknown", "?", "n/a", "none"}
+    ):
+        raise ValueError("target unit must be explicit, nonempty and trimmed")
+    if expected is not None and unit != expected and {unit, expected} != {"1", "dimensionless"}:
+        raise ValueError(f"target unit mismatch: {expected!r} and {unit!r}, no implicit conversion")
+    return expected or unit
+
+
+def prediction_unit(data: Mapping[str, object], expected: str | None = None) -> str | None:
+    """Acquisition scores and resource charges have independent units."""
+    for key in ("unit", "target_unit", "prediction_unit"):
+        if key in data:
+            expected = target_unit(data[key], expected)
+    if "uncertainty_unit" in data:
+        # A stated uncertainty scale alone does not identify the predicted quantity.
+        target_unit(data["uncertainty_unit"], expected)
+    return expected
+
+
+def validate_prediction_pool(
+    rows: Iterable[Mapping[str, object]], *, target_column: str, model_unit: str | None,
+    metrics: Mapping[str, float], objective_unit: str | None = None,
+) -> None:
+    # Legacy previews named their target-scale error metric explicitly in eV.
+    if metrics.keys() & {"mae_ev", "rmse_ev"}:
+        model_unit = target_unit("eV", model_unit)
+    scale = objective_unit
+    missing = False
+    for row in rows:
+        if row.get("target_column", target_column) != target_column:
+            raise ValueError("candidate target differs from model output target")
+        # A neighbouring row cannot supply missing evidence for this prediction.
+        declared = prediction_unit(row, model_unit)
+        if declared is not None:
+            scale = target_unit(declared, scale)
+        else:
+            missing = True
+    # Old score-only orderings had no physical objective and no unit metadata.
+    if missing and scale is not None:
+        raise ValueError("a declared prediction unit is required for every candidate")

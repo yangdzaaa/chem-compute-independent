@@ -8,7 +8,13 @@
 
 ## 选择补算候选
 
-如需按预测物理量选择，在 `round_budget.objective` 中填 `target_column`、`unit` 以及 `mode`。每个候选必须有同单位的 `prediction`。支持最小值 `minimize`、最大值 `maximize`、距 `value` 最近的 `target`、距闭区间 `[lower, upper]` 最近的 `interval`。同分按原采集分数和候选标识排序。`lower_limit`、`upper_limit` 和 `max_uncertainty` 是硬约束。单位由调用方确认，不做单位换算。
+如需按预测物理量选择，在 `round_budget.objective` 中填 `target_column`、`unit` 以及 `mode`。每个候选必须有同单位的 `prediction`。支持最小值 `minimize`、最大值 `maximize`、距 `value` 最近的 `target`、距闭区间 `[lower, upper]` 最近的 `interval`。同分按原采集分数和候选标识排序。`lower_limit`、`upper_limit` 和 `max_uncertainty` 也按目标单位填写。
+
+训练标签用 `target_spec.unit`，模型输出用 `model_output_contract.target_unit`。导入文件的 `target_unit`、验证区间的单位和目标单位必须一致。直接给预测时可用 `benchmark_payload.target_unit` 覆盖整批，或逐行给 `candidate_scores[].unit`。已有声明均须一致，包括排除项。无量纲用 `1` 或 `dimensionless`。已有 `mae_ev`、`rmse_ev` 按 eV 核对，普通 `mae` 不说明量纲。`score_unit` 描述采集分数，`round_budget.unit` 描述资源消耗，均不代替预测单位。
+
+若候选或批次还声明 `target_column`，必须与模型输出列一致。按采集分数排序时，只要给出了 `prediction` 也核对已声明的列和单位。旧版不带物理目标、整批未声明单位的排序仍可使用。给出物理目标后，必须能从目标之外的声明确认每一行的预测单位。
+
+物理目标缺少单位依据或声明矛盾时不会产生建议。回到原始预测和标签核实量纲，按同一尺度重新生成数据、区间与摘要，勿只改单位名称。工具不会自动换算，也不能查出数值和声明同时填错。
 
 ## 分帧复算
 
@@ -79,9 +85,9 @@
     "benchmark_payload": {
       "benchmark_id": "benchmark.synthetic", "metrics": {"mae_ev": 0.2},
       "candidate_scores": [
-        {"candidate_ref": "candidate.a", "acquisition": 0.7, "uncertainty": 0.1},
-        {"candidate_ref": "candidate.b", "acquisition": 0.9, "uncertainty": 0.3},
-        {"candidate_ref": "candidate.c", "acquisition": 0.9, "uncertainty": 0.2}
+        {"candidate_ref": "candidate.a", "acquisition": 0.7, "uncertainty": 0.1, "prediction": -1.0, "unit": "eV"},
+        {"candidate_ref": "candidate.b", "acquisition": 0.9, "uncertainty": 0.3, "prediction": 2.0, "unit": "eV"},
+        {"candidate_ref": "candidate.c", "acquisition": 0.9, "uncertainty": 0.2, "prediction": 0.0, "unit": "eV"}
       ],
       "limitations": ["caller supplied synthetic predictions"]
     },
@@ -93,6 +99,7 @@
     "source_refs": ["predictions.synthetic"], "top_k": 3,
     "round_budget": {
       "unit": "core_minute", "total": 30, "spent": 3, "reserved": 1, "max_new_parents": 1,
+      "objective": {"target_column": "target", "mode": "target", "value": 1.2, "unit": "eV"},
       "candidates": {
         "candidate.a": {"parent_ref": "a", "cost": 2},
         "candidate.b": {"parent_ref": "b", "cost": 4},
@@ -105,6 +112,7 @@
 }
 ```
 
-- 成本按同一种整数单位输入，先扣除已消耗和已预留量。每个候选单独计费，同一新母体只占一个新增名额。填写已有母体 `known_parent_refs`、留出母体 `held_out_parent_refs`、已排队或失败待核对候选 `exclude_candidates`。按采集分数依次选择可负担的候选，例中选 b 和 c，共 7 核分钟。只产生建议，不锁定预算或提交。
+- 成本按同一种整数单位输入，先扣除已消耗和已预留量。每个候选单独计费，同一新母体只占一个新增名额。填写已有母体 `known_parent_refs`、留出母体 `held_out_parent_refs`、已排队或失败待核对候选 `exclude_candidates`。候选行或导入身份列声明了 `parent_ref` 时，预算中的母体必须与之相同。
+- 例中 b、c、a 距目标 1.2 eV 分别为 0.8、1.2、2.2 eV。选 b 和 c 共 7 核分钟，二者同属母体 b。母体名额已用完，a 不入选。只产生建议，不锁定预算或提交。
 - 可选 `baseline` 含同口径的 `metric`、`value`、`direction`（`minimize` 或 `maximize`）及 `evidence_ref`。评估指标未优于基线，或至少两轮有序前列与当前及独立复核完全一致时，读取 `snapshot.bridge.round_decision.stop_reason`，停止派发。成本、基线和独立复核由调用方提供，需自行核实证据可比性。没有复核时省略 `stability`。
 - 恢复时先用 `ml_train_validate_ranking` 重放原快照及摘要，刷新费用、在途与失效名单后再重新排名。重放历史预算不能证明当前仍有余额。分组原则见 [GroupKFold](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.GroupKFold.html)，成本建模可参考 [BoTorch](https://botorch.org/docs/tutorials/cost_aware_bayesian_optimization/)。这里采用确定性预算筛选，不估算成本模型。

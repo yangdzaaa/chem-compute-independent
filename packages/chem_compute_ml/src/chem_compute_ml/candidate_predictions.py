@@ -11,6 +11,7 @@ from chem_compute_core.local_engine_files import local_reference_path, verify_ar
 from pydantic import Field, model_validator
 
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
+from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationReceipt,
     _bounded_read,
@@ -18,6 +19,7 @@ from chem_compute_ml.prediction_evaluation import (
     _unique_json_object,
     validate_ml_prediction_evaluation_receipt,
 )
+from chem_compute_ml.target_units import target_unit
 
 
 class MlCandidateLabelIdentitySpec(_EvaluationModel):
@@ -118,6 +120,11 @@ class MlCandidatePredictionRequest(_EvaluationModel):
         if any(not item.strip() or item != item.strip() for item in refs):
             raise ValueError("candidate prediction references must be nonempty and trimmed")
         recipe = self.evaluation_receipt.request.dataset_snapshot.feature_recipe
+        unit = target_unit(self.target_unit)
+        if recipe.target_column == TARGET_COLUMN:
+            target_unit("eV", unit)
+        if self.evaluation_receipt.request.interval_spec:
+            target_unit(self.evaluation_receipt.request.interval_spec.target_unit, unit)
         if len(set(self.identity_columns)) != len(self.identity_columns) or set(
             self.identity_columns
         ) & {"candidate_ref", recipe.target_column, *recipe.feature_columns}:
