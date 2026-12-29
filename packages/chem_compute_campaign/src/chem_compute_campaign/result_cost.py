@@ -552,15 +552,12 @@ def _allocation_segments(job, row, bind):
 
 
 def _accounting_epoch(row: Mapping[str, object]) -> str | None:
-    native = row.get("SLUID")
-    normalized = row.get("allocation_epoch")
-    if native is not None and (not isinstance(native, str) or not native.strip()):
+    identifiers = [row[key] for key in ("SLUID", "sluid", "allocation_epoch") if row.get(key) is not None]
+    if any(not isinstance(value, str) or not value.strip() for value in identifiers):
         raise ValueError("invalid_scheduler_allocation_epoch")
-    if normalized is not None and (not isinstance(normalized, str) or not normalized.strip()):
-        raise ValueError("invalid_scheduler_allocation_epoch")
-    if native is not None and normalized is not None and native != normalized:
+    if len(set(identifiers)) > 1:
         raise ValueError("conflicting_scheduler_allocation_epoch")
-    return native or normalized
+    return str(identifiers[0]) if identifiers else None
 
 
 def _accounting_state(job):
@@ -583,7 +580,7 @@ def _scheduler_observation(job):
         not isinstance(observations, list)
         or not observations
         or job.keys()
-        - {*binding, "accounting_observations", "as_of_s", "SLUID", "allocation_epoch"}
+        - {*binding, "accounting_observations", "as_of_s", "SLUID", "sluid", "allocation_epoch"}
     ):
         raise ValueError("invalid_scheduler_accounting_observations")
     cutoff = job.get("as_of_s")
@@ -622,6 +619,8 @@ def _scheduler_observation(job):
 def _identity_mismatch(row: Mapping[str, object], *receipts: Mapping[str, object]) -> bool:
     """An embedded result may omit outer bindings but cannot contradict them."""
     records = (row, *receipts)
+    if len({epoch for record in records if (epoch := _accounting_epoch(record)) is not None}) > 1:
+        return True
     job_ids = [str(r[k]) for r in records for k in ("job_id", "JobId", "JobID") if r.get(k) is not None]
     # An array element has a separate numeric allocation number. Ordinary
     # numeric jobs must agree with sacct's raw ID, including in older exports.
@@ -633,7 +632,7 @@ def _identity_mismatch(row: Mapping[str, object], *receipts: Mapping[str, object
         return True
     for keys in (
         ("task_id",), ("target",), ("calculation_id",), ("remote_workdir", "WorkDir"),
-        ("Cluster", "cluster"), ("SLUID", "sluid"), ("OriginalSLUID", "original_sluid"),
+        ("Cluster", "cluster"), ("OriginalSLUID", "original_sluid"),
     ):
         values = [
             record[key] for record in records for key in keys if record.get(key) is not None
@@ -684,9 +683,7 @@ def _collection_cost(row, scheduler, receipt, bind):
                 event_id=transfer["event_id"], status=transfer["status"], output_identity=result.get("output_identity"),
                 transferred_bytes=summary["transferred_bytes"], transfer_seconds=summary["transfer_seconds"],
             ))
-    if _identity_mismatch(*evidence) or len({
-        epoch for record in evidence if (epoch := _accounting_epoch(record)) is not None
-    }) > 1:
+    if _identity_mismatch(*evidence):
         raise ValueError("collection_receipt_cost_identity_mismatch")
     for record in evidence:
         bind("remote_workdir", record.get("remote_workdir"))
@@ -894,9 +891,6 @@ def observed_attempt(task):
         bind("accounting_source_ref", job.get("source_ref"))
         bind("accounting_observed_s", job.get("observed_s"))
         epoch = _accounting_epoch(job)
-        declared_epoch = _accounting_epoch(row)
-        if declared_epoch is not None and epoch is not None and declared_epoch != epoch:
-            raise ValueError("scheduler_receipt_mismatch")
         if epoch is not None:
             bind("allocation_epoch", epoch)
             row["_verified_allocation_epoch"] = epoch

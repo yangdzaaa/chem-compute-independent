@@ -45,6 +45,29 @@ def test_collection_identity_must_agree_with_entire_allocation(extra):
         evaluate_efficiency([row], {})
 
 
+@pytest.mark.parametrize("alias", ["SLUID", "sluid", "allocation_epoch"])
+@pytest.mark.parametrize("invalid", ["", "  ", False, 2, ["one"]])
+def test_invalid_allocation_id_is_detected_before_identity_comparison(alias, invalid):
+    row = task()
+    row[alias] = invalid
+    with pytest.raises(ValueError, match="invalid_scheduler_allocation_epoch"):
+        evaluate_efficiency([row], {})
+
+
+def test_lower_case_scheduler_id_cannot_hide_a_requeue_from_accounting():
+    row = task()
+    job = row["scheduler_receipt"]
+    job["sluid"] = job.pop("SLUID")
+    row["allocation_epoch"] = "other"
+    with pytest.raises(ValueError, match="scheduler_receipt_mismatch"):
+        evaluate_efficiency([row], {})
+    row["allocation_epoch"] = "one"
+    assert evaluate_efficiency([row], {})["costs"]["dft_core_hours"]["sum"] == 1
+    job["SLUID"] = "two"
+    with pytest.raises(ValueError, match="conflicting_scheduler_allocation_epoch"):
+        evaluate_efficiency([row], {})
+
+
 def test_retry_payload_deduplicates_by_event_and_never_swaps_attempts():
     row = task()
     first = dict(event_id="first", calculation_id="c", task_id="x", status="partial",

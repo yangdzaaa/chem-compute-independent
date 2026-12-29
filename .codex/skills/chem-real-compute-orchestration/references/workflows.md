@@ -1921,6 +1921,8 @@ Use task-bound `collection_receipt`, `mlip_receipt` with `mlip_output_hash`, and
 
 On a saved history, `group_filter` selects exact values from its declared grouping. The cursor binds the filter and reference. `matching_totals` reports the selected receipts across all matching pages. Cohort totals refer to the whole archive. To repair a damaged record shard, supply `repair_records` with its shard identifier and all original rows in that shard, keyed by collection. The shard identifier is the first two hexadecimal digits of SHA-256 of the UTF-8 record ID. The reconstructed bytes must match the saved digest before the tool restores the shard.
 
+When reconciling scheduler costs, `SLUID`, `sluid` and `allocation_epoch` identify the same allocation. Supply nonempty strings when known. Resolve conflicting records against the scheduler before totaling costs. Keep separate allocations after requeue distinct from cumulative observations of a single allocation.
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=allocation-observations
 {
   "tasks": [{
