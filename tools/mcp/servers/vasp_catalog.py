@@ -1148,6 +1148,29 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                                 "uniqueItems": True,
                             },
                             "near_degeneracy_ev": {"type": "number", "minimum": 0},
+                            "project_binding": {
+                                "type": "object",
+                                "description": "Match latest verified remote collections in workdir then other_workdirs order. Use the collected calculation ID and prepared input revision. No user digests.",
+                                "additionalProperties": False,
+                                "required": ["project_root", "tasks"],
+                                "properties": {
+                                    "project_root": {"type": "string", "minLength": 1},
+                                    "tasks": {
+                                        "type": "array", "minItems": 2, "maxItems": 100,
+                                        "uniqueItems": True,
+                                        "items": {
+                                            "type": "object", "additionalProperties": False,
+                                            "required": ["task_id", "calculation_id", "job_id", "input_revision"],
+                                            "properties": {
+                                                "task_id": {"type": "string", "minLength": 1},
+                                                "job_id": {"type": "string", "minLength": 1},
+                                                "calculation_id": {"type": "string", "pattern": r"^calculation\.[0-9a-f]{64}$"},
+                                                "input_revision": {"type": "integer", "minimum": 1},
+                                            },
+                                        },
+                                    },
+                                },
+                            },
                         },
                         "required": [
                             "other_workdirs",
