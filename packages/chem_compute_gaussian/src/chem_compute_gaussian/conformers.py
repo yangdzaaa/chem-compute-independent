@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -13,6 +14,7 @@ from chem_compute_core.local_installation import read_local_installation
 from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_core.runtime_support import ToolSpec, object_schema
 
+from chem_compute_gaussian.state_values import explicit_state, state_integer
 from chem_compute_gaussian.toolkit import candidate_length_factor, render_gaussian_input
 
 
@@ -68,6 +70,31 @@ def _revision(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _xtb_state(log: str, charge: int, multiplicity: int) -> dict[str, int | None]:
+    """xTB 6.8 prints the same electronic configuration before and after optimization."""
+    fields = {"# electrons": "represented_electron_count", "net charge": "charge",
+              "unpaired electrons": "unpaired_electrons"}
+    values: dict[str, int | None] = dict.fromkeys(fields.values())
+    for row in re.finditer(
+        r"(?im)^[ \t]*:[ \t]*(# electrons|net charge|unpaired electrons)\b([^\r\n]*)", log,
+    ):
+        key = fields[row[1].lower()]
+        token = row[2].strip().removesuffix(":").strip()
+        try:
+            value = state_integer(token, "charge" if key == "charge" else "electron_count")
+        except ValueError as exc:
+            raise ValueError("xtb_invalid_" + key) from exc
+        if values[key] not in (None, value):
+            raise ValueError("xtb_conflicting_" + key)
+        values[key] = value
+    count = values["represented_electron_count"]
+    unpaired = multiplicity - 1
+    if (values["charge"] not in (None, charge) or values["unpaired_electrons"] not in (None, unpaired)
+            or (count is not None and (count < unpaired or (count - unpaired) % 2))):
+        raise ValueError("xtb_requested_state_mismatch")
+    return values
+
+
 def prepare_conformers(arguments: Any) -> Any:
     receipt = {}
     try:
@@ -104,8 +131,13 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         raise ValueError("conformer_source_changed_during_read")
     if molecule.constraints:
         raise ValueError("conformer_constraints_not_supported")
+    try:
+        charge, multiplicity = explicit_state(arguments)
+    except ValueError as exc:
+        raise ValueError("invalid_charge_or_multiplicity") from exc
+    requested = {"charge": charge, "multiplicity": multiplicity}
     for key, value in declared_state(molecule).items():
-        if value != arguments[key]:
+        if value != requested[key]:
             raise ValueError("conformer_" + key + "_mismatch")
     if any(molecule.pbc) or not 1 <= len(molecule) <= 128:
         raise ValueError("conformer_preparation_requires_nonperiodic_1_to_128_atoms")
@@ -118,9 +150,6 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     if any(n < 1 for n in numbers):
         raise ValueError("invalid_conformer_element")
     expected = molecular_bonds(numbers, molecule.positions, scale)
-    charge, multiplicity = arguments["charge"], arguments["multiplicity"]
-    if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
-        raise ValueError("invalid_charge_or_multiplicity")
     electrons = int(molecule.numbers.sum()) - charge
     if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
         raise ValueError("charge_multiplicity_electron_parity_mismatch")
@@ -274,6 +303,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     xtb_stdout = execute("xtb", xtb_command, xtb_dir)
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():
         raise ValueError("xtb_optimization_not_converged")
+    result["xtb_state"] = _xtb_state(xtb_stdout, charge, multiplicity)
     best = xtb_dir / "xtbopt.xyz"
     optimized_revision = _revision(best)
     optimized = cast(Atoms, read(best))
@@ -297,6 +327,14 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         if any(not math.isfinite(d) or d > 1e-5 for d in distances):
             raise ValueError("xtb_molden_geometry_mismatch")
         occupations = [o["occupation"] for o in meta["orbitals"]]
+        if not occupations or any(not 0 <= v <= 2 for v in occupations):
+            raise ValueError("xtb_molden_invalid_occupation")
+        occupation_sum = math.fsum(occupations)
+        count = result["xtb_state"]["represented_electron_count"]
+        # GFN2-xTB Molden occupations have eight decimal places. Compare
+        # only to the represented count, never to the all-electron total.
+        if count is not None and abs(occupation_sum - count) > 5e-9 * len(occupations) + 1e-10:
+            raise ValueError("xtb_molden_electron_count_mismatch")
         wave_digest = _digest(wave)
         geometry_digest = _digest(best)
         if _revision(wave) != wave_revision:
@@ -305,7 +343,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             raise ValueError("xtb_geometry_changed_during_read")
         result["wavefunction"] = {
             "max_coordinate_error_angstrom": max(distances),
-            "occupation_sum": math.fsum(occupations),
+            "occupation_sum": occupation_sum,
             "fractional_occupations": any(abs(v-round(v)) > 1e-7 for v in occupations),
             "format": "molden",
             "path": str(wave),

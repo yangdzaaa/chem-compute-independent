@@ -13,6 +13,10 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 ## 固定几何的候选电子态
 
+显式填写整数电荷和正整数多重度，JSON 参数用整数。中性写 0，空白、布尔值、小数或绝对值超过 2⁵³−1 的数值不能代表电子态。模板未填时仍默认中性单重态，不能据此判定自由基。先按[水阳离子示例](references/workflows.md)核对电子数。普通元素笛卡尔坐标和完整电子态可核对奇偶性。自定义原子标签、外部方法或只有检查点时，先确认实际电子数及模型。
+
+同一段内的电荷和多重度须完整、一致。不同段可以描述不同态。常规单体系检查若返回 `gaussian_printed_state_invalid_or_mixed`，仍可查看该段能量，须回查原始日志后再用。开壳层检查还需核对消去前后的自旋平方与显式容差。复用优化末帧时逐段核对原输入，尤其是内部频率步骤。若 SCF 重试返回 `gaussian_recovery_parent_state_mismatch`，回查所选段。有意改态时另建输入。没有父态记录的重试模板只表达显式请求，不能证明同态。
+
 组装后先用一个有序、非周期、单帧的 XYZ 或 extxyz 做参照。将同一结构的 2–24 个候选写入 `candidates`，逐个指定唯一 `id`、电荷和多重度。没有结果时省略 `source`，只检查电子数、多重度与所给几何。xTB 预优化几何可以作参照，不能混入目标方法的能差。
 
 普通 XYZ 逐行给出元素符号和三个笛卡尔坐标，单位 Å。扩展格式可用 `Properties="species:S:1:pos:R:3" pbc="F F F"`，也可用 `Z:I:1` 标识元素。按声明顺序排列各列，可额外给出 `forces:R:3`、`vel:R:3` 或唯一的 `atom_id:I:1`、`atom_id:S:1`。两边都有 ID 时核对顺序。含 `Lattice` 时须声明非周期，接受单值 `pbc=F` 或三个明确的假值（`F`、`False`、`0`）。重复 `pbc`、重复 `Properties`、分数坐标或单位不符时，核实原始文件后重新导出，不能靠取第一项或最后一项消除冲突。
@@ -197,6 +201,8 @@ Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for
 开壳层用 `gaussian_gate_open_shell`，按方法和研究问题设置 `spin_tolerance`。同时比较湮灭前后打印的 ⟨S²⟩ 与 S(S+1)，检查湮灭前的波函数是否已受其他自旋态污染。双重态示例中的 0.01 仅为示例容差。反应计算的 `spin_check.before_annihilation` 对应原始值，`observed` 保留湮灭后读数。超界时核对多重度、轨道占据和波函数稳定性。[Chen 与 Schlegel 的自旋污染研究](https://schlegelgroup.wayne.edu/Pub_folder/169.pdf)
 
 对显式多步作业，用 `gaussian_render_link1` 分段提供完整输入，每段独立给出匹配 Slurm 的内存和核数。以下例子先优化 OH，再从同一作业刚生成的 `oh-chain.chk` 读几何和轨道做频率。各段之间及末尾均保留空行。用 `gaussian_audit_link1` 后交 `chem_compute_project_prepare` 逐段核对资源、路径及输入，检查 `input_audit.link1_steps`。项目内多步输入使用与输入文件同名前缀的单个任务内检查点。跨任务续算则先回收旧文件，用 `gaussian_pop_from_chk` 或 `gaussian_freq_from_chk` 创建新的单步输入及不同的检查点，旧文件可通过 `input_paths` 一并传入。切勿覆盖父任务。
+
+同文件的 Link1 链如在 `Geom=AllCheck` 后用 `Geom=Check` 改态，会沿用可确认的核电荷，按新电荷重新检查电子数和多重度。支持合法离子，但改态后的结果须单独核实，不能充当原态频率。
 
 ```json mcp=gaussian_render_link1 case=oh_chain
 {"server":"gaussian","tool":"gaussian_render_link1","arguments":{"sections":["%chk=oh-chain.chk\n%mem=1GB\n%nprocshared=1\n#p UHF/STO-3G Opt=Tight NoSymm\n\nOH Link1\n\n0 2\nO 0.0 0.0 0.0\nH 0.0 0.0 0.97","%chk=oh-chain.chk\n%mem=1GB\n%nprocshared=1\n#p UHF/STO-3G Geom=AllCheck Guess=Read Freq NoSymm"],"output_path":"/path/to/project/oh-chain.gjf"}}

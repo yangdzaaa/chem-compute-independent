@@ -11,6 +11,7 @@ from .family_evidence import family_blockers
 from .irc import _internal_optimization, checkpoint_links, endpoint_record, printed_orientations
 from .log_metadata import _route_metadata
 from .scientific_reader import selected_segment
+from .state_values import state_integer
 from .toolkit import (
     _clean_termination,
     checkpoint_geometry_mode,
@@ -131,10 +132,16 @@ def read_state(
         issues.append("scf_method_not_confirmed")
     if re.search(r"(?i)\b(?:ONIOM|IRC|TD|CIS|Counterpoise|External|GenECP|Gen|Pseudo|ECP|IOp|ExtraBasis)\b", route):
         issues.append("unsupported_electronic_scope")
-    counts = set(re.findall(r"(?im)^[ \t]*(\d+) alpha electrons[ \t]+(\d+) beta electrons\b", segment))
+    counts = set()
+    for row in re.finditer(r"(?im)^[ \t]*(\S+)[ \t]+alpha electrons\b([^\r\n]*)", segment):
+        beta_record = re.fullmatch(r"\s+(\S+)\s+beta electrons\s*", row[2], re.I)
+        if not beta_record:
+            issues.append("invalid_electron_count")
+            break
+        counts.add((state_integer(row[1], "electron_count"), state_integer(beta_record[1], "electron_count")))
     electrons = None
     if len(counts) == 1:
-        alpha, beta = map(int, counts.pop())
+        alpha, beta = counts.pop()
         electrons = alpha + beta
         if alpha - beta != record["state"][1] - 1:
             issues.append("occupation_multiplicity_mismatch")

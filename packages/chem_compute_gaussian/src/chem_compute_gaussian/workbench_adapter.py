@@ -24,6 +24,8 @@ from chem_compute_core.project_scientific import (
 )
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 
+from .state_values import MAX_STATE_INTEGER, state_integer
+
 _VERSION = "gaussian-workbench-v1"
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
 _ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}}|\d+)\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*$")
@@ -231,7 +233,8 @@ class GaussianWorkbenchAdapter:
                 raise ScientificEditError("gaussian_charge_multiplicity_not_explicit")
             charge = updates.get("charge", original["charge"][0])
             multiplicity = updates.get("multiplicity", original["charge"][1])
-            if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
+            if (type(charge) is not int or type(multiplicity) is not int
+                    or abs(charge) > MAX_STATE_INTEGER or not 1 <= multiplicity <= MAX_STATE_INTEGER):
                 raise ScientificEditError("gaussian_charge_multiplicity_invalid")
             index = original["charge_index"]
             replacements.append((index, index + 1, [f"{charge} {multiplicity}{newline}"]))
@@ -305,7 +308,12 @@ def _container(text: str) -> dict[str, Any]:
     if charge is None:
         blockers.append("gaussian_charge_multiplicity_block_not_recognized")
         return result
-    result.update({"charge": (int(charge.group(1)), int(charge.group(2))), "charge_index": cursor})
+    try:
+        state = state_integer(charge[1], "charge"), state_integer(charge[2], "multiplicity")
+    except ValueError:
+        blockers.append("gaussian_charge_multiplicity_invalid")
+        return result
+    result.update({"charge": state, "charge_index": cursor})
     start = cursor + 1
     end = start
     while end < first_link and lines[end].strip():

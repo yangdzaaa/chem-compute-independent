@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 from chem_compute_core.contracts import (
@@ -8,9 +9,10 @@ from chem_compute_core.contracts import (
     EvidenceLevel,
     ScientificDecisionContext,
 )
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from chem_compute_gaussian.route_compile import GaussianRoutePreview
+from chem_compute_gaussian.state_values import explicit_state, state_integer
 
 _FORBIDDEN_OUTPUTS: Final = {
     "RunHandle",
@@ -51,6 +53,14 @@ class GaussianMoleculePreviewRequest(BaseModel):
     canonical_molecule: CanonicalMolecule
     source_refs: list[str] = Field(default_factory=list)
     decision_context: ScientificDecisionContext | None = None
+
+    @field_validator("canonical_molecule", mode="before")
+    @classmethod
+    def validate_nested_state(cls, value: object) -> object:
+        if isinstance(value, Mapping):
+            # Check the raw mapping before CanonicalMolecule can coerce a boolean.
+            explicit_state({"multiplicity": value.get("spin_multiplicity"), **value})
+        return value
 
     @model_validator(mode="after")
     def validate_request(self) -> GaussianMoleculePreviewRequest:
@@ -127,6 +137,11 @@ class GaussianMoleculePreview(BaseModel):
         default_factory=lambda: sorted(_FORBIDDEN_SIDE_EFFECTS)
     )
     decision_context: ScientificDecisionContext | None = None
+
+    @field_validator("charge", "spin_multiplicity", mode="before")
+    @classmethod
+    def validate_state(cls, value: object, info: ValidationInfo) -> int:
+        return state_integer(value, "charge" if info.field_name == "charge" else "multiplicity")
 
     @model_validator(mode="after")
     def enforce_preview_boundary(self) -> GaussianMoleculePreview:

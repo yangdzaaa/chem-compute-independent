@@ -298,6 +298,8 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 从水分子优化结果 `import` 后用 `export_data` 导出末帧 XYZ，核对元素顺序和电荷、自旋。以下预览只用一个线程，`threads` 可设 1 或 2，默认 2，xTB 和可选的 CREST 顺序执行。候选输入需要单行笛卡尔路由，不能从已有检查点读几何或初猜。
 
+执行后核对 `xtb_state` 的 `charge` 和 `unpaired_electrons`，后者应等于请求多重度减一。`represented_electron_count` 只统计 GFN2-xTB 显式表示的电子，例如中性水为 8，不能替换全电子水的 10。缺少打印记录时字段为空。若配置冲突或 Molden 占据数之和不符，保留日志和几何，停止向下游导出。
+
 ```json mcp=gaussian_prepare_conformers case=water_molden
 {"structure":"/path/to/project/water.xyz","project_root":"/path/to/project","workdir":"/path/to/project/prepare","charge":0,"multiplicity":1,"search":false,"threads":1,"dry_run":true,"timeout_seconds":60,"export_molden":true,"gaussian_route":"# HF/STO-3G Opt Freq"}
 ```
@@ -318,10 +320,16 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 对直接提供的笛卡尔坐标，数值遵循路线长度单位。候选结构坐标以 Å 传入，`Units=(AU,Deg)` 会转换为 bohr。若长度单位未知或冲突，先核对原坐标，角度单位不能替代长度单位。`!` 注释只到行尾，续行中的单位和检查点选项仍生效。自动重试时确认新增 SCF 选项位于注释之前，`GenECP` 和 `NBORead` 等关键词写在有效路线中。
 
-`gaussian_audit_charge_multiplicity` 的 `electron_count` 是已扣除电荷的实际电子数，例如水阳离子有 9 个电子，双重态满足奇偶性。若计数与多重度冲突，先核对元素和总电荷。此检查不能判定基态。
+显式传入 `charge`、`multiplicity`。`gaussian_audit_charge_multiplicity` 的 `electron_count` 是已扣除电荷的实际电子数。例如水阳离子有 9 个电子，双重态满足奇偶性。省略电子数时返回 `electron_parity_not_checked`，0 表示零电子。若计数与多重度冲突，先核对元素和总电荷。此检查不能判定基态。
 
 ```json mcp=gaussian_audit_charge_multiplicity case=water_cation
 {"server":"gaussian","tool":"gaussian_audit_charge_multiplicity","arguments":{"charge":1,"multiplicity":2,"electron_count":9}}
+```
+
+使用相同电荷和多重度渲染单点输入。下例应写入 `1 2`，改成单重态时应阻断写入。若改用 `raw_text` 写单段输入，外层显式指定的态必须与原文一致。生成输入后仍需检查实际 SCF 与自旋。
+
+```json mcp=gaussian_render_sp case=water_cation
+{"server":"gaussian","tool":"gaussian_render_sp","arguments":{"output_path":"/path/to/project/cation.gjf","route":"#p UHF/STO-3G SP","charge":1,"multiplicity":2,"coordinates":"O 0.0 0.0 0.0\nH 0.75 0.0 0.59\nH -0.75 0.0 0.59","memory":"512MB","nprocshared":1}}
 ```
 
 对显式 ModRedundant 扫描，传完整输入以核查该步的原子编号。下例对 H₂ 键长从 0.74 Å 起每步增加 0.1 Å。检查一基原子编号、初值、正步数和非零有限步长。只有约束片段时无法核对原子数上限。Link1 每段按本段坐标复核。

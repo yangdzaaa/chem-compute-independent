@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 from .checkpoint import checkpoint_geometry
 from .electronic_state import read_state
 from .log_metadata import _route_metadata
+from .state_values import explicit_state
 from .toolkit import optimization_restart_route, route_keywords
 
 _LIMIT = 64 << 20
@@ -100,7 +102,11 @@ def _compare(
             issues.append("checkpoint_hf_total_energy_mismatch")
     if not expected:
         return
-    if (expected["charge"] != charge or expected["multiplicity"] != mult
+    try:
+        expected_state = explicit_state(expected)
+    except ValueError:
+        expected_state = None
+    if (expected_state != (charge, mult)
             or expected["reference"].upper() != ref or expected["basis"].casefold() != basis):
         issues.append("checkpoint_expected_state_mismatch")
     if mult > 1 and ref.startswith("R") and not ref.startswith("RO"):
@@ -130,7 +136,8 @@ def inspect_binding(
         raise ValueError("checkpoint_empty_file")
     if log.stat().st_size > _LIMIT:
         raise ValueError("checkpoint_log_size_limit")
-    if expected and any(not math.isfinite(expected[k]) or expected[k] < 0 for k in (
+    if expected and any(type(expected.get(k)) not in (int, float)
+                        or not 0 <= expected[k] <= sys.float_info.max for k in (
         "max_rmsd_angstrom", "energy_tolerance_hartree", "spin_tolerance",
     )):
         raise ValueError("checkpoint_invalid_tolerance")
@@ -222,7 +229,12 @@ def check_continuation(evidence: dict[str, Any], old: str, route: str, args: dic
     info = _route_metadata(route)
     if Path(evidence.get("checkpoint") or "").name != old:
         raise ValueError("verified_parent_checkpoint_required")
-    if any(args.get(field, evidence[field]) != evidence[field] for field in ("charge", "multiplicity")):
+    try:
+        current = explicit_state({**evidence, **args})
+        original = explicit_state(evidence)
+    except ValueError as exc:
+        raise ValueError("continuation_state_mismatch") from exc
+    if current != original:
         raise ValueError("continuation_state_mismatch")
     parent = _route_metadata(evidence["route"])
     if any(field in args and args[field].casefold() != (parent[field] or "").casefold()

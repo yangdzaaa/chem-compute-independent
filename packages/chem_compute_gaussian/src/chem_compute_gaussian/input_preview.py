@@ -12,13 +12,14 @@ from chem_compute_core.input_manifest import (
     compiled_input_file_binding,
     issue_decision_bound_input_manifest,
 )
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from chem_compute_gaussian.molecule_ops import (
     GaussianForbiddenSideEffectError,
     GaussianMoleculePreview,
     GaussianQualificationBoundaryError,
 )
+from chem_compute_gaussian.state_values import explicit_state, state_integer
 
 
 class GaussianInputPreviewPackage(BaseModel):
@@ -109,6 +110,8 @@ class GaussianInputPreviewPackage(BaseModel):
 def build_gaussian_input_preview(
     molecule_preview: GaussianMoleculePreview,
 ) -> GaussianInputPreviewPackage:
+    charge = state_integer(molecule_preview.charge, "charge")
+    multiplicity = state_integer(molecule_preview.spin_multiplicity, "multiplicity")
     blockers = list(molecule_preview.blockers)
     next_actions = list(
         dict.fromkeys(
@@ -141,9 +144,7 @@ def build_gaussian_input_preview(
             "charge_multiplicity",
             "molecule_geometry_ref",
         ],
-        charge_multiplicity_line=(
-            f"{molecule_preview.charge} {molecule_preview.spin_multiplicity}"
-        ),
+        charge_multiplicity_line=f"{charge} {multiplicity}",
         geometry_source_ref=molecule_preview.coordinate_ref or "",
         link0_intent=[
             "checkpoint_policy_required_before_final_input",
@@ -221,6 +222,11 @@ class GaussianGjfRenderingRequest(BaseModel):
     modeling_decision_ref: str | None = None
     parameter_decision_set_refs: list[str] = Field(default_factory=list)
     decision_context: ScientificDecisionContext | None = None
+
+    @field_validator("charge", "multiplicity", mode="before")
+    @classmethod
+    def validate_state(cls, value: object, info: ValidationInfo) -> int:
+        return state_integer(value, str(info.field_name))
 
     @model_validator(mode="after")
     def validate_explicit_rendering_inputs(self) -> GaussianGjfRenderingRequest:
@@ -334,6 +340,8 @@ class GaussianGjfRenderingReceipt(BaseModel):
 def render_gaussian_gjf_preview(
     request: GaussianGjfRenderingRequest,
 ) -> GaussianGjfRenderingReceipt:
+    # model_copy(update=...) can bypass field validation after construction.
+    charge, multiplicity = explicit_state(vars(request))
     route_line = (
         f"#p {request.method_spec}/{request.basis_spec} {' '.join(request.job_keywords)} "
         f"scrf=({request.solvent_model})"
@@ -346,7 +354,7 @@ def render_gaussian_gjf_preview(
         "",
         request.title,
         "",
-        f"{request.charge} {request.multiplicity}",
+        f"{charge} {multiplicity}",
         *request.geometry_lines,
         *request.constraints,
         "",

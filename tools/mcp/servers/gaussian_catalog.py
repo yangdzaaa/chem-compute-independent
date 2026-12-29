@@ -176,7 +176,7 @@ def basic_tools() -> list[ToolSpec]:
             name="gaussian_render_gjf",
             description="Backward-compatible Gaussian input renderer.",
             input_schema=render_schema(),
-            handler=lambda arguments: toolkit.write_gaussian_input("input", arguments),
+            handler=render_handler("input"),
         ),
         ToolSpec(
             name="gaussian_parse_log_summary",
@@ -421,7 +421,11 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
     specs.extend(
         ToolSpec(
             name=name,
-            description=f"Audit Gaussian {kind} input semantics.",
+            description=(
+                "Supply explicit integer charge and positive multiplicity. Optional electron_count is "
+                "already charge-adjusted. Without it, parity is not checked."
+                if kind == "charge_multiplicity" else f"Audit Gaussian {kind} input semantics."
+            ),
             input_schema=audit_schema({"modredundant": {"type": "string"}} if kind == "modredundant" else None),
             handler=audit_handler(kind),
         )

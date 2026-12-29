@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from .log_metadata import finite_number
+from .state_values import state_integer
 
 
 def _state_and_geometry(block: str) -> tuple[list[int], list[str]]:
@@ -12,8 +13,8 @@ def _state_and_geometry(block: str) -> tuple[list[int], list[str]]:
     parts = first.replace(",", " ").split()
     if len(parts) < 2 or len(parts) % 2 or not all(re.fullmatch(r"[+-]?\d+", p) for p in parts):
         raise ValueError("charge_multiplicity_missing")
-    state = list(map(int, parts))
-    if min(state[1::2]) < 1 or not rows:
+    state = [state_integer(part, "multiplicity" if i % 2 else "charge") for i, part in enumerate(parts)]
+    if not rows:
         raise ValueError("gaussian_state_or_geometry_missing")
     return state, rows
 

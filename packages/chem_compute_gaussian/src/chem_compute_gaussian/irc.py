@@ -28,6 +28,7 @@ from .log_metadata import (
     parse_log_metadata,
 )
 from .log_segments import RESULT_LINE
+from .state_values import STATE_LINE, PrintedState
 
 _RESULT_AFTER_END = re.compile(RESULT_LINE.pattern, re.M)
 _CONSTRAINT_OPTIONS = re.compile(
@@ -248,8 +249,10 @@ def _internal_optimization(previous, route, record):
 
 def printed_orientations(segment: str, role: str) -> tuple[dict[str, Any], list[re.Match[str]]]:
     """Printed state and coordinates only. This does not classify termination or convergence."""
-    states = set(re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", segment))
-    if len(states) != 1 or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
+    state = PrintedState()
+    for row in STATE_LINE.finditer(segment):
+        state.observe(row[0])
+    if state.value is None or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
         raise ValueError(role + "_ambiguous_state_or_layer")
     headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t\r]*$", segment))
     if role == "observation":
@@ -284,7 +287,7 @@ def printed_orientations(segment: str, role: str) -> tuple[dict[str, Any], list[
         if not nums:
             raise ValueError(role + "_invalid_orientation_row")
         frames.append((nums, xyz))
-    record: dict[str, Any] = {"frames": frames, "state": list(map(int, states.pop()))}
+    record: dict[str, Any] = {"frames": frames, "state": list(state.value)}
     if role == "boundary_observation" and frames:
         record["evaluated_frame"] = frames[evaluated_index]
     return record, headers

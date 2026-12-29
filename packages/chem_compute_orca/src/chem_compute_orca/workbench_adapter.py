@@ -22,6 +22,7 @@ from chem_compute_orca.inputs import (
     angstrom_per_unit,
     inspect_input,
     replace_positions,
+    state_value,
 )
 
 
@@ -191,7 +192,8 @@ class OrcaWorkbenchAdapter:
                 updates.get("charge", parsed["charge"]),
                 updates.get("multiplicity", parsed["multiplicity"]),
             )
-            if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
+            if (type(charge) is not int or type(multiplicity) is not int
+                    or state_value(charge) is None or state_value(multiplicity, minimum=1) is None):
                 raise ScientificEditError("orca_charge_multiplicity_invalid")
             match = parsed["geometry_match"]
             edits.append((match.start(2), match.end(3), f"{charge} {multiplicity}"))

@@ -6,6 +6,8 @@ import math
 import re
 from typing import Any
 
+from .state_values import PrintedState
+
 NUMBER_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
 # G16 can fill the entire fixed-width field. cclib 1.8.1 expects a separate
 # token after MaxMem= on the Link 1 timing line (gaussianparser.py).
@@ -34,7 +36,6 @@ _CONDITIONS = re.compile(
     rf"Temperature\s+({NUMBER_PATTERN})\s+Kelvin\.\s+Pressure\s+({NUMBER_PATTERN})\s+Atm\.?",
     re.I,
 )
-_CHARGE = re.compile(r"Charge\s*=\s*([+-]?\d+)\s+Multiplicity\s*=\s*(\d+)", re.I)
 _SYMMETRY_NUMBER = re.compile(r"Rotational\s+symmetry\s+number\b(.*)", re.I)
 ROTATIONAL_OVERFLOW = re.compile(
     r"^[ \t]*Rotational temperatures?[ \t]+\(Kelvin\)[^\r\n]*\*{3,}", re.I | re.M,
@@ -129,8 +130,7 @@ class GaussianMetadataScanner:
         self.conditions: dict[str, float | None] = dict.fromkeys(
             ("temperature_kelvin", "pressure_atm")
         )
-        self.charge: int | None = None
-        self.multiplicity: int | None = None
+        self.state = PrintedState()
 
     def _finish_route(self) -> None:
         if not self.collecting_route:
@@ -154,7 +154,7 @@ class GaussianMetadataScanner:
                 self.invalid_thermal_fields.clear()
                 self.rotational_overflow = False
                 self.conditions = dict.fromkeys(self.conditions)
-                self.charge = self.multiplicity = None
+                self.state = PrintedState()
             if self.collecting_route:
                 if not stripped or set(stripped) <= {"-"} or _OUTPUT_START.match(stripped):
                     self._finish_route()
@@ -192,8 +192,8 @@ class GaussianMetadataScanner:
                 self.symmetry_number = (
                     None if "rotational_symmetry_number" in self.invalid_thermal_fields else number
                 )
-            if "charge" in lower and (charge := _CHARGE.search(line)):
-                self.charge, self.multiplicity = int(charge[1]), int(charge[2])
+            if lower.startswith("charge"):
+                self.state.observe(line)
             if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")) and (
                 key := _THERMAL_KEYS.get(lower.partition("=")[0].strip())
             ):
@@ -223,8 +223,9 @@ class GaussianMetadataScanner:
                 re.match(r"^freq(?:\b|=|\()", token, re.I) for token in route["job_keywords"]
             ),
             "conditions": dict(self.conditions),
-            "charge": self.charge,
-            "multiplicity": self.multiplicity,
+            "charge": self.state.value[0] if self.state.value else None,
+            "multiplicity": self.state.value[1] if self.state.value else None,
+            **({"invalid_printed_state": True} if self.state.invalid else {}),
         }
 
 
