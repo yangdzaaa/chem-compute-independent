@@ -275,6 +275,15 @@ and set the appropriate action kind and action ID for each step. On binding drif
 compare the stored attempt to the original input before proceeding. If an older
 client created multiple attempts, reconcile those records before trying to submit again.
 
+Remote VASP preparation returns `prepared` and `can_submit=true` once staging
+and the submission preflight agree. The nested scheduler dry run stays
+`planned`. No job has been sent. A mismatch (`prepared_vasp_input_readback_changed`)
+requires checking the staged files and preparing again before submission.
+Use one spelling of each INCAR tag per source. Give each override a Chinese
+reason in `parameter_reasons`. A restored NEB task uses the image tree for
+default output analysis. Retain the image-level diagnostics when endpoint
+outputs or convergence evidence are absent.
+
 For a prepared remote bundle, check `readback_verified` and the per-file
 byte counts and SHA-256 digests. `remote_input_staging_not_verified` blocks
 dispatch even when the visible checksums match. Inspect the execution record

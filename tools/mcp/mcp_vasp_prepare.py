@@ -171,6 +171,9 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
                     "remote_workdir": remote_workdir,
                     "resource_plan": resource_plan,
                     "submission_preflight": cached,
+                    "input_identity": {
+                        name: {"sha256": digest} for name, digest in previous_plan["local_hashes"].items()
+                    },
                     **({"remote_potential_selection": previous_plan["remote_potential_selection"]}
                        if "remote_potential_selection" in previous_plan else {}),
                     "readback_verified": cached.get("can_submit") is True,
@@ -369,6 +372,29 @@ def _project_facade_vasp_prepare(
     )
 
 
+def prepared_vasp_inputs_match(staged: object, measured: object) -> bool:
+    """A submit preflight may add metadata, never replace a staged input."""
+    if not isinstance(staged, dict) or not isinstance(measured, dict):
+        return False
+    if not set(VASP_INPUT_BUNDLE_FILES) <= staged.keys():
+        return False
+    for name, expected in staged.items():
+        row = measured.get(name)
+        if not isinstance(expected, dict) or not isinstance(row, dict):
+            return False
+        digest = expected.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return False
+        if row.get("sha256") != digest:
+            return False
+        size = expected.get("bytes")
+        if size is not None and (
+            type(size) is not int or size < 0 or type(row.get("bytes")) is not int or row["bytes"] != size
+        ):
+            return False
+    return True
+
+
 def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, prepare_inputs):
     """Bind measured preparation stages and model identity to the project result."""
     engine = "vasp"
@@ -431,7 +457,21 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
     input_identity = input_identity if isinstance(input_identity, dict) else {}
     preflight = prepare_stages.get("submission_preflight") or {}
     preparation_plan: JsonDict = {}
-    if preflight.get("can_submit") and all(
+    checked_remote = (
+        backend != "local" and arguments.get("execute") is True and preflight.get("can_submit") is True
+        and not _project_facade_delegated_blocked(delegated)
+        and not preflight.get("blockers") and not delegated.get("blockers")
+        # A resource-only preview has no file observations. Keep its stage
+        # evidence, but do not grant it a submit-ready plan.
+        and ("input_identity" in preflight or "input_sha256" in preflight)
+    )
+    if checked_remote and (
+        prepare_stages.get("readback_verified") is not True
+        or not prepared_vasp_inputs_match(input_identity, preflight.get("input_identity"))
+    ):
+        prepare_stages["readback_verified"] = False
+        delegated = {"status": "blocked", "blockers": ["prepared_vasp_input_readback_changed"]}
+    elif checked_remote and all(
         preflight.get(field) for field in ("script_sha256", "resource_plan_sha256", "input_sha256")
     ):
         preparation_plan = {
@@ -498,6 +538,14 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
                 preparation_plan["model_sha256"] = model_identity["model_sha256"]
         except ValueError as exc:
             delegated = {"status": "blocked", "blockers": [str(exc)]}
+    # The engine performed a dry-run submit, but the project operation prepared
+    # a real bundle. Preserve the original scheduler receipt in prepare_stages.
+    prepared = bool(
+        preparation_plan and preflight.get("status") == "planned"
+        and not _project_facade_delegated_blocked(delegated)
+    )
+    if prepared:
+        delegated = {**preflight, "status": "prepared"}
     canonical_input_identity = {
         name: details["sha256"].lower()
         for name, details in sorted(input_identity.items())
@@ -529,6 +577,7 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
             "source_mode": source_mode,
             "execution_performed": operation_performed,
             "files_written": files_written,
+            **({"can_submit": prepared} if preflight else {}),
             "side_effects_executed": operation_performed,
             "mutating_side_effects_executed": operation_performed,
             **({"input_identity": input_identity} if input_identity else {}),

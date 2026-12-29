@@ -352,6 +352,15 @@ def test_materialized_neb_restart_preserves_inputs_and_applies_overrides(neb_fac
                 input_bundle_arguments={"potcar_path": str(case.project / "POTCAR.fixture"),
                                         "incar_overrides": {"ENCUT": 480},
                                         "parameter_reasons": {"ENCUT": "提高截断能以核对路径基组误差。"}})
+    for key, entries, reason in [
+        ("incar_overrides", {"encut": 350, "ENCUT": 480}, "duplicate_incar_tag:ENCUT"),
+        ("parameter_reasons", {"encut": "旧依据", "ENCUT": "新依据"}, "duplicate_incar_tag:ENCUT"),
+        ("parameter_reasons", {"ENCUT": "basis accuracy check"}, "incar_parameter_reason_requires_chinese:ENCUT"),
+    ]:
+        invalid = {**args["input_bundle_arguments"], key: entries}
+        rejected = case.server.chem_compute_project_prepare({**args, "input_bundle_arguments": invalid})
+        assert rejected["status"] == "blocked" and reason in rejected["blockers"]
+        assert not case.bundle.exists()
     result = case.server.chem_compute_project_prepare(args)
     assert result["status"] == "planned", str(result)[:1100]
     assert "ENCUT = 480" in (case.bundle / "INCAR").read_text()
@@ -569,8 +578,11 @@ def test_neb_nested_collection_reaches_actual_parser_and_reuses_retained_bytes(n
             artifact["local_sha256"] == hashlib.sha256(case.contents[artifact["name"]]).hexdigest()
         )
     calls = list(case.calls)
-    for _ in range(2):
-        result = case.server.chem_compute_project_analyze(case.collection_arguments)
+    # A new session may only know the task ID. Keep the image tree and
+    # never downgrade the calculation to a scalar read of the root INCAR.
+    restored = {k: case.collection_arguments[k] for k in ("project_root", "task_id", "execute")}
+    for request in (case.collection_arguments, restored, {**restored, "analysis_kind": "output"}):
+        result = case.server.chem_compute_project_analyze(request)
         assert result["status"] == "ok", result
         assert result["output_origin"] == "collected"
         assert result["parser_contract"] == "chem_compute_vasp.neb_observation.v1"

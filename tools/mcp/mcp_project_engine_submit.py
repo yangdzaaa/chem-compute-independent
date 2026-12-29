@@ -8,7 +8,7 @@ from chem_mcp_shared import JsonDict
 from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import _project_facade_projection as _project_facade_projection
-from mcp_vasp_prepare import VASP_INPUT_BUNDLE_FILES as VASP_INPUT_BUNDLE_FILES
+from mcp_vasp_prepare import prepared_vasp_inputs_match
 from servers.authorization import (
     authorization_record_execution,
     record_project_execution,
@@ -222,25 +222,18 @@ def _project_facade_prepare_and_submit_vasp(arguments: JsonDict, *, project_root
         for key in ("prepare_stages", "files_written", "input_identity", "model_identity", "adsorption_scientific_review")
         if key in prepared
     }
-    if execute and prepared["status"] == "planned" and (
+    ready = prepared["status"] in {"planned", "prepared"}
+    if execute and ready and (
         stages.get("readback_verified") is not True
-        or not set(VASP_INPUT_BUNDLE_FILES) <= set(staged_identity)
-        or not plan
-        or any(
-            identity.get("sha256") != matched_identity.get(name, {}).get("sha256")
-            or (
-                identity.get("bytes") is not None
-                and identity["bytes"] != matched_identity.get(name, {}).get("bytes")
-            )
-            for name, identity in staged_identity.items()
-        )
+        or not plan or prepared.get("can_submit") is False or prepared.get("blockers")
+        or not prepared_vasp_inputs_match(staged_identity, matched_identity)
     ):
         prepared = {
             **prepared,
             "status": "blocked",
             "blockers": ["prepared_vasp_input_readback_changed"],
         }
-    if not execute or prepared["status"] != "planned":
+    if not execute or prepared["status"] not in {"planned", "prepared"}:
         return _project_facade_projection(
             action="submit",
             project_root=project_root,

@@ -834,7 +834,7 @@ def _project_facade_projection(
         "execution_performed": execution_performed,
         "quality_status": "not_evaluated",
         "scientific_warnings": sorted(scientific_warnings),
-        "evidence_level": "engineering_check" if status in {"ok", "planned"} else "none",
+        "evidence_level": "engineering_check" if status in {"ok", "planned", "prepared"} else "none",
         "blockers": sorted(set(blockers)),
         "next_step": (
             "提交结果尚未确认, 先查询远端锁和队列, 不要重复提交。"
@@ -843,6 +843,8 @@ def _project_facade_projection(
             if extra_payload.get("next_action") == "retry_when_project_capacity_available"
             else "作业已提交, 使用返回的作业编号查看进度, 完成后收回结果。"
             if status == "submitted"
+            else "输入已准备并核对, 尚未提交。可按这份输入和当前授权提交任务。"
+            if action == "prepare" and status == "prepared"
             else "结果文件已收回并核对哈希, 可以继续解析和检查计算质量。"
             if status == "collected"
             else "作业已确认失败或取消, 请查看失败说明并核对原始日志后安排下一步。"

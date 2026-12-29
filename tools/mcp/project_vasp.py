@@ -905,6 +905,8 @@ def batch_preparation_ready(outcome, *, execute):
 
 
 def _with_shared_inputs(arguments, task, shared):
+    from chem_compute_vasp.incar_annotations import normalize_incar_tags
+
     if task.get("engine", arguments.get("engine", "vasp")) != "vasp":
         raise ValueError("shared_inputs_require_vasp")
     individual = task.get("input_bundle_arguments", {})
@@ -914,8 +916,10 @@ def _with_shared_inputs(arguments, task, shared):
     bundle = {**shared, **individual}
     for key in ("incar_overrides", "parameter_reasons"):
         if key in shared or key in individual:
-            bundle[key] = {k.upper(): v for source in (shared, individual)
-                           for k, v in source.get(key, {}).items()}
+            bundle[key] = {
+                k: v for source in (shared, individual)
+                for k, v in normalize_incar_tags(source.get(key, {}), reasons=key == "parameter_reasons").items()
+            }
     return {**task, "input_bundle_arguments": bundle}
 
 
@@ -1388,7 +1392,9 @@ class _ProjectVaspActions:
         destination = Path(paths["workdir"])
         if destination.exists() or destination.is_symlink():
             raise ValueError("stage_destination_exists")
-        updates = dict(values.get("stage_incar_overrides") or {})
+        from chem_compute_vasp.incar_annotations import normalize_incar_tags
+
+        updates = normalize_incar_tags(values.get("stage_incar_overrides", {}))
         incar_bytes = (input_directory / "INCAR").read_bytes()
         if (
             hashlib.sha256(incar_bytes).hexdigest()

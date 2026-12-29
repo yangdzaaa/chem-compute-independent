@@ -68,6 +68,12 @@ def _project_facade_vasp_analyze(arguments: JsonDict, *, project_root: Path, tas
         ExecutionMode.REPRODUCIBLE,
     }
     analysis_kind = optional_string(arguments.get("analysis_kind")) or "output"
+    # A restored band has no single root OUTCAR. A generic output request
+    # must follow its ordered image tree, even after reopening the project.
+    if (analysis_kind == "output" and not arguments.get("parser")
+            and (arguments.get("task_family") == "neb" or arguments.get("neb_path"))):
+        analysis_kind = "neb"
+        arguments = {**arguments, "analysis_kind": analysis_kind}
     normalized_backend = str(backend or "local").strip().lower()
     if arguments.get("parser") == "doscar" and (
         analysis_kind != "dos" or normalized_backend != "local" or arguments.get("remote_workdir")

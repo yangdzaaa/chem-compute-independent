@@ -18,6 +18,7 @@ from chem_compute_vasp.force_metrics import displacement_review
 from chem_compute_vasp.incar_annotations import (
     TEACHER_INCAR_TEMPLATE_VERSION,
     missing_task_parameter_reasons,
+    normalize_incar_tags,
     render_annotated_incar,
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION, TAG_CATALOG_SOURCE
@@ -856,10 +857,12 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         # Profile assumes a c-normal slab. Only retain explicitly reviewed corrections.
         defaults.pop("LDIPOL", None)
         defaults.pop("IDIPOL", None)
-    overrides = {
-        str(key).upper(): str(value)
-        for key, value in (arguments.get("incar_overrides") or {}).items()
-    }
+    try:
+        settings = normalize_incar_tags(arguments.get("incar_overrides", {}))
+        parameter_reasons = normalize_incar_tags(arguments.get("parameter_reasons", {}), reasons=True)
+    except ValueError as exc:
+        return {"status": "BLOCK", "blockers": [str(exc)], "files_written": False}
+    overrides = {key: str(value) for key, value in settings.items()}
     # Do not inject NFREE/POTIM into an explicit method such as DFPT.
     use_fd_profile = profile == "phonon" and not (
         "IBRION" in overrides or arguments.get("vaspkit_incar_template")
@@ -867,7 +870,6 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     if profile == "phonon" and not use_fd_profile:
         defaults.clear()
     defaults.update(overrides)
-    parameter_reasons = arguments.get("parameter_reasons")
     vasp_version = optional_string(arguments.get("vasp_version"))
     (
         kpoints_plan,

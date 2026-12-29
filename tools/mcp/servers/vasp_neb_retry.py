@@ -272,7 +272,10 @@ def _submit(args, key, record, payload, receipt):
     receipt.update(workdir=str(destination), remote_workdir=remote)
     stored = latest_task({"project_root": str(project), "task_id": child}) or {}
     hashes = {name: item.get("sha256") for name, item in (stored.get("input_identity") or {}).items()}
-    if (prepared.get("blockers") or prepared.get("status") != "planned" or hashes != expected
+    # Older adapters returned the preflight status even after preparing.
+    # Both contracts still need the saved plan and the exact image hashes.
+    if (prepared.get("blockers") or prepared.get("status") not in {"planned", "prepared"}
+            or prepared.get("can_submit") is False or hashes != expected
             or not stored.get("preparation_plan") or stored.get("job_ids") or stored.get("submission_uncertain")):
         return {**receipt, "status": "blocked", "blockers": prepared.get("blockers") or ["retry_readback_unverified"]}
     receipt["verified_input_hashes"] = expected

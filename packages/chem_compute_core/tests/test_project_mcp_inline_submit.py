@@ -13,7 +13,8 @@ INPUTS = {"INCAR": "ENCUT = 400\n", "KPOINTS": "Mesh\n0\nGamma\n1 1 1\n0 0 0\n",
 
 
 @pytest.mark.parametrize(
-    "case", ["bundle", "compile", "preview", "check_failed", "changed_after_stage", "submit_drift"]
+    "case", ["bundle", "compile", "preview", "check_failed", "changed_after_stage", "submit_drift",
+             "prepare", "prepare_changed", "prepare_size_changed", "prepare_missing"]
 )
 def test_vasp_inline_prepare_submit(project, monkeypatch, case):
     server, args, _ = project
@@ -101,8 +102,12 @@ def test_vasp_inline_prepare_submit(project, monkeypatch, case):
             return plan
         assert staged_identity, "staging must precede submission preflight"
         input_identity = staged_identity
-        if case == "changed_after_stage":
+        if case in {"changed_after_stage", "prepare_changed"}:
             input_identity = {**input_identity, "POSCAR": {"sha256": "b" * 64}}
+        if case == "prepare_size_changed":
+            input_identity = {**input_identity, "INCAR": {**input_identity["INCAR"], "bytes": 1}}
+        if case == "prepare_missing":
+            input_identity = {k: v for k, v in input_identity.items() if k != "POTCAR"}
         plan["input_sha256"] = "9" * 64
         plan["input_identity"] = input_identity
         if values["dry_run"]:
@@ -128,6 +133,26 @@ def test_vasp_inline_prepare_submit(project, monkeypatch, case):
         "potential_family": "PBE", "potential_mapping": {"H": "H"},
     })
 
+    if case.startswith("prepare"):
+        args.pop("background_monitor")
+        outcome = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_prepare", server.build_tools("compute"), args
+        )
+        assert outcome["call_status"] == "ok", str(outcome)[:450]
+        prepared = outcome["payload"]
+        assert calls[-1] == "preflight" and "submit" not in calls
+        assert prepared["files_written"] and not prepared.get("job_id")
+        if case == "prepare":
+            assert prepared["status"] == "prepared"
+            assert prepared["can_submit"] is True
+            assert prepared["prepare_stages"]["submission_preflight"]["status"] == "planned"
+            assert prepared["input_identity"] == staged_identity
+        else:
+            assert prepared["status"] == "blocked"
+            assert "prepared_vasp_input_readback_changed" in prepared["blockers"]
+            assert not prepared.get("can_submit") and not prepared.get("preparation_plan")
+            assert not prepared["prepare_stages"]["readback_verified"]
+        return
     outcome = server.invoke_mcp_tool(
         "compute", "chem_compute_project_submit", server.build_tools("compute"), args
     )

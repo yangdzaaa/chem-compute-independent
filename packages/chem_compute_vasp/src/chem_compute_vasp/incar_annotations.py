@@ -128,6 +128,25 @@ def annotation_is_incomplete(text: str) -> bool:
     return any(_MISSING in line and not line.lstrip().startswith("#") for line in text.splitlines())
 
 
+def normalize_incar_tags[T](
+    entries: Mapping[str, T], *, reasons: bool = False
+) -> dict[str, T]:
+    """Normalize one source before merging it with defaults or task overrides."""
+    if not isinstance(entries, Mapping):
+        raise ValueError("incar_tag_mapping_required")
+    result: dict[str, T] = {}
+    for key, value in entries.items():
+        tag = key.strip().upper() if isinstance(key, str) else ""
+        if not _TAG.fullmatch(tag):
+            raise ValueError("invalid_incar_tag")
+        if tag in result:
+            raise ValueError(f"duplicate_incar_tag:{tag}")
+        if reasons and (not isinstance(value, str) or not _CHINESE.search(value)):
+            raise ValueError(f"incar_parameter_reason_requires_chinese:{tag}")
+        result[tag] = value
+    return result
+
+
 def missing_task_parameter_reasons(
     settings: Mapping[str, object], parameter_reasons: Mapping[str, str] | None
 ) -> tuple[str, ...]:
@@ -165,11 +184,10 @@ def render_annotated_incar(
             raise ValueError(f"INCAR 参数值无法安全写成带注释的单行: {tag}")
         active[tag] = value
 
-    reasons = {}
-    for key, value in (parameter_reasons or {}).items():
-        if not isinstance(value, str) or not _CHINESE.search(value):
-            raise ValueError(f"INCAR 参数说明须为中文: {key}")
-        reasons[key.strip().upper()] = " ".join(value.split())
+    reasons = {
+        tag: " ".join(value.split())
+        for tag, value in normalize_incar_tags(parameter_reasons or {}, reasons=True).items()
+    }
     sources = {tag.upper(): value for tag, value in (parameter_sources or {}).items()}
     family = _TASK_NAMES.get(task_family.lower(), task_family)
     if (use_teacher_template or use_relaxation_template) and not display_full_catalog:

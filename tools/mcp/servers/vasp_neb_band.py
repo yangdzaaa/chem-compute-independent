@@ -10,6 +10,7 @@ from pathlib import Path
 from chem_compute_core.runtime_support import remote_read_path_blocker
 from chem_compute_ops.project_task_store import latest_task
 from chem_compute_ops.remote_observation import complete_remote_receipt
+from chem_compute_vasp.incar_annotations import normalize_incar_tags
 from chem_compute_vasp.neb_band import diagnose_band, restart_path
 from chem_mcp_shared import quote_linux, run_remote_snapshot_process
 from mcp_project_context import _project_facade_resolve_local_path, resolve_project_root
@@ -110,7 +111,7 @@ def _inherit_settings(snapshot, bundle, receipt):
                for item in re.split(r"[#!]", line, maxsplit=1)[0].split(";") if item.strip()]
     if len(tags) != len(entries) or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) for k in tags):
         raise ValueError("neb_parent_incar_ambiguous")
-    overrides = {k.upper(): v for k, v in bundle.get("incar_overrides", {}).items()}
+    overrides = normalize_incar_tags(bundle.get("incar_overrides", {}))
     merged = {**tags, **overrides}
     missing = sorted(set(INCAR_PROFILE_DEFAULTS["neb"]) - merged.keys())
     if missing:
@@ -132,7 +133,7 @@ def _inherit_settings(snapshot, bundle, receipt):
         name = assignment.partition("=")[0].strip().upper()
         if marker and ";" not in assignment and name in reasons and re.search(r"[一-鿿]", comment):
             reasons[name] = comment.strip()
-    reasons.update({k.upper(): v for k, v in bundle.get("parameter_reasons", {}).items()})
+    reasons.update(normalize_incar_tags(bundle.get("parameter_reasons", {}), reasons=True))
     return {**bundle, "incar_overrides": merged, "parameter_reasons": reasons, "kpoints": grid["mesh"],
             "kpoints_strategy": grid["centering"], "shift": grid["shift"], "expected_kpoints": grid}
 

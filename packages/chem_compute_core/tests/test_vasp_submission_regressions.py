@@ -325,14 +325,16 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
         "authorized_nodes": ["n1", "n2"],
     }
     prepared = call("prepare", prepare_args)
-    assert prepared["status"] == "planned", prepared.get("blockers")
+    assert prepared["status"] == "prepared", prepared.get("blockers")
+    assert prepared["can_submit"] and prepared["prepare_stages"]["submission_preflight"]["status"] == "planned"
     assert prepared["prepare_stages"]["resource_plan"]["selected_nodes"] == ["n1"]
     plan = prepared["preparation_plan"]
     repeated = call("prepare", {
         "project_root": request["project_root"], "task_id": request["task_id"],
         "engine": "vasp", "execute": True,
     })
-    assert repeated["status"] == "planned", repeated.get("blockers")
+    assert repeated["status"] == "prepared", repeated.get("blockers")
+    assert repeated["can_submit"] and not repeated["files_written"]
     assert repeated["preparation_plan"] == plan
     assert repeated["prepare_stages"]["remote_staging"]["reused_existing_inputs"] is True
     assert len(staged) == 1
@@ -367,7 +369,8 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
             "remote_workdir": request["remote_workdir"],
             "input_revision_reason": "Correct the POSCAR before submission",
         })
-        assert revised["status"] == "planned", revised.get("blockers")
+        assert revised["status"] == "prepared", revised.get("blockers")
+        assert revised["can_submit"] and revised["prepare_stages"]["readback_verified"]
         assert revised["task_card"]["input_revision"] == 2
         assert revised["task_card"]["next_action"] == "submit"
         plan = revised["preparation_plan"]
@@ -412,7 +415,8 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
         "authorized_nodes": ["n1", "n2"],
         "project_lease_path": lease["lease_path"],
     })
-    assert retry_prepared["status"] == "planned", retry_prepared.get("blockers")
+    assert retry_prepared["status"] == "prepared", retry_prepared.get("blockers")
+    assert retry_prepared["can_submit"] and retry_prepared["prepare_stages"]["readback_verified"]
     retry_plan = retry_prepared["preparation_plan"]
     assert retry_plan["authorized_nodes"] == ["n1", "n2"]
     assert retry_prepared["prepare_stages"]["resource_plan"]["selected_nodes"] == ["n2"]
