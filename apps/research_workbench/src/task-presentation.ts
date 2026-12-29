@@ -84,6 +84,30 @@ function agrees(a: number, b: number): boolean {
   return magnitude(a) && magnitude(b) && Math.abs(a - b) <= Math.max(a, b) * 1e-12;
 }
 
+function diffusionReading(obs: Record<string, any>): string {
+  const d = obs.msd_fit_diagnostics;
+  const value = obs.candidate_diffusion_cm2_s ?? d?.candidate_diffusion_cm2_s;
+  if (value == null) return "";
+  const missing = "扩散拟合证据未核实，请查原始曲线";
+  if (!magnitude(value) || (obs.msd_fit_status && obs.msd_fit_status !== "estimated")) return missing;
+  const label = "候选 D " + measurement(value) + " cm²/s";
+  if (!d) {
+    if (obs.analysis_kind === "msd" || obs.msd_fit_status) return missing;
+    return label + "（记录值，拟合区间与来源未核实）";
+  }
+  const window = d.actual_fit_window;
+  if (d.status !== "estimated" || d.slope_unit !== "nm^2/ps" || !magnitude(d.slope) ||
+      !agrees(d.candidate_diffusion_cm2_s, value) || !agrees(d.slope / 6 * .01, value) ||
+      !Number.isSafeInteger(d.fit_count) || !Number.isSafeInteger(d.sample_count) ||
+      d.fit_count < 3 || d.fit_count > d.sample_count || d.sample_count > 250000 ||
+      (d.r_squared != null && (!magnitude(d.r_squared) || d.r_squared > 1)) ||
+      !Array.isArray(window) || window.length !== 2 || !window.every(magnitude) || window[0] >= window[1] ||
+      typeof d.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(d.source_sha256)) return missing;
+  return label + " · 实际滞后 " + measurement(window[0]) + "–" + measurement(window[1]) +
+    " ps · 选中 " + d.fit_count + "/" + d.sample_count + " 点 · SHA-256 " +
+    d.source_sha256.slice(0,12) + " · 科学资格未评估";
+}
+
 export function resultValues(obs: Record<string, any>): string {
   const parts: string[] = [];
   if (Number.isFinite(obs.energy_ev)) parts.push("记录能量 " + obs.energy_ev + " eV");
@@ -115,8 +139,8 @@ export function resultValues(obs: Record<string, any>): string {
   if (Number.isFinite(obs.frequency_count)) parts.push("频率数 " + obs.frequency_count);
   if (Number.isFinite(obs.imaginary_frequency_count) && obs.frequency_count !== 0)
     parts.push("虚频数 " + obs.imaginary_frequency_count);
-  if (Number.isFinite(obs.candidate_diffusion_cm2_s))
-    parts.push("候选 D " + measurement(obs.candidate_diffusion_cm2_s) + " cm²/s");
+  const diffusion = diffusionReading(obs);
+  if (diffusion) parts.push(diffusion);
   return parts.join(" · ");
 }
 

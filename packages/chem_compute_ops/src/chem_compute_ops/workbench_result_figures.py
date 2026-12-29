@@ -2,6 +2,7 @@
 # ruff: noqa: RUF001 -- preserve existing Chinese figure text.
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -10,6 +11,7 @@ from typing import Any
 
 from chem_compute_ops.workbench_gaussian_geometry import GEOMETRY_LABELS, geometry_tables
 from chem_compute_ops.workbench_gaussian_spectroscopy import gaussian_ir_figures
+from chem_compute_ops.workbench_msd import finite_metric, msd_fit_figures, xvg_source_matches
 from chem_compute_ops.workbench_projection_models import (
     WorkbenchFigure,
     WorkbenchFigurePoint,
@@ -19,6 +21,7 @@ from chem_compute_ops.workbench_projection_models import (
 from chem_compute_ops.workbench_projection_text import _identifier, _safe_text, _stable_id
 from chem_compute_ops.workbench_result_values import (
     _action_label,
+    _diffusion_candidate,
     _molecular_energy_label,
     _portable_file_identity,
 )
@@ -52,8 +55,12 @@ def _numeric_figures(
     candidates = {
         "energy_ev": ("计算能量", "计算能量", "eV", "custom_xy"),
         "last_scf_energy_hartree": (energy_label, energy_label, "Hartree", "custom_xy"),
-        "diffusion_coefficient": ("扩散系数", "扩散系数", None, "custom_xy"),
     }
+    diffusion = _diffusion_candidate(analysis)
+    if diffusion:
+        candidates["diffusion_coefficient"] = (
+            "候选扩散系数", "候选扩散系数", diffusion[1], "custom_xy"
+        )
     if engine.lower() == "vasp":
         outcar_summary = analysis.get("outcar_summary")
         energy_summary = analysis.get("energy_summary")
@@ -65,6 +72,8 @@ def _numeric_figures(
     figures: list[WorkbenchFigure] = []
     for key, (title, y_label, unit, figure_type) in candidates.items():
         value = analysis.get(key)
+        if key == "diffusion_coefficient" and diffusion:
+            value = diffusion[0]
         if key == "energy_sigma0_ev":
             outcar_summary = analysis.get("outcar_summary")
             energy_summary = analysis.get("energy_summary")
@@ -124,10 +133,15 @@ def _numeric_figures(
                 ],
             )
         )
-        if result.get("intermediate_observation") is True:
+        if key == "diffusion_coefficient":
+            figures[-1].data_note = "候选扩散系数。拟合区间、线性扩散区与统计收敛需独立核查。"
+        elif result.get("intermediate_observation") is True:
             figures[-1].data_note = "计算运行中的临时能量观察, 不代表最终收敛或自由能结果"
-    figures.extend(_xvg_plot_figures(analysis, engine=engine, task_id=task_id))
-    figures.extend(_md_sampling_figures(analysis, engine=engine, task_id=task_id))
+    if not diffusion and ("diffusion_coefficient" in analysis or "diffusion_coefficient_candidate_cm2_s" in analysis):
+        slot = _stable_id(f"figure:{engine}:{task_id}:diffusion_coefficient")
+        figures.extend(_unavailable(f, "扩散系数数值或单位未核实。") for f in previous_figures
+                       if f.figure_id == slot)
+    figures.extend(_xvg_updates(result, engine, task_id, previous_figures))
     dos = _dos_plot_figures(analysis, engine=engine, task_id=task_id)
     mentions_dos = any(
         isinstance(table, Mapping) and "DOSCAR" in table
@@ -358,20 +372,18 @@ def _dos_plot_figures(
     ]
 
 
-def _xvg_plot_figures(
-    analysis: Mapping[str, Any], *, engine: str, task_id: str
-) -> list[WorkbenchFigure]:
-    plot = analysis.get("plot_data")
-    if not isinstance(plot, Mapping) or plot.get("schema_version") != "chem.compute.md.xvg-plot.v1":
-        return []
-    digest = plot.get("source_sha256")
-    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-        return []
-    source = WorkbenchReference(ref_id=f"sha256:{digest}", ref_type="artifact")
-    task_key = f"{_identifier(engine)}:{_identifier(task_id)}"
+def _unavailable(figure: WorkbenchFigure, reason: str) -> WorkbenchFigure:
+    return figure.model_copy(update={
+        "series": [], "source_ref": None, "data_status": "unavailable",
+        "point_update": "replace", "data_note": reason + "请核对原文件后重新解析。",
+    })
+
+
+def _xvg_slot(analysis: Mapping[str, Any], engine: str, task_id: str, *, legacy: bool = False) -> str:
+    plot = analysis.get("plot_data") or {}
     candidates = plot.get("series")
-    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
-        return []
+    if not isinstance(candidates, list):
+        candidates = []
     # Keep unlike observables and units separate, including older results without selection.
     identity = {
         "selection": analysis.get("selection"),
@@ -407,9 +419,104 @@ def _xvg_plot_figures(
         "y_axis_label": plot.get("y_axis_label"),
         "labels": [item.get("label") for item in candidates if isinstance(item, Mapping)],
     }
+    method = analysis.get("msd_parameters")
+    if (not legacy and analysis.get("analysis_kind") == "msd" and isinstance(method, Mapping)
+            and method.get("profile_id") == "gromacs.msd.atom-3d.v1"):
+        # Address one requested window even when a newer parse cannot fit.
+        # Status and tool versions are recorded evidence, not new windows.
+        identity.update(x_axis_label="时间间隔 (ps)", y_axis_label="MSD (nm²)",
+                        selection=method.get("analysis_selection"),
+                        msd_fit_method="md.msd.linear-fit-diagnostics.v1",
+                        labels=[method.get("analysis_selection")])
     if not identity["selection"]:
         identity["title"] = plot.get("title")
-    slot = f"{engine}:{task_id}:{analysis.get('analysis_kind')}:{json.dumps(identity, sort_keys=True, ensure_ascii=False)}"
+    return f"{engine}:{task_id}:{analysis.get('analysis_kind')}:{json.dumps(identity, sort_keys=True, ensure_ascii=False)}"
+
+
+def _xvg_updates(result: Mapping[str, Any], engine: str, task_id: str,
+                 previous: Sequence[WorkbenchFigure]) -> list[WorkbenchFigure]:
+    analysis = result["analysis_result"]
+    plot = analysis.get("plot_data")
+    has_plot = isinstance(plot, Mapping) and plot.get("schema_version") == "chem.compute.md.xvg-plot.v1"
+    if not has_plot and not (
+        plot is None and analysis.get("analysis_kind") == "msd"
+        and isinstance(analysis.get("msd_parameters"), Mapping)
+        and analysis.get("plot_error") in ("xvg_msd_unit_conflict", "xvg_msd_group_conflict",
+                                            "xvg_msd_single_group_required")
+    ):
+        return []
+    slot = _xvg_slot(analysis, engine, task_id)
+    fid = _stable_id(f"xvg-figure:{slot}")
+    task_key = f"{_identifier(engine)}:{_identifier(task_id)}"
+    previous = [f for f in previous if f.task_ids == [task_key] and ".history." not in f.figure_id]
+    if (analysis.get("analysis_kind") == "energy" and previous
+            and not isinstance(analysis.get("sampling_diagnostics"), Mapping)):
+        # A raw-only retry may omit the sampling receipt entirely. Reuse
+        # the matching slot only if this task previously displayed it.
+        prior_slot = _xvg_slot(
+            {**analysis, "sampling_diagnostics": {"profile_id": "gromacs.energy.sampling-diagnostics.v1"}},
+            engine, task_id,
+        )
+        prior_id = _stable_id(f"xvg-figure:{prior_slot}")
+        if any(f.figure_id == prior_id for f in previous):
+            slot, fid = prior_slot, prior_id
+    if analysis.get("analysis_kind") == "msd" and previous:
+        # Older IDs included the fit receipt. Preserve external figure
+        # references when upgrading; match subsequent partial reads by series.
+        legacy_slot = _xvg_slot(analysis, engine, task_id, legacy=True)
+        legacy_id = _stable_id(f"xvg-figure:{legacy_slot}")
+        raw_id = _stable_id(f"xvg-series:{slot}:0")
+        fid = next((f.figure_id for f in previous if f.figure_id == legacy_id or (
+            f.series and f.series[0].series_id == raw_id)), fid)
+    updated = []
+    inputs = result.get("analysis_input_identity")
+    matching_inputs = (not inputs or not analysis.get("analysis_input_identity") or
+                       _portable_file_identity(inputs) == _portable_file_identity(analysis["analysis_input_identity"]))
+    if has_plot and matching_inputs and xvg_source_matches(analysis, result.get("output_identity")):
+        updated = _xvg_plot_figures(analysis, engine=engine, task_id=task_id, slot=slot, fid=fid)
+        if updated:
+            updated.extend(_md_sampling_figures(analysis, engine=engine, task_id=task_id, original=updated[0]))
+    ids = {fid}
+    if analysis.get("analysis_kind") == "msd":
+        ids.update((fid + ":residual", fid + ":log-log"))
+    elif analysis.get("analysis_kind") == "energy" and any(
+        f.figure_type == "sampling_diagnostics" for f in previous
+    ):
+        ids.update(_stable_id(f"sampling:{fid}:{i}:{key}") for i in range(32) for key in ("mean", "sem"))
+    ids.difference_update(f.figure_id for f in updated)
+    reason = "本次拟合或统计证据未核实。" if updated else "XVG 文件来源、原子组、单位或数据未核实。"
+    for prior in previous:
+        if prior.figure_id in ids:
+            updated.append(_unavailable(prior, reason))
+    if not updated and analysis.get("analysis_kind") == "msd":
+        updated.append(WorkbenchFigure(
+            task_ids=[task_key], figure_id=fid, figure_type="md_timeseries",
+            title=f"{engine.upper()} · {task_id} · MSD", chart_type="line",
+            x_axis_label="时间间隔", y_axis_label="MSD", point_update="replace",
+            data_status="unavailable", data_note=reason + "请核对原文件后重新解析。",
+        ))
+    return updated
+
+
+def _xvg_unit(label: object) -> str | None:
+    # The standalone CSV has separate unit columns. Do not fill them from
+    # an observable name or an expected default.
+    if isinstance(label, str):
+        match = re.search(r"\((ps|ns|fs|nm|nm²|nm\^2|kJ/mol|kcal/mol|K)\)\s*$", label)
+        if match:
+            return match[1].replace("^2", "²")
+    return None
+
+
+def _xvg_plot_figures(
+    analysis: Mapping[str, Any], *, engine: str, task_id: str, slot: str, fid: str
+) -> list[WorkbenchFigure]:
+    plot = analysis["plot_data"]
+    source = WorkbenchReference(ref_id=f"sha256:{plot['source_sha256']}", ref_type="artifact")
+    task_key = f"{_identifier(engine)}:{_identifier(task_id)}"
+    candidates = plot.get("series")
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
+        return []
     series = []
     for index, candidate in enumerate(candidates):
         if not isinstance(candidate, Mapping):
@@ -422,10 +529,7 @@ def _xvg_plot_figures(
             if (
                 not isinstance(pair, list)
                 or len(pair) != 2
-                or any(
-                    isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-                    for v in pair
-                )
+                or not all(map(finite_metric, pair))
             ):
                 return []
             points.append(
@@ -464,18 +568,19 @@ def _xvg_plot_figures(
     title = _safe_text(plot.get("title"), fallback="分析曲线")
     if len(series) == 1 and series[0].label not in title:
         title += f" · {series[0].label}"
-    from chem_compute_ops.workbench_msd import msd_fit_figures
-
     return msd_fit_figures(
         analysis,
         WorkbenchFigure(
             task_ids=[task_key],
-            figure_id=_stable_id(f"xvg-figure:{slot}"),
+            figure_id=fid,
             figure_type="rdf" if analysis.get("analysis_kind") == "rdf" else "md_timeseries",
             chart_type="line",
             title=f"{engine.upper()} · {task_id} · {title}",
             x_axis_label=_safe_text(plot.get("x_axis_label"), fallback="X (单位未标注)"),
             y_axis_label=_safe_text(plot.get("y_axis_label"), fallback="Y (单位未标注)"),
+            x_axis_unit=_xvg_unit(plot.get("x_axis_label")),
+            y_axis_unit=_xvg_unit(plot.get("y_axis_label")),
+            parser_contract="chem.compute.md.xvg.v1" if analysis.get("parser_contract") == "chem.compute.md.xvg.v1" else None,
             series=series,
             source_ref=source,
             data_note=note,
@@ -484,7 +589,9 @@ def _xvg_plot_figures(
     )
 
 
-def _md_sampling_figures(analysis: Any, *, engine: str, task_id: str) -> list[WorkbenchFigure]:
+def _md_sampling_figures(
+    analysis: Any, *, engine: str, task_id: str, original: WorkbenchFigure
+) -> list[WorkbenchFigure]:
     if not isinstance(analysis, Mapping) or analysis.get("analysis_kind") != "energy":
         return []
     diagnostic = analysis.get("sampling_diagnostics")
@@ -492,46 +599,57 @@ def _md_sampling_figures(analysis: Any, *, engine: str, task_id: str) -> list[Wo
     if not isinstance(diagnostic, Mapping) or not isinstance(plot, Mapping):
         return []
     digest = diagnostic.get("source_sha256")
+    count, rows = diagnostic.get("sample_count"), diagnostic.get("series")
+    parser = analysis.get("parser_parameters")
+    if not isinstance(parser, Mapping):
+        return []
+    try:
+        checksum = hashlib.sha256(json.dumps(diagnostic, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    except (TypeError, ValueError):
+        return []
     if (
         diagnostic.get("schema_version") != "chem.compute.md.sampling-diagnostics.v1"
+        or diagnostic.get("profile_id") != "gromacs.energy.sampling-diagnostics.v1"
+        or diagnostic.get("qualification") != "not_evaluated"
+        or parser.get("sampling_diagnostics_sha256") != checksum
+        or type(count) is not int or count != plot.get("row_count")
+        or not isinstance(rows, list) or len(rows) != len(original.series)
+        or (not plot.get("warnings") and (
+            diagnostic.get("time_axis_label") != plot.get("x_axis_label")
+            or diagnostic.get("value_axis_label") != plot.get("y_axis_label")
+        ))
         or not isinstance(digest, str)
         or not re.fullmatch(r"[a-f0-9]{64}", digest)
         or plot.get("source_sha256") != digest
     ):
         return []
     # Share the curve's version slot, source and input-file explanation.
-    originals = _xvg_plot_figures(analysis, engine=engine, task_id=task_id)
-    if not originals:
-        return []
-    original = originals[0]
     figures: list[WorkbenchFigure] = []
-    for index, item in enumerate(diagnostic.get("series", [])[:32]):
+    for index, item in enumerate(rows):
         if not isinstance(item, Mapping) or item.get("status") != "estimated":
+            continue
+        if item.get("label") != plot["series"][index].get("label"):
             continue
         blocks = item.get("blocks")
         if not isinstance(blocks, list) or not 1 <= len(blocks) <= 32:
             continue
         error_points, mean_points = [], []
         slot = f"sampling:{original.figure_id}:{index}"
-        for block in blocks:
+        for power, block in enumerate(blocks):
             if not isinstance(block, Mapping):
                 break
             block_values: list[Any] = [block.get(k) for k in ("block_size", "mean", "sem")]
             size, mean, sem = block_values
             ci = block.get("conditional_ci95")
             if (
-                any(
-                    isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-                    for v in (size, mean, sem)
-                )
-                or size < 1
+                not all(map(finite_metric, (size, mean, sem)))
+                or type(size) is not int or size != 2**power or count // size < 4
+                or type(block.get("block_count")) is not int or block["block_count"] != count // size
+                or type(block.get("discarded_tail_count")) is not int or block["discarded_tail_count"] != count % size
                 or sem < 0
                 or not isinstance(ci, list)
                 or len(ci) != 2
-                or any(
-                    isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-                    for v in ci
-                )
+                or not all(map(finite_metric, ci))
                 or not ci[0] <= mean <= ci[1]
             ):
                 break
@@ -567,10 +685,12 @@ def _md_sampling_figures(analysis: Any, *, engine: str, task_id: str) -> list[Wo
                         chart_type="line",
                         title=f"{engine.upper()} · {task_id} · {label} · {title}",
                         x_axis_label="log₂(每块原始样本数)",
+                        y_axis_unit=original.y_axis_unit,
                         y_axis_label=_safe_text(
                             diagnostic.get("value_axis_label"), fallback="原始单位未标注"
                         ),
                         source_ref=original.source_ref,
+                        parser_contract=original.parser_contract,
                         point_update="replace",
                         data_note=f"全部原始 {diagnostic.get('sample_count')} 点; 未删除平衡段; 各分块不足整块的尾点不参与该级分块, 数量见各点提示。区间以平稳且块近似独立为条件, 未自动选择平台, 不证明收敛。方法 {diagnostic.get('profile_id')}; "
                         + (original.data_note or ""),

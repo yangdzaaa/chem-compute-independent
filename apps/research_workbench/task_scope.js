@@ -8,6 +8,19 @@ const WorkbenchTaskScope = (() => {
 
   function conflictingSnapshot(figure) {
     const ref = figure.source_ref?.ref_id;
+    if (["md_timeseries", "rdf", "sampling_diagnostics"].includes(figure.figure_type)
+        && figure.task_ids?.some(id => /^(md|gromacs):/.test(id))) {
+      if (figure.task_ids.length !== 1 || !/^sha256:[a-f0-9]{64}$/.test(ref || "")) return true;
+      if (Object.keys(figure.output_identity || {}).length) {
+        const sources = outputSources(figure).filter(file => /\.xvg$/i.test(file.name));
+        if (sources.length !== 1 || "sha256:" + sources[0].sha256 !== ref) return true;
+      }
+      const drift = item => (item.task_ids?.length &&
+        (item.task_ids.length !== 1 || item.task_ids[0] !== figure.task_ids[0])) ||
+        (figure.calculation_id && item.calculation_id && item.calculation_id !== figure.calculation_id);
+      return figure.series?.some(series => drift(series) || series.points?.some(point =>
+        drift(point) || point.source_ref?.ref_id !== ref));
+    }
     if (figure.task_ids?.length !== 1 || typeof figure.task_ids[0] !== "string" ||
         !figure.task_ids[0].startsWith("vasp:") || typeof ref !== "string" || !ref.startsWith("sha256:")) return false;
     if (Object.keys(figure.output_identity || {}).length && !outputSources(figure).some(file => "sha256:" + file.sha256 === ref)) return true;
@@ -58,6 +71,7 @@ const WorkbenchTaskScope = (() => {
     const energy_path = filterPoints(projection.energy_path, taskId);
     const energy_series = filterSeries(projection.energy_series, taskId);
     const figures = (projection.figures || []).flatMap(item => {
+      if (conflictingSnapshot(item)) return owners(item).includes(taskId) ? [item] : [];
       const series = filterSeries(item.series, taskId, owners(item));
       const diagnostic = !item.series?.length && item.data_note && owners(item).includes(taskId);
       return series.length || diagnostic ? [{ ...item, series }] : [];
@@ -75,7 +89,7 @@ const WorkbenchTaskScope = (() => {
     };
   }
 
-  function resultNote(task, mode = "current") {
+  function resultNote(task, mode = "current", figures = []) {
     const notes = [...(task.result_history || []), ...(task.stages || []).map(stage => stage.result_note)].filter(Boolean)
       .sort((a, b) => (b.recorded_at || "").localeCompare(a.recorded_at || ""));
     const legacy = !Object.hasOwn(task, "current_calculation_id");
@@ -86,7 +100,14 @@ const WorkbenchTaskScope = (() => {
       ? Boolean(note.calculation_id && note.calculation_id !== task.current_calculation_id)
       : Boolean(legacy && task.current_run_id && note.source_id !== task.current_run_id);
     const note = notes.find(mode === "history" ? historical : matches) || (mode === "history" ? null : notes[0]) || null;
-    return { note, bound: Boolean(note && matches(note)), historical: Boolean(note && historical(note)) };
+    const invalid = note && figures.some(f => f.figure_type === "md_timeseries" &&
+      f.task_ids?.includes(task.task_id) && f.data_status === "unavailable" &&
+      !/:(residual|log-log)(\.history\.|$)/.test(f.figure_id) &&
+      (f.analysis_id ? f.analysis_id === note.source_id :
+        !note.source_id?.startsWith("analysis.") && (f.calculation_id || null) === (note.calculation_id || null)));
+    const visible = invalid ? {...note, state:"needs_review", summary:"图源未核实",
+      findings:["本次 XVG 记录未核实。请核对原文件和分析版本后重新读取。"]} : note;
+    return { note:visible, bound: Boolean(note && matches(note)), historical: Boolean(note && historical(note)) };
   }
 
   function currentness(item, projection, inherited = {}, tasksById) {
@@ -165,7 +186,16 @@ const WorkbenchTaskScope = (() => {
       const versions = [...new Set(series.flatMap(item => item.points.filter(point => point.y != null).map(point => point.result_version)))];
       return series.length ? [{ ...figure, series, version_note: versions.map(versionLabel).join("；") || versionLabel(currentness(figure, projection)) }] : [];
     });
-    return { ...projection, energy_path, energy_series, figures, raw_results: rows(projection.raw_results, true), structures: rows(projection.structures) };
+    const raw_results = rows(projection.raw_results, true).map(item => {
+      if (item.type !== "diffusion_coefficient" || item.value == null) return item;
+      const [number, unit, extra] = String(item.value).trim().replace("^2","²").split(/\s+/);
+      if (!Number.isFinite(Number(number)) || Number(number) < 0 || extra ||
+          !/^(cm²\/s|m²\/s|nm²\/ps|nm²\/ns|Å²\/ps|Å²\/fs)$/.test(unit)) {
+        return { ...item, label: `${item.label} · 数值或单位未核实`, value:null, status:"pending" };
+      }
+      return String(item.label).includes("候选") ? item : {...item, label:`${item.label} · 候选值`};
+    });
+    return { ...projection, energy_path, energy_series, figures, raw_results, structures: rows(projection.structures) };
   }
 
   function resultRows(projection) {

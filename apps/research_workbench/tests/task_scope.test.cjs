@@ -2,6 +2,49 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const scope = require("../task_scope.js");
 
+test("an invalidated XVG hides only its own candidate findings on reopen", () => {
+  const note = {source_id:"analysis.a",calculation_id:"run",findings:["候选 D = 999"]};
+  const task = {task_id:"md:A",current_calculation_id:"run",stages:[{result_note:note}]};
+  const f = {task_ids:["md:A"],analysis_id:"analysis.a",figure_type:"md_timeseries",
+    figure_id:"raw",data_status:"unavailable",series:[]};
+  const read = patch => scope.resultNote(task,"current",[{...f,...patch}]).note;
+  assert.doesNotMatch(read({}).findings.join(""),/999/);
+  assert.match(read({}).findings.join(""),/未核实/);
+  for (const patch of [{task_ids:["md:B"]},{analysis_id:"analysis.b"},{figure_id:"raw:residual"}])
+    assert.equal(read(patch),note);
+});
+
+test("unitless legacy diffusion never becomes a usable point on reopen", () => {
+  const legacy = {type:"diffusion_coefficient",value:"1.23e-05",label:"A · 扩散系数"};
+  const rows = scope.selectResultVersion({raw_results:[legacy, {...legacy,value:"0 cm²/s"}]}).raw_results;
+  assert.equal(rows[0].status,"pending");
+  assert.equal(rows[0].value,null);
+  assert.match(rows[0].label,/单位未核实/);
+  assert.equal(rows[1].value,"0 cm²/s");
+  assert.match(rows[1].label,/候选/);
+});
+
+test("XVG cannot move between task, point, output and run bindings on reopen", () => {
+  const ref = {ref_id:"sha256:" + "a".repeat(64)};
+  const item = {figure_id:"msd", figure_type:"md_timeseries", task_ids:["md:a"], calculation_id:"run",
+    output_identity:{"msd.xvg":{sha256:"a".repeat(64)}}, source_ref:ref,
+    series:[{series_id:"raw",points:[{point_id:"lag",y:0,source_ref:ref}]}]};
+  const read = (f, task) => scope.selectResultVersion(scope.selectProjection({figures:[f]}, task)).figures;
+  assert.equal(read(item, "md:a")[0].series[0].points[0].y, 0);
+  for (const damage of [
+    f => f.series[0].points[0].source_ref = {ref_id:"sha256:" + "b".repeat(64)},
+    f => f.series[0].points[0].task_ids = ["md:b"],
+    f => f.series[0].calculation_id = "other",
+    f => f.output_identity = {"msd.xvg":{sha256:"b".repeat(64)}, "md.tpr":{sha256:"a".repeat(64)}},
+    f => delete f.source_ref,
+  ]) {
+    const f = structuredClone(item);
+    damage(f);
+    for (const task of [null,"md:a","md:b"])
+      assert.equal(read(f, task).flatMap(x => x.series).length, 0);
+  }
+});
+
 test("repeated figure IDs count once and contradictions cannot win by arrival order", () => {
   const data = {figure_id:"f", task_ids:["vasp:x"], series:[{points:[{point_id:"1", y:3}]}]};
   const conflict = {...data, analysis_id:"other"};
