@@ -8,6 +8,8 @@ from itertools import combinations
 
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_ml.candidate_eligibility import reference_exclusion
+from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.mlip_model_selection import EVIDENCE_BOUNDARY
 
 
@@ -103,7 +105,15 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         if "calibration" in arguments:
             from chem_compute_ml.split_calibration import calibrate
 
-            audits["calibration"] = calibrate(arguments["calibration"])
+            plan = arguments["calibration"]
+            for item in plan["rows"]:
+                for field in (
+                    "parent_id", "rotation_group", "material_id", "sample_id", "settings_hash",
+                    "model_ref", "element", "species", "facet", "domain_ref",
+                ):
+                    if item.get(field) is not None and missing_group_label(item[field]):
+                        raise ValueError("calibration_placeholder:" + field)
+            audits["calibration"] = calibrate(plan)
     except (KeyError, ValueError, TypeError, OverflowError, AttributeError) as exc:
         return {"status": "blocked", "blockers": [str(exc)[:500]], "can_promote_to_success": False}
     limited = (
@@ -427,14 +437,14 @@ def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev):
         species = ref.get("species_label") or ref.get("adsorbate")
         parent = ref.get("parent_id")
         if not all(
-            isinstance(v, str) and v.strip().lower() not in ("", "unknown", "?", "n/a")
+            isinstance(v, str) and not missing_group_label(v)
             for v in (metal, species, parent)
         ):
             missing.append(key)
             continue
         groups.setdefault((metal, species), {}).setdefault(parent, []).append(key)
         facet = ref.get("facet")
-        if not isinstance(facet, str) or facet.strip().lower() in ("", "unknown", "?", "n/a"):
+        if not isinstance(facet, str) or missing_group_label(facet):
             missing_facet.append(key)
         else:
             facet_groups.setdefault((metal, facet, species), {}).setdefault(parent, []).append(key)
@@ -503,7 +513,7 @@ def _paired_parent_errors(refs, model_force_errors):
             ref = refs[key]
             fields = (ref.get("metal"), ref.get("facet"), ref.get("adsorbate") or ref.get("species_label"))
             parent = ref.get("parent_id")
-            if not all(isinstance(v, str) and v.strip() for v in (*fields, parent)):
+            if not all(isinstance(v, str) and not missing_group_label(v) for v in (*fields, parent)):
                 continue
             grouped.setdefault(fields, {}).setdefault(parent, []).append(second[key] - first[key])
         for (metal, facet, species), parents in sorted(grouped.items()):
@@ -539,8 +549,9 @@ def _check_reference(comparison, candidates, rows, tolerance):
         if (
             ref.get("converged") is not True
             or ref.get("status") not in ("ok", "executed")
+            or reference_exclusion(ref)
             or not isinstance(settings, str)
-            or not settings.strip()
+            or missing_group_label(settings)
             or ref.get("settings_hash") != settings
             or type(energy) not in (float, int)
             or not math.isfinite(energy)

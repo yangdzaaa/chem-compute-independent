@@ -6,12 +6,18 @@ from typing import Annotated, Any, Literal
 
 from chem_compute_core.candidate_eligibility import candidate_exclusion
 from chem_compute_core.durable_state import durable_state_payload_sha256
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from chem_compute_ml.candidate_eligibility import (
+    candidate_parent,
+    protect_siblings,
+    verified_identifier,
+)
 from chem_compute_ml.target_units import validate_prediction_pool
 
 Ref = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:[^\n\r]*\S)?$")]
 Units = Annotated[StrictInt, Field(ge=0)]
+Identifier = Annotated[Ref, AfterValidator(verified_identifier)]
 
 
 class _Model(BaseModel):
@@ -19,7 +25,7 @@ class _Model(BaseModel):
 
 
 class _CandidateCost(_Model):
-    parent_ref: Ref
+    parent_ref: Identifier
     cost: StrictInt = Field(gt=0)
 
 
@@ -28,14 +34,14 @@ class _Baseline(_Model):
     metric: Ref
     direction: Literal["minimize", "maximize"]
     value: float
-    evidence_ref: Ref
+    evidence_ref: Identifier
 
 
 class _Stability(_Model):
     """Ordered leading candidates on prior rounds and a separate verification."""
     previous_top: tuple[tuple[Ref, ...], ...] = Field(min_length=2)
     independent_top: tuple[Ref, ...] = Field(min_length=1)
-    evidence_ref: Ref
+    evidence_ref: Identifier
 
     @model_validator(mode="after")
     def validate_windows(self) -> _Stability:
@@ -97,14 +103,14 @@ class _Objective(_Model):
 
 class RoundBudget(_Model):
     """All charges use the same explicit integer unit. This is a plan, not a reservation."""
-    unit: Ref
+    unit: Identifier
     total: Units
     spent: Units
     reserved: Units
     max_new_parents: Units
     candidates: dict[Ref, _CandidateCost] = Field(min_length=1)
-    known_parent_refs: tuple[Ref, ...] = ()
-    held_out_parent_refs: tuple[Ref, ...] = ()
+    known_parent_refs: tuple[Identifier, ...] = ()
+    held_out_parent_refs: tuple[Identifier, ...] = ()
     exclude_candidates: tuple[Ref, ...] = ()
     baseline: _Baseline | None = None
     stability: _Stability | None = None
@@ -127,9 +133,10 @@ def select_round(
     budget: RoundBudget, ranked: list[dict[str, Any]], top_k: int, metrics: dict[str, float],
     *, target_column: str, metric_directions: dict[str, str], uncertainty_field: str,
     eligibility_exclusions: dict[str, str] | None = None,
+    held_parents: dict[str, str] | None = None,
     model_unit: str | None = None,
 ) -> tuple[list[dict[str, Any]], RoundDecision]:
-    """Greedy in the requested acquisition order, skipping unavailable or unaffordable rows."""
+    """Select in acquisition order and report additional family vetoes to the bridge."""
     refs = {item["candidate_ref"] for item in ranked}
     costs = budget.candidates
     withheld = dict(eligibility_exclusions or {})
@@ -153,17 +160,26 @@ def select_round(
     eligible = []
     for row in ranked:
         ref = row["candidate_ref"]
-        if cause := withheld.get(ref) or candidate_exclusion(row):
+        declared = candidate_parent(row)
+        if cause := candidate_exclusion(row):
             withheld[ref] = cause
+        elif declared == "":
+            withheld[ref] = "unverified"
+        elif declared and declared != costs[ref].parent_ref:
+            raise ValueError("round budget parent_ref disagrees with candidate identity")
+    if "held_out" in withheld.values():
+        families = {ref: item.parent_ref for ref, item in costs.items()}
+        for ref, parent in (held_parents or {}).items():
+            if families.setdefault(ref, parent) != parent:
+                raise ValueError("round budget parent_ref disagrees with held-out candidate")
+        protect_siblings(families, withheld)
+        if eligibility_exclusions is not None:
+            eligibility_exclusions.update(withheld)
+    for row in ranked:
+        ref = row["candidate_ref"]
+        if ref in withheld:
             continue
         parent = costs[ref].parent_ref
-        # Imported pools keep their declared identities under identity_refs.
-        # A budget must not rename a protected family to make it eligible.
-        identities = row.get("identity_refs")
-        if row.get("parent_ref", parent) != parent or (
-            isinstance(identities, dict) and identities.get("parent_ref", parent) != parent
-        ):
-            raise ValueError("round budget parent_ref disagrees with candidate identity")
         if parent in held_out:
             skipped["held_out"] = skipped.get("held_out", 0) + 1
         elif ref in excluded:

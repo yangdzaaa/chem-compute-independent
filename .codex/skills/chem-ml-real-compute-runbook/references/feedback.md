@@ -10,6 +10,10 @@
 
 ## 选择补算候选
 
+先对照候选池、预测和预算中的母体标识。`parent_id` 和 `parent_ref` 表示同一母体，也可出现在 `identity_refs` 中。声明必须彼此一致，并与 `round_budget.candidates` 中该行的 `parent_ref` 对应。旧分数未声明母体时沿用成本表。保留标识大小写，`Na` 可指钠。`?`、`unknown`、`NaN`、`null`、`none`、`n/a` 和 `<NA>` 都不能标识母体、目标单位、成本单位或停选证据。先在源数据中还原身份，再生成预测和成本清单，不能按候选编号猜测独立性。
+
+用 `holdout=true` 或 `held_out=true` 保留整个母体，包括同母体的旋转体。失败只影响该次候选。即使某行同时失败和留出，也要保护同母体。转交 `source_status`、`source_verified`、`source_valid`、`source_eligible`、`source_blockers` 和原有收敛信息。若给出 `scf_status`，必须为 `converged`，`electronic_converged`、`scf_converged`、`source_converged` 必须为真。不得用高分覆盖失败标记。恢复时以原 `snapshot` 和 `snapshot_sha256` 调用 `ml_train_validate_ranking`。身份或标签修正后重新冻结输入并生成建议。
+
 转交评分时保留原始资格。可在 `benchmark_payload.candidate_scores[]` 单行或整批 `benchmark_payload` 上声明限制。任一 `eligible`、`verified`、`valid`、`converged` 为 false，或 `blockers` 数组非空，都会先排除相应候选。若给出 `status`，仅接受 ok、ready、eligible、verified、valid、converged、pass、passed 或 success，忽略大小写。互相矛盾时限制优先，未知状态或格式不明按未核实处理。旧输入缺少这些字段时仍可排序，入选仅代表补算建议，不证明模型已校准或 DFT 已收敛。
 
 用 `ml_train_import_candidate_predictions` 导入时，候选池 CSV 和预测 JSON 逐行核对，任一来源可排除。CSV 布尔列填 true 或 false，无阻断填 `[]`，空白值不表示通过。原始预测仍须完整且可追溯。保留 `receipt.candidate_scores` 全表，把 `receipt` 传给 `request.candidate_predictions`，原样使用返回的 `benchmark_payload`。其中的分数已剔除已知标签匹配项及资格排除项。费用表覆盖剩余候选，也可同时列全资格排除项。池中有 `parent_ref` 列时即使不列为身份列也核对母体，同一留出母体的候选均不得入选。
@@ -122,7 +126,8 @@
 }
 ```
 
-- 成本按同一种整数单位输入，先扣除已消耗和已预留量。每个候选单独计费，同一新母体只占一个新增名额。填写已有母体 `known_parent_refs`、留出母体 `held_out_parent_refs`、已排队或失败待核对候选 `exclude_candidates`。候选行或导入身份列声明了 `parent_ref` 时，预算中的母体必须与之相同。
+- 成本按同一种整数单位输入，先扣除已消耗和已预留量。每个候选单独计费，同一新母体只占一个新增名额。填写已有母体 `known_parent_refs`、留出母体 `held_out_parent_refs`、已排队或失败待核对候选 `exclude_candidates`。每轮最多两个新母体时设 `max_new_parents=2`。核对 `new_parent_refs`、`planned_cost` 和 `stop_reason`。
+- 在下例中单独给 b 添加 `"identity_refs":{"parent_id":"b","holdout":"true"}`。母体 b 的两个候选均不应入选，只选 a，计划成本 2。改为仅给 b 添加 `"source_status":"failed"` 后，同母体 c 仍可入选，计划成本 3。
 - 例中 b、c、a 距目标 1.2 eV 分别为 0.8、1.2、2.2 eV。选 b 和 c 共 7 核分钟，二者同属母体 b。母体名额已用完，a 不入选。只产生建议，不锁定预算或提交。
 - 单独给 b 增加 `"eligible": false`、`"status": "failed"` 或 `"blockers": ["failed"]`，只选 c，计划成本为 3。查看 `snapshot.bridge.eligibility_exclusions` 的逐项原因和 `round_decision.skipped` 的分类计数。排除项不占成本或母体名额。全部不合格时本例停止，成本为 0。修复原始输入后重新导入和排序，不能沿用已失效的回执。
 - 可选 `baseline` 含同口径的 `metric`、`value`、`direction`（`minimize` 或 `maximize`）及 `evidence_ref`。评估指标未优于基线，或至少两轮有序前列与当前及独立复核完全一致时，读取 `snapshot.bridge.round_decision.stop_reason`，停止派发。成本、基线和独立复核由调用方提供，需自行核实证据可比性。没有复核时省略 `stability`。

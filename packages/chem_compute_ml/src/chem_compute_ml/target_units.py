@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
+from chem_compute_ml.grouped_regression import missing_group_label
+
 
 def target_unit(unit: object, expected: str | None = None) -> str:
     """Preserve the declared scale. Only the two dimensionless names are equivalent."""
     if (
         not isinstance(unit, str) or not unit or unit != unit.strip()
-        or not unit.isprintable() or unit.casefold() in {"unknown", "?", "n/a", "none"}
+        or not unit.isprintable() or missing_group_label(unit)
     ):
         raise ValueError("target unit must be explicit, nonempty and trimmed")
     if expected is not None and unit != expected and {unit, expected} != {"1", "dimensionless"}:

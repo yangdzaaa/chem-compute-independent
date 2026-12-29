@@ -219,7 +219,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         }
     }
     # Stage one read of the input window for the whole exact-weight panel.
-    source_snapshot = {"lock": Lock()}
+    source_snapshot = {"lock": Lock(), "explicit_top_k": arguments.get("top_k")}
 
     def score(ref, allowance=None):
         request = {**options, "weight_ref": ref, "_source_snapshot": source_snapshot}
@@ -499,6 +499,10 @@ def _local_inference(
         frames = [frames[0].copy() for _ in positions]
         for atoms, pos in zip(frames, positions, strict=True):
             atoms.positions[:] = pos
+    # Check the actual window (or expanded scan) before loading any weight.
+    # Omitted top_k retains the historical up-to-five recommendation.
+    if snapshot is not None and (snapshot.get("explicit_top_k") or 0) > len(frames):
+        raise ValueError("top_k_exceeds_selected_frame_count")
     symbols, pbc = cast(Any, frames[0].get_chemical_symbols)(), frames[0].pbc.tolist()
     candidate_groups = arguments.get("candidate_groups")
 

@@ -6,11 +6,25 @@ import hashlib
 import io
 import json
 from collections import Counter
+from collections.abc import Iterator, Mapping
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StringConstraints
+from chem_compute_core.candidate_eligibility import candidate_exclusion
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+)
+
+from chem_compute_ml.candidate_eligibility import verified_identifier
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+GroupName = Annotated[Name, AfterValidator(verified_identifier)]
 SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Vector = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 Matrix = tuple[Vector, Vector, Vector]
@@ -67,18 +81,18 @@ class MlpGeometry(MlpInput):
 
 class MlpLabelSource(MlpInput):
     evidence_kind: Literal["synthetic", "replay", "native"]
-    source_ref: Name
+    source_ref: GroupName
     source_sha256: SHA256
     source_frame_index: Annotated[int, Field(strict=True, ge=0)]
-    source_version: Name
-    method_ref: Name
-    energy_reference: Name
+    source_version: GroupName
+    method_ref: GroupName
+    energy_reference: GroupName
     energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
     electronic_converged: Literal[True]
     electronic_state: MlpElectronicState | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    origin_trajectory_ref: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    origin_trajectory_ref: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_force_source: Name | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -88,6 +102,13 @@ class MlpLabelSource(MlpInput):
         max_length=128,
         exclude_if=lambda value: value is None,
     )
+
+    @field_validator("electronic_converged", mode="before")
+    @classmethod
+    def require_converged(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("electronic_converged must be true")
+        return True
 
 
 class MlpElectronicState(MlpInput):
@@ -110,10 +131,10 @@ class MlpElectronicState(MlpInput):
 
 class MlpLabeledFrame(MlpInput):
     frame_id: Name
-    parent_id: Name
-    trajectory_id: Name
-    metal_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
-    rotation_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    parent_id: GroupName
+    trajectory_id: GroupName
+    metal_group: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
+    rotation_group: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
     structure_class: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     split: Literal["train", "validation", "test"]
     geometry: MlpGeometry
@@ -138,12 +159,12 @@ class MlpLabeledFrame(MlpInput):
 
 class FrameBinding(MlpInput):
     frame_id: Name
-    parent_id: Name
-    trajectory_id: Name
+    parent_id: GroupName
+    trajectory_id: GroupName
     split: Literal["train", "validation", "test"]
     source: MlpLabelSource
-    metal_group: Name | None = None
-    rotation_group: Name | None = None
+    metal_group: GroupName | None = None
+    rotation_group: GroupName | None = None
     structure_class: Name | None = None
     sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = 1.0
 
@@ -315,10 +336,26 @@ def _ase_label_properties(line):
     return info
 
 
+def check_label_binding(info: Mapping[str, object], binding: Mapping[str, object]) -> None:
+    """Do not turn a failed calculation or a held-out rotation into training data."""
+    if reason := candidate_exclusion(info, allow_holdout=binding["split"] != "train"):
+        raise MlpError("label_ineligible", reason)
+    for key in ("parent_id", "parent_ref", "trajectory_id", "rotation_group", "metal_group", "split"):
+        field = "parent_id" if key == "parent_ref" else key
+        if key in info and str(info[key]) != binding.get(field):
+            raise MlpError("label_binding_mismatch", key)
+
+
 def _check_extxyz_provenance(info, binding):
+    check_label_binding(info, binding.model_dump())
+    if info.get("label_status", "labeled") not in ("labeled", "ok", "converged"):
+        raise MlpError("extxyz_label_provenance_mismatch", "label_status")
     source = binding.source
     expected = {
         "aimd_frame_id": binding.frame_id,
+        "method_ref": source.method_ref,
+        "source_version": source.source_version,
+        "energy_reference": source.energy_reference,
         "dft_source_kind": "native_output" if source.evidence_kind == "native" else source.evidence_kind,
         "energy_kind": source.energy_kind,
     }
@@ -545,7 +582,7 @@ def label_lineage(source):
     )
 
 
-def frame_groups(frame):
+def frame_groups(frame: MlpLabeledFrame) -> Iterator[tuple[str, str]]:
     yield "parent", frame.parent_id
     yield "trajectory", frame.trajectory_id
     yield "source", frame.source.source_sha256

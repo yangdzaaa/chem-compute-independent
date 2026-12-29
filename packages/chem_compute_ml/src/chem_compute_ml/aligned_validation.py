@@ -5,7 +5,9 @@ import json
 from collections import defaultdict
 from math import isfinite
 
+from chem_compute_ml.candidate_eligibility import reference_exclusion
 from chem_compute_ml.dft_validation import compare_frame, reference_energy_convention, screening
+from chem_compute_ml.grouped_regression import missing_group_label
 
 
 def digest(value):
@@ -146,7 +148,7 @@ def plan_branches(plan):
         pid = origin["pair_id"]
         if "rotation_group" in item:
             rotation = item["rotation_group"]
-            if not isinstance(rotation, str) or not rotation.strip():
+            if not isinstance(rotation, str) or missing_group_label(rotation):
                 raise ValueError("invalid_rotation_group")
             origin["rotation_group"] = rotation
         if "source_sha256" in item:
@@ -155,7 +157,7 @@ def plan_branches(plan):
             if not re.fullmatch("[0-9a-f]{64}", item["source_sha256"]):
                 raise ValueError("invalid_origin_source")
             origin["source_sha256"] = item["source_sha256"]
-        if pid in ids or not all(origin.values()):
+        if pid in ids or not all(origin.values()) or missing_group_label(origin["parent_id"]):
             raise ValueError("invalid_or_duplicate_origin")
         ids.add(pid)
         initial = item["initial"]
@@ -542,7 +544,10 @@ def _electronic_checks(ml, dft):
 
 
 def _state(ml, dft):
-    if dft.get("converged") is not True or not dft.get("settings_hash"):
+    if (
+        dft.get("converged") is not True or missing_group_label(dft.get("settings_hash"))
+        or reference_exclusion(dft)
+    ):
         raise ValueError("unconfirmed_dft_settings_or_convergence")
     if (
         ml.get("status", "ok") not in ("ok", "executed")
@@ -824,7 +829,7 @@ def _qualification(rows, reports, excluded):
                 "known_validity": int(label != "unknown"),
                 "prospective": int(aligned and not issues),
             })
-            if aligned and isinstance(identity, str) and identity.strip():
+            if aligned and isinstance(identity, str) and not missing_group_label(identity):
                 stratum_parents[stratum].add(identity)
         species = set()
         for frame in refs + models:
@@ -835,7 +840,7 @@ def _qualification(rows, reports, excluded):
             elements[symbol]["candidates"] += 1
             elements[symbol]["comparable"] += aligned
             parent = items[0][0].get("parent_id")
-            if aligned and isinstance(parent, str) and parent.strip():
+            if aligned and isinstance(parent, str) and not missing_group_label(parent):
                 parents[symbol].add(parent)
     return dict(
         candidates=len(pool),
@@ -876,7 +881,7 @@ def summarize(aligned, rows, compact):
         if (
             r["status"] == "aligned"
             and r["comparison_group"] not in aligned["excluded_groups"]
-            and row.get("parent_id")
+            and not missing_group_label(row.get("parent_id"))
         ):
             strata[(row.get("metal"), row.get("adsorbate"), r["weight_ref"])].add(row["parent_id"])
         for label, part in r.get("groups", {}).items():
