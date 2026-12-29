@@ -36,6 +36,11 @@ from chem_compute_vasp.force_metrics import (
     poscar_mask_text,
 )
 from chem_compute_vasp.input_validation import int_or_none
+from chem_compute_vasp.terminal_energy import (
+    oszicar_conflicts,
+    read_terminal_oszicar,
+    terminal_energy_review,
+)
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
@@ -795,7 +800,8 @@ def _electronic_collector(
                 cycles = ElectronicCycleTracker()
                 modes.clear()
                 sigma = None
-            if "TOTEN" in line or ("Iteration" in line and cycles.ITERATION.search(line)):
+            if ("TOTEN" in line or "FREE ENERGIE OF THE ION-ELECTRON SYSTEM" in line
+                    or ("Iteration" in line and cycles.ITERATION.search(line))):
                 sigma = None
             cycles.consume_line(line)
             if "sigma->0" not in line and "f" not in line:
@@ -930,12 +936,10 @@ def static_output_alignment(outcar: JsonDict, oszicar: JsonDict) -> list[str]:
     if oszicar.get("ionic_step_count", 0) > 1 or (rows and rows[-1]["step"] != 1):
         issues.append("static_oszicar_step_count_mismatch")
     # OSZICAR prints fewer significant digits than OUTCAR.
-    toten = outcar.get("total_energy_ev")
     free = oszicar.get("last_free_energy")
     if oszicar.get("ionic_step_count") and free is None:
         issues.append("oszicar_last_free_energy_invalid")
-    if toten is not None and free is not None and not math.isclose(toten, free, abs_tol=5e-5, rel_tol=5e-8):
-        issues.append("oszicar_outcar_energy_mismatch")
+    issues.extend(oszicar_conflicts(outcar, rows[-1] if rows else {"free_energy": free}))
     if oszicar.get("ionic_step_count") and oszicar.get("pending_electronic_steps"):
         issues.append("oszicar_newer_electronic_cycle_pending")
     last = oszicar.get("last_electronic_step")
@@ -946,31 +950,16 @@ def static_output_alignment(outcar: JsonDict, oszicar: JsonDict) -> list[str]:
     return issues
 
 
-def _collected_static_scf(path: Path, values: dict[str, str], electronic: JsonDict, blockers: list[str]) -> JsonDict:
-    from chem_compute_vasp.live_log import OszicarSteps
-
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("scientific_input_missing_or_symlink:OSZICAR")
-    history = OszicarSteps(live=True)
-
-    def consume(block: str) -> None:
-        if not block.endswith("\n"):
-            blockers.append("oszicar_trailing_record_incomplete")
-        history.consume(block.splitlines())
-
-    identity = scan_text_log(path, consume)
-    data = history.result()
+def _collected_static_scf(data: JsonDict, values: dict[str, str], blockers: list[str]) -> None:
     last = data["last_electronic_step"]
-    electronic["oszicar_sha256"] = identity["source_sha256"]
-    if not identity["source_unchanged"] or history.segment != 1 or not data["ionic_steps"] or not last:
+    if data["blockers"] or not last:
         blockers.append("static_oszicar_cycle_unverified")
     else:
         ediff = _finite_outcar_energy_number(values.get("EDIFF", "").upper().replace("D", "E"))
-        if last["iteration"] != history.last_completed_cycle_electronic_steps:
+        if last["iteration"] != data["last_cycle_iterations"]:
             blockers.append("static_oszicar_electronic_step_mismatch")
         if ediff and ediff > 0 and max(abs(last["delta_energy_ev"]), abs(last["delta_eigenvalue_ev"])) >= ediff:
             blockers.append("static_oszicar_ediff_not_satisfied")
-    return data
 
 
 def _check_static_execution(
@@ -1060,6 +1049,16 @@ def _check_parent_transfer(
     if hashes[str(child)] != identity["planned_sha256"]:
         blockers.append("child_poscar_sha256_mismatch")
     return blockers
+
+
+def recovered_force_endpoint(summary: JsonDict, ediffg: float | None) -> bool:
+    """Earlier failed electronic steps cannot qualify an energy-difference stop."""
+    health = summary.get("trajectory_health") or {}
+    return bool(
+        ediffg is not None and ediffg < 0 and (summary.get("electronic_cycles") or {}).get("last_cycle_converged")
+        and health.get("endpoint_scf_converged") is True and health.get("latest_frame_confirmed")
+        and any(segment["nonconverged_steps"] for segment in health.get("segments", []))
+    )
 
 
 def assess_directory(
@@ -1181,8 +1180,6 @@ def assess_directory(
         summary[f"{stage}_kpoints"] = summary.pop("trajectory_health")["kpoints"]
     if (health.get("kpoints") or {}).get("status") == "mismatch":
         blockers.append("outcar_kpoints_mismatch")
-    if stage == "relax" and any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
-        blockers.append("unconverged_electronic_steps_in_relaxation")
     if method:
         if stage != method["stage"]:
             blockers.append("scientific_method_stage_mismatch")
@@ -1222,15 +1219,24 @@ def assess_directory(
                 warnings.append("optional_vasprun_xml_incomplete")
             else:
                 blockers.append("vasprun_xml_incomplete_or_changed")
-        elif stage == "static" and parsed_xml["free_energy_ev"] is not None:
-            # Compare the same thermodynamic quantity with the relaxation
-            # cross-check tolerance. The extrapolated sigma-zero value may differ.
-            toten = summary["free_energy_ev"]
-            if toten is None or not math.isclose(toten, parsed_xml["free_energy_ev"], abs_tol=1e-5, rel_tol=0):
-                blockers.append("static_final_vasprun_energy_mismatch")
+        elif stage == "static" and parsed_xml["free_energy_ev"] is not None and summary["free_energy_ev"] is None:
+            blockers.append("static_final_vasprun_energy_mismatch")
     elif require_xml:
         blockers.append("vasprun_xml_required")
     complete_xml = parsed_xml if xml["status"] == "complete" else None
+    # A local project source identifies the full run directory. For split
+    # collections only inspect a log explicitly included by the caller.
+    oszicar = {}
+    log_path = directory / "OSZICAR"
+    if verify_oszicar or (input_directory == directory and (log_path.exists() or log_path.is_symlink())):
+        oszicar = read_terminal_oszicar(log_path)
+        electronic["oszicar_sha256"] = oszicar["source_sha256"]
+        if verify_oszicar and stage == "static":
+            _collected_static_scf(oszicar, values, blockers)
+    energy_review = terminal_energy_review(
+        summary, complete_xml, oszicar, stage, summary.get("last_ionic_iteration") or electronic["cycles"],
+    )
+    blockers.extend(energy_review["blockers"])
     method_check = check_executed_method(
         values, log, summary["ionic_settings"], complete_xml, duplicate_keys=duplicate_keys,
     )
@@ -1247,7 +1253,6 @@ def assess_directory(
     if method_check["unverified"]:
         warnings.append("settings_not_verified:" + ",".join(method_check["unverified"]))
     if stage == "static":
-        oszicar = _collected_static_scf(directory / "OSZICAR", values, electronic, blockers) if verify_oszicar else {}
         blockers.extend(static_output_alignment(summary, oszicar))
         blockers.extend(_check_static_execution(
             final, geometry, summary, complete_xml,
@@ -1267,6 +1272,7 @@ def assess_directory(
         blockers.append("scientific_output_changed_during_assessment")
     if not summary["completed"] or summary["error_markers"]:
         blockers.append("normal_termination_missing_or_error")
+    recovered = False
     if not electronic["last_cycle_converged"]:
         blockers.append("final_electronic_cycle_not_converged")
     if stage in {"static", "frequency"} and (
@@ -1299,6 +1305,11 @@ def assess_directory(
             source = "INCAR.EDIFFG"
         ediffg = _finite_outcar_energy_number((effective or "").upper().replace("D", "E"))
         threshold, source = _relaxation_threshold(spec, ediffg, source)
+        if any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
+            # Negative EDIFFG tests the terminal forces. An energy-difference
+            # stop, in contrast, also depends on a preceding electronic solve.
+            recovered = recovered_force_endpoint(summary, ediffg)
+            (warnings if recovered else blockers).append("unconverged_electronic_steps_in_relaxation")
         thresholds = {"force_threshold_ev_per_ang": threshold, "force_threshold_source": source}
         if summary["complete_force_blocks"] > electronic["cycles"]:
             blockers.append("final_force_electronic_cycle_unverified")
@@ -1351,8 +1362,6 @@ def assess_directory(
                 if xml_energy is None:
                     xml["status"] = "missing_final_energy"
                     (blockers if require_xml else warnings).append("relaxation_final_vasprun_energy_missing")
-                elif energy is not None and not math.isclose(xml_energy, energy, abs_tol=1e-5, rel_tol=0):
-                    blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
         initial = summary.pop("initial_geometry")
@@ -1444,7 +1453,7 @@ def assess_directory(
                     and math.isfinite(electronic["energy_sigma0_ev"]))
     frame_matches = bool(frame_matches and stable and "bonds" in geometry)
     electronic_converged = bool(
-        electronic["last_cycle_converged"] and electronic["all_cycles_converged"]
+        electronic["last_cycle_converged"] and (electronic["all_cycles_converged"] or recovered)
         and "unconverged_electronic_steps_in_relaxation" not in blockers
     )
     eligible = bool(
@@ -1456,6 +1465,7 @@ def assess_directory(
         "blockers": sorted(set(blockers)),
         "warnings": warnings,
         "result_readable": readable,
+        "terminal_energy_review": energy_review,
         "original_species_status": endpoint["original_species_status"],
         "retain_original_label": endpoint["retain_original_label"],
         "endpoint_identity": endpoint,

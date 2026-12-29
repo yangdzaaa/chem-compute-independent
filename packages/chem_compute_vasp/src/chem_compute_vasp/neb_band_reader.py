@@ -11,11 +11,26 @@ _FORCE = re.compile(r"^[ \t]*POSITION\s+TOTAL-FORCE\b", re.M)
 _ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)")
 
 
-def _number(value: str) -> float:
+def _number(value: "str | float", *, oszicar: "float | None" = None) -> float:
+    """Check that a number is finite and agrees with any paired OSZICAR record."""
     result = float(value)
     if not math.isfinite(result):
         raise ValueError("nonfinite_neb_value")
+    if oszicar is not None:
+        # Half a unit at eight significant digits, plus OUTCAR's eight decimal
+        # places. Never loosen the tolerance based on an edited token.
+        quantum = 10.0 ** (math.floor(math.log10(abs(result))) - 7) if result else 0.0
+        if not math.isclose(result, oszicar, rel_tol=0, abs_tol=0.5 * quantum + 5.1e-9):
+            raise ValueError("oszicar_energy_mismatch")
     return result
+
+
+def oszicar_matches(reference: float, printed: float) -> bool:
+    try:
+        _number(reference, oszicar=printed)
+    except ValueError:
+        return False
+    return True
 
 
 def ionic_footer(line: str) -> "tuple[int, float | None, float | None] | None":
@@ -25,21 +40,25 @@ def ionic_footer(line: str) -> "tuple[int, float | None, float | None] | None":
         return None
     step = int(start[1])
     values = re.match(r"\s*("+_NUMBER+r")\s+E0\s*=\s*("+_NUMBER+r")(?=\s|$)", line[start.end():])
-    if step > 0 and values:
+    if step > 0 and values and not re.search(r"\b(?:E0|F)\s*=", line[start.end()+values.end():]):
         energy, e0 = float(values[1]), float(values[2])
         if math.isfinite(energy) and math.isfinite(e0):
             return step, energy, e0
     return step, None, None
 
 
-def frame_energy(text: str) -> "float | None":
-    """Require a single total in eV after the force table, never an SCF subtotal."""
+def frame_energy(text: str) -> "tuple[float | None, bool, float | None]":
+    """Return F, presence of a sigma-zero record, and E0 for the same force table."""
+    free = sigma = None
     totals = re.findall(r"(?im)^[ \t]*(?:free[ \t]+energy[ \t]+)?TOTEN\b([^\r\n]*)", text)
     if len(totals) == 1:
         value = re.fullmatch(r"\s*=\s*("+_NUMBER+r")\s+eV\s*", totals[0])
         if value and math.isfinite(float(value[1])):
-            return float(value[1])
-    return None
+            free = float(value[1])
+    records = re.findall(r"energy\(sigma->0\)[ \t]*=[ \t]*([^\r\n]*)", text)
+    if len(records) == 1 and re.fullmatch(_NUMBER, records[0].strip()) and math.isfinite(float(records[0])):
+        sigma = float(records[0])
+    return free, bool(records), sigma
 
 
 def optimizer_summary(text: str) -> "tuple[int, float] | None":
@@ -113,12 +132,15 @@ def _frames(text, history, moments=None):
         if summary is None:
             continue
         end, value = summary
-        total = frame_energy(block[:end])
-        if total is None:
+        total, has_sigma, sigma = frame_energy(block[:end])
+        if total is None or (has_sigma and sigma is None):
             continue
-        # Compare to the precision actually printed by OSZICAR.
-        target = history[step]["energy_ev"]
-        if abs(total - target) > max(6e-6, abs(target)*6e-8):
+        # The snapshot reader ships _number and frame_energy with this loop.
+        try:
+            _number(total, oszicar=history[step]["energy_ev"])
+            if sigma is not None:
+                _number(sigma, oszicar=history[step]["energy_sigma0_ev"])
+        except ValueError:
             continue
         if "optimizer_max_ev_per_ang" in history[step]:
             history[step]["optimizer_max_ev_per_ang"] = None
@@ -138,18 +160,26 @@ def ionic_history(osz, history_steps):
     for line in osz.splitlines(keepends=True):
         item = ionic_footer(line)
         if item:
-            step, energy, _ = item
+            step, energy, sigma0 = item
             if energy is None or not line.endswith("\n"):
                 history.clear()
                 continue
             mag = re.search(r"\bmag=\s*("+_NUMBER+r")\s*$", line)
             if history and step != max(history)+1:
                 history.clear()
-            history[step] = dict(step=step, energy_ev=energy,
+            history[step] = dict(step=step, energy_ev=energy, energy_sigma0_ev=sigma0,
                                  magnetization_mu_b=_number(mag[1]) if mag else None)
             if len(history) > history_steps:
                 del history[min(history)]
     return history
+
+
+def image_count(value: object) -> int:
+    """Bound the number of intermediate images supported by the indexed reader."""
+    token = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,2}", token) or not 1 <= int(token) <= 32:
+        raise ValueError("neb_images_invalid")
+    return int(token)
 
 
 def declared_image_count(incar: str) -> "int | None":
@@ -158,10 +188,9 @@ def declared_image_count(incar: str) -> "int | None":
     counts = re.findall(r"^[ \t]*IMAGES[ \t]*=([^\n]*)", entries, re.I | re.M)
     if not counts:
         return None
-    value = counts[0].strip()
-    if len(counts) != 1 or not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 32:
+    if len(counts) != 1:
         raise ValueError("neb_images_invalid")
-    return int(value)
+    return image_count(counts[0])
 
 
 def image_role(image_id: str, final_index: "int | None") -> str:

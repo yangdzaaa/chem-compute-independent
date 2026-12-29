@@ -6,10 +6,20 @@ import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
-from chem_compute_vasp.calculation_analysis import check_executed_method, incar_values
+from chem_compute_vasp.calculation_analysis import (
+    check_executed_method,
+    incar_values,
+    recovered_force_endpoint,
+)
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.execution_settings import OutcarSettings
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
+from chem_compute_vasp.terminal_energy import (
+    oszicar_conflicts,
+    oszicar_matches,
+    outcar_footer_conflicts,
+    xml_conflicts,
+)
 from chem_compute_vasp.text_output import (
     ionic_stop_check,
     parse_poscar_summary_text,
@@ -189,7 +199,8 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     frame = xml["last_complete_ionic_frame"]
     if xml["status"] != "ok" or frame is None:
         return {"status": "incomplete", "issues": ["xml_final_frame_unverified"]}
-    issues, digests = [], {"vasprun.xml": xml["source_sha256"]}
+    issues = [f"vasprun_final_{error}" for error in xml.get("energy_value_errors", [])]
+    digests = {"vasprun.xml": xml["source_sha256"]}
     settings = xml["executed_ionic_settings"]
     ediffg = settings.get("EDIFFG")
     static = settings.get("IBRION") == -1 or (
@@ -243,8 +254,9 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         total = step.get("energies_ev", {}).get("free_energy_ev")
         if total is None or frame["free_energy_ev"] is None:
             issues.append("xml_outcar_final_toten_missing")
-        elif not math.isclose(total, frame["free_energy_ev"], abs_tol=2e-5, rel_tol=0.0):
-            issues.append("xml_outcar_final_toten_mismatch")
+        if step.get("ionic_iteration") == frame["step"]:
+            for conflict in xml_conflicts(step.get("energies_ev", {}), frame, "xml_outcar_final"):
+                issues.append(conflict.replace("_energy_mismatch", "_toten_mismatch"))
         printed_forces = np.asarray(step.get("forces_ev_per_angstrom") or [])
         xml_forces = np.asarray(frame["forces_ev_per_angstrom"])
         if not printed_forces.size or not xml_forces.size or not step.get("force_table_is_final"):
@@ -282,15 +294,21 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
             issues.append("xml_oszicar_ionic_step_mismatch")
         elif rows[-1]["free_energy"] is None or frame["free_energy_ev"] is None:
             issues.append("xml_oszicar_final_toten_missing")
-        elif not math.isclose(rows[-1]["free_energy"], frame["free_energy_ev"], abs_tol=5e-5, rel_tol=5e-8):
-            issues.append("xml_oszicar_final_toten_mismatch")
+        else:
+            if not oszicar_matches(frame["free_energy_ev"], rows[-1]["free_energy"]):
+                issues.append("xml_oszicar_final_toten_mismatch")
+            if frame.get("energy_sigma0_ev") is not None:
+                if rows[-1]["e0"] is None:
+                    issues.append("xml_oszicar_final_sigma0_missing")
+                elif not oszicar_matches(frame["energy_sigma0_ev"], rows[-1]["e0"]):
+                    issues.append("xml_oszicar_final_sigma0_mismatch")
         if not static and settings.get("IBRION") != 0 and ediffg is not None and ediffg > 0:
             adjacent = xml["recent_ionic_free_energies_ev"]
             previous = rows[-2] if len(rows) >= 2 else {}
             if (len(adjacent) != 2 or any(energy is None for energy in adjacent)
                     or previous.get("step") != frame["step"] - 1 or previous.get("free_energy") is None):
                 issues.append("adjacent_xml_oszicar_energy_unverified")
-            elif not math.isclose(previous["free_energy"], adjacent[0], abs_tol=5e-5, rel_tol=5e-8):
+            elif not oszicar_matches(adjacent[0], previous["free_energy"]):
                 issues.append("xml_oszicar_previous_toten_mismatch")
             else:
                 outcar_delta = (source.get("ionic_stop") or {}).get("absolute_energy_change_ev")
@@ -700,13 +718,20 @@ def classify_vasp_convergence(
             "mode": "incomplete_log",
             "reason": "OUTCAR was sampled; full evidence is required for qualification.",
         }
-    issues = []
+    issues = outcar_footer_conflicts(outcar_summary) if completed else []
     if outcar_summary.get("run_header_count", 0) > 1:
         issues.append("outcar_multiple_run_headers")
     if completed and is_static and not is_frequency:
         from chem_compute_vasp.calculation_analysis import static_output_alignment
 
         issues.extend(static_output_alignment(outcar_summary, oszicar_summary))
+    elif completed and (rows := oszicar_summary.get("ionic_steps")):
+        if oszicar_summary.get("pending_electronic_steps"):
+            issues.append("oszicar_newer_electronic_cycle_pending")
+        if (step := outcar_summary.get("last_ionic_iteration")) and rows[-1]["step"] != step:
+            issues.append("oszicar_outcar_step_mismatch")
+        else:
+            issues.extend(oszicar_conflicts(outcar_summary, rows[-1]))
     if issues:
         return {
             "status": "unknown",
@@ -714,8 +739,9 @@ def classify_vasp_convergence(
             "evidence": {"blockers": issues, "outcar_completed": completed},
             "reason": ", ".join(issues),
         }
-    if ionic_marker and not is_static and completed and not outcar_summary.get("nelm_reached"):
-        ediffg = float_or_none(incar.get("EDIFFG", "").upper().replace("D", "E"))
+    ediffg = float_or_none(incar.get("EDIFFG", "").upper().replace("D", "E"))
+    recovered = not is_frequency and recovered_force_endpoint(outcar_summary, ediffg)
+    if ionic_marker and not is_static and completed and (not outcar_summary.get("nelm_reached") or recovered):
         if not is_frequency and ediffg is not None:
             check = ionic_stop_check(ediffg, outcar_summary.get("ionic_stop", {}), outcar_summary)
             cycles = outcar_summary.get("electronic_cycles") or {}

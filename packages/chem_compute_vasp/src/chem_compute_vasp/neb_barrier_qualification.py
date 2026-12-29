@@ -450,6 +450,7 @@ def qualify_vasp_neb_barrier(
         for index in range(len(observation_ids))
     )
     observation_roles = tuple(image.role for image in observation.images)
+    aligned = observation_roles == expected_roles and len(observation_ids) >= 3
 
     if observation.operation is not VaspNebObservationOperation.CHECK:
         _append(blockers, "observation_not_check_operation")
@@ -472,6 +473,7 @@ def qualify_vasp_neb_barrier(
     ):
         if image_ids != observation_ids:
             _append(blockers, f"{label}_image_order_mismatch")
+            aligned = False
 
     if input_evidence.method_profile != profile.method_profile:
         _append(blockers, "input_method_profile_mismatch")
@@ -530,6 +532,7 @@ def qualify_vasp_neb_barrier(
 
     observed_energies: list[float] = []
     observed_internal_forces: list[float] = []
+    internal_steps: set[int] = set()
     # pymatgen Outcar.read_neb reads energy(sigma->0). Older observations
     # carried only F and must still agree with the supplied analysis.
     use_sigma0 = analysis.backend_id == "pymatgen.analysis.transition_state.NEBAnalysis" and any(
@@ -549,7 +552,15 @@ def qualify_vasp_neb_barrier(
             _append(blockers, f"image:{image.image_id}:runtime_fatal_status_unknown")
         for parser_blocker in image.parser_blockers:
             _append(blockers, f"image:{image.image_id}:parser:{parser_blocker}")
+            if parser_blocker.startswith("oszicar_") or parser_blocker == "latest_cycle_energy_missing":
+                aligned = False
         if image.role == "internal":
+            step = image.ionic_step
+            if step is None or step < 1 or (isinstance(step, float) and not step.is_integer()):
+                _append(blockers, f"image:{image.image_id}:invalid_internal_ionic_step")
+                aligned = False
+            else:
+                internal_steps.add(int(step))
             if profile.require_internal_required_accuracy and image.required_accuracy != "reached":
                 _append(blockers, f"image:{image.image_id}:required_accuracy_not_reached")
             if image.max_force_ev_per_ang is None or not isfinite(image.max_force_ev_per_ang):
@@ -557,17 +568,21 @@ def qualify_vasp_neb_barrier(
             else:
                 observed_internal_forces.append(abs(image.max_force_ev_per_ang))
 
+    if len(internal_steps) > 1:
+        _append(blockers, "internal_ionic_step_mismatch")
+        aligned = False
     energy_tuple = (
         tuple(observed_energies) if len(observed_energies) == len(observation.images) else ()
     )
     if energy_tuple and analysis.energies_ev != energy_tuple:
         _append(blockers, "analysis_energy_observation_mismatch")
 
-    internal_indices = tuple(range(1, max(len(observation_ids) - 1, 1)))
-    tangent_forces = tuple(
-        abs(analysis.tangent_forces_ev_per_ang[index]) for index in internal_indices
+    # Index evidence by the backend's own order only after the ordered
+    # image IDs and the common internal step have been checked.
+    aligned = aligned and analysis.observation_sha256 == observation_sha256 and (
+        analysis.source_snapshot_id == observation.source_snapshot_id and analysis.energies_ev == energy_tuple
     )
-    maximum_tangent_force = max(tangent_forces, default=None)
+    maximum_tangent_force = max(map(abs, analysis.tangent_forces_ev_per_ang[1:-1]), default=None) if aligned else None
     maximum_observed_force = max(observed_internal_forces, default=None)
     if (
         maximum_tangent_force is not None
@@ -586,7 +601,7 @@ def qualify_vasp_neb_barrier(
     reverse_barrier: float | None = None
     reaction_energy: float | None = None
     maximum_energy_jump: float | None = None
-    if energy_tuple:
+    if energy_tuple and aligned:
         relative_energies = tuple(value - energy_tuple[0] for value in energy_tuple)
         transition_index = max(range(len(energy_tuple)), key=energy_tuple.__getitem__)
         transition_image_id = observation_ids[transition_index]
@@ -654,7 +669,7 @@ def qualify_vasp_neb_barrier(
         energy_convention="sigma_to_zero" if use_sigma0 else "toten",
         relative_energies_ev=relative_energies,
         reaction_coordinates_angstrom=(
-            analysis.reaction_coordinates_angstrom if energy_tuple else ()
+            analysis.reaction_coordinates_angstrom if aligned else ()
         ),
         transition_image_id=transition_image_id,
         forward_barrier_ev=forward_barrier,

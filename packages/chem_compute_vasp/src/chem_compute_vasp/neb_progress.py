@@ -11,6 +11,7 @@ from chem_compute_vasp.neb_band_reader import (
     frame_energy,
     ionic_footer,
     optimizer_summary,
+    oszicar_matches,
 )
 from chem_compute_vasp.text_output import collect_outcar_error_markers
 from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
@@ -43,20 +44,29 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     out = current_neb_run(out)
     section = out.rsplit("TOTAL-FORCE", 1)
     force = None
+    mismatch = None
     if len(section) == 2 and completed and not damaged:
         frame = re.split(r"\bIteration\s+\d+\s*\(", section[-1], maxsplit=1)[0]
         summary = optimizer_summary(frame)
         steps = re.findall(r"\bIteration\s+(\d+)\s*\(", section[0])
-        energy = frame_energy(frame)
-        if (summary and (not steps or int(steps[-1]) == completed)
-                and ("TOTEN" not in frame or (
-                    energy is not None and trends.get("energy_ev") is not None
-                    and math.isclose(energy, trends["energy_ev"], abs_tol=6e-6, rel_tol=6e-8)
-                ))):
-            force = summary[1]
+        energy, has_sigma, sigma = frame_energy(frame)
+        if not steps or int(steps[-1]) == completed:
+            if "TOTEN" in frame and (
+                energy is None or not footer or footer[1] is None or not oszicar_matches(energy, footer[1])
+            ):
+                mismatch = "oszicar_outcar_energy_mismatch"
+            elif has_sigma and (
+                sigma is None or not footer or footer[2] is None or not oszicar_matches(sigma, footer[2])
+            ):
+                mismatch = "oszicar_outcar_sigma0_mismatch"
+            elif summary:
+                force = summary[1]
     errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
     if damaged:
         errors.append("oszicar_last_ionic_step_invalid")
+    if mismatch:
+        errors.append(mismatch)
+        trends.pop("energy_ev", None)
     perpendicular = re.findall(r"NEB:\s+forces: par spring, perp REAL, dneb\s+\S+\s+([-+0-9.Ee]+)", out)
     try:
         projected = float(perpendicular[-1])

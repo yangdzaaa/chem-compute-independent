@@ -103,7 +103,14 @@ def compare_spin_seeds(
     """Compare fixed-geometry collinear spin starts. Keep all solutions and failures."""
     from pymatgen.io.vasp.inputs import Incar
 
-    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
+    from chem_compute_vasp.calculation_analysis import (
+        _check_relaxation_geometry,
+        check_executed_method,
+        incar_values,
+    )
+    from chem_compute_vasp.execution_settings import OutcarSettings
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.terminal_energy import local_comparison_records
     from chem_compute_vasp.text_output import stream_outcar_summary
 
     if not math.isfinite(tolerance_ev) or tolerance_ev < 0 or len(set(workdirs)) != len(workdirs):
@@ -120,7 +127,13 @@ def compare_spin_seeds(
         rows.append(entry)
         fingerprints.append({})
         try:
-            settings = Incar.from_file(directory / "INCAR")
+            poscar = (directory / "POSCAR").read_text()
+            raw = (directory / "INCAR").read_text()
+            duplicates: set[str] = set()
+            declared = incar_values(raw, conflicts=duplicates)
+            if issue := magmom_blocker(declared, len(poscar_mask_text(poscar))):
+                raise ValueError(issue)
+            settings = Incar.from_str(raw)
             entry["seed_mu_b"] = settings.pop("MAGMOM", None)
             settings.pop("SYSTEM", None)
             fingerprints[-1] = dict(settings)
@@ -142,9 +155,10 @@ def compare_spin_seeds(
                 or not entry["seed_mu_b"]
             ):
                 raise ValueError("explicit_collinear_static_seed_required")
-            poscar = (directory / "POSCAR").read_text()
+            log = OutcarSettings()
             summary = stream_outcar_summary(
                 directory / "OUTCAR",
+                observe=log.consume,
                 capture_relaxation_step=True,
                 health_options={"adsorbate_indices_1based": list(indices)},
             )
@@ -156,6 +170,8 @@ def compare_spin_seeds(
                 or not summary["source_unchanged"]
                 or summary["error_markers"]
                 or not health["endpoint_scf_converged"]
+                or not health["latest_frame_confirmed"]
+                or summary["run_header_count"] > 1
                 or health["complete_steps"] != 1
             ):
                 raise ValueError("completed_static_scf_required")
@@ -166,6 +182,12 @@ def compare_spin_seeds(
                 sites_mu_b=frame.get("adsorbate_site_moments_mu_b"),
                 energy_sigma0_ev=summary.get("energy_sigma0_ev"),
             )
+            review, xml = local_comparison_records(directory, summary)
+            entry["terminal_energy_review"] = review
+            method = check_executed_method(declared, log, summary["ionic_settings"], xml, duplicate_keys=duplicates)
+            entry["method_check"] = method
+            if review["blockers"] or method["conflicts"]:
+                raise ValueError("inconsistent_static_output_evidence")
             step = summary["final_ionic_step"]
             if len(entry["seed_mu_b"]) != summary["force_row_count"] or _check_relaxation_geometry(
                 step, poscar, poscar, allow_cell_change=False

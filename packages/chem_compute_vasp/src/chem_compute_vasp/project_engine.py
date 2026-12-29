@@ -29,7 +29,9 @@ from chem_compute_vasp.input_validation import (
     render_vasp_slurm_script,
     valid_stack_limit,
 )
+from chem_compute_vasp.live_log import OszicarSteps
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
+from chem_compute_vasp.terminal_energy import terminal_energy_review
 from chem_compute_vasp.text_output import ionic_stop_check, stream_outcar_summary
 
 _BASE_OUTPUTS = ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.out", "vasp.err", "DOSCAR", "EIGENVAL")
@@ -262,15 +264,17 @@ def _setting_text(value: object) -> str:
     return str(value)
 
 
-def _method_conflicts(summary: dict[str, Any]) -> list[str]:
+def _execution_conflicts(summary: dict[str, Any]) -> list[str]:
     conflicts = summary.get("method_check", {}).get("conflicts", ())
-    return sorted({"effective_setting_mismatch:" + item["tag"] for item in conflicts})
+    issues = set(summary.get("terminal_energy_review", {}).get("blockers", []))
+    issues.update("effective_setting_mismatch:" + item["tag"] for item in conflicts)
+    return sorted(issues)
 
 
 def _native_method_observation(workdir: Path, family: str, prepared: dict[str, Any], summary: dict[str, Any],
                                contents: dict[str, bytes], *, scientific_spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Report evidence for a single run without assigning series or scientific qualification."""
-    blockers = _method_conflicts(summary)
+    blockers = _execution_conflicts(summary)
     result: dict[str, Any] = {
         "task_family": family, "blockers": blockers, "qualification_ceiling": "not_qualified",
     }
@@ -420,7 +424,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
     )
 
     parent = prepared["parent_geometry"]
-    blockers = _method_conflicts(summary)
+    blockers = _execution_conflicts(summary)
     step = dict(summary.get("final_ionic_step") or {})
     if not contents.get("OUTCAR") or not contents.get("POSCAR") or not step.get("force_table_is_final"):
         blockers.append("static_parent_final_force_geometry_unavailable")
@@ -745,7 +749,24 @@ class VaspProjectEngine(NativeProjectEngine):
 
             tags = {key: _setting_text(value) for key, value in prepared["incar_tags"].items()}
             summary["method_check"] = check_executed_method(tags, log, summary["ionic_settings"], xml.snapshot())
-            analysis["scientific_warnings"].extend(_method_conflicts(summary))
+        terminal_families = _RELAXATION_FAMILIES | {"static", "frequency", "ts_frequency", "dos", "band"}
+        if contents.get("OUTCAR") and family in terminal_families:
+            # Only compare retained bytes. A local sibling may belong to another run.
+            parsed_xml = payload["parsed_result"]["data"]["vasprun_summary"]
+            companion = parsed_xml if contents.get("vasprun.xml") and parsed_xml.get("xml_valid") else None
+            history = OszicarSteps(live=True)
+            if raw := contents.get("OSZICAR"):
+                with TextIOWrapper(BytesIO(raw), errors="replace") as lines:
+                    history.consume(lines)
+            stage = "relax" if family in _RELAXATION_FAMILIES else "static"
+            if family in _FREQUENCY_FAMILIES:
+                stage = "frequency"
+            step_index = summary.get("last_ionic_iteration") or summary["electronic_cycles"]["cycles"]
+            energy = terminal_energy_review(summary, companion, history.result(), stage, step_index)
+            if raw and (not raw.endswith(b"\n") or history.pending or history.segment != 1 or not history.steps):
+                energy["blockers"].append("oszicar_final_cycle_unverified")
+            summary["terminal_energy_review"] = energy
+        analysis["scientific_warnings"].extend(_execution_conflicts(summary))
         if analysis.get("scalar_scope") == "finite_difference_series":
             analysis["scientific_warnings"].append("vasp_finite_difference_no_endpoint")
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:

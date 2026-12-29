@@ -25,6 +25,7 @@ from chem_compute_vasp.input_validation import normalize_task_family as normaliz
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
 from chem_compute_vasp.neb_profile import parse_neb_dat as parse_neb_dat
 from chem_compute_vasp.neb_profile import sampled_neb_profile
+from chem_compute_vasp.terminal_energy import local_comparison_records, oszicar_conflicts
 from chem_compute_vasp.text_output import read_bounded
 from chem_mcp_shared import JsonDict
 
@@ -51,6 +52,7 @@ def parse_neb_result(workdir: Path) -> JsonDict:
     images = []
     broken_images = []
     image_break_reasons: dict[str, list[str]] = {}
+    internal_steps = {}
     for image_dir in image_dirs:
         poscar_path = image_dir / "POSCAR"
         atom_count = parse_poscar_atom_count(poscar_path) if poscar_path.exists() else None
@@ -76,6 +78,28 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             reasons.append("missing_outcar")
         if not oszicar or oszicar.get("last_free_energy") is None:
             reasons.append("missing_energy")
+        elif rows := oszicar.get("ionic_steps"):
+            row = rows[-1]
+            if image_dir not in (image_dirs[0], image_dirs[-1]):
+                internal_steps[image_dir.name] = row["step"]
+            if oszicar.get("pending_electronic_steps"):
+                reasons.append("oszicar_newer_electronic_cycle_pending")
+            if (step := force_metrics.get("last_ionic_iteration")) and step != row["step"]:
+                reasons.append("oszicar_outcar_step_mismatch")
+            else:
+                reasons.extend(oszicar_conflicts(force_metrics, row))
+        xml = image_dir / "vasprun.xml"
+        if outcar_summary and (xml.is_symlink() or xml.exists()):
+            try:
+                review, _ = local_comparison_records(
+                    image_dir, force_metrics, stage="neb", expected_step=force_metrics.get("last_ionic_iteration") or 0,
+                    oszicar={},
+                )
+            except (OSError, ValueError) as exc:
+                reasons.append(str(exc))
+            else:
+                outcar_summary["xml_energy_review"] = review
+                reasons.extend(review["blockers"])
         if rejected:
             max_force = rejected["max_force_ev_per_ang"]
             reasons.append("force_table_atom_count_mismatch")
@@ -103,6 +127,8 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             }
         )
     parser_blockers = profile["parser_blockers"]
+    if len(set(internal_steps.values())) > 1:
+        parser_blockers.append("neb_internal_ionic_step_mismatch")
     if broken_images:
         parser_blockers.append("neb_image_outputs_incomplete")
     return {
@@ -113,6 +139,7 @@ def parse_neb_result(workdir: Path) -> JsonDict:
         **profile,
         "broken_images": broken_images,
         "image_break_reasons": image_break_reasons,
+        "internal_ionic_steps": internal_steps,
     }
 
 

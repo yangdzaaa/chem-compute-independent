@@ -14,6 +14,7 @@ from chem_compute_core.log_stream import scan_text_log
 from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
 from chem_compute_vasp.force_metrics import poscar_mask_text
 from chem_compute_vasp.modeling.specialized import replay_observation
+from chem_compute_vasp.terminal_energy import local_comparison_records
 from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
 
 
@@ -95,7 +96,7 @@ def image_review_cache(reuse: bool) -> tuple[Path, str] | None:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         return None
-    return None if folder.is_symlink() else (folder, "neb-image-review.v5")
+    return None if folder.is_symlink() else (folder, "neb-image-review.v6")
 
 
 def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str, Any]:
@@ -104,7 +105,7 @@ def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str
     try:
         def snapshot():
             result = {}
-            for name in (*required, "CONTCAR"):
+            for name in (*required, "CONTCAR", "OSZICAR", "vasprun.xml"):
                 try:
                     observed = (directory / name).lstat()
                 except FileNotFoundError:
@@ -178,6 +179,10 @@ def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
         blockers.append(summary["force_mask_warning"])
     if not step.get("ionic_accuracy_reached") or not summary["ionic_stop"]["final_accuracy"]:
         blockers.append("ionic_accuracy_unverified")
+    energy, _ = local_comparison_records(
+        directory, summary, stage="neb", expected_step=step.get("ionic_iteration") or 0,
+    )
+    blockers.extend(energy["blockers"])
     verified_contcar = None
     if not has_contcar:
         blockers.append("missing_or_invalid:CONTCAR")
@@ -191,6 +196,7 @@ def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
     return {
         "status": "needs_attention" if blockers else "ok", "blockers": blockers,
         "outcar_sha256": source["source_sha256"], "final_ionic_step": step.get("ionic_iteration"),
+        "oszicar_sha256": energy["oszicar_sha256"], "terminal_energy_review": energy,
         "final_toten_ev": summary["total_energy_ev"] if cycle_start < last_toten else None,
         "max_force_ev_per_ang": summary["max_force_ev_per_ang"] if step.get("force_table_is_final") else None,
         "active_max_force_ev_per_ang": summary["active_max_force_ev_per_ang"]
