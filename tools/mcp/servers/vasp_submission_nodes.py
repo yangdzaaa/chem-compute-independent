@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 from datetime import UTC, datetime
+from heapq import nsmallest
 from pathlib import Path
 
 from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, idle_cpu_upper_bound
@@ -25,7 +26,7 @@ from chem_mcp_shared import (
     run_remote_process,
 )
 
-from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
+from servers.slurm_node_memory import MEMORY_EXCEEDED, NodeMemory, node_memory_request
 
 
 def vasp_cost_queue_strategy(arguments: JsonDict) -> JsonDict:
@@ -251,6 +252,57 @@ def vasp_canonical_directory_check(arguments: JsonDict) -> JsonDict:
     }
 
 
+def resource_shape_blockers(resources: JsonDict, *, explicit: bool) -> list[str]:
+    """Preflight may recommend omitted resources, never reinterpret an invalid request."""
+    blockers = []
+    whole = resources.get("whole_node") is True
+    if any(resources.get(field) for field in ("node", "nodelist", "req_node_list")):
+        blockers.append("vasp_node_binding_requires_reviewed_script")
+    excluded = resources.get("exclude_nodes", [])
+    if not isinstance(excluded, list) or any(
+        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name)
+        for name in excluded
+    ):
+        blockers.append("exclude_nodes_invalid")
+    for key in ("whole_node", "exclusive"):
+        if key in resources and type(resources[key]) is not bool:
+            blockers.append(f"{key}_must_be_boolean")
+    if whole:
+        if resources.get("exclusive") is False:
+            blockers.append("whole_node_requires_exclusive")
+        if "ntasks" in resources:
+            blockers.append("whole_node_uses_max_ntasks_instead_of_ntasks")
+        if resources.get("nodes", 1) != 1:
+            blockers.append("whole_node_requires_single_node")
+    for key in ("nodes", "max_ntasks" if whole else "ntasks"):
+        if (explicit or key in resources or key == "max_ntasks") and (
+            type(resources.get(key)) is not int or resources[key] < 1
+        ):
+            blockers.append(f"explicit_{key}_required")
+    threads = resources.get("cpus_per_task", 1)
+    if type(threads) is not int or threads < 1 or (whole and threads != 1):
+        blockers.append("cpus_per_task_invalid")
+    if not blockers and "ntasks" in resources and resources["ntasks"] < resources.get("nodes", 1):
+        blockers.append("ntasks_must_cover_requested_nodes")
+    if (explicit or "partition" in resources) and not re.fullmatch(
+        r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:,[A-Za-z0-9_][A-Za-z0-9_.-]*)*", str(resources.get("partition") or "")
+    ):
+        blockers.append("partition_invalid")
+    return blockers
+
+
+def vasp_node_memory(resources: JsonDict, cpus: int, *, jobsub: bool = False) -> NodeMemory:
+    memory = node_memory_request(resources)
+    # Only fixed single-host requests can be converted to a whole --mem
+    # amount for both the script and its authorization budget.
+    if memory.per_cpu and (resources.get("whole_node") or resources.get("nodes", 1) != 1 or jobsub):
+        raise ValueError("explicit_node_memory_required")
+    amount = memory.total(cpus)
+    if amount is not None and not amount.is_integer():
+        raise ValueError("memory_must_be_positive_whole_megabytes")
+    return NodeMemory(amount, False)
+
+
 def required_node_cpus(tasks: int, nodes: int, cpus_per_task: object) -> int:
     """Each rank and all its CPUs have to fit on one host."""
     return ((tasks + nodes - 1) // nodes) * positive_int(cpus_per_task, default=1)
@@ -284,11 +336,37 @@ def node_cpu_availability(row: JsonDict, required: int, exclusive: bool) -> str:
 CPU_AVAILABILITY_RANK = {"fits_idle_cpus": 0, "unknown": 1, "queue_required": 2}
 
 
+def recommend_hosts(
+    groups: list[set[str]], count: int, availability: dict[str, str], memory: dict[str, JsonDict],
+) -> list[str]:
+    """Rank the least available member first across feasible MPI allocations."""
+    def quality(name: str) -> tuple[int, bool]:
+        return CPU_AVAILABILITY_RANK[availability[name]], memory[name]["memory_capacity"] == "unknown"
+
+    return min(
+        (nsmallest(count, group, key=lambda name: (quality(name), name)) for group in groups if len(group) >= count),
+        key=lambda names: ([quality(name) for name in reversed(names)], names),
+        default=[],
+    )
+
+
+def partition_denied(row: JsonDict, eligible: list[str] | None, requested: set[str]) -> bool:
+    """An unpinned script cannot apply a host exclusion to just one partition."""
+    if eligible is None or not eligible:
+        return eligible == []
+    raw = row.get("partitions")
+    if not raw or raw == eligible:
+        return False
+    return any(p in requested and p not in eligible for p in raw)
+
+
 def mpi_partition_hosts(rows: list[JsonDict], requested: set[str], count: int) -> dict[str, set[str]]:
     """Slurm may choose a partition, but cannot pool disjoint candidate partitions."""
+    from servers.remote_cluster import node_partitions
+
     hosts: dict[str, set[str]] = {}
     for row in rows:
-        for partition in row.get("eligible_partitions") or row.get("partitions") or []:
+        for partition in node_partitions(row) or []:
             if not requested or partition in requested:
                 hosts.setdefault(partition, set()).add(str(row["node"]))
     return {partition: names for partition, names in hosts.items() if len(names) >= count}
@@ -300,6 +378,10 @@ def select_vasp_submit_node(
 ) -> JsonDict:
     resource_policy = vasp_submit_resource_policy(family)
     resources = dict(arguments.get("resources") or {})
+    blockers = resource_shape_blockers(resources, explicit=False)
+    if blockers:
+        return {"status": "blocked", "blockers": blockers, "resource_policy": resource_policy}
+    whole = resources.get("whole_node") is True
     requested_cpus = positive_int(resources.get("ntasks") or resources.get("cores"), default=0)
     requested_nodes = positive_int(resources.get("nodes"), default=1)
     required_cpus_per_node = required_node_cpus(requested_cpus, requested_nodes, resources.get("cpus_per_task"))
@@ -309,7 +391,7 @@ def select_vasp_submit_node(
     resource_policy["hard_min_cpus_per_node"] = required_cpus_per_node or None
     resource_policy["hard_partition"] = optional_string(resources.get("partition"))
     try:
-        memory = node_memory_request(resources)
+        memory = vasp_node_memory(resources, required_cpus_per_node)
         resource_policy["requested_memory_mib_per_node"] = memory.total(required_cpus_per_node)
     except ValueError as exc:
         return {"status": "blocked", "blockers": [str(exc)], "resource_policy": resource_policy}
@@ -327,15 +409,23 @@ def select_vasp_submit_node(
     ):
         return {"status": "blocked", "blockers": ["scheduler_observation_failed"], "execution": execution}
     authorized = {node for node in authorized_nodes}
+    missing = authorized.difference(row.get("node") for row in node_rows)
+    if missing:
+        return {
+            "status": "blocked", "blockers": ["authorized_nodes_missing_from_scheduler_snapshot"],
+            "missing_authorized_nodes": sorted(missing), "authorized_nodes": authorized_nodes,
+            "resource_policy": resource_policy, "execution": execution,
+        }
     excluded = set(resources.get("exclude_nodes") or [])
-    from servers.remote_cluster import active_jobs_by_node
+    from servers.remote_cluster import active_jobs_by_node, node_partitions, submission_node_rows
 
     active_by_node = active_jobs_by_node(queue_rows, authorized)
     requested = (arguments.get("resources") or {}).get("partition")
     partitions = set(str(requested).split(",") if requested else arguments.get("partition_candidates") or [])
     candidates = []
     rejected_memory = {}
-    for row in node_rows:
+    rejected_partitions = {}
+    for row in submission_node_rows(node_rows):
         node = str(row.get("node") or "")
         if node not in authorized or node in excluded:
             continue
@@ -344,15 +434,25 @@ def select_vasp_submit_node(
             continue
         cpus = positive_int(row.get("cpus"), default=0)
         capacity = node_cpu_capacity(row)
-        if not capacity or capacity < required_cpus_per_node:
+        if not capacity or capacity < required_cpus_per_node or (whole and cpus > resources["max_ntasks"]):
             continue
         availability = node_cpu_availability(
-            row, required_cpus_per_node, bool(resources.get("exclusive"))
+            row, capacity if whole else required_cpus_per_node, whole or bool(resources.get("exclusive"))
         )
-        row_partitions = {
-            str(item) for item in row.get("eligible_partitions", row.get("partitions", [])) or []
-        }
-        if partitions and row_partitions and partitions.isdisjoint(row_partitions):
+        row_partitions = node_partitions(row)
+        if row_partitions is None:
+            # Legacy CPU heuristics cannot establish co-membership for MPI.
+            if requested_nodes > 1 or not select_vasp_partition(arguments, row, family):
+                rejected_partitions[node] = "partition_unknown"
+                continue
+        elif not row_partitions:
+            rejected_partitions[node] = "no_eligible_partitions"
+            continue
+        elif partitions and partitions.isdisjoint(row_partitions):
+            rejected_partitions[node] = "partition_mismatch"
+            continue
+        elif requested and partition_denied(row, row_partitions, partitions):
+            rejected_partitions[node] = "partition_scope_conflict"
             continue
         check = memory.check(row, required_cpus_per_node)
         if check["memory_capacity"] == "insufficient":
@@ -381,20 +481,25 @@ def select_vasp_submit_node(
                 + cpu_score,
                 "active_jobs": queue_penalty,
                 "cpu_shortfall": cpu_shortfall,
-                "eligible_partitions": sorted(row_partitions),
+                "eligible_partitions": sorted(row_partitions or []),
+                "partition_evidence": "unknown" if row_partitions is None else "observed",
             }
         )
-    if requested_nodes > 1 and all(row["eligible_partitions"] for row in candidates):
+    if requested_nodes > 1:
         viable = mpi_partition_hosts(candidates, partitions, requested_nodes)
         for row in candidates:
             row["eligible_partitions"] = [p for p in row["eligible_partitions"] if p in viable]
+            if not row["eligible_partitions"]:
+                rejected_partitions[row["node"]] = "no_common_partition"
         candidates = [row for row in candidates if row["eligible_partitions"]]
     if len({item["node"] for item in candidates}) < requested_nodes:
         return {
             "status": "blocked",
             "memory_rejections": rejected_memory,
+            "partition_rejections": rejected_partitions,
             "blockers": [
                 *([MEMORY_EXCEEDED] if rejected_memory else []),
+                *(["no_partition_satisfies_explicit_resources"] if rejected_partitions else []),
                 "no_authorized_node_satisfies_explicit_resources"
                 if requested_cpus or optional_string(resources.get("partition"))
                 else "no_authorized_idle_or_mixed_node"
@@ -405,10 +510,24 @@ def select_vasp_submit_node(
             "execution": execution,
             "resource_policy": resource_policy,
         }
-    selected = min(candidates, key=lambda row: (
-        CPU_AVAILABILITY_RANK[row["cpu_availability"]], row["memory_capacity"] == "unknown",
-        row["score"], str(row["node"]),
-    ))
+    if requested_nodes > 1:
+        by_name = {row["node"]: row for row in candidates}
+        recommended = recommend_hosts(
+            list(viable.values()), requested_nodes,
+            {name: row["cpu_availability"] for name, row in by_name.items()}, by_name,
+        )
+        selected = dict(by_name[recommended[0]], eligible_partitions=[
+            p for p, hosts in viable.items() if hosts.issuperset(recommended)
+        ])
+        allocation = [by_name[name] for name in recommended]
+    else:
+        selected = min(candidates, key=lambda row: (
+            row["partition_evidence"] == "unknown",
+            CPU_AVAILABILITY_RANK[row["cpu_availability"]], row["memory_capacity"] == "unknown",
+            row["score"], str(row["node"]),
+        ))
+        recommended = [selected["node"]]
+        allocation = [selected]
     partition = select_vasp_partition(arguments, selected, family)
     if not partition:
         return {
@@ -423,6 +542,16 @@ def select_vasp_submit_node(
         "status": "ok",
         "node": selected["node"],
         "partition": partition,
+        "recommended_nodes": recommended,
+        "allocation_cpu_availability": max(
+            (member["cpu_availability"] for member in allocation), key=CPU_AVAILABILITY_RANK.__getitem__
+        ),
+        "allocation_memory_capacity": (
+            "unknown" if any(member["memory_capacity"] == "unknown" for member in allocation)
+            else selected["memory_capacity"]
+        ),
+        "partition_evidence": selected["partition_evidence"],
+        "partition_rejections": rejected_partitions,
         "cpus": selected["cpus"],
         "effective_cpus": selected["effective_cpus"],
         "schedulable_idle_cpus": selected["schedulable_idle_cpus"],
@@ -455,10 +584,13 @@ def collect_vasp_scheduler_snapshot(
         return [], [], {"status": "missing_fixture"}
     node_payload = remote_cluster.remote_node_status({"target": target})
     queue_payload = remote_cluster.remote_slurm_queue({"target": target})
+    observation = dict(node_payload.get("execution") or {})
+    if not remote_cluster.submission_node_snapshot_complete(node_payload):
+        observation["failure_class"] = observation.get("failure_class") or "node_snapshot_incomplete"
     return (
         list(node_payload.get("nodes") or []),
         list(queue_payload.get("jobs") or []),
-        {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution"),
+        {"node_status": observation, "queue": queue_payload.get("execution"),
          "queue_complete": queue_payload.get("status") in {"ok", "no_jobs"}
          and queue_payload.get("completeness") == "complete"},
     )
@@ -499,7 +631,11 @@ def vasp_active_submit_conflict(
             conflict["match_reason"] = "same_workdir" if same_workdir else "same_logical_task_id"
             conflicts.append(conflict)
     blockers = []
-    if not execution_status_ok(execution):
+    if not execution_status_ok(execution) or (
+        "queue" in execution and not complete_remote_receipt(
+            execution.get("queue") or {}, allow_fixture=True, require_exit_code=False
+        )
+    ):
         blockers.append("queue_snapshot_unavailable")
     if any(job.get("match_reason") == "same_workdir" for job in conflicts):
         blockers.append("existing_active_job_same_workdir")
@@ -516,17 +652,22 @@ def vasp_active_submit_conflict(
 
 
 def select_vasp_partition(arguments: JsonDict, selected: JsonDict, family: str) -> str:
+    from servers.remote_cluster import node_partitions
+
     resources = dict(arguments.get("resources") or {})
-    eligible = selected.get("eligible_partitions") or []
+    eligible = node_partitions(selected)
+    if eligible == []:
+        return ""
     if eligible:
         if resources.get("partition"):
             return ",".join(p for p in str(resources["partition"]).split(",") if p in eligible)
-        choices = arguments.get("partition_candidates") or vasp_submit_resource_policy(family)["partition_preferences"]
-        return next((p for p in choices if p in eligible), eligible[0])
+        candidates = arguments.get("partition_candidates")
+        choices = candidates or vasp_submit_resource_policy(family)["partition_preferences"]
+        return next((p for p in choices if p in eligible), "" if candidates else eligible[0])
     if resources.get("partition"):
         partition = str(resources["partition"])
         cpus = positive_int(selected.get("cpus"), default=0)
-        return partition if partition_matches_node_cpus(partition, cpus) else ""
+        return ",".join(p for p in partition.split(",") if partition_matches_node_cpus(p, cpus))
     candidates = [str(partition) for partition in arguments.get("partition_candidates") or []]
     if candidates:
         cpus = positive_int(selected.get("cpus"), default=0)
@@ -547,7 +688,7 @@ def select_vasp_partition(arguments: JsonDict, selected: JsonDict, family: str) 
 
 
 def partition_matches_node_cpus(partition: str, cpus: int) -> bool:
-    match = re.search(r"(\d+)\s*cores", partition, flags=re.I)
+    match = re.fullmatch(r"([1-9][0-9]{0,8})cores[0-9]*", partition, flags=re.I)
     if not match:
         return partition.lower() == "compute"
     return cpus >= int(match.group(1))

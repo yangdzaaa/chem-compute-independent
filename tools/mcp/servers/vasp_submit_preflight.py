@@ -99,8 +99,10 @@ def _preflight_vasp_submission_strategy(arguments: JsonDict) -> JsonDict:
     if active_conflict["status"] != "PASS":
         blocking_reasons.extend(active_conflict.get("blockers", []))
     warnings = list(preflight.get("input_set", {}).get("warnings") or [])
-    if node_strategy.get("memory_capacity") == "unknown":
+    if node_strategy.get("allocation_memory_capacity", node_strategy.get("memory_capacity")) == "unknown":
         warnings.append("node_real_memory_unknown")
+    if node_strategy.get("partition_evidence") == "unknown":
+        warnings.append("node_partition_unverified")
     return {
         "status": "ok",
         "backend": backend,

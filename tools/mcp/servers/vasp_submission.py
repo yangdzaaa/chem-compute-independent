@@ -43,7 +43,11 @@ from servers.authorization import (
     validate_project_lease_scope,
 )
 from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
-from servers.vasp_submission_nodes import required_node_cpus
+from servers.vasp_submission_nodes import (
+    required_node_cpus,
+    resource_shape_blockers,
+    vasp_node_memory,
+)
 
 _INPUTS = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
 _OUTPUTS = ("OUTCAR", "OSZICAR", "vasprun.xml", "CONTCAR")
@@ -291,6 +295,8 @@ def validate_reviewed_slurm_script(
     ):
         raise ValueError("reviewed_slurm_script_explicit_nodelist_required")
     exclusions = (options.pop("exclude", None) or "").split(",")
+    if set(hosts).intersection(exclusions):
+        raise ValueError("reviewed_slurm_script_exclude_conflict")
     if exclusions != [""] and any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host) for host in exclusions):
         raise ValueError("reviewed_slurm_script_exclude_invalid")
     if not set(resources.get("exclude_nodes") or []).issubset(exclusions):
@@ -385,24 +391,10 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         blockers.append(root_error or "remote_root_not_configured")
     resources = dict(arguments.get("resources") or {})
     whole_node = resources.get("whole_node") is True
-    if "whole_node" in resources and type(resources["whole_node"]) is not bool:
-        blockers.append("whole_node_must_be_boolean")
-    if "exclusive" in resources and type(resources["exclusive"]) is not bool:
-        blockers.append("exclusive_must_be_boolean")
+    blockers.extend(resource_shape_blockers(resources, explicit=True))
     if whole_node:
-        if resources.get("exclusive") is False:
-            blockers.append("whole_node_requires_exclusive")
-        if "ntasks" in resources:
-            blockers.append("whole_node_uses_max_ntasks_instead_of_ntasks")
         resources["ntasks"] = resources.get("max_ntasks")
-        if resources.get("nodes") != 1:
-            blockers.append("whole_node_requires_single_node")
     excluded_nodes = resources.get("exclude_nodes", [])
-    if not isinstance(excluded_nodes, list) or any(
-        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name)
-        for name in excluded_nodes
-    ):
-        blockers.append("exclude_nodes_invalid")
     if not arguments.get("task_family"):
         blockers.append("explicit_task_family_required")
     family = vasp.normalize_task_family(str(arguments.get("task_family") or ""))
@@ -456,35 +448,18 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
             blockers.append(f"{label}_invalid")
     if root == "/" or not workdir.startswith(root.rstrip("/") + "/"):
         blockers.append("remote_workdir_outside_project_root")
-    for key in ("nodes", "ntasks"):
-        value = resources.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            field = "max_ntasks" if whole_node and key == "ntasks" else key
-            blockers.append(f"explicit_{field}_required")
-    threads = resources.get("cpus_per_task", 1)
-    if type(threads) is not int or threads < 1 or (whole_node and threads != 1):
-        blockers.append("cpus_per_task_invalid")
     if not blockers:
         try:
-            memory = node_memory_request(resources)
-            # The reviewed script and ticket both use --mem. Only a fixed
-            # single-host allocation can be converted without changing scope.
-            if memory.per_cpu and (whole_node or resources["nodes"] != 1 or jobsub_profile):
-                raise ValueError("explicit_node_memory_required")
-            memory_mb = memory.total(resources["ntasks"] * threads)
+            memory_mb = vasp_node_memory(
+                resources, resources["ntasks"] * resources.get("cpus_per_task", 1), jobsub=bool(jobsub_profile)
+            ).mib
             if memory_mb is not None:
-                if not memory_mb.is_integer():
-                    raise ValueError("invalid_memory")
                 resources.pop("mem_per_cpu", None)
                 resources.pop("memory", None)
                 resources["mem"] = f"{int(memory_mb)}M"
         except ValueError as exc:
             blockers.append("memory_must_be_positive_whole_megabytes" if str(exc) == "invalid_memory" else str(exc))
-    if not blockers and resources["ntasks"] < resources["nodes"]:
-        blockers.append("ntasks_must_cover_requested_nodes")
     partition = str(resources.get("partition") or "")
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:,[A-Za-z0-9_][A-Za-z0-9_.-]*)*", partition):
-        blockers.append("partition_invalid")
     walltime = str(resources.get("walltime") or "")
     result["walltime_policy"] = {
         "requested": walltime or None,
@@ -677,11 +652,13 @@ def _allocation_budget(resources: JsonDict) -> JsonDict:
 
 
 def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expected_plan=None):
+    from servers.remote_cluster import node_partitions, submission_node_rows
     from servers.vasp_submission_nodes import (
-        CPU_AVAILABILITY_RANK,
         mpi_partition_hosts,
         node_cpu_availability,
         node_cpu_capacity,
+        partition_denied,
+        recommend_hosts,
     )
 
     blockers = result["blockers"]
@@ -708,6 +685,15 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
     checked = request.checked
     has_lease = request.has_lease
     whitelist = set(authorized_nodes)
+    nodes = submission_node_rows(nodes)
+    requested_partitions = set(partition.split(","))
+    # Recommendations do not pin automatic scripts. Propagate actual vetoes
+    # to sbatch. An idle CPU shortfall alone must not become a permanent veto.
+    memberships = {row["node"]: node_partitions(row) for row in nodes}
+    partition_exclusions = {
+        str(row["node"]) for row in nodes
+        if row.get("state") == "conflict" or partition_denied(row, memberships[row["node"]], requested_partitions)
+    }
     excluded = sorted(
         {
             str(node["node"])
@@ -715,13 +701,21 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             if (whitelist and str(node.get("node")) not in whitelist)
             or (whole_node and int(node.get("cpus") or 0) > resources["ntasks"])
         }
-        | set(excluded_nodes)
+        | set(excluded_nodes) | partition_exclusions
     )
     if whitelist and not whitelist.issubset({str(node.get("node")) for node in nodes}):
         blockers.append("authorized_nodes_missing_from_scheduler_snapshot")
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", node) for node in excluded):
         blockers.append("scheduler_node_name_invalid")
     script = reviewed
+    if reviewed is not None and not reviewed_nodes and excluded:
+        try:
+            validate_reviewed_slurm_script(
+                reviewed, request.reviewed_sha256, {**resources, "exclude_nodes": excluded}, job_name, workdir
+            )
+        except ValueError as exc:
+            blockers.append(str(exc))
+            return ""
     jobsub_plan = None
     if jobsub_profile:
         jobsub_plan = result.get("jobsub") or plan_jobsub_submission(
@@ -770,6 +764,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
         if (
             re.fullmatch(r"[A-Za-z0-9_.-]+", str(node.get("node") or ""))
             and str(node.get("node")) not in excluded_nodes
+            and str(node.get("node")) not in partition_exclusions
             and (not whitelist or str(node["node"]) in whitelist)
             and not any(
                 state in str(node.get("state") or "").lower()
@@ -779,7 +774,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
                 0 < node_cpu_capacity(node) <= int(node.get("cpus") or 0) <= resources["ntasks"] if whole_node
                 else node_cpu_capacity(node) >= per_node
             )
-            and set(partition.split(",")) & set(node.get("eligible_partitions") or node.get("partitions") or [])
+            and not requested_partitions.isdisjoint(memberships[node["node"]] or [])
         )
     ]
     try:
@@ -795,7 +790,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
     candidate_names = {str(node["node"]) for node in candidates}
     groups = [candidate_names]
     if resources["nodes"] > 1:
-        groups = list(mpi_partition_hosts(candidates, set(partition.split(",")), resources["nodes"]).values())
+        groups = list(mpi_partition_hosts(candidates, requested_partitions, resources["nodes"]).values())
         candidate_names = set().union(*groups)
     if rejected and len(candidate_names) < resources["nodes"]:
         blockers.append(MEMORY_EXCEEDED)
@@ -823,15 +818,10 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
         elif expected_plan and expected_plan.get("resource_plan_sha256"):
             # Older bound plans used name order. Their hashes still have to match.
             selected = sorted(candidate_names)[: resources["nodes"]]
+            if not any(group.issuperset(selected) for group in groups):
+                blockers.append("prepared_nodes_no_longer_eligible")
         else:
-            def rank(name):
-                return CPU_AVAILABILITY_RANK[availability[name]], memory_checks[name]["memory_capacity"] == "unknown", name
-
-            selected = min(
-                (sorted(group, key=rank)[:resources["nodes"]] for group in groups),
-                key=lambda names: [rank(name) for name in names],
-                default=[],
-            )
+            selected = recommend_hosts(groups, resources["nodes"], availability, memory_checks)
     if selected and not whole_node:
         result["selected_node_memory"] = {name: memory_checks[name] for name in selected if name in memory_checks}
         result["selected_node_cpu_availability"] = {name: availability[name] for name in selected if name in availability}
@@ -1205,10 +1195,11 @@ def _observe_job_submission(request, result):
     if conflict.get("status") != "PASS":
         blockers.extend(conflict.get("blockers") or ["active_job_conflict"])
     result["scheduler"] = scheduler
-    if not dry_run and any(
+    if any(
         not complete_remote_receipt(observation.get(key) or {}, require_exit_code=False)
         for observation in (scheduler, conflict.get("execution") or {})
         for key in ("node_status", "queue")
+        if not dry_run or key in observation
     ):
         blockers.append("scheduler_observation_failed")
     return nodes

@@ -24,6 +24,7 @@ from chem_compute_ops.remote_observation import (
     SLURM_ALLOCATION_MISMATCH,
     SLURM_DETAIL_COLUMNS,
     allocation_conflicts,
+    complete_remote_receipt,
     matching_scontrol_jobs,
     run_observation,
     slurm_accounting_unavailable,
@@ -431,6 +432,25 @@ def is_shell_locale_warning(line: str) -> bool:
     ) is not None
 
 
+def submission_node_snapshot_complete(payload: JsonDict) -> bool:
+    """A command can exit successfully yet omit malformed partition rows."""
+    if payload.get("parse_status") != "valid" or payload.get("parse_failures"):
+        return False
+    receipt = payload.get("execution") or {}
+    if "execution" in payload and not complete_remote_receipt(receipt, allow_fixture=True):
+        return False
+    if payload.get("status") in {"ok", "no_nodes"}:
+        return True
+    # A login-shell locale diagnostic can accompany a complete snapshot.
+    # Do not extend that exception to scheduler warnings.
+    warnings = [line for item in payload.get("warnings") or [] for line in str(item).splitlines() if line.strip()]
+    return (
+        payload.get("status") == "warning" and bool(warnings)
+        and receipt.get("status") == "completed"
+        and all(is_shell_locale_warning(line.strip()) for line in warnings)
+    )
+
+
 def remote_node_status(arguments: JsonDict) -> JsonDict:
     requested_nodes = [str(node) for node in arguments.get("nodes") or []]
     dedupe = arguments.get("dedupe", True)
@@ -603,9 +623,11 @@ def apply_partition_topology(nodes: list[JsonDict], topology: dict[str, list[str
     for node in nodes:
         name = str(node.get("node") or "")
         partitions = topology.get(name)
-        if partitions:
-            node["partitions"] = partitions
-            node["eligible_partitions"] = partitions
+        if partitions is not None:
+            eligible = node_partitions(node)
+            node["partitions"] = list(partitions)
+            node["eligible_partitions"] = [p for p in partitions if eligible is None or p in eligible]
+            node.pop("partition_evidence", None)
 
 
 class _JobDetailBatch:
@@ -1193,7 +1215,7 @@ def submission_scheduler_fixture(arguments: JsonDict) -> tuple[list[JsonDict], l
         execution["node_status"] = {"status": "failed", "parse_failure_count": len(node_errors)}
     if queue_errors:
         execution.update(queue_complete=False, queue={"status": "failed", "parse_failure_count": len(queue_errors)})
-    return nodes, jobs, execution
+    return submission_node_rows(nodes), jobs, execution
 
 
 def parse_sinfo_rows(stdout: str) -> list[JsonDict]:
@@ -1251,6 +1273,10 @@ def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None
         if partition and partition.lower() not in {"(null)", "none"} and (len(parts) > 5 or " " not in partition):
             row["partitions"] = [partition]
             row["eligible_partitions"] = [partition]
+        elif len(parts) > 5:
+            # Modern snapshots have a dedicated partition field. A legacy
+            # five-column row can contain only a reason and no topology.
+            row["eligible_partitions"] = []
         if len(parts) == 8:
             row.update(gres=parts[5].strip(), gres_used=parts[6].strip())
             if any(len(parts[i].strip()) >= _GPU_FIELDS[i][1] for i in (5, 6)):
@@ -1265,23 +1291,73 @@ def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None
     return nodes, failures
 
 
+def node_partitions(node: JsonDict) -> list[str] | None:
+    """None denotes absent topology. A measured empty eligibility list is a veto."""
+    if node.get("partition_evidence") == "unknown" and not (
+        node.get("eligible_partitions") or node.get("partitions")
+    ):
+        return None
+    values = node.get("eligible_partitions")
+    if values is None:
+        values = node.get("partitions")
+    if values is None:
+        return None
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    result = []
+    for value in values:
+        if isinstance(value, str):
+            name = value.strip()
+            if name.lower() not in {"", "none", "(null)"} and name not in result:
+                result.append(name)
+    return result
+
+
+def submission_node_rows(nodes: list[JsonDict]) -> list[JsonDict]:
+    """Real node probes already dedupe. Also normalize repeated fixture and cached rows."""
+    if len({row.get("node") for row in nodes}) == len(nodes):
+        return nodes
+    return dedupe_sinfo_nodes(nodes)
+
+
 def dedupe_sinfo_nodes(nodes: list[JsonDict]) -> list[JsonDict]:
     merged: dict[str, JsonDict] = {}
-    order: list[str] = []
+    memberships: dict[str, list[str]] = {}
+    explicit: set[str] = set()
+    memory_conflicts: set[str] = set()
     for node in nodes:
         name = str(node.get("node") or "")
         if not name:
             continue
+        eligible = node_partitions(node)
+        if eligible is not None:
+            # A raw partition list must never widen explicit eligibility.
+            if node.get("eligible_partitions") is not None and name not in explicit:
+                explicit.add(name)
+                memberships[name] = eligible
+            elif name not in explicit or node.get("eligible_partitions") is not None:
+                if name not in memberships or not eligible:
+                    memberships[name] = eligible
+                elif memberships[name]:
+                    memberships[name].extend(p for p in eligible if p not in memberships[name])
         if name not in merged:
             merged[name] = dict(node)
             merged[name]["partitions"] = list(node.get("partitions") or [])
-            order.append(name)
             continue
         current = merged[name]
         for partition in node.get("partitions") or []:
             if partition not in current["partitions"]:
                 current["partitions"].append(partition)
-        if any(current.get(key) != node.get(key) for key in ("state", "cpus", "cpu_state")):
+        conflict = any(current.get(key) != node.get(key) for key in ("state", "cpus", "cpu_state"))
+        for key in ("effective_cpus", "schedulable_idle_cpus", "slurm_real_memory_mib"):
+            if current.get(key) is None:
+                current[key] = node.get(key)
+            elif node.get(key) is not None and node[key] != current[key]:
+                conflict = True
+                if key == "slurm_real_memory_mib":
+                    memory_conflicts.add(name)
+                current[key] = None
+        if conflict:
             current["state"] = "conflict"
             current.update(effective_cpus=None, schedulable_idle_cpus=None)
         for key in ("gres", "gres_used"):
@@ -1289,25 +1365,21 @@ def dedupe_sinfo_nodes(nodes: list[JsonDict]) -> list[JsonDict]:
                 current[key] = None
         if not current.get("reason") and node.get("reason"):
             current["reason"] = node.get("reason")
-    for name in order:
-        eligible, reason = node_full_node_eligibility(merged[name])
-        node_class = positive_int(merged[name].get("cpus"), default=0)
-        merged[name]["node_class"] = node_class if node_class else None
-        merged[name]["eligible_partitions"] = eligible_partitions_for_node(merged[name])
-        merged[name]["eligible_for_full_node_submit"] = eligible
-        merged[name]["eligible_reason"] = reason
+    for name, row in merged.items():
+        if name in memory_conflicts:
+            row["slurm_real_memory_mib"] = None
+        row["eligible_partitions"] = memberships.get(name, [])
+        if name not in memberships:
+            row["partition_evidence"] = "unknown"
+        else:
+            row.pop("partition_evidence", None)
+        eligible, reason = node_full_node_eligibility(row)
+        row["node_class"] = positive_int(row.get("cpus"), default=0) or None
+        row["eligible_for_full_node_submit"] = eligible
+        row["eligible_reason"] = reason
         if not eligible:
-            merged[name]["why_not_eligible"] = reason
-    return [merged[name] for name in order]
-
-
-def eligible_partitions_for_node(node: JsonDict) -> list[str]:
-    partitions = [
-        str(partition)
-        for partition in node.get("partitions") or []
-        if str(partition).strip() and str(partition).strip().lower() not in {"none", "(null)"}
-    ]
-    return partitions
+            row["why_not_eligible"] = reason
+    return list(merged.values())
 
 
 def node_is_full_node_eligible(node: JsonDict) -> bool:

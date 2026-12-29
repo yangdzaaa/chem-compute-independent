@@ -98,6 +98,8 @@ def _manifest_memory(task, cpus, fallback, blockers):
 
 
 def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
+    from servers.remote_cluster import node_partitions
+
     manifest_path = Path(str(arguments["manifest_path"])).resolve()
     if not manifest_path.is_file():
         return toolkit.boundary_payload(
@@ -290,8 +292,8 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                     availability = "queue_required"
                 elif type(idle) is int:
                     availability = "sufficient_at_snapshot"
-                partitions = snapshot.get("eligible_partitions") or snapshot.get("partitions")
-                if partition and partitions and partition not in partitions:
+                partitions = node_partitions(snapshot)
+                if partitions == [] or (partition and partitions is not None and partition not in partitions):
                     task_blockers.append("node_partition_mismatch")
         memory_check = node_memory_request({"mem": mem} if mem and _memory_mb(mem) else {}).check(snapshot, cpus)
         if memory_check["memory_capacity"] == "insufficient":
@@ -629,21 +631,12 @@ def _eligible_node_rows(arguments: JsonDict, *, only_idle: bool = True) -> dict[
             "fixture_stdout": arguments.get("fixture_node_stdout"),
         }
     )
-    warnings = [line for item in payload.get("warnings") or [] for line in str(item).splitlines() if line.strip()]
-    if "execution" in payload and not complete_remote_receipt(payload.get("execution") or {}, allow_fixture=True):
+    if not remote_cluster.submission_node_snapshot_complete(payload):
         raise ValueError("gaussian_node_snapshot_incomplete")
-    # A login-shell locale diagnostic can accompany an otherwise complete
-    # Slurm snapshot. Do not extend that exception to scheduler warnings.
-    locale_only = (
-        payload.get("status") == "warning" and bool(warnings)
-        and all(remote_cluster.is_shell_locale_warning(line.strip()) for line in warnings)
-        and (payload.get("execution") or {}).get("status") == "completed"
-    )
-    if (payload.get("status") not in {"ok", "no_nodes"} and not locale_only) or payload.get("parse_status") != "valid":
-        raise ValueError("gaussian_node_snapshot_incomplete")
+    locale_only = payload.get("status") == "warning"
     return {
         str(node["node"]): (dict(node, snapshot_warning="locale") if locale_only else node)
-        for node in payload["nodes"] if node.get("node")
+        for node in remote_cluster.submission_node_rows(payload["nodes"]) if node.get("node")
     }
 
 
