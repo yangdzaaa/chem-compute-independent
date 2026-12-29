@@ -28,6 +28,9 @@ only the affected jobs read-only with full fields. Check allocation,
 WorkDir, submit and start times in the scheduler time zone. Retain
 conflicting readings and scientific outputs. Do not resubmit, cancel
 or infer numerical convergence from a scheduler observation.
+When a preview shows `reconciliation_required_job_ids_count`, use its
+cache call with `result_path=["result","reconciliation_required_job_ids"]`
+to recover the affected IDs before making another scheduler query.
 
 PBS requires the full server-qualified job ID, the original
 `Jobs[job_id].ctime` from JSON qstat as `pbs_ctime`, a matching physical

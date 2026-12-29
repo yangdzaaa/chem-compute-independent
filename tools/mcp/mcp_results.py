@@ -49,6 +49,10 @@ _PENDING_RESULTS = frozenset({
     "needs_attention", "needs_review", "insufficient_evidence",
 })
 _BLOCKED_EVALUATIONS = frozenset({"not_evaluated", "not_evaluable", "not_ready"})
+SCHEDULER_EXIT_FIELDS = (
+    "reconciliation_required_job_ids", "reconciliation_required", "exit_conflicts",
+    "BatchExitCode", "exit_code_sources", "detail_source",
+)
 
 
 def _domain_status(payload: JsonDict) -> str:
@@ -80,6 +84,7 @@ def pending_result(payload: object) -> bool:
         return False
     status = _domain_status(payload)
     return (status in _PENDING_RESULTS or status in _BLOCKED_EVALUATIONS
+            or bool(payload.get("reconciliation_required_job_ids"))
             or (status == "ok" and bool(unevaluated_layers(payload))))
 
 

@@ -196,6 +196,48 @@ def test_job_exit_only_projection_retains_conflicting_sources():
         assert narrow["jobs"][0][key] == first[key]
 
 
+@pytest.mark.parametrize("original", ["ok", "partial"])
+def test_cached_exit_projection_still_explains_reconciliation(tmp_path, monkeypatch, original):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    results, delivery = (load_mcp_module(name) for name in ("mcp_results", "mcp_delivery"))
+    sources = {"scontrol": "255:0", "sacct": "127:0", "sacct_batch": "127:0"}
+    first = row(state="FAILED", exit_code="255:0", exit_code_sources=sources, BatchExitCode="127:0",
+                exit_conflicts=[{"field": "exit_code", "values": sources}])
+    body = dict(status="ok", jobs=[first, row("456")], scheduler_timezone="site_local",
+                target="example", reconciliation_required_job_ids=["123"], log="x" * 30000)
+    envelope = dict(contract_version="chem.mcp.invocation.v1", canonical_tool="remote_job_detail",
+                    call_status="ok", status=original, result_status=original, result=body)
+    preview = delivery.bounded_reply(results.mcp_success_call_result(envelope)).structuredContent
+    assert preview["result"]["reconciliation_required_job_ids"] == ["123"]
+    assert preview["result"]["row_previews"]["jobs"]["rows"][0]["exit_code_sources"] == sources
+    read = preview["delivery"]["next_call"]["arguments"]
+    for path, key in ((["result"], "jobs.ExitCode"), (["result", "jobs"], "ExitCode")):
+        selected = delivery.read_result(dict(read, result_path=path, fields=[key]))
+        assert selected["source_status"] == original
+        if original == "ok":
+            assert selected["source_result_status"] == "partial"
+        assert selected["source_diagnostics"]["reconciliation_required_job_ids"] == ["123"]
+        projection = selected["value"]["data"]
+        pair = projection["jobs"] if path == ["result"] else projection
+        assert pair[0]["exit_code_sources"] == sources and pair[0]["exit_conflicts"] == first["exit_conflicts"]
+        assert pair[1] == {"JobId": "456", "ExitCode": "0:0"}
+
+
+def test_long_reconciliation_list_is_counted_and_recoverable(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    results, delivery = (load_mcp_module(name) for name in ("mcp_results", "mcp_delivery"))
+    ids = [str(100000 + i) for i in range(250)]
+    body = dict(status="ok", jobs=[row(j) for j in ids], reconciliation_required_job_ids=ids, log="x" * 30000)
+    envelope = dict(contract_version="chem.mcp.invocation.v1", canonical_tool="remote_job_detail",
+                    call_status="ok", status="partial", result_status="partial", result=body)
+    preview = delivery.bounded_reply(results.mcp_success_call_result(envelope)).structuredContent
+    assert preview["result"]["reconciliation_required_job_ids_count"] == len(ids)
+    read = preview["delivery"]["next_call"]["arguments"]
+    selected = delivery.read_result(dict(read, result_path=["result", "reconciliation_required_job_ids"]))
+    assert selected["source_diagnostics"]["reconciliation_required_job_ids_count"] == len(ids)
+    assert selected["value"] == ids
+
+
 def test_vasp_nested_snapshot_conflict_and_missing_exit():
     assert scheduler_observation(vasp(row()), ["123"])["status"] == "completed"
     assert scheduler_observation(vasp(row(exit_code=""), row()), ["123"])["status"] == "completed"

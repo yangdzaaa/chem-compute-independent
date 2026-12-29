@@ -17,7 +17,12 @@ from pathlib import Path
 from threading import Lock
 
 import mcp.types as types
-from mcp_results import mcp_business_result_status, pending_result, unevaluated_layers
+from mcp_results import (
+    SCHEDULER_EXIT_FIELDS,
+    mcp_business_result_status,
+    pending_result,
+    unevaluated_layers,
+)
 
 # The host truncated ~40 kB text outputs in long monitoring sessions. Leave space
 # for SDK envelopes, JSON escaping and combining a couple of short observations.
@@ -151,6 +156,7 @@ def _status_diagnostics(value: object) -> tuple[str, ...]:
             "gate_status", "scientific_gate_status", "publication_ready", "scientific_qualification_status",
             "monitoring_evidence_status", "status_evidence_blockers",
             "status_evidence_complete", "accounting_unavailable", "scheduler_terminal_confirmed",
+            "reconciliation_required_job_ids",
             "remote_scheduler_mutation_executed", "next_action", "retry_permitted",
         )
     if value.get("status") == "ambiguous_frequency_source":
@@ -186,11 +192,14 @@ def _source_evidence(document: dict[str, object]) -> str | None:
         reviewed = mcp_business_result_status(body)
         if reviewed != "ok":
             evidence["source_result_status"] = reviewed
-    evidence["source_diagnostics"] = _pick(body, (
+    diagnostics = _pick(body, (
+        "reconciliation_required_job_ids",
         "status", "retry_permitted", "resubmission_permitted", "next_action", "blockers",
         "reason", "failure_reason", "attribution", "retry_labels", "retry", "missing_roots",
         "metric_origin", "training_executed", "evaluation_executed", "warnings",
     ), 384, budget=768)
+    _count_omitted(body, diagnostics)
+    evidence["source_diagnostics"] = diagnostics
     return _json(evidence)
 
 
@@ -218,6 +227,8 @@ def _select(data: bytes, key: str, path: list, fields=None) -> _Selection:
             "id", "candidate_id", "server", "tool", "call_with", "handler_executed",
             "result_reused", "result_version", "execution_reused", "execution_cache_available",
             "unsuccessful_ids", "missing_count", "SchedulerJobId", "ArrayJobId", "ArrayTaskId",
+            *(("target", "scheduler_timezone", *SCHEDULER_EXIT_FIELDS)
+              if document.get("canonical_tool") == "remote_job_detail" else ()),
             "status", "call_status", "result_status", "task_id", "job_id", "job_ids", "JobId", "workdir",
             "scientific_gate_status", "publication_ready", "mechanism_evidence", "scientific_qualification_status",
             "source_status", "observed_at", "blockers", "errors", "warnings", "issues", "error",
@@ -379,6 +390,7 @@ _ROW = (
     "id", "name", "server", "tool", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
     "local_batch", "execution_reuse_available", "execution_reused", "execution_cache_available",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
+    *SCHEDULER_EXIT_FIELDS,
     "node", "state", "cpu_state", "effective_cpus", "schedulable_idle_cpus",
     "slurm_real_memory_mib",
     "partitions", "eligible_for_full_node_submit", "eligible_reason",
@@ -426,7 +438,8 @@ def _pick(
 
 def _count_omitted(data: dict[str, object], preview: dict[str, object]) -> None:
     """An omitted repair list is different from an empty one."""
-    for name in ("retry_labels", "retry", "blockers", "missing_roots", "missing_inputs"):
+    for name in ("retry_labels", "retry", "blockers", "missing_roots", "missing_inputs",
+                 "reconciliation_required_job_ids"):
         if name not in preview and isinstance(items := data.get(name), list) and items:
             preview[name + "_count"] = len(items)
 

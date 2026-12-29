@@ -33,6 +33,7 @@ from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
 from mcp_operation_values import ordered_local_reads
 from mcp_profiles import LOCAL_BATCH_TOOLS, PURE_LOCAL_READS, local_read_arguments
 from mcp_read_cache import LocalReadCache
+from mcp_results import SCHEDULER_EXIT_FIELDS
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
@@ -80,8 +81,7 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
     if response.get("canonical_tool") == "remote_job_detail":
         keep.update({
             "SchedulerJobId", "ArrayJobId", "ArrayTaskId", "scheduler_timezone", "target",
-            "reconciliation_required_job_ids", "reconciliation_required", "exit_conflicts",
-            "BatchExitCode", "exit_code_sources", "detail_source",
+            *SCHEDULER_EXIT_FIELDS,
         })
     response["result"], response["selection"] = select_result_fields(result, fields, keep)
 
