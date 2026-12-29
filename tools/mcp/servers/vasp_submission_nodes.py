@@ -633,11 +633,7 @@ def vasp_active_submit_conflict(
             conflict["match_reason"] = reason or "same_logical_task_id"
             conflicts.append(conflict)
     blockers = []
-    if not execution_status_ok(execution) or (
-        "queue" in execution and not complete_remote_receipt(
-            execution.get("queue") or {}, allow_fixture=True, require_exit_code=False
-        )
-    ):
+    if not execution_status_ok(execution):
         blockers.append("queue_snapshot_unavailable")
     if any(job.get("match_reason") == "workdir_ambiguous" for job in conflicts):
         blockers.append("scheduler_workdir_ambiguous")

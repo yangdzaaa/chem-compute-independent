@@ -164,6 +164,42 @@ def test_shared_parser_prevents_gaussian_preflight_aliases(workdir):
         assert "queue_snapshot_unavailable" in result["blockers"]
 
 
+@pytest.mark.parametrize(("requested", "seen", "site", "blocker"), [
+    ("/test/x", "/test//x/.", "site", "active_job_for_workdir"),
+    ("/test/./x", "/test/x", "site", "active_job_for_workdir"),
+    ("/test/x", "/test/link/../x", "site", "scheduler_workdir_ambiguous"),
+    ("/test/x", "", "site", "scheduler_workdir_ambiguous"),
+    ("/test/x", "/test/x", "other", None),
+    ("/test/x", "/test/x2", "site", None),
+])
+def test_gaussian_raw_snapshot_has_same_directory_semantics(requested, seen, site, blocker):
+    gaussian = load_mcp_module("mcp_gaussian_resources")
+    snapshot = ([], [active(seen, target=site)], {"queue": {"status": "completed", "exit_code": 0}})
+    result = gaussian.gaussian_active_workdir_conflict(
+        {}, backend="remote", target="site", resolved_workdir=requested, scheduler_snapshot=snapshot,
+    )
+    assert result["status"] == ("BLOCK" if blocker else "PASS")
+    assert result["blockers"] == ([blocker] if blocker else [])
+
+
+@pytest.mark.parametrize("fault", [
+    {"timed_out": True}, {"stderr_truncated": True}, {"exit_code": False},
+    {"failure_class": "transport_unavailable"}, {"blockers": ["partial_queue"]},
+])
+@pytest.mark.parametrize("nested", [False, True])
+def test_queue_transport_failure_never_clears_the_workdir(fault, nested):
+    receipt = {"status": "completed", "exit_code": 0, **fault}
+    execution = {"queue": receipt, "queue_complete": True} if nested else receipt
+    options = dict(backend="remote", target="site", scheduler_snapshot=([], [], execution))
+    gaussian = load_mcp_module("mcp_gaussian_resources")
+    vasp = load_mcp_module("servers.vasp_submission_nodes")
+    for response in (
+        gaussian.gaussian_active_workdir_conflict({}, resolved_workdir="/test/x", **options),
+        vasp.vasp_active_submit_conflict({}, workdir="/test/x", logical_task_id="x", **options),
+    ):
+        assert response["status"] == "BLOCK" and "queue_snapshot_unavailable" in response["blockers"]
+
+
 def test_expected_queue_replays_partial_snapshot_and_independent_jobs():
     queue = load_mcp_module("servers.remote_cluster").remote_slurm_queue
     expected = {str(i): f"/run/{i}" for i in range(1, 1080)}

@@ -107,12 +107,19 @@ def normalize_remote_path_text(value: str) -> str:
 
 
 def execution_status_ok(execution: JsonDict) -> bool:
-    if "queue" in execution:
-        if execution.get("queue_complete") is False:
-            return False
-        execution = execution.get("queue") or {}
-    if not isinstance(execution, dict) or execution.get("stdout_truncated") or execution.get("exit_code") not in (0, None):
+    from chem_compute_ops.remote_observation import complete_remote_receipt
+
+    if not isinstance(execution, dict):
         return False
+    if "exit_code" in execution and (type(execution["exit_code"]) is not int or execution["exit_code"]):
+        return False
+    if any(execution.get(k) for k in ("timed_out", "stderr_truncated", "stdout_truncated",
+                                      "failure_class", "blockers")):
+        return False
+    if "queue" in execution:
+        queue = execution["queue"]
+        return (execution.get("queue_complete") is not False and isinstance(queue, dict)
+                and complete_remote_receipt(queue, allow_fixture=True, require_exit_code=False))
     if "status" in execution:
         return execution["status"] in {"fixture", "completed", "ok"}
     results = execution.get("results")

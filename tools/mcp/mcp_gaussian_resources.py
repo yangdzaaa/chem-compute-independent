@@ -5,13 +5,16 @@ import re
 import time
 from pathlib import Path
 
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, idle_cpu_upper_bound
+from chem_compute_core.slurm_queue import (
+    SLURM_TERMINAL_STATES,
+    idle_cpu_upper_bound,
+    workdir_conflict_reason,
+)
 from chem_compute_ops.project_authorization_scope import parse_resource_memory_mb
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_mcp_shared import JsonDict
 from mcp_loader import get_remote_cluster_handlers as get_remote_cluster_handlers
 from mcp_operation_values import execution_status_ok as execution_status_ok
-from mcp_operation_values import normalize_remote_path_text as normalize_remote_path_text
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
@@ -375,21 +378,24 @@ def gaussian_active_workdir_conflict(
     _, queue_rows, execution = scheduler_snapshot or collect_gaussian_scheduler_snapshot(arguments, backend, target)
     if execution.get("status") == "missing_fixture":
         return {"status": "PASS", "blockers": [], "execution": execution}
-    normalized = normalize_remote_path_text(resolved_workdir)
-    conflicts = [
-        job
-        for job in queue_rows
-        if str(job.get("state") or "").upper() not in SLURM_TERMINAL_STATES
-        and normalize_remote_path_text(str(job.get("workdir") or "")) == normalized
-    ]
-    status_ok = not conflicts and execution_status_ok(execution)
+    conflicts = []
+    for job in queue_rows:
+        if target and job.get("target") and job["target"] != target:
+            continue
+        if str(job.get("state") or "").upper() in SLURM_TERMINAL_STATES:
+            continue
+        reason = workdir_conflict_reason(resolved_workdir, str(job.get("workdir") or ""))
+        if reason:
+            conflicts.append({**job, "match_reason": reason})
     blockers = []
-    if conflicts:
+    if any(job["match_reason"] == "same_workdir" for job in conflicts):
         blockers.append("active_job_for_workdir")
+    if any(job["match_reason"] == "workdir_ambiguous" for job in conflicts):
+        blockers.append("scheduler_workdir_ambiguous")
     if not execution_status_ok(execution):
         blockers.append("queue_snapshot_unavailable")
     return {
-        "status": "PASS" if status_ok else "BLOCK",
+        "status": "BLOCK" if blockers else "PASS",
         "workdir": resolved_workdir,
         "conflicts": conflicts,
         "execution": execution,

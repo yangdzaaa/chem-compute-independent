@@ -97,6 +97,8 @@ Query exact array elements together. JobId identifies the requested element and 
 
 For a queue check, `timeout_seconds` covers the first read, a transient reconnect and rechecks for missing IDs. If `completeness` is partial, retain matching rows and inspect `missing_job_ids`, `workdir_mismatch_job_ids` and `rechecks`. Retry only the unresolved observations. When using `remote_job_detail`, accounting can fail independently of the controller. Check each source in `failed_by_job`.
 
+Use `expected_job_summary` for a named cohort. Count only rows matching the site, job and directory. A missing or ambiguous path needs reconciliation. Gaussian and VASP treat repeated separators and current-directory segments as equivalent within one site. Never infer ownership through `..`. A timeout or truncated read cannot clear a submission. `open_wait_s` sums pending intervals with site timestamps through each job's observation. `open_wait_unknown` counts the rest. Use allocated resources and running time for charges. Review terminal results separately. VASP's queue summary and stage graph describe different populations.
+
 ```json mcp=remote_slurm_queue case=verify_directory
 {"server":"remote-cluster","tool":"remote_slurm_queue","arguments":{"own_jobs_only":true,"expected_jobs":{"123_0":"/project/run_a","123_1":"/project/run_b"},"timeout_seconds":30}}
 ```
