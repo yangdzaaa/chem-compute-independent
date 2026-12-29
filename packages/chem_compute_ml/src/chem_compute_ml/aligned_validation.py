@@ -7,6 +7,7 @@ from math import isfinite
 
 import numpy as np
 
+from chem_compute_ml.candidate_eligibility import is_identifier
 from chem_compute_ml.dft_validation import (
     check_panel_constraints,
     compare_frame,
@@ -570,7 +571,7 @@ def align(rows, *, allow_pending_references=False):
         report = dict(comparison_group=name, candidate_id=key, weight_ref=model)
         reports.append(report)
         try:
-            if not all(isinstance(v, str) and v.strip() for v in (name, key)):
+            if not is_identifier(name) or not is_identifier(key):
                 raise ValueError("missing_comparison_identity")
             if "trajectory_reference" in row:
                 from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
@@ -587,7 +588,7 @@ def align(rows, *, allow_pending_references=False):
             if not isinstance(ml, dict):
                 raise ValueError("missing_ml_prediction")
             model = report["weight_ref"] = ml.get("weight_ref")
-            if not isinstance(model, str) or not model.strip():
+            if not is_identifier(model):
                 raise ValueError("missing_comparison_identity")
             sha = ml.get("weights_sha256")
             if sha is not None:

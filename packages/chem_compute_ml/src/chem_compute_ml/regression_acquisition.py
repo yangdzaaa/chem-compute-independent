@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey, verified_identifier
 from chem_compute_ml.grouped_regression import (
     MISSING_GROUP_LABELS,
     GroupedRegression,
@@ -22,10 +23,10 @@ MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_ql
 
 
 class AcquisitionRow(_Record):
-    sample_id: str
-    material_id: str
-    parent_id: str
-    rotation_group: str
+    sample_id: ExactIdentifier
+    material_id: GroupKey
+    parent_id: GroupKey
+    rotation_group: GroupKey
     cost: int = Field(ge=1)
     species: str | None = None
     element: str | None = None
@@ -73,7 +74,7 @@ class Acquisition(_Record):
     rows: list[AcquisitionRow] = Field(min_length=1)
     count: int = Field(ge=1)
     budget: int = Field(ge=1)
-    cost_unit: str
+    cost_unit: ExactIdentifier
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     constraints: AcquisitionConstraints | None = Field(
@@ -707,7 +708,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
 
 
 class FeedbackOutcome(_Record):
-    sample_id: str
+    sample_id: ExactIdentifier
     status: Literal["completed", "failed", "running", "pending", "disputed"]
     reason: str | None = None
 
@@ -748,7 +749,9 @@ def bind_feedback(previous, incoming, provenance, raw):
         and feedback.expected_artifact_sha256 != plan["artifact_sha256"]
     ):
         raise ValueError("acquisition_artifact_version_mismatch")
-    selected = {r["sample_id"]: r for r in plan["selected"]}
+    selected = {verified_identifier(r["sample_id"]): r for r in plan["selected"]}
+    if len(selected) != len(plan["selected"]):
+        raise ValueError("acquisition_feedback_duplicate_selection")
     ids = [r["sample_id"] for r in incoming]
     if len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")

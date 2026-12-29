@@ -1,13 +1,15 @@
 """Data-only snapshots for grouped tree regression."""
 
 import platform
+from collections.abc import Iterable
 from hashlib import sha256
 from math import isfinite
 from statistics import median
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_regression import (
     Candidate,
     Column,
@@ -34,6 +36,14 @@ from chem_compute_ml.portable_boosting import (
 from chem_compute_ml.regression_acquisition import Acquisition, propose
 from chem_compute_ml.regression_cache import RegressionCache
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
+    _Index = NDArray[np.intp]
+    _Scores = NDArray[np.float64]
+    _TreeColumns = tuple[_Index, _Index, _Index, _Scores, _Scores]
 
 _VIEW_FIELDS = {
     "cache_policy", "compact", "page_offset", "page_size", "expected_pool_sha256",
@@ -65,6 +75,10 @@ class IntervalContext(_Record):
     reference: str
 
 
+class _PredictionCandidate(Candidate):
+    sample_id: ExactIdentifier
+
+
 class PredictGrouped(_PredictionView):
     acquisition: Acquisition | None = None
     grid_rows: list[dict] | None = Field(default=None, min_length=1)
@@ -78,8 +92,8 @@ class PredictGrouped(_PredictionView):
     expected_dataset_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     feature_matrix: DescriptorMatrix | None = None
     features: list[Column] | None = None
-    candidates: list[Candidate] | None = None
-    local_sample_ids: list[str] = Field(default_factory=list, max_length=32)
+    candidates: list[_PredictionCandidate] | None = None
+    local_sample_ids: list[ExactIdentifier] = Field(default_factory=list, max_length=32)
     interval_policy: Literal["diagnostic", "supported_only"] = "diagnostic"
     interval_contexts: dict[str, IntervalContext] = Field(default_factory=dict)
 
@@ -301,13 +315,11 @@ def _coarse_values(matrices, values, rows):
     return coarse
 
 
-def _score_forest(trees, values, spread_rows):
+def _forest_columns(
+    trees: list[list[list[int | float]]], feature_count: int,
+) -> Iterable["_TreeColumns"]:
     import numpy as np
 
-    if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
-        raise ValueError("invalid_forest_size")
-    sums = np.zeros(len(values))
-    square_sums = np.zeros(spread_rows) if spread_rows else None
     for tree in trees:
         if not isinstance(tree, list) or not tree:
             raise ValueError("invalid_tree")
@@ -317,7 +329,7 @@ def _score_forest(trees, values, spread_rows):
                 raise ValueError("invalid_node")
             left, right, f, threshold, value = node
             if (
-                any(type(a) is not int for a in (left, right, f))
+                type(left) is not int or type(right) is not int or type(f) is not int
                 or type(threshold) is not float or not isfinite(threshold)
                 or type(value) is not float or not isfinite(value)
             ):
@@ -325,32 +337,70 @@ def _score_forest(trees, values, spread_rows):
             if left == right == -1 and f == -2:
                 continue
             if (
-                not (i < left < right < len(tree) and 0 <= f < values.shape[1])
+                not (i < left < right < len(tree) and 0 <= f < feature_count)
                 or left in pending or right in pending
             ):
                 raise ValueError("invalid_tree_edges")
             pending.update((left, right))
-        left, right, features = np.asarray([node[:3] for node in tree], dtype=np.intp).T
-        thresholds, outputs = np.asarray([node[3:] for node in tree]).T
-        rows = np.arange(len(values))
-        positions = np.zeros(len(values), dtype=np.intp)
-        while len(rows):
-            active = left[positions[rows]] != -1
-            rows = rows[active]
-            current = positions[rows]
-            positions[rows] = np.where(
-                values[rows, features[current]].astype(float) <= thresholds[current],
-                left[current],
-                right[current],
-            )
-        votes = outputs[positions]
-        sums += votes
-        if square_sums is not None:
-            square_sums += votes[:spread_rows] ** 2
+        links = np.asarray([node[:3] for node in tree], dtype=np.intp).T
+        data = np.asarray([node[3:] for node in tree], dtype=np.float64).T
+        yield links[0], links[1], links[2], data[0], data[1]
+
+
+def _population_spread(votes: "_Scores") -> "_Scores":
+    """Reuse the vote buffer. Keep squares in range and remove common offsets."""
+    import numpy as np
+
+    # Scaling by powers of two preserves represented differences. Centering
+    # before std also makes identical votes (including 0.1) exactly zero.
+    magnitude = np.maximum(votes.max(axis=0), -votes.min(axis=0))
+    exponent = np.frexp(magnitude)[1]
+    np.ldexp(votes, -exponent, out=votes)
+    votes -= votes[0].copy()
+    return np.asarray(np.ldexp(votes.std(axis=0, ddof=0), exponent), dtype=np.float64)
+
+
+def _score_forest(
+    trees: object, values: "NDArray[np.float32] | _Scores", spread_rows: int,
+) -> "tuple[_Scores, _Scores | None]":
+    import numpy as np
+
+    if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
+        raise ValueError("invalid_forest_size")
+    if not 0 <= spread_rows <= len(values):
+        raise ValueError("invalid_tree_spread_rows")
+    sums = np.zeros(len(values))
+    spread = np.empty(spread_rows) if spread_rows else None
+    # Bound the vote buffer to 8 MiB. Without acquisition keep the original
+    # streaming path and never retain votes or a second copy of the forest.
+    block = (1 << 20) // len(trees) if spread_rows else max(1, len(values))
+    columns = _forest_columns(trees, values.shape[1])
+    if len(values) > block:
+        columns = list(columns)
+    for start in range(0, max(1, len(values)), block):
+        x = values[start:start + block]
+        size = min(len(x), spread_rows - start)
+        votes = np.empty((len(trees), size)) if size > 0 else None
+        for i, (left, right, features, thresholds, outputs) in enumerate(columns):
+            rows = np.arange(len(x))
+            positions = np.zeros(len(x), dtype=np.intp)
+            while len(rows):
+                rows = rows[left[positions[rows]] != -1]
+                current = positions[rows]
+                positions[rows] = np.where(
+                    x[rows, features[current]].astype(float) <= thresholds[current],
+                    left[current],
+                    right[current],
+                )
+            predictions = outputs[positions]
+            sums[start:start + block] += predictions
+            if votes is not None:
+                votes[i] = predictions[:size]
+        if votes is not None and spread is not None:
+            spread[start:start + size] = _population_spread(votes)
     means = sums / len(trees)
-    spread = None
-    if square_sums is not None:
-        spread = np.sqrt(np.maximum(square_sums / len(trees) - means[:spread_rows] ** 2, 0))
+    if spread is not None and not np.isfinite(spread).all():
+        raise ValueError("nonfinite_tree_spread")
     return means, spread
 
 
@@ -576,6 +626,11 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         values = [c.values for c in request.candidates]
     if artifact["features"] != features or artifact["matrix_spec"] != spec:
         raise ValueError("preprocessing_mismatch")
+    for name, plan in (("acquisition", request.acquisition), ("screen", request.screen)):
+        if plan is not None and (
+            len(plan.rows) != len(ids) or {row.sample_id for row in plan.rows} != set(ids)
+        ):
+            raise ValueError(f"{name}_candidate_set_mismatch")
     dtype = np.float32 if forest else np.float64
     x = np.asarray(values, dtype=dtype)
     if (

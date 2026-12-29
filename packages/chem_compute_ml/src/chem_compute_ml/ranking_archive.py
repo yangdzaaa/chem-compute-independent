@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from chem_compute_ml.active_learning import (
     MlActiveLearningBridge,
     MlActiveLearningBridgeRequest,
+    _derive_bridge,
     build_ml_active_learning_bridge,
 )
 
@@ -44,16 +45,17 @@ class MlRankingSnapshot(BaseModel):
 
     @model_validator(mode="after")
     def validate_derivation(self) -> MlRankingSnapshot:
-        request = MlActiveLearningBridgeRequest.model_validate_json(self.request.model_dump_json())
         bridge = MlActiveLearningBridge.model_validate_json(self.bridge.model_dump_json())
-        if bridge != build_ml_active_learning_bridge(request):
+        # build_ml_active_learning_bridge already reconstructs the request and
+        # rereads its original files. A second reconstruction adds no evidence.
+        if bridge != build_ml_active_learning_bridge(self.request):
             raise ValueError("ranking archive derived content drift")
         return self
 
 
 def build_ml_ranking_snapshot(request: MlActiveLearningBridgeRequest) -> MlRankingSnapshot:
     request = MlActiveLearningBridgeRequest.model_validate_json(request.model_dump_json())
-    return MlRankingSnapshot(request=request, bridge=build_ml_active_learning_bridge(request))
+    return MlRankingSnapshot(request=request, bridge=_derive_bridge(request))
 
 
 def _decode(record: DurableStateRecord, key: DurableStateKey) -> MlActiveLearningBridge:

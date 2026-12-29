@@ -1,22 +1,23 @@
 """Validate per-composition screening of unseen candidates against aligned references."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_regression import LabelEvidence, _Record, _strata
 from chem_compute_ml.matrix_regression import candidate_metadata_matches, digest
 from chem_compute_ml.split_calibration import components
 
 
 class ScreenRow(_Record):
-    sample_id: str
-    task_id: str
+    sample_id: ExactIdentifier
+    task_id: ExactIdentifier
     source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
-    material_id: str
-    parent_id: str
-    rotation_group: str
-    comparison_group: str
+    material_id: ExactIdentifier
+    parent_id: ExactIdentifier
+    rotation_group: ExactIdentifier
+    comparison_group: ExactIdentifier
     composition: str
     species: str
     element: str
@@ -46,6 +47,14 @@ class Screen(_Record):
     degeneracy_ev: float = Field(ge=0)
     validity_rule: str
     draw: Draw | None = None
+
+    @model_validator(mode="after")
+    def check_group_sizes(self) -> "Screen":
+        counts = Counter(row.comparison_group for row in self.rows)
+        for name, size in counts.items():
+            if self.k > size:
+                raise ValueError(f"incomparable_screen_group:{name}")
+        return self
 
 
 def evaluate_screen(request, predictions, provenance, metadata=None):
@@ -132,9 +141,7 @@ def evaluate_screen(request, predictions, provenance, metadata=None):
     if plan.expected_design_sha256 is not None and set(plan.expected_design_sha256) != set(grouped):
         raise ValueError("screening_group_drift")
     for name, items in sorted(grouped.items()):
-        if len({(r.composition, r.element, r.species) for r, _, _ in items}) != 1 or plan.k > len(
-            items
-        ):
+        if len({(r.composition, r.element, r.species) for r, _, _ in items}) != 1:
             raise ValueError(f"incomparable_screen_group:{name}")
         bound = sorted(p["prediction"] for _, _, p in items)[plan.k - 1] + plan.degeneracy_ev
         candidates = []

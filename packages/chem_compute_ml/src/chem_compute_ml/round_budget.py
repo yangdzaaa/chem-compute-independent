@@ -4,13 +4,16 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal
 
-from chem_compute_core.candidate_eligibility import candidate_exclusion
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from chem_compute_ml.candidate_eligibility import (
     candidate_parent,
+    candidate_reference,
+    finite_number,
     protect_siblings,
+    selection_exclusion,
+    validate_uncertainty,
     verified_identifier,
 )
 from chem_compute_ml.target_units import validate_prediction_pool
@@ -39,8 +42,8 @@ class _Baseline(_Model):
 
 class _Stability(_Model):
     """Ordered leading candidates on prior rounds and a separate verification."""
-    previous_top: tuple[tuple[Ref, ...], ...] = Field(min_length=2)
-    independent_top: tuple[Ref, ...] = Field(min_length=1)
+    previous_top: tuple[tuple[Identifier, ...], ...] = Field(min_length=2)
+    independent_top: tuple[Identifier, ...] = Field(min_length=1)
     evidence_ref: Identifier
 
     @model_validator(mode="after")
@@ -79,7 +82,7 @@ class _Objective(_Model):
 
     def priority(self, row: dict[str, Any], uncertainty_field: str) -> float | None:
         x = row.get("prediction")
-        if isinstance(x, bool) or not isinstance(x, (float, int)) or not math.isfinite(x):
+        if not finite_number(x):
             raise ValueError("objective ranking requires finite predictions")
         if self.max_uncertainty is not None:
             if uncertainty_field not in row:
@@ -108,10 +111,10 @@ class RoundBudget(_Model):
     spent: Units
     reserved: Units
     max_new_parents: Units
-    candidates: dict[Ref, _CandidateCost] = Field(min_length=1)
+    candidates: dict[Identifier, _CandidateCost] = Field(min_length=1)
     known_parent_refs: tuple[Identifier, ...] = ()
     held_out_parent_refs: tuple[Identifier, ...] = ()
-    exclude_candidates: tuple[Ref, ...] = ()
+    exclude_candidates: tuple[Identifier, ...] = ()
     baseline: _Baseline | None = None
     stability: _Stability | None = None
     objective: _Objective | None = None
@@ -137,13 +140,22 @@ def select_round(
     model_unit: str | None = None,
 ) -> tuple[list[dict[str, Any]], RoundDecision]:
     """Select in acquisition order and report additional family vetoes to the bridge."""
-    refs = {item["candidate_ref"] for item in ranked}
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError("top_k must be a positive integer")
+    if verified_identifier(uncertainty_field) == "prediction":
+        raise ValueError("uncertainty_field must be separate from prediction")
+    refs = {candidate_reference(item) for item in ranked}
+    if len(refs) != len(ranked):
+        raise ValueError("duplicate candidate_ref in round ranking")
     costs = budget.candidates
     withheld = dict(eligibility_exclusions or {})
     # Imported benchmarks can omit disqualified rows. Either a full cost
     # manifest or one restricted to the remaining pool is sufficient.
     pool = refs | withheld.keys()
-    if costs.keys() not in (refs, pool) or not set(budget.exclude_candidates) <= pool:
+    # Older imports omitted the exact CSV matches before attaching prices.
+    # Continue accepting that complete manifest, but never an arbitrary subset.
+    legacy = pool - {k for k, reason in withheld.items() if reason == "known_frozen_label_key"}
+    if costs.keys() not in (refs, pool, legacy) or not set(budget.exclude_candidates) <= pool:
         raise ValueError("costs must cover the exact candidate pool and exclusions must belong to it")
     if budget.objective:
         if budget.objective.target_column != target_column:
@@ -161,7 +173,7 @@ def select_round(
     for row in ranked:
         ref = row["candidate_ref"]
         declared = candidate_parent(row)
-        if cause := candidate_exclusion(row):
+        if cause := selection_exclusion(row):
             withheld[ref] = cause
         elif declared == "":
             withheld[ref] = "unverified"
@@ -189,6 +201,7 @@ def select_round(
             # Never consume the slot or charge a row the bridge cannot emit.
             skipped["missing_uncertainty"] = skipped.get("missing_uncertainty", 0) + 1
         else:
+            validate_uncertainty(row[uncertainty_field])
             eligible.append(row)
 
     for cause in withheld.values():

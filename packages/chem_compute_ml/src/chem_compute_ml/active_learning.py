@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import math
+from heapq import nsmallest
 from typing import Any, Literal
 
 from chem_compute_core.contracts import (
@@ -18,7 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from chem_compute_ml.candidate_eligibility import (
     benchmark_filter,
     candidate_parent,
+    candidate_reference,
+    finite_number,
     protect_siblings,
+    validate_uncertainty,
+    verified_identifier,
 )
 from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionBinding,
@@ -66,18 +70,23 @@ class ExternalEvaluationRequest(BaseModel):
 class MlActiveLearningSelectionCriterion(BaseModel):
     criterion_id: str
     acquisition_function: str
-    score_field: str
-    uncertainty_field: str
+    score_field: str = Field(description="Acquisition score column, distinct from uncertainty_field.")
+    uncertainty_field: str = Field(
+        description="Separate nonnegative uncertainty column. Do not use the prediction or score column."
+    )
     direction: str
     evidence_refs: tuple[str, ...] = Field(min_length=1)
     rationale: str
 
     @model_validator(mode="after")
     def validate_criterion(self) -> MlActiveLearningSelectionCriterion:
-        require_non_empty(self.criterion_id, "criterion_id")
-        require_non_empty(self.acquisition_function, "acquisition_function")
-        require_non_empty(self.score_field, "score_field")
-        require_non_empty(self.uncertainty_field, "uncertainty_field")
+        for value in (
+            self.criterion_id, self.acquisition_function, self.score_field, self.uncertainty_field,
+            *self.evidence_refs,
+        ):
+            verified_identifier(value)
+        if self.uncertainty_field in (self.score_field, "prediction"):
+            raise ValueError("uncertainty_field must be distinct from score_field and prediction")
         require_non_empty(self.direction, "direction")
         require_non_empty(self.rationale, "rationale")
         if self.direction != "descending":
@@ -102,12 +111,11 @@ class MlModelRegistryCandidate(BaseModel):
 
     @model_validator(mode="after")
     def enforce_registry_boundary(self) -> MlModelRegistryCandidate:
-        require_non_empty(self.candidate_id, "candidate_id")
-        require_non_empty(self.model_card_ref, "model_card_ref")
-        require_non_empty(self.model_family, "model_family")
-        require_non_empty(self.training_preview_ref, "training_preview_ref")
-        require_non_empty(self.training_evidence_ref, "training_evidence_ref")
-        require_non_empty(self.model_output_contract_ref, "model_output_contract_ref")
+        for ref in (
+            self.candidate_id, self.model_card_ref, self.model_family, self.training_preview_ref,
+            self.training_evidence_ref, self.model_output_contract_ref, *self.metric_evidence_refs,
+        ):
+            verified_identifier(ref)
         if self.registry_status != "registry_review_pending":
             raise MlQualificationBoundaryError(
                 "ML model registry candidates must stay registry_review_pending"
@@ -166,6 +174,13 @@ class MlPredictionProvenance(BaseModel):
 
     @model_validator(mode="after")
     def validate_reference_lists(self) -> MlPredictionProvenance:
+        for ref in (
+            self.dataset_ref, self.feature_recipe_ref, self.split_strategy_ref,
+            self.model_artifact_ref, self.model_family, self.model_output_contract_ref,
+            self.training_profile_ref, self.training_preview_ref, self.training_evidence_ref,
+            self.benchmark_id, self.candidate_pool_ref, *self.source_refs,
+        ):
+            verified_identifier(ref)
         for name in ("source_refs", "group_columns"):
             refs = getattr(self, name)
             for ref in refs:
@@ -200,9 +215,9 @@ class MlCampaignTaskProposal(BaseModel):
     proposal_kind: str = "campaign_task_candidate"
     campaign_task_ref: str
     candidate_ref: str
-    rank: int = Field(gt=0)
-    selection_score: float
-    uncertainty: float
+    rank: int = Field(gt=0, strict=True)
+    selection_score: float = Field(strict=True, allow_inf_nan=False)
+    uncertainty: float = Field(strict=True, ge=0, allow_inf_nan=False)
     selection_criterion_ref: str
     selection_rationale: str
     evidence_refs: list[str] = Field(min_length=1)
@@ -213,11 +228,12 @@ class MlCampaignTaskProposal(BaseModel):
 
     @model_validator(mode="after")
     def enforce_proposal_boundary(self) -> MlCampaignTaskProposal:
-        require_non_empty(self.proposal_id, "proposal_id")
+        for ref in (
+            self.proposal_id, self.campaign_task_ref, self.candidate_ref,
+            self.selection_criterion_ref, *self.evidence_refs,
+        ):
+            verified_identifier(ref)
         require_non_empty(self.proposal_kind, "proposal_kind")
-        require_non_empty(self.campaign_task_ref, "campaign_task_ref")
-        require_non_empty(self.candidate_ref, "candidate_ref")
-        require_non_empty(self.selection_criterion_ref, "selection_criterion_ref")
         require_non_empty(self.selection_rationale, "selection_rationale")
         if self.proposal_kind != "campaign_task_candidate":
             raise MlQualificationBoundaryError(
@@ -254,7 +270,10 @@ class MlActiveLearningBridgeRequest(BaseModel):
     benchmark_payload: dict[str, Any] = Field(min_length=1)
     acquisition_function: str
     selection_criteria: tuple[MlActiveLearningSelectionCriterion, ...] = Field(min_length=1)
-    top_k: int = Field(gt=0, strict=True)
+    top_k: int = Field(
+        gt=0, strict=True,
+        description="Upper bound within the original candidate pool, before eligibility and budget filters.",
+    )
     round_budget: RoundBudget | None = Field(default=None, exclude_if=lambda value: value is None)
     source_refs: list[str] = Field(default_factory=list)
     candidate_predictions: MlCandidatePredictionReceipt | None = Field(
@@ -263,8 +282,15 @@ class MlActiveLearningBridgeRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_request(self) -> MlActiveLearningBridgeRequest:
-        require_non_empty(self.request_id, "request_id")
-        require_non_empty(self.candidate_pool_ref, "candidate_pool_ref")
+        verified_identifier(self.request_id)
+        verified_identifier(self.candidate_pool_ref)
+        preview = self.training_preview
+        for ref in (
+            preview.model_family, preview.training_profile_ref,
+            preview.model_output_contract.contract_id, preview.model_output_contract.model_artifact_ref,
+            *preview.source_refs, *self.source_refs,
+        ):
+            verified_identifier(ref)
         require_non_empty(self.acquisition_function, "acquisition_function")
         for criterion in self.selection_criteria:
             if criterion.acquisition_function != self.acquisition_function:
@@ -288,7 +314,8 @@ class MlActiveLearningBridgeRequest(BaseModel):
             if (
                 self.training_preview.prediction_evaluation != receipt.request.evaluation_receipt
                 or self.candidate_pool_ref != receipt.request.candidate_pool_ref
-                or self.benchmark_payload != receipt.benchmark_payload
+                or durable_state_payload_sha256(self.benchmark_payload)
+                != durable_state_payload_sha256(receipt.benchmark_payload)
                 or self.acquisition_function != receipt.request.acquisition_function
                 or len(self.selection_criteria) != 1
                 or self.selection_criteria[0].score_field != "score"
@@ -384,13 +411,27 @@ def build_ml_active_learning_bridge(
 ) -> MlActiveLearningBridge:
     # Reconstruct copied/nested models before deriving persistent proposals.
     request = MlActiveLearningBridgeRequest.model_validate_json(request.model_dump_json())
+    return _derive_bridge(request)
+
+
+def _derive_bridge(request: MlActiveLearningBridgeRequest) -> MlActiveLearningBridge:
+    """Derive from a freshly validated request, without reopening its sources."""
     if len(request.selection_criteria) != 1:
         raise ValueError("candidate ranking requires exactly one explicit selection criterion")
     criterion = request.selection_criteria[0]
+    if "benchmark_id" in request.benchmark_payload:
+        verified_identifier(request.benchmark_payload["benchmark_id"])
     withheld = _validate_candidates(request.benchmark_payload, criterion)
     scores = request.benchmark_payload.get("candidate_scores", [])
+    pool_size = len(scores)
     if request.candidate_predictions:
+        pool_size = len(request.candidate_predictions.candidate_scores)
         withheld.update(request.candidate_predictions.eligibility_exclusions)
+        if request.round_budget:
+            for entry in request.candidate_predictions.exclusions or ():
+                withheld.setdefault(entry.candidate_ref, entry.reason)
+    if request.top_k > pool_size:
+        raise ValueError("top_k exceeds the original candidate pool")
     limit = len(scores) if request.round_budget else request.top_k
     ranked_records = _ranked_candidate_records(
         request.benchmark_payload, limit, criterion.score_field, withheld=withheld
@@ -404,26 +445,22 @@ def build_ml_active_learning_bridge(
         unit = target_unit(request.candidate_predictions.request.target_unit, unit)
     objective = request.round_budget.objective if request.round_budget else None
     target = preview.model_output_contract.target_column
+    schema = preview.model_output_contract.prediction_schema
     if objective or any("prediction" in row for row in scores):
         if request.benchmark_payload.get("target_column", target) != target:
             raise ValueError("benchmark target differs from model output target")
         unit = prediction_unit(request.benchmark_payload, unit)
-        if objective:
-            for metadata in (preview.model_output_contract.prediction_schema, request.benchmark_payload):
-                if "uncertainty_unit" in metadata:
-                    target_unit(metadata["uncertainty_unit"], objective.unit)
-            # select_round checks the ranked predictions. Check excluded
-            # rows here, including units declared on failed attempts.
-            unchecked = (row for row in scores if row["candidate_ref"] in withheld)
-        else:
-            unchecked = (row for row in scores if "prediction" in row)
-        if not objective or withheld:
-            validate_prediction_pool(
-                unchecked, target_column=target,
-                model_unit=unit, metrics=preview.metric_results,
-                objective_unit=objective.unit if objective else None,
-                excluded_attempts=objective is not None,
-            )
+    elif "target_unit" in request.benchmark_payload:
+        unit = target_unit(request.benchmark_payload["target_unit"], unit)
+    # select_round checks predictions used for an objective. Here check
+    # declarations on the batch, excluded attempts and score-only rankings.
+    validate_prediction_pool(
+        (row for row in scores if row["candidate_ref"] in withheld) if objective else scores,
+        target_column=target, model_unit=unit, metrics=preview.metric_results,
+        objective_unit=objective.unit if objective else None,
+        excluded_attempts=objective is not None,
+        uncertainty_sources=(schema, request.benchmark_payload),
+    )
     if request.round_budget:
         # Reduced price lists can omit held-out rows. Keep the actual family
         # binding even when it appears only on a withheld prediction.
@@ -533,22 +570,23 @@ def _ranked_candidate_records(
     payload: dict[str, Any], top_k: int, score_field: str = "score",
     *, withheld: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    rows = payload.get("candidate_scores", [])
     if withheld is None:
-        reason = benchmark_filter(payload)
-        candidates = (row for row in rows if not reason(row))
-    else:
-        candidates = (row for row in rows if row["candidate_ref"] not in withheld)
-    ranked = sorted(
-        candidates,
-        key=lambda item: (-float(item[score_field]), str(item["candidate_ref"])),
-    )
-    return [dict(item) for item in ranked[:top_k] if item.get("candidate_ref")]
+        withheld = _validate_candidates(payload, None, score_field=score_field)
+    rows = payload.get("candidate_scores", [])
+    candidates = [row for row in rows if row["candidate_ref"] not in withheld]
+    # Taking a small prefix should not require a full sort of a large pool.
+    # A budgeted round still needs all records for parent and cost filtering.
+    ranked = nsmallest(top_k, candidates, key=lambda item: (-item[score_field], item["candidate_ref"]))
+    return [dict(item) for item in ranked]
 
 
 def _validate_candidates(
-    payload: dict[str, Any], criterion: MlActiveLearningSelectionCriterion
+    payload: dict[str, Any], criterion: MlActiveLearningSelectionCriterion | None,
+    *, score_field: str = "score",
 ) -> dict[str, str]:
+    if criterion is not None:
+        score_field = criterion.score_field
+    uncertainty_field = criterion.uncertainty_field if criterion else "uncertainty"
     candidates = payload.get("candidate_scores", [])
     if not isinstance(candidates, list):
         raise ValueError("candidate_scores must be a list")
@@ -559,9 +597,9 @@ def _validate_candidates(
     for item in candidates:
         if not isinstance(item, dict):
             raise ValueError("candidate score must be an object")
-        candidate = item.get("candidate_ref")
-        if not isinstance(candidate, str) or not candidate or candidate != candidate.strip() or candidate in seen:
-            raise ValueError("candidate_ref must be non-empty and unique with no surrounding whitespace")
+        candidate = candidate_reference(item)
+        if candidate in seen:
+            raise ValueError("candidate_ref must be unique")
         seen.add(candidate)
         parent = candidate_parent(item)
         if parent:
@@ -569,21 +607,17 @@ def _validate_candidates(
         reason = rejection(item) or ("unverified" if parent == "" else None)
         if reason:
             withheld[candidate] = reason
-        for field in (criterion.score_field, criterion.uncertainty_field):
-            # Missing uncertainty is an explainable blocked bridge, as before.
-            if reason and item.get(field) is None:
-                continue
-            if field == criterion.uncertainty_field and field not in item:
-                continue
-            value = item.get(field)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-            ):
-                raise ValueError(f"candidate {field} must be finite numeric data")
-            if field == criterion.uncertainty_field and value < 0:
-                raise ValueError("candidate uncertainty must be non-negative")
+        value = item.get(score_field)
+        if not (reason and value is None) and not finite_number(value):
+            raise ValueError(f"candidate {score_field} must be finite numeric data")
+        if "prediction" in item and not (reason and item["prediction"] is None) and not finite_number(
+            item["prediction"]
+        ):
+            raise ValueError("candidate prediction must be finite numeric data")
+        # An absent uncertainty can be reported and skipped. A present value
+        # must not be coerced into a usable uncertainty, even when it is zero.
+        if uncertainty_field in item and not (reason and item[uncertainty_field] is None):
+            validate_uncertainty(item[uncertainty_field])
     protect_siblings(parents, withheld)
     return withheld
 
@@ -771,6 +805,20 @@ def _campaign_task_proposals(
                     ),
                 }
             )
+        evidence_refs = [
+            evidence.evidence_id,
+            training.metric_evidence_record.evidence_id,
+        ]
+        if request.candidate_predictions:
+            evidence_refs.extend((
+                request.candidate_predictions.receipt_sha256,
+                request.candidate_predictions.request.pool_artifact.artifact_id,
+                request.candidate_predictions.request.prediction_artifact.artifact_id,
+            ))
+        # The standalone queue proposal must retain selection sources even
+        # when they appear only on the criterion, not on the training preview.
+        recorded = set(evidence_refs).union(candidate_provenance.source_refs)
+        evidence_refs.extend(ref for ref in dict.fromkeys(criterion.evidence_refs) if ref not in recorded)
         proposals.append(
             MlCampaignTaskProposal(
                 proposal_id=f"proposal.{request.request_id}.{rank}",
@@ -786,19 +834,7 @@ def _campaign_task_proposals(
                     f"{criterion.uncertainty_field}={uncertainty}; "
                     f"evidence={evidence.evidence_id}"
                 ),
-                evidence_refs=[
-                    evidence.evidence_id,
-                    request.training_preview.metric_evidence_record.evidence_id,
-                    *(
-                        [
-                            request.candidate_predictions.receipt_sha256,
-                            request.candidate_predictions.request.pool_artifact.artifact_id,
-                            request.candidate_predictions.request.prediction_artifact.artifact_id,
-                        ]
-                        if request.candidate_predictions
-                        else []
-                    ),
-                ],
+                evidence_refs=evidence_refs,
                 required_next_actions=[
                     "create_campaign_task_after_review",
                     "bind_external_evaluation_authorization_before_resource_use",

@@ -34,15 +34,25 @@ def validate_prediction_pool(
     rows: Iterable[Mapping[str, object]], *, target_column: str, model_unit: str | None,
     metrics: Mapping[str, float], objective_unit: str | None = None,
     excluded_attempts: bool = False,
+    uncertainty_sources: Iterable[Mapping[str, object]] = (),
 ) -> None:
     # Legacy previews named their target-scale error metric explicitly in eV.
     if metrics.keys() & {"mae_ev", "rmse_ev"}:
         model_unit = target_unit("eV", model_unit)
     if objective_unit is not None and model_unit is not None:
         target_unit(model_unit, objective_unit)
+    sigma_unit = objective_unit or model_unit
+    for source in uncertainty_sources:
+        if "uncertainty_unit" in source:
+            sigma_unit = target_unit(source["uncertainty_unit"], sigma_unit)
     scale = objective_unit
     missing = False
     for row in rows:
+        if "uncertainty_unit" in row:
+            sigma_unit = target_unit(row["uncertainty_unit"], sigma_unit)
+        if objective_unit is None and "prediction" not in row:
+            # Legacy score-only rows may use "unit" for acquisition utility.
+            continue
         if row.get("target_column", target_column) != target_column:
             raise ValueError("candidate target differs from model output target")
         if excluded_attempts and row.get("prediction") is None:
@@ -59,3 +69,5 @@ def validate_prediction_pool(
     # Old score-only orderings had no physical objective and no unit metadata.
     if missing and scale is not None:
         raise ValueError("a declared prediction unit is required for every candidate")
+    if sigma_unit is not None and scale is not None:
+        target_unit(sigma_unit, scale)
