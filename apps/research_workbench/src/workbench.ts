@@ -45,7 +45,7 @@ class Workbench {
   private readonly fileStatus = document.createElement("span");
   private readonly tabs = new Map<View, HTMLButtonElement>();
   private readonly content = document.createElement("div");
-  private readonly results = document.createElement("iframe");
+  private results = document.createElement("iframe");
   private readonly workspaces = new Map<string, Workspace>();
   private readonly hub: HubPane;
   private readonly availability = document.createElement("p");
@@ -270,7 +270,15 @@ class Workbench {
     const url = new URL("/results/index.html", location.origin);
     url.searchParams.set("api_base", "/"); url.searchParams.set("project", this.active.api.project.id);
     if (this.active.tasks.taskId) url.searchParams.set("task", this.active.tasks.taskId);
-    this.results.src = url.toString();
+    // Navigating an existing iframe keeps the old project's document visible
+    // until the response arrives. Detach it before switching result scope.
+    const next = document.createElement("iframe");
+    next.title = this.results.title;
+    next.className = this.results.className;
+    next.hidden = this.results.hidden;
+    next.src = url.toString();
+    this.results.replaceWith(next);
+    this.results = next;
   }
 
   private dirty(workspace: Workspace): boolean { return workspace.files?.dirty || workspace.structure.dirty || workspace.parameters.dirty; }

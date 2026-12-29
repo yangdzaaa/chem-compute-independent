@@ -360,8 +360,25 @@ def build_result_note(
         outcar = outcar if isinstance(outcar, Mapping) else {}
         if convergence.get("status") == "not_converged":
             codes.append("vasp_not_converged")
-        if outcar.get("nelm_reached") is True:
-            codes.append("vasp_electronic_not_converged")
+        diagnostic = data.get("diagnostic_summary")
+        if isinstance(diagnostic, Mapping):
+            total = diagnostic.get("complete_steps")
+            if type(total) is int and total > 0:
+                counts = []
+                for key, label in (("nonconverged_steps", "SCF 未收敛"), ("unknown_scf_steps", "未确认"),
+                                   ("nelm_limit_contacts", "NELM 触限")):
+                    count = diagnostic.get(key)
+                    if type(count) is int and 0 <= count <= total:
+                        counts.append(f"{label} {count}/{total}")
+                if counts:
+                    findings.append("完整帧 · " + " · ".join(counts))
+                if (diagnostic.get("latest_frame_confirmed") is True
+                        and outcar.get("latest_force_block_complete") is not False):
+                    scf = diagnostic.get("endpoint_scf_converged")
+                    if scf is True:
+                        findings.append("末帧 SCF 收敛。")
+                    elif scf is False:
+                        codes.append("vasp_electronic_not_converged")
         if outcar.get("error_markers"):
             codes.append("vasp_runtime_error")
         if data.get("failure_class") == "completed_without_required_accuracy":

@@ -9,7 +9,7 @@ from typing import Any
 
 from chem_compute_core.stage_response import stage_response_from_payload
 
-from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning, same_outcar
+from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning
 from chem_compute_ops.workbench_gaussian_geometry import gaussian_geometry_findings
 from chem_compute_ops.workbench_projection_values import (
     _IDENTITY_DRIFT_REASON,
@@ -56,11 +56,14 @@ from chem_compute_ops.workbench_result_notes import (
     build_status_note,
     diagnostic_needs_attention,
 )
+from chem_compute_ops.workbench_vasp_sources import observed_sources, source_problem
 
 
 def _operation_note(
     result: Mapping[str, Any],
     *,
+    source_issues: Mapping[str, str],
+    binding: Mapping[str, Any],
     safe_engine: Any,
     safe_action: Any,
     status: Any,
@@ -72,10 +75,18 @@ def _operation_note(
     intermediate_notice: Any,
 ) -> Any:
     recorded_at = _utc_now()
+    analysis = result.get("analysis_result")
+    if safe_engine == "vasp" and isinstance(analysis, Mapping):
+        if "OUTCAR" in source_issues:
+            analysis = {k: v for k, v in analysis.items() if k not in (
+                "outcar_summary", "diagnostic_summary", "convergence", "failure_class"
+            )}
+        if "DOSCAR" in source_issues:
+            analysis = {k: v for k, v in analysis.items() if k != "plot_data"}
     result_note = (
         build_result_note(
             engine=safe_engine,
-            analysis=result.get("analysis_result"),
+            analysis=analysis,
             warnings=warnings,
             blockers=blockers,
             operation_status=status,
@@ -113,25 +124,21 @@ def _operation_note(
         if safe_action == "analyze" and safe_engine == "vasp":
             origin_labels = {"collected": "集群结果收集", "local_import": "本地导入"}
             origin = origin_labels.get(str(result.get("output_origin") or ""), "来源未声明")
-            identity = result.get("output_identity")
-            file_names = (
-                sorted(
-                    name
-                    for name in identity
-                    if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
-                )
-                if isinstance(identity, Mapping)
-                else []
-            )
-            result_note.findings.insert(
-                0, f"来源：{origin}；已绑定输出文件：{len(file_names)} 个。"
-            )
+            files = binding["output_identity"]
+            if source_issues:
+                names = observed_sources(result).union(source_issues)
+                usable = sum(name in files and name not in source_issues for name in names)
+                result_note.findings.insert(0, f"来源：{origin}。可用图源标识 {usable}/{len(names)}。")
+                result_note.findings.extend(source_issues.values())
+            else:
+                result_note.findings.insert(0, f"来源：{origin}；已绑定输出文件：{len(files)} 个。")
             parser_contract = result.get("parser_contract")
             if result.get("output_parsed") is True and isinstance(parser_contract, str):
                 result_note.findings.insert(1, f"解析：成功（{parser_contract}）。")
             elif result.get("output_parsed") is not True:
                 result_note.findings.insert(1, "解析：尚未确认。")
-            analysis = result.get("analysis_result")
+            if "OUTCAR" in source_issues:
+                return result_note
             analysis = analysis if isinstance(analysis, Mapping) else {}
             outcar = analysis.get("outcar_summary")
             outcar = outcar if isinstance(outcar, Mapping) else {}
@@ -149,10 +156,6 @@ def _operation_note(
                 )
             forces = analysis.get("force_summary")
             forces = forces if isinstance(forces, Mapping) else outcar
-            source = _output_binding(result)["output_identity"].get("OUTCAR", {})
-            if not same_outcar(outcar, source) or not same_outcar(forces, source):
-                result_note.findings.append("力数据与 OUTCAR 来源不一致，无法核实力值。")
-                return result_note
             if any(s.get("force_scope") == "finite_difference_series" for s in (forces, outcar)):
                 return result_note
             all_atom = magnitude(forces.get("max_force_ev_per_ang"))
@@ -293,6 +296,8 @@ def _operation_task(
 def _operation_rows(
     result: Mapping[str, Any],
     *,
+    binding: Mapping[str, Any],
+    source_issues: Mapping[str, str],
     safe_engine: Any,
     safe_task: Any,
     safe_action: Any,
@@ -340,11 +345,9 @@ def _operation_rows(
     raw_results.extend(scheduler_rows)
     analysis = result.get("analysis_result")
     if safe_engine == "vasp" and isinstance(analysis, Mapping) and "max_force_ev_per_ang" in analysis:
-        source = _output_binding(result)["output_identity"].get("OUTCAR", {})
         raw = magnitude(analysis["max_force_ev_per_ang"])
-        if raw is None or any(
-            not same_outcar(summary, source)
-            or summary.get("force_scope") == "finite_difference_series"
+        if raw is None or "OUTCAR" in source_issues or any(
+            summary.get("force_scope") == "finite_difference_series"
             or magnitude(summary.get("max_force_ev_per_ang", raw)) != raw
             for summary in (analysis.get("outcar_summary"), analysis.get("force_summary"))
             if isinstance(summary, Mapping)
@@ -359,10 +362,15 @@ def _operation_rows(
             action=safe_action,
         )
     )
+    if "OUTCAR" in source_issues:
+        for row in raw_results:
+            if row["type"] == "energy_ev":
+                row.update(status="pending", value=None)
     for row in raw_results:
         row["task_ids"] = [task_key]
         row["calculation_id"] = calculation_id
-        row.update(_output_binding(result) if safe_action == "analyze" or intermediate else {})
+        if safe_action == "analyze" or intermediate:
+            row.update(binding)
     return raw_results
 
 
@@ -372,6 +380,7 @@ def _operation_visuals(
     raw_results: Any,
     structures: Any,
     *,
+    binding: Mapping[str, Any],
     safe_engine: Any,
     safe_task: Any,
     safe_action: Any,
@@ -401,7 +410,7 @@ def _operation_visuals(
     )
     for figure in figures:
         figure.calculation_id = calculation_id
-        for key, value in _output_binding(result).items():
+        for key, value in binding.items():
             setattr(figure, key, value)
         for series in figure.series:
             series.calculation_id = calculation_id
@@ -409,7 +418,7 @@ def _operation_visuals(
                 point.calculation_id = calculation_id
     for energy_point in energy_path:
         energy_point.calculation_id = calculation_id
-        for key, value in _output_binding(result).items():
+        for key, value in binding.items():
             setattr(energy_point, key, value)
     if structures:
         reference = WorkbenchReference(ref_id=structures[-1].structure_id, ref_type="structure")
@@ -455,6 +464,13 @@ def _operation_projection_update(
         + _analysis_warnings(result.get("analysis_result"))
     )
     intermediate = safe_action == "status" and result.get("intermediate_observation") is True
+    source_issues: dict[str, str] = {}
+    if safe_engine == "vasp":
+        for filename in ("OSZICAR", "OUTCAR", "DOSCAR"):
+            if problem := source_problem(result, filename):
+                source_issues[filename] = problem
+                if problem not in warnings:
+                    warnings.append(problem)
     intermediate_notice = "计算运行中: 能量和结构仅为临时观察, 不代表最终收敛或自由能结果"
     if intermediate and intermediate_notice not in warnings:
         warnings.append(intermediate_notice)
@@ -493,6 +509,8 @@ def _operation_projection_update(
         warnings.append("尚未提取到完整结构; 请查看解析器诊断, 其他结果继续保留")
     result_note = _operation_note(
         result,
+        source_issues=source_issues,
+        binding=binding,
         safe_engine=safe_engine,
         safe_action=safe_action,
         status=status,
@@ -531,23 +549,40 @@ def _operation_projection_update(
     )
     raw_results = _operation_rows(
         result,
+        binding=binding,
+        source_issues=source_issues,
         safe_engine=safe_engine,
         safe_task=safe_task,
         safe_action=safe_action,
         status=status,
         source_id=source_id,
-        warnings=warnings,
+        # A source check describes the current snapshot. Keep it in the
+        # stage and figure, not in the persistent engine-warning CSV.
+        warnings=[warning for warning in warnings if warning not in source_issues.values()],
         blockers=blockers,
         scheduler_rows=scheduler_rows,
         task_key=task_key,
         calculation_id=calculation_id,
         intermediate=intermediate,
     )
+    if safe_engine == "vasp" and "OUTCAR" in observed_sources(result):
+        # Do not merge an older observation back into an invalidated slot.
+        supplied = {row["result_id"] for row in raw_results}
+        for key in ("energy_ev", "max_force_ev_per_ang"):
+            slot = _stable_id(f"metric:vasp:{safe_task}:{safe_action}:{key}")
+            if slot in supplied:
+                continue
+            prior = next((r for r in current.raw_results if r.get("result_id") == slot), None)
+            if prior:
+                raw_results.append({"result_id": slot, "task_ids": [task_key], "type": key,
+                                    "source": source_id, "calculation_id": calculation_id, **binding,
+                                    "label": prior["label"], "value": None, "status": "pending"})
     figures, energy_path = _operation_visuals(
         current,
         result,
         raw_results,
         structures,
+        binding=binding,
         safe_engine=safe_engine,
         safe_task=safe_task,
         safe_action=safe_action,

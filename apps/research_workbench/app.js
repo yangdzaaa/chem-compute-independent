@@ -243,7 +243,7 @@ function renderTasks() {
         state.selectedStructure = null;
         state.structureFollowLatest = true;
       }
-      state.requestedTask = null;
+      state.requestedTask = button.dataset.task;
       state.selectedTask = button.dataset.task;
       state.expandedTasks.has(button.dataset.task)
         ? state.expandedTasks.delete(button.dataset.task)
@@ -475,7 +475,7 @@ function renderScientificFigures() {
   const missing = new Set(figures.filter(figure =>
     !figure.series.some(series => series.points.some(point => Number.isFinite(point.y)))));
   byId("figure-total").textContent = figures.length - missing.size;
-  byId("figure-count-note").textContent = missing.size ? `另有 ${missing.size} 项缺测说明` : "按结果类型实时更新";
+  byId("figure-count-note").textContent = missing.size ? `共 ${figures.length} 项，${missing.size} 项暂不可绘制` : "按结果类型实时更新";
   if (!figures.length) {
     if (window.Plotly?.purge) gallery.querySelectorAll(".figure-chart").forEach(chart => Plotly.purge(chart));
     gallery.innerHTML = '<p class="empty-state">还没有其他计算图。结果数据到达后会按图形类型自动展示。</p>';
@@ -492,17 +492,28 @@ function renderScientificFigures() {
   }
   for (const figure of figures) {
     let card = cards.get(figure.figure_id);
+    const revision = JSON.stringify([state.projectId, state.projection.workspace_id, state.selectedTask,
+      state.resultVersion, figure.calculation_id, figure.analysis_id, figure.source_ref?.ref_id,
+      figure.data_status, WorkbenchTaskScope.outputSources(figure)]);
+    if (card && card.dataset.revision !== revision) {
+      window.Plotly?.purge?.(card.querySelector(".figure-chart"));
+      card.remove();
+      card = null;
+    }
     if (!card) {
       card = document.createElement("figure");
       card.className = "scientific-figure";
       card.dataset.figure = figure.figure_id;
+      card.dataset.revision = revision;
       card.innerHTML = `<header class="scientific-figure-heading"><div><p class="figure-kicker"></p><h3></h3></div><span class="badge"></span></header><div class="figure-chart" role="img"></div><figcaption></figcaption>`;
       card.querySelector(".figure-chart").id = `figure-${figure.figure_id}`;
     }
     card.classList.toggle("scientific-figure-wide", figure.figure_type === "dos" && figure.series.length > 6);
     card.querySelector(".figure-kicker").textContent = figureTypeLabels[figure.figure_type] || "计算结果";
     card.querySelector("h3").textContent = figure.title;
-    card.querySelector(".badge").textContent = missing.has(figure) ? "数据缺失" : `${figure.series.length} 组数据`;
+    const reason = /来源不一致/.test(figure.data_note) ? "来源不一致"
+      : /来源未核实/.test(figure.data_note) ? "来源未核实" : /文件缺失/.test(figure.data_note) ? "文件缺失" : "数据缺失";
+    card.querySelector(".badge").textContent = missing.has(figure) ? reason : `${figure.series.length} 组数据`;
     card.classList.toggle("figure-missing", missing.has(figure));
     card.querySelector(".figure-chart").setAttribute("aria-label", figure.title);
     const title = String(figure.title || "");
@@ -517,7 +528,7 @@ function renderScientificFigures() {
     const originLabel = ({ collected: "集群结果收集", local_import: "本地导入" })[figure.output_origin] || "来源未声明";
     const outputNames = WorkbenchTaskScope.outputSources(figure).map(file => file.name);
     const parseLabel = figure.parser_contract ? `解析：${figure.parser_contract}` : figure.analysis_id ? "解析：已关联分析记录" : "解析记录：未关联";
-    const binding = `来源：${originLabel} · 已绑定输出文件 ${outputNames.length} 个（${outputNames.join("、") || "未提供"}） · ${parseLabel}`;
+    const binding = `来源：${originLabel} · 输出清单 ${outputNames.length} 个（${outputNames.join("、") || "未提供"}） · ${parseLabel}`;
     const detail = [binding, figure.version_note, figure.data_note, figure.analysis_id ? `分析 ${figure.analysis_id}` : "", figure.source_ref ? `图源 ${figure.source_ref.ref_id}` : ""].filter(Boolean).join("\n");
     card.querySelector("figcaption").innerHTML = `<span class="figure-summary">${escapeHtml(shortNote)}</span><details class="figure-source"><summary>图表说明与来源</summary><p>${escapeHtml(detail)}</p></details><span class="figure-point-source"></span>${outputSourcesHtml(figure)}`;
     gallery.appendChild(card);
@@ -829,6 +840,12 @@ async function loadProjection({ serviceMode = state.serviceMode, projectId = sta
     const projection = await response.json();
     if (projection?.schema_version !== PROJECTION_SCHEMA_VERSION) throw new Error("unsupported projection schema");
     if (sequence !== state.loadSequence || projectId !== state.projectId) return;
+    if (!WorkbenchTaskScope.projectMatches(projectId, projection.workspace_id)) {
+      state.projection = emptyProjection;
+      state.dataSource = "项目来源不一致，已隐藏缓存，等待重新读取";
+      render();
+      return;
+    }
     Object.assign(state, WorkbenchTaskScope.reconcileSelection(state, projection));
     state.projection = projection;
     state.dataSource = serviceMode ? "本地只读工作台服务" : "同目录 projection.json";
@@ -868,17 +885,21 @@ async function connectWorkbench() {
     render();
     return;
   }
+  const requested = new URLSearchParams(window.location.search).get("project");
   try {
     const health = await fetch(projectEndpoint("health", null), { cache: "no-store" });
     if (health.ok) {
       state.serviceMode = true;
       const catalog = await loadProjectCatalog();
-      const requested = new URLSearchParams(window.location.search).get("project");
       await switchProject(requested ?? catalog?.default_project ?? null, { updateUrl: false });
       return;
     }
   } catch (error) {
     console.info("Workbench service unavailable", error.message);
+  }
+  if (requested) {
+    await switchProject(requested, { updateUrl: false });
+    return;
   }
   await loadProjection({ serviceMode: false });
 }

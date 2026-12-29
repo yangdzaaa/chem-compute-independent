@@ -173,6 +173,19 @@ class WorkbenchFigure(BaseModel):
     export_formats: list[str] = Field(default_factory=lambda: ["svg", "png", "json"])
     point_update: Literal["merge", "replace"] = "merge"
 
+    @model_validator(mode="after")
+    def validate_vasp_snapshot(self) -> WorkbenchFigure:
+        if self.series and len(self.task_ids) == 1 and self.task_ids[0].startswith("vasp:"):
+            from chem_compute_ops.workbench_vasp_sources import cached_source_problem
+
+            if problem := cached_source_problem(self):
+                self.series = []
+                self.data_status = "unavailable"
+                self.source_ref = None
+                self.data_note = problem
+                self.point_update = "replace"
+        return self
+
 
 class WorkbenchStage(BaseModel):
     model_config = ConfigDict(extra="forbid")

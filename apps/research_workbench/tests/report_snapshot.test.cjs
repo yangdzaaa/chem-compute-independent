@@ -7,6 +7,26 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../app.js"), "utf8");
 const bootstrap = source.slice(source.indexOf("async function connectWorkbench()"));
 
+test("opening a linked task with a failed health check never fetches the default project", async () => {
+  for (const failure of ["timeout", "503"]) {
+    const selected = "project." + "e".repeat(24);
+    const calls = [];
+    const context = vm.createContext({
+      state: {}, URLSearchParams, window:{location:{search:"?project=" + selected + "&task=traj"}},
+      byId: () => null, projectEndpoint: path => path,
+      fetch: async () => {
+        if (failure === "timeout") throw new Error("offline");
+        return {ok:false};
+      },
+      switchProject: async (id, options) => calls.push([id, options.updateUrl]),
+      loadProjection: async () => calls.push("default"),
+      console: {info: () => {}},
+    });
+    await vm.runInContext(bootstrap, context);
+    assert.deepEqual(calls, [[selected, false]]);
+  }
+});
+
 function openSnapshot(text) {
   const empty = { workspace_id: "empty", tasks: [], projection_state: "unavailable" };
   const state = { projection: { workspace_id: "demo" } };

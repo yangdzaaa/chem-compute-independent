@@ -32,7 +32,7 @@ from chem_compute_core.local_process import process_is_alive
 
 from chem_compute_ops.task_record_storage import TASK_SCOPE
 from chem_compute_ops.workbench_catalog import is_expired_development_project
-from chem_compute_ops.workbench_endpoint import endpoint_fields, with_endpoints
+from chem_compute_ops.workbench_endpoint import endpoint_fields, review_fields, with_endpoints
 
 OPERATION_SCOPE = "workbench_operation"
 OPERATION_SCHEMA = "chem_compute.workbench.operation.v1"
@@ -765,7 +765,8 @@ class WorkbenchService:
                 result["tasks"] = [with_scientific_progress(project, store, task, task)
                                    for task in with_endpoints(project.root, store, result["tasks"])]
             if isinstance(task := result.get("task"), dict):
-                result["task"] = with_scientific_progress(project, store, task, {**task, **endpoint_fields(task)})
+                row = {**task, **endpoint_fields(task), **review_fields(task, task)}
+                result["task"] = with_scientific_progress(project, store, task, row)
         return result
 
     def enqueue(

@@ -220,6 +220,35 @@ def _force_fields(point: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
+def _neb_progress(value: Any) -> dict[str, Any] | None:
+    """Keep the verified directory sequence, without promoting path or force claims."""
+    if (not isinstance(value, dict) or value.get("scope") != "directory_snapshot"
+            or value.get("image_sequence_verified") is not True):
+        return None
+    rows = value.get("images")
+    count = value.get("intermediate_count")
+    if not isinstance(rows, list) or type(count) is not int or not 1 <= count <= 32 or count != len(rows):
+        return None
+    images = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or row.get("image_id") != f"{index:02d}":
+            return None
+        started = row.get("started")
+        errors = row.get("errors")
+        image: dict[str, Any] = {
+            "image_id": row["image_id"],
+            "started": started if type(started) is bool else None,
+            "abnormal": bool(errors) if isinstance(errors, list) and (errors or started is True) else None,
+        }
+        if started is True:
+            for key in ("ionic_step", "completed_ionic_steps", "electronic_step"):
+                step = row.get(key)
+                if type(step) is int and step >= (0 if key == "completed_ionic_steps" else 1):
+                    image[key] = step
+        images.append(image)
+    return {"scope": "directory_snapshot", "image_sequence_verified": True, "images": images}
+
+
 def with_scientific_progress(project: WorkbenchProject, store: DurableStateStorePort, task: dict[str, Any],
                              row: dict[str, Any]) -> dict[str, Any]:
     """Join a compact observation by project, target, job and exact working directory."""
@@ -271,6 +300,8 @@ def with_scientific_progress(project: WorkbenchProject, store: DurableStateStore
                 or any(str(label).upper() in ("PENDING", "CONFIGURING") for label in states)):
             return row
         fields = _force_fields(point)
+        if band := _neb_progress(point.get("neb_progress")):
+            fields["neb_progress"] = band
         if fields:
             stamp = summary.get("observed_at")
             try:

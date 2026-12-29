@@ -28,6 +28,11 @@ from chem_compute_ops.workbench_vasp_figures import (
     _vasp_ionic_figures,
     _vasp_temperature_figures,
 )
+from chem_compute_ops.workbench_vasp_sources import (
+    observed_sources,
+    source_identity,
+    source_problem,
+)
 
 
 def _numeric_figures(
@@ -42,6 +47,7 @@ def _numeric_figures(
     analysis = result.get("analysis_result")
     if not isinstance(analysis, Mapping):
         return []
+    sources = observed_sources(result) if engine == "vasp" else set()
     energy_label = _molecular_energy_label(engine, analysis)
     candidates = {
         "energy_ev": ("计算能量", "计算能量", "eV", "custom_xy"),
@@ -86,6 +92,12 @@ def _numeric_figures(
             WorkbenchFigure(
                 task_ids=[task_key],
                 figure_id=figure_id,
+                source_ref=(
+                    WorkbenchReference(ref_id="sha256:" + outcar["sha256"], ref_type="artifact")
+                    if engine == "vasp" and key in ("energy_ev", "energy_sigma0_ev")
+                    and (outcar := source_identity(result.get("output_identity"), "OUTCAR"))
+                    else None
+                ),
                 figure_type=figure_type,
                 chart_type="scatter",
                 title=f"{engine.upper()} · {task_id} · {title}",
@@ -116,18 +128,48 @@ def _numeric_figures(
             figures[-1].data_note = "计算运行中的临时能量观察, 不代表最终收敛或自由能结果"
     figures.extend(_xvg_plot_figures(analysis, engine=engine, task_id=task_id))
     figures.extend(_md_sampling_figures(analysis, engine=engine, task_id=task_id))
-    figures.extend(_dos_plot_figures(analysis, engine=engine, task_id=task_id))
-    if engine == "vasp":
-        figures.extend(_vasp_ionic_figures(result, task_id=task_id))
-        figures.extend(
-            _vasp_force_figures(result, task_id=task_id, previous_figures=previous_figures)
-        )
-        figures.extend(
-            _vasp_temperature_figures(result, task_id=task_id, previous_figures=previous_figures)
-        )
-        figures.extend(
-            _vasp_electronic_figures(result, task_id=task_id, previous_figures=previous_figures)
-        )
+    dos = _dos_plot_figures(analysis, engine=engine, task_id=task_id)
+    mentions_dos = any(
+        isinstance(table, Mapping) and "DOSCAR" in table
+        for table in (analysis.get("files"), analysis.get("output_identity"), result.get("output_identity"))
+    )
+    if engine == "vasp" and (dos or mentions_dos) and (issue := source_problem(result, "DOSCAR")):
+        # A failed file check affects every current selection that used
+        # this DOSCAR. Unsupported plot options alone keep the last view.
+        supplied = {f.figure_id for f in dos}
+        for previous in previous_figures:
+            if (previous.figure_type == "dos" and previous.task_ids == [f"vasp:{_identifier(task_id)}"]
+                    and ".history." not in previous.figure_id and previous.figure_id not in supplied):
+                dos.append(previous.model_copy())
+        for figure in dos:
+            figure.source_ref = None
+            figure.series = []
+            figure.data_status = "unavailable"
+            figure.point_update = "replace"
+            figure.data_note = issue + "不能沿用旧曲线。"
+    figures.extend(dos)
+    if "OUTCAR" in sources:
+        problem = source_problem(result, "OUTCAR")
+        energy_ids = {_stable_id(f"figure:vasp:{task_id}:{key}") for key in ("energy_ev", "energy_sigma0_ev")}
+        supplied = {f.figure_id for f in figures}
+        for previous in previous_figures:
+            if previous.figure_id in energy_ids and previous.figure_id not in supplied:
+                figures.append(previous.model_copy())
+        for figure in figures:
+            if figure.figure_id in energy_ids and (problem or figure.figure_id not in supplied):
+                figure.series = []
+                figure.source_ref = None
+                figure.data_status = "unavailable"
+                figure.data_note = (problem or "OUTCAR 本次未读到该能量。") + "不能沿用旧曲线。"
+    histories = (
+        ("OSZICAR", _vasp_ionic_figures),
+        ("OUTCAR", _vasp_force_figures),
+        ("OUTCAR", _vasp_temperature_figures),
+        ("OSZICAR", _vasp_electronic_figures),
+    )
+    for name, history in histories:
+        if name in sources:
+            figures.extend(history(result, task_id=task_id, previous_figures=previous_figures))
     if engine == "gaussian":
         figures.extend(_gaussian_geometry_figures(analysis, task_id=task_id, source_id=source_id))
     if engine in {"gaussian", "orca"}:

@@ -40,15 +40,3 @@ def active_magnitude(point: Mapping[str, Any], raw: float | int | None) -> float
     if active > raw and not math.isclose(active, raw, rel_tol=1e-12, abs_tol=1e-14):
         return None
     return active
-
-
-def same_outcar(summary: Mapping[str, Any], identity: Mapping[str, Any]) -> bool:
-    """Older summaries have no embedded digest. Reject explicit contradictions."""
-    digest = summary.get("source_sha256")
-    size = summary.get("source_bytes")
-    return (
-        summary.get("source_unchanged", True) is True
-        and (digest is None or (isinstance(digest, str) and identity.get("sha256") == digest.lower()))
-        and (size is None or (type(size) is int and size >= 0
-                             and (identity.get("bytes") is None or size == identity["bytes"])))
-    )

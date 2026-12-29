@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
+import { formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
@@ -176,8 +176,8 @@ export class HubPane {
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
-    const force = formatForceProgress(task);
-    if (force) values.push(["OUTCAR 受力", force, task.scientific_progress ?? task.progress]);
+    const progress = progressReading(task);
+    if (progress) values.push([progress.images ? "逐图像进度" : "OUTCAR 受力", progress.text, task.scientific_progress ?? task.progress]);
     const endpoint = formatEndpointReview(task);
     if (endpoint) values.push(["末态与指标", endpoint, task.endpoint_review]);
     const fields = document.createElement("dl");

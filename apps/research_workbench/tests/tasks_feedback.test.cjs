@@ -148,6 +148,41 @@ test("comparison and replay use the selected calculation and discard stale or in
   assert.match(replay().textContent,/离子步 2/);
 });
 
+test("a marked incomplete final frame is not counted or substituted in regional observations", async () => {
+  const task = {task_id:"sample", engine:"vasp", calculation_id:"c", review:{
+    analysis_id:"a", observations:{complete_steps:2, nonconverged_steps:1, nelm_limit_contacts:2,
+      force_threshold_ev_per_ang:.01}}};
+  const frames = [{ionic_iteration:1, scf_converged:false, substrate_active_max_ev_per_ang:0},
+    {ionic_iteration:2, scf_converged:true, substrate_active_max_ev_per_ang:.01, adsorbate_active_max_ev_per_ang:0},
+    {ionic_iteration:3, complete:false, substrate_active_max_ev_per_ang:0, adsorbate_active_max_ev_per_ang:.03}];
+  const get = async (_, id) => !id ? {tasks:[task]} : {task:{...task,review:{...task.review,segments:[{frames}]}}};
+  const pane = new TasksPane(new Element("section"), {get}, ()=>{}, ()=>false, ()=>{});
+  await pane.selectTask("sample");
+  const replay = all(pane.detail).find(e => e.tagName === "details" && e.textContent.includes("轨迹回放"));
+  replay.open = true;
+  await replay.ontoggle();
+  assert.match(replay.textContent,/离子步 2 · SCF 收敛/);
+  assert.match(replay.textContent,/吸附物 1\/1.*基底 1\/2/);
+  assert.match(replay.textContent,/末帧未完整/);
+  assert.doesNotMatch(replay.textContent,/离子步 3/);
+});
+
+test("NEB task detail splits bound images and masks unverified image and job fields", async () => {
+  const images = [
+    {image_id:"01",started:true,abnormal:false,ionic_step:1,electronic_step:2,completed_ionic_steps:0},
+    {image_id:"02",started:null,abnormal:null,ionic_step:99,electronic_step:98},
+  ];
+  const task = {task_id:"band",job_id:"41",scientific_progress:{job_id:"41",workdir:"/band",stale:true,
+    neb_progress:{scope:"directory_snapshot",image_sequence_verified:true,images}}};
+  const pane = new TasksPane(new Element("section"),{get:async()=>({tasks:[task]})},()=>{},()=>false,()=>{});
+  await pane.selectTask("band");
+  assert.match(pane.detail.textContent,/图像 01.*离子步 1.*已完成 0.*电子步 2.*图像 02.*未核实/);
+  assert.doesNotMatch(pane.detail.textContent,/离子步 99|电子步 98/);
+  task.job_id="42";
+  await pane.refresh();
+  assert.doesNotMatch(pane.detail.textContent,/NEB|图像 01/);
+});
+
 test("a burst of status changes refreshes once more after the active read without racing", async () => {
   let reads = 0, release;
   const pane = new TasksPane(new Element("section"), { get: async () => {
