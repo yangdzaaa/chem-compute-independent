@@ -1,5 +1,6 @@
 """Verify same-frame reference inputs from the MLP label and dynamics contracts."""
 
+from chem_compute_ml.force_conventions import compatible_force_units, raw_prediction
 from chem_compute_ml.mlp_fitting_data import (
     MlpGeometry,
     MlpLabeledFrame,
@@ -24,6 +25,8 @@ def adapt_trajectory_reference(row, digest):
     state = bundle["state"]
     if not isinstance(state, dict):
         raise ValueError("missing_trajectory_state")
+    if state.get("force_basis", "raw") != "raw":
+        raise ValueError("trajectory_raw_force_reference_required")
     geometry = MlpGeometry.model_validate(candidate["geometry"])
     signature = geometry_key(geometry.to_ase())
     if (
@@ -61,6 +64,12 @@ def adapt_trajectory_reference(row, digest):
             raise ValueError("trajectory_prediction_score_mismatch")
         if record["ordered_geometry_sha256"] != label_digest(geometry.model_dump(mode="json")):
             raise ValueError("trajectory_prediction_atom_order_mismatch")
+        if (
+            score.get("force_basis", "raw") != "raw"
+            or not compatible_force_units(score)
+            or not raw_prediction(record, count)
+        ):
+            raise ValueError("trajectory_raw_prediction_required")
         ml = dict(
             weight_ref=score["model_sha256"],
             weights_sha256=score["model_sha256"],

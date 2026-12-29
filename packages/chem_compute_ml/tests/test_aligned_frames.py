@@ -233,6 +233,13 @@ def test_trajectory_candidate_label_receipt(call):
     direct = invoke()
     assert direct["frames"][0]["reason"] == "unverified_magnetic_state"
     assert direct["frames"][0]["weight_ref"] == candidate["model_sha256"]
+    for item in (score, record, state):
+        item["force_basis"] = "active"
+        rejected = invoke()["frames"][0]
+        assert rejected["status"] == "not_evaluated"
+        assert "raw" in rejected["reason"]
+        item.pop("force_basis")
+    assert invoke() == direct
     score["record"]["geometry_sha256"] = "0" * 64
     assert invoke()["frames"][0]["reason"] == "trajectory_prediction_score_mismatch"
 
@@ -359,6 +366,13 @@ def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
     assert structures[2]["screening"]["minimum"]["candidate_for_review"]
     assert structures[-1]["endpoint_evidence"]["retain_as_alternative"]
     assert structures[-1]["endpoint_evidence"]["initial_comparison"]["status"] == "matched"
+    for field, value in (("force_basis", "active"), ("force_unit", "Ha/bohr")):
+        observation = origin["relaxed"][0]["initial_observation"]
+        observation[field] = value
+        review = call(request)["abc"]["structures"][-1]["endpoint_evidence"]
+        assert review["initial_comparison"]["status"] == "conflict"
+        assert review["retain_as_alternative"]
+        observation.pop(field)
     origin["relaxed"][0]["initial_observation"]["energy_ev"] = 0.1
     drift = call(request)["abc"]["structures"][-1]["endpoint_evidence"]["initial_comparison"]
     assert drift["status"] == "conflict" and drift["delta_energy_ev"] == pytest.approx(0.1)
@@ -804,6 +818,19 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
         catalog = invoke("chem_compute_list_tools", dict(server="mlip", tool=sample["tool"], detail="full"))
         assert catalog["tools"][0]["inputSchema"]["properties"]["pair_plan"]["type"] == "object"
         assert "budget_comparisons" in catalog["tools"][0]["inputSchema"]["properties"]["pair_plan"]["properties"]
+        diagnostic = skill_example(
+            "chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="active_projection"
+        )
+        assert diagnostic["server"] == "mlip" and diagnostic["tool"] == sample["tool"]
+        result = invoke("chem_compute_call_tool", diagnostic)["result"]
+        active, = result["aligned"]["frames"]
+        assert not result["comparisons"] and active["reason"] == "ranking_requires_raw_vectors"
+        assert active["groups"]["all"]["active"]["ml_net_normal"] == pytest.approx(0.1)
+        assert not active["raw_forces_available"]
+        diagnostic["arguments"]["aligned_frames"][0]["ml"]["forces_ev_per_angstrom"][0][2] = 5
+        rejected, = invoke("chem_compute_call_tool", diagnostic)["result"]["aligned"]["frames"]
+        assert rejected["reason"] == "ml_active_force_outside_allowed_subspace"
+        assert "groups" not in rejected
         pending = [r for r in args["aligned_frames"] if r["candidate_id"] == "1"]
         refs = [row.pop("dft") for row in pending]
         for row in pending:
@@ -1362,6 +1389,51 @@ def test_paired_sampling_hash_binds_geometry_and_weights(call):
     changed = call(args)
     assert "paired" not in changed["aligned"]
     assert any(issue.get("detail") == "screening_design_drift" for issue in changed["issues"])
+
+
+def test_partial_axis_basis_survives_pending_reference_and_branch_handoff(call):
+    args = paired_case()
+    args["pair_plan"].update(allow_pending_references=True, dft_settings_hash="pbe", arms={"B": "m1"})
+    for row in args["aligned_frames"]:
+        row["mask_basis"] = "direct"
+        row["ml"]["active_mask"][2] = row["dft"]["active_mask"][1] = [0, 1, 0]
+    pending = args["aligned_frames"][:2]
+    refs = [r.pop("dft") for r in pending]
+    for r in pending:
+        r["reference_pending"] = True
+    audit, = call(args)["aligned"]["screening"]
+    args["pair_plan"]["expected_design_sha256"] = {"CuNO": {"B": audit["design_sha256"]}}
+    pending[0]["ml"]["force_basis"] = "active"
+    assert call(args)["aligned"]["frames"][0]["reason"] == "ranking_requires_raw_vectors"
+    pending[0]["ml"]["force_basis"] = "raw"
+    for r, ref in zip(pending, refs, strict=True):
+        r["dft"] = ref
+        r["mask_basis"] = "cartesian"
+    assert any(item.get("detail") == "screening_design_drift" for item in call(args)["issues"])
+    for r in pending:
+        r["mask_basis"] = "direct"
+    assert call(args)["aligned"]["screening"][0]["design_pinned"]
+
+
+def test_abc_receipt_does_not_authorize_cartesian_reinterpretation(call):
+    args = branch_case()
+    args["pair_plan"]["arms"] = {"C": "m2"}
+    for row in args["aligned_frames"]:
+        row["mask_basis"] = "cartesian"
+        row["ml"]["active_mask"][2] = row["dft"]["active_mask"][1] = [0, 1, 0]
+        row["initial_hash"] = digest({k: row["ml"][k] for k in ("geometry", "active_mask")})
+    for initial in args["abc_plan"]["origins"]:
+        initial["initial"]["mask_basis"] = "direct"
+        initial["relaxed"][0].update(
+            initial_hash=digest({k: initial["initial"][k] for k in ("geometry", "active_mask")}),
+            mask_basis="direct",
+        )
+    args["pair_plan"]["abc_structures_sha256"] = call(args)["abc"]["structures_sha256"]
+    assert any(item.get("detail") == "paired_abc_constraint_basis_mismatch"
+               for item in call(args)["issues"])
+    for row in args["aligned_frames"]:
+        row["mask_basis"] = "direct"
+    assert "paired" in call(args)["aligned"]
 
 
 def test_compact_and_sampled(call):

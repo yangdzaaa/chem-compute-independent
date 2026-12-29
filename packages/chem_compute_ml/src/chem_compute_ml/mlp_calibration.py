@@ -6,6 +6,7 @@ from typing import Annotated
 
 from pydantic import Field, FiniteFloat, model_validator
 
+from chem_compute_ml.force_conventions import raw_prediction
 from chem_compute_ml.mlp_fitting_data import MlpError, MlpInput, frame_groups, split_geometry_key
 
 
@@ -128,22 +129,22 @@ def summarize_force_calibration(rows, records, spec):
             ("trajectory", row.trajectory_id),
         )
         residuals = dict.fromkeys(quantities)
+        forces = None
         if record["status"] == "ok":
-            forces = np.asarray(record["forces_ev_per_angstrom"])
-            errors = np.linalg.norm(forces - reference, axis=1)
             energy = record.get("energy_error_ev_per_atom")
-            residuals = {
-                "energy_ev_per_atom": abs(energy) if energy is not None else None,
-                "stress_ev_per_angstrom3": record.get("stress_rmse_ev_per_angstrom3"),
-                "force_ev_per_angstrom": float(max(errors)),
-            }
+            residuals["energy_ev_per_atom"] = abs(energy) if energy is not None else None
+            residuals["stress_ev_per_angstrom3"] = record.get("stress_rmse_ev_per_angstrom3")
+            if raw_prediction(record, len(atoms)):
+                forces = np.asarray(record["forces_ev_per_angstrom"], dtype=float)
+                errors = np.linalg.norm(forces - reference, axis=1)
+                residuals["force_ev_per_angstrom"] = float(max(errors))
         for quantity, value in residuals.items():
             groups[quantity][group].append(value)
             for category, key in categories:
                 variants = shift[category, key, quantity]
                 prior = variants.get(group, value)
                 variants[group] = max(value, prior) if prior is not None and value is not None else None
-        if record["status"] != "ok":
+        if forces is None:
             continue
         actual_norms = np.linalg.norm(reference, axis=1)
         predicted_norms = np.linalg.norm(forces, axis=1)
@@ -154,7 +155,7 @@ def summarize_force_calibration(rows, records, spec):
             norm = actual_norms[i]
             force_bin = (
                 "near_zero"
-                if norm < spec.near_zero_ev_per_angstrom
+                if norm <= spec.near_zero_ev_per_angstrom
                 else "below_boundary"
                 if norm < spec.force_bin_boundary_ev_per_angstrom
                 else "at_or_above_boundary"
@@ -168,9 +169,9 @@ def summarize_force_calibration(rows, records, spec):
                 stat = strata[row.split, category, key]
                 stat[0] += 1
                 stat[2] += float(errors[i] ** 2)
-                if norm < spec.near_zero_ev_per_angstrom:
+                if norm <= spec.near_zero_ev_per_angstrom:
                     stat[1] += 1
-                if min(norm, predicted_norms[i]) >= spec.near_zero_ev_per_angstrom:
+                if min(norm, predicted_norms[i]) > spec.near_zero_ev_per_angstrom:
                     cosine = np.dot(forces[i], reference[i]) / (norm * predicted_norms[i])
                     stat[3] += 1
                     stat[4] += float(np.degrees(np.arccos(np.clip(cosine, -1, 1))))

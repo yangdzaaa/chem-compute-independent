@@ -7,6 +7,7 @@ import json
 import re
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from itertools import accumulate, pairwise
 from math import hypot, isfinite, log, sqrt
@@ -16,14 +17,19 @@ from types import SimpleNamespace
 
 import numpy as np
 from ase.geometry import find_mic
+from numpy.typing import NDArray
 from scipy.stats import spearmanr
 
 from chem_compute_ml.candidate_eligibility import candidate_parent, reference_exclusion
+from chem_compute_ml.force_conventions import compatible_force_units
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.split_calibration import components
 
 
-def _array(value, shape, *, mask=False, invalid="nonnumeric_frame_component"):
+def _array(
+    value: object, shape: tuple[int, ...], *, mask: bool = False,
+    invalid: str = "nonnumeric_frame_component",
+) -> NDArray[np.float64]:
     # Keep booleans distinct from 0/1 until we know this is a constraint mask.
     raw = np.asarray(value, dtype=object)
     if raw.shape != shape:
@@ -39,6 +45,71 @@ def _array(value, shape, *, mask=False, invalid="nonnumeric_frame_component"):
 
 def _finite_scalar(value):
     return type(value) in (int, float) and isfinite(value)
+
+
+def _check_active_vectors(
+    side: str, frame: Mapping[str, object], supplied: NDArray[np.float64],
+    projected: NDArray[np.float64], order: NDArray[np.intp] | None,
+) -> None:
+    """An active vector must already be in the allowed Cartesian subspace."""
+    # This is a numerical roundoff check, independent of the user's sign and geometry cutoffs.
+    if frame.get("force_basis") == "active" and not np.allclose(
+        supplied, projected, atol=1e-10, rtol=1e-12
+    ):
+        raise ValueError(f"{side}_active_force_outside_allowed_subspace")
+    companions = []
+    if "active_forces_ev_per_angstrom" in frame:
+        companions.append(("active", frame["active_forces_ev_per_angstrom"], projected))
+    metrics = frame.get("force_metrics")
+    if isinstance(metrics, dict):
+        for basis, expected in (("raw", supplied), ("active", projected)):
+            if basis == "raw" and frame.get("force_basis") == "active":
+                continue
+            part = metrics.get(basis)
+            if isinstance(part, dict) and "forces" in part:
+                companions.append((basis, part["forces"], expected))
+    for basis, values, expected in companions:
+        companion = _array(values, projected.shape, invalid="nonnumeric_force_component")
+        if order is not None:
+            companion = companion[order]
+        if not np.allclose(companion, expected, atol=1e-10, rtol=1e-12):
+            raise ValueError(f"{side}_inconsistent_{basis}_force_vectors")
+
+
+def check_panel_constraints(
+    rows: Iterable[Mapping[str, object]], vectors: Iterable[NDArray[np.float64]],
+) -> list[NDArray[np.float64] | None]:
+    """Check explicit constraints accompanying otherwise digest-bound ordered forces."""
+    signature = None
+    projections: list[NDArray[np.float64] | None] = []
+    for frame, forces in zip(rows, vectors, strict=True):
+        if "active_mask" not in frame:
+            projections.append(None)
+            continue
+        mask = _array(frame["active_mask"], forces.shape, mask=True)
+        if not np.isin(mask, [0, 1]).all():
+            raise ValueError("invalid_active_mask")
+        partial = np.any(mask != mask[:, :1])
+        basis = frame.get("mask_basis") if partial else None
+        if partial and basis not in ("cartesian", "direct"):
+            raise ValueError("partial_mask_requires_explicit_basis")
+        current = basis, mask.astype(bool).tobytes()
+        if signature is not None and current != signature:
+            raise ValueError("explicit_constraint_mismatch")
+        signature = current
+        projected = None
+        if "active_forces_ev_per_angstrom" in frame or "force_metrics" in frame:
+            if basis == "direct":
+                geometry = frame.get("geometry")
+                if not isinstance(geometry, dict):
+                    raise ValueError("missing_direct_constraint_cell")
+                cell = _array(geometry.get("cell_angstrom"), (3, 3))
+                projected, = _project_direct(mask, cell, forces)
+            else:
+                projected = forces * mask
+            _check_active_vectors("panel", frame, forces, projected, None)
+        projections.append(projected)
+    return projections
 
 
 def _endpoint_label(key, value):
@@ -131,6 +202,7 @@ def reference_energy_convention(rows):
     return kind, reference
 
 
+@np.errstate(over="raise", invalid="raise")
 def compare_frame(row):
     """atom_map[i] is the zero-based ML atom matching DFT atom i."""
     ml, dft = row["ml"], row["dft"]
@@ -175,6 +247,8 @@ def compare_frame(row):
         )
     dist = find_mic(delta, cell, pbc)[1]
     groups = {"all": np.arange(n)}
+    if not isinstance(row.get("groups", {}), dict):
+        raise ValueError("invalid_comparison_groups")
     for key, ids in row.get("groups", {}).items():
         if key == "all":
             raise ValueError("reserved_group_name")
@@ -224,11 +298,14 @@ def compare_frame(row):
         return result
     if dist.max() > tol:
         raise ValueError("geometry_mismatch")
+    if not all(map(compatible_force_units, (row, ml, dft))):
+        raise ValueError("force_unit_conflict")
     masks = [_array(frame["active_mask"], (n, 3), mask=True) for frame in (ml, dft)]
     if (
         not np.isin(masks[0], [0, 1]).all()
         or not np.array_equal(masks[0][order], masks[1])
         or ml["force_basis"] != dft["force_basis"]
+        or row.get("force_basis", ml["force_basis"]) != ml["force_basis"]
         or ml["force_basis"] not in ("raw", "active")
     ):
         raise ValueError("force_basis_or_constraint_mismatch")
@@ -251,6 +328,8 @@ def compare_frame(row):
         groups["surface_local"] = _indices(row["surface_indices"], n)
     if ads:
         groups["adsorbate"] = _indices(ads, n)
+        if len(ads) == n:
+            raise ValueError("slab_required")
     mask = masks[1]
     partial = np.any(mask != mask[:, :1])
     if partial and row.get("mask_basis") not in ("cartesian", "direct"):
@@ -263,17 +342,20 @@ def compare_frame(row):
         raise ValueError("adsorbate_surface_overlap")
 
     mapped = a[order]
-    if ml["force_basis"] == "active":
-        active_ml, active_dft = mapped, b
-        result["active_projection"] = "provided_active_vectors"
-    elif partial and row["mask_basis"] == "direct":
+    raw_available = ml["force_basis"] == "raw"
+    result["raw_forces_available"] = raw_available
+    if partial and row["mask_basis"] == "direct":
         active_ml, active_dft = _project_direct(mask, cell, mapped, b)
         result["active_projection"] = "orthogonal_cartesian_displacement_subspace"
     else:
         active_ml, active_dft = mapped * mask, b * mask
         result["active_projection"] = "cartesian_mask"
+    _check_active_vectors("ml", ml, mapped, active_ml, order)
+    _check_active_vectors("dft", dft, b, active_dft, None)
     for key, indices in groups.items():
-        result["groups"][key] = _group_metrics(mapped[indices], b[indices], normal, threshold)
+        result["groups"][key] = (
+            _group_metrics(mapped[indices], b[indices], normal, threshold) if raw_available else {}
+        )
         result["groups"][key]["active"] = _group_metrics(
             active_ml[indices], active_dft[indices], normal, threshold
         )
@@ -281,11 +363,15 @@ def compare_frame(row):
     if error_limit is not None:
         if type(error_limit) not in (float, int) or not isfinite(error_limit) or error_limit < 0:
             raise ValueError("invalid_force_error_limit")
+        residual = mapped - b if raw_available else active_ml - active_dft
         result["force_outliers"] = dict(
+            basis=ml["force_basis"],
             limit_ev_per_angstrom=error_limit,
-            dft_indices=np.flatnonzero(np.linalg.norm(mapped - b, axis=1) > error_limit).tolist(),
+            dft_indices=np.flatnonzero(np.linalg.norm(residual, axis=1) > error_limit).tolist(),
         )
     rigid_groups = row.get("rigid_groups", {})
+    if not isinstance(rigid_groups, dict):
+        raise ValueError("invalid_rigid_group")
     if rigid_groups:
         participating = []
         for name, ids in rigid_groups.items():
@@ -298,18 +384,21 @@ def compare_frame(row):
         from ase import Atoms
 
         atoms = Atoms(dg["species"], positions=dg["positions_angstrom"], cell=cell, pbc=pbc)
-        forces = dict(raw=(mapped, b), active=(active_ml, active_dft))
-        result["rigid"] = _rigid_comparison(atoms, ads, normal, forces, row.get("surface_indices"))
+        forces = dict(active=(active_ml, active_dft))
+        if raw_available:
+            forces["raw"] = (mapped, b)
+        result["rigid"] = _rigid_comparison(atoms, ads, normal, forces)
         if rigid_groups:
             result["rigid_groups"] = {
-                name: _rigid_comparison(atoms, ids, normal, forces, row.get("surface_indices"))
+                name: _rigid_comparison(atoms, ids, normal, forces)
                 for name, ids in rigid_groups.items()
             }
         part = result["groups"]["adsorbate"]
-        signs = [v["net_normal_sign_correct"] for v in (part, part["active"])]
+        signs = [part["active"]["net_normal_sign_correct"]]
+        if raw_available:
+            signs.append(part["net_normal_sign_correct"])
         for detail in result.get("rigid_groups", {}).values():
-            for basis in ("raw", "active"):
-                entry = detail[basis]
+            for entry in detail.values():
                 model_normal = entry["ml"]["normal_ev_per_angstrom"]
                 reference_normal = entry["dft"]["normal_ev_per_angstrom"]
                 comparable = min(abs(model_normal), abs(reference_normal)) > threshold
@@ -319,6 +408,8 @@ def compare_frame(row):
         result["height_review"] = (
             "retain_alternatives"
             if False in signs
+            else "raw_forces_unavailable"
+            if not raw_available
             else "near_zero_or_constrained"
             if None in signs
             else "scan_required"
@@ -326,12 +417,8 @@ def compare_frame(row):
     return result
 
 
-def _rigid_comparison(atoms, indices, normal, forces, surface):
-    from chem_compute_ml.adsorption import force_metrics
-
-    policy = dict(adsorbate_indices=indices, normal=normal)
-    if surface:
-        policy["surface_indices"] = surface
+def _rigid_comparison(atoms, indices, normal, forces):
+    from chem_compute_ml.adsorption import rigid_splitter
 
     def summary(values):
         return dict(
@@ -343,10 +430,9 @@ def _rigid_comparison(atoms, indices, normal, forces, surface):
         )
 
     result = {}
-    ml = force_metrics(atoms, policy, forces["raw"][0], active_forces=forces["active"][0])
-    dft = force_metrics(atoms, policy, forces["raw"][1], active_forces=forces["active"][1])
-    for basis in forces:
-        lhs, rhs = ml[basis], dft[basis]
+    split = rigid_splitter(atoms, list(indices), normal)
+    for basis, (model, reference) in forces.items():
+        lhs, rhs = split(model), split(reference)
         result[basis] = dict(
             ml=summary(lhs), dft=summary(rhs),
             torque_error_ev=float(np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))),
@@ -358,22 +444,34 @@ def _rigid_comparison(atoms, indices, normal, forces, surface):
     return result
 
 
-def _project_direct(mask, cell, *forces):
+def _project_direct(
+    mask: NDArray[np.float64], cell: NDArray[np.float64], *forces: NDArray[np.float64],
+) -> list[NDArray[np.float64]]:
+    if np.linalg.matrix_rank(cell) != np.count_nonzero(np.any(cell, axis=1)):
+        raise ValueError("rank_deficient_direct_constraints")
     projected = [np.zeros_like(vectors) for vectors in forces]
     for flags in np.unique(mask.astype(bool), axis=0):
         selected = np.all(mask == flags, axis=1)
         if not flags.any():
             continue
         if flags.all():
-            projector = np.eye(3)
-        else:
-            allowed = cell[flags].T
-            if np.linalg.matrix_rank(allowed) != sum(flags):
-                raise ValueError("rank_deficient_direct_constraints")
-            basis, _ = np.linalg.qr(allowed)
-            projector = basis @ basis.T
+            for target, vectors in zip(projected, forces, strict=True):
+                target[selected] = vectors[selected]
+            continue
+        allowed = cell[flags].T
+        if np.linalg.matrix_rank(allowed) != sum(flags):
+            raise ValueError("rank_deficient_direct_constraints")
+        basis, _ = np.linalg.qr(allowed)
+        projector = basis @ basis.T
         for target, vectors in zip(projected, forces, strict=True):
-            target[selected] = vectors[selected] @ projector
+            values = vectors[selected]
+            active = values @ projector
+            # QR can leave a signed residue for a purely normal reaction.
+            # Test virtual work on the original axes, using the roundoff
+            # bound for a three-term dot product, not a force-magnitude floor.
+            bound = 3 * np.finfo(float).eps * (abs(values) @ abs(allowed))
+            active[np.all(abs(values @ allowed) <= bound, axis=1)] = 0
+            target[selected] = active
     return projected
 
 
@@ -383,10 +481,10 @@ def _group_metrics(x, y, normal, threshold):
         return 1 - abs(float(values.sum())) / total if total > threshold else None
 
     err = x - y
-    u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+    u, v = np.hypot.reduce(x, axis=1), np.hypot.reduce(y, axis=1)
     valid = (u > threshold) & (v > threshold)
-    dots = (x * y).sum(axis=1)
-    cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
+    dots = (x[valid] / u[valid, None]) * (y[valid] / v[valid, None])
+    cos = np.clip(dots.sum(axis=1), -1, 1)
     fx, fy = x @ normal, y @ normal
     usable = (abs(fx) > threshold) & (abs(fy) > threshold)
     return {
@@ -407,10 +505,10 @@ def _group_metrics(x, y, normal, threshold):
         "direction_comparable_n": int(valid.sum()),
         "normal_near_zero_count": int((~usable).sum()),
         "normal_sign_n": int(usable.sum()),
-        "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
+        "normal_sign_accuracy": float(np.mean((fx[usable] > 0) == (fy[usable] > 0)))
         if usable.any()
         else None,
-        "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
+        "net_normal_sign_correct": bool((fx.sum() > 0) == (fy.sum() > 0))
         if min(abs(fx.sum()), abs(fy.sum())) > threshold
         else None,
     }
@@ -1146,6 +1244,7 @@ def _calibration(rows, frames, plan):
             "force_spread" not in row
             or unit.split != "test"
             or "groups" not in result
+            or result.get("force_basis", "raw") != "raw"
             or row["dft"].get("independent_label") is not True
         ):
             continue
@@ -1223,7 +1322,8 @@ def validate_predictions(data):
                 frames.append(dict(metrics, status="geometry_only", reason=issue))
             else:
                 frames.append(dict(metrics, status="compared"))
-        except (KeyError, ValueError, IndexError, TypeError, OverflowError) as exc:
+        except (KeyError, ValueError, IndexError, TypeError, ArithmeticError, AttributeError,
+                np.linalg.LinAlgError) as exc:
             frames.append(
                 {
                     "candidate_id": row.get("candidate_id") if isinstance(row, dict) else None,

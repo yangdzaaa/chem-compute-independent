@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from chem_compute_ml.candidate_eligibility import verified_identifier
+from chem_compute_ml.force_conventions import compatible_force_units, valid_force_vectors
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 GroupName = Annotated[Name, AfterValidator(verified_identifier)]
@@ -156,6 +157,18 @@ class MlpLabeledFrame(MlpInput):
     stress_unit: Literal["eV/angstrom^3", "GPa", "kbar"] | None = None
     stress_sign: Literal["tensile_positive", "pressure_positive"] | None = None
 
+    @field_validator("forces", mode="before")
+    @classmethod
+    def _numeric_forces(cls, values: object) -> object:
+        if not isinstance(values, (tuple, list)):
+            import numpy as np
+
+            if isinstance(values, np.ndarray):
+                values = values.tolist()
+        if not valid_force_vectors(values):
+            raise MlpError("invalid_force_component")
+        return values
+
 
 class FrameBinding(MlpInput):
     frame_id: Name
@@ -251,6 +264,8 @@ def frame_from_force_reference(
     """
     if reference.get("force_basis") != "raw":
         raise MlpError("raw_force_reference_required")
+    if not compatible_force_units(reference):
+        raise MlpError("force_unit_conflict")
     return MlpLabeledFrame.model_validate(
         {
             "frame_id": frame_id,

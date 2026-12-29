@@ -18,6 +18,7 @@ from typing import Any, cast
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
+from chem_compute_ml.force_conventions import raw_prediction
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
 from chem_compute_ml.local_worker import (
@@ -682,7 +683,7 @@ def _local_inference(
     }
     if frame_range is not None:
         result["frame_range"] = {"offset": frame_offset, "count": len(frames)}
-    if scan and scan.get("surface_steps"):
+    if scan and scan.get("surface_steps") and scan_origin is not None:
         from chem_compute_ml.adsorption import groups, unwrap
 
         ids, _, _, normal = groups(frames[0], policy)
@@ -804,8 +805,7 @@ def _local_inference(
         energy, forces = row["energy_ev"], row["forces_ev_per_angstrom"]
         if (
             not finite_json_number(energy)
-            or len(forces) != len(atoms)
-            or any(len(force) != 3 or not all(map(finite_json_number, force)) for force in forces)
+            or not raw_prediction(row, len(atoms))
         ):
             raise ValueError("local_worker_invalid_energy_or_forces")
         energies.append(energy)
@@ -859,14 +859,15 @@ def _local_inference(
         for constraint in atoms.constraints:
             if isinstance(constraint, FixAtoms):
                 mask[constraint.get_indices()] = False
-            elif isinstance(constraint, FixScaled):
+            elif isinstance(constraint, (FixScaled, FixCartesian)):
                 mask[constraint.get_indices()] &= ~constraint.mask
-        # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
-        if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
+        # One mask can express either set of axes, never their general intersection.
+        direct = all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints)
+        if direct or all(isinstance(c, (FixAtoms, FixCartesian)) for c in atoms.constraints):
             from chem_compute_ml.aligned_validation import digest
 
             row["active_mask"] = mask.tolist()
-            row["mask_basis"] = "direct"
+            row["mask_basis"] = "direct" if direct else "cartesian"
             row["initial_hash"] = digest(
                 dict(
                     geometry=dict(
@@ -894,6 +895,7 @@ def _local_inference(
                 ):
                     row["initial_force_metrics"] = force_metrics(initial, policy, first["raw_forces"])
                     row["initial_observation"] = {
+                        "force_basis": "raw",
                         "forces_ev_per_angstrom": first["raw_forces"],
                         "energy_ev": first.get("energy_ev"),
                     }
@@ -955,7 +957,14 @@ def _local_inference(
             scan = {**scan, "offsets_A": [offsets[i] for i in order]}
         if scan_origin is not None:
             for row in scan_rows:
-                if "active_mask" in row:
+                if row.get("mask_basis") == "cartesian":
+                    # Scan positions are unwrapped displacements from scan_origin.
+                    delta = np.asarray(row["geometry"]["positions_angstrom"]) - scan_origin.positions
+                    frozen = ~np.asarray(row["active_mask"])
+                    drift = float(np.max(np.abs(delta[frozen]), initial=0.0))
+                    row.update(scan_fixed_cartesian_shift_angstrom=drift,
+                               scan_constraint_compatible=drift <= FIXED_COORDINATE_TOLERANCE)
+                elif "active_mask" in row:
                     shift = frozen_fractional_shift(
                         scan_origin, row["geometry"]["positions_angstrom"], row["active_mask"]
                     )

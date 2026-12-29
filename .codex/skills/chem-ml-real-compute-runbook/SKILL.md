@@ -132,7 +132,42 @@ Check `geometry.species` in atom order before pairing raw force arrays. A copied
 
 Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
 
-Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
+Use a common Cartesian frame. Rotate the cell, vectors and normal together with the coordinates. Periodic images are allowed. A separate translation fit against `stable_substrate` applies only to endpoints. For partial masks, set the pair's `mask_basis` to `cartesian` or `direct`. A true entry allows motion. Direct flags select lattice vectors whose Cartesian span defines the orthogonal projection. A Cartesian mask remains meaningful after rotation only if the allowed subspace still matches those Cartesian axes. Mixed ASE constraints may have no single mask. Preserve the trajectory and resolve the actual subspace before comparison.
+
+For an active-only diagnostic, use matching `force_basis=active` on both sides. Inspect `groups.<name>.active` and `rigid.active`. Raw error, reaction forces and raw torque cannot be recovered. These rows do not enter raw-force calibration, ranking or training. For `*_active_force_outside_allowed_subspace` or `*_inconsistent_active_force_vectors`, recover the original force record, mask and atom order. A supplied active array must match its projection or the projection of its raw companion within 1e-10 eV/Å absolute plus 1e-12 relative per component. The direction cutoff is separate. A magnitude at or below it has no comparable direction. Use a nonzero cutoff appropriate to the force precision. Direct projection also checks for zero work within floating-point roundoff on each free lattice vector.
+
+For model panels, `rigid_source=recomputed_from_ordered_vectors` uses the declared geometry, standard element masses and verified projection. Treat `reported_only_projection_unverified` as an observation. Check the original constraints before interpreting the supplied torque. When returning labels to a pinned design, keep the same partial-mask basis as the proposal. The paired design hash now includes that basis for partial masks. Rebuild a legacy partial-mask design from the original proposal if it fails this check. The A/B/C branch planner requires Direct flags for partial constraints.
+
+In this synthetic example the fixed atom carries zero active force and the second atom moves along z. Expect `ranking_requires_raw_vectors` with an active normal sum of 0.1 eV/Å. Change the first ML vector to `[0,0,5]` to test rejection. Restore the original active vector for a diagnostic or supply actual raw vectors on both sides for a comparison panel.
+
+```json mcp=mlip_compare_model_agreement case=active_projection
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "aligned_frames": [{
+      "comparison_group": "constraint-check", "candidate_id": "pair",
+      "atom_map": [0,1], "normal": [0,0,1], "mask_basis": "cartesian",
+      "geometry_tolerance_angstrom": 1e-8, "near_zero_ev_per_angstrom": 1e-6,
+      "ml": {
+        "weight_ref": "fixture", "force_basis": "active",
+        "geometry": {"species":["N","O"],"positions_angstrom":[[0,0,0],[0,0,1.2]],"cell_angstrom":[[4,0,0],[1,4,0],[0,0,9]],"pbc":[true,true,false]},
+        "active_mask": [[0,0,0],[0,0,1]], "forces_ev_per_angstrom": [[0,0,0],[0,0,0.1]],
+        "charge": 0, "magnetic_state": "doublet", "energy_ev": 0
+      },
+      "dft": {
+        "settings_hash": "fixture", "converged": true, "force_basis": "active",
+        "geometry": {"species":["N","O"],"positions_angstrom":[[0,0,0],[0,0,1.2]],"cell_angstrom":[[4,0,0],[1,4,0],[0,0,9]],"pbc":[true,true,false]},
+        "active_mask": [[0,0,0],[0,0,1]], "forces_ev_per_angstrom": [[0,0,0],[0,0,0.1]],
+        "charge": 0, "magnetic_state": "doublet", "energy_ev": 0
+      }
+    }]
+  }
+}
+```
+
+Run the paired example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
 
 For a scored MD candidate, use `trajectory_reference={candidate,label,state,score,expected_sha256}` in place of `ml` and `dft`. Pair `relabel_candidates` with the returned label and its DFT `state` (active_mask, charge, magnetic_state). Keep the source's electronic state and energy convention. Use the matching `score={model_sha256,record}` from the `trajectory_frame` example below, with the full record from `mlp_read_receipt`. Pin the bundle excluding `expected_sha256` with SHA-256 of Python's `json.dumps(bundle, sort_keys=True, allow_nan=False).encode()`.
 

@@ -1068,6 +1068,8 @@ def _prediction(atoms, calculator):
     atoms.calc = calculator
     return {
         "energy_ev": float(atoms.get_potential_energy()),
+        "force_basis": "raw",
+        "force_unit": "eV/angstrom",
         "forces_ev_per_angstrom": atoms.get_forces(apply_constraint=False).tolist(),
         "stress_ev_per_angstrom3": atoms.get_stress(
             voigt=True, apply_constraint=False, include_ideal_gas=False

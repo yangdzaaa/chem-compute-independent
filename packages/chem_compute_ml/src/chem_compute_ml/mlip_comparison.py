@@ -9,6 +9,7 @@ from itertools import combinations
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ml.candidate_eligibility import reference_exclusion
+from chem_compute_ml.force_conventions import compatible_force_units, raw_prediction
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.mlip_model_selection import EVIDENCE_BOUNDARY
 
@@ -51,12 +52,15 @@ def _same_prediction(first, other):
     # differences in eV that matter to a within-model ranking.
     if _weight_identity(first) != _weight_identity(other):
         return False
+    if compatible_force_units(first) != compatible_force_units(other):
+        return False
     if first.get("geometry", {}).get("species") != other.get("geometry", {}).get("species"):
         return False
     return math.isclose(first["energy_ev"], other["energy_ev"], rel_tol=0, abs_tol=1e-12) and all(
         first.get(field) == other.get(field)
         for field in (
             "geometry_sha256", "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
+            "active_mask", "mask_basis", "active_forces_ev_per_angstrom",
             "charge", "multiplicity", "external_field",
         )
     )
@@ -536,7 +540,11 @@ def _paired_parent_errors(refs, model_force_errors):
 def _check_reference(comparison, candidates, rows, tolerance):
     import numpy as np
 
-    from chem_compute_ml.dft_validation import reference_energy_convention, top_k_with_ties
+    from chem_compute_ml.dft_validation import (
+        check_panel_constraints,
+        reference_energy_convention,
+        top_k_with_ties,
+    )
 
     refs = {str(row.get("candidate_id", "")): row for row in rows}
     if len(refs) != len(rows) or refs.keys() != candidates.keys():
@@ -600,14 +608,10 @@ def _check_reference(comparison, candidates, rows, tolerance):
             if all(frame.get("forces_ev_per_angstrom") is not None for frame in (source, ref)):
                 vectors = []
                 for frame in (source, ref):
-                    a = np.asarray(frame["forces_ev_per_angstrom"], dtype=float)
-                    if (
-                        frame.get("force_basis") != "raw"
-                        or a.shape != (len(species), 3)
-                        or not np.isfinite(a).all()
-                    ):
+                    if frame.get("force_basis") != "raw" or not raw_prediction(frame, len(species)):
                         raise ValueError("invalid_raw_force_vectors")
-                    vectors.append(a)
+                    vectors.append(np.asarray(frame["forces_ev_per_angstrom"], dtype=float))
+                check_panel_constraints((source, ref), vectors)
                 residuals = np.sum((vectors[0] - vectors[1]) ** 2, axis=1)
                 squared.extend(residuals)
                 force_errors[key] = math.sqrt(float(np.mean(residuals)))
@@ -669,6 +673,8 @@ def _spearman(results):
 def _agreement(rows, arguments):
     import numpy as np
 
+    from chem_compute_ml.dft_validation import check_panel_constraints
+
     heights = [r.get("height_A", r.get("adsorption", {}).get("com_height_A")) for r in rows]
     span = float(np.ptp(heights)) if None not in heights else None
 
@@ -711,12 +717,15 @@ def _agreement(rows, arguments):
     }
     if len(orders) > 1:
         raise ValueError("ordered_species_mismatch")
+    if not all(map(raw_prediction, rows)):
+        raise ValueError("invalid_raw_force_vectors")
     f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
     if (
         f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all()
         or any(len(order) != f.shape[1] for order in orders)
     ):
         raise ValueError("expected_aligned_finite_atomic_vectors")
+    projections = check_panel_constraints(rows, f)
     std = f.std(axis=0, ddof=1)
     data.update(
         force_comparison="raw",
@@ -737,16 +746,18 @@ def _agreement(rows, arguments):
         and all(g == indices for g in groups)
         and all(n == normals[0] for n in normals)
     ):
-        normal = np.asarray(normals[0], dtype=float)
+        normal = np.array(normals[0], dtype=float)
         if (
             normal.shape != (3,)
             or not np.isfinite(normal).all()
-            or not np.linalg.norm(normal)
+            or not np.any(normal)
             or any(type(i) is not int or not 0 <= i < f.shape[1] for i in indices)
             or len(set(indices)) != len(indices)
         ):
             raise ValueError("invalid_adsorption_force_projection")
-        projected = f[:, indices].sum(axis=1) @ (normal / np.linalg.norm(normal))
+        normal /= np.max(np.abs(normal))
+        normal /= np.linalg.norm(normal)
+        projected = f[:, indices].sum(axis=1) @ normal
         signs = np.sign(projected[np.abs(projected) > floor])
         data.update(net_normal_eV_A=projected.tolist(), net_normal_excluded=len(rows) - len(signs))
         if len(set(signs)) > 1:
@@ -756,6 +767,31 @@ def _agreement(rows, arguments):
             flags["net_normal_sign"] = True if len(signs) == len(rows) else None
         metrics = [row.get("force_metrics") for row in rows]
         if all(part is not None for part in metrics):
+            # A stored torque can refer to a different force basis. Rebuild it
+            # from the same ordered vectors whenever the score supports this.
+            available = [v for v in projections if v is not None]
+            if len(available) == len(rows):
+                from ase import Atoms
+
+                from chem_compute_ml.adsorption import rigid_fragments, rigid_splitter
+
+                metrics = []
+                for row, raw, active in zip(rows, f, available, strict=True):
+                    geo = row["geometry"]
+                    atoms = Atoms(geo["species"], positions=geo["positions_angstrom"],
+                                  cell=geo["cell_angstrom"], pbc=geo["pbc"])
+                    split = rigid_splitter(atoms, indices, normal)
+                    rebuilt: dict[str, object] = dict(raw=split(raw), active=split(active))
+                    policy = row["adsorption"]["policy"]
+                    if "fragments" in policy:
+                        rebuilt["fragments"] = rigid_fragments(
+                            atoms, indices, normal, policy["fragments"], raw, active
+                        )
+                    metrics.append(rebuilt)
+                data["rigid_source"] = "recomputed_from_ordered_vectors"
+            else:
+                data["rigid_source"] = "reported_only_projection_unverified"
+
             def compare_rigid(parts):
                 values = [part["normal"] for part in parts]
                 return dict(
@@ -799,9 +835,11 @@ def _agreement(rows, arguments):
                         data["advice"] = "retain_alternatives_for_dft"
     pairs = []
     for i, j in combinations(range(len(rows)), 2):
-        norms = np.linalg.norm(f[[i, j]], axis=2)
+        norms = np.hypot.reduce(f[[i, j]], axis=2)
         valid = (norms > floor).all(axis=0)
-        dots = np.sum(f[i, valid] * f[j, valid], axis=1)
+        dots = np.sum(
+            (f[i, valid] / norms[0, valid, None]) * (f[j, valid] / norms[1, valid, None]), axis=1
+        )
         opposing = int((dots < 0).sum())
         if opposing:
             data["advice"] = "retain_alternatives_for_dft"
@@ -810,7 +848,7 @@ def _agreement(rows, arguments):
                 "models": [rows[i]["model"], rows[j]["model"]],
                 "excluded": int((~valid).sum()),
                 "opposing_atoms": opposing,
-                "mean_cosine": float(np.mean(dots / norms[:, valid].prod(axis=0)))
+                "mean_cosine": float(np.mean(np.clip(dots, -1, 1)))
                 if valid.any()
                 else None,
             }

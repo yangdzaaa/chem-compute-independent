@@ -13,6 +13,7 @@ from chem_compute_core.candidate_eligibility import candidate_exclusion
 from pydantic import Field, FiniteFloat, TypeAdapter
 
 from chem_compute_ml.candidate_eligibility import candidate_parent, verified_identifier
+from chem_compute_ml.force_conventions import raw_prediction
 from chem_compute_ml.local_worker import finite_json_number
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
@@ -159,7 +160,9 @@ def feedback_report(manifest, labels, *, method_ref, energy_kind):
     }
 
 
-def _units_match(source, field, expected, *, required=False):
+def _units_match(
+    source: Mapping[str, object], field: str, expected: str, *, required: bool = False,
+) -> bool:
     # Reports require the plural field. Standalone label names already encode
     # the units, but any extra metadata must agree with those names.
     return (
@@ -206,10 +209,11 @@ def import_aimd_labels(
         frame_id, frame, label = row["frame_id"], row["frame"], row["label"]
         binding = by_id[frame_id]
         source = frame["source"]
-        if label.get("force_basis", "raw") != "raw":
+        if any(item.get("force_basis", "raw") != "raw" for item in (row, label)):
             raise MlpError("aimd_raw_forces_required", frame_id)
         if (
-            not _units_match(label, "force_unit", report["force_units"])
+            not _units_match(row, "force_unit", report["force_units"])
+            or not _units_match(label, "force_unit", report["force_units"])
             or not _units_match(label, "energy_unit", report["energy_units"])
         ):
             raise MlpError("aimd_label_units_mismatch", frame_id)
@@ -1029,20 +1033,11 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring, isolate_mo
                 pending.append(key)
                 continue
             prediction = entries[key]
-            forces = (
-                prediction.get("forces_ev_per_angstrom") if isinstance(prediction, dict) else None
-            )
-            energy = prediction.get("energy_ev") if isinstance(prediction, dict) else None
             if (
-                not finite_json_number(energy)
-                or not isinstance(forces, list)
-                or len(forces) != len(geometry.species)
-                or any(
-                    not isinstance(vector, list)
-                    or len(vector) != 3
-                    or not all(map(finite_json_number, vector))
-                    for vector in forces
-                )
+                not isinstance(prediction, dict)
+                or prediction.get("status", "ok") != "ok"
+                or not finite_json_number(prediction.get("energy_ev"))
+                or not raw_prediction(prediction, len(geometry.species))
             ):
                 diagnostics["invalid_cached_predictions"] += 1
                 pending.append(key)
