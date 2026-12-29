@@ -53,6 +53,41 @@ def workdir_conflict_reason(requested: str, observed: str) -> str | None:
     return None
 
 
+def slurm_ids_may_overlap(requested: str, observed: str) -> bool:
+    """Check active array rows without expanding potentially huge index ranges.
+
+    squeue may group pending elements (https://slurm.schedmd.com/job_array.html).
+    An unreadable range with the same parent cannot clear a retry. Never use
+    this conservative check to attribute results or target a cancellation.
+    """
+    if requested == observed:
+        return True
+    parent, _, index = requested.partition("_")
+    other, _, elements = observed.partition("_")
+    if parent != other or not parent.isdecimal():
+        return False
+    if not index or not elements:
+        return True
+    if index.startswith("["):
+        elements, index = index, elements
+    if not re.fullmatch(r"[0-9]{1,10}", index):
+        return True
+    if not elements.startswith("["):
+        return not elements.isdecimal() or elements.lstrip("0") == index.lstrip("0")
+    match = re.fullmatch(r"\[([0-9,:\-]+)(?:%[1-9][0-9]*)?\]", elements)
+    if not match:
+        return True
+    number = int(index)
+    for component in match[1].split(","):
+        part = re.fullmatch(r"([0-9]{1,10})(?:-([0-9]{1,10})(?::([0-9]{1,10}))?)?", component)
+        if not part:
+            return True
+        start, stop, step = int(part[1]), int(part[2] or part[1]), int(part[3] or "1")
+        if step == 0 or start > stop or (start <= number <= stop and (number - start) % step == 0):
+            return True
+    return False
+
+
 def active_queue_command(*, count_nodes: bool) -> str:
     """Keep reservations for suspended jobs, requeues and unrecognized states.
 

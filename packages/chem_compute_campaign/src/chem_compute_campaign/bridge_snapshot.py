@@ -18,6 +18,11 @@ def _encode(value, *, sort_keys=False):
     ).encode()
 
 
+def same_input(left, right):
+    """Compare persisted JSON values without Python's True == 1 coercion."""
+    return left is right or _encode(left, sort_keys=True) == _encode(right, sort_keys=True)
+
+
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -81,10 +86,16 @@ class Snapshot:
             self.previous = self._load_records(self.manifest["rows"], recover=True)
             self.unavailable_ids = self.manifest["rows"].keys() - self.previous.keys()
 
+    @property
+    def gates_checked(self):
+        # Older batches can retain their solver results after rechecking the
+        # source receipts. A fast path may not skip that one-time review.
+        return self.manifest is not None and self.manifest.get("source_gate_policy") == "v1"
+
     def try_scoped_delta(self, task):
         manifest = self.manifest
         if (
-            manifest is None
+            not self.gates_checked
             or task.keys() & {"items", "timeout_s"}
             or task.get("refresh", False) is not False
         ):
@@ -157,7 +168,7 @@ class Snapshot:
         return True
 
     def validate_unchanged(self):
-        if self.manifest is None or self.manifest.get("requires_replay") is not False:
+        if not self.gates_checked or self.manifest.get("requires_replay") is not False:
             return None
         if self._missing_shards(self.shards, self.manifest["shards"]) or self._missing_shards(
             self.indices, self.manifest["indices"]
@@ -326,6 +337,8 @@ class Snapshot:
             )
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
+        if not self.gates_checked:
+            raise ValueError("source_recheck_required_resend_empty_changes")
         if isinstance(page, dict) and "inspect" in page:
             if set(page) != {"inspect"} or detail_ids:
                 raise ValueError("snapshot_inspection_requires_one_projection")
@@ -588,7 +601,7 @@ class Snapshot:
             and not refresh
             and old["result"]["status"] == "ok"
             and bound.get("_parent_digests", {}) == old["parents"]
-            and (item is old["item"] or _encode(item) == _encode(old["item"]))
+            and same_input(item, old["item"])
         ):
             return old["result"], True
         return invoke({"task": bound}), False
@@ -616,7 +629,7 @@ class Snapshot:
         model = handoff.get("model")
         if (
             old["item"].keys() != item.keys()
-            or any(old["item"][k] != item[k] for k in item if k != "handoff")
+            or any(not same_input(old["item"][k], item[k]) for k in item if k != "handoff")
             or model not in {"fit_kinetics", "lattice_kmc"}
         ):
             raise ValueError("resume_item_identity_changed")
@@ -625,28 +638,29 @@ class Snapshot:
             if model == "fit_kinetics"
             else {"checkpoint", "options"}
         )
-        if "checkpoint" in handoff or (
-            {k: v for k, v in original.items() if k not in ignored}
-            != {k: v for k, v in handoff.items() if k not in ignored}
+        if "checkpoint" in handoff or not same_input(
+            {k: v for k, v in original.items() if k not in ignored},
+            {k: v for k, v in handoff.items() if k not in ignored},
         ):
             raise ValueError("resume_checkpoint_document_changed")
-        if model == "lattice_kmc" and (
-            {k: v for k, v in original["options"].items() if k != "event_budget"}
-            != {k: v for k, v in handoff["options"].items() if k != "event_budget"}
+        if model == "lattice_kmc" and not same_input(
+            {k: v for k, v in original["options"].items() if k != "event_budget"},
+            {k: v for k, v in handoff["options"].items() if k != "event_budget"},
         ):
             raise ValueError("resume_checkpoint_options_changed")
         return dict(handoff, checkpoint=old["checkpoint"])
 
     def finish(self, rows, since, *, replay_ids):
         if (
-            self.previous is not None
+            self.gates_checked
+            and self.previous is not None
             and not self.unavailable_ids
             and self.records.keys() == self.previous.keys()
             and all(
                 row["item"] is self.previous[k]["item"]
                 and row["result"] is self.previous[k]["result"]
                 and row["parents"] == self.previous[k]["parents"]
-                and row.get("saved_checkpoint") == self.previous[k].get("saved_checkpoint")
+                and same_input(row.get("saved_checkpoint"), self.previous[k].get("saved_checkpoint"))
                 for k, row in self.records.items()
             )
         ):
@@ -683,7 +697,7 @@ class Snapshot:
                 record["item"] is not old["item"]
                 or record["result"] is not old["result"]
                 or record["parents"] != old["parents"]
-                or record.get("saved_checkpoint") != old.get("saved_checkpoint")
+                or not same_input(record.get("saved_checkpoint"), old.get("saved_checkpoint"))
             ):
                 dirty.add(shard)
                 record_digests[key] = _digest(_encode(record, sort_keys=True))
@@ -755,6 +769,7 @@ class Snapshot:
         raw = _encode(
             dict(
                 scope=self.scope,
+                source_gate_policy="v1",
                 shards=dict(sorted(shards.items())),
                 indices=dict(sorted(indices.items())),
                 total=len(self.records) + len(self.untouched),

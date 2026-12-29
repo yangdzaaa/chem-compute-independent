@@ -927,6 +927,8 @@ For bounded developer validation, distinguish read-only environment/path discove
 
 Use `chem_compute_campaign_plan_followups` with a passing source gate to evaluate a local handoff. A `periodic_review` accepts a complete electronic-energy observation in eV with its artifact digest. Keep `can_promote_to_success` and the scientific qualification flags when passing results downstream.
 
+交接时沿用来源的非空 `task_id`。同时传 `gate_status` 和 `gate.status` 时两者需一致。核实两层的 `blockers`、撤回记录和调度状态。来源冲突只影响该项及依赖项。旧批次分页提示 `source_recheck_required_resend_empty_changes` 时，沿用原批次和 `since_token`，去掉 `snapshot_page`，传 `changes=[]`，再用返回的 `snapshot_token` 翻页。续算沿用检查点对应的输入和数据类型。
+
 ```json mcp=chem_compute_campaign_plan_followups case=static-observation
 {
   "task": {
@@ -1816,6 +1818,8 @@ available CPUs. Recheck the current queue and lease before acting.
 - Gaussian 批量清单按分配核数计算内存总量并核对 Link0。指定节点执行前复用一次只读快照，显式 `only_idle_nodes` 的预览也会查询。查看单项 `resource_contract` 和 `blockers` 排查冲突。
 - 作业号相同但数组、重启或集群标识冲突时，保留控制器状态，先对账再计费。回收不全时只补传缺项，核实完整性后再分析。
 
+节点策略的开关使用布尔值。同一节点多条记录合并分区，核数或状态矛盾时查看 `rejected_nodes`。实测可用分区为空时不选该节点。`partition_evidence=unknown` 表示尚未取得分区信息，提交前仍需核实。
+
 ```json mcp=chem_compute_campaign_evaluate_resource_policy case=memory-capacity
 {"nodes":[{"node":"small","cpus":4,"slurm_real_memory_mib":1},{"node":"big","cpus":4,"slurm_real_memory_mib":1024},{"node":"unknown","cpus":4}],"policy":{"minimum_real_memory_mib":1024}}
 ```
@@ -1843,13 +1847,15 @@ block even though the ledger still says prepared.
 
 已有作业编号时同时传入任务的 `target`、`job_id` 或 `job_ids` 以及调度状态。保留当前提交回执和监控快照。提交结果未知、回执持久化失败、快照与任务目标或编号不一致时，重试和下游推进都要先对账。只给出编号而没有终态时，补充同一目标、同一编号的账务记录。数组父号下仍有运行子任务时，先逐项对账。
 
+传入已知的 `WorkDir`、`SubmitTime`、`SLUID` 和退出证据。同号记录互相矛盾或目录含 `..` 时，先核实身份。队列中的[数组范围](https://slurm.schedmd.com/job_array.html)只用于防重复，不能据此接管或撤单。多作业中仅部分有终态且无其他冲突时，按 `existing_job.job_ids` 补查尚缺的编号。
+
 ```json mcp=chem_compute_campaign_idempotency_check case=budget-pending
 {"task":{"task_id":"calc-A","workdir":"/batch/A"},"ledger_tasks":[{"task_id":"calc-A","state":"PREPARED","submission_uncertain":true}]}
 ```
 
 核对批次时，`chem_compute_campaign_validate_ledger` 和 `chem_compute_campaign_plan_dag` 都会检查任务和父任务的调度证据。依赖项 `deps` 填任务 ID 数组。冲突项从就绪列表移出，独立任务可继续。查看依赖图的 `task_blockers` 和 `dependency_blockers` 定位需对账的任务。
 
-任务表使用非空文本填写 `task_id`、`engine`、`workdir` 和 `state`。显式阻断项或失败的 `gate` 优先于 `READY`，先修复该项。未开始任务可使用 `PENDING` 表示尚待检查。调度快照传对象，作业编号传正整数或非空文本。
+任务表使用非空文本填写 `task_id`、`engine`、`workdir` 和 `state`。显式阻断项或失败的 `gate` 优先于 `READY`。未开始任务可使用 `PENDING` 表示尚待检查。父任务有完成回执但判定待核、冲突或已撤回时，查看 `dependency_blockers`，核实后再推进依赖项。调度快照传对象，作业编号传正整数或非空文本。
 
 Use `chem_compute_project_reconcile` first if a dispatch reply was lost. A
 different owner, start time for an established allocation, or conflicting
@@ -1880,6 +1886,8 @@ flag alone never establishes reuse.
 
 记录替代任务时分别传原任务和新任务的 `task_id`、`target` 与工作目录。原任务原地续算沿用原历史，不生成指向自身的替代关系。`changed_parameters` 可按层级填写方法、环境、约束和自旋等变化，调度核数或时限调整单独放在 `resources` 下。
 
+`changed_scientific_fields` 列出已声明或已比出的变化。仅一侧有值的字段见 `unpaired_scientific_fields`。如果没有其他确定变化，`scientific_system_changed=null`，需从对应版本的输入补证。路径相同不能证明科学设置相同。
+
 ```json mcp=chem_compute_campaign_record_recovery_lineage case=budget-medium
 {"parent_task":{"task_id":"A"},"recovery_task":{"task_id":"B"},"changed_parameters":{"environment":"CPCM(water)"}}
 ```
@@ -1887,6 +1895,18 @@ flag alone never establishes reuse.
 When a worker exits, check its heartbeat, the recorded job and the scheduler separately. Resume monitoring through the existing monitor. Reconcile unknown dispatches against the recorded work directory, input hashes and job ID before dispatching any remaining batch items. Preserve accepted receipts on local record failures and never replay uncertain mutations.
 
 Use `chem_compute_campaign_evidence_matrix` for read-only evaluation. Supply matching project and allocation receipts, one row per attempt, with distinct result IDs for physically distinct accepted results. Report pending outcomes and bounds. Keep ML CPU, GPU, DFT, queuing, transfer and delivery times separate. To test an intervention, match A/B/C runs by original geometry, method, acceptance rule and environment, reserve metals and parent groups, and retain failures. Check recall, false exclusions and identity before interpreting cost per accepted result.
+
+下例两次共用 4 核时。第二个任务的判定冲突，结果为待核，保留原耗时，只有第一个结果计入 `unique_valid`。查看 `rows[].blockers` 并回查原始证据。若一项分析输入无效，按 `section_errors` 定位。依赖无效效率输入的配对比较暂停，独立的帧比较仍可读取。
+
+```json mcp=chem_compute_campaign_evidence_matrix case=receipt-conflict
+{
+  "tasks": [
+    {"task_id":"a","system_id":"A","attempt":1,"state":"COMPLETED","accepted":true,"result_id":"ra","dft_core_hours":2},
+    {"task_id":"b","system_id":"B","attempt":1,"state":"COMPLETED","accepted":true,"result_id":"rb","dft_core_hours":2,"gate_status":"BLOCK","gate":{"status":"PASS"}}
+  ],
+  "efficiency":{"closed":true}
+}
+```
 
 The efficiency report exposes `C_valid` and `P_first` explicitly. `C_valid.value` counts distinct accepted `result_id` values. The count bounds allow unresolved outcomes to add distinct results. `C_valid.rate_bounds` instead uses the count of systems with a valid result divided by the number of supplied systems. Repeated attempts for one system can change the distinct result count. They contribute at most one system to the coverage rate. A submission with missing first-attempt evidence enters `P_first` as pending, even when a later retry passed. A closed window with no pending outcomes can provide a final rate. `cost_per_valid_result_bounds` keeps DFT/MLIP allocation hours, GPU-hours, transfer seconds, queue seconds and human seconds as separate quantities. An open accounting window withholds upper cost bounds.
 

@@ -193,8 +193,52 @@ def test_campaign_selection_requires_idle_and_numeric_observations():
         args = skill_example("chem-real-compute-orchestration", tool, case="force-followup", reference="methods.md")
         triggers = call_mcp_tool(process, tool, args, 2)
         assert [row["metric"] for row in triggers["triggered"]] == ["residual", "unfinished"]
+        assert triggers["status"] == "partial" and not triggers["not_triggered"]
+        assert [row["metric"] for row in triggers["unresolved"]] == ["force", "invalid", "absent"]
         args["triggers"] = [{"metric": "residual", "op": "??", "value": 0.05}]
         assert not call_mcp_tool(process, tool, args, 3)["triggered"]
+        args = {
+            "metrics": {"flag": [True], "steps": 2**53 + 1, "residual": 0.2},
+            "triggers": [
+                {"metric": "flag", "value": [1]},
+                {"metric": "steps", "op": ">", "threshold": 2**53},
+                {"metric": "residual", "op": ">", "threshold": 0.5, "value": 0.1},
+                {"metric": "residual", "op": "<", "threshold": 0.1},
+            ],
+        }
+        result = call_mcp_tool(process, tool, args, 4)
+        assert [row["metric"] for row in result["triggered"]] == ["steps"]
+        assert [row["metric"] for row in result["not_triggered"]] == ["flag", "residual"]
+        assert [row["reason"] for row in result["unresolved"]] == ["conflicting_trigger_values"]
+
+
+def test_resource_policy_keeps_empty_partition_veto_and_conflicting_nodes_out(tmp_path):
+    name = "chem_compute_campaign_evaluate_resource_policy"
+    node = dict(node="ok", cpus=32, cpu_state="0/32/0/32", state="idle")
+    rows = [
+        node,
+        dict(node, node="legacy", partition_evidence="unknown", eligible_partitions=[]),
+        dict(node, node="ineligible", eligible_partitions=[], partitions=["raw"]),
+        dict(node, node="incorrect-total", cpu_state="0/32/0/64"),
+        dict(node, node="malformed", cpu_state="n/a"),
+        dict(node, node="wrong-class", node_class=64),
+        dict(node, node="wrong-flag", eligible_for_full_node_submit=0),
+        dict(node, node=123),
+        dict(node, node="duplicate"),
+        dict(node, node="duplicate", state="down"),
+        dict(node, node="merged", eligible_partitions=["p1"]),
+        dict(node, node="merged", eligible_partitions=["p2"]),
+    ]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        good = call_mcp_tool(proc, name, dict(nodes=rows, policy={}), 2)
+        assert [r["node"] for r in good["eligible_nodes"]] == ["ok", "legacy", "merged"]
+        assert good["eligible_nodes"][-1]["eligible_partitions"] == ["p1", "p2"]
+        assert not next(r for r in good["rejected_nodes"] if r["node"] == "ineligible")["eligible_partitions"]
+        for index, key in enumerate(("require_full_node_eligible", "only_idle_nodes",
+                                     "avoid_nodes_with_running_jobs"), 3):
+            bad = call_mcp_tool(proc, name, dict(nodes=[node], policy={key: 0}), index)
+            assert bad["status"] == "BLOCK" and not bad["eligible_nodes"]
 
 
 def test_invalid_ledger_entries_do_not_authorize_dispatch_or_hide_valid_siblings(tmp_path):
@@ -220,6 +264,87 @@ def test_invalid_ledger_entries_do_not_authorize_dispatch_or_hide_valid_siblings
         for index, task in enumerate([rejected[1], rejected[2], rejected[5]], 4):
             result = call_mcp_tool(proc, "chem_compute_campaign_idempotency_check", {"task": task}, index)
             assert result["can_submit"] is False
+
+
+def test_campaign_conflicting_source_receipts_are_not_passes(tmp_path: Path) -> None:
+    follow = "chem_compute_campaign_plan_followups"
+    matrix = "chem_compute_campaign_evidence_matrix"
+    base = skill_example("chem-real-compute-orchestration", follow, case="static-observation",
+                         reference="workflows.md")["task"]
+    trusted = dict(base, gate={"status": "pass"})
+    rejected = [
+        dict(base, gate_status="BLOCK", gate={"status": "PASS"}),
+        dict(base, gate={"status": "PASS", "blockers": ["mismatched_energy"]}),
+        dict(base, blockers=["identity_changed"]),
+        dict(base, gate="PASS"),
+        dict(base, task_id="   "),
+        dict(base, acceptance_withdrawn=True, withdrawal_source_ref="review"),
+        dict(base, scheduler_state="RUNNING"),
+        dict(base, state="FAILED"),
+        dict(base, monitor_snapshot={"JobState": "FAILED"}),
+        dict(base, accepted=1),
+    ]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        good = call_mcp_tool(proc, follow, {"task": trusted}, 2)
+        assert good["status"] == "ok" and len(good["required_followups"]) == 1
+        for i, task in enumerate(rejected, 3):
+            result = call_mcp_tool(proc, follow, {"task": task}, i)
+            assert result["status"] == result["gate_status"] == "BLOCK", (i, result)
+            assert result["caveats"] and not result["required_followups"]
+        evidence = call_mcp_tool(proc, matrix, {"tasks": [*rejected, trusted]}, 30)
+        assert evidence["status"] == "partial" and not evidence["can_promote_to_success"]
+        assert [row["gate_status"] for row in evidence["rows"]] == [*["BLOCK"] * len(rejected), "PASS"]
+        assert all(row["blockers"] for row in evidence["rows"][:-1])
+        assert "mismatched_energy" in evidence["rows"][1]["blockers"]
+
+
+def test_campaign_rejected_parent_with_a_sound_completion_receipt_keeps_sibling_ready():
+    from _mcp_router_helpers import load_mcp_module
+
+    tools = load_mcp_module("mcp_campaign_tools")
+    parent = dict(task_id="p", workdir="/p", engine="vasp", state="COMPLETED",
+                  run_id="r", attempt_id="a", completion_receipt=build_completion_output_receipt(
+                      task_id="p", run_id="r", attempt_id="a", output_refs=["/p/OUTCAR"]
+                  ).model_dump(mode="json"))
+    sibling = dict(task_id="s", workdir="/s", engine="vasp", state="STAGED")
+    child = dict(sibling, task_id="c", deps=["p"], workdir="/c")
+    for issue in ({"gate_status": "SCIENTIFIC_BLOCK"}, {"gate": {"blockers": ["drift"]}},
+                  {"gate_status": "PENDING", "gate": {"status": "PASS"}},
+                  {"acceptance_withdrawn": True}, {"gate_status": "PENDING"}, {"accepted": False}, {}):
+        args = {"tasks": [{**parent, **issue}, child, sibling]}
+        dag = tools.chem_compute_campaign_plan_dag(args)
+        ledger = tools.chem_compute_campaign_validate_ledger({"ledger": args})
+        assert ledger["ready_task_ids"] == dag["ready_task_ids"] == (["s"] if issue else ["c", "s"])
+        if issue:
+            assert dag["dependency_blockers"]["c"]["p"]
+
+
+def test_matrix_preserves_valid_siblings_without_counting_contradictory_acceptance():
+    from _mcp_router_helpers import load_mcp_module
+
+    evaluate = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_campaign_evidence_matrix",
+                            case="independent-endpoint", reference="workflows.md")
+    valid = dict(system_id="good", task_id="good", attempt=1, accepted=True, result_id="original",
+                 state="COMPLETED", dft_core_hours=2, submitted=True)
+    invalid = dict(valid, system_id="bad", task_id="bad", result_id="other",
+                   gate_status="BLOCK", gate={"status": "PASS"})
+    tasks = [invalid, valid]
+    result = evaluate(dict(tasks=tasks, efficiency={"closed": True}, validation=request["validation"]))
+    assert result["status"] == "partial"
+    assert result["efficiency"]["unique_valid"] == 1
+    assert result["efficiency"]["pending_outcomes"] == 1
+    assert result["efficiency"]["costs"]["dft_core_hours"]["sum"] == 4
+    assert result["efficiency"]["dft_core_hours_per_valid"] is None
+    assert invalid["accepted"] is True
+    mixed = evaluate(dict(tasks=[valid], efficiency={"events": [{"event_id": "missing-kind"}]},
+                          validation=request["validation"], paired={"from_tasks": True}))
+    assert mixed["status"] == "BLOCK"
+    assert mixed["blockers"] == ["invalid_evaluation_input"]
+    assert mixed["validation"] == result["validation"]
+    assert "efficiency" not in mixed and "paired" not in mixed
+    assert set(mixed["section_errors"]) == {"efficiency", "paired"}
 
 
 def test_compute_campaign_validate_ledger_finds_ready_and_blocked_tasks() -> None:
@@ -449,6 +574,96 @@ def test_retry_checks_task_state_and_job_identity_before_clearing(tmp_path):
         ), 20):
             result = call_mcp_tool(proc, name, args, index)
             assert result["status"] == "clear" and result["can_submit"], args
+
+
+def test_retry_compares_scoped_paths_and_job_instances_before_releasing(tmp_path):
+    task = dict(task_id="trial", target="site", workdir="/p/run")
+    active = dict(task_id="other", state="RUNNING", target="site")
+    pending = dict(task, job_id="42", SubmitTime="2026-11-10T10:30:00", allocation_epoch="a")
+    finished = dict(pending, state="COMPLETED", ExitCode="0:0")
+    name = "chem_compute_campaign_idempotency_check"
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        for index, job in enumerate((
+            dict(active, WorkDir="/p/./run"), dict(active, WorkDir="//p//run/"),
+            dict(active, WorkDir="/p/link/../run"),
+            {"monitor_snapshot": dict(active, WorkDir="/p/run")},
+        ), 2):
+            result = call_mcp_tool(proc, name, dict(task=task, active_jobs=[job]), index)
+            assert not result["can_submit"] and result["existing_job"] == job
+        for index, changes in enumerate((
+            dict(workdir="/p/old"), dict(SubmitTime="2025-01-01T10:30:00"),
+            dict(allocation_epoch="b"), dict(sluid="b"),
+            dict(exit_conflicts=[{"field": "exit_code"}]), dict(ExitCode="1:0"),
+            dict(reconciliation_required=True), dict(JobIDRaw="43"),
+            dict(remote_workdir="/p/run", WorkDir="/p/foreign"),
+            dict(monitor_snapshot=dict(job_id="42", WorkDir="/p/other", state="COMPLETED")),
+        ), 10):
+            for records in ([dict(finished, **changes)], [finished, dict(finished, **changes)]):
+                result = call_mcp_tool(proc, name, dict(task=pending, ledger_tasks=records), index)
+                assert result["status"] == "blocked" and not result["can_submit"], changes
+        for index, job in enumerate((
+            dict(active, WorkDir="/p/run2"), dict(active, WorkDir="/p/run", target="elsewhere"),
+        ), 30):
+            assert call_mcp_tool(proc, name, dict(task=task, active_jobs=[job]), index)["can_submit"]
+        exact = dict(finished, workdir="/p/./run/", JobIDRaw="42", SLUID="a")
+        assert call_mcp_tool(proc, name, dict(task=pending, ledger_tasks=[exact]), 33)["can_submit"]
+
+
+def test_campaign_terminal_rows_must_cover_each_job_without_disagreement():
+    from _mcp_router_helpers import load_mcp_module
+
+    guard = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_idempotency_check
+    task = {"task_id": "trial", "target": "site", "job_ids": ["42", "43"]}
+    one = dict(task_id="trial", target="site", job_id="42", state="COMPLETED", ExitCode="0:0")
+    two = dict(one, job_id="43")
+    assert guard(dict(task=task, ledger_tasks=[one, two]))["can_submit"]
+    missing = guard(dict(task=task, ledger_tasks=[one]))
+    assert missing["existing_job"]["job_ids"] == ["43"] and task["job_ids"] == ["42", "43"]
+    assert not guard(dict(task=task, ledger_tasks=[dict(task, monitor_snapshot=one)]))["can_submit"]
+    for other in (dict(one, state="FAILED", ExitCode="1:0"), dict(one, state="CANCELLED")):
+        for jobs in ([one, two, other], [other, two, one]):
+            assert not guard(dict(task=task, ledger_tasks=jobs))["can_submit"]
+        assert not guard(dict(task=other, ledger_tasks=[one]))["can_submit"]
+
+
+@pytest.mark.parametrize(("job", "collides"), [
+    ("24", True), ("24_3", True), ("24_4", False), ("25_3", False),
+    ("24_[0-9]", True), ("24_[4-10]", False), ("24_[1-20:2%3]", True),
+    ("24_[0-8:2,9-11]", False), ("24_[0-2,3,6]", True), ("24_[1-+", True),
+    ("24_[1-4294967294:3]", False),
+])
+def test_active_array_aliases_only_hold_the_affected_attempt(job, collides):
+    from _mcp_router_helpers import load_mcp_module
+
+    guard = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_idempotency_check
+    task = dict(task_id="calc", target="site", job_id="24_3", state="FAILED")
+    observed = dict(job_id=job, target="site", state="RUNNING")
+    assert guard(dict(task=task, active_jobs=[observed]))["can_submit"] is not collides
+    assert guard(dict(task=task, active_jobs=[dict(observed, target="other")]))["can_submit"]
+    numeric = dict(JobId="123", ArrayJobId="24", ArrayTaskId="3", state="PENDING")
+    assert not guard(dict(task=task, active_jobs=[numeric]))["can_submit"]
+
+
+def test_recovery_distinguishes_missing_evidence_from_changed_scientific_settings():
+    from _mcp_router_helpers import load_mcp_module
+
+    record = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_record_recovery_lineage
+    first = dict(task_id="one", target="s", workdir="/p/run", settings={"charge": 0})
+    second = dict(first, task_id="two", workdir="/p/./run/")
+
+    def check(**updates):
+        return record(dict(parent_task=first, recovery_task=dict(second, **updates)))
+
+    assert check(resources={"time": 60})["lineage"]["same_workdir"]
+    assert not check(workdir="/p/link/../run")["lineage"]["same_workdir"]
+    assert check(settings={"charge": 0.0})["scientific_system_changed"] is False
+    assert check(settings={"charge": False})["scientific_system_changed"] is True
+    for settings, key in (({}, "settings.charge"), ({"charge": 0, "solvent": "water"}, "settings.solvent")):
+        partial = check(settings=settings)
+        assert partial["status"] == "partial" and partial["scientific_system_changed"] is None
+        assert partial["unpaired_scientific_fields"] == [key]
+    assert check(settings={"charge": 0, "CHARGE": 1})["status"] == "BLOCK"
 
 
 def test_submission_receipts_guard_both_retry_and_batch_release(tmp_path):

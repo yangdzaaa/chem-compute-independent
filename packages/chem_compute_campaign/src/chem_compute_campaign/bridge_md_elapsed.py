@@ -6,6 +6,7 @@ import numpy as np
 from pydantic import Field
 
 from .kinetic_handoff import Input, Name
+from .task_evidence import source_issue
 
 
 class MDClockOffset(Input):
@@ -354,7 +355,7 @@ def compare_md_conditions(item, results, items):
         or not {"reference", "comparison"} <= spec.keys()
         or spec.keys() - {"reference", "comparison", "pairing"}
         or item["task_family"] != "microkinetics"
-        or item.get("gate_status") != "PASS"
+        or source_issue(item)
         or item["handoff"] != {"model": "open"}
         or not item.get("system_ref")
     ):

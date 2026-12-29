@@ -207,6 +207,10 @@ and thresholds. Boolean equality is separate from numeric comparison.
 ```
 
 Only the residual and the explicit boolean condition should trigger.
+Check `unresolved` for missing observations, invalid operators, nonnumeric
+ordered comparisons and conflicting `value` and `threshold`. A partial
+reply preserves the evaluated rows. Use only evaluated conditions to
+expand or close a branch.
 Use `chem_compute_campaign_discover_artifacts` with the intended engine.
 Gaussian and ORCA log discovery checks bounded program markers. Resolve
 `ambiguous_roles` by selecting the intended file for the downstream parser.

@@ -1414,13 +1414,18 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="chem_compute_campaign_validate_ledger",
-            description="Validate an engine-neutral campaign task ledger and classify ready/blocked tasks.",
+            description="Check task readiness and parent receipts. A pending, blocked or withdrawn parent cannot release its dependants.",
             input_schema=object_schema({"ledger": {"type": "object"}}, required=["ledger"]),
             handler=_handlers['chem_compute_campaign_validate_ledger'],
         ),
         ToolSpec(
             name="chem_compute_campaign_evaluate_resource_policy",
-            description="Evaluate node/resource policy against normalized node and job snapshots. Optional policy.minimum_real_memory_mib requires a positive integer and excludes nodes with missing or insufficient Slurm RealMemory.",
+            description=(
+                "Evaluate normalized node and job snapshots. Check rejected_nodes and partition_evidence."
+                " A measured empty partition list excludes a node. Policy flags are booleans."
+                " Optional policy.minimum_real_memory_mib requires a positive integer and excludes nodes"
+                " with missing or insufficient Slurm RealMemory."
+            ),
             input_schema=object_schema(
                 {
                     "nodes": {"type": "array", "items": {"type": "object"}},
@@ -1433,7 +1438,11 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_idempotency_check",
-            description="Check the task itself, active jobs and ledger before retry. Provide target, job_id or job_ids and scheduler state when known. Unresolved allocations cannot clear a retry.",
+            description=(
+                "Check the task, active jobs and ledger before retry. Supply target, job_id or job_ids,"
+                " directory, scheduler state and known allocation identity. Check each job separately."
+                " A partially matched list returns only outstanding IDs in existing_job.job_ids."
+            ),
             input_schema=object_schema(
                 {
                     "task": {
@@ -1465,7 +1474,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "Plan follow-ups and evaluate gated handoffs. For spatial kMC query task "
+                "Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
+                " and consistent PASS evidence in gate_status or gate.status. Recheck legacy bridge snapshots"
+                " once with since_token and changes=[] before paging. For spatial kMC query task "
                 "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
                 "task_family=microkinetics, passing source gate and handoff containing "
                 "model=lattice_kmc, document, options.event_budget and optional checkpoint."
@@ -1487,7 +1498,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_record_recovery_lineage",
-            description="Link distinct parent and recovery task IDs. Check declared scientific changes, including nested settings, and compare work directories within the same target.",
+            description=(
+                "Link distinct parent and recovery IDs and compare declared settings and directories."
+                " Check unpaired_scientific_fields. A null scientific_system_changed means incomplete evidence."
+            ),
             input_schema=object_schema(
                 {
                     "parent_task": {"type": "object"},
@@ -1501,13 +1515,16 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_plan_dag",
-            description="Classify tasks in a dependency graph. Check task_blockers for unresolved scheduler evidence or invalid dependency lists, and dependency_blockers for parent receipts.",
+            description="Classify tasks in a dependency graph. See task_blockers for scheduling and dependency errors and dependency_blockers for disputed parent receipts or gates.",
             input_schema=object_schema({"tasks": {"type": "array", "items": {"type": "object"}}}),
             handler=_handlers['chem_compute_campaign_plan_dag'],
         ),
         ToolSpec(
             name="chem_compute_campaign_evaluate_triggers",
-            description="Evaluate generic metric triggers for conditional campaign expansion or closure.",
+            description=(
+                "Evaluate conditions for campaign expansion or closure. Review unresolved separately from"
+                " triggered and not_triggered. Supply one value or threshold per metric."
+            ),
             input_schema=object_schema(
                 {
                     "metrics": {"type": "object"},
@@ -1518,7 +1535,11 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_evidence_matrix",
-            description="Preview incremental costs with efficiency.budget or inspect observed costs, task gates, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
+            description=(
+                "Preview efficiency.budget or inspect costs, task gates, same-frame MLIP vs DFT errors"
+                " and paired A/B/C outcomes. Check rows[].blockers and section_errors. Independent sections"
+                " remain readable when one fails."
+            ),
             input_schema=object_schema({
                 "tasks": {
                     "type": "array",

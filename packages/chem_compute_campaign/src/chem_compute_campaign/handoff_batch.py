@@ -7,6 +7,9 @@ from graphlib import TopologicalSorter
 from threading import Lock
 from time import monotonic
 
+from .bridge_snapshot import Snapshot, same_input
+from .task_evidence import source_issue
+
 _cache = OrderedDict()
 _snapshots = OrderedDict()
 _lock = Lock()
@@ -38,6 +41,8 @@ def _evaluate(item, bound, invoke, refresh, snapshot, *, dynamic, md_digests, re
     family = item.get("task_family")
     if family not in {"periodic_review", "md_interface", "microkinetics"}:
         raise ValueError("unsupported_batch_family")
+    if issue := source_issue(item):
+        raise ValueError(issue)
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
     cacheable = not dynamic
     if snapshot is not None:
@@ -98,7 +103,7 @@ def _verified_md_reuse(item, previous, md_digests):
         or handoff.get("model") != "open"
         or "md_analysis" not in handoff
         or not old
-        or old["item"] != item
+        or not same_input(old["item"], item)
         or old["result"]["status"] != "ok"
         or "stream_request" in handoff["md_analysis"]
         or _uses_dynamic_evidence({k: v for k, v in handoff.items() if k != "md_analysis"})
@@ -268,8 +273,6 @@ def _with_energy_parents(child, by_id, results):
 
 
 def replay(task, invoke):
-    from .bridge_snapshot import Snapshot
-
     snapshot = None
     system = task.get("system_ref")
     if "system_ref" in task and (not isinstance(system, str) or not system.strip()):
@@ -432,7 +435,6 @@ def replay(task, invoke):
 
             if (
                 child["task_family"] != "microkinetics"
-                or child.get("gate_status") != "PASS"
                 or child["handoff"] != {"model": "lattice_kmc"}
                 or (
                     child["spatial_bootstrap"] is not True
@@ -581,11 +583,12 @@ def replay(task, invoke):
                 old
                 and identifier not in resumed
                 and not task.get("refresh")
-                and old["item"] == item
+                and same_input(old["item"], item)
                 and old["parents"] == parents
                 and (
                     (
                         old["result"]["status"] == "partial"
+                        and (snapshot.gates_checked or not source_issue(item))
                         and any("checkpoint" in row for row in old["result"]["required_followups"])
                     )
                     or (
@@ -627,7 +630,10 @@ def replay(task, invoke):
             AttributeError,
             OSError,
         ) as exc:
-            result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
+            result = dict(
+                status="BLOCK", gate_status="BLOCK", task_id=identifier,
+                caveats=[str(exc)], required_followups=[], can_promote_to_success=False,
+            )
         results[identifier] = result
         if snapshot and (dynamic or result["status"] != "ok"):
             replay_ids.add(identifier)

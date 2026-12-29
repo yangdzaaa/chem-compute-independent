@@ -592,6 +592,50 @@ def test_snapshot_solver_revision_cannot_replay_old_result(batch, tmp_path):
     assert old_path.read_bytes() == raw
 
 
+def test_legacy_source_review_updates_only_affected_component(batch, tmp_path, monkeypatch):
+    import json
+    from hashlib import sha256
+
+    from chem_compute_campaign import handoff_batch
+
+    # Reproduce the previous release's successful solver receipt for a withdrawn source.
+    bad = dict(item("parent"), acceptance_withdrawn=True, withdrawal_source_ref="r2")
+    child = dict(item("child"), depends_on=["parent"])
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff_batch, "source_issue", lambda task: None)
+
+        def invoke(args):
+            return dict(status="ok", required_followups=[args["task"]["handoff"]])
+
+        old = handoff_batch.replay(
+            dict(batch_ref="demo", project_id="test", source_ref="v1", changes_only=True,
+                 items=[bad, child, item("independent")]),
+            invoke,
+        )
+    assert old["failed"] == 0
+    path = next(tmp_path.rglob(old["snapshot_token"] + ".json"))
+    manifest = json.loads(path.read_bytes())
+    del manifest["source_gate_policy"]
+    raw = json.dumps(manifest, separators=(",", ":")).encode()
+    token = sha256(raw).hexdigest()
+    previous = path.with_name(f"{token}.json")
+    previous.write_bytes(raw)
+    previous.chmod(0o600)
+    assert batch(since_token=token, snapshot_page={"limit": 2})["caveats"] == [
+        "source_recheck_required_resend_empty_changes"
+    ]
+    for changes in ([], [item("independent", 3.0)]):
+        result = batch(since_token=token, changes=changes)
+        assert result["failed"] == 2 and result["solver_invocations"] == len(changes)
+        assert {r["task_id"] for r in result["rows"] if r["status"] == "BLOCK"} == {"parent", "child"}
+        assert result["reused"] == 1 - len(changes)
+        repaired = batch(since_token=result["snapshot_token"], changes=[item("parent")])
+        assert repaired["status"] == "ok" and repaired["reused"] == 1
+        warm = batch(since_token=repaired["snapshot_token"], changes=[])
+        assert warm["reused"] == 3 and warm["snapshot_io"]["written_bytes"] == 0
+    assert previous.read_bytes() == raw
+
+
 def test_corrupt_detail_repair_decodes_only_affected_shard(batch, tmp_path, monkeypatch):
     import json
     import zlib
@@ -717,8 +761,9 @@ def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
     child = dict(
         task_id="fit",
         task_family="microkinetics",
+        gate_status="PASS",
         depends_on=["source"],
-        handoff=dict(model="fit_kinetics", document={"demo": "fixture"}, max_forward_solves=1),
+        handoff=dict(model="fit_kinetics", document={"demo": "fixture", "n": 1}, max_forward_solves=1),
     )
     fail = False
 
@@ -742,6 +787,10 @@ def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
     originals = [item(f"other-{index}") for index in range(1079)]
     initial = run(items=[child, parent, *originals])
     token = initial["snapshot_token"]
+    drifted = dict(child, handoff=dict(child["handoff"], document={"demo": "fixture", "n": True}))
+    refused = run(since_token=token, changes=[drifted], resume_ids=["fit"])
+    assert refused["rows"][0]["reason"] == "resume_checkpoint_document_changed"
+    assert refused["solver_invocations"] == 0
     fail = True
     for _ in range(2):
         stalled = run(since_token=token, changes=[], resume_ids=["fit"])
