@@ -1788,6 +1788,8 @@ block even though the ledger still says prepared.
 
 核对批次时，`chem_compute_campaign_validate_ledger` 和 `chem_compute_campaign_plan_dag` 都会检查任务和父任务的调度证据。依赖项 `deps` 填任务 ID 数组。冲突项从就绪列表移出，独立任务可继续。查看依赖图的 `task_blockers` 和 `dependency_blockers` 定位需对账的任务。
 
+任务表使用非空文本填写 `task_id`、`engine`、`workdir` 和 `state`。显式阻断项或失败的 `gate` 优先于 `READY`，先修复该项。未开始任务可使用 `PENDING` 表示尚待检查。调度快照传对象，作业编号传正整数或非空文本。
+
 Use `chem_compute_project_reconcile` first if a dispatch reply was lost. A
 different owner, start time for an established allocation, or conflicting
 numeric raw job ID requires independent verification before using the cost,

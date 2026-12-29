@@ -18,8 +18,24 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_text_input_hygiene import relative_path_or_name, sha256_file
 
 
+def _task_text(value: object) -> str | None:
+    return optional_string(value) if isinstance(value, str) else None
+
+
+def _release_issue(task: JsonDict) -> str | None:
+    gate = task.get("gate")
+    if gate is not None and not isinstance(gate, dict):
+        return "invalid_task_gate"
+    if task.get("blockers") or (gate or {}).get("blockers"):
+        return "task_has_blockers"
+    for value in (task.get("gate_status"), (gate or {}).get("status")):
+        if value is not None and str(value).strip().upper() not in {"PASS", "PASS_WITH_CAVEAT", "PENDING"}:
+            return "task_gate_not_ready"
+    return None
+
+
 def _duplicate_task_ids(tasks: list[JsonDict]) -> set[str]:
-    counts = Counter(optional_string(t.get("task_id")) for t in tasks)
+    counts = Counter(_task_text(t.get("task_id")) for t in tasks)
     return {key for key, count in counts.items() if key and count > 1}
 
 
@@ -28,13 +44,17 @@ def _task_index(tasks: list[JsonDict]) -> tuple[dict[str, JsonDict], set[str]]:
     # A later row cannot establish which execution of the same ID is authoritative.
     return {
         key: task for task in tasks
-        if (key := optional_string(task.get("task_id"))) and key not in duplicates
+        if (key := _task_text(task.get("task_id"))) and key not in duplicates
     }, duplicates
 
 
 def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
     ledger = dict(arguments.get("ledger") or {})
-    tasks = [dict(task) for task in ledger.get("tasks") or []]
+    items = ledger.get("tasks", [])
+    if not isinstance(items, list):
+        return {"status": "BLOCK", "blockers": ["invalid_task_list"], "ready_task_ids": [],
+                "can_promote_to_success": False}
+    tasks = [item if isinstance(item, dict) else {} for item in items]
     required = ["task_id", "engine", "workdir", "state"]
     task_by_id, duplicates = _task_index(tasks)
     findings: list[JsonDict] = []
@@ -53,12 +73,12 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
         "BLOCKED",
     }
     for index, task in enumerate(tasks):
-        task_id = optional_string(task.get("task_id")) or f"row-{index}"
+        task_id = _task_text(task.get("task_id")) or f"row-{index}"
         if task_id in duplicates:
             findings.append({"task_id": task_id, "severity": "BLOCK", "code": "duplicate_task_id", "row": index})
             blocked_tasks.append({"task_id": task_id, "blockers": ["duplicate_task_id"], "row": index})
             continue
-        missing_fields = [field for field in required if not optional_string(task.get(field))]
+        missing_fields = [field for field in required if not _task_text(task.get(field))]
         if missing_fields:
             findings.append(
                 {
@@ -68,6 +88,8 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
                     "fields": missing_fields,
                 }
             )
+            blocked_tasks.append({"task_id": task_id, "blockers": ["missing_required_fields"], "row": index})
+            continue
         deps = _dependencies(task)
         if deps is None:
             blocked_tasks.append({"task_id": task_id, "blockers": ["invalid_dependencies"]})
@@ -99,8 +121,10 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
             )
             continue
         state = str(task.get("state") or "").upper()
-        if state in ready_states and not missing_fields:
-            if _submission_observation(task) == "unsubmitted":
+        if state in ready_states:
+            if issue := _release_issue(task):
+                blocked_tasks.append({"task_id": task_id, "blockers": [issue]})
+            elif _submission_observation(task) == "unsubmitted":
                 ready_task_ids.append(task_id)
             else:
                 blocked_tasks.append({"task_id": task_id, "blockers": ["existing_job_state_unconfirmed"]})
@@ -275,8 +299,11 @@ def _submission_sources(row: JsonDict) -> Iterable[JsonDict]:
             yield row["result"]
 
 
+_JOB_ID_FIELDS = ("JobId", "JobID", "job_id", "SchedulerJobId", "JobIdRaw", "JobIDRaw")
+
+
 def _direct_allocation_ids(row: JsonDict) -> set[str]:
-    values = [row.get(key) for key in ("JobId", "JobID", "job_id", "SchedulerJobId", "JobIdRaw", "JobIDRaw")]
+    values = [row.get(key) for key in _JOB_ID_FIELDS]
     if isinstance(row.get("job_ids"), list):
         values.extend(row["job_ids"])
     return {str(v).strip() for v in values if type(v) in (int, str) and str(v).strip()}
@@ -309,7 +336,16 @@ def _submission_observation(job: JsonDict) -> str:
     states: set[str] = set()
     identity: set[str] = set()
     target = None
+    if any(job.get(key) is not None and not isinstance(job[key], dict)
+           for key in ("monitor_snapshot", "submission")):
+        return "unknown"
     for source in _submission_sources(job):
+        ids = source.get("job_ids")
+        if ids is not None and not isinstance(ids, list):
+            return "unknown"
+        values = [source[key] for key in _JOB_ID_FIELDS if source.get(key) is not None]
+        if any(not ((type(v) is int and v > 0) or _task_text(v)) for v in values + (ids or [])):
+            return "unknown"
         observed = _direct_allocation_ids(source)
         scope = optional_string(source.get("target"))
         if (target and scope and target != scope) or (identity and observed and identity.isdisjoint(observed)):
@@ -754,11 +790,15 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
     active_ids: list[str] = []
     closed: list[str] = []
     for index, task in enumerate(tasks):
-        task_id = optional_string(task.get("task_id"))
+        task_id = _task_text(task.get("task_id"))
         if not task_id or task_id in duplicates:
             blocked.append(task_id or f"row-{index}")
             continue
         state = str(task.get("state") or "").upper()
+        if state in ready_states and (issue := _release_issue(task)):
+            task_blockers[task_id] = [issue]
+            blocked.append(task_id)
+            continue
         deps = _dependencies(task)
         if deps is None:
             task_blockers[task_id] = ["invalid_dependencies"]

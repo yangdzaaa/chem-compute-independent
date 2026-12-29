@@ -197,6 +197,31 @@ def test_campaign_selection_requires_idle_and_numeric_observations():
         assert not call_mcp_tool(process, tool, args, 3)["triggered"]
 
 
+def test_invalid_ledger_entries_do_not_authorize_dispatch_or_hide_valid_siblings(tmp_path):
+    valid = dict(task_id="ok", engine="orca", workdir="/batch/ok", state="READY", gate={"status": "PENDING"})
+    rejected = [
+        dict(valid, task_id=False),
+        dict(valid, task_id="non-id", job_id=True),
+        dict(valid, task_id="bad-snapshot", monitor_snapshot="RUNNING"),
+        dict(valid, task_id="gate", gate={"status": "SCIENTIFIC_BLOCK"}),
+        dict(valid, task_id="blocked", blockers=["missing_source"]),
+        dict(valid, task_id="list", job_ids=[None]),
+    ]
+    tasks = [*rejected, dict(valid, task_id="no-engine", engine=[]),
+             dict(valid, task_id="no-dir", workdir={}), None, valid]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        ledger = call_mcp_tool(proc, "chem_compute_campaign_validate_ledger", {"ledger": {"tasks": tasks}}, 2)
+        assert ledger["status"] == "BLOCK" and ledger["ready_task_ids"] == ["ok"]
+        assert len(ledger["blocked_tasks"]) == len(tasks) - 1
+        dag = call_mcp_tool(proc, "chem_compute_campaign_plan_dag", {"tasks": [*rejected, valid]}, 3)
+        assert dag["ready_task_ids"] == ["ok"]
+        assert dag["task_blockers"]["gate"] == ["task_gate_not_ready"]
+        for index, task in enumerate([rejected[1], rejected[2], rejected[5]], 4):
+            result = call_mcp_tool(proc, "chem_compute_campaign_idempotency_check", {"task": task}, index)
+            assert result["can_submit"] is False
+
+
 def test_compute_campaign_validate_ledger_finds_ready_and_blocked_tasks() -> None:
     process = start_mcp_server("compute")
     try:
