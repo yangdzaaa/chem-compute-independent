@@ -11,6 +11,7 @@ from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
 )
+from chem_compute_core.energy_evidence import energy_source_layers
 from chem_compute_core.reaction_bookkeeping import (
     ReactionBookkeepingSpec,
     ReactionReservoir,
@@ -19,7 +20,16 @@ from chem_compute_core.reaction_bookkeeping import (
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .free_energy_checks import check_energy_context, check_trajectory
+from .free_energy_checks import (
+    check_elements,
+    check_energy_context,
+    check_static_series,
+    check_trajectory,
+    formula_counts,
+    signed_energy_kind,
+    support_composition,
+    support_ratio,
+)
 
 
 class _ProfileInput(BaseModel):
@@ -28,15 +38,60 @@ class _ProfileInput(BaseModel):
 
 class SiteComparison(_ProfileInput):
     support_id: str = Field(pattern=r"\S")
-    support_formula: str = Field(pattern=r"\S")
+    support_formula: str = Field(
+        pattern=r"\S",
+        description="Bare support formula with positive counts or flat decimal site occupancies. "
+        "Match explicit support formulas "
+        "by reduced composition. A formula alone does not establish the same slab or energy.",
+    )
     monomers: dict[str, str] = Field(min_length=1)
-    energy_kind: Literal["electronic", "gibbs"]
+    energy_kind: Literal["electronic", "gibbs"] = Field(
+        description="Electronic requires zero frequency corrections. Explicit zeros are allowed for "
+        "Gibbs but do not demonstrate a thermal calculation.",
+    )
+
+    @model_validator(mode="after")
+    def valid_support(self) -> SiteComparison:
+        support_ratio(self.support_formula)
+        return self
+
+
+def _site_sources(rows: list[dict[str, Any]], config: SiteComparison) -> dict[str, Any]:
+    """Check cancellation of the common support and each named metal reservoir."""
+    expected = support_ratio(config.support_formula)
+    matched: list[str] = []
+    unconfirmed: list[str] = []
+    contexts: dict[tuple[str, str], str] = {}
+    for row in rows:
+        name = row["state_id"]
+        ratio = support_composition(row)
+        if ratio is not None and ratio != expected:
+            raise ValueError(f"site_support_formula_mismatch:{name}")
+        (matched if ratio is not None else unconfirmed).append(name)
+        for layer in energy_source_layers(row):
+            for field in ("system_ref", "reference_state"):
+                if field in layer:
+                    value = layer[field]
+                    reference = next(iter(row["reference_stoichiometry"])) if field == "reference_state" else ""
+                    if (not isinstance(value, str) or not value.strip()
+                            or contexts.setdefault((field, reference), value) != value):
+                        raise ValueError(f"reaction_reference_mismatch:{field}")
+        if signed_energy_kind(row) not in (None, config.energy_kind):
+            raise ValueError(f"site_energy_kind_mismatch:{name}")
+    return {
+        "support_ratio": expected,
+        "formula_matched_states": matched,
+        "formula_unconfirmed_states": unconfirmed,
+        "static_source_states": [r["state_id"] for r in rows if "static_sources" in r],
+        "common_support_frame": check_static_series(rows),
+        "zero_frequency_correction_states": [r["state_id"] for r in rows if r["delta_frequency_ev"] == 0],
+        "thermal_calculation_verified": False,
+        "scope": "conditional_on_common_bare_support_and_per_atom_reservoir",
+    }
 
 
 def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
     """Compare n M/S with Mn/S + (n-1) S. No gas/bulk convention is inferred."""
-    from ase.formula import Formula
-
     config = SiteComparison.model_validate(profile)
     rows, _ = _profile_rows(baseline, pathway_reference=None)
     by_id = {row["state_id"]: row for row in rows}
@@ -45,11 +100,13 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
         name = row["state_id"]
         if row.get("support_id") != config.support_id:
             raise ValueError(f"site_support_mismatch:{name}")
+        if "delta_frequency_ev" not in row:
+            raise ValueError(f"missing_frequency_correction:{name}")
         if config.energy_kind == "electronic" and row["delta_frequency_ev"] != 0:
             raise ValueError(f"electronic_comparison_contains_thermal_term:{name}")
         if not row.get("net_formula"):
             raise ValueError(f"site_metal_formula_required:{name}")
-        counts = Formula(row["net_formula"], strict=True).count()
+        counts = formula_counts(row["net_formula"], f"target_formula_invalid:{name}")
         refs = row["reference_stoichiometry"]
         if len(counts) != 1 or len(refs) != 1:
             raise ValueError(f"single_element_site_series_required:{name}")
@@ -63,12 +120,16 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
             raise ValueError(f"site_monomer_mismatch:{metal}")
         if not any(element == metal and n > 1 for element, n, _ in info.values()):
             raise ValueError(f"site_cluster_required:{metal}")
+    # Different metals can use different bulk reservoirs. Check each series
+    # as a whole even when a monomer lacks labels present on two clusters.
+    for metal in config.monomers:
+        check_energy_context((r for r in rows if info[r["state_id"]][0] == metal), require_gibbs=False)
+    evidence = _site_sources(rows, config)
     comparisons = []
     for name, (metal, size, reference) in info.items():
         state = by_id[name]
         monomer = config.monomers[metal]
         single = by_id[monomer]
-        check_energy_context((single, state))
         if info[monomer][2] != reference or not math.isclose(
             state["delta_reference_ev"] / size, single["delta_reference_ev"], rel_tol=0, abs_tol=1e-8
         ):
@@ -83,7 +144,7 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
             "aggregation_ev": difference if size > 1 else None,
             "relative_to_monomer_per_atom_ev": difference / size,
         })
-    return {**config.model_dump(), "rows": comparisons, "kinetics_evaluated": False,
+    return {**config.model_dump(), "rows": comparisons, "evidence": evidence, "kinetics_evaluated": False,
             "aggregation_reaction": "n M/S -> Mn/S + (n-1) S"}
 
 
@@ -159,6 +220,8 @@ def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str 
             return "che_reference_state_mismatch"
         if state.get("delta_static_ev") is None:
             return "missing_static_energy"
+        if signed_energy_kind(state) == "electronic":
+            return "free_energy_requires_gibbs_basis"
         if state.get("delta_reference_ev") is None:
             return "missing_reference_correction"
         if state.get("delta_frequency_ev") is None:
@@ -171,28 +234,48 @@ def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str 
 
 
 def _check_profile_components(row: dict[str, Any], baseline: dict[str, Any]) -> None:
+    from .periodic_handoff import _finite_number
+
     if (baseline.get("unit", "eV") != "eV" or row.get("unit", "eV") != "eV"
+            or ("temperature_k" in row and not _finite_number(row["temperature_k"]))
             or any(k in row and k in baseline and row[k] != baseline[k]
                    for k in ("method_profile", "temperature_k"))):
         raise ValueError("free_energy_comparability_or_unit_mismatch")
     terms = ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
     total = row.get("delta_g_ev")
-    if isinstance(total, bool) or not isinstance(total, (int, float)) or not math.isfinite(total):
+    if not _finite_number(total):
         raise ValueError("free_energy_evidence_mismatch")
     if any(k in row for k in terms) and (
-        any(type(row.get(k)) not in (int, float) for k in terms)
+        any(not _finite_number(row.get(k)) for k in terms)
         or not math.isclose(math.fsum(row[k] for k in terms), total, rel_tol=0, abs_tol=1e-9)
     ):
         raise ValueError("free_energy_evidence_mismatch")
+    evidence = row.get("evidence")
+    if (not isinstance(evidence, list) or not evidence
+            or any(not isinstance(item, str) or not item.strip() for item in evidence)):
+        raise ValueError("free_energy_reference_and_evidence_required")
+    if "net_formula" in row:
+        check_elements(row["state_id"], row["net_formula"], row.get("reference_formulas", {}),
+                       row.get("reference_stoichiometry"), replay=True)
 
 
 def _profile_rows(
     baseline: dict[str, Any], *, pathway_reference: str | None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Validate previously produced rows before a plotted level can reuse them."""
-    from .periodic_handoff import check_energy_flags, check_static_sources
+    from .periodic_handoff import _finite_number, check_energy_flags, check_static_sources
 
-    unavailable = dict(baseline.get("unavailable_states", {}))
+    if (not _finite_number(baseline.get("temperature_k")) or baseline["temperature_k"] <= 0
+            or not isinstance(baseline.get("method_profile"), str) or not baseline["method_profile"].strip()
+            or not isinstance(baseline.get("rows"), list)):
+        raise ValueError("free_energy_context_required")
+
+    omitted = baseline.get("unavailable_states", {})
+    if not isinstance(omitted, dict) or any(
+        not isinstance(item, str) or not item.strip() for pair in omitted.items() for item in pair
+    ):
+        raise ValueError("free_energy_evidence_mismatch")
+    unavailable = dict(omitted)
     if pathway_reference is not None and baseline.get("status") == "partial" and unavailable:
         # The aggregate status describes omitted candidates, not the surviving rows.
         check_energy_flags({k: v for k, v in baseline.items() if k != "status"})
@@ -204,6 +287,8 @@ def _profile_rows(
     if not isinstance(checks, dict):
         raise ValueError("free_energy_evidence_mismatch")
     for row in baseline["rows"]:
+        if not isinstance(row, dict) or not isinstance(row.get("state_id"), str) or not row["state_id"].strip():
+            raise ValueError("free_energy_evidence_mismatch")
         name = row["state_id"]
         if name in seen or name in unavailable:
             raise ValueError(f"conflicting_free_energy_state:{name}")
@@ -213,6 +298,8 @@ def _profile_rows(
             try:
                 if name in checks:
                     record = checks[name]
+                    if not isinstance(record, dict):
+                        raise ValueError("free_energy_evidence_mismatch")
                     check_energy_flags(record)
                     if (record.get("identity", "not_evaluated") not in ("graph_preserved", "not_evaluated")
                             or record.get("element_balance", "not_evaluated") not in ("balanced", "not_evaluated")):
@@ -227,7 +314,7 @@ def _profile_rows(
         if not issue:
             rows.append(row)
         elif pathway_reference is None:
-            raise ValueError(f"{issue}:{name}")
+            raise ValueError(issue if issue.endswith(f":{name}") else f"{issue}:{name}")
         else:
             unavailable[name] = issue
     if not rows:
@@ -401,6 +488,9 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     # Named pathways check each step independently below. A plain diagram
     # puts all levels on one axis and has no smaller comparison group.
     if not config.pathways:
+        if any(layer.get("reference_state", config.reference_ref) != config.reference_ref
+               for row in rows for layer in energy_source_layers(row)):
+            raise ValueError("che_reference_state_mismatch")
         check_energy_context(rows)
     labels = [row["state_id"] for row in rows]
     if len({p.path_id for p in config.pathways}) != len(config.pathways):

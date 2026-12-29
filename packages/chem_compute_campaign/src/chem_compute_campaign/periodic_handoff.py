@@ -291,6 +291,8 @@ def _bind_signed_state(
     request: dict[str, object], binding: dict[str, object]
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Reuse a corrected adsorption state without applying its references twice."""
+    from .free_energy_checks import signed_energy_kind
+
     if set(binding) != {"species", "system_ref", "free_energy"}:
         raise ValueError("provide_one_periodic_energy_source")
     receipt = binding["free_energy"]
@@ -302,6 +304,8 @@ def _bind_signed_state(
     if not isinstance(states, dict) or set(states) != {name}:
         raise ValueError("single_matching_periodic_state_required")
     row = states[name]
+    if signed_energy_kind(row) == "electronic":
+        raise ValueError("free_energy_requires_gibbs_basis")
     network = request["species"]
     if not isinstance(network, dict) or not isinstance(network.get(name), dict):
         raise ValueError("periodic_species_or_reference_mismatch")
@@ -1192,36 +1196,48 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
     )
 
 
-def _check_periodic_flags(data: object) -> None:
+def _check_periodic_flags(data: object, *, observation_only: bool = False) -> None:
     if not isinstance(data, dict):
         raise ValueError("periodic_record_required")
-    if issue := energy_evidence_issue(data):
+    if issue := energy_evidence_issue(data, allow_dissociation=observation_only):
         raise ValueError(issue)
 
 
 def check_energy_flags(record: dict[str, object]) -> None:
     """Apply explicit evidence failures before narrowing a free-energy record."""
+    from .free_energy_checks import signed_energy_kind, support_composition
+
     _check_periodic_flags(record)
     if issue := species_metric_issue(record):
         raise ValueError(issue)
     if record.get("energy_unit", "eV") != "eV":
         raise ValueError("free_energy_comparability_or_unit_mismatch")
+    if "delta_static_ev" in record and signed_energy_kind(record) == "electronic":
+        correction = record.get("delta_frequency_ev")
+        if isinstance(correction, str):
+            correction = float(correction)
+        if correction is not None and (not _finite_number(correction) or correction != 0):
+            raise ValueError("electronic_comparison_contains_thermal_term")
+    if any("support_formula" in layer for layer in energy_source_layers(record)):
+        support_composition(record)
     _check_energy_source(record)
 
 
 def _check_energy_source(record: Mapping[str, object]) -> None:
     """A separately identified frame cannot silently replace a signed electronic input."""
-    source = record.get("energy_source")
-    if not isinstance(source, Mapping):
-        return
-    for layer in energy_source_layers(source):
+    selected: dict[str, object] = {}
+    for layer in energy_source_layers(record)[1:]:
         if layer.get("energy_unit", "eV") != "eV" or layer.get("unit", "eV") != "eV":
             raise ValueError("free_energy_comparability_or_unit_mismatch")
         for key in ("method_profile", "method_version", "state_id", "system_ref", "energy_reference",
+                    "temperature_k", "reference_state", "support_id",
                     "geometry_hash", "frame_id", "artifact_sha256", "energy_kind", "settings",
                     "atom_order", "constraints"):
-            if (key in layer and (key in record or key == "frame_id")
-                    and not same_evidence_value(layer[key], record.get(key))):
+            if key not in layer:
+                continue
+            expected = (record.get(key) if key in record or key == "frame_id"
+                        else selected.setdefault(key, layer[key]))
+            if not same_evidence_value(layer[key], expected):
                 raise ValueError(f"periodic_energy_source_mismatch:{key}")
 
 
@@ -1232,13 +1248,17 @@ def _check_static_value(point: dict[str, object]) -> None:
     alias = "energy_sigma0_ev" if kind == "e_0_energy" else "total_energy_ev"
     energy = point["energy_ev"]
     for scope in energy_source_layers(point):
+        if scope.get("unit", "eV") != "eV" or scope.get("energy_unit", "eV") != "eV":
+            raise ValueError("free_energy_comparability_or_unit_mismatch")
+        if scope.get("energy_kind", kind) != kind:
+            raise ValueError("periodic_static_energy_mismatch")
         for record in (scope, scope.get("electronic"), scope.get("summary")):
             if not isinstance(record, dict):
                 continue
             value = record.get(alias, energy)
             if not _finite_number(value) or value != energy:
                 raise ValueError("periodic_static_energy_mismatch")
-            if (record is point.get("energy_source") or record.get("energy_kind") == kind) and (
+            if (record is scope or record.get("energy_kind") == kind) and (
                 record.get("energy_unit", "eV") != "eV"
                 or record.get("applied_corrections")
                 or not _finite_number(record.get("energy_ev", energy))
@@ -1247,9 +1267,9 @@ def _check_static_value(point: dict[str, object]) -> None:
                 raise ValueError("periodic_static_energy_mismatch")
 
 
-def _electronic_point(point: dict[str, object]) -> float:
+def _electronic_point(point: dict[str, object], *, observation_only: bool = False) -> float:
     """Read the declared electronic energy without reinterpreting it as sigma→0."""
-    _check_periodic_flags(point)
+    _check_periodic_flags(point, observation_only=observation_only)
     energy = point.get("energy_ev")
     if not _finite_number(energy):
         raise ValueError("missing_static_output")
@@ -1269,9 +1289,32 @@ def _electronic_point(point: dict[str, object]) -> float:
     return energy
 
 
+def _total_energy_observation(point: dict[str, object], source: dict[str, object]) -> dict[str, object]:
+    """Preserve the limits on reuse when a raw electronic point is reviewed and resubmitted."""
+    energy = _electronic_point(point, observation_only=True)
+    context: dict[str, object] = {}
+    issue = energy_evidence_issue(source) or species_metric_issue(source)
+    for layer in energy_source_layers(source):
+        if layer.get("dissociated"):
+            context["dissociated"] = True
+        for field in ("state_id", "system_ref", "support_id", "reference_state", "temperature_k",
+                      "formula", "support_formula", "method_version", "geometry_hash", "frame_id",
+                      "settings", "atom_order", "constraints"):
+            if field in layer and not same_evidence_value(context.setdefault(field, layer[field]), layer[field]):
+                issue = issue or f"periodic_energy_source_mismatch:{field}"
+    if issue:
+        context.update(original_species_metric_eligible=False, species_metric_issue=issue)
+    return dict(
+        kind="observation", energy_kind="total_energy", energy_unit="eV",
+        energy_ev=energy, artifact_sha256=point["artifact_sha256"],
+        electronic_converged=True, method_profile=point["method_profile"],
+        energy_reference=point["energy_reference"], scientific_qualification_passed=False, **context,
+    )
+
+
 def check_static_sources(row: Mapping[str, object]) -> None:
     """Recompute the signed electronic term on a common, uncorrected energy scale."""
-    from .free_energy_checks import check_energy_context
+    from .free_energy_checks import check_energy_context, formula_counts
 
     sources = row.get("static_sources")
     coeffs = row.get("reference_stoichiometry")
@@ -1293,30 +1336,44 @@ def check_static_sources(row: Mapping[str, object]) -> None:
     for point in points:
         if issue := species_metric_issue(point):
             raise ValueError(issue)
+        for layer in energy_source_layers(point):
+            if "temperature_k" in layer and (
+                not _finite_number(layer["temperature_k"]) or layer["temperature_k"] != row.get("temperature_k")
+            ):
+                raise ValueError("periodic_static_temperature_mismatch")
     for name, point in sources["references"].items():
         if any(layer.get("state_id", name) != name for layer in energy_source_layers(point)):
             raise ValueError(f"periodic_static_reference_mismatch:{name}")
+        formulas = row.get("reference_formulas", {})
+        if not isinstance(formulas, dict):
+            raise ValueError(f"periodic_static_reference_mismatch:{name}")
+        for layer in energy_source_layers(point):
+            if "formula" in layer:
+                issue = f"periodic_static_reference_formula_mismatch:{name}"
+                if formula_counts(layer["formula"], issue) != formula_counts(formulas.get(name, name), issue):
+                    raise ValueError(issue)
     if (
         not isinstance(system, str) or not system.strip()
         or any(p.get("system_ref") != system for p in points[:2])
         or points[0].get("state_id") != row["state_id"]
     ):
         raise ValueError("periodic_static_system_mismatch")
-    identities = set()
+    identities: dict[str, set[str | None]] = {}
     for point in points:
         artifact = point["artifact_sha256"]
         frame = point.get("frame_id")
+        used = identities.setdefault(artifact, set())
         if (
             point["energy_kind"] != points[0]["energy_kind"]
             or point["method_profile"] != row["method_profile"]
             or point["energy_reference"] != points[0]["energy_reference"]
             or artifact not in evidence
             or (frame is not None and frame not in evidence)
-            or (artifact, frame) in identities
+            or frame in used or (used and (frame is None or None in used))
         ):
             raise ValueError("periodic_static_source_mismatch")
-        identities.add((artifact, frame))
-    check_energy_context((row,))
+        used.add(frame)
+    check_energy_context((row,), require_gibbs=False)
     terms = [values[0], -values[1]]
     terms.extend(c * value for c, value in zip(coeffs.values(), values[2:], strict=True))
     total = math.fsum(terms)
@@ -1339,7 +1396,11 @@ def review_periodic(data: object) -> dict[str, object]:
     validate_trajectory: Callable[[dict[str, object], str], None] = check_trajectory
     if not isinstance(data, dict):
         raise ValueError("periodic_record_required")
-    _check_periodic_flags(data)
+    # Only an independently verified raw number can outlive its original species assignment.
+    source = data
+    raw_only = (data.get("energy_kind") == "total_energy"
+                and not {"scientific_assessment", "neb_qualification", "rows", "delta_static_ev"}.intersection(data))
+    _check_periodic_flags(data, observation_only=raw_only)
     if data.get("status") not in (None, "accepted", "ok"):
         raise ValueError("source_not_accepted:" + str(data["status"]))
     if "neb_qualification" in data:
@@ -1396,13 +1457,7 @@ def review_periodic(data: object) -> dict[str, object]:
             _check_static_value(data)
         data = assessment
     if data.get("energy_kind") == "total_energy":
-        return dict(
-            kind="observation", energy_kind="total_energy", energy_unit="eV",
-            energy_ev=_electronic_point(data), artifact_sha256=data["artifact_sha256"],
-            electronic_converged=True, method_profile=data["method_profile"],
-            **({"frame_id": data["frame_id"]} if data.get("frame_id") is not None else {}),
-            energy_reference=data["energy_reference"], scientific_qualification_passed=False,
-        )
+        return _total_energy_observation(data, source)
     if "energy_kind" in data:
         if (
             data["energy_kind"] != "e_0_energy"
