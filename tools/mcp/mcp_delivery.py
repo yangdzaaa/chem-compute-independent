@@ -21,6 +21,7 @@ from mcp_results import (
     SCHEDULER_EXIT_FIELDS,
     mcp_business_result_status,
     pending_result,
+    submission_diagnostics,
     unevaluated_layers,
 )
 
@@ -131,7 +132,7 @@ class _MissingPath(ValueError):
 
 def _evidence_gap(value: dict[str, object]) -> bool:
     status = str(value.get("status") or "").strip().lower()
-    if pending_result(value) or status == "needs_configuration":
+    if pending_result(value) or status == "needs_configuration" or submission_diagnostics(value):
         return True
     return status in {"block", "blocked", "partial"} and any(
         key in value for key in (
@@ -179,16 +180,42 @@ def _layer_gaps(data: dict[str, object], *, bounded: bool) -> dict[str, object]:
     return {"receipt": details}
 
 
+def _execution_error(error: object) -> dict[str, object]:
+    """The handler may have dispatched work before the lifecycle write failed."""
+    if not isinstance(error, dict):
+        return {}
+    details = error.get("details")
+    if not isinstance(details, dict) or details.get("side_effects_may_have_occurred") is not True:
+        return {}
+    summary = _pick(error, ("code", "retryable"), 128)
+    summary["details"] = _pick(details, ("handler_executed", "side_effects_may_have_occurred",
+                                        "exception_type", "execution_binding_generated"), 128)
+    return summary
+
+
 def _source_evidence(document: dict[str, object]) -> str | None:
     """Keep the invocation's diagnosis when the selected path starts below it."""
-    body = document.get("result")
-    if (document.get("contract_version") != "chem.mcp.invocation.v1"
-            or document.get("call_status") != "ok" or not isinstance(body, dict) or not _evidence_gap(body)):
+    invocation = document.get("contract_version") == "chem.mcp.invocation.v1"
+    body = document.get("result") if invocation else document
+    if invocation and document.get("call_status") == "error" and (error := _execution_error(document.get("error"))):
+        return _json({"source_result_status": "failed", "source_diagnostics": {"error": error}})
+    if not isinstance(body, dict) or (invocation and document.get("call_status") != "ok"):
+        return None
+    submit = submission_diagnostics(body)
+    if not submit and (not invocation or not _evidence_gap(body)):
         return None
     evidence: dict[str, object] = {}
     # An old envelope may predate normalization. Report any disagreement
     # separately so the original bytes, digest and source_status stay intact.
-    if document.get("status") == document.get("result_status") == "ok":
+    if submit:
+        evidence["source_result_status"] = submit["result_status"]
+        # A long blocker list must not displace the no-retry instruction or
+        # the conflicting IDs in text clients. The original is still cached.
+        submit = _pick(submit, (
+            "result_status", "reason", "next_action", "retry_permitted", "resubmission_permitted",
+            "reported_job_ids", "blockers_count", *submit,
+        ), 1100, budget=1536)
+    elif document.get("status") == document.get("result_status") == "ok":
         reviewed = mcp_business_result_status(body)
         if reviewed != "ok":
             evidence["source_result_status"] = reviewed
@@ -197,8 +224,10 @@ def _source_evidence(document: dict[str, object]) -> str | None:
         "status", "retry_permitted", "resubmission_permitted", "next_action", "blockers",
         "reason", "failure_reason", "attribution", "retry_labels", "retry", "missing_roots",
         "metric_origin", "training_executed", "evaluation_executed", "warnings",
-    ), 384, budget=768)
+    ), 384, budget=min(768, 1800 - len(_json(submit).encode())))
     _count_omitted(body, diagnostics)
+    if submit:
+        diagnostics["submission_diagnostics"] = submit
     evidence["source_diagnostics"] = diagnostics
     return _json(evidence)
 
@@ -243,6 +272,7 @@ def _select(data: bytes, key: str, path: list, fields=None) -> _Selection:
             "resolved_workdir", "force_source", "energy_source", "ionic_steps_source", "threshold_source",
             "scientific_warnings", "uncertainty", "quality_status", "newer_force_block_incomplete",
             "recording_error", "scheduler_accepted", "scheduler_request_sent", "submission_state",
+            "persistence_status", "exit_code", "submission_diagnostics",
             "submission_performed", "next_action", "next_step", *_SUBMISSION_EVIDENCE,
             "source_result_status", "reason", "retry_labels", "unavailable_inputs", "missing_roots",
             *_status_diagnostics(value), *_status_diagnostics(body),
@@ -456,6 +486,8 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
     if "status" not in data and isinstance(gate := data.get("gate"), dict):
         summary["gate"] = _pick(gate, ("status", "blockers", "warnings"), 256)
     summary.update(_layer_gaps(data, bounded=True))
+    if submit := submission_diagnostics(data):
+        summary["submission_diagnostics"] = submit
     _count_omitted(data, summary)
     return summary
 
@@ -465,13 +497,13 @@ def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
     summary = _pick(data, ("status", "call_status", "result_status", "action", "task_id", "job_id"), 128)
     if data.get("call_status") == "error" and isinstance(error := data.get("error"), dict):
         summary.update(_pick(data, ("handler_executed",), 8))
-        summary["error"] = _pick(error, ("code", "retryable"), 128)
+        summary["error"] = _execution_error(error) or _pick(error, ("code", "retryable"), 128)
     result = data.get("result")
     if isinstance(result, dict) and "result_ref" in result and "source_status" in result:
         # An intact cache read can still contain an incomplete or failed observation.
         summary["result"] = _pick(result, (
             "status", "source_status", "source_result_status", "source_diagnostics", "can_promote_to_success",
-        ), 800)
+        ), 2048)
     elif isinstance(result, dict) and result.get("unsuccessful_ids"):
         summary["result"] = _batch_failures(result, budget=1024)
     elif isinstance(result, dict) and _evidence_gap(result):
@@ -485,7 +517,11 @@ def _essential_status(data: dict[str, object]) -> dict[str, object]:
     # A pending result can carry several independent, long evidence lists.
     # The fallback must keep the flags and cache reference within the wire limit.
     essential = _pick(data, _CRITICAL, 66)
+    if error := _execution_error(data.get("error")):
+        essential["error"] = error
     essential.update(_pick(data, _status_diagnostics(data), 128 if _evidence_gap(data) else 1536))
+    if submit := submission_diagnostics(data):
+        essential["submission_diagnostics"] = submit
     _count_omitted(data, essential)
     return essential
 
@@ -560,9 +596,12 @@ def _discovery_controls(data: dict) -> dict:
 def _error_preview(error: dict) -> dict:
     """Keep actionable locations when the error object alone exceeds the preview budget."""
     result = _pick(error, ("code", "message", "retryable"), 512)
+    result.update(_execution_error(error))
     details = error.get("details")
     if isinstance(details, dict) and isinstance(errors := details.get("schema_errors"), list):
+        retained = result.get("details")
         result["details"] = {
+            **(retained if isinstance(retained, dict) else {}),
             "schema_errors": [e[:256] for e in errors[:3] if isinstance(e, str)],
             "schema_error_count": len(errors),
         }
@@ -611,6 +650,8 @@ def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
     preview.update(_pick(data, _status_diagnostics(data), 1536))
     preview.update(_layer_gaps(data, bounded=True))
+    if submit := submission_diagnostics(data):
+        preview["submission_diagnostics"] = submit
     _count_omitted(data, preview)
     if "error" not in preview and isinstance(data.get("error"), dict):
         preview["error"] = _error_preview(data["error"])
