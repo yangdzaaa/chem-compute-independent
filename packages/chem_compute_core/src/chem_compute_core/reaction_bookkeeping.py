@@ -16,6 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from chem_compute_core.contracts import GateResult, GateStatus
 
 
+def _finite_coefficient(value: object) -> bool:
+    # math.isfinite first converts arbitrary JSON integers to a C double.
+    try:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 class _AccountingModel(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", allow_inf_nan=False, str_strip_whitespace=True
@@ -50,10 +58,7 @@ class ReactionSpecies(_AccountingModel):
             ) from exc
 
         if not isinstance(value, dict) or any(
-            isinstance(count, bool)
-            or not isinstance(count, (int, float))
-            or not math.isfinite(count)
-            or count <= 0
+            not _finite_coefficient(count) or count <= 0
             for count in value.values()
         ):
             raise ValueError("element counts must be finite and positive")
@@ -133,10 +138,7 @@ def evaluate_reaction_bookkeeping(
     if set(states) != set(stoichiometry):
         raise ValueError("reaction bookkeeping must bind exactly the supplied states")
     if any(
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value == 0
+        not _finite_coefficient(value) or value == 0
         for value in stoichiometry.values()
     ):
         raise ValueError("reaction coefficients must be finite non-zero numbers")
