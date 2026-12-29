@@ -114,7 +114,9 @@ def test_malformed_budget_never_falls_back_to_unbounded_ranking(tmp_path, budget
 
 def test_budget_through_stdio_and_new_session(tmp_path, budgeted):
     example = skill_example("chem-ml-real-compute-runbook", RANK, case="budgeted-round", reference="feedback.md")
-    example.update(project_root=str(tmp_path), evaluation_request=budgeted["evaluation_request"])
+    example["project_root"] = str(tmp_path)
+    example["evaluation_request"]["input_preview"] = budgeted["evaluation_request"]["input_preview"]
+    assert example["evaluation_request"] == budgeted["evaluation_request"]
 
     def rpc(tool, arguments):
         with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as p:

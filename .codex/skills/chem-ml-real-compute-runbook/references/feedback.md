@@ -21,7 +21,59 @@
 ```json mcp=ml_train_rank_candidates case=budgeted-round
 {
   "project_root": "<project_root>",
-  "evaluation_request": {},
+  "evaluation_request": {
+    "request_id": "evaluation.fixture",
+    "input_preview": {
+      "preview_id": "prepare.fixture.preview",
+      "request_id": "prepare.fixture",
+      "task_family": "active_learning",
+      "method_profile_ref": "method.ml.fixture",
+      "method_profile_sha256": "<sha256>",
+      "dataset_ref": "dataset.preview.fixture",
+      "dataset_snapshot": {
+        "dataset_id": "dataset.preview.fixture",
+        "content_hash": "<sha256>",
+        "row_count": 4,
+        "source_refs": ["source.synthetic"],
+        "source_hashes": [{"source_ref":"source.synthetic","source_path":"<project_root>/labels.csv","content_hash_algorithm":"sha256","content_hash":"<sha256>"}],
+        "split_strategy": {"strategy_id":"split.fixture","strategy":"fixed_column","split_column":"split","method_profile_ref":"method.split.fixture","source_refs":["source.split"],"group_columns":["structure_group","reaction_group"],"seed":null},
+        "feature_recipe": {"recipe_id":"recipe.fixture","feature_columns":["feature"],"target_column":"target","method_profile_ref":"method.feature.fixture","source_refs":["source.feature"],"excluded_columns":[]},
+        "reproducibility": {
+          "content_hash_algorithm": "sha256",
+          "schema_hash": "<sha256>",
+          "row_order_hash": "<sha256>",
+          "feature_recipe_ref": "recipe.fixture",
+          "split_strategy_ref": "split.fixture",
+          "source_hash_refs": ["source.synthetic"]
+        }
+      },
+      "target_spec": {"column":"target"},
+      "feature_spec": {"columns":["feature"]},
+      "split_spec": {
+        "strategy": "fixed_column",
+        "split_column": "split",
+        "method_profile_ref": "method.split.fixture",
+        "seed": null,
+        "split_refs": {"test":"dataset.preview.fixture.split.test","train":"dataset.preview.fixture.split.train","validation":"dataset.preview.fixture.split.validation"},
+        "group_columns": ["structure_group","reaction_group"]
+      },
+      "benchmark_suite_ref": "benchmark.fixture",
+      "planned_input_roles": ["dataset_snapshot","target_spec","feature_spec","split_spec","benchmark_suite"],
+      "dataset_validated": true,
+      "input_object_ready": true,
+      "source_refs": ["source.synthetic"]
+    },
+    "model_family": "random_forest",
+    "training_profile_ref": "training.fixture",
+    "metrics": ["mae_ev"],
+    "metric_results": {"mae_ev":0.2},
+    "metric_directions": {"mae_ev":"lower_is_better"},
+    "benchmark_metric_targets": {"mae_ev":0.25},
+    "resource_profile": {"profile_id":"budget.fixture","runner_kind":"local_small_run","cpu_cores":1,"memory_gb":1,"max_walltime_minutes":5,"max_train_rows":2,"max_validation_rows":1,"random_seed":17},
+    "stop_conditions": [{"condition_id":"stop.fixture","kind":"walltime_limit","max_walltime_minutes":5,"reason":"synthetic preview budget"}],
+    "model_output_contract": {"contract_id":"output.fixture","model_artifact_ref":"model.preview.fixture","prediction_schema":{"prediction":"float","uncertainty":"float"},"target_column":"target","feature_columns":["feature"],"serialization_format":"json"},
+    "source_refs": ["metrics.synthetic"]
+  },
   "request": {
     "request_id": "ranking.synthetic", "candidate_pool_ref": "pool.synthetic",
     "benchmark_payload": {

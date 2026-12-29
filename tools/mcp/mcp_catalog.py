@@ -14,6 +14,7 @@ from chem_compute_md.msd_profile import GromacsMsdParameters
 from chem_compute_md.rdf_profile import GromacsRdfParameters
 from chem_mcp_shared import JsonDict, ToolSpec
 from cluster_jobsub import JOBSUB_SCHEMA
+from mcp_campaign_tools import campaign_budget_schema
 from mcp_profiles import MCP_DISCOVERY_DETAILS as MCP_DISCOVERY_DETAILS
 from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import REGISTERED_RECIPE_IDS as REGISTERED_RECIPE_IDS
@@ -1516,7 +1517,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_evidence_matrix",
-            description="Inspect task gates, observed costs, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
+            description="Preview incremental costs with efficiency.budget or inspect observed costs, task gates, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
             input_schema=object_schema({
                 "tasks": {
                     "type": "array",
@@ -1541,6 +1542,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "Withdraw a review with acceptance_withdrawn and withdrawal_source_ref."
                     ),
                     "properties": {
+                        "budget": campaign_budget_schema(),
                         "closed": {"type": "boolean"},
                         "group_by": {"type": "array", "items": {"type": "string"}},
                         "events": {"type": "array", "items": {"type": "object"}},

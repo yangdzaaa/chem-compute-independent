@@ -139,6 +139,9 @@ def test_budget_skill_stdio(tmp_path):
         assert call_mcp_tool(server, "chem_compute_list_servers", {}, 1)["status"] == "ok"
         live = call_mcp_tool(server, "chem_compute_list_tools",
                              dict(server="compute", tool=TOOL, detail="full"), 2)
+        advertised = live["tools"][0]["inputSchema"]["properties"]["efficiency"]["properties"]
+        assert advertised["budget"]["required"] == schema["required"]
+        assert set(advertised["budget"]["properties"]) == set(schema["properties"])
         validate(args, live["tools"][0]["inputSchema"])
         response = call_mcp_tool(server, TOOL, args, 3)
         assert response["status"] == "ok" and response["can_promote_to_success"] is False
