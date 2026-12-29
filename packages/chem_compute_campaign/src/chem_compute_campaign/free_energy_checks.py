@@ -3,6 +3,8 @@
 from collections.abc import Iterable, Mapping
 from fractions import Fraction
 
+from chem_compute_core.energy_evidence import energy_evidence_issue
+
 
 def check_energy_context(rows: Iterable[Mapping[str, object]]) -> None:
     """Do not combine conflicting explicit reference scales or identities for one site pool."""
@@ -33,22 +35,25 @@ def check_energy_context(rows: Iterable[Mapping[str, object]]) -> None:
                     check(field, row[field], pool)
 
 
-def _endpoint_bonds(endpoint, name):
+def _endpoint_bonds(endpoint: object, name: str) -> set[tuple[int, int]]:
     if (not isinstance(endpoint, dict) or not isinstance(endpoint.get("bonds"), list)
+            or energy_evidence_issue(endpoint) is not None
             or not isinstance(endpoint.get("incomplete", []), list)
             or "bonds" in endpoint.get("incomplete", [])):
         raise ValueError(f"target_connectivity_unverified:{name}")
-    bonds = set()
+    bonds: set[tuple[int, int]] = set()
     for edge in endpoint["bonds"]:
         if (not isinstance(edge, (list, tuple)) or len(edge) != 2
                 or any(type(i) is not int or i < 0 for i in edge) or edge[0] == edge[1]):
             raise ValueError(f"target_connectivity_unverified:{name}")
-        bonds.add(tuple(sorted(edge)))
+        a, b = sorted(edge)
+        bonds.add((a, b))
     return bonds
 
 
-def check_trajectory(health, name):
+def check_trajectory(health: object, name: str) -> None:
     if (not isinstance(health, dict) or health.get("identity") != "graph_preserved"
+            or energy_evidence_issue(health) is not None
             or health.get("retain_original_label") is not True):
         raise ValueError(f"target_species_not_confirmed:{name}")
     if (health.get("endpoint_graph_matches_initial", True) is not True

@@ -8,6 +8,7 @@ from typing import NotRequired, TypedDict
 import numpy as np
 from ase.data import atomic_numbers
 from ase.formula import Formula
+from chem_compute_core.energy_evidence import energy_evidence_issue
 from scipy.constants import (
     Avogadro,
     Boltzmann,
@@ -32,11 +33,41 @@ EH = physical_constants["Hartree energy"][0]
 KJ_PER_HARTREE = EH * Avogadro / 1000
 
 
+def _check_source(record: object) -> None:
+    if not isinstance(record, dict):
+        raise ValueError("molecular_analysis_blocked")
+    if issue := energy_evidence_issue(record):
+        raise ValueError(f"molecular_analysis_blocked:{issue}")
+
+
+def _check_molecular_record(record: object) -> None:
+    # The molecular reader reports electronic in Hartree. In a periodic
+    # receipt the same key contains a structured SCF assessment.
+    if not isinstance(record, dict):
+        raise ValueError("molecular_analysis_blocked")
+    if type(record.get("electronic")) in (float, int):
+        if not math.isfinite(record["electronic"]):
+            raise ValueError("invalid_molecular_electronic_energy")
+        _check_source({k: v for k, v in record.items() if k != "electronic"})
+    else:
+        _check_source(record)
+    for key in ("segment", "energy_evidence", "frequency_evidence", "optimization"):
+        if key in record:
+            _check_source(record[key])
+
+
 def _receipt(report):
     if "result" in report:
         if report.get("status") != "ok" or report.get("blockers"):
             raise ValueError("molecular_analysis_blocked")
-        return report["result"]
+        _check_source(report)
+        report = report["result"]
+    # A cycle collection may contain other, unsuccessful cases. Only the
+    # explicitly selected, complete run supplies energies.
+    if report.get("schema_version") == "molecular.cycles.v1" and report.get("status") == "partial":
+        _check_source({k: v for k, v in report.items() if k != "status"})
+    else:
+        _check_source(report)
     return report
 
 
@@ -48,6 +79,7 @@ def _cycle(report, case):
     energies = {}
     kinetic = []
     for row in run["reactions"]:
+        _check_source(row)
         label = row["label"]
         coeff = Counter(row["products"])
         coeff.subtract(row["reactants"])
@@ -79,6 +111,9 @@ def _cycle(report, case):
             kinetic.append(row)
     covered = set()
     for closure in run["closures"]:
+        if closure.get("status", "closed") != "closed":
+            raise ValueError("nonclosing_thermochemical_cycle")
+        _check_source({k: v for k, v in closure.items() if k != "status"})
         terms = closure["terms"]
         total = Counter()
         if len(terms) < 2 or any(type(w) is not int or not w for w in terms.values()):
@@ -107,6 +142,7 @@ def bind_thermal(data):
     """Transfer a verified conformer correction to an explicitly aligned electronic zero."""
     request = dict(data)
     binding = request.pop("molecular_thermal")
+    _check_source(binding)
     receipt = _receipt(binding["report"])
     cycle = None
     if receipt["schema_version"] == "molecular.cycles.v1":
@@ -352,6 +388,8 @@ def _electronic_shift(row, conditions):
     point = row.get("single_point")
     if model is None and point is None and "electronic_shift_hartree" not in row:
         return 0.0
+    if point is not None:
+        _check_molecular_record(point)
     if (
         not model
         or not point
@@ -469,6 +507,7 @@ def _check_molecular_modes(row, *, saddle):
 class _Endpoint(TypedDict):
     sha256: str
     segment: dict[str, int]
+    electronic: NotRequired[float]
 
 
 class _IRC(TypedDict):
@@ -581,6 +620,7 @@ def molecular_transient(data, *, validate_only=False):
     if by_species.keys() != report["ensembles"].keys():
         raise ValueError("incomplete_ensemble")
     for name, entry in report["ensembles"].items():
+        _check_source(entry)
         rows = by_species[name]
         if (
             entry["status"] != "complete"
@@ -592,6 +632,7 @@ def molecular_transient(data, *, validate_only=False):
         origin = rows[0]["g_hartree"]
         terms, state_enthalpies, state_entropies = [], [], []
         for row in rows:
+            _check_molecular_record(row)
             key = (row["sha256"], row["segment_index"])
             state = row["state"]
             if (
@@ -734,6 +775,7 @@ def molecular_transient(data, *, validate_only=False):
     rates = []
     saddles = set()
     for r in report["reactions"]:
+        _check_source(r)
         if (
             r["status"] != "complete"
             or list(r["reactants"].values()) != [1]
@@ -760,6 +802,10 @@ def molecular_transient(data, *, validate_only=False):
             _check_molecular_modes(row, saddle=True)
             if row["irc"]["status"] != "matched":
                 raise ValueError("unverified_saddle")
+            # Matching the endpoint hashes does not repair a failed IRC segment.
+            _check_source({k: v for k, v in row["irc"].items() if k != "status"})
+            for record in row["irc"]["records"].values():
+                _check_molecular_record(record)
             endpoints = {}
             for side, key in (("reactant", a), ("product", b)):
                 end = row["irc"]["records"][side]
@@ -775,7 +821,10 @@ def molecular_transient(data, *, validate_only=False):
                     ),
                     None,
                 )
-                if matched is None:
+                if matched is None or (
+                    type(end.get("electronic")) in (int, float)
+                    and end["electronic"] != matched["electronic_hartree"]
+                ):
                     raise ValueError("irc_endpoint_mismatch")
                 endpoints[side] = matched
             if check_isotopes:

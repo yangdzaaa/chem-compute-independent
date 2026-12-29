@@ -5,6 +5,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from chem_compute_core.energy_evidence import energy_evidence_issue
 from chem_compute_core.file_output import write_new_text
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
@@ -399,22 +400,38 @@ def _sources(node):
     return (node, parsed) if isinstance(parsed, dict) else (node,)
 
 
+def _energy_layers(node: JsonDict) -> tuple[JsonDict, JsonDict, JsonDict, bool, bool] | None:
+    """Resolve the same energy family for inventory and numerical evaluation."""
+    parsed = node.get("parsed", node)
+    if not isinstance(parsed, dict):
+        return None
+    family = parsed.get("family_evidence", {})
+    printed = parsed.get("printed_electronic", {})
+    if not isinstance(family, dict) or not isinstance(printed, dict):
+        return None
+    oniom = "oniom_gridpoints" in family or family.get("oniom_extrapolated_energy_hartree") is not None
+    cp = bool(family.get("counterpoise_detected")) or family.get("counterpoise_corrected_energy_hartree") is not None
+    return parsed, family, printed, oniom, cp
+
+
 def _excluded(node):
-    return any(
-        source.get("blockers")
-        or source.get("missing_output")
-        or source.get("excluded_from_target")
-        or any(source.get(key, True) is not True for key in (
-            "converged", "scf_converged", "electronic_converged", "optimization_converged",
-            "normal_termination", "verified", "identity_valid", "output_present", "connectivity_verified",
-        ))
-        or any(
-            str(source.get(key, "")).strip().upper()
-            in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED", "NOT_CONVERGED", "UNCONVERGED"}
-            for key in ("status", "scientific_gate_status", "gate_status", "scf_status")
-        )
-        for source in _sources(node)
-    )
+    # A dissociated product may be the intended node on this reaction path.
+    if energy_evidence_issue(node, allow_dissociation=True) is not None or any(
+        source.get("connectivity_verified", True) is not True for source in _sources(node)
+    ):
+        return True
+    layers = _energy_layers(node)
+    if layers is None:
+        return True
+    parsed, family, printed, oniom, cp = layers
+    if oniom or cp or parsed.get("energy_scope") == "qmmm":
+        selected = family
+    elif not _thermal_node(node) and printed.get("correlated_total_hartree"):
+        selected = printed
+    else:
+        return False
+    return (selected.get("connectivity_verified", True) is not True
+            or energy_evidence_issue(selected, allow_dissociation=True) is not None)
 
 
 def _finite_number(value):
@@ -439,7 +456,7 @@ def _reference_matches(key, expected, actual):
     return expected is not None and expected != "" and expected == actual
 
 
-def _thermal_node(node):
+def _thermal_node(node: JsonDict) -> bool:
     return str(node.get("energy_kind", "")).strip().lower() in {
         "g", "h", "gibbs", "enthalpy", "free_energy", "gibbs_free_energy",
     }
@@ -728,21 +745,10 @@ def normalize_nodes(raw_nodes: list[object]) -> list[JsonDict]:
             "energy_source": "unresolved",
         }
         nodes.append(node)
-        parsed = raw.get("parsed", raw)
-        if not isinstance(parsed, dict):
+        layers = _energy_layers(raw)
+        if layers is None:
             continue
-        family = parsed.get("family_evidence", {})
-        printed = parsed.get("printed_electronic", {})
-        if not isinstance(family, dict) or not isinstance(printed, dict):
-            continue
-        oniom = (
-            "oniom_gridpoints" in family
-            or family.get("oniom_extrapolated_energy_hartree") is not None
-        )
-        cp = (
-            family.get("counterpoise_detected")
-            or family.get("counterpoise_corrected_energy_hartree") is not None
-        )
+        parsed, family, printed, oniom, cp = layers
         source = "standard"
         energy = parsed.get("last_scf_energy_hartree")
         if oniom or cp or parsed.get("energy_scope") == "qmmm":

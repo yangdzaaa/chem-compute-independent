@@ -80,6 +80,20 @@ Resolve a unit or reference conflict from the original calculation before retryi
 ```
 
 Expect about 26.255 kJ/mol for B relative to A. This difference gives no activation barrier.
+For a recovery check add `"parsed":{"status":"pending"}` to B. The inner result should
+return `BLOCK` and an empty table. An explicit failure in a parsed source, SCF assessment,
+conformer or ensemble also invalidates rates that depend on it. Recheck the original output
+and recover the matching calculation before retrying. Keep independently completed cases
+separate from ongoing work. A partial molecular cycle collection needs an explicit, complete
+case with a verified closure. An intended dissociation product still needs its own identity check.
+Check each matched IRC endpoint against the conformer from the same file and segment.
+The molecular reader's numeric `electronic` value is in Hartree. A cancelled G or S
+record cannot support a thermal comparison even when G = H − TS closes numerically.
+For ONIOM, counterpoise and correlated single points, inspect the selected
+`family_evidence` or `printed_electronic` record. A failed record leaves a required
+node missing. Recover the selected energy before comparing nodes, even if the SCF
+energy is readable.
+
 For electrode reactions, use [the CHE pathway example](../chem-electrocatalysis/SKILL.md)
 to resolve each signed step and its potential limits. Supply an independent barrier in the same
 reference state before constructing a kinetic step. Check the reverse barrier against the signed
@@ -1202,6 +1216,11 @@ When independent G, H and S are supplied, the transition free energy must match 
 
 For a historical input, `periodic_review` checks a supplied observation before kinetic reuse. This synthetic zero-energy example should return `energy_sigma0_ev=0`, `historical_observation_only` and `scientific_qualification_passed=false`. Preserve the source digest, finite numeric energies and positive Kelvin temperature when applicable. On `BLOCK`, restore the source values. Do not substitute a boolean or turn a missing correction into zero. A static observation alone supplies no kinetic barrier.
 
+Use the matching artifact's 64 lowercase hexadecimal SHA-256 characters in the following
+example. The zero is a valid electronic energy. Adding `"summary":{"energy_sigma0_ev":-0.02}`
+to this handoff should return `BLOCK` because it conflicts with the selected energy.
+Recover the original value from the same artifact before rerunning the check.
+
 ```json mcp=chem_compute_campaign_plan_followups case=kinetic-parent-energy
 {
   "task": {
@@ -1229,6 +1248,14 @@ path and source labels when reversing the network step. Swap the reactant and pr
 set `neb.direction="reverse"`, and check that the signed reaction energy changes sign and
 the thermal rates exchange directions at the same reference state. This review covers
 fixed-reference data. A constant-potential barrier needs separate evidence.
+
+Check both directional thermal records, even if only one direction is requested.
+When TST rates are supplied with a full directional profile, both `periodic_review`
+and the kinetic consumer recalculate the rates and their logarithms. For auxiliary
+temperatures inspect `neb_evidence.thermal_grid.network_tst.rows` individually.
+An explicitly failed temperature has `status="unresolved"`, a reason and null rates.
+Do not use that row in a fit. A failure at the network temperature prevents rate
+binding. After recovery, replay the original reference and each affected temperature.
 
 For a discrete NEB maximum, check both electronic barriers before applying thermal corrections. Supply a nonblank method version and distinct endpoint identities. If any mode in a state's spectrum supplies a numerical frequency or energy, include both columns for all modes of that state. Exact zero frequency needs a separate treatment. The bridge recomputes the zero-point energy from the real modes, excluding the imaginary saddle mode. Check `rates[].neb_evidence.zero_point_from_modes_checked` for all three states. Historical mode indices alone can establish the excluded index but cannot verify the numerical zero-point correction.
 

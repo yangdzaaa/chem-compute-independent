@@ -19,7 +19,7 @@ from chem_compute_core.reaction_bookkeeping import (
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .free_energy_checks import check_energy_context
+from .free_energy_checks import check_energy_context, check_trajectory
 
 
 class _ProfileInput(BaseModel):
@@ -38,7 +38,7 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
     from ase.formula import Formula
 
     config = SiteComparison.model_validate(profile)
-    rows = baseline["rows"]
+    rows, _ = _profile_rows(baseline, pathway_reference=None)
     by_id = {row["state_id"]: row for row in rows}
     info: dict[str, tuple[str, int, str]] = {}
     for row in rows:
@@ -170,6 +170,71 @@ def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str 
     return None
 
 
+def _check_profile_components(row: dict[str, Any], baseline: dict[str, Any]) -> None:
+    if (baseline.get("unit", "eV") != "eV" or row.get("unit", "eV") != "eV"
+            or any(k in row and k in baseline and row[k] != baseline[k]
+                   for k in ("method_profile", "temperature_k"))):
+        raise ValueError("free_energy_comparability_or_unit_mismatch")
+    terms = ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
+    total = row.get("delta_g_ev")
+    if isinstance(total, bool) or not isinstance(total, (int, float)) or not math.isfinite(total):
+        raise ValueError("free_energy_evidence_mismatch")
+    if any(k in row for k in terms) and (
+        any(type(row.get(k)) not in (int, float) for k in terms)
+        or not math.isclose(math.fsum(row[k] for k in terms), total, rel_tol=0, abs_tol=1e-9)
+    ):
+        raise ValueError("free_energy_evidence_mismatch")
+
+
+def _profile_rows(
+    baseline: dict[str, Any], *, pathway_reference: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Validate previously produced rows before a plotted level can reuse them."""
+    from .periodic_handoff import check_energy_flags, check_static_sources
+
+    unavailable = dict(baseline.get("unavailable_states", {}))
+    if pathway_reference is not None and baseline.get("status") == "partial" and unavailable:
+        # The aggregate status describes omitted candidates, not the surviving rows.
+        check_energy_flags({k: v for k, v in baseline.items() if k != "status"})
+    else:
+        check_energy_flags(baseline)
+    rows = []
+    seen = set()
+    checks = baseline.get("state_checks", {})
+    if not isinstance(checks, dict):
+        raise ValueError("free_energy_evidence_mismatch")
+    for row in baseline["rows"]:
+        name = row["state_id"]
+        if name in seen or name in unavailable:
+            raise ValueError(f"conflicting_free_energy_state:{name}")
+        seen.add(name)
+        issue = state_issue(row, pathway_reference=pathway_reference)
+        if not issue:
+            try:
+                if name in checks:
+                    record = checks[name]
+                    check_energy_flags(record)
+                    if (record.get("identity", "not_evaluated") not in ("graph_preserved", "not_evaluated")
+                            or record.get("element_balance", "not_evaluated") not in ("balanced", "not_evaluated")):
+                        raise ValueError("free_energy_evidence_mismatch")
+                if "trajectory" in row:
+                    check_trajectory(row["trajectory"], name)
+                if "static_sources" in row:
+                    check_static_sources(row)
+                _check_profile_components(row, baseline)
+            except (ValueError, ArithmeticError) as exc:
+                issue = str(exc)
+        if not issue:
+            rows.append(row)
+        elif pathway_reference is None:
+            raise ValueError(f"{issue}:{name}")
+        else:
+            unavailable[name] = issue
+    if not rows:
+        raise ValueError("no_usable_free_energy_states")
+    return rows, unavailable
+
+
 def _carrier(role: str, consumed: float, reference: str) -> ReactionReservoir:
     electron = role == "electron"
     return ReactionReservoir(
@@ -213,10 +278,6 @@ def _step_evidence(
     electron_terms, proton_terms = [], []
     for name, coefficient in terms.items():
         state = rows[name]
-        issue = state_issue(state, pathway_reference=config.reference_ref)
-        if issue:
-            issues[name] = issue
-            continue
         pools = state.get("sites")
         if (not isinstance(pools, dict) or any(
             not k.strip() or k != k.strip() or type(n) is not int or n <= 0 for k, n in pools.items()
@@ -324,9 +385,8 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     config = CHEProfile.model_validate(profile)
     if len(set(config.conditions)) != len(config.conditions):
         raise ValueError("che_duplicate_condition")
-    rows = baseline["rows"]
+    rows, unavailable = _profile_rows(baseline, pathway_reference=config.reference_ref if config.pathways else None)
     supplied = {row["state_id"] for row in rows}
-    unavailable = dict(baseline.get("unavailable_states", {}))
     declared = {key for path in config.pathways for step in path.steps for key in step.stoichiometry}
     # Only named path participants can be missing on one side of the join.
     unmatched = (supplied | unavailable.keys()) ^ config.counts.keys()
