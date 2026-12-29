@@ -126,6 +126,11 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                     "chem-ml-real-compute-runbook", tool, reference="streaming.md"
                 )
                 spec = example["arguments"]["request"]
+                assert "expected_group_scope_sha256" in json.dumps(
+                    listed["tools"][0]["inputSchema"]
+                )
+                pin = fitted["receipt"]["dataset_version"]["group_scope_sha256"]
+                request["models"][0]["expected_group_scope_sha256"] = pin
                 for key in ("source_path", "expected_source_sha256", "checkpoint_dir", "models"):
                     spec[key] = request[key]
                 result = invoke("ml-data", tool, spec)
@@ -177,6 +182,11 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 assert [r["sample_id"] for r in revised["top"]] == ["OK"]
                 result = invoke("ml-data", tool, request)
                 assert result["status"] == "ok" and result["reused_rows"] == 2, result
+                assert result["group_scope_sha256"] == pin
+                drift = dict(request["models"][0], expected_group_scope_sha256="0" * 64)
+                blocked = invoke("ml-data", tool, dict(request, models=[drift]))
+                assert blocked["status"] == "BLOCK" and "top" not in blocked
+                assert blocked["blockers"] == ["group_scope_pin_mismatch"]
                 assert [r["sample_id"] for r in result["top"]] == ["a", "b", "c"]
                 assert result["eligible_count"] == 4 and result["duplicate_rows"] == 1
                 artifact = Path(result["ranking_path"]).read_bytes()
@@ -548,6 +558,9 @@ def test_legacy_rank_ignored_but_legacy_scores_reusable(tmp_path, class_model):
             "order-v1-maximize-explore.meta",
             "order-v1-maximize-explore-0.bin",
             "ranking-maximize-explore-0-3.json",
+            "order-v2-maximize-explore.meta",
+            "order-v2-maximize-explore-0.bin",
+            "ranking-v2-maximize-explore-0-3.json",
         )
     ]
     for f in old:
@@ -555,11 +568,11 @@ def test_legacy_rank_ignored_but_legacy_scores_reusable(tmp_path, class_model):
     res = screen(raw, batch_size=59)
     assert res["reused_rows"] == 256 and res["eligible_count"] == 1000
     assert res["top"][0]["sample_id"] == "a0001"
-    assert res["eligibility_policy"] == "group_consistency_v2"
+    assert res["eligibility_policy"] == "group_consistency_v3"
     assert all(f.read_bytes() == b"obsolete" for f in old)
     replay = screen(raw, rank_offset=3)
     assert replay["top"][0]["sample_id"] == "a0004" and replay["new_batches"] == 0
-    next(folder.glob("order-v2-*.meta")).write_bytes(b"bad")
+    next(folder.glob("order-v3-*.meta")).write_bytes(b"bad")
     with pytest.raises(ValueError, match="stream_index_invalid"):
         screen(raw)
 

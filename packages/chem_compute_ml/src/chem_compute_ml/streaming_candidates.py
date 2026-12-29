@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import struct
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from chem_compute_ml.grouped_regression import (
 )
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
-from chem_compute_ml.portable_forest import _score_forest, versions
+from chem_compute_ml.portable_forest import _score_forest, verify_group_scope, versions
 
 _SHA = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 _ID = Annotated[str, Field(max_length=256, pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -42,7 +43,7 @@ _LINKS = {
 }
 _IDENTITIES = ("sample_id", *_LINKS)
 # New eligibility rules need new ranks, but not new predictions.
-_RANK_VERSION = "v2"
+_RANK_VERSION = "v3"
 _SUPPORT = ("inside", "unverified", "outside")
 _MAX_ROWS = 8192
 _MAX_PAGE = 1000
@@ -61,6 +62,7 @@ _support: Callable[[dict[str, object], list[list[float]], list[dict[str, object]
 class ForestFile(_Record):
     path: str
     expected_sha256: _SHA
+    expected_group_scope_sha256: _SHA | None = None
 
 
 class StreamingRequest(_Record):
@@ -103,6 +105,7 @@ class _Partition(_Record):
 
 class _Version(BaseModel):
     sha256: _SHA
+    group_scope_sha256: _SHA | None = None
     partitions: dict[str, _Partition]
 
 
@@ -119,6 +122,9 @@ class _Forest(BaseModel):
     seen: dict[str, list[str]]
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None
     held_out_categories: list[str]
+    model_driven_expansion: Literal[
+        "stop_baseline_not_improved", "requires_independent_evidence", "unassessed"
+    ] = "unassessed"
     calibration: dict[str, str | float | int]
 
 
@@ -134,10 +140,12 @@ class _Progress:
 _Chunk = tuple[int, list[_Row], Iterator[tuple[int, *tuple[float, ...]]]]
 
 
-def _check_holdout(model: _Forest, seen: dict[str, set[str]]) -> None:
+def _check_holdout(model: _Forest) -> None:
     """Check what can be established from the exported sets before reopening any scores."""
     axis, held = model.leave_out_by, model.held_out_categories
     parts = model.dataset_version.partitions
+    if set(parts) not in ({"train", "test", "calibration"}, {"grouped_cv"}):
+        raise ValueError("incomplete_model_partitions")
     if not axis or "test" not in parts:
         if held:
             raise ValueError("unexpected_holdout_categories")
@@ -147,7 +155,7 @@ def _check_holdout(model: _Forest, seen: dict[str, set[str]]) -> None:
         not 2 <= len(held) <= parts["calibration"].count + parts["test"].count
         or len(set(held)) != len(held)
         or any(missing_group_label(x) or x != x.strip() for x in held)
-        or (axis in GROUP_KEYS and not seen[axis].issuperset(held))
+        or (axis in GROUP_KEYS and not set(model.seen[axis]).issuperset(held))
     ):
         raise ValueError("incomplete_holdout_categories")
     if axis == "element":
@@ -196,6 +204,15 @@ def _models(
         version = model["dataset_version"]
         if _digest(version["partitions"]) != version["sha256"]:
             raise ValueError("stream_dataset_digest_mismatch")
+        _check_holdout(forest)
+        if (
+            ref.expected_group_scope_sha256 is not None
+            and ref.expected_group_scope_sha256 != version.get("group_scope_sha256")
+        ):
+            raise ValueError("group_scope_pin_mismatch")
+        verify_group_scope(model, require=True)
+        if not model["group_identity_complete"]:
+            raise ValueError("incomplete_model_identities")
         scope = (
             version,
             forest.target,
@@ -217,9 +234,6 @@ def _models(
     ):
         raise ValueError("incomplete_model_identities")
     parts = first.dataset_version.partitions
-    if set(parts) not in ({"train", "test", "calibration"}, {"grouped_cv"}):
-        raise ValueError("incomplete_model_partitions")
-    _check_holdout(first, seen)
     total = sum(p.count for p in parts.values())
     if any(len(seen[key]) != total for key in _UNIQUE_KEYS):
         raise ValueError("incomplete_model_identities")
@@ -738,9 +752,18 @@ def _screen(
     )
     token = _digest(binding)
     progress = _Progress()
+    decisions = {m.model_driven_expansion for m in models}
     result: dict[str, object] = dict(
         **binding,
         binding_sha256=token,
+        group_scope_sha256=model.dataset_version.group_scope_sha256,
+        model_driven_expansion=(
+            "stop_baseline_not_improved"
+            if "stop_baseline_not_improved" in decisions
+            else "unassessed"
+            if "unassessed" in decisions
+            else "requires_independent_evidence"
+        ),
         eligibility_policy=f"group_consistency_{_RANK_VERSION}",
         target=model.target.model_dump(),
         interval_status="not_validated_for_pool",
@@ -789,9 +812,31 @@ def _screen(
     return dict(result, status="ok" if complete else "partial", complete=complete), progress
 
 
+def _lock_checkpoint(directory: PinnedOutputDirectory) -> None:
+    """Serialize each checkpoint on its pinned directory, without a stale lock file."""
+    if os.name != "posix":
+        return
+    import fcntl
+
+    fd = directory.fd
+    if fd is None:
+        raise ValueError("stream_checkpoint_closed")
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            directory.verify()
+            return  # Released on descriptor close, including abrupt process exit.
+        except BlockingIOError as exc:
+            if time.monotonic() >= deadline:
+                raise ValueError("stream_checkpoint_busy") from exc
+            time.sleep(0.05)
+
+
 def screen_file(request: StreamingRequest) -> dict[str, object]:
     """Caller checks project scope. No persistent mutable SQL or executable model files."""
     with PinnedOutputDirectory(Path(request.checkpoint_dir)) as directory:
+        _lock_checkpoint(directory)
         result, progress = _screen(request, directory)
         if result["complete"]:
             # A lost reply must never require overwriting a previous rank file.

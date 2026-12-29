@@ -13,7 +13,9 @@ from chem_compute_ml.grouped_regression import (
     Column,
     _dataset_version,
     _Record,
+    group_scope_digest,
     label_provenance,
+    training_scope,
 )
 from chem_compute_ml.matrix_regression import (
     DescriptorMatrix,
@@ -89,6 +91,23 @@ def versions():
     return dict(
         python=platform.python_version(), numpy=numpy.__version__, sklearn=sklearn.__version__
     )
+
+
+def verify_group_scope(artifact: dict[str, object], *, require: bool) -> None:
+    """Check the training projection independently of the outer model digest."""
+    version = artifact.get("dataset_version")
+    if not isinstance(version, dict) or "group_scope_sha256" not in version:
+        if require or "group_identity_complete" in artifact:
+            raise ValueError("group_scope_unverified_reexport_from_training")
+        return  # Legacy numerical replay only.
+    if (
+        not isinstance(artifact.get("group_identity_complete"), bool)
+        or not {"seen", "leave_out_by", "held_out_categories"} <= artifact.keys()
+        or not isinstance(version.get("partitions"), dict)
+        or digest(version["partitions"]) != version.get("sha256")
+        or group_scope_digest(version["partitions"], artifact) != version["group_scope_sha256"]
+    ):
+        raise ValueError("group_scope_mismatch")
 
 
 def export(model, result, batch, spec):
@@ -175,29 +194,14 @@ def export(model, result, batch, spec):
             for k, v in result.get("calibration", {}).items()
             if k in ("status", "nominal", "radius", "calibration_groups")
         },
-        seen={
-            field: sorted(
-                {
-                    getattr(r, field).lower() if field == "source_sha256" else getattr(r, field)
-                    for r in batch.rows
-                    if getattr(r, field)
-                }
-            )
-            for field in (
-                "sample_id", "source_sha256", "task_id", "material_id", "rotation_group", "parent_id",
-            )
-        },
-        leave_out_by=batch.leave_out_by,
-        held_out_categories=sorted(
-            {
-                getattr(r, batch.leave_out_by)
-                for r in batch.rows
-                if batch.leave_out_by and r.split in ("calibration", "test")
-            }
+        **training_scope(batch),
+        model_driven_expansion=result.get("group_validation", {}).get(
+            "model_driven_expansion", "unassessed"
         ),
         request_sha256=result["request_sha256"],
         **({"tuning": result["tuning"]} if result.get("tuning") else {}),
     )
+    verify_group_scope(artifact, require=True)
     if batch.export_bayesian_reference:
         from chem_compute_ml.regression_acquisition import bayesian_reference
 
@@ -375,6 +379,18 @@ def _local_booster(scores, rows, selected, features, ids, predictions):
     return result
 
 
+def _check_runtime_versions(artifact: dict[str, object]) -> None:
+    expected = versions()
+    family = artifact.get("model_family")
+    if (
+        artifact.get("format") == "grouped_booster_native_v1"
+        and isinstance(family, str) and family in FORMATS
+    ):
+        expected[family] = booster_version(family)
+    if artifact.get("versions") != expected:
+        raise ValueError("dependency_version_mismatch")
+
+
 def predict(raw, *, cache=None):
     view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
     if view.page_offset and view.page_size is None:
@@ -398,6 +414,8 @@ def predict(raw, *, cache=None):
     else:
         if digest(raw.get("artifact")) != raw.get("expected_sha256"):
             raise ValueError("artifact_digest_mismatch")
+        if isinstance(raw.get("artifact"), dict):
+            _check_runtime_versions(raw["artifact"])
         cache = _CACHE if cache is None else cache
         key = digest({
             field: value for field, value in raw.items()
@@ -485,7 +503,6 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
     forest = artifact.get("format") == "grouped_rf_json_v1"
     family = artifact.get("model_family")
     symbolic = family in ("pysr", "sissopp") and artifact.get("format") == f"grouped_{family}_formula_v1"
-    expected_versions = versions()
     if forest and artifact.get("preprocessing") == "ordered_float32":
         if request.local_sample_ids:
             raise ValueError("forest_local_attribution_requires_feature_explanation")
@@ -504,11 +521,10 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
             raise ValueError("invalid_native_model_payload")
         if sha256(payload.encode()).hexdigest() != artifact.get("native_sha256"):
             raise ValueError("native_model_digest_mismatch")
-        expected_versions[family] = booster_version(family)
     else:
         raise ValueError("unknown_forest_format")
-    if artifact.get("versions") != expected_versions:
-        raise ValueError("dependency_version_mismatch")
+    _check_runtime_versions(artifact)
+    verify_group_scope(artifact, require=bool(request.acquisition or request.screen))
     provenance = []
     candidate_context = {}
     if request.feature_matrix is not None or request.feature_matrices:
@@ -630,6 +646,10 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         target=Column.model_validate(artifact["target"]).model_dump(),
         artifact_sha256=request.expected_sha256,
         origin_authenticated=False,
+        model_driven_expansion=artifact.get("model_driven_expansion", "unassessed"),
+        group_scope_status=(
+            "matched" if "group_identity_complete" in artifact else "legacy_unverified"
+        ),
         predictions=predictions,
         calibration=calibration,
         independent_validation=False,
