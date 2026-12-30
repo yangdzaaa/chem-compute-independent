@@ -91,6 +91,8 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 
 ## 带冻结分量的格式转换
 
+ASE 的长脚本在默认命令预览中显示字节数和 SHA-256。核对结构时使用原子映射、约束和输出文件摘要。需要脚本原文时按[编排指南](../chem-real-compute-orchestration/SKILL.md#任务查询与按需读取)在首次调用选取完整预览。
+
 包含 Selective dynamics 时，每个原子行必须有三个大写 T/F。出现 `invalid_selective_dynamics_flags` 时保留原文件，按原始约束记录恢复 Direct 分量后再转换。追加多帧时任一输入的标记错误都会阻止整个输出。
 
 优先把原始 POSCAR 或 CONTCAR 直接交给支持 VASP 约束的下游。必须转换时，向 `chem_compute_call_tool` 传入下例。将路径替换为实际输入和不存在的输出文件。

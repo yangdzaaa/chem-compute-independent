@@ -80,6 +80,8 @@ def test_periodic_mask_and_species_mapping(tmp_path):
             row["identity_record"]["source_atom_mapping"][1]["move_mask_cartesian"] == [False] * 3
         )
         result = run(convert, dict(args, frame=0))
+        assert result["command_preview"][2].startswith("<embedded Python ")
+        assert result["command_preview"][4] == str(poscar)
         mapping = result["atom_mapping"]
         assert mapping["potcar_order"] == ["C", "O"]
         assert mapping["output_to_source"] == [0, 2, 1]

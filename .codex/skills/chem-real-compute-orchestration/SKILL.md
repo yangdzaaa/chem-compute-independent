@@ -279,6 +279,8 @@ Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末�
 
 优先读取一次 `structuredContent`。遇到 `delivery.inline=false`，先看状态、缺项和 `row_previews`。其中 `omitted` 是本页未展示的行数，已展示的行也只含部分字段。需要原文时，按 `delivery.next_call` 调用 `chem_compute_call_tool`，用它的 `arguments.result_ref` 替换占位符。下面读取多工具发现结果中的首个工具名。域调用的路径通常从 `"result"` 开始。
 
+结构转换、表面生成和绘图的默认 `command_preview` 用字节数与 SHA-256 代替超过 1 KiB 的内嵌 Python 脚本，其余参数及错误照常保留。需要脚本原文时，在首次调用的外层设 `text_mode="full"` 或显式选择 `fields=["command_preview"]`。超出回包上限时按 `delivery.next_call` 读缓存，避免为查看预览重复执行写入。
+
 ```json mcp=chem_compute_call_tool case=read_cached_field
 {"result_ref":"<result_ref_sha256>","result_path":["tools",0,"name"]}
 ```

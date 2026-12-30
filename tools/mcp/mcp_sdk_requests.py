@@ -494,6 +494,12 @@ async def _handle_sdk_call_tool(
         return mcp_success_call_result(
             rendered,
             full_receipt=receipt_arguments.get("receipt_detail") == "full",
+            summarize_command_preview=(
+                routed
+                and call_arguments.get("text_mode") != "full"
+                and "fields" not in call_arguments
+                and "result_ref" not in call_arguments
+            ),
             summarize_discovery_text=(
                 server == "compute"
                 and canonical_tool == "chem_compute_list_tools"

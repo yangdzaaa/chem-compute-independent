@@ -353,7 +353,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                                     "description": "Concurrent local batch reads. Results stay in request order."},
                     "text_mode": {
                         "type": "string", "enum": ["full", "summary"],
-                        "description": "Use summary for structured clients. Codex enforces a response budget even for full text.",
+                        "description": "Use summary for structured clients. Full also retains embedded ASE and plot scripts in command_preview. Codex still enforces a response budget.",
                     },
                     "result_versions": {
                         "type": "boolean", "default": False,

@@ -725,10 +725,26 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
     return dict(payload)
 
 
+def _summarize_command_preview(receipt: JsonDict) -> None:
+    """Only shorten generated helpers on a receipt copy, never user code or the command run."""
+    if receipt.get("tool_id") not in (
+        "ase-convert", "ase-build-bulk", "ase-surface", "ase-matplotlib-render", "matplotlib-xy-render",
+    ):
+        return
+    command = receipt.get("command_preview")
+    if not isinstance(command, list) or len(command) < 3 or command[1] != "-c" or not isinstance(command[2], str):
+        return
+    source = command[2].encode("utf-8")
+    if len(source) > 1024:
+        marker = f"<embedded Python {len(source)} bytes sha256={hashlib.sha256(source).hexdigest()}>"
+        receipt["command_preview"] = [*command[:2], marker, *command[3:]]
+
+
 def mcp_success_call_result(
     payload: JsonDict,
     *,
     full_receipt: bool = False,
+    summarize_command_preview: bool = False,
     summarize_discovery_text: bool = False,
     summarize_local_read_text: bool = False,
 ) -> mcp_types.CallToolResult:
@@ -741,6 +757,8 @@ def mcp_success_call_result(
         result = payload.get("result")
         if isinstance(result, dict):
             structured_content["result"] = project_receipt(result)
+            if summarize_command_preview and not full_receipt:
+                _summarize_command_preview(structured_content["result"])
     if (
         not full_receipt
         and structured_content.get("contract_version") == PROJECT_FACADE_CONTRACT_VERSION

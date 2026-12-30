@@ -1,5 +1,6 @@
 """Wire-size and read-only batch regressions for the unified MCP router."""
 
+import hashlib
 import json
 
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
@@ -46,6 +47,32 @@ def test_skill_gamma_mesh_through_stdio(tmp_path):
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_embedded_script_summary_preserves_errors_arguments_and_full_receipt():
+    render = load_mcp_module("mcp_results").mcp_success_call_result
+    code = "# 结构\n" * 1200
+    command = ["python", "-c", code, "锚点.extxyz", "POSCAR"]
+    failure = dict(tool_id="ase-convert", command_preview=command, exit_code=1,
+                   status="failed", blockers=["unsupported_coordinate_unit"], output_written=False)
+    payload = dict(contract_version="chem.mcp.invocation.v1", result=failure, result_status="failed")
+    reply = render(payload, summarize_command_preview=True)
+    marker = reply.structuredContent["result"]["command_preview"][2]
+    assert len(marker) < 150 and hashlib.sha256(code.encode()).hexdigest() in marker
+    assert str(len(code.encode())) in marker
+    assert reply.structuredContent["result"] == dict(
+        failure, command_preview=["python", "-c", marker, "锚点.extxyz", "POSCAR"]
+    )
+    assert json.loads(reply.content[0].text) == reply.structuredContent
+    assert command[2] == code
+    assert render(payload, summarize_command_preview=True, full_receipt=True).structuredContent == payload
+    for untouched in (
+        dict(failure, tool_id="python"),
+        dict(failure, command_preview=["python", "-m", code]),
+        dict(failure, command_preview=["python", "-c", "print(1)"]),
+    ):
+        raw = dict(payload, result=untouched)
+        assert render(raw, summarize_command_preview=True).structuredContent == raw
 
 
 def test_bounded_reply_keeps_structure_and_removes_duplicate_text(tmp_path, monkeypatch):
