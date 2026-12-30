@@ -111,8 +111,8 @@ def test_canonical_compact_receipt_does_not_mix_jobs(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_AUTHORIZATION_TICKET_ROOT", str(tmp_path))
     tool = "remote_submit_canonical_gaussian_task"
     args = dict(
-        backend="remote", target="yzw-cluster", workdir=work, input_file="h2.gjf", logical_task_id="h2",
-        authorization_ticket_path=str(write_gaussian_submit_scope_ticket(tmp_path, scope=work)),
+        backend="remote", target=TARGET, workdir=work, input_file="h2.gjf", logical_task_id="h2",
+        authorization_ticket_path=str(write_gaussian_submit_scope_ticket(tmp_path, scope=work, target=TARGET)),
         authorized_nodes=["cn7"], partition_candidates=["cpu"],
         resources=dict(nodes=1, ntasks=1, cpus_per_task=2, gaussian_nprocshared=2, mem="1GB", partition="cpu"),
         fixture_sinfo_stdout="cn7|idle|2|0/2/0/2|cpu\n",

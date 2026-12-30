@@ -54,7 +54,7 @@ def gaussian_decision_refs(ref: str = "fixture") -> dict[str, str]:
 
 
 def write_gaussian_submit_scope_ticket(
-    workdir: Path, *, scope: str | None = None,
+    workdir: Path, *, scope: str | None = None, target: str = "yzw-cluster",
     resource_budget: str = "max_nodes=1 max_ntasks=52 max_mem=120G max_walltime=00:10:00",
 ) -> Path:
     ticket_path = workdir / "authorization.submit.yaml"
@@ -67,7 +67,7 @@ def write_gaussian_submit_scope_ticket(
                 "authorization_id: auth.test-gaussian-canonical-submit",
                 "purpose: fixture-only canonical Gaussian submit",
                 "operator: assistant",
-                "target: yzw-cluster",
+                f"target: {target}",
                 f"resource_budget: {resource_budget}",
                 "walltime_budget: max_walltime=00:10:00",
                 "allowed_commands:",
