@@ -6883,3 +6883,24 @@ def test_edited_archive_frame_keeps_printed_state_and_requires_new_review(analys
         "optimization_ambiguous_state_or_layer" if engine == "gaussian" else "optimization_state_missing_or_mixed"
     ]
     assert not (root / blocked).exists()
+
+    # Custom isotopes can be printed in the input echo without a complete
+    # mass table. Do not guess the actual mass from an isotope number.
+    if engine == "gaussian":
+        tagged = opt.replace("Multiplicity = 3", "Multiplicity = 3\n O(Iso=18) 0.0 0.0 0.0")
+        masses = " AtmWgt= 17.99916 1.008\n"
+    else:
+        tagged = opt.replace("Mult .... 3", "Mult .... 3\n O 0.0 0.0 0.0 M=18")
+        masses = (" NO LB ZA FRAG MASS X Y Z\n 0 O 8.0000 0 17.99916 0 0 0\n"
+                  " 1 H 1.0000 0 1.008 0 0 0\n\n")
+    labelled = root / (stem + "-labelled.log")
+    labelled.write_text(tagged)
+    raw = call(operation="import", engine=engine, source_path=labelled.name)["document"]
+    assert call(**args, document=raw, output_path=blocked)["blockers"] == ["printed_isotope_masses_required"]
+    assert not (root / blocked).exists()
+    labelled.write_text(masses + tagged)
+    raw = call(operation="import", engine=engine, source_path=labelled.name)["document"]
+    kept = call(**args, document=raw, output_path=stem + "-labelled.extxyz")
+    assert read(root / kept["path"]).get_masses().tolist() == [17.99916, 1.008]
+    labelled_review = call(**kept["candidate_preview_template"], engine=target)
+    assert labelled_review["candidates"][0]["mass_record"]["nondefault_source_indices"] == [0]

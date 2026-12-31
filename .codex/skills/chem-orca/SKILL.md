@@ -569,3 +569,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 `compare_single_point` 可以比较同一组配平反应（含只求净反应自由能的行）。`plot_reaction:{"label":"反应名","compare":["thermal","corrected"]}` 按具体标签显示：没有声明 TS 时只画两端；有 TS 时才列正反向势垒。差值为右减左，单位 kJ/mol，反应式系数按填写值计算。声明了 TS 但证据不足时不要当成无势垒反应。
 
 **从优化结果或其编辑场景重建输入。** 对保存的 `import` 结果或由它创建并编辑的 `scene`，用 `export_data`，指定原引擎、`format:"xyz"`、新 `.extxyz` 路径和例如 `parameters:{"frame_index":0,"optimization_candidate":{"smiles":"[OH+]","rmsd_angstrom":0.001}}`。帧从 0 计，图和阈值换成自己的；顺序不同时在 `optimization_candidate` 中给从分子图到场景的 `atom_map`。会重查原日志和段，沿用印出的电荷、多重度；查看 `frame_origins` 标注的坐标是否与原帧、末构型一致。即使一致也只作为待审试构型。将 `candidate_preview_template` 补上目标引擎，按常规先预览再选取和写入。普通查看和几何导出不用这些参数。
+
+原段有自定义同位素时，还需匹配原子顺序的完整质量表；缺表不按核素整数猜质量。候选 ExtXYZ 可保留质量，后续量化输入是否传递质量须另行核实，不能用普通几何导出代替。

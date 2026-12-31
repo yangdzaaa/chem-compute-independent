@@ -220,7 +220,7 @@ def check_spin(record: dict[str, Any], tolerance: float | None) -> dict[str, Any
     return result
 
 
-def check_isotopes(expected, record, mapping):
+def check_isotopes(expected: list[float], record: dict[str, Any], mapping: list[int]) -> list[float]:
     observed = record.get("isotope_masses_amu")
     if observed is None or len(observed) != len(mapping):
         raise ValueError("printed_isotope_masses_required")

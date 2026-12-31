@@ -1430,8 +1430,16 @@ def optimization_frame(
         for obj, field in ((options, key), (arrays, "mult" if key == "multiplicity" else key)):
             if field in obj and (type(obj[field]) is not int or obj[field] != actual):
                 raise ValueError("optimization_electronic_state_mismatch")
-    frame = dict(frame_index=index, atom_map=list(range(len(numbers))))
-    masses = record.get("isotope_masses_amu", arrays.get("atommasses"))
+    frame: dict[str, Any] = dict(frame_index=index, atom_map=list(range(len(numbers))))
+    masses = record.get("isotope_masses_amu")
+    if masses is None and record.get("custom_isotopes"):
+        raise ValueError("printed_isotope_masses_required")
+    if masses is not None and arrays.get("atommasses") is not None:
+        from chem_compute_core.molecular_irc import check_isotopes
+
+        check_isotopes(arrays["atommasses"], record, frame["atom_map"])
+    if masses is None:
+        masses = arrays.get("atommasses")
     if masses is not None:
         frame["mass_record"] = {"source_masses_dalton": masses}
     origin = dict(

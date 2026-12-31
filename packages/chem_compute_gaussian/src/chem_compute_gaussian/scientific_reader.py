@@ -424,14 +424,15 @@ def read_scientific(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
             thermal_metadata=parsed,
         )
+        if irc_role == "optimization" or sp_seed:
+            record["custom_isotopes"] = bool(re.search(
+                r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
+            ))
         if (irc_role == "optimization" or sp_seed) and irc_prepare is not None:
             from .irc import render_continuation
 
             _accepted_energy(parsed, "SCF")
             record.update(_thermal_spin(segment))
-            record["custom_isotopes"] = bool(re.search(
-                r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
-            ))
             record["inputs"] = render_continuation(record, "stationary_sp" if sp_seed else irc_role, irc_prepare)
         tag = _candidate_title(segment)
         if irc_role == "stationary" and record.get("internal_frequency") and previous:

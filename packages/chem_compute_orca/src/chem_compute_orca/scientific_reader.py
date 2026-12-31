@@ -395,14 +395,15 @@ def read_scientific(
                   "echoed_candidate_id": _candidate_title(segment),
                   "s2": (_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency"}
                          else printed_electronic(segment).get("s2"))}
+        if irc_role == "optimization" or irc_prepare is not None:
+            record["custom_isotopes"] = bool(re.search(
+                r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment,
+            ))
         if irc_prepare is not None:
             from .irc import render_continuation
 
             if irc_role == "optimization":
                 _accepted_energy(segment, "FINAL", record["route"])
-            record["custom_isotopes"] = bool(re.search(
-                r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment,
-            ))
             role = "transition_state" if irc_role == "frequency" else irc_role
             if irc_role in ("stationary", "frequency") and irc_prepare.get("phase") == "stationary_sp":
                 role = "stationary_sp"
