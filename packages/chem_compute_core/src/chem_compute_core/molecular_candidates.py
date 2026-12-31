@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -361,7 +361,22 @@ def _representative_indices(indices: Any, unique: dict[int, dict[str, Any]]) -> 
     return indices
 
 
-def _deck_positions(row: dict[str, Any]) -> list[list[float]]:
+def verify_template_graph(
+    atoms: Iterable[tuple[str, list[float]]], settings: dict[str, Any]
+) -> None:
+    """Preserve connectivity, not just element sequence, for indexed input directives."""
+    rows = [symbol + " " + " ".join(map(str, position)) for symbol, position in atoms]
+    xyz = "\n".join([str(len(rows)), "template", *rows, ""])
+    list(
+        candidates(
+            xyz.encode(),
+            {key: settings[key] for key in ("smiles", "charge", "multiplicity")},
+            single_frame=True,
+        )
+    )
+
+
+def deck_positions(row: dict[str, Any]) -> list[list[float]]:
     return [list(map(float, line.split()[1:])) for line in row["coordinates"].splitlines()]
 
 
@@ -396,7 +411,7 @@ def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[
         raise ValueError("candidate_freeze_coordinates_required")
     doc = {
         "analysis_id": row["candidate_id"],
-        "data": {"atomnos": row["atomnos"], "atomcoords": [_deck_positions(row)]},
+        "data": {"atomnos": row["atomnos"], "atomcoords": [deck_positions(row)]},
     }
     seen: set[tuple[int, ...]] = set()
     records = []
@@ -443,7 +458,7 @@ def _preview_scene(
     ):
         raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
     first = rows[0]
-    frames = [_deck_positions(row) for row in rows]
+    frames = [deck_positions(row) for row in rows]
     measured = trajectory(
         {"analysis_id": revision, "data": {"atomnos": first["atomnos"], "atomcoords": frames}},
         coordinate=coordinate,

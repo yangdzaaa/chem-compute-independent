@@ -879,3 +879,109 @@ def test_orca_deck_template_preserves_blocks_units_and_original_labels(modeling)
     assert ("# " + child["candidate_id"] + "\r\n* xyz").encode() in (
         root / child["artifact"]["path"]
     ).read_bytes()
+
+
+def test_gaussian_template_preserves_cards_and_regenerates_checkpoint_for_each_candidate(modeling):
+    from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
+
+    root, invoke = modeling
+    template = root / "water-master.com"
+    route = "#p HF/Gen Opt=(ModRedundant,Tight)\r\n SCRF=(PCM,Solvent=Water) Units=Bohr"
+    cards = "A 2 1 3 F\r\n\r\nO H 0\r\nSTO-3G\r\n****\r\n\r\n"
+    old = "a" * 64
+    deck = (
+        "%chk=reference.chk\r\n%nprocshared=1\r\n%mem=512MB\r\n"
+        + route
+        + "\r\n\r\nUser title\r\n"
+        + old
+        + "\r\n\r\n0 1\r\nO 0.0 0.0 0.0\r\nH 0.0 0.0 1.8\r\nH 1.7 0.0 -0.55\r\n\r\n"
+        + cards
+    ).encode()
+    template.write_bytes(deck)
+    existing = root / "reference.chk"
+    existing.write_bytes(b"not a real checkpoint")
+    source = root / "water-frame.xyz"
+    source.write_text(
+        "".join(f"3\nwater\nO 0 0 0\nH 0 0 {z}\nH 0.9 0 -0.3\n" for z in (0.96, 1.04))
+    )
+
+    def make(stem, **options):
+        params = dict(
+            smiles="O",
+            charge=0,
+            multiplicity=1,
+            rmsd_angstrom=0.002,
+            template_source={"path": template.name},
+        )
+        params.update(options)
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            engine="gaussian",
+            source_path=source.name,
+            parameters=params,
+            output_stem=stem,
+        )
+
+    review = make("check", review_only=True, preview_scene={})
+    assert review["status"] == "complete", review
+    assert review["template_audit"]["template_checkpoint"] == "reference.chk"
+    expected = review["template_source"]
+    assert expected == {"path": template.name, "expected_sha256": hashlib.sha256(deck).hexdigest()}
+    output = make("replayed", template_source=expected, selection=review["selection"])
+    assert output["status"] == "complete", output
+    assert len(output["candidates"]) == 2 and template.read_bytes() == deck
+    adapter = GaussianWorkbenchAdapter()
+    for i, row in enumerate(output["candidates"]):
+        path = root / row["artifact"]["path"]
+        raw = path.read_bytes()
+        assert raw.startswith(("%chk=" + path.stem + ".chk\r\n").encode())
+        assert raw.endswith(cards.encode()) and route.encode() in raw and old.encode() not in raw
+        assert ("User title\r\n" + row["candidate_id"] + "\r\n\r\n0 1").encode() in raw
+        observed = adapter.read_structure(path.name, raw)
+        for found, truth in zip(observed["positions"], review["scene"]["frames"][i], strict=True):
+            assert found == pytest.approx(truth)
+        pre = invoke(
+            "project",
+            "chem_compute_project_prepare",
+            project_root=str(root),
+            engine="gaussian",
+            backend="local",
+            task_family="opt",
+            task_id="replay-" + str(i),
+            input_path=path.name,
+            receipt_detail="full",
+            execute=False,
+            resources=dict(nodes=1, ntasks=1, mem="512M", partition="local", walltime="00:10:00"),
+        )
+        assert pre["status"] == "planned" and not pre["prepare_executed"], pre
+        assert pre["input_audit"]["checkpoint_output"] == row["checkpoint_output"]
+    assert existing.read_bytes() == b"not a real checkpoint"
+    assert make("badplay", template_source=expected, route="# HF/Gen Opt")["status"] == "blocked"
+    for bad in [
+        b"%oldchk=reference.chk\r\n" + deck,
+        deck.replace(b"0 1\r\nO", b"0 3\r\nO"),
+        deck.replace(b"HF/Gen", b"HF/ChkBasis"),
+        deck.replace(b"HF/Gen", b"HF/GenECP"),
+        deck.split(b"O H 0")[0],
+        deck.replace(b"A 2 1 3 F\r\n\r\n", b""),
+        deck.replace(b"HF/Gen", b"HF/Gen Guess=Read"),
+        deck + b"--Link1--\r\n" + deck,
+        deck.replace(b"STO-3G", b"@other"),
+    ]:
+        template.write_bytes(bad)
+        assert make("badplay", review_only=True)["status"] == "blocked"
+    assert not list(root.glob("badplay-*.gjf"))
+    bare = deck.replace(b"%chk=reference.chk\r\n", b"").replace((old + "\r\n").encode(), b"")
+    template.write_bytes(bare)
+    out = make(
+        "bare",
+        template_source=dict(path=template.name, expected_sha256=hashlib.sha256(bare).hexdigest()),
+        selection=dict(review["selection"], frame_indices=[1]),
+    )
+    (plain,) = out["candidates"]
+    body = (root / plain["artifact"]["path"]).read_text()
+    assert "%chk" not in body and "checkpoint_output" not in plain
+    assert "User title\n" + plain["candidate_id"] + "\n\n0 1" in body

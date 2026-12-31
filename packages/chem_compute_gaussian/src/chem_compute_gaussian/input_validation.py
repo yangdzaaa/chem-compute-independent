@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict, quote_linux
@@ -26,6 +27,127 @@ def slurm_memory(value: str) -> str:
         raise ValueError("explicit_memory_required")
     normalized = value.strip().upper().removesuffix("B")
     return normalized if normalized.endswith("K") else f"{mb}M"
+
+
+def _general_basis_cards(route: str) -> tuple[str, set[str]]:
+    visible = toolkit.route_keywords(route)
+    kind = "genecp" if re.search(r"(?i)\bgenecp\b", visible) else "opt"
+    gen = bool(re.search(r"(?i)\bgen\b", visible))
+    required = (
+        {"basis_block", "ecp_block"} if kind == "genecp" else {"basis_block"} if gen else set()
+    )
+    if gen and re.search(r"(?i)\bpseudo\s*=?\s*(?:\(\s*)?read\b", visible):
+        required.add("ecp_block")
+    return kind, required
+
+
+def conformer_template(
+    content: bytes,
+    settings: JsonDict,
+) -> tuple[Callable[[JsonDict, JsonDict], str], JsonDict]:
+    """Reuse one audited Cartesian container; no dependence on a parent checkpoint."""
+    from chem_compute_core.molecular_candidates import deck_positions, verify_template_graph
+
+    from .workbench_adapter import GaussianWorkbenchAdapter
+
+    text = content.decode("utf-8")
+    path = settings["template_source"]["path"]
+    adapter = GaussianWorkbenchAdapter()
+    geometry = adapter.read_structure(path, content)
+    meta = geometry["metadata"]
+    route = toolkit.route_keywords(meta["route"])
+    if (
+        geometry["blockers"]
+        or meta["link1_count"]
+        or toolkit.reads_checkpoint_guess(route)
+        or re.search(
+            r"(?i)\b(?:chkbas(?:is)?|restart|allcheck|check|checkpoint|readfc|rcfc)\b", route
+        )
+    ):
+        raise ValueError("gaussian_template_requires_self_contained_cartesian_job")
+    fields = {
+        field["key"].casefold(): field["value"]
+        for field in adapter.read_parameters(path, content)["fields"]
+    }
+    cores = fields.get("%nprocshared", "")
+    if not re.fullmatch("[1-9][0-9]*", cores) or not fields.get("%mem"):
+        raise ValueError("gaussian_template_explicit_resources_required")
+    resources = {"ntasks": int(cores), "mem": fields["%mem"]}
+    _, blockers, names = _input_checks(text, resources)
+    if blockers:
+        raise ValueError(",".join(blockers))
+    if any(meta[key] != settings[key] for key in ("charge", "multiplicity")):
+        raise ValueError("gaussian_template_electronic_state_mismatch")
+    verify_template_graph(zip(geometry["symbols"], geometry["positions"], strict=True), settings)
+
+    lines = text.splitlines(keepends=True)
+    charge = toolkit.cartesian_charge_index(lines)
+    if charge is None:
+        raise ValueError("gaussian_template_title_required")
+    # Missing trailing sections must not turn an interrupted template into a
+    # whole batch of incomplete inputs. Native card contents still need review.
+    rest = "".join(lines[charge + len(geometry["symbols"]) + 1 :]).strip()
+    sections = re.split(r"\n[ \t\r]*\n", rest) if rest else []
+    _, required = _general_basis_cards(route)
+    basis = next(
+        (i for i, group in enumerate(sections) if group.rstrip().endswith(("****", "++++"))), None
+    )
+    if required and (basis is None or ("ecp_block" in required and basis + 1 >= len(sections))):
+        raise ValueError("gaussian_template_general_basis_cards_missing")
+    if re.search(r"(?i)\bmodredundant\b", route) and (not sections or basis == 0):
+        raise ValueError("gaussian_template_modredundant_section_missing")
+
+    # Preserve the user's title, changing only our standalone machine label.
+    last = charge - 1
+    while last >= 0 and not lines[last].strip():
+        last -= 1
+    first = last
+    while first > 0 and lines[first - 1].strip():
+        first -= 1
+    tags = [
+        idx for idx in range(first, last + 1) if re.fullmatch("[a-f0-9]{64}", lines[idx].strip())
+    ]
+    if len(tags) > 1:
+        raise ValueError("gaussian_template_multiple_candidate_tags")
+    checkpoint = names[0] if names else None
+    newline = "\r\n" if "\r\n" in text else "\n"
+
+    def render(candidate: JsonDict, _: JsonDict) -> str:
+        proposed = {**geometry, "positions": deck_positions(candidate)}
+        generated = (
+            adapter.write_structure(path, content, proposed).decode().splitlines(keepends=True)
+        )
+        tag = candidate["candidate_id"] + newline
+        if tags:
+            generated[tags[0]] = tag
+        else:
+            generated.insert(last + 1, tag)
+        output = "".join(generated)
+        if checkpoint:
+            name = candidate["checkpoint_output"]
+            if not toolkit.checkpoint_basename(name) or name.casefold() == checkpoint.casefold():
+                raise ValueError("gaussian_template_new_checkpoint_required")
+            output = re.sub(
+                r"(?im)^([ \t]*%chk[ \t]*=[ \t]*)\S+",
+                lambda match: match[1] + name,
+                output,
+                count=1,
+            )
+        _, issues, actual = _input_checks(output, resources)
+        if issues or actual != ([candidate["checkpoint_output"]] if checkpoint else []):
+            raise ValueError("gaussian_template_generated_input_check_failed")
+        return output
+
+    return render, {
+        "route": meta["route"],
+        "input_length_unit": meta["source_length_unit"],
+        "charge": meta["charge"],
+        "multiplicity": meta["multiplicity"],
+        "template_checkpoint": checkpoint,
+        "nprocshared": int(cores),
+        "memory": fields["%mem"],
+        "extra_sections_sha256": meta["extra_sections_sha256"],
+    }
 
 
 def conformer_input(candidate: JsonDict, settings: JsonDict) -> str:
@@ -51,14 +173,7 @@ def conformer_input(candidate: JsonDict, settings: JsonDict) -> str:
 
     # The native Gen / GenECP sections stay in deck order. Do not guess how
     # to rewrite centre-specific basis sets from source-file atom numbers.
-    visible = toolkit.route_keywords(route)
-    kind = "genecp" if re.search(r"(?i)\bgenecp\b", visible) else "opt"
-    gen = bool(re.search(r"(?i)\bgen\b", visible))
-    required = (
-        {"basis_block", "ecp_block"} if kind == "genecp" else {"basis_block"} if gen else set()
-    )
-    if gen and re.search(r"(?i)\bpseudo\s*=?\s*(?:\(\s*)?read\b", visible):
-        required.add("ecp_block")
+    kind, required = _general_basis_cards(route)
     if required != settings.keys() & {"basis_block", "ecp_block"}:
         raise ValueError("candidate_general_basis_cards_must_match_route")
     cards = {}

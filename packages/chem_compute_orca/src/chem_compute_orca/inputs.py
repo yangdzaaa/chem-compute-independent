@@ -61,7 +61,7 @@ def conformer_template(
     settings: dict[str, Any],
 ) -> tuple[Callable[[dict[str, Any], dict[str, Any]], str], dict[str, Any]]:
     """Bind one self-contained inline ORCA input to reviewed deck order, once per batch."""
-    from chem_compute_core.molecular_candidates import candidates
+    from chem_compute_core.molecular_candidates import deck_positions, verify_template_graph
 
     text = content.decode("utf-8")
     parsed = inspect_input(text)
@@ -89,21 +89,9 @@ def conformer_template(
     if any(audit[key] != settings[key] for key in ("charge", "multiplicity")):
         raise ValueError("orca_template_electronic_state_mismatch")
 
-    # Comparing element sequences alone misses switches between inequivalent
-    # centres of the same element, including indexed constraints.
     scale = angstrom_per_unit(parsed["input_length_unit"])
-    atoms = parsed["atoms"]
-    coordinates = "\n".join(
-        symbol + " " + " ".join(str(component * scale) for component in position)
-        for symbol, position in atoms
-    )
-    xyz = f"{len(atoms)}\ntemplate\n{coordinates}\n"
-    list(
-        candidates(
-            xyz.encode(),
-            {k: settings[k] for k in ("smiles", "charge", "multiplicity")},
-            single_frame=True,
-        )
+    verify_template_graph(
+        ((symbol, [v * scale for v in position]) for symbol, position in parsed["atoms"]), settings,
     )
     title = re.compile(r"(?m)^[ \t]*#[ \t]*([a-f0-9]{64})[ \t]*\r?$")
     tags = list(title.finditer(text))
@@ -112,10 +100,7 @@ def conformer_template(
     newline = "\r\n" if "\r\n" in text else "\n"
 
     def render(candidate: dict[str, Any], _: dict[str, Any]) -> str:
-        coords = [
-            list(map(float, line.split()[1:])) for line in candidate["coordinates"].splitlines()
-        ]
-        generated = replace_positions(parsed, coords)
+        generated = replace_positions(parsed, deck_positions(candidate))
         label: str = candidate["candidate_id"]
         if tags:
             return title.sub(lambda match: match[0].replace(match[1], label), generated)

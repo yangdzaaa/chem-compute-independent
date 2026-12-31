@@ -522,6 +522,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **Gaussian 自定义基组**：写构象输入时明确给 `route`、正整数 `nprocshared` 和带字节单位的 `memory`（如 `512MB`）。用 `/Gen` 时给自含的 `basis_block` 文本；用 `/GenECP` 或 `/Gen Pseudo=Read` 还需 `ecp_block`。按最终输入中的中心顺序给卡片，原样保留，不替你从 SD 行号重排。如 `basis_block` 为 `C H 0\n6-31G(d)\n****\nCl 0\nLANL2DZ\n****`，`ecp_block` 为 `Cl 0\nLANL2DZ`（示例仅演示文本格式）。避免外部包含文件、拼接多步或空段，保存后核对每个中心、基组/ECP 的兼容性及核芯电子数。输入预检不证明基组适合体系。
 
+**将已核对的 Gaussian 输入用于多份构象**：在 `conformer_inputs` 的 `parameters` 加 `"template_source":{"path":"water-master.com"},"review_only":true`。模板应为单步的普通笛卡尔 `.gjf` 或 `.com`，带显式 %mem、%nprocshared，与所选分子的电荷、多重度、加氢后原子顺序及连接关系一致，不读检查点或外部文件。检查 `template_audit` 及附加卡片与等价原子的对应关系。删掉预览参数，传回含摘要的 `template_source` 及 `selection`，在新的 `output_stem` 下写入，不再另传路由、资源、检查点或约束。保留原有标题文字和附加卡片，替换候选标识及坐标；若模板本有 %chk，只为各新输入写各自同名的 .chk 指令，不复制旧检查点。预检不能验证每条高级指令，请自行核对方法和基组、单位、约束、输入依赖及目标目录。
+
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `EmpiricalDispersion=GD3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。

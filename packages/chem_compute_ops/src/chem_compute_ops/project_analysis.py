@@ -84,14 +84,16 @@ class ProjectAnalysisService:
                        "expected_sha256", "atom_maps", "degeneracies", "skip_invalid_frames",
                        "symmetry_aware", "review_only", "selection", "preview_scene", "screening_energy_unit"}
             spec = params["template_source"]
-            if (engine != "orca" or params.keys() - allowed or not isinstance(spec, dict)
+            extensions = {"orca": {".inp"}, "gaussian": {".gjf", ".com"}}
+            if (params.keys() - allowed or not isinstance(spec, dict)
                     or spec.keys() - {"path", "expected_sha256"} or not isinstance(spec.get("path"), str)
-                    or Path(spec["path"]).suffix.lower() != ".inp"):
-                raise ValueError("one_orca_template_without_setting_overrides_required")
+                    or Path(spec["path"]).suffix.lower() not in extensions[engine]):
+                raise ValueError("one_candidate_template_without_setting_overrides_required")
             template, revision = self._source(spec["path"])
             if ("expected_sha256" in spec or not metadata.get("review_only")) and spec.get("expected_sha256") != revision:
                 raise ValueError("candidate_template_revision_mismatch")
-            writer, metadata["template_audit"] = writers["orca_template"](template, params)
+            writer, metadata["template_audit"] = writers[engine + "_template"](template, params)
+            checkpoint = bool(metadata["template_audit"].get("template_checkpoint"))
             metadata["template_source"] = {"path": spec["path"], "expected_sha256": revision}
         rejected = 0
         occupied: set[str] = set()
