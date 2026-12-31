@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v43"
+VERSION = "gaussian.scientific-reader.v44"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -73,6 +73,8 @@ def _summary_thermochemistry(parsed: dict[str, Any]) -> dict[str, Any]:
 
 
 def _candidate_title(segment: str) -> str | None:
+    if ending := _NORMAL_END.search(segment):
+        segment = segment[:ending.start()]
     tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
     return tags.pop() if len(tags) == 1 else None
 
@@ -205,13 +207,17 @@ class _SummaryStream:
         self.level = level
         self.scanner = GaussianLogScanner()
         self.tags: set[str] = set()
+        self.ended = False
         self.observations = LogObservations("gaussian") if include_evidence else None
 
     def consume(self, block: bytes) -> None:
         text = block.decode("utf-8", errors="replace")
         self.scanner.consume_scoped(text)
-        if len(self.tags) < 2:
-            for match in re.finditer(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", text):
+        if not self.ended and len(self.tags) < 2:
+            ending = _NORMAL_END.search(text)
+            self.ended = ending is not None
+            title_window = text[:ending.start()] if ending else text
+            for match in re.finditer(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", title_window):
                 self.tags.add(match[1])
                 if len(self.tags) == 2:
                     break

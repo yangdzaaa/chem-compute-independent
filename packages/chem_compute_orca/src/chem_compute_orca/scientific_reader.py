@@ -48,7 +48,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v46"
+VERSION = "orca.scientific-reader.v47"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -102,6 +102,8 @@ def _summary_thermochemistry(segment: str) -> dict[str, Any]:
 
 
 def _candidate_title(segment: str) -> str | None:
+    if ending := NORMAL_END.search(segment):
+        segment = segment[:ending.start()]
     tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
     return tags.pop() if len(tags) == 1 else None
 
@@ -231,6 +233,7 @@ class _SummaryStream:
         self.review_lines: list[str] = []
         self.route: list[str] = []
         self.tags: set[str] = set()
+        self.ended = False
         self.mayer = False
         self.mayer_atoms = False
         self.credit_start: int | None = None
@@ -248,8 +251,10 @@ class _SummaryStream:
                 self.credit_start = None
             if match := _ROUTE.match(line):
                 self.route.append(match[1])
-            if "#" in line and len(self.tags) < 2 and (tag := _candidate_title(line)) is not None:
-                self.tags.add(tag)
+            if not self.ended and len(self.tags) < 2:
+                self.ended = NORMAL_END.match(line) is not None
+                if "#" in line and (tag := _candidate_title(line)) is not None:
+                    self.tags.add(tag)
             if self.observations is not None:
                 self.observations.consume(line if self.credit_start is None else "\n")
             if stripped.startswith("ATOM") and MAYER_ATOMS.match(line):

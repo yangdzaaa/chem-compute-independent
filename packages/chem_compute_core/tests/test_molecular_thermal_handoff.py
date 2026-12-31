@@ -365,3 +365,31 @@ def test_reviewed_optimization_generates_independent_thermal_inputs(analysis, en
     path.write_text(opt.replace(end, geometry.replace("0.97", "0.99") + end))
     settings["optimization_source"] = call(**first)["rows"][0]["thermal_source"]
     assert call(**request)["blockers"] == ["optimization_unevaluated_geometry"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_footer_cannot_supply_or_override_a_candidate_title(analysis, engine):
+    root, call = analysis
+    key = "4" * 64
+    (opt, freq, sp), _, _ = _outputs(engine, key)
+    title = (" " if engine == "gaussian" else "# ") + key + "\n"
+    reviewed = _example(engine, "thermal_sources")
+    sources = reviewed["parameters"]["sources"]
+    paths = [root / item["path"] for item in sources]
+    for item, path, sample in zip(sources, paths, (opt, freq, sp), strict=True):
+        item["candidate_id"] = key
+        path.write_text(sample.replace(title, "") + title)
+    request = _example(engine, "thermal_correction")
+    member = request["parameters"]["species"]["OH"]["conformers"][0]
+    member.update(candidate_id=key)
+    member["single_point"].update(candidate_id=key)
+    member["optimization"].update(candidate_id=key)
+    summary = call(**reviewed)
+    result = call(**request)
+    assert summary["source_counts"] == {"blocked": 3, "available": 0}
+    assert all(row["reason"] == "candidate_title_missing_or_mismatched" for row in summary["rows"])
+    assert result["conformers"][0]["reason"] == "candidate_title_missing_or_mismatched"
+    for path, sample in zip(paths, (opt, freq, sp), strict=True):
+        path.write_text(sample + title.replace(key, "5" * 64))
+    assert call(**reviewed)["source_counts"] == {"blocked": 0, "available": 3}
+    assert call(**request)["status"] == "complete"
