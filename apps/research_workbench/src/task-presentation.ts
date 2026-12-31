@@ -316,6 +316,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const DIAGNOSTIC_LABELS: Record<string, string> = {
+  checked_version_changed: "检查版本已变化，请刷新并确认最新输入和资源后重新预览",
   recovery_parent_changed: "父计算已变化，请刷新并重新选择恢复来源",
   scheduler_time_limit: "作业达到时限",
   scheduler_node_failure: "节点故障",
@@ -414,6 +415,9 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
     const blocked = ["blocked", "block", "denied"].includes(outcome);
     const state = identityPending ? "调度器记录已读取，作业归属待核对" : outcome === "unknown" ? "未取得有效状态" : blocked ? "暂未执行" : status === "cancelled" ? "已取消" : "失败";
     return { text: `${label}：${state}${reason !== MISSING_LABEL ? `。${reason}` : "。请查看查询诊断或技术详情。"}`, severity: blocked || outcome === "unknown" ? "warning" : "error", pending: false };
+  }
+  if ((label === "提交" || label === "提交预览") && outcome === "planned") {
+    return { text: "提交预览已生成，未提交作业。", severity: "success", pending: false };
   }
   if (label === "恢复 / 下一轮" && ["inputs_recovered", "prepared"].includes(outcome) &&
       result.submission_performed === false && result.task_id) {

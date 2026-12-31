@@ -381,6 +381,18 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         )
         return JSONResponse(result)
 
+    def checked_submission(payload: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+        versions = [source[key] for source in (payload, arguments)
+                    for key in ("checked_version", "expected_check_id") if key in source]
+        if not versions:
+            return arguments
+        version = versions[0]
+        if not isinstance(version, str) or not version.strip() or any(value != version for value in versions):
+            raise ValueError("invalid_checked_version")
+        pinned = {**arguments, "expected_check_id": version}
+        pinned.pop("checked_version", None)
+        return pinned
+
     async def tasks(request: Request) -> Response:
         project = service.project(request.path_params["project_id"])
         if request.method == "POST":
@@ -390,6 +402,8 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             if "engine" in payload:
                 queued_arguments["engine"] = payload["engine"]
             task_id = payload.get("task_id")
+            if action == "submit":
+                queued_arguments = checked_submission(payload, queued_arguments)
             if action == "prepare":
                 if ("request_id" in payload
                         and queued_arguments.setdefault("request_id", payload["request_id"]) != payload["request_id"]):
@@ -497,6 +511,8 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         arguments = payload.get("arguments", payload)
         if not isinstance(arguments, dict):
             raise ValueError("arguments_must_be_object")
+        if action == "submit":
+            arguments = checked_submission(payload, arguments)
         parent = payload.get("parent_calculation_id") if "arguments" in payload else None
         result = await run_in_threadpool(service.enqueue, project, task_id, action, arguments,
                                          parent_calculation_id=parent)

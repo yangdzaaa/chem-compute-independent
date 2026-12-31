@@ -867,3 +867,39 @@ test("mounted project going offline disables preparation and recovery until redi
   assert.equal(pane.argumentsEditor.value,'{"recovery_mode":"original"}');
   assert.equal(pane.preparationEditor.value,'{"charge":0}');
 });
+
+test("submission preview pins the selected check and cannot spend a real request ID", async () => {
+  let task = {task_id:"one",engine:"gaussian",checked_version:"check.1",can_submit:true,
+    available_actions:["submit"],input_revision:1,calculation_id:"calc"};
+  const requests = [];
+  const api = {project:{id:"p"}, get:async()=>({tasks:[task]}),url:(base,path)=>base+"/"+path,
+    request:async(url,method,body)=>{
+      if(method==="POST"){requests.push(JSON.parse(JSON.stringify(body)));return {operation_id:"mock"};}
+      return {status:"completed",result:{status:"planned",submit_executed:false,slurm_script:"#SBATCH --time=00:01:00"}};
+    }};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("one");
+  const old = task;
+  pane.argumentsEditor.value='{"execute":true,"request_id":"explicit"}';
+  const nodes = el=>[el,...el.children.flatMap(nodes)];
+  nodes(pane.detail).find(el=>el.tagName==="button" && el.textContent==="预览提交").onclick();
+  await settle();
+  assert.deepEqual(requests,[{checked_version:"check.1",arguments:{execute:false,dry_run:true}}]);
+  assert.match(pane.operationSummary.textContent,/预览.*未提交/);
+  assert.match(pane.previewScript.textContent,/--time=00:01:00/);
+  assert.match(pane.argumentsEditor.value,/explicit/);
+  task={...task,checked_version:"check.2"};
+  await pane.refresh();
+  assert.equal(pane.argumentsEditor.value,"{}");
+  assert.match(pane.operationSummary.textContent,/旧预览.*重新检查/);
+  assert.equal(pane.previewScript.hidden,true);
+  await pane.act(old,"submit");
+  assert.equal(requests.length,1);
+  pane.argumentsEditor.value='{"request_id":"second"}';
+  await pane.act(task,"submit");
+  await settle();
+  assert.deepEqual(requests[1],{checked_version:"check.2",arguments:{request_id:"second"}});
+  assert.match(pane.operationSummary.textContent,/未提交/);
+  assert.match(presentation.operationFeedback("提交",{status:"completed",result:{
+    status:"blocked",blockers:["checked_version_changed"]}}).text,/检查版本已变化/);
+});

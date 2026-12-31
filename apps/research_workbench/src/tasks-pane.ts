@@ -54,7 +54,7 @@ const actions = [
   ["collect", "回收"], ["analyze", "分析"], ["recover", "恢复 / 下一轮"], ["cancel", "取消作业"]
 ] as const;
 const missing = formatText;
-interface OperationView { label: string; envelope: Record<string, any>; pending: boolean; timer?: ReturnType<typeof setTimeout> }
+interface OperationView { label: string; previewVersion?: string; envelope: Record<string, any>; pending: boolean; timer?: ReturnType<typeof setTimeout> }
 
 export class TasksPane {
   private tasks: Task[] = [];
@@ -82,6 +82,7 @@ export class TasksPane {
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
+  private readonly previewScript = document.createElement("pre");
   private readonly operationSummary = document.createElement("p");
   private readonly operationDetails = document.createElement("details");
   private readonly argumentDrafts = new Map<string, string>();
@@ -159,7 +160,8 @@ export class TasksPane {
     this.operationPanel.className = "wb-task-operation"; this.operationPanel.setAttribute("role", "status"); this.operationPanel.setAttribute("aria-live", "polite"); this.operationPanel.hidden = true;
     this.operationSummary.className = "wb-task-operation-summary";
     const operationDetailsTitle = document.createElement("summary"); operationDetailsTitle.textContent = "操作技术详情";
-    this.operationDetails.append(operationDetailsTitle, this.operation); this.operationPanel.append(this.operationSummary, this.operationDetails);
+    this.operationDetails.append(operationDetailsTitle, this.operation); this.previewScript.className = "wb-collected-preview"; this.previewScript.hidden = true;
+    this.operationPanel.append(this.operationSummary, this.previewScript, this.operationDetails);
     body.append(toolbar, this.comparison, create, argumentDetails, this.detail);
     host.append(this.list, body);
     window.addEventListener("pagehide", event => {
@@ -267,7 +269,7 @@ export class TasksPane {
 
   private runKey(task: Task): string {
     return JSON.stringify([this.id(task), taskEngine(task), task.calculation_id, task.run_id || task.current_run_id,
-      task.input_revision, task.local_run_id, task.job_ids || task.job_id]);
+      task.input_revision, task.local_run_id, task.job_ids || task.job_id, task.checked_version]);
   }
 
   private switchDraft(editor: HTMLTextAreaElement, previous: string, scope: string): string {
@@ -574,6 +576,14 @@ export class TasksPane {
       if (pending?.pending && pending.label === label) button.textContent = `${label}中…`;
       if (reason && !pending?.pending) unavailable.set(reason, [...(unavailable.get(reason) || []), label]);
       if (action === "cancel") button.className = "wb-danger";
+      if (action === "submit" && task.checked_version && task.can_submit === true) {
+        const preview = document.createElement("button");
+        preview.textContent = pending?.pending && pending.label === "提交预览" ? "预览中…" : "预览提交";
+        preview.title = reason || "检查当前计划但不提交。远端输入依赖可能需要核验。";
+        preview.disabled = !!reason;
+        preview.onclick = () => void this.act(task, action, true);
+        toolbar.append(preview);
+      }
       button.onclick = () => void this.act(task, action); toolbar.append(button);
     }
     const actionReasons = document.createElement("div"); actionReasons.className = "wb-task-action-reasons";
@@ -770,8 +780,14 @@ export class TasksPane {
     this.operationPanel.hidden = !state; this.operation.hidden = !state;
     if (!state) return;
     const feedback = operationFeedback(state.label, state.envelope);
-    this.operationSummary.textContent = feedback.text;
-    this.operationPanel.dataset.state = feedback.severity;
+    const current = this.tasks.find(row => this.id(row) === this.selectedId);
+    const planned = state.envelope.result?.status === "planned" && feedback.severity === "success";
+    const outdated = planned && state.previewVersion && (state.previewVersion !== current?.checked_version || !current?.can_submit);
+    this.operationSummary.textContent = outdated ? "检查版本或提交条件已变化。旧预览未提交，请重新检查并预览。" : feedback.text;
+    const script = state.envelope.result?.slurm_script;
+    this.previewScript.textContent = planned && !outdated && state.previewVersion && typeof script === "string" ? script : "";
+    this.previewScript.hidden = !this.previewScript.textContent;
+    this.operationPanel.dataset.state = outdated ? "warning" : feedback.severity;
     this.operationPanel.setAttribute("aria-busy", String(state.pending));
     this.operation.textContent = JSON.stringify(state.envelope, null, 2);
   }
@@ -847,8 +863,8 @@ export class TasksPane {
     } catch (error) { this.failOperation("__create__", operation, "检查并准备任务", error); }
   }
 
-  private async act(task: Task, action: string): Promise<void> {
-    const key = this.id(task), label = actions.find(item => item[0] === action)?.[1] || action;
+  private async act(task: Task, action: string, preview = false): Promise<void> {
+    const key = this.id(task), label = preview ? "提交预览" : actions.find(item => item[0] === action)?.[1] || action;
     if (this.operations.get(key)?.pending) return;
     let operation: OperationView | undefined;
     try {
@@ -858,6 +874,12 @@ export class TasksPane {
       const priorRecovery = action === "recover" ? this.recoveryWarning(task) : "";
       const argumentsText = this.argumentsEditor.value;
       const actionArguments = this.arguments();
+      if (preview) {
+        actionArguments.execute = false;
+        actionArguments.dry_run = true;
+        // An explicit delivery ID is reserved for the real submission.
+        delete actionArguments.request_id;
+      }
       if (action === "cancel") {
         // Bind to the confirmed member, never to a batch or server-side default.
         if ("tasks" in actionArguments) throw new Error("任务卡只能取消当前任务的一项作业，请移除 tasks 参数。");
@@ -903,14 +925,16 @@ export class TasksPane {
       operation = this.beginOperation(key, label);
       const project = this.api.project?.id;
       const autoChild = action === "recover" && !("new_task_id" in actionArguments);
-      const delivery = (action === "submit" || action === "cancel" || autoChild) && project &&
+      if (action === "submit" && task.checked_version) operation.previewVersion = task.checked_version;
+      const delivery = !preview && (action === "submit" || action === "cancel" || autoChild) && project &&
         !("request_id" in actionArguments) && globalThis.crypto?.randomUUID?.();
       if (delivery) actionArguments.request_id = delivery;
       const url = this.api.url("tasks", `${this.id(task)}/${action}`);
       let id: string;
       try {
         const parent = action === "recover" && task.calculation_id ? { parent_calculation_id: task.calculation_id } : {};
-        const result = await this.api.request<{ operation_id: string }>(url, "POST", { ...parent, arguments: actionArguments });
+        const check = action === "submit" && task.checked_version ? { checked_version: task.checked_version } : {};
+        const result = await this.api.request<{ operation_id: string }>(url, "POST", { ...parent, ...check, arguments: actionArguments });
         id = result.operation_id;
       } catch (error) {
         const status = (error as {status?: number})?.status;

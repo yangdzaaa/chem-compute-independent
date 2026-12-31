@@ -771,6 +771,17 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
         if hydrated.get("backend") == "local" and action in {"analyze", "collect"}:
             hydrated.pop("remote_workdir", None)
         try:
+            if action == "submit" and "expected_check_id" in arguments:
+                # A resource-only recheck keeps the input hashes and calculation
+                # ID. Pin the complete plan before reuse or dispatch. The locked
+                # submit_intent write below separately compares this exact event.
+                expected = arguments["expected_check_id"]
+                plan = (record or {}).get("preparation_plan") or {}
+                if not isinstance(expected, str) or not expected or expected != plan.get("check_id"):
+                    return _blocked_projection(action, hydrated, {
+                        "blockers": ["checked_version_changed"], "next_action": "check",
+                    }, execution_mode=mode)
+                hydrated.pop("expected_check_id", None)
             reused = _reuse_submission(action, arguments, hydrated, record, execute=execute, mode=mode)
             if reused is not None:
                 return reused
