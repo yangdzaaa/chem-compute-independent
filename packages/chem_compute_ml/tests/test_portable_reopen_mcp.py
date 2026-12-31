@@ -376,7 +376,9 @@ def test_saved_feedback_round_error_change_on_fixed_test_without_refitting(reope
     assert "requires_bound" in ml(dict(options, compare_to=save("other-model", bad)))["message"]
 
 
-def test_review_candidate_sources_and_training_neighbors_only(tmp_path: Path) -> None:
+def test_review_candidate_sources_and_training_neighbors_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import csv
     import io
 
@@ -425,7 +427,8 @@ def test_review_candidate_sources_and_training_neighbors_only(tmp_path: Path) ->
         assert "receipt" in before, str(before.get("message"))[:350]
         pool["review_sample_ids"] = ["001", "000"]
         out = ml(query)
-        assert not out["training_executed"] and out["prediction_executed"]
+        assert before["prediction_executed"] and not out["training_executed"]
+        assert not out["prediction_executed"] and out["receipt"]["cache_status"] == "hit"
         report = out["receipt"]
         assert report["predictions"] == before["receipt"]["predictions"]
         table_data = report["candidate_table"]
@@ -449,6 +452,32 @@ def test_review_candidate_sources_and_training_neighbors_only(tmp_path: Path) ->
         assert page["review"] == table_data["review"] and len(page["records"]) == 1
         pool["review_sample_ids"] = ["missing"]
         assert "review_sample" in ml(query)["message"]
+        # Many records can reuse an attachment. Check each distinct
+        # file, including off-page aliases, but parse each only once.
+        from unittest.mock import patch
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+        from servers.ml_train import ml_train_evaluate_predictions
+        from servers.structure_poscar import parse_poscar
+
+        alias = root / "renamed.vasp"
+        alias.write_text(paths[0].read_text().replace("example", "different title"))
+        rows.append(dict(rows[0], sample_id="other", poscar_path=alias.name, parent_id="another",
+                         material_id="alt", rotation_group="alt", poscar_sha256=hashlib.sha256(alias.read_bytes()).hexdigest()))
+        rows.extend(dict(rows[0], sample_id=f"site-{i}", poscar_path=str(paths[0])) for i in range(48))
+        pool.update(review_sample_ids=["other", "site-47"], review_only=True)
+        write()
+        with patch("servers.structure_poscar.parse_poscar", wraps=parse_poscar) as reader:
+            direct = ml_train_evaluate_predictions(dict(project_root=str(root), request=query))
+            assert reader.call_count == len(paths) + 1
+        repeated = ml(query)["receipt"]["candidate_table"]
+        assert repeated == direct["receipt"]["candidate_table"]
+        assert [r["structure_partitions"] for r in repeated["records"]] == [["train"], ["train"]]
+        assert repeated["review"][1]["structure"]["poscar_path"] == str(paths[0])
+        rows[9]["poscar_sha256"] = hashes[1]
+        write()
+        assert "poscar_digest_mismatch" in ml(query)["message"]
+        del rows[3:]
         pool["review_sample_ids"] = ["001"]
         rows[0]["settings_hash"] = "other-method"
         write()

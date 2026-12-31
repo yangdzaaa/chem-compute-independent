@@ -265,6 +265,9 @@ def read_table(project: Path, table: CsvReference) -> bytes:
 def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
     """Bind optional candidate POSCARs in the project, including off-page records."""
     total = 0
+    # One immutable input snapshot per file in this request only. Never
+    # reuse an asserted SHA across paths or carry this cache between pages.
+    checked: dict[str, JsonDict] = {}
 
     def read(path: str, expected: str) -> JsonDict:
         from chem_compute_vasp.electronic_adsorption import structure_context
@@ -273,6 +276,10 @@ def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
 
         nonlocal total
         local = project / path
+        if previous := checked.get(str(local)):
+            if previous["poscar_sha256"] != expected:
+                raise ValueError("candidate_poscar_digest_mismatch")
+            return dict(previous, poscar_path=path)
         _check_dataset_paths(project, {str(local)})
         size = local.stat().st_size
         total += size
@@ -288,13 +295,14 @@ def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
         ))
         if not geometry:
             raise ValueError("invalid_candidate_poscar_geometry")
-        return dict(
+        checked[str(local)] = dict(
             poscar_path=path, poscar_sha256=expected, structure_fingerprint=geometry,
             symbols=structure["symbols"], counts=structure["counts"], lattice_angstrom=structure["lattice"],
             selective_dynamics=structure["selective_dynamics"],
             fixed_atoms_1based=[i for i, row in enumerate(structure["selective_flags"], 1) if not any(row)],
             partial_constraints_1based=[i for i, row in enumerate(structure["selective_flags"], 1) if any(row) and not all(row)],
         )
+        return checked[str(local)]
 
     return read
 

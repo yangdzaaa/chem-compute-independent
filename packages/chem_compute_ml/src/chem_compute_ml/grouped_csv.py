@@ -329,6 +329,8 @@ def expand_pool(
     if table.target != batch.target or TypeAdapter(list[Column]).validate_python(request["features"]) != batch.features:
         raise ValueError("candidate_csv_feature_or_target_mismatch")
     structures: dict[str, JsonDict] = {}
+    checked_count = 0
+    review_bytes = 0
     if table.from_training_table:
         checked = check_training_table(receipt, table, content)
         if not checked.get("candidate_records"):
@@ -359,14 +361,21 @@ def expand_pool(
                     origin.poscar_sha256, structure["structure_fingerprint"],
                 ):
                     raise ValueError("candidate_csv_poscar_identity_mismatch:" + origin.sample_id)
-                structures[origin.sample_id] = structure
+                checked_count += 1
+                if origin.sample_id in table.review_sample_ids:
+                    # Repeated attachments share one parsed snapshot, but are
+                    # serialized once per displayed record. Bound both costs.
+                    review_bytes += len(json.dumps(structure).encode())
+                    if review_bytes > 128_000_000:
+                        raise ValueError("candidate_poscar_review_too_large_reduce_ids")
+                    structures[origin.sample_id] = structure
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
         records = _family_records(batch, list(origins), geometry=links)
     # Project after validating the archived mixed-table audit: don't change
     # its stored rows, or mistake a declared key for verified POSCAR bytes.
     _project_support(records, batch)
-    if structures:
-        audit["checked_poscars"] = len(structures)
+    if checked_count:
+        audit["checked_poscars"] = checked_count
     if table.review_only:
         audit["review_only"] = True
     if table.review_sample_ids:

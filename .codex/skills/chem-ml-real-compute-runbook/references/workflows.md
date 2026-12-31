@@ -262,6 +262,8 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
 - 独立候选 CSV 可附 `poscar_path,poscar_sha256`（项目根相对路径或项目内绝对路径、原文件字节 SHA-256），
   以及 `reference,settings_hash`（须与训练标签口径一致）。全表检查所附 POSCAR，包括未显示的页；
+  同一请求内，同一路径只读取一次，逐行核对摘要；另一次请求重新检查。文件按不同路径累计，
+  原表行数和复核输出按记录计数，重复结构不免除上限。
   结构文件哈希与按晶格基、周期坐标及元素计算的 `structure_fingerprint` 分开列出。用已匹配的结构回查
   与训练/校准/测试分区的关联；未匹配不证明独立，也不证明特征或计算条件正确。导出表不带文件路径。
 - 需要复查某几行时，在 candidates 内增添 `"review_sample_ids":["001","000"]`，填写用户选定的原始 ID，
