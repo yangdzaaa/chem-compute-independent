@@ -157,6 +157,37 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                         "series"
                     ][0]["correlated_sem"]
                 )
+            # Same archived trajectories with different original discards are not
+            # independent conditions. Recut both on a single absolute clock.
+            recut = await request(
+                dict(
+                    path=str(root),
+                    column="temperature_k",
+                    thermo_window_ps=[0.024, 0.086],
+                    thermo_saved=[
+                        dict(
+                            label=tag,
+                            path=f"{tag}/manifest.json",
+                            sha256=data["report"]["manifest_sha256"],
+                        )
+                        for tag, data in [("all", full), ("review", published)]
+                    ],
+                )
+            )
+            sample = [raw[7:39, 3] * 2 / (9 * 0.00831446261815324) for raw in rows]
+            for index, series_row in enumerate(recut["series"]):
+                original = sample[index % 2]
+                assert series_row["mean"] == pytest.approx(original.mean())
+                assert series_row["row_count"] == 32
+                assert series_row["correlated_sem"] == pytest.approx(
+                    original.std(ddof=1) / np.sqrt(series_row["effective_sample_count"])
+                )
+            for condition in recut["conditions"]:
+                assert condition["replica_sem"] == pytest.approx(
+                    abs(sample[0].mean() - sample[1].mean()) / 2
+                )
+                assert condition["difference_from_first"] == 0
+                assert len(condition["shared_source_with"]) == 1
             await request(report, error="already_exists")
             await request(
                 report | dict(thermo_report=dict(destination="seed-11/extra")), error="non-seed"

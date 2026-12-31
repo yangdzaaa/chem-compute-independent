@@ -65,7 +65,12 @@ def _series(row: JsonDict, source: JsonDict, label: str, engine: str) -> JsonDic
 
 
 def compare(
-    resolve: Callable[[str], Path], saved: list[JsonDict], column: str, destination: Path | None
+    resolve: Callable[[str], Path],
+    saved: list[JsonDict],
+    column: str,
+    destination: Path | None,
+    *,
+    window: list[float] | None = None,
 ) -> JsonDict:
     if column not in _FIELDS:
         raise ValueError(
@@ -75,7 +80,12 @@ def compare(
         raise ValueError("require distinct thermo labels")
     conditions = []
     series: list[JsonDict] = []
-    for spec, source in zip(saved, saved_results(saved, resolve, kind="thermo"), strict=True):
+    for spec, receipt in zip(saved, saved_results(saved, resolve, kind="thermo"), strict=True):
+        source = receipt
+        if window is not None:
+            from .thermo_window import recut, reopen, replica_values
+
+            source = reopen(resolve, spec, receipt)
         engines = [
             key
             for key, field in (
@@ -95,14 +105,25 @@ def compare(
             runs = source.get("replicas", [source])
             if not 1 <= len(runs) <= 8:
                 raise ValueError("require 1-8 saved runs per report")
-            series.extend(_series(run, source, spec["label"], engine) for run in runs)
+            mean = source["mean"]
+            sem = source.get("replica_sem") if engine == "openmm" else None
+            if window is not None:
+                runs = [recut(resolve, spec, receipt, source, run, engine, window) for run in runs]
+                mean, sem = replica_values(runs)
+            for run in runs:
+                item = _series(run, source, spec["label"], engine)
+                if window is not None:
+                    item.update(
+                        {k: run[k] for k in ("csv_sha256", "first_data_row", "last_data_row")}
+                    )
+                series.append(item)
             conditions.append(
                 dict(
                     **spec,
                     engine=engine,
-                    mean=source["mean"],
+                    mean=mean,
                     run_count=len(runs),
-                    replica_sem=source.get("replica_sem") if engine == "openmm" else None,
+                    replica_sem=sem,
                 )
             )
         except (TypeError, KeyError, IndexError, AttributeError) as exc:
@@ -118,6 +139,20 @@ def compare(
         scope="Descriptive differences between original report means only. No shared window or independent lineage assumed. Verify conditions and observable definitions. Within-run SEM assumes stationarity. OpenMM replica SEM from original reports assumes independent seeds and is not a within-run error. No data pooled.",
         scientific_qualification_passed=False,
     )
+    if window is not None:
+        result.update(
+            thermo_window_ps=window,
+            scope="Closed absolute ps interval within each retained production window. Equal native observation weights; actual first/last times may differ. No interpolation or paired-time assumption. Within-run SEM assumes stationarity. OpenMM replica SEM assumes independent seeds within a report. No pooling across reports.",
+        )
+        for condition in conditions:
+            ids = {s["source_manifest_sha256"] for s in series if s["label"] == condition["label"]}
+            condition["shared_source_with"] = sorted(
+                {
+                    s["label"]
+                    for s in series
+                    if s["label"] != condition["label"] and s["source_manifest_sha256"] in ids
+                }
+            )
     encoded = json.dumps(result, allow_nan=False, sort_keys=True).encode()
     if destination:
         result["report"] = _publish(result, encoded, destination)
@@ -149,7 +184,11 @@ def _publish(result: JsonDict, encoded: bytes, destination: Path) -> JsonDict:
     plot = ScientificPlot.model_validate(
         dict(
             figure_id="thermo-comparison",
-            title="Run means and available within-run SEM",
+            title=(
+                "Run means and available within-run SEM"
+                if "thermo_window_ps" not in result
+                else "Run means over " + " to ".join(map(str, result["thermo_window_ps"])) + " ps"
+            ),
             kind="scatter",
             x_axis=dict(
                 label="Report (runs offset)", tick_labels=ticks, bounds=[0.5, len(ticks) + 0.5]

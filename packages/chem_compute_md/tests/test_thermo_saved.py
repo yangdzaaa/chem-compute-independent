@@ -74,3 +74,73 @@ def test_pressure_across_archived_engines(tmp_path, monkeypatch):
         rows = list(csv.DictReader(stream))
     assert rows[0]["correlated_sem"] == "" and float(rows[1]["mean"]) == b["mean"]
     assert (folder / "thermo.png").read_bytes().startswith(b"\x89PNG")
+
+
+def test_common_thermo_window_from_three_native_grids(tmp_path, monkeypatch):
+    pytest.importorskip("pymbar")
+    pytest.importorskip("pymatgen")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    log = _project(tmp_path / "real")
+    reports = {"atm": _read(log, destination=tmp_path / "atm")}
+    (tmp_path / "real" / "log.lammps").unlink()
+    vals = np.random.default_rng(63).normal(size=126) + 5
+    vals[48] = 100  # Deliberately missing in one of the runs.
+    for key in ["regular", "gap"]:
+        raw = tmp_path / f"{key}.xvg"
+        xy = np.column_stack((np.arange(126) * 2, vals))
+        np.savetxt(
+            raw,
+            xy if key == "regular" else np.delete(xy, 48, axis=0),
+            header='@ xaxis label "Time (fs)"\n@ yaxis label "(bar)"\n@ s0 legend "Pressure"',
+            comments="",
+        )
+        reports[key] = summarize(
+            tmp_path.joinpath, [dict(path=raw.name)], "Pressure", 0.05, tmp_path / key
+        )
+        raw.unlink()
+    saved = [
+        dict(label=name, path=f"{name}/manifest.json", sha256=row["report"]["manifest_sha256"])
+        for name, row in reports.items()
+    ]
+
+    def call(**updates):
+        args = (
+            dict(
+                path=str(tmp_path),
+                column="pressure_bar",
+                thermo_saved=saved,
+                thermo_window_ps=[0.051, 0.201],
+            )
+            | updates
+        )
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_energy_table", arguments=args)
+        )
+
+    assert call(thermo_window_ps=[0.04, 0.201])["status"] == "error"
+    assert call(thermo_window_ps=[0.13, 0.131])["status"] == "error"
+    reply = call(execute=True, thermo_report=dict(destination="comparison"))
+    assert reply["status"] == "ok", str(reply)[:900]
+    data = reply["result"]
+    a, b, c = data["series"]
+    assert a["row_count"] == 12 and a["start_ps"] == 0.0625
+    assert a["mean"] == pytest.approx(_pressure(np.arange(50, 161, 10)).mean() * 1.01325)
+    assert a["correlated_sem"] is None
+    observed = vals[26:101]
+    assert b["row_count"] == 75 and b["start_ps"] == 0.052 and b["end_ps"] == 0.2
+    assert [b["first_data_row"], b["last_data_row"]] == [26, 100]
+    assert b["mean"] == pytest.approx(observed.mean())
+    assert b["correlated_sem"] == pytest.approx(
+        observed.std(ddof=1) / np.sqrt(b["effective_sample_count"])
+    )
+    assert c["mean"] == pytest.approx(np.delete(observed, 22).mean())
+    assert c["row_count"] == 74 and c["correlated_sem"] is None
+    assert c["unavailable_reason"] == "time_grid_not_uniform_increasing"
+    plot = json.loads((tmp_path / "comparison/thermo.plot.json").read_text())
+    assert [point["y"] for point in plot["datasets"][0]["points"]] == [r["mean"] for r in [a, b, c]]
+    with (tmp_path / "gap/dynamics.csv").open("a") as stream:
+        stream.write("\n")
+    assert "SHA-256" in str(call()["error"])

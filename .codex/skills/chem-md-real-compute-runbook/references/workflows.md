@@ -1077,6 +1077,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 读 `series` 中每条时序的原始时窗、均值、有效样本数和考虑自相关的均值标准误；缺估计不是零。加 `"execute":true,"thermo_report":{"destination":"contrast"}` 写出逐条 `means.csv`、可编辑散点与 PNG，同一组各点横向错开以免遮挡，误差棒仅表示该条时序的标准误。`conditions` 给原报告均值和对首份报告的描述性差值；OpenMM 原报告中的跨种子标准误单列。不同时间窗可来自同一轨迹，不能计作独立重复，不能重切时窗、合并样本或由差值断言显著。核对系综、体系大小及引擎的压力与温度定义。
 
+若原始轨迹已离线、各份报告的截断时间不同，增加 `thermo_window_ps=[10,50]`，将每项 `thermo_saved` 换成归档 `manifest.json` 的路径及其 `manifest_sha256`。报告目录内还需原有 `analysis.json` 和 `dynamics.csv` 或 `seed-*.csv`（单表不超过 64 MiB 和 25 万行）。区间按绝对模拟时间 ps、两端包含，不恢复原报告已舍弃的行，每条轨迹至少两点。核对实际首末时间及从零起的 `first_data_row`、`last_data_row`。均值按本身采样点等权，缺帧不插值，不把两条曲线对成逐点差；自相关误差重新估计，副本误差只在同一 OpenMM 报告内另算。相同来源标记在 `shared_source_with`，不增加独立样本。
+
 #### 复核 GROMACS 生产段的能量和温压
 
 使用 `md_engine_gromacs_run`（`operation=analyze`、`analysis_kind=energy`，三列剪切压强交接见 `transport_inputs`）成功后，先回收 `analysis_result.output_path` 的原始 XVG，再把 `analysis_result.thermo_inputs` 传给 `md_analysis_energy_table`，补上本地项目根 `path`。如果使用数字、组合或非标准菜单选择，须另给单个支持的 `column`；命名选择也须与实际图例、单位一致。移动到项目子目录后只调整条目中的相对路径。工具会核验 XVG 的 `expected_sha256`；`source_edr_sha256` 留存上游 EDR 来源，不代表重新读过 EDR，也不表示远端文件已自动下载。
