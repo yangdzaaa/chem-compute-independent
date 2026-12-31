@@ -21,6 +21,7 @@ from chem_compute_core.slurm_queue import (
 from chem_compute_ops import project_task_store as _store
 from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_authorization import (
+    AuthorizationTicketRootPolicyError,
     authorization_record_execution,
     configured_authorization_context,
     issue_project_operation_ticket,
@@ -654,9 +655,19 @@ class _ProjectTaskActions:
         ):
             return {}
         with project_authorization_scope(arguments.get("project_root"), read_only=True):
-            page: dict[str, Any] = read_task_authority_page(
-                arguments, limit=4, codex_thread_id=session_id
-            ) if _task_authority_available(arguments) else {"entries": [], "total": 0}
+            missing_root = None
+            try:
+                available = _task_authority_available(arguments)
+                page: dict[str, Any] = read_task_authority_page(
+                    arguments, limit=4, codex_thread_id=session_id
+                ) if available else {"entries": [], "total": 0}
+            except AuthorizationTicketRootPolicyError as exc:
+                if exc.code not in {"evidence_root_missing", "evidence_root_not_configured"}:
+                    raise
+                # A local plan is still readable; this says nothing about old jobs.
+                available = False
+                missing_root = exc
+                page = {"entries": [], "total": 0}
             records = page["entries"]
             bound = [
                 entry["payload"]
@@ -703,7 +714,11 @@ class _ProjectTaskActions:
                     cards.append({"objective_ref": objective["objective_ref"],
                                   "objective_context": objective_card(objective, project_root=store.project_root),
                                   "stage": "no_current_task", "next_action": "observe_existing_jobs"})
+                    if not available:
+                        cards[-1]["task_lookup_status"] = "execution_store_unavailable"
         if not cards:
+            if missing_root is not None:
+                raise missing_root
             return {}
         return {
             "hookSpecificOutput": {

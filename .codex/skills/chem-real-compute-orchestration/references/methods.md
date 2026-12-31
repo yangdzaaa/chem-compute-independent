@@ -178,6 +178,11 @@ For `visualization_molecular_analysis` with `operation="output_summaries"`, insp
 
 ### Check for an existing job before a retry
 
+When reopening a project, check `task_lookup_status` on the compact card or
+`chem_compute_research_list_plans` objective detail. For `execution_store_unavailable`
+locate the original task store; for `execution_store_access_denied` check read access.
+Neither an empty list in these cases nor a saved plan proves that no job ran.
+
 For routed calls inspect `call_status`, `result_status` and the original scheduler receipt separately. A completed request can return `partial` for `submission_result_unknown` or `scheduler_receipt_unconfirmed`. A failed readback (`failed_after_submit`) returns `failed` even if the scheduler accepted a job. An explicit block stays blocked. A reused job ID can identify an earlier failed or cancelled run.
 
 Before retrying, match the original request ID, workdir, submitted script digest and job ID against queue and accounting records. Use `details.submission` on project receipts. Retain `failure_reason`, `next_step` or `next_action` and honor any `retry_permitted=false` or `resubmission_permitted=false`. For a preview use its existing reference to read the whole submission record. Do not repeat the submit operation to expand a receipt.

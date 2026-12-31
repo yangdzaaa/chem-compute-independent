@@ -463,19 +463,32 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
             objective_card(item, project_root=store.project_root) for item in objectives
         ]
         if objective_ref:
+            from chem_compute_ops.project_authorization import (
+                AuthorizationTicketRootPolicyError,
+                project_authorization_scope,
+            )
             from chem_compute_ops.project_task_store import (
                 read_task_authority_scope,
                 task_recovery_card,
             )
 
             try:
-                entries = read_task_authority_scope({"project_root": str(store.project_root)}, read_only=True)
-                result["tasks"] = [
-                    task_recovery_card(entry["payload"].get("record") or entry["payload"])
-                    for entry in entries
-                    if entry["payload"].get("objective_ref") == arguments["objective_ref"]
-                ]
+                with project_authorization_scope(str(store.project_root), read_only=True):
+                    entries = read_task_authority_scope({"project_root": str(store.project_root)}, read_only=True)
+                    result["tasks"] = [
+                        task_recovery_card(entry["payload"].get("record") or entry["payload"])
+                        for entry in entries
+                        if entry["payload"].get("objective_ref") == arguments["objective_ref"]
+                    ]
                 result["task_lookup_status"] = "ok"
+            except AuthorizationTicketRootPolicyError as exc:
+                if exc.code not in {"evidence_root_missing", "evidence_root_not_configured"}:
+                    raise
+                result["tasks"] = []
+                result["task_lookup_status"] = "execution_store_unavailable"
+            except PermissionError:
+                result["tasks"] = []
+                result["task_lookup_status"] = "execution_store_access_denied"
             except (ValueError, OSError):
                 # Goal discovery also works before an execution evidence root exists.
                 result["tasks"] = []

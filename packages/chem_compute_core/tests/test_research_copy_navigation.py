@@ -16,7 +16,8 @@ def test_reopen_copied_plan_from_compact_and_preview(tmp_path, monkeypatch):
 
     def use(root):
         records = root.parent / "records"
-        records.mkdir()
+        if root == old:
+            records.mkdir()
         monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
         monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(records))
 
@@ -51,7 +52,18 @@ def test_reopen_copied_plan_from_compact_and_preview(tmp_path, monkeypatch):
     compact = tasks.handler(dict(project_root=str(new), view="compact", session_id="fixture-session"))
     context = compact["hookSpecificOutput"]["additionalContext"]
     assert str(new.resolve()) in context and str(old.resolve()) not in context
+    assert "execution_store_unavailable" in context
+    query = dict(project_root=str(new), objective_ref=card["objective_ref"])
+    missing = server.chem_compute_research_list_plans(query)
+    assert missing["task_lookup_status"] == "execution_store_unavailable" and not missing["tasks"]
+    assert not (new.parent / "records").exists()
     assert snapshot(new) == original
+    with monkeypatch.context() as patch:
+        patch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", "relative-invalid")
+        rejected = server.chem_compute_research_list_plans(query)
+        assert "evidence_root_invalid" in rejected["blockers"]
+        refused = tasks.handler(dict(project_root=str(new), view="compact", session_id="fixture-session"))
+        assert "evidence_root_invalid" in refused["blockers"]
     second = preview(new, objective_ref=card["objective_ref"])
     details = second["objective_context"]["details"]
     assert details["project_root"] == str(new.resolve())
