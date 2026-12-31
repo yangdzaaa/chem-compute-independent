@@ -2184,7 +2184,9 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 }
 ```
 
-核对 `profile_report.conditions[].snapshot_index` 的文件帧序号、原始文件/帧、拼接帧、采样帧、步号、时间 ps 和种子。仅带嵌入元素顺序的完整 AIMD/MLMD 抽取帧（周期 ExtXYZ 或 XDATCAR）可导出，按原始映像和原子序从 nm 转为 Å，不含速度或能量、力标签。精简的 profile-0.json 仅保留统计，不可恢复坐标。已有完整 MCP 结构化回复或原 result 可不读轨迹再次导出。
+核对 `profile_report.conditions[].snapshot_index` 的文件帧序号、原始文件/帧、拼接帧、采样帧、步号、时间 ps 和种子。抽取全原子帧，保留原子序和周期胞，坐标与胞从 nm 转为 Å。这是分析使用的坐标，不是重建的完整分子或断点文件，不含速度、电荷、能量、力标签。已有完整 AIMD/MLMD 结构化回复或原 result，若包含带元素顺序的 `snapshots`（周期 ExtXYZ 或 XDATCAR），可不读轨迹再次导出。精简的 profile-0.json 仅保留统计，不可恢复坐标。
+
+经典轨迹用项目内原始文件重新请求 `extract` 和 `profile_report.export_snapshots=true`。XTC/TRR 可带同一分析的 `resume_state` 只按索引取出所选帧。XTC/TRR 及 DCD 不带完整元素，须在 `profile_report` 里附 `"snapshot_elements":[{"residue_name":"NA","atom_name":"NA","element":"Na"},{"residue_name":"HOH","atom_name":"O","element":"O"}]` 等完整映射。例子仅适用于上文仅存 Na 和水氧的示例，若有氢须分别补全实际标签。以解析后的残基名+原子名为键，每种恰好一次；只在同标签确实同元素时使用，不从力场名猜测。LAMMPS 用已核对的逐帧元素序，若另给映射则须一致。核对 `atom_order_file` 对应的 CSV、`topology_sha256` 及 ExtXYZ 逐原子 `topology_index`（零基）、`lammps_id`（如适用）。显式 `response_detail="compact"` 可只回传抽取数量及报告索引，不重复回传大坐标表。
 
 按实际项目根目录及 SHA-256 替换下例占位值。每个文件最多 32 MiB，1–4 个具名条件；不要同时传轨迹。只读时移除 execute 和 profile_report。写出时用未占用目录，检查 manifest.json 中的哈希和 units 对应的 density.csv、C/N PNG、可编辑 plot.json。
 

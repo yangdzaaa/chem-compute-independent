@@ -273,7 +273,13 @@ def tools() -> list[ToolSpec]:
                         "destination":{"type":"string","minLength":1},
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "export_snapshots":{"type":"boolean","default":False},
-                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density, MSD, hydrogen or bulk RDF CSV, PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. In detail=msd only tracer MSD plots, CSV and profiles are produced. Snapshots require full embedded AIMD extracts."},
+                        "snapshot_elements":{"type":"array","minItems":1,"items":object_schema({
+                            "residue_name":{"type":"string","minLength":1},
+                            "atom_name":{"type":"string","minLength":1},
+                            "element":{"type":"string","pattern":"^[A-Z][a-z]?$"},
+                        }, required=["residue_name","atom_name","element"]),
+                        "description":"Fresh classical extracts only. Map every distinct parsed residue and atom name pair to a physical element. Required for XTC/TRR and DCD. LAMMPS uses checked elements directly."},
+                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density, MSD, hydrogen or bulk RDF CSV, PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. In detail=msd only tracer MSD plots, CSV and profiles are produced. Snapshots require all atoms in explicit extracts. Classical snapshots use a fresh project topology only."},
                     "saved_profiles": {"type":"array","minItems":1,"maxItems":4,
                         "items":object_schema({
                             "label":{"type":"string","minLength":1,"maxLength":80},
@@ -438,7 +444,7 @@ def tools() -> list[ToolSpec]:
                         },
                         required=["offset", "limit"],
                     ),
-                    "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
+                    "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. Explicit compact omits extracted coordinates already exported to a report. For bridge replay request full."},
                     "molecule_blocks": {
                         "type":"array","minItems":1,
                         "description":"For detail=msd only. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one mass per local atom. Preserve the OpenMM handoff unchanged.",
@@ -1159,6 +1165,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("interface destination_already_exists") from exc
         comparison["msd_comparison"] = motion
         comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
+        if (report or {}).get("snapshot_elements") and (
+            not comparison["export_snapshots"] or saved or "aimd" in options
+        ):
+            raise ValueError("snapshot_elements requires fresh classical export_snapshots")
         if saved:
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
                 raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
@@ -1211,12 +1221,23 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("packed resume_state requires a streaming trajectory detail")
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
+    snapshot_identity = None
+    if report and comparison["export_snapshots"] and "aimd" not in options:
+        from chem_compute_md.trajectory_stream import _identity
+
+        snapshot_identity = _identity(options["topology"])
     result = analyze_segments(**options)
     if motion and not report and result.get("status", "ok") == "ok":
         from chem_compute_md.msd_comparison import compare_msd
 
         result["msd_comparison"] = compare_msd(result.get("replicas", [result]), **motion)
     if report and result.get("status", "ok") == "ok":
+        if snapshot_identity is not None:
+            from chem_compute_md.interface_report import snapshot_topology
+
+            comparison["snapshot_topology_data"] = snapshot_topology(
+                options["topology"], snapshot_identity, report.get("snapshot_elements")
+            )
         selection = {k:options[k] for k in (
             "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
@@ -1261,6 +1282,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     for run in result.get("replicas",[result]):
         if options.get("detail") == "rdf" and "rdf" in run:
             describe_groups(run["rdf"], options["rdf_sites"], response)
+        if response == "compact" and (report or {}).get("export_snapshots") and "profile_report" in result:
+            frames = run.pop("indexed_snapshots", None) or run.pop("snapshots", [])
+            run["snapshots_in_report"] = len(frames)
+            run.pop("snapshot_elements", None)
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
         ):

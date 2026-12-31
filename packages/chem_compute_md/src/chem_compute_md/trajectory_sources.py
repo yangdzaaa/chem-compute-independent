@@ -809,6 +809,8 @@ def native_frames(
                 displacement="explicit" if image_path else "minimum_image",
             )
         result["lammps_ids"] = identity
+        if result.get("snapshots"):
+            result["snapshot_elements"] = symbols
         result["lammps_type_evidence"] = type_evidence
         if crop:
             crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]

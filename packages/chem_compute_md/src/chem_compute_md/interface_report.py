@@ -36,22 +36,127 @@ def saved_results(saved: list[Record], resolve: Callable[[str], Path]) -> list[R
     return rows
 
 
-def _snapshots(raw: Record, condition: int) -> tuple[list[tuple[str, bytes]], list[Record]]:
+def snapshot_topology(path: str, identity: list[str | int], mapping: list[Record] | None) -> Record:
+    """Read only a fresh, project-resolved topology. Never follow paths in saved receipts."""
+    import mdtraj as md  # type: ignore[import-untyped]
+
+    from .trajectory_stream import _identity
+
+    if identity != _identity(path):
+        raise ValueError("snapshot topology changed during analysis")
+    top = md.load_topology(path)
+    with Path(path).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if identity != _identity(path):
+        raise ValueError("snapshot topology changed during analysis")
+    labels = [(a.residue.name, a.name) for a in top.atoms]
+    elements = None
+    if mapping is not None:
+        assignments = {(row["residue_name"], row["atom_name"]): row["element"] for row in mapping}
+        if len(mapping) != len(assignments) or set(assignments) != set(labels):
+            raise ValueError(
+                "snapshot_elements must cover each parsed residue_name and atom_name pair exactly once"
+            )
+        elements = [assignments[label] for label in labels]
+    return dict(path=path, sha256=digest, top=top, elements=elements)
+
+
+def _order_file(
+    topology: Record,
+    run: Record,
+    filename: str,
+) -> tuple[list[str], tuple[str, bytes], Record]:
+    from ase.data import atomic_numbers
+
+    top = topology["top"]
+    elements = topology["elements"]
+    ids = run.get("lammps_ids")
+    if ids is not None:
+        if len(ids) != top.n_atoms or (
+            elements is not None and elements != run["snapshot_elements"]
+        ):
+            raise ValueError("snapshot mapping conflicts with checked LAMMPS elements or IDs")
+        elements = run["snapshot_elements"]
+    if (
+        not elements
+        or len(elements) != top.n_atoms
+        or any(not atomic_numbers.get(name) for name in elements)
+    ):
+        raise ValueError(
+            "classical extracts require snapshot_elements with physical element symbols; force-field names are not elements"
+        )
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(
+        [
+            "topology_index",
+            "residue_index",
+            "residue_number",
+            "residue_name",
+            "atom_name",
+            "serial",
+            "lammps_id",
+            "element",
+        ]
+    )
+    for a in top.atoms:
+        writer.writerow(
+            [
+                a.index,
+                a.residue.index,
+                a.residue.resSeq,
+                a.residue.name,
+                a.name,
+                a.serial,
+                ids[a.index] if ids is not None else None,
+                elements[a.index],
+            ]
+        )
+    return (
+        elements,
+        (filename, stream.getvalue().encode()),
+        dict(
+            atom_order_file=filename,
+            topology_sha256=topology["sha256"],
+            element_source="checked_lammps_order" if ids is not None else "declared_label_mapping",
+            coordinate_scope="Analyzed coordinates, not molecule reconstruction or a restart. No velocities, charges, topology bonds or energies in extxyz.",
+        ),
+    )
+
+
+def _snapshots(
+    raw: Record, condition: int, topology: Record | None
+) -> tuple[list[tuple[str, bytes]], list[Record]]:
     from ase import Atoms
     from ase.io import write
 
     files = []
     index = []
     for replica, run in enumerate(raw.get("replicas", [raw])):
-        if run.get("source_format") not in ("extxyz", "vasp-xdatcar") or not run.get("snapshots"):
-            raise ValueError("snapshot export needs full AIMD/MLMD extracts with embedded symbols")
+        frames = run.get("indexed_snapshots") or run.get("snapshots")
+        if not frames:
+            raise ValueError("snapshot export needs full extracted frames in each run")
         stream = io.StringIO()
-        filename = f"snapshots-{condition}-{replica}.extxyz"
-        for local, frame in enumerate(run["snapshots"]):
-            names = frame["atom_names"]
-            digest = hashlib.sha256(" ".join(names).encode()).hexdigest()
+        stem = f"snapshots-{condition}-{replica}"
+        filename = stem + ".extxyz"
+        info_source: Record = {}
+        if topology is None:
+            if run.get("source_format") not in ("extxyz", "vasp-xdatcar"):
+                raise ValueError(
+                    "classical extracts require fresh trajectory input and checked topology"
+                )
+            names = frames[0]["atom_names"]
+        else:
+            names, order, info_source = _order_file(topology, run, stem + "-order.csv")
+            files.append(order)
+        digest = hashlib.sha256(" ".join(names).encode()).hexdigest()
+        for local, frame in enumerate(frames):
             if (
-                digest != run["ordered_symbols_sha256"]
+                (
+                    topology is None
+                    and (digest != run["ordered_symbols_sha256"] or names != frame["atom_names"])
+                )
+                or (topology is not None and frame["topology"] != topology["path"])
                 or frame["atom_indices"] != list(range(len(names)))
                 or frame["nm_to_angstrom"] != 10
                 or frame.get("seed") != run.get("seed")
@@ -71,9 +176,20 @@ def _snapshots(raw: Record, condition: int) -> tuple[list[tuple[str, bytes]], li
             if frame.get("seed") is not None:
                 info["seed"] = frame["seed"]
             atoms = Atoms(names, positions=xyz * 10, cell=cell * 10, pbc=True, info=info)
+            if topology is not None:
+                append_array: Callable[[str, np.typing.NDArray[np.int64]], None] = atoms.new_array
+                append_array("topology_index", np.arange(len(names), dtype=np.int64))
+                if "lammps_ids" in run:
+                    append_array("lammps_id", np.asarray(run["lammps_ids"], dtype=np.int64))
             write(stream, atoms, format="extxyz", write_results=False)
             index.append(
                 dict(
+                    **info_source,
+                    **(
+                        {"source_segment": frame["source_segment"]}
+                        if "source_segment" in frame
+                        else {}
+                    ),
                     file=filename,
                     file_frame=local,
                     ordered_symbols_sha256=digest,
@@ -310,6 +426,7 @@ def compare_profiles(
     *,
     selection: Record | None = None,
     export_snapshots: bool = False,
+    snapshot_topology_data: Record | None = None,
     msd_comparison: Record | None = None,
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
@@ -354,7 +471,7 @@ def compare_profiles(
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
             if export_snapshots:
-                snapshots, row["snapshot_index"] = _snapshots(result, i)
+                snapshots, row["snapshot_index"] = _snapshots(result, i, snapshot_topology_data)
                 files.extend(snapshots)
         except (KeyError, TypeError, IndexError, AttributeError) as exc:
             raise ValueError(f"invalid saved profile or snapshot: {exc}") from exc
