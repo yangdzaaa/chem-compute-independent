@@ -142,12 +142,14 @@ def recover_project_workflows(evidence_root=None):
 
 def workflow_control(arguments):
     from chem_compute_ops._file_lock import project_file_lock
+    from chem_compute_ops.project_authorization import project_authorization_scope
     from project_tasks import hydrate_task, task_directory
     from project_vasp import scoped_paths
 
-    task_path, project_root = task_directory({**arguments, "task_id": arguments["workflow_id"]})
-    directory = task_path / "workflow"
     action = arguments.get("action", "status")
+    with project_authorization_scope(arguments.get("project_root"), read_only=action == "status"):
+        task_path, project_root = task_directory({**arguments, "task_id": arguments["workflow_id"]})
+    directory = task_path / "workflow"
     start_on_create = arguments.get("start_on_create", False)
     if start_on_create and action != "create":
         raise ValueError("workflow_start_on_create_requires_create")

@@ -131,3 +131,53 @@ def test_copied_waiting_plan_is_a_receipt_not_local_execution(tmp_path, monkeypa
     same = resume({**params, "project_root": str(old), "execute": False})
     assert same["status"] == "waiting" and not same.get("historical_read_only")
     assert store.read(first["plan_id"]) == original
+
+
+def test_machine_status_queries_do_not_initialize_an_execution_store(tmp_path, monkeypatch):
+    server = load_chem_mcp_server()
+    project = tmp_path / "copy"
+    project.mkdir()
+    missing = tmp_path / "records"
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(missing))
+    tools = server.build_tools("compute")
+
+    def call(tool, args):
+        reply = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_" + tool, tools,
+            {"project_root": str(project), **args}, execution_mode="assist",
+        )
+        assert reply["call_status"] == "ok"
+        return reply["payload"]
+
+    queries = [
+        ("tasks", {}), ("tasks", {"view": "results"}), ("tasks", {"view": "full"}),
+        ("tasks", {"view": "history", "task_id": "sample"}),
+        ("workflow", {"workflow_id": "sample"}),
+    ]
+    for tool, args in queries:
+        result = call(tool, args)
+        assert result["status"] == "blocked" and result["blockers"] == ["evidence_root_missing"]
+        assert not missing.exists()
+
+    missing.mkdir()
+    for tool, args in queries[:3]:
+        result = call(tool, args)
+        assert result["status"] == "ok" and result["tasks"] == []
+    assert call(*queries[-1])["blockers"] == ["workflow_not_found"]
+
+    with monkeypatch.context() as denied:
+        path_type = type(missing)
+        stat = path_type.stat
+
+        def inaccessible(path, *args, **kwargs):
+            if path == missing:
+                raise PermissionError("access denied")
+            return stat(path, *args, **kwargs)
+
+        denied.setattr(path_type, "stat", inaccessible)
+        for tool, args in queries:
+            result = call(tool, args)
+            assert result["status"] == "blocked" and result["blockers"] == ["access denied"]
+    assert not list(missing.iterdir()) and not list(project.iterdir())

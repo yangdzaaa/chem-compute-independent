@@ -467,7 +467,10 @@ class _ProjectTaskActions:
                     row["missing_field_count"] = selection["missing_count"]
             return row
 
-        result = self._list_records(arguments, project_record)
+        with project_authorization_scope(
+            arguments.get("project_root"), read_only=read_view or view == "history",
+        ):
+            result = self._list_records(arguments, project_record)
         if not read_view or result.get("status") not in {"ok", "partial"}:
             return result
         if criteria:
