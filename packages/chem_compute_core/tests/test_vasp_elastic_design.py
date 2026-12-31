@@ -93,3 +93,85 @@ def test_paired_design_never_changes_a_lattice_convention_implicitly():
         ElasticStrainRequest.model_validate(args)
     args["strain_matrices"] = [np.eye(3).tolist()]
     assert ElasticStrainRequest.model_validate(args).deformation_convention == "lattice_left"
+
+
+def _write_static(directory, poscar, host):
+    """A small synthetic VASP XML fixture. Stress is compressive kbar."""
+    directory.mkdir()
+    for name in ("POSCAR", "CONTCAR"):
+        (directory / name).write_text(poscar)
+    (directory / "INCAR").write_text("NSW=0; IBRION=-1; ISIF=2; ENCUT=400\n")
+    (directory / "KPOINTS").write_text("fixture\n0\nGamma\n1 1 1\n0 0 0\n")
+    (directory / "POTCAR").write_text("fictional input fixture")
+    (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
+    cell = read(StringIO(poscar), format="vasp").cell.array
+    strain = np.linalg.solve(host, cell).T - np.eye(3)
+    # lambda=40, mu=30 and nonzero residual stress.
+    stress = np.eye(3) * (0.3 + 40 * np.trace(strain)) + 60 * strain
+
+    def rows(array):
+        return "".join("<v>" + " ".join(map(str, row)) + "</v>" for row in array)
+
+    def structure(name):
+        return (
+            f'<structure name="{name}"><crystal><varray name="basis">{rows(cell)}</varray>'
+            '</crystal><varray name="positions"><v>0 0 0</v></varray></structure>'
+        )
+
+    energy = (
+        '<energy><i name="e_0_energy">-3</i><i name="e_fr_energy">-3</i>'
+        '<i name="e_wo_entrp">-3</i></energy>'
+    )
+    (directory / "vasprun.xml").write_text(
+        '<modeling><generator><i name="version" type="string">6.test</i></generator>'
+        '<incar/><kpoints><generation param="Gamma"><v name="divisions" type="int">1 1 1</v>'
+        '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
+        '<varray name="weights"><v>1</v></varray></kpoints>'
+        '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
+        '<i name="NELM" type="int">60</i><i name="ISIF" type="int">2</i>'
+        '<i name="ENCUT">400</i></parameters>'
+        '<atominfo><array name="atoms"><set><rc><c>Cu</c><c>1</c></rc></set></array>'
+        '<array name="atomtypes"><set><rc><c>1</c><c>Cu</c><c>63</c><c>11</c>'
+        '<c>PAW_PBE Cu</c></rc></set></array></atominfo>'
+        f'{structure("initialpos")}<calculation><scstep>{energy}</scstep>{energy}{structure("")}'
+        '<varray name="forces"><v>0 0 0</v></varray>'
+        f'<varray name="stress">{rows(-10 * stress)}</varray></calculation>'
+        f'{structure("finalpos")}</modeling>'
+    )
+
+
+def test_elastic_series_preflight_and_static_readback(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    tool = "vasp_task_family_check"
+    request = _args()
+    args = {
+        "backend": "local", "workdir": str(tmp_path), "task_family": "elastic_eos",
+        "elastic_stress_series": {"modeling_request": request}, "reuse_observations": True,
+    }
+    plan = _call(tool, dict(args, mode="preflight"))
+    assert not (tmp_path / "host").exists()
+    assert len(plan["points"]) == 25
+    for point in plan["points"]:
+        bundle = point["input_bundle_arguments"]
+        assert bundle["incar_overrides"] == {"NSW": 0, "IBRION": -1, "ISIF": 2}
+        _write_static(tmp_path / point["key"], bundle["poscar_content"],
+                      request["source_structure"]["lattice_angstrom"])
+    result = _call(tool, args)
+    assert result["status"] == "ok", result["points"][0]
+    assert not result["can_promote_to_success"]
+    assert result["points"][0]["stress_gpa"][0][0] == pytest.approx(0.3)
+    assert result["analysis"]["bulk_modulus_gpa"] == pytest.approx(60)
+    assert len(result["fits_by_amplitude"]) == 2
+    for group in result["fits_by_amplitude"]:
+        assert group["analysis"]["shear_modulus_gpa"] == pytest.approx(30)
+    (tmp_path / "candidate-004" / "POTCAR").write_text("different fixture")
+    mixed = _call(tool, args)
+    assert mixed["blockers"] == ["elastic_stress_series_method_mismatch"]
+    assert "analysis" not in mixed and len(mixed["reused_points"]) == 24
+    wrong = tmp_path / "candidate-004" / "CONTCAR"
+    wrong.write_bytes((tmp_path / "candidate-005" / "CONTCAR").read_bytes())
+    stale = _call(tool, args)
+    assert stale["retry_points"] == ["candidate-004"]
+    assert stale["points"][5]["blocker"] == "specialized_output_cell_mismatch"
+    assert "analysis" not in stale

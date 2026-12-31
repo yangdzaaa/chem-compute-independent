@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
@@ -18,10 +17,8 @@ from chem_compute_vasp.modeling.phonon import (
 )
 from chem_compute_vasp.modeling.specialized import (
     SPECIALIZED_POLICY,
-    _static_xml_name,
     build_specialized_series,
-    read_specialized_observation,
-    replay_observation,
+    collect_static_responses,
     specialized_analysis_calls,
 )
 
@@ -63,34 +60,7 @@ def _inspect_single_force_series(root, spec, *, preflight, reuse, workers):
         ]}
     cache = _force_series_cache() if reuse else None
 
-    def evaluate(entry):
-        key = entry["key"]
-        entry["metadata"]["phonon_force_series"] = True
-        try:
-            directory = root / key
-            if directory.is_symlink() or not directory.is_dir():
-                raise ValueError("phonon_force_directory_missing_or_invalid")
-            xml = _static_xml_name(directory)
-            names = ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "CONTCAR", "OUTCAR", xml)
-            stamps = {}
-            devices = {}
-            for name in names:
-                path = directory / name
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("phonon_force_artifact_missing_or_invalid:" + name)
-                s = path.stat()
-                stamps[name] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-                devices[name] = s.st_dev
-            return key, *replay_observation(directory, [str(directory), entry, stamps, devices], cache, stamps,
-                                           lambda: read_specialized_observation(str(directory), entry))
-        except (OSError, ValueError, TypeError, KeyError, ParseError) as exc:
-            return key, {"blocker": str(exc) or type(exc).__name__}, False
-
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            observed = list(pool.map(evaluate, entries))
-    else:
-        observed = list(map(evaluate, entries))
+    observed = collect_static_responses(root, entries, "phonon_force", cache, workers)
     ready, retry, points = [], [], []
     method = None
     for key, row, hit in observed:

@@ -638,6 +638,15 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         **_surface_phase_schema(),
                         "description": "Compare declared fixed-charge CHE surface free energies with one reviewed reference and normalization. Return stable boundary segments and minima.",
                     },
+                    "elastic_stress_series": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Local elastic_eos: preview or replay host and candidate-NNN "
+                                       "static cells and fit clamped-ion stress changes in GPa.",
+                        "required": ["modeling_request"],
+                        "properties": {"modeling_request": {
+                            "type": "object", "description": "vasp_modeling_elastic_strains arguments."
+                        }},
+                    },
                     "phonon_force_series": {
                         "type": "object", "additionalProperties": False,
                         "description": "Replay generated local static VASP displacements and analyze collected forces with phonopy.",

@@ -702,12 +702,15 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
             "scope": scope}
 
 
-def replay_observation(directory, identity_parts, cache, stamps, compute):
+def replay_observation(
+    directory: Path, identity_parts: list[Any], cache: Any, stamps: dict[str, Any],
+    compute: Callable[[], dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
     import hashlib
     import json
     from tempfile import NamedTemporaryFile
 
-    def verify_files():
+    def verify_files() -> None:
         for name, stamp in stamps.items():
             stat = (directory / name).stat()
             if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != stamp:
@@ -1304,6 +1307,8 @@ def build_specialized_series(kind: str, request: dict[str, Any], parameters: dic
             not np.allclose(cell, np.eye(3) * cell[0, 0], atol=1e-8, rtol=0) or cell[0, 0] <= 0
         ):
             raise ValueError("elastic_series_v1_requires_axis_aligned_cubic_source_cell")
+        if len(model.strain_matrices) > 31:
+            raise ValueError("specialized_series_v1_maximum_32_calculations")
         if len(model.strain_matrices) < 6:
             raise ValueError("elastic_series_requires_six_independent_strain_directions")
         strains = []
@@ -1488,7 +1493,45 @@ def _scan_setting(tag: str, value: Any) -> Any:
     return value
 
 
-def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read=None) -> dict[str, Any]:
+def collect_static_responses(
+    root: Path, entries: list[dict[str, Any]], label: str, cache: Any, workers: int,
+) -> list[tuple[str, dict[str, Any], bool]]:
+    """Replay only planned directories, retaining ordered failures for incomplete series."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def evaluate(entry: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
+        key = entry["key"]
+        entry["metadata"][label + "_series"] = True
+        try:
+            directory = root / key
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError(label + "_directory_missing_or_invalid")
+            xml = _static_xml_name(directory)
+            names = ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "CONTCAR", "OUTCAR", xml)
+            stamps = {}
+            devices = {}
+            for name in names:
+                path = directory / name
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(label + "_artifact_missing_or_invalid:" + name)
+                s = path.stat()
+                stamps[name] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                devices[name] = s.st_dev
+            row, hit = replay_observation(directory, [str(directory), entry, stamps, devices], cache, stamps,
+                                           lambda: read_specialized_observation(str(directory), entry))
+            return key, row, hit
+        except (OSError, ValueError, TypeError, KeyError, ElementTree.ParseError) as exc:
+            return key, {"blocker": str(exc) or type(exc).__name__}, False
+
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            observed = list(pool.map(evaluate, entries))
+    else:
+        observed = list(map(evaluate, entries))
+    return observed
+
+
+def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read: Any = None) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
     VASP XML forces are eV/Angstrom; XML stress is compressive kbar. The existing
@@ -1530,14 +1573,15 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
     metadata = entry["metadata"]
-    phonon_force_series = metadata.get("phonon_force_series", False)
+    elastic_series = metadata.get("elastic_stress_series", False)
+    static_response = metadata.get("phonon_force_series", False) or elastic_series
     axis = metadata.get("axis")
     value = metadata.get("value")
     cutoff = value["encut"] if axis == "encut_kpoints" else value if axis == "encut" else None
     # In VASP 6 the effective plane-wave cutoff can be named ENMAX in
     # <parameters>. The <incar> echo alone cannot verify an executed scan.
     executed = dict(run.parameters)
-    if "axis" in metadata or phonon_force_series:
+    if "axis" in metadata or static_response:
         effective = executed.get("ENCUT", executed.get("ENMAX"))
         if effective is not None or cutoff is not None:
             if not _positive(effective) or any(
@@ -1546,7 +1590,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             ):
                 raise ValueError("convergence_actual_encut_mismatch")
             executed["ENCUT"] = effective
-    if ("axis" in metadata or phonon_force_series) and not getattr(run, "kpoints", None):
+    if ("axis" in metadata or static_response) and not getattr(run, "kpoints", None):
         raise ValueError("convergence_actual_mesh_missing")
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
     if axis == "encut_kpoints":
@@ -1554,10 +1598,14 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
     fixed = {}
-    if "axis" in metadata or phonon_force_series:
+    if "axis" in metadata or static_response:
         written = Incar.from_file(root / "INCAR")
         tags: tuple[str, ...] = _METHOD_TAGS
-        if axis in ("encut", "kpoints", "encut_kpoints") and "reference_coefficient" not in metadata:
+        if elastic_series:
+            if executed.get("ISIF", run.incar.get("ISIF", 2)) in (0, 1):
+                raise ValueError("elastic_requires_full_stress_tensor")
+            tags = (*tags, "ISIF", "PSTRESS")
+        if elastic_series or (axis in ("encut", "kpoints", "encut_kpoints") and "reference_coefficient" not in metadata):
             tags = (*tags, "ISYM", "NELECT", "MAGMOM")
         for tag in ("NSW", "IBRION", *tags):
             actual = _scan_setting(tag, executed.get(tag, run.incar.get(tag)))
@@ -1621,7 +1669,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         if maximum >= metadata["force_threshold"]:
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
-    if "axis" in metadata or phonon_force_series:
+    if "axis" in metadata or static_response:
         evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:
@@ -1636,12 +1684,12 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             evidence["reciprocal_mesh_spacing_inv_angstrom"] = (np.linalg.norm(reciprocal, axis=1) / mesh).tolist()
             if axis not in {"kpoints", "encut_kpoints"} or "reference_coefficient" in metadata:
                 fixed["mesh"] = list(run.kpoints.kpts[0])
-        if (axis == "volume" or phonon_force_series) and (
+        if (axis == "volume" or static_response) and (
             not _positive(fixed["ENCUT"]) or not fixed["potcar"] or not fixed.get("mesh")
         ):
-            raise ValueError(("phonon" if phonon_force_series else "eos")
+            raise ValueError(("elastic" if elastic_series else "phonon" if static_response else "eos")
                              + "_requires_effective_cutoff_potential_and_k_mesh_evidence")
-        if phonon_force_series:
+        if static_response:
             import hashlib
 
             with (root / "POTCAR").open("rb") as stream:
@@ -1704,3 +1752,84 @@ def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: d
         "reference_state_refs": refs, "charge_state": 0,
         "correction_terms_ev": [], "correction_evidence_refs": [],
     }) for item in candidates]
+
+
+def inspect_elastic_series(
+    root: Path, request: dict[str, Any], *, preflight: bool, cache: Any, workers: int,
+) -> dict[str, Any]:
+    """Replay the host and prescribed cells; fit clamped-ion stress changes only."""
+    from chem_compute_vasp.modeling.elastic import (
+        ElasticAnalysisRequest,
+        analyze_elastic_stress_strain,
+    )
+
+    parameters = {"policy": SPECIALIZED_POLICY}
+    entries = build_specialized_series("elastic", request, parameters)
+    points: list[dict[str, Any]] = []
+    report: dict[str, Any] = {
+        "task_family": "elastic_eos", "workdir": str(root), "status": "ok", "blockers": [],
+        "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
+        "response": "static_clamped_ion", "stress_convention": "tensile_positive_GPa",
+        "points": points, "mode": "preflight" if preflight else "acceptance",
+    }
+    for entry in entries:
+        point: dict[str, Any] = {
+            "key": entry["key"], "structure_sha256": entry["structure"]["content_sha256"],
+        }
+        if candidate := entry["metadata"].get("candidate"):
+            point["candidate_id"] = candidate["candidate_id"]
+            point["strain_tensor"] = (
+                np.asarray(candidate["metadata"]["strain_matrix"]) - np.eye(3)
+            ).tolist()
+        if preflight:
+            point["input_bundle_arguments"] = {
+                "poscar_content": entry["poscar"], "incar_overrides": {"NSW": 0, "IBRION": -1, "ISIF": 2},
+            }
+        points.append(point)
+    if preflight:
+        return report
+
+    observed = collect_static_responses(root, entries, "elastic_stress", cache, workers)
+    ready, retry = [], []
+    settings = {}
+    for point, (key, row, hit) in zip(points, observed, strict=True):
+        if "blocker" in row:
+            retry.append(key)
+            point.update(status="needs_attention", blocker=row["blocker"])
+            continue
+        ready.append(row)
+        settings[key] = row["fixed_settings"]
+        point.update(
+            status="collected", reused=hit, stress_gpa=row["stress"],
+            stress_conversion=row["stress_conversion"], final_step_index=row["final_step_index"],
+            outcar_sha256=row["outcar_sha256"], xml_sha256=row["xml_sha256"],
+        )
+    report.update(ready_points=list(settings), retry_points=retry,
+                  reused_points=[item["key"] for item in points if item.get("reused")])
+    if retry:
+        report["blockers"].append("elastic_stress_series_incomplete")
+    if settings and any(item != next(iter(settings.values())) for item in settings.values()):
+        report["blockers"].append("elastic_stress_series_method_mismatch")
+    if report["blockers"]:
+        return dict(report, status="needs_attention", fixed_settings_by_point=settings)
+
+    [(_, args)] = specialized_analysis_calls("elastic", request, parameters, ready)
+    for point, delta in zip(points[1:], args["stress_tensors"], strict=True):
+        point["stress_change_gpa"] = delta
+
+    def fit(payload: dict[str, Any]) -> dict[str, Any]:
+        result = analyze_elastic_stress_strain(ElasticAnalysisRequest.model_validate(payload))
+        return result.model_dump(mode="json")
+
+    report.update(fixed_settings=settings["host"], analysis=fit(args))
+    design = request["strain_matrices"]
+    if isinstance(design, dict) and len(design["paired_cartesian_amplitudes"]) > 1:
+        report["fits_by_amplitude"] = []
+        for index, amplitude in enumerate(design["paired_cartesian_amplitudes"]):
+            group = slice(index * 12, (index + 1) * 12)
+            subset = {name: args[name][group] for name in ("strain_matrices", "stress_tensors")}
+            report["fits_by_amplitude"].append({
+                "engineering_amplitude": amplitude, "keys": list(settings)[1:][group],
+                "analysis": fit({**args, **subset}),
+            })
+    return report

@@ -183,6 +183,20 @@ in candidate order with matching tensile-positive stress changes in GPa,
 not the full gradients. Compare the response at each amplitude before reporting
 a linear fit. See [elastic conventions](scientific-operations.md#elastic-matrix-conventions).
 
+To use a local collection without copying stresses, pass the same arguments under
+`elastic_stress_series.modeling_request` to `vasp_task_family_check` with
+`task_family="elastic_eos"`, `backend="local"` and a `workdir`. Set
+`mode="preflight"` first. Each point returns a POSCAR and static INCAR
+overrides for input review; this does not write inputs or submit jobs.
+Keep the host in `host/` and each deformation under its exact `candidate-NNN/`
+key. In `mode="acceptance"` each needs POSCAR, INCAR, KPOINTS, local POTCAR,
+CONTCAR, OUTCAR and vasprun.xml (or .gz). The fit uses final XML compressive
+kbar × −0.1 and subtracts the host stress. Review `retry_points` and
+`fixed_settings_by_point` if incomplete or inconsistent. After repairs,
+`reuse_observations=true` can reuse unchanged points with an evidence root.
+Two amplitudes return separate fits as well as the joint fit. No fit by itself
+confirms linearity, a stress-free host, convergence or stability.
+
 For a convergence series, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
 
 For a cutoff scan, give `values` in eV and tolerance in eV per atom. VASP can report the executed cutoff as `ENMAX` within the XML parameters. Compare `executed_scan_settings.ENCUT` to the requested point and collected INCAR. This is separate from an individual potential's recommended cutoff. Recover mismatched INCAR and XML before reusing a point. A single point cannot establish a plateau.

@@ -456,7 +456,7 @@ def _static_comparison(rows, axes=None):
                     **soc_energy_resolution(energies, resolutions)} if axes else {}))
 
 
-def _family_cache(request):
+def _family_cache(request: JsonDict, *sources: Path) -> tuple[Path, str] | None:
     import hashlib
     import os
     from importlib.metadata import version
@@ -482,7 +482,7 @@ def _family_cache(request):
         if folder.is_symlink():
             return None
         digest = hashlib.sha256()
-        for source in (Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
+        for source in (*sources, Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
                        Path(magnetic_observation.__file__), Path(terminal_energy.__file__), Path(aimd_trajectory.__file__),
                        *(Path(__file__).with_name(name) for name in (
                            "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
@@ -519,6 +519,21 @@ def _family_replay(request, directory, cache):
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
+
+    if "elastic_stress_series" in arguments:
+        from chem_compute_vasp.modeling import specialized
+
+        mode = arguments.get("mode", "acceptance")
+        if (arguments["task_family"] != "elastic_eos" or is_remote_backend(arguments.get("backend"))
+                or mode not in {"preflight", "prepare", "acceptance"}
+                or arguments.keys() - {"backend", "workdir", "task_family", "mode", "elastic_stress_series",
+                                       "workers", "reuse_observations"}):
+            raise ValueError("elastic_stress_series_requires_separate_local_elastic_eos_workdir")
+        return specialized.inspect_elastic_series(
+            Path(arguments["workdir"]).resolve(), arguments["elastic_stress_series"]["modeling_request"],
+            preflight=mode != "acceptance", cache=_family_cache(arguments, Path(specialized.__file__)),
+            workers=arguments.get("workers", 1),
+        )
 
     if "surface_phase_diagram" in arguments:
         from chem_compute_vasp.surface_phase import review_surface_phase_diagram
