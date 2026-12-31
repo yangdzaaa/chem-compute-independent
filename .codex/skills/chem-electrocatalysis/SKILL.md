@@ -278,24 +278,34 @@ H₂ 的热力学差，不是平衡吸附等温线。
 `metric_shift_ev` 才是所选纵轴位移。不得重复加入已含分压的 μ，非理想
 气体与溶液不适用；未给出标准压力时不从标签推断。
 
-### 用已存覆盖度图更换气体分压或电位并导出 CSV
+### 用已存覆盖度图比较气体分压影响并导出 CSV
 
 已有本项目的覆盖度散点图 `coverage.plot.json` 时，无须重传能量表和计算目录。
 通过 `chem_compute_call_tool` 指定源图和**新**输出路径。只复算已保存账本
 对应的构型，保留温度、参考、位点规则及选定的相邻构型。不是重新运行 DFT。
 
-**Recorded:** 源图须已绑定理想气体参考和标准压；替换项目及两个项目相对路径。
+**Recorded:** 仅限已存的中性吸附覆盖度图，须已绑定理想气体参照和标准压。替换项目、源图、新表路径和分压（bar），保留原图的平均或增量口径。用 source_revision 回查源图。
 
 ```json mcp=visualization_scientific_plot case=coverage-replot-pressure
 {"server":"visualization","tool":"visualization_scientific_plot","arguments":{
  "operation":"save","project_root":"/path/to/project","path":"pressure.csv","format":"csv",
- "task":{"source_plot":"coverage.plot.json","partial_pressures_bar":[0.2,2,20],"plot":"average_g_ev"}
+ "task":{"source_plot":"coverage.plot.json","partial_pressures_bar":[0.2,2,20]}
 }}
 ```
 
-若保存的是 CHE 条件图，不传 `partial_pressures_bar`，改为
-`"conditions":[{"potential_v":0,"scale":"RHE","ph":0},{"potential_v":0.15,"scale":"RHE","ph":0}]`。
-可省略 `plot` 保留原指标。将 `path` 换成新的 `pressure.plot.json`、去掉
+### 已有吸附能图，换个电位比较覆盖度自由能
+
+**Recorded:** 仅限带 CHE 账本的已存覆盖度图。替换项目、源图、新表路径、实际电位标尺与 pH；沿用原指标。不适用于气体分压图或反应阶梯图。用 source_revision 回查源图。
+
+```json mcp=visualization_scientific_plot case=coverage-replot-potential
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{
+ "operation":"save","project_root":"/path/to/project","path":"potential.csv","format":"csv",
+ "task":{"source_plot":"coverage.plot.json","conditions":[
+    {"potential_v":0,"scale":"RHE","ph":0},{"potential_v":0.15,"scale":"RHE","ph":0}]}
+}}
+```
+
+两例均省略 `plot` 以保留原指标。将 `path` 换成新的 `updated.plot.json`、去掉
 `format` 即生成可编辑图，之后可按原方法 `export`。核对返回的
 `source_revision`、`source_figure_identity` 和 `derived_from:stored_coverage_ledger`。
 源图若只有曲线、缺少账本或点值与账本不符，不能作为计算证据。
@@ -319,6 +329,8 @@ H₂ 的热力学差，不是平衡吸附等温线。
 若提供 `method_version`、`energy_reference`，各态需使用一致的非空字符串。共用位点池的 `support_id`、`system_ref` 也要一致。出现 `reaction_reference_mismatch` 时从同一方法和体系取得可比数据。缺少标识不能证明体系相同。
 
 下面是两电子还原的合成对照。以 Pt 代表同一裸位点，O₂、OOH*、H₂O₂ 均计入该位点，4.92 和 3.52 eV 为本例给定的端点。缺少 O* 与水的组合态，解离分支应保持未决。
+
+**Fixture:** 合成反应路径示例，不是项目实测数据。已有带账本的覆盖度图只需更换条件时，改查 coverage-replot-potential。
 
 ```json mcp=chem_compute_project_free_energy case=peroxide-paths
 {

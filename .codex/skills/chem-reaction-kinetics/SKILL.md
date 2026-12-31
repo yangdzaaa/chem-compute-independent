@@ -1105,10 +1105,7 @@ identifiers and substitute that token for `since_token` below.
 
 ### 多个催化剂在同一批条件下比较产物选择性
 
-**Recorded:** Compare independent recorded tasks in a single read.
-Here alpha has two pages while beta and gamma each have one.
-Use the first task and its own `page_ids`, then map every **other** task
-to its own continuation IDs. Never put different catalysts in one page list.
+**Recorded:** 替换同一快照的标识、产物和电位标尺。主任务只带自己的续页；其它催化剂在 candidate_pages 各列自己的续页。用 columns 解码各任务的 rows，同时核对 context、condition 和 source_sha256。
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-candidate-pages
 {"task":{"task_family":"bridge_batch","project_id":"kinetics","batch_ref":"candidates",
