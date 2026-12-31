@@ -221,6 +221,43 @@ def test_profile_separates_peak_energy_from_force_and_ionic_stop(band, monkeypat
     with start_mcp_server("compute") as proc:
         initialize_mcp(proc)
         data = call_mcp_tool(proc, "chem_compute_call_tool", request, 2)["result"]
+        assert data["collection_issues_by_image"] == {}
+        profile = data["internal_energy_profile"]
+        assert profile["relative_energy_ev_by_image"] == {"01": 0.0, "02": 0.5}
+        assert profile["zero_energy_ev"] == -2
+        assert not profile["transition_state_verified"] and not profile["electronic_markers_complete"]
+        assert data["image_review"]["electronic_unconfirmed_images"] == ["01"]
+        assert data["image_review"]["closed_without_ionic_stop"] == ["02"]
+        # An explicit SCF failure is not overruled by a small force or ionic stop.
+        failed = " aborting loop because EDIFF was not reached\n"
+        second.write_text(other.replace(scf, failed + stop))
+        bad = call_mcp_tool(proc, "chem_compute_call_tool", request, 10)["result"]
+        assert bad["status"] == "partial" and bad["image_review"]["electronic_failure_images"] == ["02"]
+        assert bad["images"][1]["energy_ev"] == -1.5
+        assert bad["images"][1]["optimizer_max_ev_per_ang"] == 0.01
+        assert not bad["internal_energy_profile"]["highest_internal_images"]
+        assert not bad["internal_energy_profile"]["relative_energy_ev_by_image"]
+        assert bad["internal_energy_profile"]["max_energy_ev"] is None
+        second.write_text(other)
+        for msg, missing in enumerate(("00/POSCAR", "02/OUTCAR", "02/OSZICAR", "02"), 11):
+            original = band / missing
+            held = band / "held"
+            original.rename(held)
+            partial = call_mcp_tool(proc, "chem_compute_call_tool", request, msg)["result"]
+            held.rename(original)
+            assert partial["status"] == "partial"
+            issue = partial["collection_issues_by_image"][missing[:2]]
+            if missing == "02":
+                assert issue["error"] == "neb_image_directory_missing:02"
+            else:
+                assert issue["failed_file"] == missing and issue["file_issue"] == "missing"
+                assert issue["missing_files"] == [missing]
+            assert partial["images"][0]["energy_ev"] == -2
+            if missing.startswith("02"):
+                assert not partial["internal_energy_profile"]["highest_internal_images"]
+                assert partial["force_ratio"] is None
+            else:
+                assert partial["internal_energy_profile"]["highest_internal_images"] == ["02"]
     assert data["status"] == "ok", data.get("blockers")
     assert data["peak_images"] == ["01"]
     assert data["peak_images_metric"] == "optimizer_max_ev_per_ang"
@@ -239,3 +276,44 @@ def test_profile_separates_peak_energy_from_force_and_ionic_stop(band, monkeypat
     broken = diagnose_band(read_band(band))
     assert not broken["internal_energy_profile"]["highest_internal_images"]
     assert broken["ionic_stop_review"]["optimizer_below_force_threshold"] is None
+
+
+
+def test_local_collection_does_not_relax_restart_or_mixed_directory_checks(band):
+    for leaf in ("OUTCAR", "OSZICAR"):
+        (band / "02" / leaf).unlink()
+    result = diagnose_band(read_band(band, allow_missing_images=True))
+    assert result["collection_issues_by_image"]["02"]["missing_files"] == ["02/OSZICAR", "02/OUTCAR"]
+    (band / "02").rename(band / "held")
+    for kwargs in ({}, {"restart": True, "allow_missing_images": True}):
+        with pytest.raises(ValueError, match="neb_image_sequence_invalid"):
+            read_band(band, **kwargs)
+    (band / "held").rename(band / "04")
+    with pytest.raises(ValueError, match="neb_image_sequence_invalid"):
+        read_band(band, allow_missing_images=True)
+
+
+
+def test_review_electronic_markers_are_scoped_to_last_matched_iteration(band):
+    _setup(band)
+    (band / "INCAR").write_text("IMAGES=2; EDIFFG=-3D-1\n")
+    old_failure = " aborting loop because NELM reached\n"
+    success = " aborting loop because EDIFF is reached\n"
+    for image in ("01", "02"):
+        log = band / image / "OUTCAR"
+        text = log.read_text().replace(" Iteration 1( 1)\n", " Iteration 1( 1)\n" + old_failure)
+        text = text.replace(" Iteration 2( 1)\n", " Iteration 2( 1)\n" + old_failure + " Iteration 2( 2)\n" + success)
+        log.write_text(text)
+    result = diagnose_band(read_band(band))
+    assert result["status"] == "ok"
+    assert result["internal_energy_profile"]["electronic_markers_complete"]
+    assert result["internal_energy_profile"]["highest_internal_images"] == ["01", "02"]
+    assert result["image_review"]["at_or_above_force_target"] == ["01", "02"]
+    assert result["threshold_ev_per_ang"] == 0.3
+    log.write_text(text.replace(END, " Iteration 3( 1)\n" + old_failure))
+    pending = diagnose_band(read_band(band))
+    assert pending["image_review"]["newer_cycle_images"] == ["02"]
+    assert not pending["image_review"]["electronic_failure_images"]
+    assert pending["internal_energy_profile"]["ionic_step"] == 2
+    (band / "INCAR").write_text("IMAGES=2; EDIFFG=0.005\n")
+    assert diagnose_band(read_band(band))["image_review"]["at_or_above_force_target"] is None

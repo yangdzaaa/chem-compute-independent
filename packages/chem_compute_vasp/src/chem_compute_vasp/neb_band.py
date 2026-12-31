@@ -7,6 +7,7 @@ from itertools import pairwise
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
 from chem_compute_vasp.neb_band_reader import tangent_projection
+from chem_compute_vasp.text_output import ElectronicCycleTracker
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
@@ -254,6 +255,10 @@ def _site_moments(rows, images, tags, selected, limit):
 def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     tags = incar_values(snapshot["incar"])
     rows = []
+    collection_issues = {
+        key: {field: value[field] for field in ("error", "failed_file", "file_issue", "missing_files") if field in value}
+        for key, value in sorted(snapshot["images"].items()) if value.get("error")
+    }
     for image_id, image in sorted(snapshot["images"].items())[1:-1]:
         # A failed frame check suppresses its summary in this result only.
         history = [dict(entry) for entry in image.get("history", [])]
@@ -264,6 +269,13 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
         row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable",
                    outcar_run=image.get("outcar_run", "unverified"),
                    terminal_ionic_accuracy_reported=image.get("terminal_ionic_accuracy_reported"))
+        markers = image.get("electronic_markers", [])
+        row["electronic_stop"] = (
+            "failure_reported" if any(ElectronicCycleTracker.failure_marker(line) for line in markers)
+            else "ediff_reported" if any("EDIFF is reached" in line for line in markers)
+            else "unconfirmed"
+        )
+        row["newer_cycle_seen"] = image.get("newer_cycle_seen")
         rows.append(row)
         if history:
             row.update(history[-1])
@@ -288,10 +300,17 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     peak = max(r["optimizer_max_ev_per_ang"] for r in rows) if complete else None
     # The existing peak_images denotes the optimizer-force maximum, not
     # the highest-energy image. Neither establishes a barrier or a saddle.
-    energy_peak = max(r["energy_ev"] for r in rows) if complete else None
+    failures = [r["image_id"] for r in rows if r["electronic_stop"] == "failure_reported"]
+    unconfirmed = [r["image_id"] for r in rows if r["electronic_stop"] == "unconfirmed"]
+    compare_energy = complete and not failures
+    energy_peak = max(r["energy_ev"] for r in rows) if compare_energy else None
+    energy_zero = min(r["energy_ev"] for r in rows) if compare_energy else None
+    relative = {r["image_id"]: r["energy_ev"] - energy_zero for r in rows if compare_energy}
+    if any(not math.isfinite(v) for v in relative.values()):
+        raise ValueError("nonfinite_neb_relative_energy")
     unresolved = [r["image_id"] for r in rows if r["terminal_ionic_accuracy_reported"] is not True]
     magnets = [r.get("magnetization_mu_b") for r in rows]
-    threshold = float(tags.get("EDIFFG", "0"))
+    threshold = float(tags.get("EDIFFG", "0").upper().replace("D", "E"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
     aligned = _aligned_history(rows)
     timed = [h for h in aligned if "step_max_seconds" in h]
@@ -304,7 +323,21 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                   matched_steps=len(timed), last_step=timed[-1]["step"] if timed else None,
                   slowest_counts=counts, mean_step_max_seconds=(
                       sum(h["step_max_seconds"] for h in timed)/len(timed) if matched else None))
-    return dict(status="ok" if complete else "partial", images=rows, band_history=aligned, timing=timing,
+    return dict(status="ok" if compare_energy and not collection_issues else "partial",
+                image_review={
+                    "electronic_failure_images": failures,
+                    "electronic_unconfirmed_images": unconfirmed,
+                    "newer_cycle_images": [r["image_id"] for r in rows if r["newer_cycle_seen"]],
+                    "closed_without_ionic_stop": [
+                        r["image_id"] for r in rows if r["terminal_ionic_accuracy_reported"] is False
+                    ],
+                    "at_or_above_force_target": [
+                        r["image_id"] for r in rows
+                        if "optimizer_max_ev_per_ang" in r and r["optimizer_max_ev_per_ang"] >= threshold
+                    ] if threshold is not None else None,
+                },
+                collection_issues_by_image=collection_issues,
+                images=rows, band_history=aligned, timing=timing,
                 unverified_atom_projections={r["image_id"]: r["projection_status"] for r in rows
                                              if r["projection_status"] != "verified_against_optimizer_max"},
                 local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms),
@@ -316,8 +349,13 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                 internal_energy_profile={
                     "source": "OSZICAR_F_checked_against_OUTCAR_TOTEN",
                     "ionic_step": rows[0]["step"] if complete else None,
-                    "highest_internal_images": [r["image_id"] for r in rows if complete and r["energy_ev"] == energy_peak],
+                    "highest_internal_images": [r["image_id"] for r in rows if compare_energy and r["energy_ev"] == energy_peak],
                     "max_energy_ev": energy_peak,
+                    "relative_energy_ev_by_image": relative,
+                    "zero_reference": "minimum_internal_OSZICAR_F",
+                    "zero_energy_ev": energy_zero,
+                    "electronic_markers_complete": complete and not failures and not unconfirmed,
+                    "transition_state_verified": False,
                     "barrier_verified": False,
                 },
                 ionic_stop_review={

@@ -530,6 +530,12 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3,"moment_atoms_1based":[1]}}
 ```
 
+本地 `source_dir` 缺图像目录时先查 `collection_issues_by_image`，按原编号补齐。文件读取失败时检查 `failed_file`、`file_issue` 和 `missing_files`（相对路径）。缺端点 POSCAR 会使回执为 `partial`，不丢弃独立可读的内部像记录；端点不要求 OUTCAR 或 OSZICAR。多余数字目录、远端身份核对和续算检查不放宽。
+
+先看 `image_review`。对最近对齐的单像力表，`electronic_failure_images` 表示末轮电子迭代明确失败，`electronic_unconfirmed_images` 表示无确认记录。前者保留原始能量和力但不排能量峰；后者仍可看采样趋势。检查已结束但无离子停止标志的 `closed_without_ionic_stop`，以及各像最近可读步中力未低于负 EDIFFG 目标的 `at_or_above_force_target`（无力目标时为空值）。`newer_cycle_images` 说明力表后还有更新的迭代迹象，不代表仍在运行。
+
+`internal_energy_profile.relative_energy_ev_by_image` 单位 eV，只比较齐全且同一步的内部像，以其中最低的 OSZICAR F 为零，不是相对于初态的势垒。即使 `electronic_markers_complete` 为真也要另查离子停止和路径资格；最高像不是已确认的过渡态。
+
 在 `vasp_neb_band_diagnostics` 中，`peak_images` 是优化器力最大的像。查同一步内部能量最高像用 `internal_energy_profile.highest_internal_images`（OSZICAR F，和 OUTCAR TOTEN 核对，单位 eV）。并列时保留全部，不含两端，不能据此给出势垒。核查 `ionic_stop_review` 的力阈值和逐像末步离子停止标志。即使电子 EDIFF 已满足、各像正常结束、优化器力低于目标，仍可能缺离子收敛证据。对未确认的像重新核对完整日志，之后单独走路径资格检查。
 
 出现 `latest_complete_neb_frame_unverified` 时逐图像复查同一步的 TOTEN 与 F、零展宽能与 E0，并核对实际打印的优化器力。能量冲突时不可用该力证明路径收敛。`unverified_atom_projections` 按图像列出无法给出原子排名的原因。`optimizer_mismatch` 表示重建力与打印值不符，仍可查看同步的优化器力。能垒复核要求中间图像的正整数步号一致，独立端点可以来自不同步号。缺图、缺投影力或路径未收敛时保留诊断，不能用最高图像替代合格鞍点。

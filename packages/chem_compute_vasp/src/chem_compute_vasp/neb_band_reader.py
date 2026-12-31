@@ -136,6 +136,7 @@ def _frames(
     timings: "dict[str, str] | None" = None,
     *,
     current_run: "str | None" = None,
+    electronic_markers: "list[str] | None" = None,
 ) -> "Iterator[str]":
     """Keep positions and tangents together, before the next SCF iteration."""
     text = current_neb_run(text) if current_run is None else current_run
@@ -191,6 +192,15 @@ def _frames(
             if len(lines) == 1 and len(lines[0]) <= 256:
                 timings[str(step)] = lines[0]
         if step == latest:
+            if electronic_markers is not None:
+                # Keep only marker lines in the last electronic iteration of
+                # this matched ionic step, never earlier cycles or a new DAV.
+                for line in text[iteration:stop].splitlines():
+                    if "EDIFF" in line or "NELM" in line or "self-consistency" in line:
+                        if len(line) > 512 or len(electronic_markers) >= 16:
+                            electronic_markers.clear()
+                            raise ValueError("neb_electronic_marker_window_invalid")
+                        electronic_markers.append(line)
             yield block[:end]
 
 
@@ -310,13 +320,16 @@ def _restart_positions(text, latest):
     raise ValueError("neb_restart_force_frame_missing")
 
 
-def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, staging=False):
+def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, staging=False, allow_missing_images=False):
     root = os.path.abspath(root)
     if os.path.realpath(root) != root:
         raise ValueError("neb_source_symlink")
     stamps = {}
+    current_file = ""
 
     def read(name, limit=1024*1024, tail=False):
+        nonlocal current_file
+        current_file = name
         path = os.path.join(root, name)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -340,13 +353,22 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
     if count is None:
         raise ValueError("neb_images_invalid")
     ids = [f"{i:02d}" for i in range(count+2)]
-    if sorted(name for name in os.listdir(root) if name.isdigit()) != ids:
+    found = {name for name in os.listdir(root) if name.isdigit()}
+    expected = set(ids)
+    # Only a local, read-only collection may retain placeholders. A stray
+    # image makes the intended sequence ambiguous, even in that mode.
+    if found != expected and not (
+        allow_missing_images and not restart and not staging and found < expected
+    ):
         raise ValueError("neb_image_sequence_invalid")
     result = {"incar": incar, "images": {}}
     if inherit_settings:
         result["kpoints"] = read("KPOINTS", 65536)
     for image in ids:
         folder = os.path.join(root, image)
+        if image not in found:
+            result["images"][image] = {"error": "neb_image_directory_missing:"+image}
+            continue
         if os.path.islink(folder) or not os.path.isdir(folder):
             raise ValueError("neb_image_directory_invalid:"+image)
         row = result["images"][image] = {}
@@ -383,26 +405,44 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
                     continue
                 row["moments"] = {}
                 row["timings"] = {}
-                frames = list(_frames(out, history, row["moments"], row["timings"], current_run=run))
+                row["electronic_markers"] = []
+                frames = list(_frames(out, history, row["moments"], row["timings"], current_run=run,
+                                      electronic_markers=row["electronic_markers"]))
                 if len(frames) == 1 and len(frames[0]) <= 2*1024*1024:
                     row["frame"] = frames[0]
-                    if not pending and row["outcar_run"] == "closed":
-                        # This tail may include a newer electronic cycle than
-                        # the last aligned force table. Never reuse its stop.
-                        index = run.rfind("Iteration")
-                        marker = _ITER.match(run, index) if index >= 0 else None
-                        if marker and int(marker[1]) == max(history):
-                            terminal = run[marker.end():].partition("General timing and accounting")[0]
-                            if terminal.count("TOTAL-FORCE") == 1:
-                                row["terminal_ionic_accuracy_reported"] = bool(re.search(
-                                    r"(?im)^[ \t]*reached required accuracy\b", terminal.partition("TOTAL-FORCE")[2],
-                                ))
+                    index = run.rfind("Iteration")
+                    marker = _ITER.match(run, index) if index >= 0 else None
+                    row["newer_cycle_seen"] = pending or bool(marker and int(marker[1]) > max(history))
+                    # A newer electronic cycle cannot supply the stop of an earlier force table.
+                    if (not pending and row["outcar_run"] == "closed"
+                            and marker and int(marker[1]) == max(history)):
+                        terminal = run[marker.end():].partition("General timing and accounting")[0]
+                        if terminal.count("TOTAL-FORCE") == 1:
+                            row["terminal_ionic_accuracy_reported"] = bool(re.search(
+                                r"(?im)^[ \t]*reached required accuracy\b", terminal.partition("TOTAL-FORCE")[2],
+                            ))
                 else:
                     row["error"] = "latest_complete_neb_frame_unverified"
         except (OSError, ValueError) as exc:
             if restart:
                 raise ValueError("neb_restart_source_invalid:"+image+":"+str(exc)) from exc
             row["error"] = "neb_image_read_failed:"+image
+            row["failed_file"] = current_file
+            required = ("POSCAR",) if image in (ids[0], ids[-1]) else ("POSCAR", "OSZICAR", "OUTCAR")
+            missing = []
+            for leaf in required:
+                try:
+                    os.stat(os.path.join(folder, leaf), follow_symlinks=False)
+                except FileNotFoundError:
+                    missing.append(image+"/"+leaf)
+                except OSError:
+                    pass  # An inaccessible source is not known to be absent.
+            row["missing_files"] = missing
+            row["file_issue"] = (
+                "missing" if isinstance(exc, FileNotFoundError)
+                else "unreadable" if isinstance(exc, OSError)
+                else "invalid_or_incomplete"
+            )
     if restart:
         for path, before in stamps.items():
             info = os.stat(path, follow_symlinks=False)

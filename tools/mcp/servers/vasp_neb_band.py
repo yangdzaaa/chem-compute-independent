@@ -86,7 +86,8 @@ def _source(project, source, *, restart=False, history=3):
     if error or path is None:
         raise ValueError("neb_source_outside_project")
     assert_no_reparse_path(project, project / directory)
-    return neb_band_reader.read_band(str(path), restart, history, inherit), {"source_dir": str(path)}
+    snapshot = neb_band_reader.read_band(str(path), restart, history, inherit, allow_missing_images=not restart)
+    return snapshot, {"source_dir": str(path)}
 
 
 @bind_mcp_task_integrations
