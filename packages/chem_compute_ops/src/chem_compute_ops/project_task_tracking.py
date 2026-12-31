@@ -10,6 +10,7 @@ from typing import Any
 
 from chem_compute_core.energy_evidence import endpoint_preserved, energy_evidence_issue
 from chem_compute_core.file_output import publish_new_bytes
+from chem_compute_core.recovery_receipts import submission_requires_reconciliation
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_core.stage_response import build_stage_response
 
@@ -524,6 +525,14 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             or (result.get("job_id") and persistence != "saved")
             or (submission.get("submission_attempted") and not result.get("job_id"))
         )
+        # Match batch triage *before* deciding whether a blocked reply can
+        # release its reservation. The outer projection may lack the nested
+        # submission_attempted flag even when the scheduler receipt was lost.
+        if hydrated.get("backend") != "local" and any(
+            submission_requires_reconciliation(layer, str(layer.get("status") or "").strip().lower())
+            for layer in (result, submission)
+        ):
+            outcome["submission_uncertain"] = result["submission_uncertain"] = True
         if outcome["submission_uncertain"] and not result.get("job_id"):
             result["scheduler_accepted"] = None
             outcome["scheduler_accepted"] = None
