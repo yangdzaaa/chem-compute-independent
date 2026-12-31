@@ -29,8 +29,8 @@ def tools() -> list[ToolSpec]:
         "operation": {"type": "string", "enum": ["validate", "from_result", "from_figure", "from_kinetic_sweep", "load", "save", "process", "preview", "export"]},
         "project_root": {"type": "string"}, "path": {"type": "string"},
         "task_id": {"type": "string"}, "figure_id": {"type": "string"},
-        "task": {"type": "object", "description": "Same read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep."},
-        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
+        "task": {"type": "object", "description": "Read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep or, for save, kinetic_channel.pathways."},
+        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep or save with kinetic_channel task: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
@@ -239,6 +239,21 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 return {"status": "exported", "path": output, "sha256": result["hash"],
                         "figure_identity": document.identity(), "source_revision": revision}
             return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview", formats=arguments.get("formats"))}
+        elif operation == "save" and "task" in arguments:
+            from chem_compute_campaign.kinetic_pathways import path_artifact, path_csv
+
+            table = arguments.get("format") == "csv"
+            if ("document" in arguments or not isinstance(arguments["task"], dict) or not path
+                    or table != (Path(path).suffix.lower() == ".csv")):
+                raise ValueError("expected_saved_channel_task_and_matching_output_path")
+            document, payload = path_artifact(arguments["task"], application.project_root)
+            evidence["kinetic_channel"] = payload["context"]
+            if table:
+                identity = document.identity()
+                result = files.save(path, {"type": "file", "format": "text",
+                    "content": path_csv(payload, identity), "base_sha256": arguments.get("base_sha256")})
+                return {"status": "saved", "path": path, "sha256": result["hash"],
+                        "figure_identity": identity, **evidence}
         elif operation == "save":
             document = ScientificPlot.model_validate(arguments["document"])
         else:

@@ -9,6 +9,7 @@ from pydantic import Field
 
 from .free_energy_checks import signed_energy_kind
 from .kinetic_handoff import Input, Name
+from .kinetic_pathways import SurfacePath, path_report
 from .open_kinetics import Positive
 from .periodic_handoff import _bind_signed_state, _checked_neb_barriers, bind_neb, review_periodic
 
@@ -33,6 +34,11 @@ class ChannelSelection(Input):
     """
 
     additional_channels: list[SurfaceHop] = Field(default_factory=list, max_length=255)
+    pathways: list[SurfacePath] = Field(
+        default_factory=list, max_length=16, description="Optional path review instead of a model fragment. "
+        "Save the same snapshot inspection task with visualization_scientific_plot for editable JSON or CSV.",
+    )
+    zero_state: Name | None = Field(default=None, description="Common signed minimum; required if starts differ.")
     state_offset: int = Field(default=0, ge=0)
     reference_from_task_id: Name | None = None
     ts: Name | None = None
@@ -74,7 +80,7 @@ def recorded_channel(
         reaction_free_energy_ev=barriers[0] - barriers[1], downhill_verified=downhill,
         scope="source_direction_harmonic_free_energy", constant_potential_verified=False,
     )
-    missing = [key for key, value in selection.model_dump().items() if value is None]
+    missing = [key for key, value in selection.model_dump(exclude={"zero_state"}).items() if value is None]
     source = selection.reference_from_task_id
     if source is None:
         return dict(status="needs_mapping", observation=observed, missing=missing)
@@ -101,7 +107,7 @@ def recorded_channel(
         )
 
     first = SurfaceHop.model_validate(dict(task_id=anchor, **selection.model_dump(
-        exclude={"reference_state", "reference_from_task_id", "state_offset", "additional_channels"},
+        exclude={"reference_state", "reference_from_task_id", "state_offset", "additional_channels", "pathways", "zero_state"},
     )))
     hops = [first, *selection.additional_channels]
     sources = [source, *(hop.task_id for hop in hops)]
@@ -110,6 +116,8 @@ def recorded_channel(
     if any(records[key]["item"].get("system_ref", system) != system for key in sources):
         raise ValueError("kinetic_channel_system_mismatch")
     names = list(dict.fromkeys(name for hop in hops for name in (hop.initial, hop.final)))
+    if selection.pathways:
+        names = [row["state_id"] for row in table["rows"]]
     binding = dict(species=names, system_ref=system)
     resolved, _ = _bind_signed_state({"species": {}}, dict(binding, free_energy=table))
     species = resolved["species"]
@@ -172,6 +180,24 @@ def recorded_channel(
             reaction_free_energy_ev=delta, forward_barrier_ev=forward, reverse_barrier_ev=forward - delta,
             reverse_barrier_adjustment_ev=channel["reverse_barrier_adjustment_ev"],
         )
+    if selection.pathways:
+        transitions = {}
+        for hop in hops:
+            proof = evidence[hop.ts]
+            transitions[hop.ts] = dict(
+                **audit[hop.ts], initial=hop.initial, final=hop.final,
+                evidence=dict(
+                    task_id=hop.task_id, binding_direction=hop.direction,
+                    source_forward_barrier_ev=proof["forward"]["harmonic_free_energy_barrier_ev"],
+                    source_reverse_barrier_ev=proof["reverse"]["harmonic_free_energy_barrier_ev"],
+                    binding_reverse_adjustment_ev=audit[hop.ts]["reverse_barrier_adjustment_ev"],
+                    **{k: proof[k] for k in (
+                        "qualification_id", "frequency_sha256", "tolerance_ev", "downhill_relaxations_verified",
+                        "full_frequency_modes_checked", "transition_image_id",
+                    )},
+                ),
+            )
+        return path_report(selection.pathways, selection.zero_state, table, source, transitions)
     return dict(
         status="fragment", observation=observed, required=required,
         assumptions=dict(rate_model="Eyring", prefactor="k_B*T/h", transmission_coefficient=1.0,

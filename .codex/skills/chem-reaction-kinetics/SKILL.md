@@ -1925,6 +1925,39 @@ must match the signed table. Review `reference.channels` by TS name.
 The fragment contains each selected species once, even at a shared endpoint.
 Do not extend the mapping merely to consume unrelated rows.
 
+### Compare recorded surface paths · 复用已存吸附态与过渡态比较候选反应路径
+
+**Recorded:** 同一批次、同一签名自由能基准。替换快照、态名、路径、方向和容差；先独立核实每条 NEB 的端点结构，再按行进顺序给出态名。不同起点需指定共同零点。
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-surface-paths
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"routes",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"first","kinetic_channel":{
+   "reference_from_task_id":"minima","reference_state":"CHE","zero_state":"H*",
+   "initial":"H*","final":"H_bridge*","ts":"hop","direction":"forward","tolerance_ev":0.00001,
+   "additional_channels":[
+     {"task_id":"second","initial":"H_bridge*","final":"H_hollow*","ts":"next","direction":"reverse","tolerance_ev":0.00001},
+     {"task_id":"direct","initial":"H*","final":"H_hollow*","ts":"skip","direction":"forward","tolerance_ev":0.00001}],
+   "pathways":[
+     {"path_id":"via","states":["H*","H_bridge*","H_hollow*"],"transition_states":["hop","next"]},
+     {"path_id":"direct","states":["H*","H_hollow*"],"transition_states":["skip"]},
+     {"path_id":"back","states":["H_hollow*","H_bridge*","H*"],"transition_states":["next","hop"]}]
+ }}}}}
+```
+
+Each leg takes a TS name or `null` (unknown, never zero). Compare only
+equal-composition hops with matching references. Minimum levels use signed
+G, not voltage-shifted CHE display values. TS levels add the outgoing
+barrier to the starting level of each leg. Check source barriers and the
+binding-direction reverse adjustment before interpreting the path. These
+are not constant-potential barriers, kinetic rankings or verified geometries.
+
+Reuse the same `task` in `visualization_scientific_plot` with `operation:"save"`,
+`project_root` and `path:"paths.plot.json"` (no document). Repeat with
+`format:"csv",path:"paths.csv"` for the per-path source table. Match
+`figure_identity`; use `load` or `export` on the JSON. Separated plateaus are
+indexed by position in each path, not aligned chemical identities.
+
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
 Start with the complete, reviewed open-network item from

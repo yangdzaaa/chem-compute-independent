@@ -5,7 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 class _ReadOnlySnapshot(Protocol):
@@ -18,14 +18,14 @@ class _OpenSnapshot(Protocol):
     def __call__(self, task: dict[str, Any], *, index_only: bool) -> _ReadOnlySnapshot: ...
 
 
-def sweep_artifact(
-    task: dict[str, Any], project: Path, *, table: bool,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+def recorded_inspection(
+    task: dict[str, Any], project: Path, projection: Literal["kinetic_sweep", "kinetic_channel"], *, table: bool = False,
+) -> dict[str, Any]:
     """Use the same read-only projection as bridge_batch, never the replay entry."""
     from .bridge_snapshot import Snapshot
 
     if project.resolve() != Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve():
-        raise ValueError("kinetic_sweep_project_mismatch")
+        raise ValueError(f"{projection}_project_mismatch")
     page = task.get("snapshot_page")
     if (
         task.get("task_family") != "bridge_batch"
@@ -37,14 +37,22 @@ def sweep_artifact(
         }
         or not isinstance(page, dict) or set(page) != {"inspect"}
         or not isinstance(inspect := page["inspect"], dict)
-        or set(inspect) != {"task_id", "kinetic_sweep"}
-        or not isinstance(inspect["kinetic_sweep"], dict)
+        or set(inspect) != {"task_id", projection}
+        or not isinstance(inspect[projection], dict)
     ):
-        raise ValueError("expected_recorded_kinetic_sweep_inspection")
-    options = dict(inspect["kinetic_sweep"], include_plot=not table, include_table=table)
-    request = {"inspect": dict(inspect, kinetic_sweep=options)}
+        raise ValueError(f"expected_recorded_{projection}_inspection")
+    request = page
+    if projection == "kinetic_sweep":
+        options = dict(inspect[projection], include_plot=not table, include_table=table)
+        request = {"inspect": dict(inspect, kinetic_sweep=options)}
     open_snapshot: _OpenSnapshot = Snapshot
-    reply = open_snapshot(task, index_only=True).page(task["since_token"], request, [])
+    return open_snapshot(task, index_only=True).page(task["since_token"], request, [])
+
+
+def sweep_artifact(
+    task: dict[str, Any], project: Path, *, table: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    reply = recorded_inspection(task, project, "kinetic_sweep", table=table)
     report = reply.get("kinetic_sweep")
     if not report or not report["usable_conditions"]:
         raise ValueError("no_recorded_kinetic_sweep_points_for_selection")
