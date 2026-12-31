@@ -492,7 +492,7 @@ def _population_routes(engine: str, row: dict[str, Any]) -> None:
             raise ValueError("single_point_solvation_keywords_mismatch")
 
 
-def _ensemble(rows, rt, temperature):
+def _ensemble(rows: list[dict[str, Any]], rt: float, temperature: float) -> dict[str, Any]:
     valid = [r for r in rows if r["status"] == "used"]
     if not valid:
         return {"status": "blocked", "used": 0, "requested": len(rows)}
@@ -857,6 +857,115 @@ def _vibration_request(
     )
 
 
+def _checked_geometry(
+    z: list[int], positions: list[list[float]], spec: dict[str, Any], order: list[int], *, single_frame: bool = False,
+) -> dict[str, Any]:
+    from ase.data import chemical_symbols
+
+    from .molecular_candidates import candidates
+
+    lines = [f"{chemical_symbols[n]} {x} {y} {v}" for n, (x, y, v) in zip(z, positions, strict=True)]
+    xyz = "\n".join([str(len(z)), "", *lines, ""])
+    checked, = candidates(xyz.encode(), {
+        "smiles": spec["smiles"], "charge": spec["charge"], "multiplicity": spec["multiplicity"],
+        "rmsd_angstrom": None if single_frame else spec["rmsd_angstrom"], "atom_maps": [order],
+    }, single_frame=single_frame)
+    return checked
+
+
+def ensemble_scene(
+    table: dict[str, Any], path: str, digest: str, options: dict[str, Any],
+    source: Callable[[str], tuple[bytes, str]], readers: dict[str, Any],
+) -> dict[str, Any]:
+    """Reopen equilibrium structures, not a timeline or an interpolated path."""
+    from .molecular_candidates import _preview_scene
+
+    if (not isinstance(options, dict) or options.get("expected_sha256") != digest
+            or options.keys() - {"expected_sha256", "species", "case_id", "conformer_indices", "coordinate"}):
+        raise ValueError("pinned_ensemble_scene_selection_required")
+    if table["schema_version"] == "molecular.cycles.v1":
+        runs = [run for run in table["runs"] if run["id"] == options.get("case_id")]
+        if "case_id" not in options or len(runs) != 1:
+            raise ValueError("unique_ensemble_scene_case_required")
+        case = runs[0]
+    elif "case_id" not in options:
+        case = table
+    else:
+        raise ValueError("case_id_requires_multi_case_report")
+    name = options["species"]
+    if not isinstance(name, str) or not name or case.get("schema_version") != "molecular.reaction.v1":
+        raise ValueError("explicit_ensemble_scene_species_required")
+    conditions = case["conditions"]
+    group = case["ensembles"][name]
+    inventory = [row for row in case["conformers"] if row["species"] == name]
+    temperature = conditions["temperature_k"]
+    if (conditions.get("ensemble_only") is not True or group["status"] != "complete"
+            or not finite(temperature) or temperature <= 0 or not inventory
+            or not len(inventory) == group["requested"] == group["used"]
+            or any(row["status"] != "used" or type(row["index"]) is not int or row["index"] != index
+                   or not finite(row["g_hartree"]) or type(row["degeneracy"]) is not int or row["degeneracy"] < 1
+                   for index, row in enumerate(inventory))):
+        raise ValueError("complete_thermochemical_ensemble_required")
+    rows = [dict(row) for row in inventory]
+    recomputed = _ensemble(rows, Boltzmann * temperature / EH, temperature)
+    if not finite(group["g_hartree"]) or not math.isclose(
+        group["g_hartree"], recomputed["g_hartree"], rel_tol=0, abs_tol=1e-10
+    ):
+        raise ValueError("ensemble_scene_population_mismatch")
+    if any(not finite(row[key]) or not math.isclose(row[key], checked[key], rel_tol=1e-10, abs_tol=1e-14)
+           for row, checked in zip(inventory, rows, strict=True) for key in ("weight", "relative_g_kj_mol")):
+        raise ValueError("ensemble_scene_population_mismatch")
+    indices = options.get("conformer_indices", list(range(len(rows))))
+    if (not isinstance(indices, list) or not indices
+            or any(type(i) is not int or i < 0 or i >= len(rows) for i in indices)
+            or len(indices) != len(set(indices))):
+        raise ValueError("distinct_ensemble_conformers_required")
+    reader = readers[case["engine"]][1]
+    structures = []
+    smiles = rows[0].get("input_smiles", rows[0]["smiles"])
+    for i in indices:
+        entry = rows[i]
+        raw, sha = source(entry["path"])
+        if sha != entry["sha256"]:
+            raise ValueError("ensemble_scene_source_revision_mismatch")
+        parent = entry.get("optimization", {})
+        role = "frequency" if parent and not parent.get("internal") else "stationary"
+        extra = {"thermal_temperature_k": temperature} if conditions.get("select_thermal_by_temperature") else {}
+        record = reader(entry["path"], raw, segment_index=entry["segment_index"], irc_role=role, **extra)
+        if (record["segment"]["segment_sha256"] != entry["segment"]["segment_sha256"]
+                or record["state"] != entry["state"] or record["state"] != rows[0]["state"]
+                or not finite(record["temperature"]) or abs(record["temperature"] - temperature) > 0.001
+                or record["freeenergy"] != entry["printed_g_hartree"]
+                or record.get("thermal_block") != entry.get("thermal_block")):
+            raise ValueError("ensemble_scene_witness_mismatch")
+        z, xyz = record["frames"][-1]
+        charge, multiplicity = record["state"]
+        checked = _checked_geometry(z, xyz, {
+            "smiles": smiles, "charge": charge, "multiplicity": multiplicity,
+        }, entry["atom_map"], single_frame=True)
+        if checked["candidate_id"] != entry["optimized_id"]:
+            raise ValueError("ensemble_scene_geometry_mismatch")
+        structures.append({**checked, "frame_index": i, "degeneracy": entry["degeneracy"]})
+    scene = _preview_scene(structures, options, smiles, path, digest, case["analysis_id"])
+    scene["title"] = f"{name} | {temperature:g} K | equilibrium conformers (not a trajectory)"
+    if len(indices) == 1:
+        scene["title"] = f"{name} | {temperature:g} K | #{indices[0]} | {rows[indices[0]]['weight']:.3%}"
+    scene["source"].update(
+        analysis_id=case["analysis_id"], species=name, case_id=options.get("case_id"),
+        temperature_k=temperature, weight_scope="full_ensemble", engine=case["engine"],
+        population_source="saved_ensemble", geometry_source="reopened_frequency_segment",
+    )
+    for index, frame in zip(indices, scene["source"]["frame_sources"], strict=True):
+        entry = inventory[index]
+        frame["conformer_index"] = index
+        frame["optimized_id"] = frame.pop("candidate_id")
+        frame.update({key: entry[key] for key in (
+            "path", "sha256", "segment_index", "weight", "relative_g_kj_mol", "g_hartree",
+            "echoed_candidate_id", "task_id", "task_analysis_id", "thermal_block", "observed_temperature_k",
+        ) if key in entry})
+    return scene
+
+
 def _saved_followups(
     engine: str, model: dict[str, Any], species: dict[str, Any], snapshot: Callable[[str], tuple[bytes, str]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1127,34 +1236,11 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     row["candidate_id"] = conf["candidate_id"]
                 row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
                 if "smiles" in spec:
-                    from ase.data import chemical_symbols
-
-                    from .molecular_candidates import candidates
-
                     z, positions = record["frames"][-1]
-                    xyz = (
-                        "\n".join(
-                            [
-                                str(len(z)),
-                                "",
-                                *(
-                                    f"{chemical_symbols[n]} {x} {y} {v}"
-                                    for n, (x, y, v) in zip(z, positions, strict=True)
-                                ),
-                            ]
-                        )
-                        + "\n"
-                    )
-                    (checked,) = candidates(
-                        xyz.encode(),
-                        dict(
-                            smiles=spec["smiles"],
-                            charge=spec["charge"],
-                            multiplicity=spec["multiplicity"],
-                            rmsd_angstrom=spec["rmsd_angstrom"],
-                            atom_maps=[conf.get("atom_map", list(range(len(z))))],
-                        ),
-                    )
+                    checked = _checked_geometry(z, positions, spec, conf.get("atom_map", list(range(len(z)))))
+                    if only and checked["smiles"] != spec["smiles"]:
+                        # Canonicalization may change the original atom order.
+                        row["input_smiles"] = spec["smiles"]
                     row.update(
                         smiles=checked["smiles"],
                         atom_map=checked["atom_map"],

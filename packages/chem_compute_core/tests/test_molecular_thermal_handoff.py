@@ -2980,6 +2980,24 @@ def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures
     assert absent["status"] == "blocked"
     assert absent["conformers"][0]["reason"] == "orca_unique_matching_thermal_temperature_required"
     assert call(**request)["runs"] == result["runs"]
+    summary = call(operation="save", document=result, path="orca-populations-scene.json")
+
+    def inspect(key):
+        return call(
+            operation="scene",
+            path=summary["path"],
+            parameters=dict(
+                expected_sha256=summary["sha256"], species="OH", case_id=key, conformer_indices=[1]
+            ),
+        )
+
+    for run in (low, high):
+        scene = inspect(run["id"])
+        assert scene["source"]["temperature_k"] == run["conditions"]["temperature_k"]
+        (entry,) = scene["source"]["frame_sources"]
+        assert entry["thermal_block"] == run["conformers"][1]["thermal_block"]
+        assert entry["weight"] == run["conformers"][1]["weight"]
+    assert inspect(absent["id"])["status"] == "blocked"
     call(
         operation="export_data",
         document=result,
@@ -3647,3 +3665,80 @@ def test_pair_followup_outputs_from_analyzed_tasks_keep_original_parent_binding(
     ):
         assert entry["task_id"] == task
         assert entry["task_analysis_id"] == {**observed, **confirmed}[task]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_scene_from_pinned_ensemble_keeps_discrete_population_sources(analysis, engine):
+    root, call = analysis
+    model = _only_ensemble(root, engine)
+    # The second log prints H before O. Display order is the declared graph,
+    # not whichever orientation the program happened to print.
+    flipped = model["species"]["OH"]["conformers"][1]
+    flipped["atom_map"] = [1, 0]
+    for part in (flipped, flipped["optimization"]):
+        log = root / part["path"]
+        text = log.read_text()
+        if engine == "gaussian":
+            original = " 1 8 0 0 0 0\n 2 1 0 1.00 0 0"
+            reordered = " 1 1 0 1.00 0 0\n 2 8 0 0 0 0"
+        else:
+            original = " O 0 0 0\n H 1.00 0 0"
+            reordered = " H 1.00 0 0\n O 0 0 0"
+        assert original in text
+        log.write_text(text.replace(original, reordered))
+    folder = "population-scene-" + engine
+    name = folder + ".json"
+    request = dict(operation="reaction_free_energies", engine=engine, parameters=model)
+    saved = call(**request, output_path=name)
+    report = call(operation="load", path=name)["document"]
+    opts = dict(
+        species="OH", expected_sha256=saved["sha256"], coordinate=[0, 1], conformer_indices=[1, 0]
+    )
+
+    def view(**overrides):
+        return call(operation="scene", path=name, parameters={**opts, **overrides})
+
+    scene = view()
+    assert scene.get("schema_version") == "chem.compute.molecular-scene.v1", scene
+    assert scene["atomnos"] == [8, 1] and scene["measurements"] == [[0, 1]]
+    assert "298.15" in scene["title"] and scene["bonds"] == [[0, 1]]
+    source = scene["source"]
+    assert source["source_sha256"] == saved["sha256"]
+    assert source["analysis_id"] == report["analysis_id"]
+    assert source["temperature_k"] == 298.15
+    assert source["frame_sources"][0]["atom_map"] == [1, 0]
+    assert scene["frames"][0][0] == [0.0, 0.0, 0.0]
+    assert [row["conformer_index"] for row in source["frame_sources"]] == [1, 0]
+    assert [row["coordinate"] for row in source["frame_sources"]] == pytest.approx([1.0, 0.97])
+    for row, entry in zip(source["frame_sources"], reversed(report["conformers"]), strict=True):
+        assert row["weight"] == entry["weight"] and row["degeneracy"] == entry["degeneracy"]
+        assert row["optimized_id"] == entry["optimized_id"] and row["path"] == entry["path"]
+    scene_name = folder + ".scene.json"
+    stored = call(operation="scene", path=name, parameters=opts, output_path=scene_name)
+    assert stored["status"] == "saved"
+    assert call(operation="load", path=scene_name)["document"] == scene
+    still = call(operation="render", path=scene_name, output_stem=folder, formats=["png"], dpi=90)
+    assert (root / still["artifacts"][0]["path"]).read_bytes().startswith(b"\x89PNG")
+    assert view(conformer_indices=[0, 0])["status"] == "blocked"
+    assert view(expected_sha256="0" * 64)["status"] == "blocked"
+    assert view(case_id="other")["status"] == "blocked"
+    selected = view(conformer_indices=[0])["source"]["frame_sources"][0]
+    assert selected["weight"] == report["conformers"][0]["weight"] < 1
+    fake = deepcopy(report)
+    for row in fake["conformers"]:
+        row["weight"] = 0.5
+    (root / name).write_text(json.dumps(fake))
+    edited = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    assert view(expected_sha256=edited)["blockers"] == ["ensemble_scene_population_mismatch"]
+    batch = call(
+        operation="reaction_free_energies",
+        parameters={"cases": [dict(id="first", engine=engine, parameters=model)]},
+        output_path=folder + "-conditions.json",
+    )
+    name = batch["path"]
+    opts["expected_sha256"] = batch["sha256"]
+    assert view()["status"] == "blocked"
+    assert view(case_id="first")["frames"] == scene["frames"]
+    stale = root / report["conformers"][0]["path"]
+    stale.write_text(stale.read_text() + "\n")
+    assert view(case_id="first")["blockers"] == ["ensemble_scene_source_revision_mismatch"]

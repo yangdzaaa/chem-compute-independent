@@ -547,7 +547,17 @@ class ProjectAnalysisService:
                 source={**animation, "mode_binding": binding, "frames": None},
             )
             return self._finish(request, scene.model_dump(mode="json"))
-        document = request.get("document") or self._load(request["path"])
+        if operation == "scene" and "document" not in request:
+            raw, digest = self._source(request["path"])
+            document = json.loads(raw)
+            if document.get("schema_version") in ("molecular.reaction.v1", "molecular.cycles.v1"):
+                from chem_compute_core.molecular_reactions import ensemble_scene
+
+                return self._finish(request, ensemble_scene(
+                    document, request["path"], digest, request.get("parameters") or {}, self._source, self.readers,
+                ))
+        else:
+            document = request.get("document") or self._load(request["path"])
         if document.get("schema_version") == molecular.VERSION:
             expected = "analysis." + molecular.identity({key: value for key, value in document.items() if key != "analysis_id"})
             if expected != document.get("analysis_id"):
@@ -581,6 +591,8 @@ class ProjectAnalysisService:
             return {"status": "exported", **ProjectPlotService(self.files).export(plot,
                 output_stem=request["output_stem"], formats=request.get("formats"))}
         if operation == "scene":
+            if document.get("schema_version") in ("molecular.reaction.v1", "molecular.cycles.v1"):
+                raise ValueError("ensemble_scene_requires_saved_report_path")
             data = document["data"]
             result = MolecularScene(scene_id=document["analysis_id"], atomnos=data["atomnos"],
                 frames=data["atomcoords"], source={"analysis_id": document["analysis_id"], **document["source"]}, **parameters).model_dump(mode="json")
