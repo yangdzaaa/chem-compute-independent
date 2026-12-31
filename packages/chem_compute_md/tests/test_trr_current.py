@@ -117,7 +117,7 @@ def test_trr_current_stdio(tmp_path):
         "chem-md-real-compute-runbook", "md_analysis_transport_properties", case="trr_current"
     )
     args["project_root"] = str(tmp_path)
-    assert args["trr_current"] == source
+    assert args["trr_current"] == source | dict(by_molecule_type=True)
 
     async def invoke():
         async with _router(tmp_path) as session:
@@ -145,5 +145,102 @@ def test_trr_current_stdio(tmp_path):
             assert saved["units"] == "S/m"
             np.testing.assert_allclose(saved["lag_ps"], np.arange(9) * 0.01)
             np.testing.assert_allclose(saved["running_estimate"][1:], expected, rtol=1e-10)
+            a, b = 0.8 * SPEED[8:, 0].astype(float), -0.8 * SPEED[8:, 1].astype(float)
+            cross = _gk_cross(a, b)
+            gk = result["current_decomposition"]
+            assert gk["units"] == "S/m"
+            np.testing.assert_allclose(gk["aggregate_cross"], cross, rtol=1e-10)
+            np.testing.assert_allclose(gk["aggregate_auto"], expected[-1] - cross, rtol=1e-10)
+            params = dict(args, method="einstein_helfand", fit_start_ps=0.02, fit_end_ps=0.08)
+            del params["execute"], params["gk_report"]
+            replay = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis", tool="md_analysis_transport_properties", arguments=params
+                ),
+            )
+            payload = replay.structuredContent
+            assert payload["status"] == "ok", str(payload)[:640]
+            eh = payload["result"]
+            parts = eh["current_decomposition"]
+            assert parts["statistic"] == "fit_slope" and parts["units"] == "e^2 nm^2/ps"
+            slope = _eh_cross(a, b)
+            np.testing.assert_allclose(parts["aggregate_cross"], slope, rtol=1e-10)
+            converted = parts["converted"]
+            assert converted["units"] == "S/m"
+            factor = (elementary_charge * 1e-9) ** 2 / (1e-12 * 2 * 8e-27 * Boltzmann * 300)
+            np.testing.assert_allclose(converted["aggregate_cross"], slope * factor, rtol=1e-10)
+            np.testing.assert_allclose(
+                converted["aggregate_auto"], np.array(eh["estimate"]) - slope * factor, rtol=1e-10
+            )
 
     asyncio.run(invoke())
+
+
+def _gk_cross(a, b):
+    a = a - a.mean(axis=0)
+    b = b - b.mean(axis=0)
+    cross = np.array(
+        [(a[k:] * b[: len(b) - k] + b[k:] * a[: len(a) - k]).mean(axis=0) for k in range(9)]
+    )
+    scale = (elementary_charge * 1e3) ** 2 / (8e-27 * Boltzmann * 300)
+    return ((cross[1:] + cross[:-1]) * 0.5e-14).sum(axis=0) * scale
+
+
+def _eh_cross(a, b):
+    # Explicit trapezoidal increments for every origin; no mean subtraction.
+    def integral(section):
+        return (section[:-1] + section[1:]).sum(axis=0) * 0.005
+
+    points = []
+    for lag in range(2, 9):
+        terms = []
+        for start in range(len(a) - lag):
+            rows = slice(start, start + lag + 1)
+            terms.append(2 * integral(a[rows]) * integral(b[rows]))
+        points.append(np.mean(terms, axis=0))
+    return np.polyfit(np.arange(2, 9) * 0.01, points, 1)[0]
+
+
+def test_noncontiguous_molecule_types(tmp_path):
+    xdr = pytest.importorskip("MDAnalysis.lib.formats.libmdaxdr")
+    source = _fixture(tmp_path)
+    top = tmp_path / "ions.top"
+    top.write_text(top.read_text() + "NA 1\nCL 1\n")
+    gro = tmp_path / "ions.gro"
+    title, _, a, b, box = gro.read_text().splitlines()
+    gro.write_text(
+        "\n".join(
+            [
+                title,
+                "4",
+                a,
+                b,
+                "    3" + a[5:15] + "    3" + a[20:],
+                "    4" + b[5:15] + "    4" + b[20:],
+                box,
+            ]
+        )
+        + "\n"
+    )
+    with xdr.TRRFile(str(tmp_path / "all.trr"), "w") as writer:
+        for i, v in enumerate(SPEED):
+            velocity = np.vstack([v, 2 * v[0], -0.5 * v[1]])
+            writer.write(
+                np.vstack([XYZ[i], XYZ[i] + 0.25]).astype("f"),
+                velocity,
+                None,
+                CELL,
+                5 * i,
+                TIMES[i],
+                0,
+                4,
+            )
+    result, info = current_inputs(
+        tmp_path.joinpath, source | dict(paths=["all.trr"], by_molecule_type=True)
+    )
+    assert info["molecule_counts"] == {"NA": 2, "CL": 2}
+    parts = result["current_contributors"]
+    np.testing.assert_allclose(parts["NA"], 2.4 * SPEED[8:, 0].astype(float))
+    np.testing.assert_allclose(parts["CL"], -0.4 * SPEED[8:, 1].astype(float))
+    np.testing.assert_allclose(parts["NA"] + parts["CL"], result["observable"])

@@ -759,6 +759,7 @@ def tools() -> list[ToolSpec]:
                     "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
                     "step_clock":step_clock,
                     "same_atom_order":{"const":True},
+                    "by_molecule_type":{"type":"boolean","description":"Also sum currents by TOP molecule type, 2-32 types, at most 1 million type-frame vectors. Group auto terms are not single-ion self terms."},
                     "expected_last_step":{"type":"integer"},
                     "production_start_ps":{"type":"number","minimum":0},
                 },required=["coordinate","topology","paths","step_clock","same_atom_order"]) | {
@@ -828,8 +829,10 @@ def tools() -> list[ToolSpec]:
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
-                {"properties":{"property":{"const":"conductivity"},"method":{"const":"green_kubo"}},
-                 "required":["project_root","trr_current","max_lag"]},
+                {"properties":{"property":{"const":"conductivity"}},
+                 "required":["project_root","trr_current","max_lag"],
+                 "oneOf":[{"properties":{"method":{"const":"green_kubo"}}},
+                          {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
                 {"properties":{"property":{"const":"viscosity"},"method":{"const":"green_kubo"}},
                  "required":["project_root","lammps_shear","max_lag"]},
                 {"properties":{"property":{"const":"viscosity"}}, "required":["project_root","shear_xvg","volume_nm3"],
@@ -1604,14 +1607,14 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     lammps = options.pop("lammps_shear", None)
     trr = options.pop("trr_current", None)
     if (lammps or trr) and (
-        spec or (lammps and trr) or method != "green_kubo"
+        spec or (lammps and trr) or (lammps and method != "green_kubo")
         or options.get("property") != ("viscosity" if lammps else "conductivity")
         or not 1 <= options.get("max_lag",0) <= 1024
         or options.get("variable_volume")
         or {"volume_nm3","observable","time_ps","flux","replicas","gk_stream_state","gk_stream_states",
             "current_contributors","observable_unit","flux_unit"}.intersection(options)
     ):
-        raise ValueError("native logs or TRR require standalone fixed-volume Green-Kubo, max_lag <= 1024")
+        raise ValueError("use one fixed-volume source, LAMMPS shear (Green-Kubo) or TRR current, max_lag <= 1024")
     supplied = bool(spec or lammps or trr)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
@@ -1640,6 +1643,9 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             from chem_compute_md.trr_current import current_inputs
 
             series, source = current_inputs(paths.file, trr)
+            if method == "einstein_helfand":
+                series["flux"] = series.pop("observable")
+                series["flux_unit"] = series.pop("observable_unit")
             options.update(series)
             options.setdefault("curve_page", {"limit": 128})
         elif lammps and paths is not None:

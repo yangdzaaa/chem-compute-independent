@@ -647,7 +647,7 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
   "project_root":".","method":"green_kubo","property":"conductivity","temperature_k":300,
   "trr_current":{
     "coordinate":"ions.gro","topology":"ions.top","paths":["first.trr","second.trr"],
-    "same_atom_order":true,"production_start_ps":0.08,"expected_last_step":315,
+    "same_atom_order":true,"by_molecule_type":true,"production_start_ps":0.08,"expected_last_step":315,
     "step_clock":{"dt_ps":0.002,"origin_ps":0,"max_step_gap":5,"first_step":0}
   },
   "max_lag":8,"curve_page":{"limit":0},
@@ -656,6 +656,8 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 ```
 
 最多 32 个分段、合并后 25 万条速度记录，边界允许一行步数、时间、速度及所存坐标一致的重叠。要求恒定盒和等间隔；TOP 不含 include、宏、虚拟点或扰动电荷。由所有粒子的实际部分电荷计算 Σqᵢvᵢ，不是除以体积后的电流密度，也不是仅对游离离子或分子质心求和。核对 `current_source` 的盒体积、步号范围、时钟、各段摘要和分子电荷。输出按 x、y、z 给出 S/m，温度由调用方确认；复核积分器的速度半步定义、采样频率、平衡与平台。只读检查时去掉 `execute` 和 `gk_report`。
+
+可选 `by_molecule_type=true` 按 TOP 的分子类型分解，2–32 种，抽帧前合计不超过 100 万条类型和帧组合。检查 `current_decomposition`：同类型的电流先求和再算自相关，故各组 `contributor_auto` 已含同组不同分子的交叉项；`aggregate_cross` 包含不同组之间的两个方向。按 `statistic` 区分末端值或平台均值，并非逐离子自项。若用同一轨迹对照 Einstein–Helfand，改为 `method="einstein_helfand"`，去掉 `execute`、`gk_report` 与平台相关字段，加 `fit_start_ps`、`fit_end_ps`（例如本示例的 0.02、0.08）。该方法保留电流漂移，分解默认是拟合斜率，比较 S/m 时读取 `current_decomposition.converted`。两种估计来自同一批帧，不是独立副本。
 
 Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
 

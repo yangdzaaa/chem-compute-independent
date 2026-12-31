@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from array import array
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,9 @@ def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
             "molecule_charges_e",
         )
     }
+    evidence["type_ranges"] = [
+        (row["name"], row["start_index"], row["stop_exclusive"]) for row in info["atom_blocks"]
+    ]
     return q, evidence
 
 
@@ -74,6 +78,17 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
     validate_step_clock(clock)
     charges, info = _charges(file(source["coordinate"]), file(source["topology"]))
     particles = len(charges)
+    ranges = info.pop("type_ranges")
+    groups: dict[str, array[float]] = {}
+    if source.get("by_molecule_type"):
+        groups = {name: array("d") for name in info["molecule_counts"]}
+        if not 2 <= len(groups) <= 32:
+            raise ValueError("need 2-32 TOP molecule types for current decomposition")
+        info["contributor_basis"] = (
+            "GROMACS molecule types. Each auto term includes correlations between "
+            "different molecules of that type. The cross term includes both directions."
+        )
+    max_frames = min(250000, 1_000_000 // max(1, len(groups)))
     paths = [file(value) for value in source["paths"]]
     stamps = [_identity(path) for path in paths]
     measured: list[tuple[float, ...]] = []
@@ -84,8 +99,8 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         if path.suffix.lower() != ".trr":
             raise ValueError("current requires velocity TRR files")
         count = check_trr_records(path, particles, velocity=True)
-        if not count or count + len(measured) > 250001:
-            raise ValueError("require nonempty segments and at most 250000 current samples")
+        if not count or count + len(measured) > max_frames + int(previous is not None):
+            raise ValueError(f"require nonempty segments and at most {max_frames} current samples")
         shared = False
         with TRRFile(str(path)) as reader:
             for index in range(count):
@@ -113,6 +128,13 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
                     if index == count - 1:
                         previous = identity
                 measured.append((frame.step, frame.time, *(charges @ frame.v)))
+                if groups:
+                    parts = {key: np.zeros(3) for key in groups}
+                    for name, start, end in ranges:
+                        parts[name] += charges[start:end] @ frame.v[start:end]
+                    for name, part in parts.items():
+                        groups[name].extend(part)
+
             if reader._bytes_tell() != stamp[1] or count == int(shared):
                 raise ValueError("incomplete or repeated TRR segment")
         with path.open("rb") as handle:
@@ -120,8 +142,8 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         segments.append(dict(source_sha256=sha, records=count, shared_boundary=shared))
     if stamps != [_identity(path) for path in paths]:
         raise ValueError("TRR changed during current analysis")
-    if cell is None or not 2 <= len(measured) <= 250000:
-        raise ValueError("require 2 to 250000 measured current samples")
+    if cell is None or not 2 <= len(measured) <= max_frames:
+        raise ValueError(f"require 2 to {max_frames} measured current samples")
     data = np.asarray(measured, dtype=float)
     steps = data[:, 0].astype(np.int64)
     if source.get("expected_last_step", steps[-1]) != steps[-1]:
@@ -153,9 +175,15 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         current_unit="e nm/ps",
         scope="All particle partial charges times recorded velocities, not a current density or an ion COM tracer. TRR atom order is caller-confirmed. Check velocity time staggering, sampling, ensemble and equilibrium before interpretation.",
     )
-    return dict(
+    result: JsonDict = dict(
         time_ps=time[first:],
         observable=data[first:, 2:],
         observable_unit="e_nm_ps",
         volume_nm3=volume,
-    ), evidence
+    )
+    if groups:
+        result["current_contributors"] = {
+            name: np.frombuffer(values, dtype=np.float64).reshape(len(time), 3)[first:]
+            for name, values in groups.items()
+        }
+    return result, evidence

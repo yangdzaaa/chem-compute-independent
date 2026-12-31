@@ -202,8 +202,10 @@ def _current_contributions(spec, total):
     return parts
 
 
-def _decomposition(total, parts):
-    aggregate_auto = sum(parts.values())
+def _decomposition(
+    total: NDArray[np.float64], parts: dict[str, NDArray[np.float64]]
+) -> Record:
+    aggregate_auto = np.sum(list(parts.values()), axis=0)
     return dict(
         contributor_auto={name: estimate.tolist() for name, estimate in parts.items()},
         aggregate_auto=aggregate_auto.tolist(),
@@ -508,6 +510,7 @@ def green_kubo(spec):
             for name, current in contributors.items()
         }
         result["current_decomposition"] = _decomposition(summarize(running), parts)
+        result["current_decomposition"]["units"] = result["units"]
         result["current_decomposition"]["statistic"] = (
             "endpoint" if plateau is None else "plateau_mean"
         )
@@ -689,11 +692,23 @@ def einstein_helfand(spec):
             current_msd, _ = evaluate(time, lag_time, current)
             part_slopes[name] = np.polyfit(fit_time, current_msd[selection], 1)[0]
         result["current_decomposition"] = _decomposition(slopes, part_slopes)
-        result["current_decomposition"]["statistic"] = "fit_slope"
+        result["current_decomposition"].update(statistic="fit_slope", units="e^2 nm^2/ps")
     if spec.get("volume_nm3") is not None:
         factor = _si_factor(spec) / 2
         result["estimate"] = (slopes * factor).tolist()
         result["units"] = "mPa*s" if kind == "viscosity" else "S/m"
+        if contributors:
+            # Preserve the existing raw decomposition. Its increments carry
+            # charge times distance, so the slope is not yet a conductivity.
+            converted = _decomposition(
+                slopes * factor, {name: value * factor for name, value in part_slopes.items()}
+            )
+            result["current_decomposition"]["converted"] = dict(
+                **converted,
+                statistic="fit_estimate",
+                units=result["units"],
+                slope_to_estimate_factor=factor,
+            )
         if blocks:
             result["estimate_block_uncertainty"] = _block_uncertainty(
                 np.asarray(block_slopes) * factor
