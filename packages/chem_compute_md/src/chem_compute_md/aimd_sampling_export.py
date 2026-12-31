@@ -951,6 +951,14 @@ def export_aimd_frames(
                 request.static_steps is None and event_page is None and request.minimum_spacing_fs is None
             )
         )
+        label_to_source = source_to_label = None
+        if species := request.vasp_species_order:
+            symbols = metadata["symbols"]
+            if len(set(species)) != len(species) or set(species) != set(symbols):
+                raise ValueError("vasp_species_order must list each selected element exactly once")
+            ranks = {symbol: i for i, symbol in enumerate(species)}
+            label_to_source = sorted(range(len(symbols)), key=lambda i: ranks[symbols[i]])
+            source_to_label = np.argsort(label_to_source).tolist()
         result, entries, previous = _representatives(
             connection,
             metadata,
@@ -978,6 +986,10 @@ def export_aimd_frames(
             frames=[],
             file_sha256={},
         )
+        if metadata["segments"] and "mlmd" in metadata["segments"][0]["companions"]:
+            manifest["mlmd"] = metadata["segments"][0]["companions"]["mlmd"] | {
+                "potential_energy_origin": "model_prediction_not_dft"
+            }
         if prior_event_manifests:
             manifest["prior_event_manifest_sha256"] = sorted(prior_event_manifests)
         for target in entries:
@@ -1029,6 +1041,14 @@ def export_aimd_frames(
                     pbc=frame["geometry"]["pbc"],
                     required_run_type=run_type,
                 )
+                if label_to_source is not None:
+                    atoms = atoms[label_to_source]
+                    frame["static_geometry"].update(
+                        atom_order="stable_species_groups",
+                        species_order=request.vasp_species_order,
+                        label_to_source_atom_index=label_to_source,
+                        source_to_label_atom_index=source_to_label,
+                    )
                 files.append((name, _qe_geometry_cards(atoms) if engine == "qe" else atoms))
         manifest["manifest_path"] = _write_new_bundle(
             Path(destination).resolve(),

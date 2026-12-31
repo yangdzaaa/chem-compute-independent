@@ -696,7 +696,7 @@ def _aimd_tool() -> ToolSpec:
     return ToolSpec(
         name="md_analysis_aimd",
         description=(
-            "Read local VASP, CP2K and closed PWscf outputs into a project-local AIMD cache. "
+            "Read local VASP, CP2K, closed PWscf or MLMD extxyz segments into a project-local cache. "
             "Operations: ingest, inspect, inspect_engine_run, frame, analyze, bias_evidence, integrate_blue_moon, "
             "ipi_centroid, vibrations, displacement, export_window, select, label, bind. "
             "Use execute=true to ingest segments, materialize selection pages or publish a new bundle. "
@@ -710,6 +710,9 @@ def _aimd_tool() -> ToolSpec:
             "Analyze can report compression-positive tensor statistics and account for frozen atoms. "
             "Declare integrator, ensemble coupling, constraints and COM velocity removal to document kinetic DOF. "
             "Interfacial areal densities use two declared periodic lattice axes. "
+            "mlmd_extxyz requires complete unlabeled samples, trajectory_id, timestep_fs and save stride "
+            "step_interval; predicted energies are not DFT labels. Select can group VASP sites by "
+            "vasp_species_order and export reversible maps for single-point backfill. "
             "Optional physical-lag correlations use observed pairs on irregular time grids. "
             "Align Blue Moon, umbrella and well-tempered metadynamics observations with trajectory evidence. "
             "Well-tempered metadynamics also accepts pinned PLUMED COLVAR rbias on a declared save grid. "

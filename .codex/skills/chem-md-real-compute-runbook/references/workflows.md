@@ -1508,7 +1508,46 @@ Set `frame_page` and explicitly materialize the selection once in the AIMD store
 }
 ```
 
-For static relabelling, `static_geometry_format="vasp"` publishes POSCAR-format geometries with original atom order. `"cp2k"` publishes Cartesian XYZ in Å and includes the cell and boundary conditions in the manifest. Use the original geometry and an explicit method for the static calculation. Resolve the functional, basis or pseudopotentials, charge, spin and electronic convergence separately.
+### MLMD contacts to static labels
+
+Use complete, closed `trajectory_segment_extxyz` files from the ML dynamics producer, not its sparse relabel candidates. The reader consumes one frame at a time. Set `step_interval` to the producer's sample stride and `timestep_fs` to the integrator step, not the time between samples. Keep the global step and fs clock. Declare the actual `pbc` flags (default all periodic) and use separate stores for different parents, models or fixed atoms. Inspect `companions.mlmd` for those labels. Matching clocks and tags support observation continuity, not proof of a checkpoint chain. Verify the producer receipts separately. Missing saves break contact events. The synthetic example uses H, Pt, H, O in that order.
+
+```json mcp=md_analysis_aimd case=mlmd-selection-ingest
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "contact.db",
+    "segments": [
+      {"format": "mlmd_extxyz", "path": "part-0.extxyz", "trajectory_id": "surface-contact",
+       "timestep_fs": 1, "step_interval": 2, "expected_last_step": 6, "source_kind": "synthetic"},
+      {"format": "mlmd_extxyz", "path": "part-1.extxyz", "trajectory_id": "surface-contact",
+       "timestep_fs": 1, "step_interval": 2, "expected_last_step": 14, "source_kind": "synthetic"}
+    ]
+  }
+}
+```
+
+Select the observed approach using the minimum-image Pt–O separation. The thresholds below are for this geometry only. `minimum_spacing_fs` is not an independence certificate. Check the event image, witness step, source frame and time in the manifest. With this format `potential_ev` selects the **predicted** `mlp_energy_ev`; ASE momenta become Å/fs velocities. These frames have unknown SCF status and no DFT forces. They cannot serve as single-point labels.
+
+```json mcp=md_analysis_aimd case=mlmd-contact-vasp
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "contact.db", "destination": "contact-static",
+    "options": {
+      "minimum_spacing_fs": 2, "pair_event": {
+        "atoms": [1, 3], "enter_angstrom": 1.99, "leave_angstrom": 2.04,
+        "direction": "enter", "before_fs": 0, "after_fs": 0
+      },
+      "static_geometry_format": "vasp", "vasp_species_order": ["Pt", "O", "H"]
+    }
+  }
+}
+```
+
+`vasp_species_order` groups POSCAR sites stably in the declared order; verify the corresponding potential order separately. No POTCAR or executable job is generated. The selection EXTXYZ retains source order. For unchanged POSCAR order, use `static_geometry.source_to_label_atom_index` in `label` and `bind` (here `[2,0,3,1]`). The reverse map `label_to_source_atom_index` (here `[1,3,0,2]`) lists the original atoms in POSCAR order. If a downstream tool reorders sites again, supply the composed mapping. Use a separate single-point store and pin the selected manifest. Only converged, geometry-matched labels are returned with forces in source order.
+
+For static relabelling, `static_geometry_format="vasp"` publishes POSCAR-format geometries with original atom order unless you explicitly request `vasp_species_order`. `"cp2k"` publishes Cartesian XYZ in Å and includes the cell and boundary conditions in the manifest. Use the original geometry and an explicit method for the static calculation. Resolve the functional, basis or pseudopotentials, charge, spin and electronic convergence separately.
 
 Use `"qe"` for a three-axis periodic cell. Each `.qe-cards` artifact contains `CELL_PARAMETERS angstrom` and `ATOMIC_POSITIONS angstrom` in the selected frame's atom order. Insert the cards into an explicit-cell PWscf input with `ibrav=0` and `calculation='scf'`. Set `nat`, `ntyp`, pseudopotentials and the electronic method for the target label. If the workflow distinguishes multiple QE species labels for the same element, restore the verified species labels in their original order. Check the artifact hash and pass the completed input with the closed stdout to ingest before binding forces or stress.
 

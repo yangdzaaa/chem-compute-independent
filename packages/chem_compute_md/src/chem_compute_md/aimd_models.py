@@ -21,7 +21,7 @@ class Segment(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz", "qe_pw_output"]
+    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz", "qe_pw_output", "mlmd_extxyz"]
     path: Path
     input_path: Path | None = Field(
         default=None,
@@ -115,6 +115,17 @@ class Segment(BaseModel):
 
     @model_validator(mode="after")
     def check_format(self) -> Segment:
+        if self.format == "mlmd_extxyz":
+            if self.timestep_fs is None or not self.trajectory_id:
+                raise ValueError("mlmd_extxyz requires timestep_fs and the embedded trajectory_id")
+            if (
+                self.paths().keys() != {"path"}
+                or self.allow_partial_tail
+                or self.step_offset
+                or self.time_offset_fs
+                or self.fixed_cell_angstrom is not None
+            ):
+                raise ValueError("MLMD requires closed, self-contained extxyz with global clocks")
         if self.input_path is not None and self.format not in {"cp2k_xyz", "qe_pw_output"}:
             raise ValueError("input_path is supported for CP2K and PWscf sources")
         if self.qe_xml_path is not None and (
@@ -188,6 +199,8 @@ class Segment(BaseModel):
 
     @property
     def engine(self) -> str:
+        if self.format == "mlmd_extxyz":
+            return "mlmd"
         return (
             "cp2k"
             if self.format == "cp2k_xyz"
@@ -653,6 +666,11 @@ class SelectionOptions(SamplingWindow):
         default=None,
         description="Also publish VASP POSCAR, CP2K Cartesian XYZ, or QE explicit-cell geometry cards.",
     )
+    vasp_species_order: list[str] | None = Field(
+        default=None, min_length=1, max_length=118, exclude_if=lambda value: value is None,
+        description="For VASP only, group POSCAR sites in the explicit species order. "
+        "Return zero-based permutations in both directions. No pseudopotentials generated.",
+    )
     static_steps: list[int] | None = Field(
         default=None, min_length=1, max_length=128,
         description="Export precisely these committed global steps, including optimization frames without physical time.",
@@ -666,9 +684,13 @@ class SelectionOptions(SamplingWindow):
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
+        if self.vasp_species_order is not None and self.static_geometry_format != "vasp":
+            raise ValueError("vasp_species_order requires static_geometry_format=vasp")
         if self.static_steps is not None:
-            values = self.model_dump(exclude={"static_steps", "static_geometry_format", "converged_only",
-                                              "max_frames", "max_export_bytes"})
+            values = self.model_dump(exclude={
+                "vasp_species_order", "static_steps", "static_geometry_format", "converged_only",
+                "max_frames", "max_export_bytes",
+            })
             defaults = type(self).model_construct().model_dump(include=set(values))
             if self.static_geometry_format is None or defaults != values:
                 raise ValueError("static_steps requires static_geometry_format and excludes sampling options")

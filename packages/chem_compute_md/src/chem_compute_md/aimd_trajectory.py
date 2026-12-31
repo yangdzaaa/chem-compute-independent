@@ -517,7 +517,9 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             "SELECT time_fs FROM frames WHERE time_fs IS NOT NULL ORDER BY step DESC LIMIT 1"
         ).fetchone()
         last_known_time = earlier[0] if earlier else None
-    prior = connection.execute("SELECT spec FROM segments WHERE idx=?", (last_segment,)).fetchone()
+    prior = connection.execute(
+        "SELECT spec, audit FROM segments WHERE idx=?", (last_segment,)
+    ).fetchone()
     prior_spec = json.loads(prior["spec"]) if prior else None
     if prior_spec and (
         Segment.model_validate(prior_spec).engine != segment.engine
@@ -569,6 +571,18 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         rows += 1
         observed_modes.add(frame.calculation_mode)
         observed_last = frame.native_step
+        if (
+            rows == 1
+            and segment.format == "mlmd_extxyz"
+            and prior is not None
+            and json.loads(prior["audit"])["companions"]["mlmd"] != companions["mlmd"]
+        ):
+            raise TrajectorySourceError(
+                "mlmd_source_changed",
+                "MLMD model, parent, constraints or integration clock changed",
+                path=segment.path,
+                step=frame.native_step,
+            )
         if rows == 1 and segment.first_native_step not in (None, frame.native_step):
             raise TrajectorySourceError(
                 "unexpected_first_step",
@@ -714,7 +728,9 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         missing_boundary_overlap=missing_boundary_overlap,
         velocity_continuity="unknown",
         source_units=(
-            dict(
+            dict(position="angstrom", cell="angstrom", time="fs", mlp_energy="eV", momenta="ASE")
+            if segment.format == "mlmd_extxyz"
+            else dict(
                 position_xyz=segment.cp2k_position_unit,
                 force_xyz=segment.cp2k_force_unit,
                 force_log="hartree/bohr",

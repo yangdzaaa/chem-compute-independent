@@ -1007,7 +1007,11 @@ def read_frames(
                 companions[role] = _Companion(
                     _indexed_csv(path, columns, growing=growing, cursor=cursors.get(role)), path
                 )
-        if segment.format == "qe_pw_output":
+        if segment.format == "mlmd_extxyz":
+            from .aimd_mlmd import mlmd_frames
+
+            frames = mlmd_frames(segment, audit)
+        elif segment.format == "qe_pw_output":
             frames = _qe_frames(segment, audit)
         elif segment.format == "cp2k_xyz":
             if segment.input_path is not None:
