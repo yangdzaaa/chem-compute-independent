@@ -79,6 +79,17 @@ def capture_profile(
             )
             if k in run
         }
+        if edges is not None and (
+            "residence_lags" in run
+            or (
+                "origin_lags_ps" in run
+                and "survival_sampling" in run
+                and all("continuous_pairs" in run.get(key, {}) for key in ("C", "N"))
+            )
+        ):
+            from .msd_region_profile import capture_residence
+
+            row["residence_lags"] = capture_residence(run)
         if edges is not None and run.get("layer_CN"):
             row["layer_CN"] = {
                 k: v
@@ -408,6 +419,7 @@ def summarize(
                     "block_msd",
                     "transport",
                     "layer_CN",
+                    "residence_lags",
                     "rdf",
                     "hydrogen_residence",
                     "hydrogen_entry_follow_up",

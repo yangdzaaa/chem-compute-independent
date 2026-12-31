@@ -562,6 +562,7 @@ def compare_profiles(
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
     profile_layer_cn_nm: list[float] | None = None,
+    profile_residence_marker: str | None = None,
     profile_hydrogen_triple: list[int] | None = None,
     profile_hydrogen_pair: list[int] | None = None,
     residence_horizon_ps: float | None = None,
@@ -620,6 +621,13 @@ def compare_profiles(
                 profile_hydrogen_triple,
                 profile_hydrogen_pair,
             )
+            if profile_residence_marker is not None:
+                from .msd_region_profile import residence_curves
+
+                measured_residence = residence_curves(profile, profile_residence_marker)
+                if rows and rows[0]["residence_lags"]["layer_nm"] != measured_residence["layer_nm"]:
+                    raise ValueError("different outer edges in residence profiles")
+                row["residence_lags"] = measured_residence
             if profile_layer_cn_nm is not None:
                 from .interface_profile_statistics import layer_cn
 
@@ -762,6 +770,10 @@ def compare_profiles(
             from .alignment_report import artifacts as alignment_files
 
             files.extend(alignment_files(traces))
+        if profile_residence_marker is not None:
+            from .msd_report import residence_files
+
+            files.extend(residence_files(rows))
         if msd_comparison:
             from .msd_report import msd_files
 

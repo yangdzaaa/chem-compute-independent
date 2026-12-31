@@ -158,3 +158,78 @@ def region_curve(run: Record, marker: str, layer_nm: list[float], cohort: str) -
         ),
         image_sampling=series.get("image_sampling"),
     )
+
+
+def capture_residence(run: Record) -> Record:
+    """Keep exact pairs for both markers; these span the outer edges, not individual layers."""
+    fields = ("occupied_origins", "continuous_pairs", "intermittent_pairs")
+    source = run.get("residence_lags")
+    if source is None:
+        source = dict(
+            **run["survival_sampling"],
+            C=run["C"],
+            N=run["N"],
+            origin_lags_ps=run["origin_lags_ps"],
+            time_range_ps=run.get("time_range_ps") or [run["time_ps"][0], run["time_ps"][-1]],
+        )
+    return {
+        **{
+            k: source[k]
+            for k in (
+                "retained_stride",
+                "time_range_ps",
+                "maximum_observed_gap_ps",
+                "origin_lags_ps",
+            )
+        },
+        **{key: {k: source[key][k] for k in fields} for key in ("C", "N")},
+    }
+
+
+def residence_curves(profile: Record, marker: str) -> Record:
+    if marker not in ("C", "N") or not profile.get("edges_nm"):
+        raise ValueError("require C or N within the measured outer height edges")
+    curves = []
+    for run in profile["replicas"]:
+        stats = run.get("residence_lags")
+        if not stats:
+            raise ValueError(
+                "need residence_lag_frames or full max_lag_frames in the original analysis"
+            )
+        time = stats["origin_lags_ps"]
+        if (
+            not time
+            or time[0] != 0
+            or not np.isfinite(time).all()
+            or not (np.diff(time) > 0).all()
+            or len(time) > run["frames"]
+        ):
+            raise ValueError("invalid measured residence lags")
+        total = stats[marker]["occupied_origins"]
+        kept = stats[marker]["continuous_pairs"]
+        endpoints = stats[marker]["intermittent_pairs"]
+        observed = _occupancy(
+            dict(
+                initially_occupied_origins=total,
+                surviving_origins=kept,
+                reentered_origins=[b - a for a, b in zip(kept, endpoints, strict=True)],
+            ),
+            len(time),
+        )
+        curves.append(
+            dict(
+                **observed,
+                lag_ps=time,
+                seed=run.get("seed"),
+                time_range_ps=stats["time_range_ps"],
+                retained_stride=stats["retained_stride"],
+                maximum_observed_gap_ps=stats["maximum_observed_gap_ps"],
+            )
+        )
+    edges = profile["edges_nm"]
+    return dict(
+        marker=marker,
+        layer_nm=[edges[0], edges[-1]],
+        replicas=curves,
+        scope="All retained origins including pending density frames. Closed outer height interval; observed endpoints only. Compare original sampling intervals; occupied origins overlap. No pooling.",
+    )

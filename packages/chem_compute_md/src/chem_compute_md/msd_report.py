@@ -68,7 +68,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         series = list(motion["replicas"])
         if len(series) > 1 and motion["status"] == "common_grid":
             series.append(motion)
-        datasets = []
+        datasets: list[Record] = []
         for j, curve in enumerate(series):
             aggregate = curve is motion
             fit = motion if aggregate else curve.get("fit") or {}
@@ -168,26 +168,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                     ),
                 )
             )
-            for key, group in occupancy.items():
-                if key not in curve or all(v is None for v in curve[key]):
-                    continue
-                points = [
-                    dict(x=t, y=v, point_id=f"condition-{i}-run-{j}-lag-{k}")
-                    for k, (t, v) in enumerate(zip(curve["lag_ps"], curve[key], strict=True))
-                    if v is not None
-                ]
-                group.append(
-                    dict(
-                        dataset_id=f"condition-{i}-run-{j}",
-                        label=condition["label"]
-                        + (f" (seed {curve['seed']})" if curve.get("seed") is not None else ""),
-                        x_unit="ps",
-                        y_unit="1",
-                        points=points,
-                        source=datasets[-1]["source"],
-                        style=dict(marker="circle", marker_size_pt=5, width_pt=0),
-                    )
-                )
+            _add_occupancy(occupancy, condition, curve, i, j, datasets[-1]["source"])
             if len(series) == 1 and other:
                 datasets.append(
                     dict(
@@ -223,27 +204,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 (f"msd-{i}.png", render_plot(plot, dpi=160)),
             ]
         )
-    for key, slug, axis in (
-        ("retained_origin_fraction", "msd-retained", "Stayed at all observations"),
-        ("endpoint_occupied_fraction", "msd-endpoint", "In layer at endpoint, including returns"),
-    ):
-        if occupancy[key]:
-            region = conditions[0]["msd_comparison"]
-            lo, hi = region["layer_nm"]
-            plot = lag_plot(
-                slug,
-                f"{region['marker']} {lo:g} to {hi:g} nm, occupied origins",
-                occupancy[key],
-                None,
-                y_label=axis,
-                y_unit="1",
-            )
-            files.extend(
-                [
-                    (f"{slug}.plot.json", plot.model_dump_json().encode()),
-                    (f"{slug}.png", render_plot(plot, dpi=160)),
-                ]
-            )
+    if any(occupancy.values()):
+        files.extend(_occupancy_files(occupancy, conditions[0]["msd_comparison"], "msd"))
     files.append(("msd.csv", stream.getvalue().encode()))
     return files
 
@@ -277,3 +239,119 @@ def lag_plot(
             else [],
         )
     )
+
+
+def _add_occupancy(
+    occupancy: dict[str, list[Record]],
+    condition: Record,
+    curve: Record,
+    i: int,
+    j: int,
+    source: Record,
+) -> None:
+    for key, group in occupancy.items():
+        if key not in curve or all(v is None for v in curve[key]):
+            continue
+        points = [
+            dict(x=t, y=v, point_id=f"condition-{i}-run-{j}-lag-{k}")
+            for k, (t, v) in enumerate(zip(curve["lag_ps"], curve[key], strict=True))
+            if v is not None
+        ]
+        group.append(
+            dict(
+                dataset_id=f"condition-{i}-run-{j}",
+                label=condition["label"]
+                + (f" (seed {curve['seed']})" if curve.get("seed") is not None else ""),
+                x_unit="ps",
+                y_unit="1",
+                points=points,
+                source=source,
+                style=dict(marker="circle", marker_size_pt=5, width_pt=0),
+            )
+        )
+
+
+def _occupancy_files(
+    occupancy: dict[str, list[Record]], region: Record, prefix: str
+) -> list[tuple[str, bytes]]:
+    files = []
+    for key, slug, axis in (
+        ("retained_origin_fraction", "-retained", "Stayed at all observations"),
+        ("endpoint_occupied_fraction", "-endpoint", "In layer at endpoint, including returns"),
+    ):
+        if occupancy[key]:
+            slug = prefix + slug
+            lo, hi = region["layer_nm"]
+            plot = lag_plot(
+                slug,
+                f"{region['marker']} {lo:g} to {hi:g} nm, occupied origins",
+                occupancy[key],
+                None,
+                y_label=axis,
+                y_unit="1",
+            )
+            files.extend(
+                [
+                    (f"{slug}.plot.json", plot.model_dump_json().encode()),
+                    (f"{slug}.png", render_plot(plot, dpi=160)),
+                ]
+            )
+    return files
+
+
+def residence_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    fields = (
+        "initially_occupied_origins",
+        "surviving_origins",
+        "reentered_origins",
+        "retained_origin_fraction",
+        "endpoint_occupied_fraction",
+    )
+    writer.writerow(
+        [
+            "condition",
+            "seed",
+            "marker",
+            "lower_nm",
+            "upper_nm",
+            "start_ps",
+            "end_ps",
+            "stride",
+            "max_input_gap_ps",
+            "lag_ps",
+            *fields,
+        ]
+    )
+    occupancy: dict[str, list[Record]] = {
+        "retained_origin_fraction": [],
+        "endpoint_occupied_fraction": [],
+    }
+    for i, condition in enumerate(conditions):
+        region = condition["residence_lags"]
+        for j, curve in enumerate(region["replicas"]):
+            source = dict(
+                engine="md_analysis_interface",
+                source_sha256=condition["profile_sha256"],
+                source_ref=dict(file=condition["profile_file"], replica=str(j)),
+                data_note=region["scope"],
+            )
+            _add_occupancy(occupancy, condition, curve, i, j, source)
+            for k, lag in enumerate(curve["lag_ps"]):
+                writer.writerow(
+                    [
+                        condition["label"],
+                        curve["seed"],
+                        region["marker"],
+                        *region["layer_nm"],
+                        *curve["time_range_ps"],
+                        curve["retained_stride"],
+                        curve["maximum_observed_gap_ps"],
+                        lag,
+                        *(curve[key][k] for key in fields),
+                    ]
+                )
+    files = _occupancy_files(occupancy, conditions[0]["residence_lags"], "residence")
+    files.append(("residence.csv", stream.getvalue().encode()))
+    return files

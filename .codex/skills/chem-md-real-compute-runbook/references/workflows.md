@@ -178,6 +178,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+需留存时给上例加 `project_root`、`execute=true`、`profile_report={"destination":"res1","label":"A"}`。在该次或后续 `saved_profiles` 请求中指定 `profile_residence_marker="C"` 或 `"N"`，可取回全起点曲线。新全帧 `max_lag_frames` 的档案也可对照，要求最外两条高度边界相同。查 `residence.csv` 的实测起点、持续配对与离开后返回配对；`residence-retained` 和 `residence-endpoint` 分别画持续和允许返回的比例，不把不同采样间隔的原生点拼成均值，也不与首起点曲线混算。相同轨迹的不同抽样不是独立重复。
+
 **查某一层的 C–N 配对。** 按上例给 `layer_rdf_edges_nm`，全帧报告会保存每层配对计数、参照和 C 暴露量；有采样时钟时另存左端保持的实测时长积分。在原调用或后续 `saved_profiles` 中加 `profile_layer_cn_nm`（原始连续两个高度边界，如 `[0,0.5]`），再用 `profile_weighting="frame"` 或 `"elapsed"`。查 `conditions[].layer_CN`、`layer-cn.csv` 和 `layer-cn-*.plot.json`；图中 g(r) 在径向箱中心，配位数在上边界。只统计同一高度层中的 C→N（含分子内），不重新划层。lateral 用瞬时面积归一侧向环；slab 用各 C 被层面裁切的三维壳体积和该帧 N 数密度。二者不混算。空层留空，不将无中心记成零配位。各副本等权，缺支撑不对剩余副本求均值。高度箱左闭右开，最后一箱含上边界；不同径向网格按原生点显示，不插值。
 
 增量调用保留首轮 `resume_state`。先用首段计算，再用有序的完整段列表和旧状态调用。新增数据按实际 ps 加权，跨段时用上一观测值积分到下一有效观测点。

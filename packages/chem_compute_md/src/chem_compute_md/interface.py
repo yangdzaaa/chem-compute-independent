@@ -497,19 +497,21 @@ def analyze_frames(
                     alive = alive[:-1] & intervals[label][lag:]
                 n_origins = int(inside[: n - lag].sum())
                 origins.append(n_origins)
-                survival.append(float(alive.sum() / n_origins) if n_origins else None)
-                intermittent.append(
-                    float((inside[: n - lag] & inside[lag:]).sum() / n_origins)
-                    if n_origins
-                    else None
-                )
+                survival.append(int(alive.sum()))
+                intermittent.append(int((inside[: n - lag] & inside[lag:]).sum()))
                 delta = xy[lag:] - xy[: n - lag]
                 msd.append(
                     float((np.cross(delta, normal[: n - lag, None]) ** 2).sum(axis=2).mean())
                 )
             result[label].update(
-                survival_all_origins=survival,
-                intermittent_all_origins=intermittent,
+                continuous_pairs=survival,
+                intermittent_pairs=intermittent,
+                survival_all_origins=[
+                    a / b if b else None for a, b in zip(survival, origins, strict=True)
+                ],
+                intermittent_all_origins=[
+                    a / b if b else None for a, b in zip(intermittent, origins, strict=True)
+                ],
                 occupied_origins=origins,
             )
             result[label]["lateral_msd_nm2"] = msd

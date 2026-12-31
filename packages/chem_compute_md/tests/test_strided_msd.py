@@ -257,3 +257,59 @@ def test_streamed_survival_stdio(tmp_path):
             ] == [None] * 10
 
     asyncio.run(invoke())
+
+
+def test_saved_residence_comparison(tmp_path, monkeypatch):
+    import csv
+    import json
+    from pathlib import Path
+
+    paths, _, _ = _segments(tmp_path, excursions=True)
+    tool = "md_analysis_interface"
+    args = skill_example("chem-md-real-compute-runbook", tool, case="streamed_survival")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(**options):
+        reply = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool=tool,
+                arguments=dict(project_root=str(tmp_path), **options),
+            )
+        )
+        assert reply["status"] == "ok", str(reply)[:460]
+        return reply["result"]["profile_report"]["conditions"]
+
+    sources = []
+    full = args.copy()
+    del full["residence_lag_frames"]
+    full.update(detail="full", stride=1, max_lag_frames=9)
+    for name, opts in [("stream", args), ("complete", full)]:
+        row = call(**opts, execute=True, profile_report=dict(destination=name, label=name))[0]
+        sources.append(
+            dict(path=f"{name}/profile-0.json", sha256=row["profile_sha256"], label=name)
+        )
+    for path in [*paths, tmp_path / "top.gro"]:
+        Path(path).unlink()
+    result = call(
+        saved_profiles=sources,
+        profile_residence_marker="C",
+        execute=True,
+        profile_report=dict(destination="again"),
+    )
+    assert [row["residence_lags"]["replicas"][0]["retained_stride"] for row in result] == [3, 1]
+    dest = tmp_path / "again"
+    with (dest / "residence.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 20
+    assert [
+        int(rows[1][k])
+        for k in ("initially_occupied_origins", "surviving_origins", "reentered_origins")
+    ] == [9, 8, 1]
+    plot = json.loads((dest / "residence-retained.plot.json").read_text())
+    assert [s["points"][1]["x"] for s in plot["datasets"]] == [0.75, 0.25]
+    assert plot["datasets"][0]["points"][1]["y"] == pytest.approx(8 / 9)
+    second = call(saved_profiles=sources, profile_residence_marker="N")
+    assert second[0]["residence_lags"]["replicas"][0]["retained_origin_fraction"] == [1] * 10
