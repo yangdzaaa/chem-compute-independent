@@ -177,3 +177,60 @@ def test_fidelity_comparison_does_not_mix_reaction_sites_or_quantities(
     changed = ml(panel)["receipt"]["layers"]["A"]
     assert changed["test"]["paired"]["count"] == 0 and changed["test"]["paired"]["baseline_mae"] is None
     assert changed["excluded_pairs"]["s09"] == ["missing_or_different_energy_kind"]
+
+
+def test_archived_sparse_layer_parity_keeps_only_measured_fold_or_test_rows(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    import csv
+    import io
+    from xml.etree import ElementTree
+
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    root, ml, _, _ = workflow
+    panel = _panel()
+    for subject in panel["subjects"]:
+        subject.update(element="Cu", species="O")
+    panel["layers"][1]["coverage"] = 0.5
+    result = ml(panel)
+    receipt = result["receipt"]
+    layer = receipt["layers"]["B"]
+    query = dict(operation="grouped_parity_v1", **_save(root / "panel.json", result), layer="B",
+                 scope="independent_test", export_format="csv")
+    response = ml(query)
+    assert response["status"] == "ok", str(response)[:500]
+    report = response["receipt"]
+    assert not response["training_executed"] and not report["inference_executed"]
+    assert report["missing_labels"] == ["s10"]
+    assert report["intervals"]["status"] == "empirical"
+    assert report["overall"]["model"]["group_mae"] == pytest.approx(layer["test"]["macro_mae"])
+    rows = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+    by_id = {row["sample_id"]: row for row in layer["test_predictions"]}
+    assert {r["sample_id"] for r in rows} == set(by_id) == {"s08", "s09", "s11"}
+    worst = report["worst_samples"][0]
+    assert worst["sample_id"] == max(by_id, key=lambda k: abs(by_id[k]["prediction"] - by_id[k]["label"]))
+    for row in rows:
+        point = by_id[row["sample_id"]]
+        source = layer["observations"][int(row["observation_index"])]
+        assert row["observation_id"] == source["label_evidence"]["observation_id"]
+        assert float(row["label"]) == source["label"] == point["label"]
+        assert row["unit"] == "eV" and row["target"] == "pathB" and row["layer"] == "B"
+        assert float(row["prediction_minus_label"]) == pytest.approx(point["prediction"] - point["label"])
+        assert float(row["interval_lower"]) == point["lower"]
+    for plot in ("parity", "absolute_error"):
+        figure = ml(dict(query, plot=plot, export_format="svg"))["receipt"]
+        doc = ElementTree.fromstring(figure["export"]["content"])
+        assert doc.findtext("{*}metadata") == report["points_sha256"] == rows[0]["points_sha256"]
+        assert {str(el.text).split(" ·")[0] for el in doc.findall(".//{*}title")} == set(by_id)
+        assert "pathB (eV)" in "".join(doc.itertext())
+    oof = ml(dict(query, scope="out_of_fold"))["receipt"]
+    assert oof["points_sha256"] != report["points_sha256"]
+    assert {r["sample_id"] for r in oof["worst_samples"]} == set(receipt["folds"])
+    assert "intervals" not in oof and oof["missing_labels"] == []
+    # Dropping a hard case is invalid even if the file and panel hashes were recomputed.
+    layer["test_predictions"].pop()
+    receipt.pop("receipt_sha256")
+    receipt["receipt_sha256"] = digest(receipt)
+    query.update(_save(root / "partial.json", result))
+    assert "prediction_membership_mismatch" in ml(query)["message"]

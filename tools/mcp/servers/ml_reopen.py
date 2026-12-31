@@ -81,6 +81,7 @@ class GroupedParity(SavedRegression):
 
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
+    layer: str | None = Field(default=None, min_length=1)
     source_table: JoinedCsv | None = None
     review: ResidualReview | None = None
     compare_to: SavedRegression | None = None
@@ -97,7 +98,11 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         raise ValueError("absolute_error_plot_requires_svg")
     if options.compare_to and options.linear_feature is not None:
         raise ValueError("parity_choose_saved_comparison_or_linear_reference")
-    receipt = _read(project, options)
+    if options.layer is not None and (options.source_table or options.compare_to):
+        raise ValueError("saved_sparse_use_layer_scope_and_export_only")
+    receipt = _receipt(
+        _read_project_json(project, options), operation="sparse_multiobjective_v1" if options.layer else None,
+    )
     comparison = (
         (_read(project, options.compare_to), options.compare_to.expected_file_sha256)
         if options.compare_to else None
@@ -110,7 +115,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
         options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
-        review=options.review.model_dump() if options.review else None,
+        review=options.review.model_dump() if options.review else None, layer=options.layer,
     )
 
 
@@ -279,10 +284,10 @@ def _read(project: Path, source: SavedRegression) -> JsonDict:
     return _receipt(_read_project_json(project, source))
 
 
-def _receipt(data: JsonDict, *, joint: bool = False) -> JsonDict:
-    operations = ("multiobjective_matrix_v1",) if joint else ("matrix_regression_v1", "grouped_regression_v1")
+def _receipt(data: JsonDict, *, operation: str | None = None) -> JsonDict:
+    operations = (operation,) if operation else ("matrix_regression_v1", "grouped_regression_v1")
     if "result" in data and isinstance(data["result"], dict):
-        if joint and data.get("result_status", "ok") != "ok":
+        if operation and data.get("result_status", "ok") != "ok":
             raise ValueError("invalid_saved_regression_envelope")
         data = data["result"]
     if "receipt" in data:
@@ -393,7 +398,7 @@ def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
 def reopen_joint(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
     """Read the original joint receipt. Never assemble models from different fits."""
     source = SavedJointRegression.model_validate(request["bundle"])
-    receipt = _receipt(_read_project_json(project, source), joint=True)
+    receipt = _receipt(_read_project_json(project, source), operation="multiobjective_matrix_v1")
     bundle, targets = receipt.get("bundle"), receipt.get("targets")
     if not isinstance(bundle, dict) or receipt.get("bundle_sha256") != request["expected_bundle_sha256"]:
         raise ValueError("saved_joint_bundle_mismatch")

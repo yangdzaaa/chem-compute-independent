@@ -312,8 +312,7 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None, audit: JsonDic
     )
 
 
-def _check_metrics(receipt: JsonDict, scope: str, summary: JsonDict) -> None:
-    saved = receipt.get("test_metrics" if scope == "independent_test" else "metrics")
+def _check_metrics(saved: JsonDict | None, summary: JsonDict) -> None:
     if not isinstance(saved, dict) or saved.get("count") != summary["rows"] or any(
         not finite_number(saved.get(key))
         or not isclose(saved[key], summary["row_" + key], rel_tol=1e-12, abs_tol=1e-14)
@@ -405,15 +404,106 @@ def _pair(
     return link
 
 
+def _sparse_points(panel: JsonDict, key: str, scope: str) -> tuple[JsonDict, list[JsonDict], JsonDict]:
+    """Only score retained measured rows. The panel need not contain a model or input table."""
+    from statistics import median
+
+    from chem_compute_ml.sparse_multiobjective import SparseObservation
+
+    if panel.get("method") != "sparse_multiobjective_v1" or (
+        digest({k: v for k, v in panel.items() if k != "receipt_sha256"}) != panel.get("receipt_sha256")
+    ):
+        raise ValueError("saved_sparse_panel_digest_mismatch")
+    layer = panel["layers"].get(key)
+    if not layer or layer["key"] != key or layer["status"] != "evaluated":
+        raise ValueError("saved_sparse_layer_not_evaluable:" + key)
+    groups, folds = panel["groups"], panel["folds"]
+    test = scope == "independent_test"
+    train, held, calibration = set(folds), set(panel["test_subjects"]), set(panel["calibration_subjects"])
+    partitions = (train, held, calibration)
+    if set(groups) != train | held | calibration or len(groups) != sum(map(len, partitions)):
+        raise ValueError("saved_sparse_partition_mismatch")
+    owners: dict[str, tuple[int, int | None]] = {}
+    for index, part in enumerate(partitions):
+        for sid in part:
+            slot = (index, folds.get(sid))
+            if owners.setdefault(groups[sid], slot) != slot:
+                raise ValueError("saved_sparse_group_leakage:" + sid)
+    obs = [SparseObservation.model_validate(r) for r in layer["observations"]]
+    labels = {r.sample_id: r.label for r in obs}
+    target = layer["target"]
+    if (
+        len(labels) != len(obs) or not labels.keys() <= groups.keys()
+        or any(layer[name] != len(split & labels.keys()) for name, split in zip(
+            ("train_count", "test_count", "calibration_count"), partitions, strict=True,
+        ))
+        or any(r.label_evidence.unit != target["unit"] for r in obs)
+    ):
+        raise ValueError("saved_sparse_invalid_observations")
+    part = held if test else train
+    saved = layer["test_predictions" if test else "oof_predictions"]
+    lookup = {row["sample_id"]: row for row in saved}
+    if len(saved) != len(lookup) or lookup.keys() != part & labels.keys():
+        raise ValueError("saved_sparse_prediction_membership_mismatch")
+    if not lookup:
+        raise ValueError("saved_sparse_no_measured_rows_in_scope")
+    features = {f["name"]: f["unit"] for f in panel["features"]}
+    points = []
+    measured_train = sorted(train & labels.keys())
+    for index, record in enumerate(obs):
+        sid = record.sample_id
+        if sid not in part:
+            continue
+        row = lookup[sid]
+        training = [k for k in measured_train if test or folds[k] != folds[sid]]
+        if (
+            row["group"] != groups[sid] or row["label"] != record.label or row.get("fold") != folds.get(sid)
+            or not training or row["baseline_prediction"] != median(labels[k] for k in training)
+            or not finite_number(row["prediction"]) or not finite_number(row["ridge_prediction"])
+            or not set(row["outside_features"]) <= features.keys()
+        ):
+            raise ValueError("saved_sparse_prediction_mismatch:" + sid)
+        evidence = record.label_evidence
+        error = row["prediction"] - record.label
+        points.append(dict(
+            sample_id=sid, layer=key, fidelity=layer["fidelity"], reference=layer["reference"],
+            material_id=row.get("material_id"), parent_id=row.get("parent_id"),
+            energy_kind=layer.get("energy_kind"), settings_hash=layer["settings_hash"],
+            group=groups[sid], fold=folds.get(sid, "test"), observation_index=index,
+            observation_id=evidence.observation_id, label_artifact_sha256=evidence.artifact_sha256,
+            label_kind=evidence.kind, method=evidence.method, structure_sha256=(panel.get("structure_groups") or {}).get(sid),
+            label=record.label, prediction=row["prediction"], prediction_minus_label=error, absolute_error=abs(error),
+            training_median=row["baseline_prediction"], training_median_absolute_error=abs(row["baseline_prediction"] - record.label),
+            ridge_prediction=row["ridge_prediction"], training_groups=len({groups[k] for k in training}), weight=1.0,
+            outside_selected_features=[dict(name=n, unit=features[n]) for n in row["outside_features"]],
+        ))
+    if test:
+        support = layer["calibration"]
+        if support["status"] not in ("empirical", "insufficient_calibration_groups"):
+            support = {}
+        _test_intervals(points, lookup, support, layer["coverage"])
+    return target, points, dict(
+        layer=key, fidelity=layer["fidelity"], missing_labels=sorted(part - labels.keys()),
+        panel_sha256=panel["receipt_sha256"], subject_sha256=panel["subject_sha256"],
+        training_request_sha256=layer["request_sha256"],
+    )
+
+
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
     comparison: tuple[JsonDict, str] | None = None, plot: str = "parity", feedback_round: bool = False,
-    *, review: JsonDict | None = None,
+    *, review: JsonDict | None = None, layer: str | None = None,
 ) -> JsonDict:
     import numpy as np
 
-    target, points, linear = _points(receipt, scope, weights, linear_feature)
+    if layer is not None:
+        if comparison or feedback_round or linear_feature or weights or table_sha or review:
+            raise ValueError("saved_sparse_use_layer_scope_and_export_only")
+        target, points, panel_info = _sparse_points(receipt, layer, scope)
+        linear = None
+    else:
+        target, points, linear = _points(receipt, scope, weights, linear_feature)
     if feedback_round and (comparison is None or scope != "independent_test"):
         raise ValueError("feedback_comparison_requires_independent_test_and_parent")
     link = _pair(receipt, comparison[0], points, scope, weights, feedback_round) if comparison else None
@@ -451,9 +541,28 @@ def grouped_parity(
         )
 
     overall = scores(slice(None))
-    _check_metrics(receipt, scope, overall["model"])
+    if layer is not None:
+        test = scope == "independent_test"
+        retained = receipt["layers"][layer]["test" if test else "oof"]
+        _check_metrics(retained, overall["model"])
+        if not isclose(retained["macro_mae"], overall["model"]["group_mae"], rel_tol=1e-12, abs_tol=1e-14):
+            raise ValueError("saved_sparse_group_metric_mismatch")
+        report = dict(
+            schema_version="chem.compute.ml.grouped_parity.v1", **panel_info, scope=scope, target=target,
+            file_sha256=file_sha, points_sha256=digest([scope, target, points]), overall=overall,
+            worst_groups=sorted(by_group, key=lambda g: (-g["model_mae"], g["group"]))[:10],
+            worst_samples=sorted(points, key=lambda r: (-r["absolute_error"], r["sample_id"]))[:10],
+            outside_rows=int(outside.sum()), refitted=False, inference_executed=False,
+            limitation="Measured rows in this layer only. Range flags retained, not recalculated. "
+                       "Observation index is zero-based in the saved layer, not the original input. Sources not reread.",
+        )
+        if test:
+            report["intervals"] = _interval_summary(points)
+        return _export(points, by_group, report, export_format, plot)
+    metric_key = "test_metrics" if scope == "independent_test" else "metrics"
+    _check_metrics(receipt.get(metric_key), overall["model"])
     if comparison is not None:
-        _check_metrics(comparison[0], scope, overall["comparison"])
+        _check_metrics(comparison[0].get(metric_key), overall["comparison"])
     # Each point enters exactly one bin, using only that point's training fold.
     bins: dict[tuple[str, bool, bool | None], list[int]] = defaultdict(list)
     for index, row in enumerate(points):
@@ -525,6 +634,12 @@ def grouped_parity(
         report["limitation"] += " Some folds trained on one group only. Descriptive errors, not transfer evidence."
     if review:
         report["review"] = _residual_review(points, receipt["request"]["rows"], by_group, report, **review)
+    return _export(points, by_group, report, export_format, plot)
+
+
+def _export(
+    points: list[JsonDict], by_group: list[JsonDict], report: JsonDict, export_format: str | None, plot: str,
+) -> JsonDict:
     if export_format:
         if export_format == "csv":
             content = _csv(points, by_group, report)
@@ -640,6 +755,12 @@ def _bounds(row: JsonDict, prefix: str, unit: str) -> str:
 
 
 def _point_origin(row: JsonDict, unit: str) -> str:
+    if "observation_index" in row:
+        return (
+            f' · reference: {row["label"]:.12g} {unit} · layer: {escape(row["layer"])}'
+            f' · group: {escape(row["group"])} · observation index: {row["observation_index"]}'
+            f' · declared observation: {escape(row["observation_id"])} ({row["label_artifact_sha256"][:12]})'
+        )
     origin = (
         f' · reference: {row["label"]:.12g} {unit} · parent: {escape(row["parent_id"])}'
         f' · request index: {row["request_index"]} · parent overlap: {row["parent_in_training"]}'
@@ -665,6 +786,7 @@ def _outside(row: JsonDict, prefix: str = "") -> str:
     return "".join(
         f' · {escape(item["name"])}: {item["value"]:.8g} {escape(item["unit"])}'
         f' outside [{item["train_min"]:.8g}, {item["train_max"]:.8g}]'
+        if "value" in item else f' · outside: {escape(item["name"])} ({escape(item["unit"])})'
         for item in columns[:3]
     ) + (f" · {omitted} more outside selected ranges" if omitted else "")
 
@@ -696,14 +818,18 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         span = max(abs(lo) * .1, 1.0)
         if not error_plot:
             lo -= span / 2
-    transfer = report["transfer"]
-    elements = transfer["element_rows"]
-    footer = (
-        f'Rows · element seen {elements["seen"]} / unseen {elements["unseen"]} / unknown {elements["unknown"]}'
-        f' · parent overlap {transfer["overlapping_parent_rows"]}'
-    )
-    if linear:
-        footer += f' · Linear outside {transfer["outside_linear_rows"]}'
+    if "layer" in report:
+        footer = (f'Layer {escape(report["layer"])} · {escape(report["fidelity"])} · '
+                  f'{len(report["missing_labels"])} missing labels not scored')
+    else:
+        transfer = report["transfer"]
+        elements = transfer["element_rows"]
+        footer = (
+            f'Rows · element seen {elements["seen"]} / unseen {elements["unseen"]} / unknown {elements["unknown"]}'
+            f' · parent overlap {transfer["overlapping_parent_rows"]}'
+        )
+        if linear:
+            footer += f' · Linear outside {transfer["outside_linear_rows"]}'
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
     height = 808 if "intervals" in report else 780
