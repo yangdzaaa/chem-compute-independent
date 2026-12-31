@@ -320,6 +320,18 @@ def outcar_harmonic_thermochemistry(outcar: Path, **settings: Any) -> dict[str, 
     return evaluate_outcar_spectrum(read_outcar_spectrum(outcar), **settings)
 
 
+def _mode_energy_issue(wavenumber_cm1: float, energy_ev: float) -> str | None:
+    """Compare the printed columns, allowing one-decimal meV rounding."""
+    from scipy.constants import c, electron_volt, h
+
+    if not math.isfinite(energy_ev) or energy_ev <= 0:
+        return "nonpositive_or_nonfinite_frequency_energy"
+    converted = abs(wavenumber_cm1) * 100 * c * h / electron_volt
+    if not math.isclose(converted, energy_ev, abs_tol=0.00005, rel_tol=1e-5):
+        return "frequency_wavenumber_and_mev_disagree"
+    return None
+
+
 def evaluate_outcar_spectrum(
     spectrum: dict[str, Any], *, temperature: float, expected_mode_count: int, transition_state: bool = False,
     temperatures: list[float] | None = None, minimum_frequency_cm1: float | None = None,
@@ -342,15 +354,9 @@ def evaluate_outcar_spectrum(
         raise ValueError("frequency_mode_count_mismatch")
     if any(mode["cm1"] == 0 for mode in modes):
         raise ValueError("zero_frequency_requires_explicit_method")
-    if any(not math.isfinite(mode["energy_ev"]) or mode["energy_ev"] <= 0 for mode in modes):
-        raise ValueError("nonpositive_or_nonfinite_frequency_energy")
-    from scipy.constants import c, electron_volt, h
-
-    # Compare the two printed columns, allowing rounded one-decimal meV output.
     for mode in modes:
-        converted = abs(mode["cm1"]) * 100 * c * h / electron_volt
-        if not math.isclose(converted, mode["energy_ev"], abs_tol=0.00005, rel_tol=1e-5):
-            raise ValueError("frequency_wavenumber_and_mev_disagree")
+        if issue := _mode_energy_issue(mode["cm1"], mode["energy_ev"]):
+            raise ValueError(issue)
     imaginary = [mode for mode in modes if mode["imaginary"]]
     if len(imaginary) != int(transition_state):
         raise ValueError("unexpected_imaginary_mode_count")
@@ -1490,13 +1496,16 @@ def assess_directory(
             if not all(math.isfinite(mode[key]) for key in ("cm1", "energy_ev")):
                 blockers.append("frequency_mode_nonfinite")
                 continue
-            energy = abs(mode["energy_ev"])
+            energy = mode["energy_ev"]
             if mode["imaginary"]:
+                energy = abs(energy)
                 if policy == "reject" or abs(mode["cm1"]) > maximum:
                     blockers.append("imaginary_mode_rejected")
                 corrections.append({**mode, "policy": policy, "used_energy_ev": energy})
-            if energy <= 0:
+            if energy == 0:
                 blockers.append("zero_frequency_requires_explicit_method")
+            elif issue := _mode_energy_issue(mode["cm1"], energy):
+                blockers.append(issue)
             energies.append(energy)
         if not blockers:
             thermal = harmonic_frequency_correction(energies, temperature)
