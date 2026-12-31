@@ -479,13 +479,10 @@ def _match(params, read, result):
     ))
 
 
-def check_initial_direction(
-    data: dict[str, Any], mode_cm1: float, frame: tuple[list[int], list[list[float]]],
-    order: list[int], path: dict[str, Any], limit: float,
-) -> dict[str, Any]:
-    """Compare the signed change in pair distances, independent of rigid orientation."""
-    if not finite(limit) or not 0 < limit <= 1:
-        raise ValueError("invalid_irc_mode_overlap_threshold")
+def cartesian_imaginary_mode(
+    data: dict[str, Any], mode_cm1: float, frame: tuple[list[int], list[list[float]]], order: list[int],
+) -> tuple[int, NDArray[np.float64], NDArray[np.float64]]:
+    """Find one printed Cartesian vector on precisely the reviewed stationary frame."""
     matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if finite(f) and f < 0 and abs(f - mode_cm1) <= 0.1]
     displacements = data.get("vibdisps") or []
     coordinates = data.get("atomcoords") or []
@@ -506,6 +503,18 @@ def check_initial_direction(
     norm = np.linalg.norm(vector)
     if norm <= 1e-12:
         raise ValueError("imaginary_displacement_direction_unavailable")
+    return matches[0], parsed, vector
+
+
+def check_initial_direction(
+    data: dict[str, Any], mode_cm1: float, frame: tuple[list[int], list[list[float]]],
+    order: list[int], path: dict[str, Any], limit: float,
+) -> dict[str, Any]:
+    """Compare the signed change in pair distances, independent of rigid orientation."""
+    if not finite(limit) or not 0 < limit <= 1:
+        raise ValueError("invalid_irc_mode_overlap_threshold")
+    index, parsed, vector = cartesian_imaginary_mode(data, mode_cm1, frame, order)
+    norm = np.linalg.norm(vector)
     step = 1e-4 * vector / norm
     direction = pdist((parsed + step)[order]) - pdist((parsed - step)[order])
     overlap = {}
@@ -519,5 +528,5 @@ def check_initial_direction(
     if overlap["forward"] * overlap["reverse"] > -(limit * limit) or min(map(abs, overlap.values())) < limit:
         raise ValueError("irc_initial_displacements_off_imaginary_mode")
     return {"signed_overlap": overlap, "min_abs_overlap": limit, "coordinates": "pair_distances",
-            "frequency_cm1": mode_cm1, "source_mode_index": matches[0],
-            "source_frequency_cm1": data["vibfreqs"][matches[0]]}
+            "frequency_cm1": mode_cm1, "source_mode_index": index,
+            "source_frequency_cm1": data["vibfreqs"][index]}

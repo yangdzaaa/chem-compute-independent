@@ -90,7 +90,10 @@ def render_continuation(record, role, settings, segment):
         }
     jobs = {}
     for direction in settings["stems"]:
-        if role == "transition_state":
+        signed = settings["signed_seeds"][direction] if settings.get("phase") == "mode_seeds" else None
+        coordinates = signed["coordinates"] if signed else seed["coordinates"]
+        title = signed["candidate_id"] if signed else settings["title"]
+        if role == "transition_state" and not signed:
             orca_direction = "backward" if direction == "reverse" else direction
             irc = (
                 f"%irc\n  Direction {orca_direction}\n"
@@ -101,7 +104,7 @@ def render_continuation(record, role, settings, segment):
             irc = ""
             keywords = f"{method_basis} Opt Freq NoAutoStart"
         text = conformer_input(
-            {**seed, "candidate_id": settings["title"]},
+            {**seed, "coordinates": coordinates, "candidate_id": title},
             {**settings, "keywords": keywords},
         )
         jobs[direction] = text.replace("* xyz ", irc + "* xyz ", 1)

@@ -339,6 +339,7 @@ def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_ang
     return {"atomnos": data["atomnos"], "frames": frames, "unit": "angstrom", "mode_index": mode_index,
         "frequency_cm1": data.get("vibfreqs", [])[mode_index], "analysis_id": document["analysis_id"],
         "amplitude_angstrom": amplitude_angstrom, "displacement_convention": displacement_convention,
+        "frame_index": frame_index % len(data["atomcoords"]),
         "normalization": "maximum Cartesian atom displacement equals requested amplitude"}
 
 

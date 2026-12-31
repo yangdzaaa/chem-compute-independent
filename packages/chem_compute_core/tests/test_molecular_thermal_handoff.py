@@ -725,6 +725,61 @@ def test_matched_irc_to_openable_structures_and_pinned_barrier(analysis, engine)
     assert "reaction_request" not in blocked and "structures" not in blocked
 
 
+def _check_mode_seeds(root, call, parent, scene, name):
+    engine = parent["engine"]
+    params = deepcopy(parent["parameters"]["prepare"])
+    params.update(phase="mode_seeds", mode_review=scene["source"],
+                  expected_sha256=hashlib.sha256((root / parent["source_path"]).read_bytes()).hexdigest())
+    for key in ("max_steps", "paths", "thermal", "minima", "write_stationary_xyz"):
+        params.pop(key, None)
+    request = dict(parent, output_stem=name, parameters=dict(prepare=params))
+    result = call(**request)
+    assert result["status"] == "inputs_ready", result
+    assert set(j["sign"] for j in result["jobs"]) == {-1, 1}
+    assert "reaction_request" not in result and not result["scientifically_qualified"]
+    for job in result["jobs"]:
+        text = (root / job["input"]["path"]).read_text()
+        assert job["task_family"] == "opt_freq" and "direction" not in job
+        assert "Opt Freq" in text and "IRC" not in text and "0 2\n" in text
+        assert job["candidate_id"] in text
+        assert job["atom_map"] == params.get("parent_atom_map", [0, 1, 2])
+        assert "NoAutoStart" in text if engine == "orca" else "Guess=Read" not in text
+        x = float(next(line for line in text.splitlines() if line.startswith("H ")).split()[1])
+        assert x == pytest.approx(1.4 + job["sign"] * scene["source"]["amplitude_angstrom"])
+    assert all(j["input"]["reused"] for j in call(**request)["jobs"])
+    wrong = deepcopy(request)
+    wrong["output_stem"] += "-wrong"
+    wrong["parameters"]["prepare"]["mode_review"]["frequency_cm1"] = -101
+    assert call(**wrong)["status"] == "blocked"
+    assert not list(root.glob(wrong["output_stem"] + "*"))
+
+
+def _direct_mode_review(root, call, engine):
+    request = _example(engine, "mode_seeds")
+    options = request["parameters"]["prepare"]
+    gaussian = engine == "gaussian"
+    solvent = "SCRF=(SMD,Solvent=Water)" if gaussian else "CPCM(Water)"
+    path = root / request["source_path"]
+    path.write_text((root / "ts.out").read_text().replace("def2-SVP", "def2-SVP " + solvent))
+    options["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    modes = path if gaussian else root / "ts.hess"
+    if not gaussian:
+        options["irc_mode_source"]["expected_sha256"] = hashlib.sha256(modes.read_bytes()).hexdigest()
+    document = call(operation="import", engine=engine, source_path=modes.name, segment_index=0)["document"]
+    scene = call(operation="vibration", document=document, parameters=dict(
+        mode_index=options["mode_review"]["mode_index"], amplitude_angstrom=.07, frame_count=4))
+    options["mode_review"] = scene["source"]
+    result = call(**request)
+    assert result["status"] == "inputs_ready" and len(result["jobs"]) == 2, result
+    for job in result["jobs"]:
+        text = (root / job["input"]["path"]).read_text()
+        assert solvent in text and "0 2\n" in text and job["atom_map"] == [1, 0, 2]
+        x = float(next(line for line in text.splitlines() if line.strip().startswith("H ")).split()[1])
+        assert x == pytest.approx(1.4 + job["sign"] * .07)
+    options["mode_review"]["analysis_id"] = "analysis." + "0" * 64
+    assert call(**request)["blockers"] == ["reviewed_mode_source_revision_mismatch"]
+
+
 def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(analysis):
     from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
         END,
@@ -776,6 +831,8 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     assert prepared["mode_check"]["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
     scene = call(**prepared["vibration_request"])
     assert scene["source"]["frequency_cm1"] == -100
+    _check_mode_seeds(root, call, request, scene, "signed-gaussian")
+    _direct_mode_review(root, call, "gaussian")
     gate = call(**request)
     assert gate["status"] == "endpoints_matched", gate
     assert "1.860000" in (root / gate["structures"]["product"]["path"]).read_text()
@@ -871,6 +928,9 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear)
     scene = call(**vibration)
     assert scene["source"]["frequency_cm1"] == -100
     assert scene["atomnos"] == prepare["irc"]["atomnos"]
+    _check_mode_seeds(root, call, request, scene, f"signed-orca-{mode}")
+    if linear:
+        _direct_mode_review(root, call, "orca")
     assert [frame[2][0] for frame in scene["frames"]] == pytest.approx([1.4, 1.5, 1.4, 1.3])
     assert all(frame[:2] == scene["frames"][0][:2] for frame in scene["frames"])
     direct = call(operation="vibration", document=imported["document"],

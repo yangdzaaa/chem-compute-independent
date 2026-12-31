@@ -12,10 +12,12 @@ from chem_compute_core.molecular_irc import (
     ROLES,
     _rmsd,
     assess_paths,
+    cartesian_imaginary_mode,
     check_isotopes,
     check_minimum_modes,
     check_model,
     check_spin,
+    continuation_seed,
     expected_bonds,
     mapped_frames,
     mode_recovery,
@@ -23,6 +25,7 @@ from chem_compute_core.molecular_irc import (
 )
 from chem_compute_core.molecular_reactions import (
     _bind_frequency,
+    _paired_hess,
     _verify_thermal_source,
     project_irc_mode,
 )
@@ -66,6 +69,10 @@ def prepare_irc_jobs(service, request):
             raise ValueError("distinct_irc_directions_required")
         if type(settings["max_steps"]) is not int or settings["max_steps"] < 2:
             raise ValueError("irc_max_steps_must_be_at_least_two")
+    elif phase == "mode_seeds":
+        if not settings.get("expected_sha256") or type(request.get("segment_index")) is not int:
+            raise ValueError("pinned_ts_segment_required_for_displacements")
+        role, directions = "transition_state", []
     elif phase == "endpoint":
         role = settings["direction"]
         if role not in ("forward", "reverse"):
@@ -78,12 +85,15 @@ def prepare_irc_jobs(service, request):
         for direction in directions
     }
     spec = _parent_spec(request, settings)
-    if role == "transition_state" and "optimization" in settings:
+    if role == "transition_state":
         record, source, title = _transition_state(service, engine, version, reader, service._source,
-                                                   spec, settings, names)
+                                                   spec, settings, names or None)
     else:
         record, source, title = _read_output(service, engine, version, reader, service._source,
                                              spec, role, settings, names)
+    if phase == "mode_seeds":
+        result = _mode_jobs(service, engine, record, source, settings, reader, stem)
+        return {"status": "ok", "result": result}
     jobs = [_write_job(service, engine, name, direction, phase, record["inputs"][direction])
             for direction, name in names.items()]
     return {"status": "ok", "result": {
@@ -508,6 +518,105 @@ def _next_jobs(service, request, settings, stem):
     elif any(row["status"] == "awaiting_output" for row in rows.values()):
         result["status"] = "awaiting_output"
     return {"status": "ok", "result": result}
+
+
+def _mode_jobs(
+    service: Any, engine: str, parent: dict[str, Any], source: dict[str, Any], settings: dict[str, Any],
+    reader: Any, stem: str,
+) -> dict[str, Any]:
+    """Use the reviewed scene only as a selection; derive both geometries again from the pinned output."""
+    from chem_compute_core.molecular_analysis import checked_mode_document, vibration_frames
+
+    review = settings["mode_review"]
+    amplitude = review["amplitude_angstrom"]
+    if (not finite(amplitude) or amplitude <= 0 or review.get("displacement_convention") != "cartesian"
+            or review.get("unit") != "angstrom"):
+        raise ValueError("positive_reviewed_cartesian_amplitude_required")
+    irc = settings["irc"]
+    if parent["state"] != [irc["charge"], irc["multiplicity"]]:
+        raise ValueError("transition_state_state_mismatch")
+    if "isotope_masses_amu" in irc:
+        raise ValueError("irc_seed_requires_explicit_isotope_input")
+    mapping = settings.get("parent_atom_map", list(range(len(irc["atomnos"]))))
+    xyz = mapped_frames(parent, mapping, irc["atomnos"], "transition_state")[-1]
+    frame = (irc["atomnos"], xyz.tolist())
+    # Confirm stationarity, mode inventory, threshold and electronic state
+    # independently of any values sent back from the visualization host.
+    continuation_seed(parent, "transition_state", settings)
+    path, segment = source["path"], source["segment"]["segment_index"]
+    raw, digest = service._source(path)
+    if digest != source["sha256"]:
+        raise ValueError("irc_preparation_source_revision_mismatch")
+    binding = review.get("mode_binding")
+    companion = settings.get("irc_mode_source")
+    if binding is not None:
+        if (binding["thermal_path"] != path or binding["thermal_segment_index"] != segment
+                or binding["atom_map"] != mapping):
+            raise ValueError("reviewed_mode_stationary_source_mismatch")
+        for file, revision in binding["witnesses"].items():
+            if service._source(file)[1] != revision:
+                raise ValueError("vibration_witness_revision_mismatch")
+        if binding["path"] != path and companion is None:
+            companion = dict(path=binding["path"], expected_sha256=binding["sha256"])
+    ref, index, expected = path, segment, digest
+    if companion is not None:
+        ref, index, expected = companion["path"], 0, companion["expected_sha256"]
+        if engine != "orca" or not ref.lower().endswith(".hess"):
+            raise ValueError("orca_hess_displacements_required")
+    document = service.execute(dict(operation="import", engine=engine, source_path=ref, segment_index=index))["document"]
+    if document["source"]["sha256"] != expected or document["analysis_id"] != review["analysis_id"]:
+        raise ValueError("reviewed_mode_source_revision_mismatch")
+    if companion is not None:
+        stationary = reader(path, raw, segment_index=segment, irc_role="stationary") if (
+            "optimization" not in settings) else parent
+        _paired_hess(stationary, document)
+    data = document["data"]
+    mode, _, _ = cartesian_imaginary_mode(data, min(parent["frequencies_cm1"]), frame, mapping)
+    if mode != review["mode_index"] or data["vibfreqs"][mode] != review["frequency_cm1"]:
+        raise ValueError("reviewed_mode_selection_mismatch")
+    if binding is not None:
+        checked_mode_document(document, dict(mode_binding=binding, mode_index=mode))
+    elif review.get("frame_index") != len(data["atomcoords"]) - 1:
+        raise ValueError("review_final_stationary_frame_required")
+    # The same maximum Cartesian displacement normalization as the reviewed scene.
+    animation = vibration_frames(document, mode_index=mode, amplitude_angstrom=amplitude, frame_count=4)
+    frames = animation["frames"]
+    if _rmsd(data["atomnos"], frames[1], frames[3]) < 1e-8:
+        raise ValueError("indistinguishable_displaced_geometries")
+    names, seeds = {}, {}
+    for name, sign in (("plus", 1), ("minus", -1)):
+        coordinates = frames[sign]
+        molecular_bonds(data["atomnos"], coordinates, 1.0)  # reject coincident atoms
+        shifted = {**parent, "frames": [(data["atomnos"], coordinates)]}
+        deck = continuation_seed(shifted, "displaced", settings)
+        tag = identity(["mode-seed.v1", digest, segment, document["analysis_id"], mode, amplitude, sign, mapping])
+        names[name] = f"{stem}-{name}-{tag[:10]}"
+        seeds[name] = dict(sign=sign, coordinates=deck["coordinates"], candidate_id=tag)
+    prepared = reader(
+        path, raw, segment_index=segment, irc_role="frequency" if "optimization" in settings else "transition_state",
+        irc_prepare={**settings, "stems": names, "signed_seeds": seeds},
+    )
+    jobs, waiting = [], []
+    for name, seed in seeds.items():
+        text = prepared["inputs"][name]
+        task_id = names[name]
+        job: dict[str, Any] = dict(
+            task_id=task_id, task_family="opt_freq", sign=seed["sign"], candidate_id=seed["candidate_id"],
+            atom_map=mapping, review_source=dict(engine=engine, level="SCF" if engine == "gaussian" else "FINAL",
+                                                 candidate_id=seed["candidate_id"]),
+        )
+        if _existing_attempt(service, engine, task_id, text, job):
+            waiting.append(job)
+            continue
+        job["input"] = service._binary(_input_name(engine, task_id), text.encode())
+        jobs.append(job)
+    return dict(
+        status="inputs_ready" if not waiting else "partial" if jobs else "awaiting_output",
+        engine=engine, phase="mode_seeds", source=source, mode_source=document["source"],
+        mode_index=mode, frequency_cm1=review["frequency_cm1"], amplitude_angstrom=amplitude,
+        interpretation="displaced_minimum_search_not_irc", scientifically_qualified=False,
+        jobs=jobs, awaiting=waiting,
+    )
 
 
 def _initial_mode_preview(

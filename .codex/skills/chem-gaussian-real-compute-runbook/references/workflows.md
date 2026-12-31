@@ -132,6 +132,14 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 
 若 `phase:"next"` 的方向行出现 `irc_terminal_connectivity_mismatch`，按公共原子序检查 `terminal_bonds` 与 `expected_bonds`。方向标签不代表反应物或产物。两端恰好对调时只建议 `assignment_candidate`，不会交换方向或写错误的优化输入。确认编号、成键阈值和反应定义后才用该建议更新 `prepare.irc.expected_assignment` 并重新调用；两向回到同一侧时不推断分配。此筛查不替代最终优化、频率、立体化学与 RMSD 复核。
 
+从已复核的虚频分别试做正、负位移的极小值优化时，先 `import` TS 输出，再 `vibration` 查看最后一帧的目标位移。将场景的 `source` 整体填入 `mode_review`，也可用下文 `vibration_request` 回读场景的 `source`。按实际 TS（及伴随文件）摘要、段号、溶剂和原子映射替换下例，不要手造标题或沿用示例索引。
+
+```json mcp=visualization_molecular_analysis case=mode_seeds
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts-water.out","segment_index":0,"output_stem":"water-check","parameters":{"prepare":{"phase":"mode_seeds","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"Water","solvation_model":"SMD"},"irc":{"atomnos":[8,6,1],"charge":0,"multiplicity":2},"nprocshared":1,"memory":"1GB","parent_atom_map":[1,0,2],"min_imaginary_cm1":50,"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000","mode_review":{"analysis_id":"analysis.0000000000000000000000000000000000000000000000000000000000000000","mode_index":0,"frequency_cm1":-100,"amplitude_angstrom":0.1,"unit":"angstrom","frame_index":0,"displacement_convention":"cartesian"}}},"engine":"gaussian"}}
+```
+
+位移采用与场景一致的最大单原子笛卡尔位移，按 Å 计；实际坐标重新从锁定的模式计算。检查 `jobs[].sign` 和输入，再按各自 `review_source` 配合输出路径复核优化与频率。± 只是本征向量两侧，**不代表** forward/reverse 或反应物/产物，不替代 IRC 验证；这一步不生成势垒。
+
 若希望在端点优化前核对方向，沿用上例 `phase:"next"`，去掉未回收的 `minima` 项并显式给出 `thermal.irc_min_abs_mode_overlap`（例如 0.90）。单侧路径尚缺时只准备缺的 IRC，另一侧显示 `awaiting_opposite_irc`。两向均有时，先核对首步沿虚频位移引起的原子对距离变化是否反向。成功后在 `mode_check.signed_overlap` 查看有符号重叠，并用顶层 `vibration_request` 回看位移；同向或位移来源无法确认时不会生成端点优化或频率输入。正负号取决于本征向量约定，不能代替最终端点匹配。未声明重叠阈值仍按独立分支接续。
 
 在 `thermal` 明确设 `irc_min_abs_mode_overlap` 并通过两向首步核对后，可将热表 TS 构象行的 `vibration_request`（XLSX 的 Conformers 页同名 JSON）作为本工具参数直接回读位移动画，仅按需改 `parameters.amplitude_angstrom` 和 `frame_count`。热表 `imaginary_modes.mode_index` 索引已去掉刚体模式的频率表，**不是**原文件的位移列号。以 `irc_mode_alignment.source_mode_index` 和场景 `source.mode_binding` 复核实际模式、排序和来源；正负位移本身不定义反应方向。无唯一位移、受限 TS、缺模式时不生成对应请求；来源变更需重做热表。原 `document`/`path` 入口仍按文件数组零基取模式。

@@ -613,7 +613,10 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         }
     jobs = {}
     for direction, stem in settings["stems"].items():
-        if role == "transition_state":
+        signed = settings["signed_seeds"][direction] if settings.get("phase") == "mode_seeds" else None
+        coordinates = signed["coordinates"] if signed else seed["coordinates"]
+        title = signed["candidate_id"] if signed else settings["title"]
+        if role == "transition_state" and not signed:
             options = ["CalcFC", direction.title(), f"MaxPoints={settings['max_steps']}"]
             for name, keyword in (("gaussian_step_size", "StepSize"), ("gaussian_recalc", "ReCalcFC")):
                 if name in settings:
@@ -623,8 +626,8 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
             job = "IRC=(" + ",".join(options) + ")"
         else:
             job = "Opt Freq"
-        input_text = render_gaussian_input("irc" if role == "transition_state" else "opt_freq", {
-            **seed, "route": f"#p {chemistry} {job}", "title": settings["title"],
+        input_text = render_gaussian_input("irc" if job.startswith("IRC=") else "opt_freq", {
+            **seed, "coordinates": coordinates, "route": f"#p {chemistry} {job}", "title": title,
             "checkpoint": f"{stem}.chk", "memory": memory, "nprocshared": cores,
         }).text
         jobs[direction] = input_text
