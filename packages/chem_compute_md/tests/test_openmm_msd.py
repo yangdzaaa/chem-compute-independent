@@ -138,6 +138,46 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
             content = reply.structuredContent
             assert content["status"] == "ok", str(content)[:600]
             result = content["result"]
+            # Reuse the same clock, ensemble, trajectory and compact constraint graph.
+            fit_inputs = {
+                k: v
+                for k, v in inputs.items()
+                if k not in ("msd_block_max_lag_frames", "block_frames", "msd_comparison")
+            } | dict(detail="alignment", alignment=[5, 3, 4], chunk_frames=2)
+
+            async def fit(**updates):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_interface",
+                        arguments=fit_inputs | updates,
+                    ),
+                )
+                return reply.structuredContent
+
+            response = await fit()
+            assert response["status"] == "ok", str(response)[:850]
+            for row in response["result"]["replicas"]:
+                assert row["openmm_binding"]["status"] == "verified"
+                assert row["molecule_blocks_sha256"] == inputs["molecule_blocks_sha256"]
+                assert row["aligned"]["image_policy"] == "bond_graph"
+                assert row["aligned"]["indices"] == [5, 3, 4]
+                # Three constrained lengths make a rigid triangle even though the
+                # water translates and rotates in each production trajectory.
+                assert max(row["aligned"]["rmsd_nm"]) < 1e-5
+                assert max(row["aligned"]["rmsf_nm"]) < 1e-5
+            assert "one resolved TOP" in str(await fit(alignment=[1, 3, 4]))
+            other = dict(template, name="OTHER")
+            assert "template" in str(await fit(molecule_blocks=[other]))
+            assert "every seed" in str(
+                await fit(
+                    replicas=[
+                        {k: v for k, v in inputs["replicas"][0].items() if k != "openmm_binding"}
+                    ]
+                )
+            )
+            assert snapshot() == before
             estimates = []
             for segment, row in zip([inputs, *inputs["replicas"]], result["replicas"], strict=True):
                 assert row["openmm_binding"]["status"] == "verified"
@@ -227,6 +267,10 @@ def test_disjoint_repeated_templates():
     assert resolved[0]["atom_index"] == 0
     assert resolved[1]["bonds"] == [[1, 2], [1, 3]]
     assert resolved[2]["bonds"] == [[4, 5], [4, 6]]
+    assert list(expand_blocks([ion, water], 7, anchor=6)) == [resolved[2]]
+    assert list(expand_blocks([dict(water, count=100000)], 300001, anchor=300000)) == [
+        dict(bonds=[[299998, 299999], [299998, 300000]], masses_da=[16, 2, 2])
+    ]
     for changes in [
         dict(start_index=0),
         dict(start_index=2),

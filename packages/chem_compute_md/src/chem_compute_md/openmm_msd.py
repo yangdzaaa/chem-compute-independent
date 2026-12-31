@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import TYPE_CHECKING, Any
 
 from chem_compute_core.runtime_support import JsonDict
@@ -114,10 +116,23 @@ class MolecularMSD(BaseModel):
         )
 
 
+def template_binding(blocks: list[JsonDict], ensemble: str, topology: str) -> str:
+    """Bind the resolved TOP templates to the ensemble and actual GRO atom order."""
+    from .trajectory_state import json_state_numbers
+
+    source = json_state_numbers([ensemble, topology, blocks])
+    return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+
+
 def analysis_inputs(plan: JsonDict, runs: list[JsonDict]) -> JsonDict:
     """All seeds have the same resolved TOP, clock, and complete production schedule."""
     first, *others = [run["interface_inputs"] for run in runs]
     inputs: JsonDict = first | plan
+    inputs["molecule_blocks_sha256"] = template_binding(
+        plan["molecule_blocks"],
+        first["openmm_binding"]["ensemble_sha256"],
+        runs[0]["input_identity"]["coordinate_sha256"],
+    )
     if others:
         inputs["replicas"] = [
             {k: row[k] for k in ("seed", "paths", "expected_last_step", "openmm_binding")}

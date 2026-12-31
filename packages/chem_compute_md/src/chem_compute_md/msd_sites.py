@@ -69,7 +69,9 @@ class MolecularCenters:
         return np.concatenate((centers, selected[:, len(self.indices) :]), axis=1)
 
 
-def expand_blocks(blocks: list[dict[str, Any]], atoms: int) -> Iterable[dict[str, Any]]:
+def expand_blocks(
+    blocks: list[dict[str, Any]], atoms: int, *, anchor: int | None = None
+) -> Iterable[dict[str, Any]]:
     """Resolve zero-based local templates without storing a graph per molecule in receipts."""
     previous_stop = 0
     for block in blocks:
@@ -81,11 +83,16 @@ def expand_blocks(blocks: list[dict[str, Any]], atoms: int) -> Iterable[dict[str
             raise ValueError("require ordered nonoverlapping molecular blocks within topology")
         previous_stop = stop
         bonds = block["bonds"]
+        instances = range(start, stop, size)
+        if anchor is not None:
+            # At most one complete graph for a single fit, even in a solvent box.
+            offset = start + ((anchor - start) // size) * size
+            instances = range(offset, offset + 1) if start <= anchor < stop else range(0)
         if size == 1 and not bonds:
-            for i in range(start, stop):
+            for i in instances:
                 yield dict(atom_index=i, masses_da=masses)
         elif {a for edge in bonds for a in edge} == set(range(size)):
-            for i in range(start, stop, size):
+            for i in instances:
                 yield dict(bonds=[[i + a, i + b] for a, b in bonds], masses_da=masses)
         else:
             raise ValueError("molecular block bonds must span exactly the local atom indices")

@@ -783,7 +783,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             *ANALYSIS_REFS,
         }
         if align_only:
-            allowed.update({"alignment", "molecules"})
+            allowed.update({"alignment", "molecules", "molecule_blocks", "molecule_blocks_sha256"})
+            if "molecule_blocks" in options and (
+                "molecules" in options or "molecule_blocks_sha256" not in options
+            ):
+                raise ValueError("use bound OpenMM molecule_blocks instead of molecules")
             if not options.get("alignment"):
                 raise ValueError("alignment detail requires fit atom indices")
         elif msd_only:
@@ -793,6 +797,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     "msd_directional",
                     "molecules",
                     "molecule_blocks",
+                    "molecule_blocks_sha256",
                     "block_frames",
                 }
             )
@@ -905,6 +910,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if expected_sources != [_identity(path) for path in analyzed_sources]:
             raise ValueError("topology or trajectory source changed during analysis")
 
+    template_digest = options.pop("molecule_blocks_sha256", None)
+    if template_digest is not None:
+        if not options.get("molecule_blocks") or not (align_only or msd_only):
+            raise ValueError("molecule_blocks_sha256 requires a molecular OpenMM handoff")
+        if not options.get("openmm_binding") or any(
+            not g.get("openmm_binding") for g in replicas or []
+        ):
+            raise ValueError("molecule_blocks_sha256 requires OpenMM binding for every seed")
     binding = options.pop("openmm_binding", None)
     if binding is not None and ("native" in options or "aimd" in options):
         raise ValueError("OpenMM interface binding requires production TRR files")
@@ -955,6 +968,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 }
                 if g.get("thermo"):
                     overrides["thermo"] = g["thermo"]
+                if template_digest is not None:
+                    overrides["molecule_blocks_sha256"] = template_digest
                 run = analyze_segments(
                     g["paths"],
                     topology,
@@ -1338,6 +1353,15 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             raise ValueError(
                 "OpenMM interface binding mismatch: check seed, topology, clock and segments"
             )
+        if template_digest is not None:
+            from .openmm_msd import template_binding
+
+            expected = template_binding(
+                options["molecule_blocks"], binding["ensemble_sha256"], str(rows[0]["sha256"])
+            )
+            if expected != template_digest:
+                raise ValueError("OpenMM molecule template, ensemble or GRO mismatch")
+            run["molecule_blocks_sha256"] = expected
         run["openmm_binding"] = dict(
             binding, status="verified" if count == len(segments) else "verified_prefix",
             verified_segments=count, seed=seed,
@@ -1370,11 +1394,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         fit = None
         if align_only:
             from .alignment_stream import StreamFit
+            from .msd_sites import expand_blocks
 
+            fit_groups = options.get("molecules", [])
+            if template_digest is not None:
+                fit_groups = expand_blocks(
+                    options["molecule_blocks"], top.n_atoms, anchor=options["alignment"][0]
+                )
             fit = StreamFit(
-                options["alignment"], top.n_atoms,
-                _molecule_graphs(options.get("molecules", []), top.n_atoms),
+                options["alignment"], top.n_atoms, _molecule_graphs(fit_groups, top.n_atoms)
             )
+            if template_digest is not None and fit.graph is None:
+                raise ValueError("fit atoms must belong to one resolved TOP molecule")
         if rdf_only or "msd_directional" in options:
             from chem_compute_md.trajectory_sites import resolve_groups
 

@@ -482,9 +482,10 @@ def tools() -> list[ToolSpec]:
                         required=["offset", "limit"],
                     ),
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. Explicit compact omits extracted coordinates already exported to a report. For bridge replay request full."},
+                    "molecule_blocks_sha256":{**digest, "description":"Keep the compact OpenMM template binding unchanged on all replicas. Required with molecule_blocks for alignment."},
                     "molecule_blocks": {
                         "type":"array","minItems":1,
-                        "description":"For detail=msd only. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one mass per local atom. Preserve the OpenMM handoff unchanged.",
+                        "description":"For detail=msd or alignment of one molecule. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one mass per local atom. Preserve the OpenMM handoff unchanged.",
                         "items": object_schema({
                             "name":{"type":"string","minLength":1},
                             "start_index":{"type":"integer","minimum":0},
@@ -1337,7 +1338,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
-            "rdf_sites","rdf_edges_nm","hbonds",
+            "rdf_sites","rdf_edges_nm","hbonds","molecule_blocks_sha256",
         ) if k in options}
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection,

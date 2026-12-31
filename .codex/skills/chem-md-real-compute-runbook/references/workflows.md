@@ -1109,6 +1109,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 2. 已有完整输出时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
 3. 把 `analysis_inputs` 原样交给 `md_analysis_interface`，不要把分块模板逐副本展开。核对各副本 `openmm_binding.status`（核验轨迹和时钟，不认证手工改过的选组），检查 `msd_comparison` 的分子数、误差、滞后支持和有无扩散区间。此处使用全部生产帧，不认定已平衡；可按上文加只写新目录的 `profile_report`。
 
+要检查其中一个分子的内部形变，不用再抄录整张键图。沿用新回执的 `analysis_inputs`，保留 `molecule_blocks`、`molecule_blocks_sha256` 和每个种子的 `openmm_binding`，移除 `block_frames`、`msd_block_max_lag_frames`、`msd_comparison`，改为 `detail="alignment"` 并传 `alignment`。例如从 0 起的两个三原子分子，第二个用 `[3,4,5]`；长链可只给同一分子的非共线子集，按全局零基下标，键图仍包含中间原子。模板摘要绑定原 GRO、系综及 TOP 解析出的实际键和约束。换模板、跨分子或缺少副本绑定会报错。质量用于识别模板，拟合仍为原子等权；刚性约束分子的 RMSD 接近零不代表扩散慢。
+
 #### OpenMM 距离伞窗
 
 正交周期盒中的两粒子距离可用 `distance_umbrella` 施加单窗谐势。下例在 2 nm 立方盒中放置两个中性单原子 Ar 分子，质量 39.95 Da，Lennard-Jones 参数 σ = 0.34 nm、ε = 0.99 kJ/mol。零基索引 0 和 1 的 x 分别为 0.1 和 1.7 nm，y、z 均为 0.1 nm。跨边界的初始距离为 0.4 nm。先预览，再在独立空目录执行。每窗按同一参数续算至完成。

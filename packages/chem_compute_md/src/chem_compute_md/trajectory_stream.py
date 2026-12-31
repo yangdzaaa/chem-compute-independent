@@ -927,7 +927,7 @@ def density(
         "msd_directional",
         *({"molecules", "molecule_blocks"} if centers is not None else set()),
         *({"rdf_sites"} if rdf_only else set()),
-        *({"alignment", "molecules"} if fit is not None else set()),
+        *({"alignment", "molecules", "molecule_blocks"} if fit is not None else set()),
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")

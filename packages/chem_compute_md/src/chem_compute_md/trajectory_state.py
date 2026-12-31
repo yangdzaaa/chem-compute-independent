@@ -7,6 +7,7 @@ import io
 import json
 import zlib
 from pathlib import Path
+from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
 
@@ -16,7 +17,7 @@ MAX_RAW_BYTES = 32 * 1024**2
 MAX_ENCODED_BYTES = 4 * ((MAX_RAW_BYTES + 2) // 3) + 32_768
 
 
-def json_state_numbers(value):
+def json_state_numbers(value: Any) -> Any:
     """Keep state digests stable when a JSON client writes 1.0 as 1."""
     if isinstance(value, float):
         if value.is_integer() and abs(value) < 2**53:
