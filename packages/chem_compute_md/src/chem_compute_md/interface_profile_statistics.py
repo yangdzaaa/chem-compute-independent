@@ -25,7 +25,9 @@ def _grid(values: list[float]) -> Vector:
     return edges
 
 
-def capture_profile(raw: Record, selection: Record | None = None) -> Record:
+def capture_profile(
+    raw: Record, selection: Record | None = None, *, profile_alignment: bool = False
+) -> Record:
     """Copy only sufficient profile statistics. Do not retain coordinates or restart state."""
     source = raw.get("result", raw)
     if source.get("status", "ok") != "ok" or source.get("failed_replicas"):
@@ -76,6 +78,12 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             row["transport"] = region_archive(run["transport"], edges.tolist())
         if run.get("time_ps"):
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
+        if profile_alignment:
+            from .alignment_report import capture
+
+            if standalone:
+                raise ValueError("profile_alignment requires full interface analysis")
+            row.update(capture(run))
         if standalone == "hydrogen_residence":
             row.update(
                 hydrogen_residence=run["hydrogen_residence"],
@@ -354,7 +362,17 @@ def summarize(
             {
                 k: v
                 for k, v in row.items()
-                if k not in ("C", "N", "block_msd", "transport", "rdf", "hydrogen_residence")
+                if k
+                not in (
+                    "C",
+                    "N",
+                    "block_msd",
+                    "transport",
+                    "rdf",
+                    "hydrogen_residence",
+                    "time_ps",
+                    "aligned",
+                )
             }
             for row in runs
         ],

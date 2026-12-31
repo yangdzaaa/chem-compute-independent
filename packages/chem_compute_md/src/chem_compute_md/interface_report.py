@@ -464,6 +464,7 @@ def compare_profiles(
     single_run_sem: str = "block",
     save_resume_state: bool = False,
     rdf_progress: list[Record] | None = None,
+    profile_alignment: bool = False,
 ) -> Record:
     if static_geometry_format and not export_snapshots:
         raise ValueError("static_geometry_format requires export_snapshots")
@@ -491,9 +492,10 @@ def compare_profiles(
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
     files: list[tuple[str, Any]] = []
+    traces: list[tuple[str, Record]] = []
     for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
         try:
-            profile = capture_profile(result, selection)
+            profile = capture_profile(result, selection, profile_alignment=profile_alignment)
             row = summarize(
                 profile,
                 label,
@@ -502,6 +504,27 @@ def compare_profiles(
                 single_run_sem,
                 profile_hydrogen_triple,
             )
+            if profile_alignment:
+                from .alignment_report import SCOPE, describe
+
+                row["alignment_scope"] = SCOPE
+                for meta, run in zip(row["runs"], profile["replicas"], strict=True):
+                    fit = run["aligned"]
+                    if len(traces) >= 16:
+                        raise ValueError("alignment comparison supports up to 16 runs")
+                    if traces:
+                        first = traces[0][1]["aligned"]
+                        if (
+                            set(fit["indices"]) != set(first["indices"])
+                            or fit["image_policy"] != first["image_policy"]
+                            or (
+                                fit["image_policy"] == "first_atom_minimum_image"
+                                and fit["indices"][0] != first["indices"][0]
+                            )
+                        ):
+                            raise ValueError("alignment requires matching fit atoms and image policy")
+                    meta["alignment"] = describe(run)
+                    traces.append((label, run))
             if msd_comparison:
                 from .msd_comparison import compare_msd
 
@@ -593,6 +616,10 @@ def compare_profiles(
                 path=str(destination / "resume-state.json"),
                 sha256=hashlib.sha256(state_bytes).hexdigest(),
             )
+        if traces:
+            from .alignment_report import artifacts as alignment_files
+
+            files.extend(alignment_files(traces))
         if msd_comparison:
             from .msd_report import msd_files
 

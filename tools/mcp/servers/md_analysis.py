@@ -317,6 +317,7 @@ def tools() -> list[ToolSpec]:
                         },required=["label","path","sha256"]),
                         "description":"Instead of trajectories, compare digest-pinned reduced profiles or saved interface results inside project_root. First condition is the reference; does not imply independent replicas."},
                     "profile_weighting":{"enum":["frame","elapsed"],"default":"frame"},
+                    "profile_alignment":{"type":"boolean","description":"With full alignment and profile_report, retain RMSD by physical time and RMSF by fit atom. Also set on saved_profiles to review pinned runs or replot without trajectories. Each run uses its own first frame; check topology identity."},
                     "profile_rdf_progress_nm":{**edges,"minItems":2,"maxItems":2,"description":"Two existing shell edges. With saved_profiles pointing to bulk RDF report manifest.json receipts (save_resume_state=true), compare cumulative and per-segment shell g(r) and coordination up to the outer edge. Uses frame or elapsed weighting; never reads trajectories."},
                     "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. Required for multiple triples. All measured triples retained for replay."},
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
@@ -1216,7 +1217,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
     comparison: JsonDict = {
-        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple")
+        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple", "profile_alignment")
         if k in options
     }
     if options.get("detail") == "hydrogen" and motion:
@@ -1402,6 +1403,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         for species in run.get("species",[]):
             for key in ("continuous_survival","block_means_mol_L"):
                 species["profile"].pop(key,None)
+        if comparison.get("profile_alignment") and "profile_report" in result and "aligned" in run:
+            run["aligned"]["atoms_in_report"] = len(run["aligned"].pop("indices"))
+            run["aligned"].pop("rmsf_nm")
         for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),
                              ("hydrogen_network",["edges_per_frame","largest_component"])):
             for key in keys:
