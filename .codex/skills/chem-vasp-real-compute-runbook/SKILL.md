@@ -529,6 +529,26 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 核对 `assessment.input_sha256` 中的 CONTCAR 与 `next_task` 中的 POTCAR 来源。按 `missing_incar_parameter_reasons` 为 `parameter_reasons` 补充逐项中文依据，包括继承参数，填写实际 `vasp_version` 后再预览。确认 `submission_performed=false`。预览不会创建子任务。
 
+## 将 VASP 结构交给 QE 或 CP2K 复算单点
+
+确认目标是三维周期、固定晶胞的小体系单点。通过 `md-engine` 的 `md_engine_aimd_run` 复用项目中的 POSCAR 或 CONTCAR。先核对原任务的收敛和末态一致性。下例仅读几何，不要求已有赝势，也不执行计算。
+
+```json mcp=md_engine_aimd_run case=vasp-single-point
+{
+  "project_root": "/absolute/project",
+  "operation": "prepare",
+  "protocol": {
+    "task": "single_point",
+    "method": {"engine": "qe"},
+    "geometry": {"vasp_path": "relax/CONTCAR", "periodic_boundary_flags": [true, true, true]}
+  }
+}
+```
+
+`geometry_preview` 只返回 QE 几何卡，或将引擎换成 `cp2k` 获取 XYZ。核对原子顺序和 Å 单位，XYZ 必须配合 `geometry_source.cell_angstrom`。原 Direct 自由方向保留在 `selective_free_direct`，单点不继承冻结、速度或力投影。不能以此转入优化或 MD。边界不是三维周期时，不用全 true 代替实际设置。
+
+继续准备时把 `geometry_source.geometry` 原样传给 `protocol.geometry`，保留文件摘要，按 MD 运行案例补齐版本、方法引用和带摘要的真实基组、赝势等。确认闭壳层 PBE 和 Γ 点适用性。不要沿用 VASP 的电荷、自旋或势参数，不跨引擎直接比较绝对总能。
+
 ## AIMD 轨迹交接
 
 核对 `requested_nsw`、`effective_nsw` 和 `nsw_source`。VASP 6.2.1 实测请求 7 步、NBLOCK=2 的氢分子轨迹只执行了 6 步。完整 OUTCAR 证实生效步数恰好落在 [KBLOCK × NBLOCK](https://vasp.at/wiki/NBLOCK) 的整块边界且输入回显、温度和轨迹一致时，按实际执行长度交接，并报告 `effective_nsw_differs_from_request`。若需要足额采样，按物理时间补跑，勿把截断日志推断为自动调整。

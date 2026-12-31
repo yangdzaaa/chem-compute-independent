@@ -15,6 +15,8 @@ _base_tools = getattr(_implementation, "_base_md_engine_tools", _implementation.
 def tools() -> list[ToolSpec]:
     from chem_compute_md.aimd_local_run import REQUEST
 
+    from servers.vasp_single_point import with_vasp_geometry
+
     return [
         *_base_tools(),
         ToolSpec(
@@ -25,9 +27,12 @@ def tools() -> list[ToolSpec]:
                 "input hash and immutable attempt ID. Supports controlled PWscf MD stop. "
                 "For md_analysis_aimd use trajectory_ingest.project_root and ordered "
                 "trajectory_ingest.segment entries to join verified attempts. Finished "
-                "segments include the final native step for sealed replay."
+                "segments include the final native step for sealed replay. "
+                "VASP POSCAR/CONTCAR 单点复算: prepare with protocol.task=single_point, "
+                "geometry.vasp_path, periodic_boundary_flags=[true,true,true] and only method.engine "
+                "for a geometry preview. Pin geometry.sha256 before full prepare/run."
             ),
-            input_schema={"type": "object", **REQUEST.json_schema()},
+            input_schema={"type": "object", **with_vasp_geometry(REQUEST.json_schema())},
             handler=md_engine_aimd_run,
             annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         ),
@@ -56,7 +61,21 @@ def md_engine_aimd_run(arguments):
         except AuthorizationTicketRootPolicyError as exc:
             raise ValueError(str(exc)) from exc
 
+    protocol = arguments.get("protocol")
+    geometry = protocol.get("geometry") if isinstance(protocol, dict) else None
+    source = None
+    if isinstance(geometry, dict) and "vasp_path" in geometry:
+        from servers.vasp_single_point import resolve_single_point
+
+        try:
+            arguments, source = resolve_single_point(arguments, root, scoped)
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "blockers": ["vasp_geometry_invalid"], "diagnostic": str(exc)}
+        if arguments is None:
+            return source
     result = local_aimd_run(arguments | {"project_root": str(root)}, check_path=scoped)
+    if source is not None:
+        result["geometry_source"] = source
     # Keep the stored receipt and attempt-relative segment unchanged. Rebuild
     # the cross-attempt view only from the current, verified artifact list.
     result.pop("trajectory_ingest", None)
