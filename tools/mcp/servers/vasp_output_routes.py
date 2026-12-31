@@ -231,12 +231,36 @@ def parse_dos_band_result(
         blockers.append("doscar_total_table_incomplete")
     if eigenval and not eigenval["band_table_complete"]:
         blockers.append("eigenval_band_table_incomplete")
+    # Compare only complete, native layouts. The historical two-column DOS
+    # lacks a spin convention; a single total channel can also be spinorial.
+    dos_channels = (
+        {3: 1, 5: 2}.get(doscar["total_dos_columns"])
+        if doscar and doscar["total_dos_complete"] else None
+    )
+    band_channels = (
+        eigenval["spin_channels"] if eigenval and eigenval["band_table_complete"] else None
+    )
+    layout = "unknown"
+    if dos_channels is not None and band_channels is not None:
+        layout = "compatible" if dos_channels == band_channels else "conflict"
+        if layout == "conflict":
+            blockers.append("doscar_eigenval_spin_channel_mismatch")
     return {
         "status": "partial" if blockers else "ok",
         "parser_blockers": blockers,
         "workdir": str(workdir),
         "energy_unit": "eV",
         "fermi_energy": doscar.get("fermi_energy") if doscar else None,
+        "spin_layout": {
+            "doscar_total_channels": dos_channels, "eigenval_channels": band_channels,
+            "comparison": layout, "common_origin_verified": False,
+        },
+        "energy_sources": {
+            "fermi_energy": "DOSCAR" if doscar and doscar["total_dos_complete"] else None,
+            "vbm_cbm": "EIGENVAL_as_stored" if band_channels is not None else None,
+            "band_gap": "minimum_available_same_spin_difference",
+            "fundamental_band_gap": "global_cbm_minus_global_vbm",
+        },
         "total_dos_complete": doscar["total_dos_complete"] if doscar else None,
         "declared_dos_point_count": doscar["declared_point_count"] if doscar else None,
         "dos_nonempty": bool(doscar and doscar["point_count"] > 0),

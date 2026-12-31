@@ -781,6 +781,8 @@ For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_
 
 `vaspkit_band_postprocess` and `vaspkit_dos_postprocess` use the same EIGENVAL and DOSCAR readers. Energies are in eV. For [EIGENVAL](https://www.vasp.at/wiki/index.php/EIGENVAL), use a complete table and check the k-point sampling. By default occupied means occupation > 0.5. An explicit positive cutoff includes equality. `band_gap` takes the smallest available same-spin difference, while `fundamental_band_gap` uses the lowest empty and highest occupied states across channels. A signed overlap, fractional occupation, or a Γ-only molecule cannot establish a bulk insulating gap. For [DOSCAR](https://www.vasp.at/wiki/index.php/DOSCAR), only the initial NEDOS grid is summarized. Restore malformed or truncated data before reusing missing edges or Fermi levels. An intact companion file remains usable. MD output can contain predicted eigenvalues and averaged DOS. Recompute a static spectrum on the selected geometry.
 
+比较已有 DOSCAR 和 EIGENVAL 时，先看 `vasp_parse_dos_band` 的 `spin_layout`。遇到 `doscar_eigenval_spin_channel_mismatch`，只分别读各文件，按原任务重新配对。通道数相同或两个摘要均匹配不证明同源，单通道也不证明非磁。费米能来自 DOSCAR，VBM、CBM 保留 EIGENVAL 的原始标度，未作跨任务或真空对齐。
+
 Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
 
 ### Local VASPKIT readback

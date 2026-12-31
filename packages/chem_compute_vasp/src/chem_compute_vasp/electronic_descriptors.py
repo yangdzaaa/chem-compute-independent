@@ -7,7 +7,7 @@ import math
 import zlib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock, local
 from typing import Any
@@ -84,13 +84,23 @@ def verified_file(
     return path, stamp
 
 
-def moments(x, y, window):
+def moments(x, y, window, *, reference_ev=0.0):
     """Integrate the piecewise linear interpolant exactly through second order."""
     import numpy as np
 
     lo, hi = window
     if lo < x[0] or hi > x[-1]:
-        return None, None, None
+        # Subtracting E_F can put a nominal endpoint just outside the grid
+        # (1.4 - 0.4 < 1). Account for the precision of both original
+        # energies, the subtraction and the requested bound; never extrapolate.
+        def resolution(edge: float, bound: float) -> float:
+            return sum(math.ulp(v) for v in (reference_ev, edge + reference_ev, edge, bound))
+
+        if x[0] - lo > resolution(x[0], lo) or hi - x[-1] > resolution(x[-1], hi):
+            return None, None, None
+        lo, hi = max(lo, x[0]), min(hi, x[-1])
+        if lo >= hi:
+            return None, None, None
     left = int(np.searchsorted(x, lo, side="right"))
     right = int(np.searchsorted(x, hi, side="left"))
     knots = np.r_[lo, x[left:right], hi]
@@ -295,6 +305,7 @@ def summarize_dos(info, rows, options):
     info = dict(info)
     axis = info.pop("energy_ev")
     x = np.asarray(axis)
+    integrate = partial(moments, reference_ev=info["fermi_ev"])
     radius = options["near_fermi_ev"]
     include_curves = options.get("curves") or options.get("survey")
     grid_check = options.get("grid_check")
@@ -305,8 +316,8 @@ def summarize_dos(info, rows, options):
             continue
         density = row.pop("density_states_per_ev")
         y = np.asarray(density)
-        area, center, width = moments(x, y, options["window_ev"])
-        near = moments(x, y, [-radius, radius])[0]
+        area, center, width = integrate(x, y, options["window_ev"])
+        near = integrate(x, y, [-radius, radius])[0]
         missing = []
         if center is None:
             missing.append("window_outside_grid" if area is None else "nonpositive_weight")
@@ -319,7 +330,7 @@ def summarize_dos(info, rows, options):
             negative_density_points=int((y < 0).sum()), missing=missing,
         )
         if grid_check:
-            coarse = moments(x[idx], y[idx], options["window_ev"])
+            coarse = integrate(x[idx], y[idx], options["window_ev"])
             row["grid_check"] = dict(
                 points=len(x), coarse_points=len(idx), independent_convergence_verified=False,
                 delta=[
@@ -330,7 +341,7 @@ def summarize_dos(info, rows, options):
             )
         if options.get("occupied"):
             lo, hi = options["window_ev"]
-            row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
+            row["occupied_states"] = integrate(x, y, [lo, 0])[0] if lo < 0 <= hi else None
         if include_curves:
             info["energy_ev"] = axis
             row["density_states_per_ev"] = density
@@ -436,16 +447,17 @@ def doscar_observation(root, options, *, cache=None):
         curves = table.pop("density_states_per_ev")
         cell = table.pop("_cell_dos", None)
         cumulative = table.pop("_cell_integrated_dos", None)
+        integrate = partial(moments, reference_ev=table["fermi_ev"])
         normalization = {}
         result = {}
         for spin, curve in curves.items():
             density = np.asarray(curve)
-            area, center, width = moments(axis, density, [lo, hi])
+            area, center, width = integrate(axis, density, [lo, hi])
             magnetic = spin in {"mx", "my", "mz"}
             result[spin] = {
                 "states": area, "center_ev": None if magnetic else center,
                 "width_ev": None if magnetic else width,
-                "near_fermi_states": None if radius is None else moments(
+                "near_fermi_states": None if radius is None else integrate(
                     axis, density, [-radius, radius],
                 )[0],
                 "reason": "window_outside_grid" if area is None else (
@@ -456,11 +468,11 @@ def doscar_observation(root, options, *, cache=None):
             }
             if options.get("occupied"):
                 result[spin]["below_fermi_window_states"] = (
-                    moments(axis, density, [lo, min(hi, 0)])[0] if lo < 0 else 0.0
+                    integrate(axis, density, [lo, min(hi, 0)])[0] if lo < 0 else 0.0
                 ) if not magnetic and area is not None else None
             if cumulative is not None and not magnetic:
                 channel = "scalar" if spin == "charge" else spin
-                total_states = moments(axis, np.asarray(cell[channel]), [lo, hi])[0] if cell else area
+                total_states = integrate(axis, np.asarray(cell[channel]), [lo, hi])[0] if cell else area
                 tabulated = None
                 if total_states is not None:
                     lower, upper = np.interp([lo, hi], axis, cumulative[channel])
@@ -481,7 +493,7 @@ def doscar_observation(root, options, *, cache=None):
                     check["channels"][spin] = {"status": "unavailable", "reason": "xml_projection_unavailable"}
                     continue
                 xml_density = np.sum([row["density_states_per_ev"] for row in matches], axis=0)
-                xml_states = moments(xml_axis, xml_density, [lo, hi])[0]
+                xml_states = moments(xml_axis, xml_density, [lo, hi], reference_ev=check["fermi_ev"])[0]
                 check["channels"][spin] = {
                     "status": "compared" if area is not None and xml_states is not None else "unavailable",
                     "reason": None if area is not None and xml_states is not None else "common_window_uncovered",
@@ -1126,7 +1138,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v13", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v14", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:
