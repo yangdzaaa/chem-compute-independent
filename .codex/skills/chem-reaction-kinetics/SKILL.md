@@ -1715,12 +1715,15 @@ For a discrete NEB maximum, check both electronic barriers before applying therm
 }
 ```
 
-### Draft one surface hop · 用已存自由能和正逆势垒准备动力学模型
+### Draft surface hops · 用已存自由能和正逆势垒准备动力学模型
 
 Inspect a saved `periodic_review` NEB task with `kinetic_channel:{}` for the
 thermal barriers **in the source direction** and missing mapping fields.
-For a linked draft use the two-state adsorption free-energy receipt in the
-same snapshot. Identify the source endpoints yourself: equal energy or
+For the signed baseline names, set only `reference_from_task_id` inside
+`kinetic_channel`. Read `reference_options.states` (up to 12), then
+`state_offset:next_offset` when more remain. The preview describes the
+stored rows, not verified connectivity. Use the adsorption free-energy
+receipt in the same snapshot. Identify the source endpoints yourself: equal energy or
 a similar name is not evidence of connectivity. Direction reverses the
 network channel, not the source labels. Use a justified tolerance in eV.
 
@@ -1754,6 +1757,14 @@ pressure (activity times that species' original standard pressure),
 `periodic_system_ref`, `periodic_species`, and the grid digest under
 `parent_comparison`. This is an engine comparison, not support for
 mapping a charged CHE network to a neutral gas mechanism.
+
+To share a three-minimum receipt, add e.g.
+`"additional_channels":[{"task_id":"another","initial":"H_bridge*","final":"H_hollow*","ts":"other","direction":"reverse","tolerance_ev":0.00001}]`
+inside `kinetic_channel`. This names another existing NEB parent. Both
+hops share the explicit reference state; all declared endpoints together
+must match the signed table. Review `reference.channels` by TS name.
+The fragment contains each selected species once, even at a shared endpoint.
+Do not extend the mapping merely to consume unrelated rows.
 
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 

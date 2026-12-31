@@ -1,17 +1,31 @@
-"""Read a single recorded NEB hop and prepare a linked, explicitly incomplete model."""
+"""Read recorded NEB hops and prepare a linked, explicitly incomplete model."""
 
 from collections.abc import Callable
 from typing import Any, Literal
 
 from ase.formula import Formula
 from chem_compute_core.energy_evidence import energy_source_layers
+from pydantic import Field
 
+from .free_energy_checks import signed_energy_kind
 from .kinetic_handoff import Input, Name
 from .open_kinetics import Positive
 from .periodic_handoff import _bind_signed_state, _checked_neb_barriers, bind_neb, review_periodic
 
 
+class SurfaceHop(Input):
+    task_id: Name
+    ts: Name
+    initial: Name
+    final: Name
+    direction: Literal["forward", "reverse"]
+    tolerance_ev: Positive
+    require_verified_downhill: bool = False
+
+
 class ChannelSelection(Input):
+    additional_channels: list[SurfaceHop] = Field(default_factory=list, max_length=255)
+    state_offset: int = Field(default=0, ge=0)
     reference_from_task_id: Name | None = None
     ts: Name | None = None
     initial: Name | None = None
@@ -31,9 +45,10 @@ def _receipt(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def recorded_channel(
-    anchor: str, record: dict[str, Any], selection: ChannelSelection, reference: dict[str, Any] | None,
+    anchor: str, records: dict[str, dict[str, Any]], selection: ChannelSelection,
 ) -> dict[str, Any]:
     """Use source endpoint names in both directions. Never infer identities from energy differences."""
+    record = records[anchor]
     data = _receipt(record)
     if "neb_qualification" not in data:
         raise ValueError("kinetic_channel_requires_NEB_parent")
@@ -52,71 +67,112 @@ def recorded_channel(
         scope="source_direction_harmonic_free_energy", constant_potential_verified=False,
     )
     missing = [key for key, value in selection.model_dump().items() if value is None]
-    if selection.ts is None or missing:
+    source = selection.reference_from_task_id
+    if source is None:
         return dict(status="needs_mapping", observation=observed, missing=missing)
-
-    if reference is None or selection.reference_from_task_id == anchor:
-        raise ValueError("kinetic_channel_requires_distinct_free_energy_parent")
+    reference = records[source]
     table = _receipt(reference)
-    if any(r["item"].get("system_ref", system) != system for r in (record, reference)):
+    if source == anchor or not table.get("rows"):
+        raise ValueError("kinetic_channel_requires_distinct_free_energy_parent")
+    if selection.ts is None or missing:
+        start = selection.state_offset
+        rows = table["rows"]
+        preview = []
+        for row in rows[start:start + 12]:
+            kind = signed_energy_kind(row)
+            value = "delta_static_ev" if kind == "electronic" else "delta_g_ev"
+            fields = ("state_id", "net_formula", "sites", "charge", "reference_state", value)
+            preview.append(dict(energy_kind=kind, **{k: row[k] for k in fields if k in row}))
+        return dict(
+            status="needs_mapping", observation=observed, missing=missing,
+            reference_options=dict(
+                task_id=source, method_profile=table["method_profile"], temperature_k=table["temperature_k"],
+                unit=table["unit"], state_count=len(rows), offset=start, states=preview,
+                next_offset=start + 12 if start + 12 < len(rows) else None,
+            ),
+        )
+
+    first = SurfaceHop.model_validate(dict(task_id=anchor, **selection.model_dump(
+        exclude={"reference_state", "reference_from_task_id", "state_offset", "additional_channels"},
+    )))
+    hops = [first, *selection.additional_channels]
+    sources = [source, *(hop.task_id for hop in hops)]
+    if len(set(sources)) != len(sources) or len({hop.ts for hop in hops}) != len(hops):
+        raise ValueError("kinetic_channel_requires_distinct_sources_and_transition_states")
+    if any(records[key]["item"].get("system_ref", system) != system for key in sources):
         raise ValueError("kinetic_channel_system_mismatch")
-    a, b = selection.initial, selection.final
-    binding = dict(species=[a, b], system_ref=system)
+    names = list(dict.fromkeys(name for hop in hops for name in (hop.initial, hop.final)))
+    binding = dict(species=names, system_ref=system)
     resolved, _ = _bind_signed_state({"species": {}}, dict(binding, free_energy=table))
     species = resolved["species"]
     if not isinstance(species, dict):
         raise ValueError("periodic_species_or_reference_mismatch")
-    if (species[a]["charge"] != species[b]["charge"]
-            or Formula(species[a]["formula"]).count() != Formula(species[b]["formula"]).count()
-            or table["rows"][0]["reference_stoichiometry"] != table["rows"][1]["reference_stoichiometry"]):
-        raise ValueError("kinetic_channel_requires_equal_composition_and_reference")
     profile = report["method_profile"]
+    references = {}
     for row in table["rows"]:
         if (row["reference_state"] != selection.reference_state or row["temperature_k"] != harmonic["temperature_k"]
                 or row["method_profile"] != profile["profile_id"]):
             raise ValueError("kinetic_channel_context_mismatch")
-        sources = (row, row["static_sources"]["adsorbed"], row["static_sources"]["support"])
+        points = (row, row["static_sources"]["adsorbed"], row["static_sources"]["support"])
         if any(
             layer.get("method_version", profile["profile_version"]) != profile["profile_version"]
-            for source in sources for layer in energy_source_layers(source)
+            for point in points for layer in energy_source_layers(point)
         ):
             raise ValueError("kinetic_channel_method_version_mismatch")
+        references[row["state_id"]] = row["reference_stoichiometry"]
 
-    start, end = (a, b) if selection.direction == "forward" else (b, a)
-    neb = selection.model_dump(exclude={"reference_from_task_id", "ts"})
-    step = dict(
-        ts=selection.ts, reactants={start: 1}, products={end: 1}, method_profile=profile["profile_id"],
-        reference_state=selection.reference_state, temperature_k=harmonic["temperature_k"], unit="eV", neb=neb,
-    )
-    # Use exactly the single-point direction and thermal closure checks. Never copy
-    # computed barriers to the patch: the consumer rebinds the original parents.
-    check: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]] = bind_neb
-    bound, evidence = check(dict(species=species, steps=[
-        dict(step, neb=dict(neb, report=report, method_version=profile["profile_version"])),
-    ]))
-    channel = evidence[selection.ts]
-    forward = bound["steps"][0]["forward_barrier_ev"]
-    delta = channel["network_reaction_ev"]
-    if forward < delta:
-        raise ValueError("negative_free_energy_barrier")
+    steps = []
+    linked = []
     required = ["task_id", "source_gate", "pools", "initial", "time_s", "residual_tolerance_s_inv",
                 "remaining_species_and_reservoir_activities", "reservoir_exchange_steps"]
-    if "modes" in harmonic["states"]["transition"]:
-        step["imaginary_modes"] = 1  # Checked against every listed mode by bind_neb.
-    else:
-        required.append("steps[0].imaginary_modes")
+    for i, hop in enumerate(hops):
+        parent = _receipt(records[hop.task_id])
+        if "neb_qualification" not in parent or parent.get("system_ref") != system:
+            raise ValueError("kinetic_channel_system_mismatch")
+        observed_report = parent["neb_qualification"]
+        a, b = hop.initial, hop.final
+        if (species[a]["charge"] != species[b]["charge"]
+                or Formula(species[a]["formula"]).count() != Formula(species[b]["formula"]).count()
+                or references[a] != references[b]):
+            raise ValueError("kinetic_channel_requires_equal_composition_and_reference")
+        reactant, product = (a, b) if hop.direction == "forward" else (b, a)
+        neb = dict(hop.model_dump(exclude={"task_id", "ts"}), reference_state=selection.reference_state)
+        step = dict(
+            ts=hop.ts, reactants={reactant: 1}, products={product: 1}, method_profile=profile["profile_id"],
+            reference_state=selection.reference_state, temperature_k=harmonic["temperature_k"], unit="eV", neb=neb,
+        )
+        if "modes" in observed_report["harmonic_barriers"]["states"]["transition"]:
+            step["imaginary_modes"] = 1  # bind_neb checks every listed mode before releasing the patch.
+        else:
+            required.append(f"steps[{i}].imaginary_modes")
+        steps.append(step)
+        linked.append(dict(step, neb=dict(neb, report=observed_report, method_version=profile["profile_version"])))
+
+    # Check all steps together as in the single-point consumer, including shared
+    # enthalpies and unique qualifications. Preserve links, not copied barriers.
+    check: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]] = bind_neb
+    bound, evidence = check(dict(species=species, steps=linked))
+    audit = {}
+    for hop, resolved_step in zip(hops, bound["steps"], strict=True):
+        channel = evidence[hop.ts]
+        forward = resolved_step["forward_barrier_ev"]
+        delta = channel["network_reaction_ev"]
+        if forward < delta:
+            raise ValueError("negative_free_energy_barrier")
+        audit[hop.ts] = dict(
+            direction=hop.direction, qualification_id=channel["qualification_id"],
+            reaction_free_energy_ev=delta, forward_barrier_ev=forward, reverse_barrier_ev=forward - delta,
+            reverse_barrier_adjustment_ev=channel["reverse_barrier_adjustment_ev"],
+        )
     return dict(
         status="fragment", observation=observed, required=required,
         assumptions=dict(rate_model="Eyring", prefactor="k_B*T/h", transmission_coefficient=1.0,
                          endpoint_mapping="caller_supplied", geometry_equivalence_verified=False),
-        reference=dict(
-            state_g_ev={name: species[name]["g_ev"] for name in (a, b)}, direction=selection.direction,
-            reaction_free_energy_ev=delta, forward_barrier_ev=forward, reverse_barrier_ev=forward - delta,
-            reverse_barrier_adjustment_ev=channel["reverse_barrier_adjustment_ev"],
-        ),
+        reference=dict(state_g_ev={name: species[name]["g_ev"] for name in names},
+                       **(audit[first.ts] if len(hops) == 1 else {"channels": audit})),
         item_patch=dict(
-            task_family="microkinetics", system_ref=system, depends_on=[selection.reference_from_task_id, anchor],
-            reference_from_task_id=selection.reference_from_task_id, neb_from_task_ids={selection.ts: anchor},
-            handoff=dict(model="open", periodic_state=binding, steps=[step]),
+            task_family="microkinetics", system_ref=system, depends_on=sources,
+            reference_from_task_id=source, neb_from_task_ids={hop.ts: hop.task_id for hop in hops},
+            handoff=dict(model="open", periodic_state=binding, steps=steps),
         ),
     )

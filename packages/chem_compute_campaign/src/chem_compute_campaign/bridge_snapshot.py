@@ -572,16 +572,15 @@ class Snapshot:
             from .kinetic_channel import ChannelSelection, recorded_channel
 
             selection = ChannelSelection.model_validate(request["kinetic_channel"])
-            reference = None
-            source = selection.reference_from_task_id
-            if source is not None:
-                if source not in self.manifest["task_ids"]:
-                    raise ValueError("snapshot_inspection_requires_known_task")
-                other = self._load_records([source])
-                if not other:
-                    return dict(reply, detail_status="shard_unavailable")
-                reference = other[source]
-            reply["kinetic_channel"] = recorded_channel(key, record, selection, reference)
+            sources = {hop.task_id for hop in selection.additional_channels}
+            if selection.reference_from_task_id is not None:
+                sources.add(selection.reference_from_task_id)
+            if not sources <= set(self.manifest["task_ids"]):
+                raise ValueError("snapshot_inspection_requires_known_task")
+            others = self._load_records(sources - {key})
+            if others is None:
+                return dict(reply, detail_status="shard_unavailable")
+            reply["kinetic_channel"] = recorded_channel(key, {**others, key: record}, selection)
             reply["snapshot_io"]["read_bytes"] = self.bytes_read
         if "kinetic_sweep" in request:
             from .kinetic_sweep_report import RecordedSweep, recorded_sweep

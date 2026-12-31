@@ -183,3 +183,79 @@ def test_cantera_replays_a_neutral_condition_from_both_saved_parents(tmp_path):
         updated = call(since_token=result["snapshot_token"], changes=[changed], detail_ids=["mapped"])
         comparison = updated["details"]["mapped"]["required_followups"][0]["parent_comparison"]
         assert updated["reused"] == 1 and comparison["grid_sha256"] != check["grid_sha256"]
+
+
+def test_three_saved_minima_two_named_saddles_share_one_periodic_parent(tmp_path):
+    hit, = guide("--examples", "用已存自由能和正逆势垒准备动力学模型", "--limit", "1")
+    task = guide("--example", hit["id"])["template"]["task"]
+    page = task.pop("snapshot_page")
+    task.pop("since_token")
+    selection = page["inspect"]["kinetic_channel"]
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        numbers = count(3)
+        raw = two_positions()
+        third = deepcopy(raw["states"][-1])
+        name = "H_hollow*"
+        third.update(state_id=name, delta_static_ev=0.03)
+        third["static_sources"]["adsorbed"].update(state_id=name, artifact_sha256="c" * 64, energy_ev=-115.83)
+        third["evidence"][0] = "c" * 64
+        raw["states"].insert(0, third)
+        raw["reference_stoichiometry"][name] = {"H2": -0.5}
+        raw["che_profile"]["counts"][name] = dict(electrons=1, protons=1)
+        table = call_mcp_tool(server, "chem_compute_project_free_energy", raw, next(numbers))
+        assert table["status"] == "ok", str(table)[:380]
+
+        def call(**fields):
+            return call_mcp_tool(server, hit["tool"], {"task": task | fields}, next(numbers))
+
+        common = dict(task_family="periodic_review", gate_status="PASS", system_ref="fixture-h")
+        second = saddle()
+        second["qualification_id"] = "second-hop"
+        second["harmonic_barriers"]["states"]["transition"]["outcar_sha256"] = "e" * 64
+        stored = call(items=[
+            dict(common, task_id="saddle", handoff=dict(neb_qualification=saddle(), system_ref="fixture-h")),
+            dict(common, task_id="another", handoff=dict(neb_qualification=second, system_ref="fixture-h")),
+            dict(common, task_id="minima", handoff=table),
+        ])
+        assert not stored["failed"]
+        token = stored["snapshot_token"]
+
+        def inspect(opts):
+            return call(since_token=token, snapshot_page=dict(inspect=dict(task_id="saddle", kinetic_channel=opts)))
+
+        only_one = inspect(selection)
+        assert only_one["status"] == "BLOCK" and "periodic_state_set_mismatch" in repr(only_one["caveats"])
+        small = inspect(dict(reference_from_task_id="minima"))["kinetic_channel"]
+        assert small["status"] == "needs_mapping" and "item_patch" not in small
+        assert {row["state_id"] for row in small["reference_options"]["states"]} == {"H*", "H_bridge*", name}
+        assert "static_sources" not in repr(small)
+        tail = inspect(dict(reference_from_task_id="minima", state_offset=2))["kinetic_channel"]["reference_options"]
+        assert tail["state_count"] == 3 and tail["states"] == small["reference_options"]["states"][2:]
+        assert tail["next_offset"] is None
+        hop = dict(task_id="another", initial="H_bridge*", final=name, ts="other", direction="reverse",
+                   tolerance_ev=1e-5)
+        signed = inspect(dict(selection, additional_channels=[hop]))
+        assert signed["status"] == "ok", signed.get("caveats")
+        assert signed["solver_invocations"] == signed["snapshot_io"]["written_bytes"] == 0
+        draft = signed["kinetic_channel"]
+        item = draft["item_patch"]
+        assert item["depends_on"] == ["minima", "saddle", "another"]
+        fragment = item.pop("handoff")
+        assert set(fragment["periodic_state"]["species"]) == {"H*", "H_bridge*", name}
+        network = two_position_network(table)
+        network["initial"][name] = 0
+        network["steps"][1:] = fragment.pop("steps")
+        network.update(fragment)
+        job = dict(item, task_id="complete", gate_status="PASS", handoff=network)
+        answer = call(since_token=token, changes=[job], detail_ids=["complete"])
+        solved = answer["details"]["complete"]
+        assert solved["status"] == "ok", solved["caveats"]
+        assert answer["reused"] == 3
+        rates = solved["required_followups"][0]["rates"]
+        assert [step["reaction_ev"] for step in rates[1:]] == pytest.approx([0.04, -0.04])
+        assert [step["forward_barrier_ev"] for step in rates[1:]] == pytest.approx([0.83, 0.79])
+        for invalid in (dict(ts="hop"), dict(task_id="saddle"), dict(initial="H*")):
+            bad = inspect(dict(selection, additional_channels=[hop | invalid]))
+            assert bad["status"] == "BLOCK" and "kinetic_channel" not in bad
