@@ -366,7 +366,7 @@ def test_openmm_engine_stdio(tmp_path):
     asyncio.run(invoke())
 
 
-@pytest.mark.parametrize("case", ["distance_umbrella", "ideal_distance"])
+@pytest.mark.parametrize("case", ["distance_umbrella", "ideal_distance", "ideal_grid"])
 def test_openmm_distance_umbrella_stdio(tmp_path, case):
     pytest.importorskip("openmm")
     md = pytest.importorskip("mdtraj")
@@ -377,7 +377,7 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
 
     tool = "md_engine_openmm_run"
     args = skill_example("chem-md-real-compute-runbook", tool, case=case)
-    side, epsilon = (4, 0) if case == "ideal_distance" else (2, 0.99)
+    side, epsilon = (4, 0) if case.startswith("ideal_") else (2, 0.99)
     (tmp_path / args["coordinate"]).write_text(
         "Argon\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
         f"    2ARG     AR    2{side - 0.3:8.3f}   0.100   0.100\n {side} {side} {side}\n"
@@ -419,6 +419,9 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 assert not payload["stage_response"]["scientific_qualification_passed"]
                 return payload["result"]
 
+            if case == "ideal_grid":
+                await _check_ideal_grid(tmp_path, args, call)
+                return
             if case == "ideal_distance":
                 await _check_ideal_distance(args, call)
                 return
@@ -522,6 +525,124 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 assert analysis["scientific_qualification_passed"] is False
 
     asyncio.run(invoke())
+
+
+def _direct_distance_ess(distances):
+    """Direct lag products, not the FFT used in the sampling diagnostic."""
+    import numpy as np
+
+    x = distances - np.mean(distances)
+    power = x @ x
+    g = 1.0
+    for lag in range(1, len(x)):
+        correlation = (x[:-lag] @ x[lag:]) / power
+        if lag > 3 and correlation <= 0:
+            break
+        g += 2 * correlation
+    return len(x) / max(g, 1.0)
+
+
+def _two_window_weights(samples, method, edges, rt):
+    """Two equal sample sizes: solve a scalar state-occupancy equation."""
+    import numpy as np
+    from scipy.optimize import brentq
+    from scipy.special import expit
+
+    x = samples
+    if method == "wham":
+        midpoints = (edges[1:] + edges[:-1]) / 2
+        x = midpoints[np.searchsorted(edges, x, side="right") - 1]
+    u0 = 250 * (x - 0.5) ** 2 / rt
+    u1 = 250 * (x - 0.565) ** 2 / rt
+    offset = brentq(lambda f: expit(f + u0 - u1).mean() - 0.5, -100, 100)
+    weights = 1 / (np.exp(-u0) + np.exp(offset - u1))
+    return weights / weights.sum()
+
+
+async def _check_ideal_grid(tmp_path, args, call):
+    import mdtraj as md
+    import numpy as np
+
+    root = tmp_path / args["output_dir"]
+
+    def snapshot(seed):
+        return {p: p.stat().st_mtime_ns for p in (root / f"seed-{seed}").rglob("*")}
+
+    assert (await call(args | dict(advance_seeds=[113])))["status"] == "BLOCK"
+    assert not root.exists()
+    first = await call(args)
+    assert first["status"] == "partial" and "analysis_inputs" not in first
+    frozen = snapshot(111)
+    # Another worker holds the first window. Only advance the second.
+    fd = os.open(root / "seed-111", os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        partial = await call(args | dict(advance_seeds=[112]))
+    finally:
+        os.close(fd)
+    assert "analysis_inputs" not in partial and snapshot(111) == frozen
+    held, complete = partial["replicas"]
+    assert "active" in held["error"] and held["verification_only"]
+    assert complete["complete"] and complete["new_segments"] == 1
+    frozen = snapshot(112)
+    final = await call(args | dict(advance_seeds=[111]))
+    assert final["status"] == "ok" and snapshot(112) == frozen
+    resumed, verified = final["replicas"]
+    assert resumed["new_segments"] == resumed["reused_segments"] == 1
+    assert verified["verification_only"] and verified["new_segments"] == 0
+    assert verified["segments"] == complete["segments"]
+    inputs = final["analysis_inputs"]
+    replay = await call(args | dict(max_segments=0))
+    assert not replay["execution_performed"] and not replay["files_written"]
+    assert replay["analysis_inputs"] == inputs
+    check = await call(inputs, "md_analysis_bias")
+    assert check["overlap_diagnostics"][0]["neighbor_overlap"][0] > 0.25
+    traces = []
+    for row in final["replicas"]:
+        parts = []
+        for segment in row["segments"]:
+            with md.open(segment["path"]) as reader:
+                xyz, _, _, cells = reader.read()[:4]
+            delta = xyz[:, 1].astype(float) - xyz[:, 0]
+            lengths = cells.diagonal(axis1=1, axis2=2)
+            assert lengths.min() > 2 * inputs["edges"][-1]
+            delta -= lengths * np.rint(delta / lengths)
+            parts.append(np.linalg.norm(delta, axis=1))
+        traces.append(np.concatenate(parts))
+    samples = np.concatenate(traces)
+    edges = np.array(inputs["edges"])
+    rt = 300 * 0.00831446261815324
+    truth = -rt * np.log((0.60**3 - 0.56**3) / (0.52**3 - 0.48**3))
+    for method in ("wham", "mbar"):
+        request = inputs | dict(
+            overlap_only=False,
+            estimator=method,
+            min_overlap=0.25,
+            blocks=2,
+            reference_bin=12,
+            project_root=str(tmp_path),
+            execute=True,
+            report=dict(destination=method, compact=True),
+        )
+        result = await call(request, "md_analysis_bias")
+        assert not result["scientific_qualification_passed"]
+        folder = tmp_path / method
+        analysis = json.loads((folder / "analysis.json").read_bytes())["result"]
+        for trace, source in zip(traces, analysis["sources"], strict=True):
+            assert source["samples"] == len(trace) == 2000
+            assert source["frames_outside_full_shell"] == 0
+            assert source["effective_samples"] == pytest.approx(_direct_distance_ess(trace))
+        weights = _two_window_weights(samples, method, edges, rt)
+        if method == "mbar":
+            assert analysis["weight_ess"] == pytest.approx(1 / (weights @ weights))
+        mass = np.histogram(samples, edges, weights=weights)[0]
+        with (folder / "pmf.csv").open() as file:
+            rows = list(csv.DictReader(file))
+        np.testing.assert_allclose([float(r["probability_mass"]) for r in rows], mass, atol=1e-8)
+        delta = float(rows[14]["relative_pmf_kj_mol"])
+        assert delta == pytest.approx(-rt * np.log(mass[14] / mass[12]), abs=1e-7)
+        # Small correlated run: a coarse physical sanity check, not convergence.
+        assert abs(delta - truth) < rt
 
 
 async def _check_grid_resume(tmp_path, call):

@@ -855,6 +855,30 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 }
 ```
 
+**小规模双窗对照。** 沿用 `ideal.gro` 和 `ideal.top`，初始数密度 2/64 nm⁻³，盒长 4 nm，非键截断 0.8 nm。两中心相隔 0.065 nm，小于 300 K 下单个弹簧的热宽度 √(RT/k) ≈ 0.071 nm。此例刻意减少调压尝试，适合核查分段、权重及单位，不用于验证体积平衡。
+
+```json mcp=md_engine_openmm_run case=ideal_grid
+{
+  "coordinate": "ideal.gro", "topology": "ideal.top", "output_dir": "ideal-grid",
+  "seeds": [111, 112], "execute": true, "max_segments": 1,
+  "distance_umbrella_grid": {
+    "distance_pair": [0, 1],
+    "windows": [{"center": 0.50, "k": 500}, {"center": 0.565, "k": 500}],
+    "edges_nm": [0,0.04,0.08,0.12,0.16,0.20,0.24,0.28,0.32,0.36,0.40,0.44,0.48,0.52,0.56,0.60,0.64,0.68,0.72,0.76,0.80,0.84,0.88,0.92,0.96,1,1.04,1.08,1.12,1.16,1.20]
+  },
+  "protocol": {
+    "temperature_k": 300, "pressure_bar": 1, "dt_ps": 0.004, "friction_per_ps": 6,
+    "cutoff_nm": 0.8, "max_force_kj_mol_nm": 1, "em_iterations": 30,
+    "nvt_steps": 2500, "npt_steps": 10000, "barostat_interval": 10000, "platform": "Reference",
+    "production_steps": 32000, "segment_steps": 16000, "output_stride": 16
+  }
+}
+```
+
+首轮每窗各一段。若只获准续算第二窗，保持原 `seeds` 和窗顺序不变，添加 `advance_seeds=[112]`，另一窗只核查、不推进。再改为 `advance_seeds=[111]` 可完成整套网格。该选项要求 `max_segments>0` 且不导出末帧。不要删除未选种子，也不要把已完成窗重新编号。失败时核对每个 `replicas[]` 的 `error`、`verification_only` 和已提交的分段；先找出失败原因。若周期盒收缩到小于两倍截断半径，应复核密度、盒长和压力协议，改变物理输入须新开目录，不靠放宽截断检查续算。
+
+完整回执中的 `analysis_inputs` 原样传给 `md_analysis_bias` 查看重叠，确认平衡与支持后再分别设 `estimator="wham"`、`"mbar"`，`overlap_only=false`、`blocks=2`、`reference_bin=12`。用两个新的 `report.destination` 保存结果。比较 `pmf.csv` 中第 14 箱减第 12 箱，相应解析值为 −RT ln[(0.60³−0.56³)/(0.52³−0.48³)]。另查逐窗时间相关的有效样本和 MBAR 权重 ESS；两个时间块不证明采样收敛。
+
 按种子 111–114、211–214、311–314 组成三套完整网格，依次把 12 份已完成的 `replicas[].bias_window` 原样追加到以下参数的 `trajectory_windows` 数组，再调用。先看重叠，满足算例要求后改为 `overlap_only=false`，增加 `blocks=4`、`reference_bin=25` 和 `replica_pmf_tolerance_kj_mol=0.75`，分别用 WHAM 和 MBAR 求解。
 
 ```json mcp=md_analysis_bias case=ideal_distance

@@ -783,6 +783,14 @@ def run_openmm(arguments):
     max_segments = arguments.get("max_segments", 1)
     if type(max_segments) is not int or not 0 <= max_segments <= 8:
         raise ValueError("max_segments must be between 0 and 8")
+    selected = arguments.get("advance_seeds")
+    if selected is not None and (
+        not max_segments
+        or not selected
+        or len(set(selected)) != len(selected)
+        or any(type(seed) is not int or seed not in seeds for seed in selected)
+    ):
+        raise ValueError("advance_seeds requires distinct declared seeds and positive max_segments")
     topology_info, prepared = _inspect_topology(
         str(coordinate),
         str(topology),
@@ -795,7 +803,7 @@ def run_openmm(arguments):
     export = arguments.get("export_final_frame", False)
     if type(export) is not bool:
         raise ValueError("export_final_frame must be boolean")
-    if max_segments == 0 and export:
+    if (max_segments == 0 or selected is not None) and export:
         raise ValueError("checkpoint verification requires export_final_frame=false")
     numbers = _explicit_elements(prepared[1], amber) if export else None
     grid = arguments.get("distance_umbrella_grid")
@@ -831,6 +839,7 @@ def run_openmm(arguments):
             topology=topology_info,
             protocol=protocol.model_dump(),
             seeds=seeds,
+            **({"advance_seeds": selected} if selected is not None else {}),
             execution_performed=False,
             scientific_qualification_passed=False,
         )
@@ -848,12 +857,15 @@ def run_openmm(arguments):
     runs = []
     activity = dict(execution_performed=False, files_written=False)
     for index, seed in enumerate(seeds):
+        # Keep the original positions: filtering the seeds would change which
+        # restraint and replica a checkpoint belongs to.
+        budget = max_segments if selected is None or seed in selected else 0
         seed_dir = output / f"seed-{seed}"
         fd = None
         try:
             if seed_dir.is_symlink():
                 raise ValueError(f"symlink in output path for seed {seed}")
-            if max_segments:
+            if budget:
                 seed_dir.mkdir(exist_ok=True)
             elif not seed_dir.is_dir():
                 raise ValueError(f"missing checkpoint directory for seed {seed}")
@@ -878,7 +890,7 @@ def run_openmm(arguments):
                     topology_info,
                     protocol,
                     seed,
-                    max_segments,
+                    budget,
                     numbers,
                     umbrella,
                     activity,
@@ -889,6 +901,8 @@ def run_openmm(arguments):
         finally:
             if fd is not None:
                 os.close(fd)
+        if selected is not None:
+            runs[-1]["verification_only"] = not budget
     complete = all(
         row["complete"] and (not export or row["final_frame"]["status"] == "verified")
         for row in runs

@@ -193,6 +193,11 @@ def tools() -> list[ToolSpec]:
                             }, required=["index", "name", "charge_e"]),
                         },
                     }, required=["source_ref", "atoms"]),
+                    "advance_seeds": {
+                        "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                        "items": {"type": "integer", "minimum": 1},
+                        "description": "Only start or continue these seeds. Verify the rest without writing. Keep seeds in original grid order. Requires positive max_segments and export_final_frame=false.",
+                    },
                     "max_segments": {
                         "type": "integer", "minimum": 0, "maximum": 8, "default": 1,
                         "description": (
