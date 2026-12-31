@@ -85,11 +85,13 @@ from servers.ml_reopen import (
     ElectronicTable,
     GroupedParity,
     SavedElectronic,
+    SavedJointRegression,
     SavedPrediction,
     SavedRegression,
     parity_report,
     read_table,
     reopen_electronic,
+    reopen_joint,
     reopen_regression,
     reopen_status_model,
     saved_table,
@@ -454,6 +456,8 @@ def tools() -> list[ToolSpec]:
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. For a raw-unit linear comparison only set"
                 " energy_contrast.include_ridge_equations=true. Not activity or selectivity."
+                " For predict_multiobjective_v1, bundle also accepts {receipt_path, expected_file_sha256} for a"
+                " saved multiobjective_matrix_v1 fit (forest or formula). Keep the original expected_bundle_sha256."
                 " predict_multiobjective_v1 scores one common pool and ranks target objectives with explicit thresholds, costs and optional supported interval endpoints. "
                 "Diversity uses joint training ranges. Set outside=exclude to require feature support for every target. "
                 " blind_objectives also reports observed all-target interval coverage by independent group. "
@@ -657,9 +661,10 @@ def _evaluation_schema() -> JsonDict:
             acquisition["rows"] = {"oneOf": [
                 acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(),
             ]}
-            artifact = regression["properties"]["request"]["properties"]["artifact"]
-            artifact["oneOf"] = [
-                {"not": {"required": ["receipt_path"]}}, SavedRegression.model_json_schema(),
+        if model in (PredictGrouped, MultiobjectivePredict):
+            key, ref = ("artifact", SavedRegression) if model is PredictGrouped else ("bundle", SavedJointRegression)
+            body["properties"][key]["oneOf"] = [
+                {"not": {"required": ["receipt_path"]}}, ref.model_json_schema(),
             ]
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
@@ -956,6 +961,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                                 csv_records={r["sample_id"]: r for r in table["records"]},
                                 csv_export=table.get("export_format") == "csv",
                             )
+                    elif not grouped and isinstance(raw.get("bundle"), dict) and "receipt_path" in raw["bundle"]:
+                        raw, restored = reopen_joint(project, raw)
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
                     acquisition = raw.get("acquisition") if grouped else None
@@ -978,7 +985,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         receipt = dict(receipt, selection_structures=selected_structures(project, raw, plan, options))
                     return _preview_result(
                         operation, mode, receipt=receipt,
-                        prediction_executed=not grouped or receipt.get("cache_status") not in ("hit", "coalesced"),
+                        prediction_executed=receipt.get("cache_status") not in ("hit", "coalesced"),
                         independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":

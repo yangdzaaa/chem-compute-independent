@@ -500,6 +500,11 @@ request["additional_batches"].append({**source, "labels": new_labels})
 `receipt.reopened_electronic.targets.<目标名>.batch_sources`（首项是初始矩阵）、
 `late_from_plan` 及余额。相同路径与摘要在一次请求中只读一次，64 MiB 总限制仍按每次引用计。
 
+联合选样时可把完整的成功 `multiobjective_matrix_v1` 回执存为项目内 JSON（≤32 MiB）。
+在 `predict_multiobjective_v1` 中用 `bundle={"receipt_path":"<模型文件绝对路径>","expected_file_sha256":"<模型文件摘要>"}`
+替代整包，`expected_bundle_sha256` 仍取原训练时独立保留的模型包摘要。仅限数据型森林或受限公式。
+`feature_matrix` 指向的则是候选电子结果文件，不要混用两个文件的摘要。
+
 核对 `receipt.reopened_electronic` 的文件与矩阵摘要、`receipt.matrix.trainable_samples` 和
 `receipt.request.rows`。仍按原规则核验描述符、任务、样本、来源、单位和能量分解；不会沿文件内的路径再读计算文件。
 多批次时，只需再加

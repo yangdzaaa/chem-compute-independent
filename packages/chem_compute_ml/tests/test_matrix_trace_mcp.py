@@ -796,13 +796,35 @@ def _check_joint_sources(
         copy.pop("dataset")
         saved.append(copy)
     request = dict(both, targets=saved)
-    replay = ml(request)["receipt"]
+    trained = ml(request)
+    replay = trained["receipt"].copy()
     audit = replay.pop("reopened_electronic")["targets"]
     assert set(audit) == {"gap", "charge"}
     assert replay == inline and replay["next_round"]["remaining_budget"] == 2
     for source in audit.values():
         assert source["file_sha256"] == train["expected_file_sha256"]
         assert source["batch_sources"][1]["file_sha256"] == incoming["expected_file_sha256"]
+
+    # Pinned retraining result and original descriptor pool: no forest
+    # retransmission or second fit. Even a warm call must reread the file.
+    joint = pin("updated-joint.json", trained)
+    next_query = dict(predicted, bundle=joint, expected_bundle_sha256=replay["bundle_sha256"],
+                      selection=dict(replay["next_round"]["parameters"], rows=query["selection"]["rows"]))
+    reference = ml(dict(next_query, bundle=replay["bundle"]))["receipt"]
+    next_query.update(cache_policy="use", expected_plan_sha256=reference["plan"]["plan_sha256"])
+    checked = ml(next_query)
+    assert checked["prediction_executed"] and not checked["training_executed"]
+    receipt = checked["receipt"]
+    assert receipt["reopened_training"]["file_sha256"] == joint["expected_file_sha256"]
+    assert receipt["plan"] == reference["plan"]
+    warm = ml(next_query)
+    assert not warm["prediction_executed"] and warm["receipt"]["cache_status"] == "hit"
+    assert warm["receipt"]["plan"] == reference["plan"]
+    assert "saved_joint_bundle_mismatch" in ml(dict(next_query, expected_bundle_sha256=plan["artifact_sha256"]))["message"]
+    trained["receipt"]["targets"]["gap"]["unit"] = "Ha"
+    drift = pin("updated-joint.json", trained)
+    assert "file_digest_mismatch" in ml(next_query)["message"]
+    assert "target_summary_mismatch:gap" in ml(dict(next_query, bundle=drift))["message"]
 
     # An equal file digest on a different path must not borrow the first target's validation.
     twin = pin("joint-twin.json", pool)

@@ -28,6 +28,7 @@ from servers.ml_data import _check_dataset_paths
 
 _MAX_BYTES = 32 * 1024 * 1024
 _TRAINING_SNAPSHOTS = RegressionCache()
+_SAVED_MODELS = ("grouped_rf_json_v1", "grouped_sissopp_formula_v1", "grouped_pysr_formula_v1")
 
 
 class SavedRegression(BaseModel):
@@ -36,6 +37,10 @@ class SavedRegression(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     receipt_path: str = Field(min_length=1)
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class SavedJointRegression(SavedRegression):
+    """Complete multiobjective_matrix_v1 training receipt with data-only forests or formulas."""
 
 
 class SavedElectronic(SavedRegression):
@@ -274,14 +279,17 @@ def _read(project: Path, source: SavedRegression) -> JsonDict:
     return _receipt(_read_project_json(project, source))
 
 
-def _receipt(data: JsonDict) -> JsonDict:
+def _receipt(data: JsonDict, *, joint: bool = False) -> JsonDict:
+    operations = ("multiobjective_matrix_v1",) if joint else ("matrix_regression_v1", "grouped_regression_v1")
     if "result" in data and isinstance(data["result"], dict):
+        if joint and data.get("result_status", "ok") != "ok":
+            raise ValueError("invalid_saved_regression_envelope")
         data = data["result"]
     if "receipt" in data:
         if (
             data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
             or data.get("status") != "ok"
-            or data.get("operation") not in ("matrix_regression_v1", "grouped_regression_v1")
+            or data.get("operation") not in operations
             or not isinstance(data["receipt"], dict)
         ):
             raise ValueError("invalid_saved_regression_envelope")
@@ -347,9 +355,7 @@ def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
     """Retain only the verified model and training inputs, not plots or evaluation rows."""
     receipt = _receipt(_parse(content, kind))
     artifact = receipt.get("artifact")
-    if not isinstance(artifact, dict) or artifact.get("format") not in (
-        "grouped_rf_json_v1", "grouped_sissopp_formula_v1", "grouped_pysr_formula_v1",
-    ):
+    if not isinstance(artifact, dict) or artifact.get("format") not in _SAVED_MODELS:
         raise ValueError("saved_regression_requires_exported_forest_or_formula")
     if receipt.get("artifact_sha256") != expected or digest(artifact) != expected:
         raise ValueError("artifact_digest_mismatch")
@@ -382,6 +388,35 @@ def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
     ):
         raise ValueError("saved_regression_training_evidence_mismatch")
     return dict(request=raw, artifact=artifact, table_audit=receipt.get("table_audit"))
+
+
+def reopen_joint(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Read the original joint receipt. Never assemble models from different fits."""
+    source = SavedJointRegression.model_validate(request["bundle"])
+    receipt = _receipt(_read_project_json(project, source), joint=True)
+    bundle, targets = receipt.get("bundle"), receipt.get("targets")
+    if not isinstance(bundle, dict) or receipt.get("bundle_sha256") != request["expected_bundle_sha256"]:
+        raise ValueError("saved_joint_bundle_mismatch")
+    models = bundle.get("models")
+    if not isinstance(models, dict) or not isinstance(targets, dict) or models.keys() != targets.keys():
+        raise ValueError("saved_joint_targets_mismatch")
+    for name, model in models.items():
+        artifact = model["artifact"]
+        if not isinstance(artifact, dict) or artifact.get("format") not in _SAVED_MODELS:
+            raise ValueError(f"saved_joint_requires_exported_forest_or_formula:{name}")
+        summary = targets[name]
+        if (
+            summary["unit"] != artifact["target"]["unit"]
+            or summary["labelled"] != len(artifact["seen"]["sample_id"])
+            or summary.get("symbolic") != artifact.get("symbolic")
+        ):
+            raise ValueError(f"saved_joint_target_summary_mismatch:{name}")
+    # predict_multiobjective hashes the bundle before cache access and
+    # verifies each artifact and the common descriptors during scoring.
+    return dict(request, bundle=bundle), dict(
+        file_sha256=source.expected_file_sha256, bundle_sha256=receipt["bundle_sha256"],
+        refitted=False, original_label_sources_reread=False,
+    )
 
 
 def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
