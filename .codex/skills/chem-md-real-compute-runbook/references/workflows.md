@@ -230,6 +230,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
+`stride>1` 时，分块 MSD 先按丢弃时间后的每个原始保存间隔恢复跨胞运动，再按 stride 选取时间原点和终点。核对 `block_msd.image_sampling.before_stride` 与请求步距；此时跳跃诊断包括未凑满块和跨块的保存间隔。旧版按降采样后的端点判断镜像，续读会以 `recovery.reason="msd_images_before_stride"` 从源轨迹重建。例：2 nm 盒中每帧前进 0.625 nm，stride=3 后首个滞后的位移是 1.875 nm，而不是对端点重新取像的 −0.125 nm。原始保存间隔内的多次跨胞仍不能恢复；这个匀速对照只用于核对周期处理，非扩散样本。
+
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。
 
 `msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与 C/N 互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)

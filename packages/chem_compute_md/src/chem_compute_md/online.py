@@ -509,7 +509,7 @@ def observe_msd(
     adjacent = state.get("adjacent", {})
     flagged = state.get("flagged_intervals", 0)
     max_ratio = state.get("max_image_ratio", 0.0)
-    mobile = coords.shape[1]
+    mobile = coords.shape[-2]
     if direction is not None:
         directional = state.setdefault("directional", {})
         mobile -= len(direction.get("drift_atoms", []))
@@ -539,11 +539,16 @@ def observe_msd(
     for block in range(complete):
         block_slice = slice(block * width, (block + 1) * width)
         box = cell[block_slice]
-        nonaffine, lab = unwrap(coords[block_slice], box)
-        half_height = 0.5 / np.linalg.norm(np.linalg.inv(box[1:]), axis=1).max(axis=1)
-        ratio = np.linalg.norm(np.diff(nonaffine, axis=0), axis=2) / half_height[:, None]
-        flagged += int(np.any(ratio >= 0.9, axis=1).sum())
-        max_ratio = max(max_ratio, float(ratio.max()))
+        if "image_path" in state:
+            from chem_compute_md.msd_images import block_paths
+
+            nonaffine, lab = block_paths(coords[block_slice], box)
+        else:
+            nonaffine, lab = unwrap(coords[block_slice], box)
+            half_height = 0.5 / np.linalg.norm(np.linalg.inv(box[1:]), axis=1).max(axis=1)
+            ratio = np.linalg.norm(np.diff(nonaffine, axis=0), axis=2) / half_height[:, None]
+            flagged += int(np.any(ratio >= 0.9, axis=1).sum())
+            max_ratio = max(max_ratio, float(ratio.max()))
         values = np.asarray(
             [
                 [
@@ -723,7 +728,13 @@ def report_msd(state, width, lag_count, *, direction=None, verified_lags=None):
             flagged_intervals=state["flagged_intervals"],
             max_displacement_over_half_min_height=state["max_image_ratio"],
             threshold=0.9,
-            scope="Within blocks; wrapped coordinates can conceal extra crossings",
+            scope=(
+                "All saved intervals after discard, including between blocks and pending frames; "
+                "wrapped coordinates can conceal extra crossings"
+                if "image_path" in state else
+                "Within blocks; wrapped coordinates can conceal extra crossings"
+            ),
+            **({"before_stride": state["image_stride"]} if "image_path" in state else {}),
         ),
         adjacent_block_dependence=dict(
             lag_ps=float(lag_ps[-1]),

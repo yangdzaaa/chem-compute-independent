@@ -1091,6 +1091,9 @@ def density(
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
     if elapsed_rdf:
         chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
+    strided_msd = lag is not None and stride > 1
+    if strided_msd:
+        chunk = min(chunk, max(1, 100_000 // (len(c) + len(n) + len(drift))))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
         settings.append("hydrogen_residence_bounds_v2")
@@ -1119,6 +1122,9 @@ def density(
     stored_time_config = config
     if first_step is not None:
         config = hashlib.sha256(b"step_discard_v5:" + encoded_settings).hexdigest()
+    selected_image_config = config
+    if strided_msd:
+        config = hashlib.sha256(b"raw_msd_images_v6:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -1132,7 +1138,9 @@ def density(
     replay_reason = None
     if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] == stored_time_config:
+        if state["config"] == selected_image_config:
+            replay_reason = "msd_images_before_stride"
+        elif state["config"] == stored_time_config:
             replay_reason = "discard_precision_changed"
         elif state["config"] == previous_config:
             replay_reason = "minimum_image_changed"
@@ -1443,6 +1451,14 @@ def density(
             np.searchsorted(t, threshold) if first_step is None else np.searchsorted(s, first_step)
         )
         take = slice(skip + (-raw) % stride, None, stride)
+        path_coords = None
+        if strided_msd and skip < len(t):
+            from chem_compute_md.msd_images import sample_path
+
+            path_coords = sample_path(
+                msd_state, xyz[skip:, c + n + drift].astype(float), box[skip:].astype(float),
+                raw, stride, vectors,
+            )
         raw += len(t) - skip
         if not len(t[take]):
             continue
@@ -1494,7 +1510,7 @@ def density(
 
             observe_msd(
                 msd_state,
-                xyz[take][:, c + n + drift].astype(float),
+                path_coords if strided_msd else xyz[take][:, c + n + drift].astype(float),
                 cell,
                 t[take],
                 width,

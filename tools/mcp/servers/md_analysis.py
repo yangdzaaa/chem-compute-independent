@@ -353,7 +353,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "msd_block_max_lag_frames": {
                         "type": "integer", "minimum": 1, "maximum": 64,
-                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames. Lag spacing uses the verified step clock or the mean selected interval. Supply step_clock if rounding changes fit support.",
+                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames. Integrate minimum-image motion at all saved frames before stride. Lag spacing uses the verified step clock or the mean selected interval. Supply step_clock if rounding changes fit support.",
                     },
                     "msd_directional": object_schema({
                         "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
