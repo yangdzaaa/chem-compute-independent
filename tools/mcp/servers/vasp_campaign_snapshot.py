@@ -225,7 +225,7 @@ def build_remote_campaign_summary_script(
     event_patterns = [
         (r"^\s*vasp\.\d[^\r\n]*", re.M),
         (r"Iteration\s+\d+\(\s*\d+\)", 0),
-        (r"EDIFF is reached", 0),
+        (r"EDIFF is reached|EDIFF was not reached|electronic self-consistency was not achieved", 0),
         (r"reached required accuracy[^\r\n]*", re.I),
         (r"free[ \t]+energy[ \t]+TOTEN[ \t]*=[^\r\n]*", 0),
         (r"general timing and accounting informations|voluntary context switches", re.I),
@@ -548,6 +548,10 @@ def ionic_campaign_output_is_finished(text: str) -> bool:
     accuracy = False
     completed = False
     for line in text.splitlines():
+        # The ionic optimizer may stop even though the electronic loop
+        # explicitly failed. This is independent of the iteration count.
+        if ElectronicCycleTracker.failure_marker(line):
+            return False
         if re.match(r"\s*vasp\.\d", line):
             headers += 1
             accuracy, completed = False, False

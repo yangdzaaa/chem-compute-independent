@@ -116,9 +116,9 @@ def test_campaign_attention_selects_one_local_review_without_assuming_job_stoppe
     cycle = make(tmp_path, "cycle", [0.5, 0.8, 0.51, 0.79, 0.53, 0.8], False)
     new = make(tmp_path, "initial", [0.5], False)
     down = make(tmp_path, "declining", [0.8, 0.6, 0.4, 0.3, 0.2], False)
-    failed = make(tmp_path, "scf", [0.6, 0.4], False)
+    failed = make(tmp_path, "scf", [0.6, 0.01])
     out = failed / "OUTCAR"
-    out.write_text(out.read_text().replace("EDIFF is reached", "NELM reached"))
+    out.write_text(out.read_text().replace("EDIFF is reached", "EDIFF was not reached"))
     with start_mcp_server(
         "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
     ) as server:
@@ -183,3 +183,19 @@ def test_remote_summary_attention_does_not_join_gaps_or_offer_a_local_restart(tm
     stage["metrics"] = _remote_row(folder)["metrics"]
     assert stage["metrics"]["recent_force_cycles"] == [[7, 0.4, True, 6]]
     assert _relaxation_attention(dag)["limited_history_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "marker", ["EDIFF was not reached", "electronic self-consistency was not achieved"]
+)
+def test_ionic_marker_cannot_override_explicit_scf_failure_without_nelm(tmp_path, marker):
+    vasp = import_vasp_server()
+    folder = make(tmp_path, "failed", [0.1, 0.01])
+    path = folder / "OUTCAR"
+    path.write_text(path.read_text().replace("EDIFF is reached", marker))
+    summary = _remote_row(folder)
+    local = vasp.classify_vasp_task_dir(folder, {})
+    reduced = vasp.classify_remote_campaign_summary(summary, {})
+    for record in (local, reduced):
+        assert record["metrics"]["recent_force_cycles"][-1][2] is False
+    assert [local["state"], reduced["state"]] == ["continuable", "continuable"]
