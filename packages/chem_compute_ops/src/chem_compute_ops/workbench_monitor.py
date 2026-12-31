@@ -7,6 +7,7 @@ import json
 import math
 import re
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,8 @@ from .workbench_service import list_project_tasks, monitor_run, observation_is_s
 if TYPE_CHECKING:
     from .workbench_service import WorkbenchProject, WorkbenchService
 
+    _Candidate = tuple[WorkbenchProject, str, dict[str, Any], str | None]
+
 _TERMINAL = {
     "COMPLETED",
     "FAILED",
@@ -42,6 +45,45 @@ def task_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(value, dict):
         value = list(value.values())
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _due_window(service: WorkbenchService, ordered: list[_Candidate]) -> tuple[list[_Candidate], int]:
+    """Skip delayed receipts before reserving slots; _observe still checks under lock."""
+    if len(ordered) <= 16:
+        return ordered, len(ordered)
+    selected = []
+    now = datetime.now(UTC)
+    examined = 0
+    for start in range(0, len(ordered), 100):
+        if service._stop.is_set():
+            break
+        for project_id, group in groupby(ordered[start:start + 100], key=lambda row: row[0].id):
+            page = list(group)
+            try:
+                records = service.operations[project_id].monitor_records([row[1] for row in page])
+            except Exception:
+                # Batch lookup is only an optimization. Keep the locked per-task check.
+                records = {}
+            for item in page:
+                examined += 1
+                _, task_id, run, monitor_id = item
+                receipt = records.get(task_id)
+                if receipt:
+                    previous = _sampling_state(receipt.payload, run)
+                    if _stopped(previous) or previous.get("status") == "terminal_observed":
+                        continue
+                    # Worker handovers and deadline changes need their usual locked checks.
+                    if not monitor_id and not previous.get("deadline") and service.monitor_deadline_seconds is None:
+                        poll = previous.get("next_poll_at")
+                        try:
+                            if poll and datetime.fromisoformat(poll) > now:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                selected.append(item)
+                if len(selected) == 16:
+                    return selected, examined
+    return selected, examined
 
 
 def observe_projects(service: WorkbenchService) -> None:
@@ -101,8 +143,8 @@ def observe_projects(service: WorkbenchService) -> None:
     candidates.sort(key=lambda item: (item[0].id, item[1]))
     offset = service._monitor_offset % len(candidates)
     ordered = candidates[offset:] + candidates[:offset]
-    selected = ordered[:16]
-    service._monitor_offset = (offset + len(selected)) % len(candidates)
+    selected, examined = _due_window(service, ordered)
+    service._monitor_offset = (offset + examined) % len(candidates)
     for project, task_id, run, monitor_id in selected:
         if service._stop.is_set():
             break

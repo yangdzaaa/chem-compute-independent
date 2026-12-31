@@ -199,3 +199,51 @@ def test_background_polling_uses_same_mixed_project_scope_as_reopened_list(tmp_p
         assert calls == [("array", "vasp", "alpha"), ("other", "orca", "beta")]
     finally:
         service.close()
+
+
+def test_reopen_skips_offline_backoff_before_spending_monitor_slots(tmp_path):
+    root, evidence = tmp_path / "project", tmp_path / "evidence"
+    root.mkdir()
+    evidence.mkdir()
+    store = SqliteDurableStateStore(database_path=evidence / "test.sqlite3")
+    tasks = {f"offline{i:02}": {"task_id": f"offline{i:02}", "job_ids": [str(100 + i)]} for i in range(16)}
+    calls = []
+
+    def call(action, arguments):
+        if action == "tasks":
+            return {"tasks": list(tasks.values())}
+        assert action == "status"
+        name = arguments["task_id"]
+        calls.append(name)
+        if name.startswith("offline"):
+            return {"status": "unknown", "blockers": ["ssh_timeout"]}
+        return {"status": "running", "scheduler_terminal_confirmed": False}
+
+    project = WorkbenchProject(root, ProjectFileStore(root, evidence, durable_store=store),
+                               SimpleNamespace(call=call, task=tasks.get))
+
+    def restart():
+        service = WorkbenchService([project], stores={project.id: store}, evidence_root=evidence,
+                                   static_root=root, monitor_seconds=120)
+        try:
+            observe_projects(service)
+            return service.operations[project.id].monitor_records(list(tasks))
+        finally:
+            service.close()
+
+    records = restart()
+    assert calls == list(tasks)
+    assert all(r.payload["stale"] and r.payload["failures"] == 1 for r in records.values())
+    calls.clear()
+    tasks["ready"] = {"task_id": "ready", "job_ids": ["300_1", "300_2"], "stage": "running"}
+    tasks["saved"] = {"task_id": "saved", "job_ids": ["400"], "stage": "collected"}
+    reopened = restart()
+    assert calls == ["ready"]
+    assert all(reopened[name].revision == record.revision for name, record in records.items())
+    calls.clear()
+    restart()
+    assert calls == []
+    # The same task ID with a replacement allocation must not inherit the old delay.
+    tasks["offline00"]["job_ids"] = ["501"]
+    restart()
+    assert calls == ["offline00"]
