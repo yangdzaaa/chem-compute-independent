@@ -858,6 +858,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "isolate_failures",
             "replica_workers",
             "openmm_binding",
+            "gromacs_binding",
             "resume_state",
             *ANALYSIS_REFS,
         }
@@ -1022,16 +1023,24 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             not g.get("openmm_binding") for g in replicas or []
         ):
             raise ValueError("molecule_blocks_sha256 requires OpenMM binding for every seed")
-    binding = options.pop("openmm_binding", None)
+    is_gromacs = "gromacs_binding" in options
+    if is_gromacs and ("openmm_binding" in options or options.get("growing")):
+        raise ValueError("GROMACS binding requires complete collected XTC/TRR files")
+    binding_key = "gromacs_binding" if is_gromacs else "openmm_binding"
+    binding = options.pop(binding_key, None)
     if binding is not None and ("native" in options or "aimd" in options):
-        raise ValueError("OpenMM interface binding requires production TRR files")
+        raise ValueError("interface binding requires production XTC/TRR files")
     if replicas:
         from chem_compute_md.joint_blocks import observe_segments, replica_hashes
 
         primary = dict(paths=paths, seed=seed, thermo=options.pop("thermo", None))
         if binding is not None:
-            primary["openmm_binding"] = binding
+            primary[binding_key] = binding
         groups = [primary, *replicas]
+        if any("gromacs_binding" in g for g in groups) and not all(
+            "gromacs_binding" in g and "openmm_binding" not in g for g in groups
+        ):
+            raise ValueError("keep the GROMACS binding for every collected seed")
         has_binding = any(g.get("openmm_binding") is not None for g in groups)
         selecting_pair = "representative_pair" in options.get("site_tracking", {})
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
@@ -1067,7 +1076,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 observed = observe_segments(g["paths"])
                 overrides = {
                     key: g[key]
-                    for key in ("expected_last_step", "extract", "openmm_binding")
+                    for key in ("expected_last_step", "extract", binding_key)
                     if key in g
                 }
                 if g.get("thermo"):
@@ -1103,7 +1112,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         outcomes = [run for run, _ in analyzed]
         known = []
         for run in outcomes:
-            if pin := run.get("openmm_binding"):
+            if pin := run.get(binding_key):
                 known.append(pin["segments_sha256"][: pin["verified_segments"]])
             elif rows := run.get("joint_blocks", {}).get("segments"):
                 known.append([row["sha256"] for row in rows])
@@ -1121,7 +1130,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         # A copy has a new inode. Reserve verified files before examining legacy
         # inputs, so isolation never drops the verified source in favour of a copy.
         used: set[str] = set()
-        for i in sorted(range(len(groups)), key=lambda j: "openmm_binding" not in outcomes[j]):
+        for i in sorted(range(len(groups)), key=lambda j: binding_key not in outcomes[j]):
             run = outcomes[i]
             next_orders = orders.copy()
             for label, identity in (
@@ -1129,6 +1138,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 ("LAMMPS dump order", run.get("lammps_dump_order")),
                 ("MLMD model", run.get("mlmd", {}).get("model_sha256")),
                 ("OpenMM ensemble", run.get("openmm_binding", {}).get("ensemble_sha256")),
+                ("GROMACS collection", run.get("gromacs_binding", {}).get("ensemble_sha256")),
                 (
                     "LAMMPS atom types",
                     run.get("lammps_type_evidence", {}).get("ordered_types_sha256"),
@@ -1424,7 +1434,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if binding is None:
             return
         if not isinstance(bound_clock, dict) or type(interval) is not int:
-            raise ValueError("OpenMM interface binding requires the complete sampling clock")
+            raise ValueError("interface binding requires the complete sampling clock")
         from chem_compute_md.joint_blocks import hash_block_sources
         from chem_compute_md.trajectory_sources import interface_trajectory_digest
 
@@ -1445,6 +1455,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             segments,
             binding["ensemble_sha256"],
             binding.get("atomic_numbers_sha256"),
+            engine="gromacs" if is_gromacs else "openmm",
         )
         count = len(rows) - 1
         if (
@@ -1456,7 +1467,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             )
         ):
             raise ValueError(
-                "OpenMM interface binding mismatch: check seed, topology, clock and segments"
+                "GROMACS interface binding mismatch: check seed, topology, clock and segments"
+                if is_gromacs else "OpenMM interface binding mismatch: check seed, topology, clock and segments"
             )
         if template_digest is not None:
             from .openmm_msd import template_binding
@@ -1467,7 +1479,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             if expected != template_digest:
                 raise ValueError("OpenMM molecule template, ensemble or GRO mismatch")
             run["molecule_blocks_sha256"] = expected
-        run["openmm_binding"] = dict(
+        run[binding_key] = dict(
             binding, status="verified" if count == len(segments) else "verified_prefix",
             verified_segments=count, seed=seed,
         )
@@ -1534,7 +1546,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             state,
             options,
             _projection,
-            openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
+            openmm_ensemble=binding["ensemble_sha256"] if binding is not None and not is_gromacs else None,
             msd_only=msd_only,
             centers=centers,
             rdf_only=rdf_only,

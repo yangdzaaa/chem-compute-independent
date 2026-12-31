@@ -1269,6 +1269,9 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                 from .gromacs_dhdl_handoff import input_observation
 
                 lines.append(input_observation(replica))
+            from .gromacs_interface import inspect_inputs
+
+            lines.append(inspect_inputs(replica["seed"], plan["pipeline"]["interface_inputs"]["topology"]))
             receipt = quote_linux(replica["production_prefix"] + ".trajectory.sha256")
             lines.append(
                 f"if [ -f {receipt} ] && [ ! -L {receipt} ]; then "
@@ -1317,6 +1320,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             status = "BLOCK"
     replica_results = []
     thermo_results = []
+    interface: JsonDict = {}
     dhdl: JsonDict = {}
     if plan.get("pipeline"):
         outputs = {}
@@ -1348,6 +1352,14 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         ):
             blockers.append("gromacs_production_artifact_mismatch")
             status = "BLOCK"
+        if execution.get("status") == "completed" and "gromacs_artifact_manifest_incomplete" not in blockers:
+            from .gromacs_interface import handoff as interface_handoff
+
+            template = plan["pipeline"]["interface_inputs"]
+            interface = interface_handoff(
+                template, arguments["pipeline"], str(execution.get("stdout") or ""),
+                collected, outputs, bound, plan["input_digests"][template["topology"]],
+            )
         for replica in plan["pipeline"]["replicas"]:
             if not (thermo := replica.get("thermo_plan")):
                 continue
@@ -1437,6 +1449,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             "blockers": blockers,
             **({"replica_results": replica_results} if plan.get("pipeline") else {}),
             **dhdl,
+            **interface,
             **({"thermo_results": thermo_results} if thermo_results else {}),
             "scientific_warnings": _gromacs_scientific_warnings(),
         },

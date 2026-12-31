@@ -258,3 +258,129 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
     assert (
         len(json.loads((work / "recut/thermo.plot.json").read_text())["datasets"][0]["points"]) == 3
     )
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_collect_binds_transferred_seed_trajectories(tmp_path, monkeypatch, suffix):
+    import copy
+    import hashlib
+
+    import mdtraj as md
+    import numpy as np
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
+    from mcp_router_call import chem_compute_call_tool
+
+    work = tmp_path / "replicas"
+    work.mkdir()
+    args = request(tmp_path, work)
+    args.update(operation="collect", execute=True, execution_mode="assist", deffnm="motion")
+    if suffix == "trr":
+        mdp = args["pipeline"]["mdp"]
+        mdp["production"] = mdp["production"].replace("nstxout-compressed", "nstxout")
+    gro = work / "input.gro"
+    gro.write_text(
+        "Ions\n2\n    1NA      NA    1   1.995   0.100   0.500\n"
+        "    2CL      CL    2   0.200   1.500   1.300\n 2 2 2\n"
+    )
+    (work / "system.top").write_text("input\n")
+    args["expected_input_identity"]["input.gro"]["sha256"] = hashlib.sha256(
+        gro.read_bytes()
+    ).hexdigest()
+    plan, blockers = _gromacs_run_plan(args, run_id="motion")
+    assert not blockers
+    for row in plan["pipeline"]["replicas"]:
+        steps = np.arange(11) * 10
+        positions = np.zeros((11, 2, 3))
+        positions[:, 0, 0] = (1.90 + row["seed"] * steps * 0.0005) % 2
+        positions[:, 1, 0] = 1
+        fmt = md.formats.XTCTrajectoryFile if suffix == "xtc" else md.formats.TRRTrajectoryFile
+        with fmt(str(work / f"mock.{suffix}"), "w") as writer:
+            writer.write(
+                positions,
+                time=steps * 0.002,
+                step=steps,
+                box=np.tile(np.eye(3) * 2, (len(steps), 1, 1)),
+            )
+        stub = STUB.replace(
+            "            printf 'Finished",
+            f'            cp mock.{suffix} "$base.{suffix}"\n            printf \'Finished',
+        )
+        subprocess.run(["bash", "-ec", stub + row["bash"]], cwd=work, check=True)
+    (work / "motion.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+
+    def isolated(**kwargs):
+        assert kwargs["tool_id"] == "md-gromacs-collect"
+        done = subprocess.run(
+            ["bash", "-ec", shlex.split(kwargs["remote_command"])[-1]],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
+
+    def collect():
+        reply = chem_compute_call_tool(
+            dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args)
+        )
+        assert reply["status"] == "ok", str(reply)[:600]
+        return reply["result"]
+
+    result = collect()
+    assert not result["interface_exclusions"], result["interface_exclusions"]
+    inputs = result["interface_inputs"]
+
+    def analyze(**updates):
+        payload = dict(
+            project_root=str(work),
+            detail="msd",
+            discard_ps=0,
+            stride=1,
+            block_frames=5,
+            msd_block_max_lag_frames=3,
+            msd_directional=dict(mobile_atoms=[0]),
+        )
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=copy.deepcopy(inputs | payload | updates),
+            )
+        )
+
+    measured = analyze()
+    assert measured["status"] == "ok", str(measured)[:800]
+    for run in measured["result"]["replicas"]:
+        assert run["gromacs_binding"]["status"] == "verified"
+        assert "openmm_binding" not in run
+        np.testing.assert_allclose(
+            run["block_msd"]["lab_msd_nm2"], (np.arange(1, 4) * run["seed"] * 0.005) ** 2, atol=1e-7
+        )
+    unbound = dict(inputs["replicas"][0])
+    del unbound["gromacs_binding"]
+    assert analyze(replicas=[unbound])["status"] == "error"
+    assert analyze(seed=8)["status"] == "error"
+    assert analyze(step_clock=dict(inputs["step_clock"], dt_ps=0.003))["status"] == "error"
+    a, b = [work / f"r{s}_production.{suffix}" for s in (7, 9)]
+    original_a, original_b = a.read_bytes(), b.read_bytes()
+    a.write_bytes(original_b)
+    b.write_bytes(original_a)
+    assert analyze()["status"] == "error"
+    a.write_bytes(original_a)
+    b.write_bytes(original_b)
+    before = gro.read_bytes()
+    gro.write_bytes(before.replace(b"Ions", b"Other"))
+    assert analyze()["status"] == "error"
+    gro.write_bytes(before)
+    (work / "r7_nvt.sha256").write_bytes((work / "r9_nvt.sha256").read_bytes())
+    partial = collect()
+    assert partial["interface_exclusions"] == [
+        dict(seed=7, reason="unverified_seed_or_production_mdp")
+    ]
+    assert partial["interface_inputs"]["seed"] == 9
+    assert "replicas" not in partial["interface_inputs"]

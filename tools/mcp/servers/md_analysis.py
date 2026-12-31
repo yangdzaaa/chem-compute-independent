@@ -54,6 +54,13 @@ def tools() -> list[ToolSpec]:
         ),
         "description": "Copy from this seed's OpenMM interface_inputs. Verify seed, topology bytes, clock and ordered TRR files. Only growing density without expected_last_step accepts a committed prefix. Keep the ensemble binding on resume and update each seed from its own manifest.",
     }
+    gromacs_binding = object_schema({
+        "ensemble_sha256": digest, "trajectory_sha256": digest,
+        "last_step":{"type":"integer","minimum":0},
+        "segments_sha256":{"type":"array","minItems":1,"maxItems":1,"items":digest},
+    },required=["ensemble_sha256","trajectory_sha256","last_step","segments_sha256"]) | {
+        "description":"Use collect.interface_inputs from GROMACS, not the unverified plan. Keep each seed's binding for complete transferred XTC/TRR and input GRO; verify ensemble comparability separately."
+    }
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
@@ -345,7 +352,7 @@ def tools() -> list[ToolSpec]:
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
                     "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "openmm_binding": openmm_binding,
+                    "openmm_binding": openmm_binding, "gromacs_binding": gromacs_binding,
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
@@ -355,7 +362,7 @@ def tools() -> list[ToolSpec]:
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                                "openmm_binding": openmm_binding,
+                                "openmm_binding": openmm_binding, "gromacs_binding": gromacs_binding,
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
                                 "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},
@@ -1279,7 +1286,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     verify_charges = None
     if (checkpoint or processed) and not report and comparison:
         raise ValueError("profile options require saved_profiles or profile_report")
-    if report or saved or checkpoint or processed:
+    if report or saved or checkpoint or processed or (project and options.get("gromacs_binding")):
         from chem_compute_md.interface_report import compare_profiles, saved_results
 
         if not project:
@@ -1395,7 +1402,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             )
         selection = {k:options[k] for k in (
             "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
-            "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
+            "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding", "gromacs_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps","residence_lag_frames","max_lag_frames",
             "rdf_sites","rdf_edges_nm","layer_rdf_edges_nm","layer_geometry","hbonds","orientation","molecule_blocks_sha256",

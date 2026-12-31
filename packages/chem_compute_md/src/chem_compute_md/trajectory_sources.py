@@ -399,6 +399,8 @@ def interface_trajectory_digest(
     segments: list[str],
     ensemble: str,
     elements: str | None,
+    *,
+    engine: str = "openmm",
 ) -> str:
     """Bind the ordered saved trajectory, independent of analysis stride and paths."""
     if (
@@ -410,9 +412,9 @@ def interface_trajectory_digest(
         or not clock
         or not {"first_step", "max_step_gap", "dt_ps", "origin_ps"} <= clock.keys()
     ):
-        raise ValueError("OpenMM interface binding requires seed and complete sampling clock")
+        raise ValueError(f"{engine} interface binding requires seed and complete sampling clock")
     payload = [
-        "openmm.interface.v1",
+        f"{engine}.interface.v1",
         seed,
         clock["first_step"],
         clock["max_step_gap"],
