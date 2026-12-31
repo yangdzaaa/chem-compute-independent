@@ -1725,6 +1725,9 @@ def test_neb_report_skill(tmp_path):
         assert result["geometry_review"]["backward_turn_indices"] == [1, 2]
         assert result["images"][1]["recent_perpendicular_and_optimizer_ev_per_ang"] == [[0.12, 0.14]]
         folder = tmp_path / "neb-report"
+        candidate = result["geometry_review"]["candidate_review"]
+        assert candidate["force_frame"] == candidate["input_constraints"] == "unavailable"
+        assert not candidate["energy_binding_verified"] and not candidate["saddle_verified"]
         assert (folder / "TS-candidate.vasp").read_bytes() == (tmp_path / "01/CONTCAR").read_bytes()
         book = load_workbook(folder / "profile.xlsx")
         assert book.active["D3"].value == "=C3-$C$2" and book.active["C3"].value == 0.4
@@ -1732,6 +1735,55 @@ def test_neb_report_skill(tmp_path):
         with Image.open(folder / "profile.png") as image:
             assert image.width > 6400 and image.height > 4900
         assert call_mcp_tool(process, "chem_compute_call_tool", request, 2)["result"]["status"] == "blocked"
+
+        # Preview a mismatched post-update geometry without touching the report.
+        preview = skill_example("chem-vasp-real-compute-runbook", "vtst_neb_summarize", case="sampled_profile")
+        preview["arguments"]["workdir"] = str(tmp_path)
+        (tmp_path / "01/OUTCAR").write_text(
+            " POSITION TOTAL-FORCE (eV/Angst)\n ---\n 2.45 0 0 0.01 0 0\n ---\n"
+        )
+        mismatch = call_mcp_tool(process, "chem_compute_call_tool", preview, 3)["result"]
+        assert mismatch["relative_energies_ev"] == result["relative_energies_ev"]
+        screen = mismatch["geometry_review"]
+        assert "ts_candidate" not in screen
+        check = screen["candidate_review"]
+        assert check["image"] == "01" and check["sha256"] == candidate["sha256"]
+        assert check["blockers"] == ["candidate_force_frame_mismatch"]
+        assert check["maximum_position_difference_angstrom"] == pytest.approx(0.45)
+        assert check["atom_1based"] == 1
+
+
+def test_sampled_candidate_respects_fixed_direct_axes_and_periodic_images(tmp_path: Path):
+    from _mcp_router_helpers import load_mcp_module
+
+    summarize = load_mcp_module("mcp_vaspkit_tools").vtst_neb_summarize
+    (tmp_path / "neb.dat").write_text("0 0\n1 0.5\n2 0.1\n")
+    header = "H\n1\n10 0 0\n2 10 0\n0 0 10\nH\n1\nSelective dynamics\n"
+    for image in range(3):
+        folder = tmp_path / f"{image:02d}"
+        folder.mkdir()
+        (folder / "POSCAR").write_text(header + f"Direct\n0.2 {image * 0.2} 0 F T F\n")
+    middle = tmp_path / "01"
+    (middle / "OUTCAR").write_text(" POSITION TOTAL-FORCE\n ---\n 2.2 1 0 0 0 0\n ---\n")
+
+    def screen(row):
+        (middle / "CONTCAR").write_text(header + "Cartesian\n" + row + "\n")
+        return summarize({"workdir": str(tmp_path)})["geometry_review"]
+
+    # A 1 A displacement along y also changes Cartesian x in this cell;
+    # x includes an extra full lattice vector relative to the force table.
+    valid = screen("12.2 1 0 F T F")
+    assert valid["ts_candidate"]["image"] == "01"
+    assert valid["candidate_review"]["input_constraints"] == "consistent"
+    assert valid["candidate_review"]["force_frame"] == "matching_positions"
+    flags = screen("12.2 1 0 T T T")
+    assert "ts_candidate" not in flags
+    assert flags["candidate_review"]["blockers"] == ["candidate_constraint_mismatch"]
+    (middle / "OUTCAR").unlink()
+    shifted = screen("12.3 1 0 F T F")
+    assert "ts_candidate" not in shifted
+    assert shifted["candidate_review"]["blockers"] == ["candidate_fixed_coordinate_moved"]
+    assert shifted["candidate_review"]["moved_atoms_1based"] == [1]
 
 
 def test_vtst_profile_columns_and_final_forces_agree_across_routes(tmp_path: Path) -> None:

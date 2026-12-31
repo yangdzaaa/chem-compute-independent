@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
+from io import StringIO
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 from chem_compute_vasp.neb_band_reader import _ITER, optimizer_summary
 from chem_compute_vasp.neb_progress import _perpendicular
@@ -96,7 +98,76 @@ class BandTrace:
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 
-def geometry_review(dirs: list[Path], peak: int | None):
+def _candidate_review(
+    source: Path, raw: bytes, atoms: Any, positions: list[tuple[float, ...]] | None,
+) -> dict[str, object]:
+    """Compare available frames, never assume that neb.dat describes the current CONTCAR."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.neb_band import _structure
+
+    blockers: list[str] = []
+    review: dict[str, object] = dict(
+        image=source.parent.name, source=str(source), sha256=hashlib.sha256(raw).hexdigest(),
+        blockers=blockers, energy_binding_verified=False, saddle_verified=False,
+        force_frame="unavailable", input_constraints="unavailable",
+    )
+    if positions is not None:
+        review["force_source"] = str(source.with_name("OUTCAR"))
+        observed = np.asarray(positions)
+        if observed.shape != atoms.positions.shape:
+            review.update(force_atom_count=len(observed), structure_atom_count=len(atoms))
+            review["force_frame"] = "atom_count_mismatch"
+            blockers.append("candidate_force_frame_atom_count_mismatch")
+        else:
+            # OUTCAR Cartesian positions can be rounded to five decimals.
+            distances = find_mic(observed - atoms.positions, atoms.cell)[1]
+            index = int(np.argmax(distances))
+            distance = float(distances[index])
+            review.update(maximum_position_difference_angstrom=distance, atom_1based=index+1)
+            if distance > 9e-6:
+                review["force_frame"] = "different_positions"
+                blockers.append("candidate_force_frame_mismatch")
+            else:
+                review["force_frame"] = "matching_positions"
+
+    initial = source.with_name("POSCAR")
+    if initial.is_symlink() or initial.exists():
+        review["constraint_source"] = str(initial)
+        try:
+            if initial.is_symlink() or not initial.is_file():
+                raise ValueError("invalid_candidate_source")
+            start, mask = _structure(initial.read_text(encoding="utf-8"))
+            final_mask = poscar_mask_text(raw.decode("utf-8"), project_lattice=True)
+            if (start.get_chemical_symbols() != atoms.get_chemical_symbols()
+                    or not np.allclose(start.cell, atoms.cell, atol=1e-6, rtol=0)):
+                review["input_constraints"] = "incompatible_structure"
+                blockers.append("candidate_input_structure_mismatch")
+            elif mask != final_mask:
+                review["input_constraints"] = "changed_flags"
+                blockers.append("candidate_constraint_mismatch")
+            else:
+                # Selective dynamics flags apply to direct axes even for Cartesian input.
+                delta = atoms.get_scaled_positions(wrap=False) - start.get_scaled_positions(wrap=False)
+                drift = np.abs(delta - np.rint(delta)) * atoms.cell.lengths()
+                moved = np.any((drift > 9e-6) & ~np.asarray(mask), axis=1)
+                if np.any(moved):
+                    review["input_constraints"] = "frozen_coordinates_moved"
+                    review["moved_atoms_1based"] = (np.flatnonzero(moved) + 1).tolist()
+                    blockers.append("candidate_fixed_coordinate_moved")
+                else:
+                    review["input_constraints"] = "consistent"
+        except (OSError, ValueError, IndexError, RuntimeError, StopIteration, KeyError, ArithmeticError, TypeError):
+            review["input_constraints"] = "unreadable"
+            blockers.append("candidate_input_unreadable")
+    return review
+
+
+def geometry_review(
+    dirs: list[Path], peak: int | None, *, peak_positions: list[tuple[float, ...]] | None = None,
+):
     """Use exact ordered images and minimum-image steps. Never infer a saddle from a peak."""
     if len(dirs) < 3:
         return {"status": "missing_images"}
@@ -113,7 +184,11 @@ def geometry_review(dirs: list[Path], peak: int | None):
         from ase.io import read
         from ase.neighborlist import neighbor_list
 
-        structures = [read(p, format="vasp") for p in paths]
+        raw = paths[peak].read_bytes() if peak is not None and 0 < peak < len(paths)-1 else None
+        structures = [
+            read(StringIO(raw.decode("utf-8")) if raw is not None and i == peak else p, format="vasp")
+            for i, p in enumerate(paths)
+        ]
         first = structures[0]
         if any(a.get_chemical_symbols() != first.get_chemical_symbols()
                or not np.allclose(a.cell, first.cell, atol=1e-6, rtol=0)
@@ -131,11 +206,14 @@ def geometry_review(dirs: list[Path], peak: int | None):
         result.update(status="screened", close_contacts=contacts, adjacent_displacements_ang=gaps,
                       repeated_after=[i for i, gap in enumerate(gaps) if gap < 1e-8],
                       backward_turn_indices=[i for i, (a, b) in enumerate(pairwise(steps), 1) if a @ b < 0])
-        if peak is not None and 0 < peak < len(paths)-1:
-            source = paths[peak]
-            result["ts_candidate"] = dict(image=source.parent.name, source=str(source),
-                                          sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-                                          next_gate="vasp_neb_qualify_barrier", saddle_verified=False)
+        if peak is not None and raw is not None:
+            review = _candidate_review(paths[peak], raw, structures[peak], peak_positions)
+            result["candidate_review"] = review
+            if not review["blockers"]:
+                result["ts_candidate"] = dict(
+                    image=review["image"], source=review["source"], sha256=review["sha256"],
+                    next_gate="vasp_neb_qualify_barrier", energy_binding_verified=False, saddle_verified=False,
+                )
     except ImportError:
         return {"status": "modeling_dependencies_unavailable"}
     except (OSError, ValueError, IndexError, RuntimeError, StopIteration, KeyError, ArithmeticError, TypeError):

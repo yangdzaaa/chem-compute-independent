@@ -35,7 +35,9 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
 
     image_dirs, profile = sampled_neb_profile(workdir, require_incar=False)
     images = []
-    for image_dir in image_dirs:
+    peak = profile["path_quality"].get("transition_candidate_index")
+    peak_positions = None
+    for index, image_dir in enumerate(image_dirs):
         outcar = image_dir / "OUTCAR"
         force = None
         trace = BandTrace()
@@ -48,6 +50,8 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
                     trace.consume(line)
             if metrics.latest_complete:
                 force = metrics.result()["max_force_ev_per_ang"]
+                if index == peak:
+                    peak_positions = metrics.last_positions
         images.append(
             {
                 "image": image_dir.name,
@@ -61,7 +65,7 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
     return {
         "workdir": str(workdir),
         "image_count": len(image_dirs),
-        "geometry_review": geometry_review(image_dirs, profile["path_quality"].get("transition_candidate_index")),
+        "geometry_review": geometry_review(image_dirs, peak, peak_positions=peak_positions),
         "images": images,
         **profile,
     }

@@ -616,6 +616,8 @@ VTST 回执的 `recent_perpendicular_and_optimizer_ev_per_ang` 是最近十对�
 {"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band"}}
 ```
 
+Before using `TS-candidate.vasp`, inspect `geometry_review.candidate_review`. The sampled internal peak selects an image, not a proven saddle or a geometry–energy pair. Where available, the report compares that CONTCAR with the same image’s last complete OUTCAR force table and its POSCAR constraints. A coordinate mismatch can mean CONTCAR contains the next update. Review the source, largest displacement and atom index; a conflict suppresses the candidate file, not the sampled profile. Missing evidence is marked unavailable.
+
 `barrier` and `reverse_barrier` are the sampled maximum minus each endpoint in eV. [Indexed VTST rows](https://cndaqiang.github.io/2018/12/07/NEB/) contain image, distance (Å), energy (eV), tangent force (eV/Å) and optionally a numeric label. Two-column profiles require coordinate then energy (eV). Resolve incomplete, ambiguous or reordered rows from the original path and regenerate the profile before using it. Inspect missing image outputs and `max_force` (raw Cartesian eV/Å from a complete force table) separately. A sampled maximum alone cannot establish convergence, an interpolated peak or a saddle.
 
 For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN, [OSZICAR F](https://www.vasp.at/wiki/index.php/OSZICAR)). `energy_sigma0_ev` holds the OUTCAR zero-smearing extrapolation, checked against E0 when available. Use the reported `energy_convention` for both endpoints and all internal images. If one convention is incomplete, recover that output before forming the corresponding barrier.
