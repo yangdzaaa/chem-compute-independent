@@ -197,6 +197,18 @@ kbar × −0.1 and subtracts the host stress. Review `retry_points` and
 Two amplitudes return separate fits as well as the joint fit. No fit by itself
 confirms linearity, a stress-free host, convergence or stability.
 
+Save `stiffness_csv` and `points_csv` as UTF-8 without rewriting the
+line endings. The GPa matrix identifies its fit and the second table by SHA-256.
+The second table links the original stresses, engineering strains and signed
+residuals to structure, XML and OUTCAR hashes. For a suspicious point, first
+inspect `stress_review_order` (largest absolute component first, only when the
+other samples still span six directions). This is not a rejection rule: a ± pair
+can tie and exactly six directions cannot test their own residuals. Check both
+signs, the host and cutoff/mesh convergence. To preview only the relevant
+inputs set `mode="preflight"` and e.g. `point_keys=["host","candidate-006","candidate-007"]`
+inside `elastic_stress_series`. Recheck all points together after repair.
+No CSV, job directory or submission is created by this read-only tool.
+
 For a convergence series, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
 
 For a cutoff scan, give `values` in eV and tolerance in eV per atom. VASP can report the executed cutoff as `ENMAX` within the XML parameters. Compare `executed_scan_settings.ENCUT` to the requested point and collected INCAR. This is separate from an individual potential's recommended cutoff. Recover mismatched INCAR and XML before reusing a point. A single point cannot establish a plateau.

@@ -641,11 +641,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "elastic_stress_series": {
                         "type": "object", "additionalProperties": False,
                         "description": "Local elastic_eos: preview or replay host and candidate-NNN "
-                                       "static cells and fit clamped-ion stress changes in GPa.",
+                                       "static cells. Return clamped-ion stiffness and point residuals as CSV in GPa.",
                         "required": ["modeling_request"],
-                        "properties": {"modeling_request": {
-                            "type": "object", "description": "vasp_modeling_elastic_strains arguments."
-                        }},
+                        "properties": {
+                            "modeling_request": {
+                                "type": "object", "description": "vasp_modeling_elastic_strains arguments.",
+                            },
+                            "point_keys": {
+                                "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                                "items": {"type": "string", "pattern": "^(host|candidate-[0-9]{3})$"},
+                                "description": "Preflight only: preview selected inputs in original order, no work submitted.",
+                            },
+                        },
                     },
                     "phonon_force_series": {
                         "type": "object", "additionalProperties": False,

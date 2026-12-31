@@ -1756,15 +1756,24 @@ def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: d
 
 def inspect_elastic_series(
     root: Path, request: dict[str, Any], *, preflight: bool, cache: Any, workers: int,
+    point_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Replay the host and prescribed cells; fit clamped-ion stress changes only."""
     from chem_compute_vasp.modeling.elastic import (
         ElasticAnalysisRequest,
         analyze_elastic_stress_strain,
     )
+    from chem_compute_vasp.modeling.elastic_export import elastic_tables
 
     parameters = {"policy": SPECIALIZED_POLICY}
     entries = build_specialized_series("elastic", request, parameters)
+    if point_keys is not None:
+        if not preflight:
+            raise ValueError("elastic_point_keys_only_for_preflight")
+        selected = set(point_keys)
+        if not selected or len(selected) != len(point_keys) or selected - {e["key"] for e in entries}:
+            raise ValueError("elastic_point_keys_unknown_or_duplicate")
+        entries = [entry for entry in entries if entry["key"] in selected]
     points: list[dict[str, Any]] = []
     report: dict[str, Any] = {
         "task_family": "elastic_eos", "workdir": str(root), "status": "ok", "blockers": [],
@@ -1822,6 +1831,7 @@ def inspect_elastic_series(
         return result.model_dump(mode="json")
 
     report.update(fixed_settings=settings["host"], analysis=fit(args))
+    report.update(elastic_tables(points, report["analysis"]))
     design = request["strain_matrices"]
     if isinstance(design, dict) and len(design["paired_cartesian_amplitudes"]) > 1:
         report["fits_by_amplitude"] = []

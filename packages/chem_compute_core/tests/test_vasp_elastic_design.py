@@ -1,6 +1,9 @@
 """Paired Cartesian strains from the source MCP router through a static series."""
 
+import csv
+import hashlib
 from io import StringIO
+from xml.etree.ElementTree import parse
 
 import numpy as np
 import pytest
@@ -165,6 +168,30 @@ def test_elastic_series_preflight_and_static_readback(tmp_path, monkeypatch):
     assert len(result["fits_by_amplitude"]) == 2
     for group in result["fits_by_amplitude"]:
         assert group["analysis"]["shear_modulus_gpa"] == pytest.approx(30)
+    stiffness = list(csv.DictReader(StringIO(result["stiffness_csv"])))
+    assert [row["tensile_stress_component"] for row in stiffness] == result["stress_components"]
+    assert float(stiffness[3]["C_gamma_yz_GPa"]) == pytest.approx(30)
+    assert stiffness[0]["points_csv_sha256"] == hashlib.sha256(result["points_csv"].encode()).hexdigest()
+    assert stiffness[0]["fit_input_sha256"] == result["analysis"]["input_sha256"]
+
+    # Inject a +1 GPa error in xx on the smaller negative yz strain.
+    damaged = tmp_path / "candidate-006" / "vasprun.xml"
+    doc = parse(damaged)
+    first = doc.find('.//varray[@name="stress"]/v')
+    fields = first.text.split()
+    fields[0] = str(float(fields[0]) - 10)
+    first.text = " ".join(fields)
+    doc.write(damaged)
+    review = _call(tool, args)
+    assert review["stress_review_order"][0] == "candidate-006"
+    assert review["analysis"]["strain_count"] == 24
+    table = list(csv.DictReader(StringIO(review["points_csv"])))
+    assert table[7]["xml_sha256"] == hashlib.sha256(damaged.read_bytes()).hexdigest()
+    assert float(table[7]["gamma_yz"]) == pytest.approx(-0.005)
+    assert float(table[7]["residual_xx_GPa"]) == pytest.approx(0.9)
+    subset = dict(args["elastic_stress_series"], point_keys=["candidate-006", "host"])
+    retry = _call(tool, dict(args, mode="preflight", elastic_stress_series=subset))
+    assert retry["points"] == [plan["points"][0], plan["points"][7]]
     (tmp_path / "candidate-004" / "POTCAR").write_text("different fixture")
     mixed = _call(tool, args)
     assert mixed["blockers"] == ["elastic_stress_series_method_mismatch"]

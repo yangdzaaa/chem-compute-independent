@@ -532,6 +532,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         return specialized.inspect_elastic_series(
             Path(arguments["workdir"]).resolve(), arguments["elastic_stress_series"]["modeling_request"],
             preflight=mode != "acceptance", cache=_family_cache(arguments, Path(specialized.__file__)),
+            point_keys=arguments["elastic_stress_series"].get("point_keys"),
             workers=arguments.get("workers", 1),
         )
 
