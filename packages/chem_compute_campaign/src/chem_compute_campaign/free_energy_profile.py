@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from fractions import Fraction
 from sys import float_info
 from typing import Annotated, Any, Literal
@@ -11,7 +12,7 @@ from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
 )
-from chem_compute_core.energy_evidence import energy_source_layers
+from chem_compute_core.energy_evidence import energy_source_layers, same_evidence_value
 from chem_compute_core.reaction_bookkeeping import (
     ReactionBookkeepingSpec,
     ReactionReservoir,
@@ -195,12 +196,26 @@ class ReactionPath(_ProfileInput):
         return self
 
 
+class SupportZero(_ProfileInput):
+    """One whole bare cell, not an isolated atom, gas reservoir or a fitted free energy."""
+
+    state_id: _Name
+    from_state: _Name
+    sites: dict[_Name, Annotated[int, Field(gt=0)]] = Field(min_length=1)
+    charge: int
+
+
 class CHEProfile(_ProfileInput):
     basis: Literal["cumulative_from_common_reference"]
     reference: Reservoir
     reference_ref: str = Field(min_length=1, max_length=256, pattern=r"\S")
     conditions: list[Reservoir] = Field(min_length=1, max_length=6)
     counts: dict[str, Consumption] = Field(min_length=2, max_length=24)
+    support_zero: SupportZero | None = Field(
+        default=None, description="Optional bare cell from a named, checked static adsorption row. "
+        "Use a distinct state_id in the path and counts with zero protons/electrons. "
+        "Declare charge and sites per whole cell. No absolute support free energy is inferred.",
+    )
     potential_comparison: PotentialComparison | None = Field(
         default=None, description="Compare declared CHE paths as written over a fixed-pH voltage window. "
         "Optional plot of net or largest step reaction energies, not activation barriers.",
@@ -357,9 +372,47 @@ def _net_consumption(terms: list[Fraction]) -> float:
     return float(total)
 
 
+def _bind_support_zero(
+    config: CHEProfile, rows: list[dict[str, Any]], unavailable: dict[str, str], declared: set[str],
+) -> dict[str, Any] | None:
+    """Cancel a checked support against itself only inside this profile."""
+    spec = config.support_zero
+    if not spec:
+        return None
+    name = spec.state_id
+    counts = config.counts.get(name)
+    if (name not in declared or name in unavailable or any(r["state_id"] == name for r in rows)
+            or not counts or counts.protons or counts.electrons):
+        raise ValueError("che_support_zero_requires_distinct_path_state_and_zero_counts")
+    source = next((r for r in rows if r["state_id"] == spec.from_state), None)
+    support = (source or {}).get("static_sources", {}).get("support")
+    if (not source or not support or not all(support.get(k) for k in (
+        "formula", "artifact_sha256", "geometry_hash", "origin", "method_version", "energy_reference",
+    ))):
+        unavailable[name] = "che_support_zero_requires_verified_bare_cell"
+        return None
+    for layer in energy_source_layers(support):
+        for key, value in (("charge", spec.charge), ("sites", spec.sites),
+                           ("reference_state", config.reference_ref)):
+            if key in layer and not same_evidence_value(layer[key], value):
+                unavailable[name] = "che_support_zero_mismatch:" + key
+                return None
+    identity = dict(**spec.model_dump(), basis="identical_bare_support_cancellation", support=support)
+    # Profile-only origin. No claimed vibrational spectrum, absolute G or new
+    # signed receipt which could be mistaken for an independent DFT result.
+    rows.insert(0, dict(
+        state_id=name, net_formula=support["formula"], sites=spec.sites, charge=spec.charge,
+        reference_state=config.reference_ref, evidence=[support["artifact_sha256"]],
+        delta_g_ev=0.0, support_zero=identity,
+        **{k: source[k] for k in ("system_ref", "support_id", "method_profile", "method_version",
+                                  "energy_reference", "temperature_k") if k in source},
+    ))
+    return identity
+
+
 def _step_evidence(
     step: ReactionStep, rows: dict[str, dict[str, Any]], config: CHEProfile,
-    unavailable: dict[str, str], method: str,
+    unavailable: dict[str, str], method: str, support_zero: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from ase.formula import Formula
 
@@ -389,6 +442,20 @@ def _step_evidence(
         electron_terms.append(factor * config.counts[name].electrons)
         proton_terms.append(factor * config.counts[name].protons)
         composition = Formula(state["net_formula"], strict=True).count()
+        if support_zero and name != support_zero["state_id"] and (pools or state.get("static_sources")):
+            # Restore the subtracted slab for elemental accounting only.
+            # Gas molecules have no sites and receive no slab.
+            static = state.get("static_sources", {})
+            support = support_zero["support"]
+            if not pools or not same_evidence_value(static.get("support"), support):
+                issues[name] = "che_support_zero_requires_identical_bare_cell"
+                continue
+            expected = Counter(Formula(support["formula"], strict=True).count())
+            expected.update(composition)
+            if expected != formula_counts(static["adsorbed"].get("formula"), "che_missing_surface_composition"):
+                issues[name] = "che_surface_cell_composition_mismatch"
+                continue
+            composition = dict(expected)
         species.append(ReactionSpecies(
             species_ref=name, element_counts={element: float(n) for element, n in composition.items()},
             charge_e=state["charge"], identity_ref=name, composition_source_ref=state["evidence"][0],
@@ -501,8 +568,9 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     if len(set(config.conditions)) != len(config.conditions):
         raise ValueError("che_duplicate_condition")
     rows, unavailable = _profile_rows(baseline, pathway_reference=config.reference_ref if config.pathways else None)
-    supplied = {row["state_id"] for row in rows}
     declared = {key for path in config.pathways for step in path.steps for key in step.stoichiometry}
+    zero = _bind_support_zero(config, rows, unavailable, declared)
+    supplied = {row["state_id"] for row in rows}
     # Only named path participants can be missing on one side of the join.
     unmatched = (supplied | unavailable.keys()) ^ config.counts.keys()
     if len(supplied) != len(rows) or unmatched - declared:
@@ -525,12 +593,13 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         raise ValueError("che_duplicate_path_id")
     lookup = dict(zip(labels, rows, strict=True))
     try:
-        paths = {
-            path.path_id: [
-                _step_evidence(step, lookup, config, unavailable, baseline["method_profile"])
+        paths = {}
+        for path in config.pathways:
+            bare = zero if zero and any(zero["state_id"] in step.stoichiometry for step in path.steps) else None
+            paths[path.path_id] = [
+                _step_evidence(step, lookup, config, unavailable, baseline["method_profile"], bare)
                 for step in path.steps
-            ] for path in config.pathways
-        }
+            ]
     except ArithmeticError as exc:
         raise ValueError("che_nonfinite_step") from exc
     if config.plot_path_id is not None and config.plot_path_id not in paths:
@@ -568,6 +637,7 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 "evidence": row["evidence"], "baseline_ev": row["delta_g_ev"],
                 "counts": consumed.model_dump(), "reference": reference.model_dump(),
                 "condition": target.model_dump(), "temperature_k": temperature,
+                **({"support_zero": zero} if zero and name == zero["state_id"] else {}),
             }
         series.append({"condition": target.model_dump(), "energies_ev": energies, "shifts": shifts})
         if paths:
@@ -610,6 +680,7 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         **({"kinetics_evaluated": False, "selectivity_evaluated": False,
             "pathway_model": "fixed_charge_che.v1"} if paths else {}),
         **({"unshifted_states": sorted(unshifted)} if unshifted else {}),
+        **({"support_zero": zero} if zero else {}),
         "state_order": labels, "series": series, "unit": "eV", "temperature_k": temperature,
         **chart,
     }

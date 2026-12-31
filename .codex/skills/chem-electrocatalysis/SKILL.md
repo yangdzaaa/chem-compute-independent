@@ -181,6 +181,19 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 静态能依次为 −100、−10、−105.2、−110.6 eV 时，两态静态差分别为 −0.20、−0.60 eV，加热校正后为 −0.09、−0.38 eV。在 0.15 V vs RHE，第二次加氢的 ΔG 为 −0.14 eV。读取 `rows[].static_sources` 的目录、来源与 SHA-256；路径图中按 `datasets[].source.analysis_input_identity[态名].static_origins` 回查。相同来源只在单次调用内复用。检查方法、参考能标、裸表面组成和实际超胞、晶面、覆盖度；元素数吻合不等于结构相同。自动给出的收敛状态只针对静态电子步，不验证热修正或弛豫收敛。
 
+### 从裸面起算第一步，不另填零能量态
+
+沿用上面已核验的合成例，在 `che_profile` 中加入
+`"support_zero":{"state_id":"*","from_state":"H*","sites":{"M":1},"charge":0}`。
+在 `counts` 中补 `"*":{"electrons":0,"protons":0}`，并在 `add` 路径的
+`steps` 开头插入 `{"step_id":"first","stoichiometry":{"*":-1,"H*":1}}`。
+不用在 `states` 填假行。此处 * 是 **整份已计算的裸面晶胞**，相同裸面
+自减为零，不是测得了绝对 G 或频率，也不是覆盖度为 1。明确给出该模型中
+的电荷和守恒位点计数。分子气体不占表面位点；路径里的各表面态需引用同一
+裸面来源。在 0.15 V vs RHE，阶梯从 0 到 +0.06 再到 −0.08 eV；
+反向净变化为 +0.08 eV。核对 `che_profile.support_zero.support` 中的实际
+化学式、原始能量、方法、几何和文件摘要。该零点不是可重用的独立计算结果。
+
 ### 多个覆盖度共用气相参照修正
 
 若已知与静态参照同一物种、同一计量单位的 **G° − E(σ→0)**，可在
