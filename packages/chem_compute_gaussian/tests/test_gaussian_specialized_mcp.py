@@ -626,3 +626,30 @@ def test_orca_restart_skill_rejects_swapped_gbw(gaussian, tmp_path):
             assert result["candidates"][0]["restart_filename_matches"]
         else:
             assert "restart_parent_filename_mismatch" in result["candidates"][0]["blockers"]
+
+
+def test_state_skill_cannot_borrow_stability_from_trailing_text(gaussian, tmp_path):
+    from packages.chem_compute_gaussian.tests.test_state_comparison import hydrogen, setup
+
+    setup(tmp_path, hydrogen)
+    (tmp_path / "candidate.extxyz").write_text((tmp_path / "h2.xyz").read_text())
+    path = tmp_path / "state0.log"
+    stable = " The wavefunction is stable under the perturbations considered.\n"
+    unstable = " The wavefunction has an internal instability.\n"
+    (tmp_path / "state1.log").write_text(hydrogen(3, route="Stable=Opt", energy="-0.8", extra=stable))
+    for inside, outside, verdict, blocker in (
+        (unstable, stable, False, "wavefunction_unstable"),
+        ("", stable, None, "stability_assessment_missing"),
+        (stable, unstable, True, None),
+    ):
+        path.write_text(hydrogen(route="Stable=Opt", extra=inside) + outside)
+        result = gaussian("compare_electronic_states", case="ordered_xyz_candidates", project_root=str(tmp_path))
+        row, control = result["candidates"]
+        assert control["status"] == "verified"
+        assert row["source"]["wavefunction_stability"] is verdict
+        assert row["source"]["energy_hartree"] == -1.1
+        if blocker:
+            assert blocker in row["blockers"]
+            assert "delta_e_hartree" not in result["pairs"][0]
+        else:
+            assert result["pairs"][0]["delta_e_hartree"] == pytest.approx(0.3)

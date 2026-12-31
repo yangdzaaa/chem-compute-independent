@@ -840,6 +840,9 @@ def audit_charge_multiplicity(arguments: JsonDict) -> JsonDict:
     )
 
 
+_NORMAL_END = re.compile(r"(?im)^[ \t]*normal termination of gaussian\b")
+
+
 def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict:
     lower = text.lower()
     scf_records = re.findall(r"^[ \t]*SCF Done:([^\r\n]*)", text, re.M)
@@ -850,8 +853,12 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
     freq_values, invalid_frequency_count = frequency_observations(text)
     errors = _error_markers(text)
     failure_context = gaussian_failure_context(text)
-    spin_diagnostics = parse_spin_diagnostics(text)
-    normal_termination = bool(re.search(r"(?m)^[ \t]*normal termination of gaussian\b", lower))
+    end = _NORMAL_END.search(text)
+    normal_termination = end is not None
+    # Keep the full buffer for detecting foreign output and late energies,
+    # but never use appended diagnostics to certify the terminated job.
+    diagnostics = text[:end.start()] if end else text
+    spin_diagnostics = parse_spin_diagnostics(diagnostics)
     error_termination = bool(re.search(r"(?m)^[ \t]*error termination\b", lower))
     if normal_termination and not error_termination:
         errors = {"failure_class": "none", "markers": []}
@@ -872,7 +879,7 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
         "last_entered_link": None,
         "spin_diagnostics": spin_diagnostics,
         "job_type": infer_gaussian_job_type(lower),
-        "wavefunction_stability": parse_wavefunction_stability(lower),
+        "wavefunction_stability": parse_wavefunction_stability(diagnostics.lower() if end else lower),
         **failure_context,
     }
     return parsed
@@ -972,6 +979,7 @@ class GaussianLogScanner:
         self.geometry.consume(text)
         part = _parse_gaussian_segment(text, source=self.source)
         parsed = self.parsed
+        already_terminated = parsed["normal_termination"]
         if contains_orca_output(text):
             parsed["foreign_engine_output"] = "orca"
         for match in ENTER_LINK.finditer(text):
@@ -1015,8 +1023,11 @@ class GaussianLogScanner:
         ):
             if part.get(key) is not None:
                 parsed[key] = part[key]
+        if already_terminated:
+            return
         if (
-            part["spin_diagnostics"].get("available") or _SPIN_LINE.search(text)
+            part["spin_diagnostics"].get("available")
+            or ((spin_match := _SPIN_LINE.search(text)) and not _NORMAL_END.search(text, 0, spin_match.start()))
             or 0 < part["scf_energy_count"] < parsed["scf_energy_count"]
         ):
             parsed["spin_diagnostics"] = part["spin_diagnostics"]
@@ -1811,23 +1822,32 @@ def gaussian_failure_context(text: str) -> JsonDict:
 _SPIN_LINE = re.compile(r"S\*\*2[ \t]+before[ \t]+annihilation\b([^\r\n]*)", re.I)
 
 
-def parse_spin_diagnostics(text: str) -> JsonDict:
+def _spin_pair(payload: str) -> tuple[float, float] | None:
+    pair = re.fullmatch(
+        rf"\s*({NUMBER_PATTERN})\s*,\s*after\s+({NUMBER_PATTERN})\s*", payload, re.I,
+    )
+    if pair is None:
+        return None
+    try:
+        return finite_number(pair[1]), finite_number(pair[2])
+    except ValueError:
+        return None
+
+
+def parse_spin_diagnostics(text: str, *, single_scf: bool = False) -> JsonDict:
     last = None
     for match in _SPIN_LINE.finditer(text):
+        if single_scf and last is not None and _spin_pair(match[1]) != _spin_pair(last[1]):
+            return {"available": False, "conflicting": True}
         last = match
     if last is None:
         return {"available": False}
     if text.find("SCF Done:", last.end()) != -1 and text.find("SCF Done:", 0, last.start()) != -1:
         return {"available": False}
-    pair = re.fullmatch(
-        rf"\s*({NUMBER_PATTERN})\s*,\s*after\s+({NUMBER_PATTERN})\s*", last[1], re.I,
-    )
+    pair = _spin_pair(last[1])
     if pair is None:
         return {"available": False}
-    try:
-        before, after = map(finite_number, pair.groups())
-    except ValueError:
-        return {"available": False}
+    before, after = pair
     return {
         "available": True,
         "s2_before": before,

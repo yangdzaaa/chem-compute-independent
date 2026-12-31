@@ -46,7 +46,9 @@ if C is present and P is marked verified. The same holds for a selected `identit
 or `species_screen` with unassessed balance. Preserve that screen as preparation history.
 Use a separate final calculation record after checking the reference and selected frame
 hashes, ordered atom mapping, electronic state, final connectivity and reaction balance.
-Reassess any product that changed during optimization under its actual identity.
+A selected frame with missing atoms, changed connectivity or suspected proton transfer
+cannot supply the original species' free energy. Restore the correct frame or assess
+the new product under its own identity. An unselected earlier frame does not veto it.
 Supply typed `reference_requirements` for quantitative comparisons, including integer charge,
 positive integer multiplicity and temperature in K for G or H. Supply each thermal value as
 `energy_hartree` with the same `temperature_k` and `energy_kind` on all nodes. Keep the

@@ -30,8 +30,21 @@ def _spin_table(tail: str) -> dict[str, Any]:
     tables = list(re.finditer(r"(?im)^[ \t]*Mulliken charges and spin densities:[ \t\r]*$", tail))
     if not tables:
         return {}
+    # Several population analyses may follow the same SCF. Only identical
+    # atom-resolved tables can be used without a density selector.
+    first = None
+    for i, header in enumerate(tables):
+        stop = tables[i + 1].start() if i + 1 < len(tables) else len(tail)
+        table = _read_spin_table(tail[header.end():stop])
+        if not table["rows"] or (first is not None and table != first):
+            return {"rows": []}
+        first = table
+    return first or {}
+
+
+def _read_spin_table(body: str) -> dict[str, Any]:
     rows: list[tuple[str, str, str]] = []
-    lines = iter(tail[tables[-1].end():].splitlines())
+    lines = iter(body.splitlines())
     for line in lines:
         fields = line.split()
         if not fields or fields == ["1", "2"]:
@@ -135,7 +148,10 @@ def read_state(
     model = _route_metadata(route)
     method = (model.get("method") or "").upper()
     reference = scf[-1][1].upper()
-    if not method or reference not in {method, "R" + method, "U" + method, "RO" + method}:
+    # Stable=Opt may lift a reference restriction, but an unrelated method
+    # earlier in the same job cannot be attributed to this route.
+    references = {method, "R" + method, "U" + method, "RO" + method}
+    if not method or any(step[1].upper() not in references for step in scf):
         issues.append("scf_method_not_confirmed")
     if re.search(r"(?i)\b(?:ONIOM|IRC|TD|CIS|Counterpoise|External|GenECP|Gen|Pseudo|ECP|IOp|ExtraBasis)\b", route):
         issues.append("unsupported_electronic_scope")
@@ -187,7 +203,9 @@ def read_state(
                                      segment[completions[-2].end():scf[-1].start()])):
                 issues.append("scan_endpoint_unverified")
     tail = segment[scf[-1].end():]
-    spin = parse_spin_diagnostics(tail)
+    spin = parse_spin_diagnostics(tail, single_scf=True)
+    if spin.get("conflicting"):
+        issues.append("conflicting_spin_diagnostics")
     stability = parsed["wavefunction_stability"]["stable"]
     if stability is False:
         issues.append("wavefunction_unstable")

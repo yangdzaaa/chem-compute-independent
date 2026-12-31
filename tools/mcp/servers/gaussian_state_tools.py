@@ -505,6 +505,10 @@ def _spin_review(
         return review
     signs = {i: 1 if values[i] >= threshold else -1 if values[i] <= -threshold else 0 for i in targets}
     review["site_signs"] = sorted(signs.items())
+    if issues:
+        # Retain printed values for diagnosis but do not assign a pattern to
+        # a state with unverified spin, atom order or electronic identity.
+        return review
     if signs == targets:
         review["local_state"] = "matches_requested_signs"
     elif (record["state"][1] == 1 and set(targets.values()) >= {-1, 1}
@@ -518,6 +522,11 @@ def _spin_review(
         # for spatial redistribution. Require the requested orientation for reuse.
         reversed_signs = (record["state"][1] == 1 and any(signs.values())
                           and all(signs[i] == -v for i, v in targets.items()))
+        if reversed_signs and (not set(targets.values()) >= {-1, 1} or any(
+            i not in targets and abs(value) >= threshold for i, value in enumerate(values)
+        )):
+            issues.append("global_spin_reversal_unverified")
+            return review
         review["local_state"] = "reversed_spin_axis" if reversed_signs else "rearrangement_suspected"
         issues.append("local_spin_pattern_changed")
     else:

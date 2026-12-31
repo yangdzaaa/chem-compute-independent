@@ -267,12 +267,22 @@ def reaction_source_layers(row: Mapping[str, object]) -> list[Mapping[str, objec
     """Include the selected static summary, never sibling candidates or earlier attempts."""
     layers = energy_source_layers(row)
     for source in layers:
-        summary = source.get("summary")
-        if isinstance(summary, Mapping):
-            for child in energy_source_layers(summary):
-                if not any(child is item for item in layers):
-                    layers.append(child)
+        for field in ("summary", "selected_frame"):
+            selected = source.get(field)
+            if isinstance(selected, Mapping):
+                for child in energy_source_layers(selected):
+                    if not any(child is item for item in layers):
+                        layers.append(child)
     return layers
+
+
+# Explicit negative results of molecular_irc.species_changes and the
+# molecular frame review. Equal atom counts do not imply unchanged bonds.
+_CHANGED_SPECIES = {
+    "composition_changed", "atom_order_changed", "water_formed", "dissociated",
+    "attachment_changed", "connectivity_changed", "proton_transfer_suspected",
+    "mapping_unverified", "unverified",
+}
 
 
 def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
@@ -287,6 +297,11 @@ def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
                 evidence.get("target_graph_eligible", True) is not True
                 or evidence.get("excluded_from_target", False) is not False
                 or evidence.get("reaction_balance") == "not_assessed"
+                or evidence.get("balanced", True) is not True
+                or evidence.get("species_preserved", True) is not True
+                or str(evidence.get("status", "")).strip().lower() in _CHANGED_SPECIES
+                or evidence.get("missing_atoms") or evidence.get("extra_atoms")
+                or evidence.get("hydrogen_transfers")
             ):
                 return "target_reaction_identity_unverified"
         summary = source.get("summary")
@@ -314,7 +329,7 @@ def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
                     return "target_site_mismatch"
         if surface_bound and source.get("endpoint_contact_state") == "no_contact":
             return "target_surface_contact_lost"
-        for key in ("net_formula", "charge", "sites", "site", "multiplicity"):
+        for key in ("net_formula", "charge", "sites", "site", "multiplicity", "frame_sha256"):
             if key in row and key in source and not same_evidence_value(row[key], source[key]):
                 return f"target_identity_mismatch:{key}"
     return None

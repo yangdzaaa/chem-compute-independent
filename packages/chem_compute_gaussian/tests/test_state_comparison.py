@@ -534,3 +534,76 @@ def test_default_and_explicit_last_segment_share_one_read_without_claiming_two_s
     if reader is orca:
         assert z["candidates"][0]["source"]["segment"]["selection"] == "last_job_only"
         assert z["candidates"][1]["source"]["segment"]["selection"] == "explicit"
+
+
+@pytest.mark.parametrize("split", ["whole", "before_end", "after_end"])
+def test_termination_bounds_spin_and_stability_across_scanner_chunks(split):
+    from chem_compute_gaussian.toolkit import GaussianLogScanner
+
+    scanner = GaussianLogScanner()
+    job = hydrogen(extra=" The wavefunction has an internal instability.")
+    trailer = " S**2 before annihilation 0.8, after 0.7\n The wavefunction is stable under the perturbations considered.\n"
+    if split == "whole":
+        scanner.consume(job + trailer)
+    else:
+        boundary = job.index(" Normal termination") if split == "before_end" else len(job)
+        scanner.consume(job[:boundary])
+        scanner.consume(job[boundary:] + trailer)
+    parsed = scanner.result()
+    assert parsed["wavefunction_stability"]["stable"] is False
+    assert parsed["spin_diagnostics"]["s2_before"] == 0.0
+
+
+@pytest.mark.parametrize(("first", "second", "blocker"), [
+    (mulliken(-0.9, 0.9), mulliken(0.9, -0.9), "local_population_inconsistent"),
+    (" S**2 before annihilation 0.8, after 0.0", " S**2 before annihilation 0.0, after 0.0",
+     "conflicting_spin_diagnostics"),
+], ids=["populations", "spin_squared"])
+def test_same_scf_conflicting_spin_evidence_is_not_last_write_wins(tmp_path, compare, first, second, blocker):
+    args = setup(tmp_path, hydrogen)
+    path = tmp_path / "state0.log"
+    sample = hydrogen(extra=second) if "Mulliken" in second else hydrogen()
+    path.write_text(sample.replace(second, first + "\n" + second))
+    row = compare(args)["candidates"][0]
+    assert blocker in row["blockers"]
+    assert row["source"]["energy_hartree"] == -1.1
+    assert row["source"]["local_state"] == "unknown"
+    repeat = second.replace("after 0.0", "after 0.00D+00")
+    path.write_text(sample.replace(second, repeat + "\n" + second))
+    assert compare(args)["comparable_pairs"] == 1
+    path.write_text(sample.replace(" SCF Done:", " SCF Done: E(UHF) = -1.0\n" + first + "\n SCF Done:"))
+    assert compare(args)["comparable_pairs"] == 1
+
+
+def test_mixed_scf_methods_do_not_inherit_the_last_method(tmp_path, compare):
+    args = setup(tmp_path, hydrogen)
+    path = tmp_path / "state0.log"
+    raw = hydrogen().replace(" SCF Done:", " SCF Done: E(UB3LYP) = -1.0\n SCF Done:")
+    path.write_text(raw)
+    result = compare(args)
+    assert "scf_method_not_confirmed" in result["candidates"][0]["blockers"]
+    assert "delta_e_hartree" not in result["pairs"][0]
+    path.write_text(raw.replace("UB3LYP", "UHF"))
+    assert compare(args)["comparable_pairs"] == 1
+    earlier = hydrogen(extra=mulliken(-0.9, 0.9)).replace("UHF", "UB3LYP")
+    path.write_text(earlier + "--Link1--\n" + hydrogen(extra=mulliken(0.9, -0.9)))
+    assert compare(args)["comparable_pairs"] == 1
+    args["candidates"][0]["source"]["segment_index"] = 0
+    assert compare(args)["comparable_pairs"] == 0
+
+
+def test_partial_local_sign_change_cannot_prove_global_reversal(tmp_path, compare):
+    args = setup(tmp_path, hydrogen)
+    args["local_spin_threshold"] = 0.1
+    args["candidates"][0]["local_spins"] = [dict(atom=0, sign=1)]
+    path = tmp_path / "state0.log"
+    path.write_text(hydrogen(extra=mulliken(-0.9, 0.9)))
+    row = compare(args)["candidates"][0]
+    assert row["source"]["local_state"] == "unknown"
+    assert "global_spin_reversal_unverified" in row["blockers"]
+    args["candidates"][0]["local_spins"].append(dict(atom=1, sign=-1))
+    assert compare(args)["candidates"][0]["source"]["local_state"] == "reversed_spin_axis"
+    path.write_text(hydrogen(extra=mulliken(-0.9, 0.9)).replace("S**2", "missing"))
+    row = compare(args)["candidates"][0]
+    assert row["source"]["local_state"] == "unknown"
+    assert "spin_evidence_or_tolerance_missing" in row["blockers"]

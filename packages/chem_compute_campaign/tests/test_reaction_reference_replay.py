@@ -264,3 +264,46 @@ def test_reuse_rejects_ambiguous_geometry_and_ineligible_species_in_any_order():
     with pytest.raises(ValueError, match="ambiguous_reuse"):
         evaluate_efficiency([dict(system_id="a", state="DONE", accepted=True, attempt=1, result_id="fresh")],
                             dict(reuse=[first]))
+
+
+def test_selected_species_change_blocks_inventory_table_and_free_energy(invoke):
+    from chem_compute_core.molecular_irc import species_changes
+
+    doc = mapped()
+    inventory = pathways()
+    product = inventory["nodes"][1]
+    product["energy_hartree"] = -2.0
+    expected = [8, 8, 1, 1]
+    bonds = [[0, 1], [0, 2], [1, 3]]
+    altered = [
+        species_changes(expected, bonds, [8, 8, 1], [[0, 1], [0, 2]]),
+        species_changes(expected, bonds, [8, 1, 8, 1], [[0, 1], [0, 2], [2, 3]]),
+        species_changes(expected, bonds, expected, [[0, 1], [1, 2], [1, 3]]),
+    ]
+    assert [entry["status"] for entry in altered] == [
+        "composition_changed", "atom_order_changed", "attachment_changed"
+    ]
+    for row in (doc["states"][0], product):
+        row["attempts"] = altered
+        row["frame_sha256"] = "a" * 64
+    assert invoke(FREE, doc)["rows"][0]["delta_g_ev"] == pytest.approx(-0.875)
+    assert invoke(MISSING, inventory)["status"] == "PASS"
+    assert invoke(TABLE, dict(nodes=[product]))["table"]
+    for evidence in (
+        *(dict(identity_review=change) for change in altered),
+        dict(selected_frame=dict(altered[0], excluded_from_target=True, target_graph_eligible=False)),
+        dict(selected_frame=dict(acceptance_withdrawn=True)),
+        dict(species_screen={"balanced": False}),
+        dict(selected_frame={"status": "proton_transfer_suspected", "balanced": True}),
+        dict(selected_frame={"frame_sha256": "b" * 64}),
+    ):
+        for row in (doc["states"][0], product):
+            row["source"] = evidence
+        result = invoke(FREE, doc)
+        assert result["status"] == "blocked" and not result.get("rows"), evidence
+        assert invoke(MISSING, inventory)["missing"] == ["P"], evidence
+        assert not invoke(TABLE, dict(nodes=[product]))["table"], evidence
+    for row in (doc["states"][0], product):
+        row.pop("source")
+    assert invoke(FREE, doc)["rows"][0]["delta_g_ev"] == pytest.approx(-0.875)
+    assert invoke(MISSING, inventory)["status"] == "PASS"
