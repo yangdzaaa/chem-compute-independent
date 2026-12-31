@@ -1583,7 +1583,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
     import numpy as np
     from chem_compute_vasp.band_path import read_line_path
     from chem_compute_vasp.calculation_analysis import incar_values
-    from chem_compute_vasp.electronic_descriptors import checked_path
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
     from pymatgen.io.vasp.inputs import Incar, Poscar
     from pymatgen.io.vasp.outputs import Chgcar
 
@@ -1614,15 +1614,16 @@ def prepare_followup(root, record, *, handoff=False, write=False):
     incar = Incar.from_str(files["INCAR"])
     if handoff and "ENCUT" not in incar:
         blockers.append("parent_cutoff_missing")
+    checkpoint = None
     band = request["target"] == "bands"
     if band:
         if "charge" not in request:
             blockers.append("matching_chgcar_missing")
             return result
         ref = request["charge"]
-        path = checked_path(root, ref, 512_000_000)
-        charge = Chgcar.from_file(str(path))
-        checked_path(root, ref, 512_000_000)
+        checkpoint = verified_file(root, ref, 512_000_000)
+        charge = Chgcar.from_file(str(checkpoint[0]))
+        unchanged([checkpoint])
         a = Poscar.from_str(files["POSCAR"]).structure
         b = charge.structure
         if (
@@ -1644,6 +1645,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             blockers.append("charge_electron_mismatch")
         if params["LDAU"] and (params["LMAXMIX"] or 0) < 4:
             blockers.append("charge_lmaxmix_insufficient")
+        del charge  # Release the real-space grids before staging checkpoint bytes.
         result["charge"] = {**ref, "same_run_verified": False}
         if blockers:
             return result
@@ -1700,11 +1702,11 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
         result["kpoints_verified"] = bool(same)
         if handoff and not blockers:
-            result.update(publish_followup(root, dest, record, compiled, result, write=write))
+            result.update(publish_followup(root, dest, record, compiled, result, checkpoint=checkpoint, write=write))
     return result
 
 
-def publish_followup(root, dest, record, compiled, preparation, *, write):
+def publish_followup(root, dest, record, compiled, preparation, *, checkpoint, write):
     from chem_compute_ops.project_authorization import assert_no_reparse_path
     from chem_compute_ops.project_layout import directory_path
     from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
@@ -1716,7 +1718,7 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
     if "potcar" not in request:
         return {"blockers": ["matching_potcar_required"]}
     assert_no_reparse_path(root, dest)
-    parent = verified_file(root, record, 512_000_000)
+    parent = verified_file(root, record, 512_000_000, incremental=True)
     potcar, stamp = verified_file(root, request["potcar"], 32_000_000)
     potcar_raw = potcar.read_bytes()
     metadata = parse_potcar_metadata_bytes(potcar_raw)
@@ -1731,19 +1733,25 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
         "POSCAR": record["preview"]["inputs"]["POSCAR"].encode(),
         "INCAR": compiled["files"]["INCAR"]["content"].encode(),
         "KPOINTS": compiled["files"]["KPOINTS"]["content"].encode(),
-        "POTCAR": potcar_raw,
     }
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()}
+    inputs["POTCAR"] = potcar_raw
+    hashes["POTCAR"] = request["potcar"]["source_sha256"].lower()
     stamps = [parent, (potcar, stamp)]
-    if "charge" in preparation:
-        charge, charge_stamp = verified_file(root, request["charge"], 512_000_000)
-        inputs["CHGCAR"] = charge.read_bytes()
-        if hashlib.sha256(inputs["CHGCAR"]).hexdigest() != request["charge"]["source_sha256"].lower():
-            return {"blockers": ["source_hash_mismatch"]}
-        stamps.append((charge, charge_stamp))
+    if checkpoint is not None:
+        # The parser checked this exact revision. Preview only needs its digest;
+        # for publication, verify the bytes to be written before releasing them.
+        hashes["CHGCAR"] = request["charge"]["source_sha256"].lower()
+        stamps.append(checkpoint)
+        if write:
+            unchanged(stamps)
+            inputs["CHGCAR"] = checkpoint[0].read_bytes()
+            if hashlib.sha256(inputs["CHGCAR"]).hexdigest() != hashes["CHGCAR"]:
+                return {"blockers": ["source_hash_mismatch"]}
     unchanged(stamps)
     # Any existing output indicates the directory has been used since preparation.
     if dest.is_dir() and any(
-        p.name not in inputs and not re.fullmatch(r"\.chem-publish-[a-z0-9_]{8}\.tmp", p.name)
+        p.name not in hashes and not re.fullmatch(r"\.chem-publish-[a-z0-9_]{8}\.tmp", p.name)
         for p in dest.iterdir()
     ):
         return {"blockers": ["destination_contains_other_files"]}
@@ -1753,7 +1761,6 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
             publication = _publish_vasp_compiled_inputs(dest, inputs)
         except FileExistsError:
             return {"blockers": ["destination_input_conflict"]}
-    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()}
     project_prepare = None
     project_blockers = []
     try:
@@ -1764,7 +1771,7 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
             "engine": "vasp", "backend": "local", "execute": False,
             "task_family": preparation["arguments"]["task_family"], "source_directory": str(dest),
         }
-        if "CHGCAR" in inputs:
+        if "CHGCAR" in hashes:
             project_prepare["input_paths"] = [str(dest / "CHGCAR")]
             project_prepare["scientific_spec"] = {"vasp_parent_artifacts": {"CHGCAR": hashes["CHGCAR"]}}
     except ValueError as exc:
@@ -1776,7 +1783,7 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
         "input_sha256": hashes,
         "expected_artifacts": record["preview"]["expected_artifacts"],
         "potcar_identity": "declared_sha256_and_xml_titles_checked",
-        "additional_project_inputs": ["CHGCAR"] if "CHGCAR" in inputs else [],
+        "additional_project_inputs": ["CHGCAR"] if "CHGCAR" in hashes else [],
         "project_prepare": project_prepare,
         "project_prepare_blockers": project_blockers,
     }
@@ -1816,7 +1823,10 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
         if not (arguments.get("parse_only") or prepare_inputs) or "dataset" in arguments or "dos_batch" in arguments:
             return {"status": "blocked", "reason": "exclusive_parse_only_required"}
         try:
-            response = batch(workdir, arguments["analysis_batch"], cache=cache)
+            options = arguments["analysis_batch"]
+            if handoff:
+                options = {**options, "incremental": True}
+            response = batch(workdir, options, cache=cache)
             for record in response["records"]:
                 if "directory" in record.get("next", {}):
                     try:
