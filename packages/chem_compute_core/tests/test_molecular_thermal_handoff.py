@@ -3334,3 +3334,106 @@ def test_optimization_precision_exception_does_not_extend_to_irc(engine):
         record["route"] += " TightOpt"
         with pytest.raises(ValueError, match="orca_irc_seed_route_contains_additional_options"):
             orca(record, "forward", args, "")
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis, engine):
+    root, call = analysis
+    planned = []
+    logs = []
+    stem = "arrival-" + engine
+    template = _example(engine, "thermal_sources")
+    spec = template["parameters"]["sources"][0]
+    for i, distance in enumerate(("0.97", "1.02")):
+        parent = root / f"{stem}-parent-{i}.out"
+        opt = _outputs(engine, str(i) * 64)[0][0].replace("0.97", distance)
+        parent.write_text(opt)
+        template["parameters"]["sources"] = [dict(spec, path=parent.name)]
+        pin = call(**template)["rows"][0]["thermal_source"]
+        setup = _example(engine, "optimized_inputs")
+        setup["output_stem"] = stem
+        setup["parameters"]["optimization_source"] = pin
+        (candidate,) = call(**setup)["candidates"]
+        planned.append(candidate)
+        for role, part in (("frequency", 1), ("single_point", 2)):
+            title = candidate["candidate_id"]
+            content = _outputs(engine, title)[0][part].replace("0.97", distance)
+            path = root / f"{stem}-record-{len(logs)}.out"
+            path.write_text(content)
+            logs.append(dict(candidate["review_sources"][role], path=path.name))
+    first, second = (item["candidate_id"] for item in planned)
+    options = dict(candidates=planned, degeneracies={first: 1, second: 3}, max_rmsd_angstrom=0.001)
+    params = dict(
+        sources=[logs[3], logs[0], logs[2], logs[1]], include_thermal_sources=True, detail="compact"
+    )
+
+    def inspect(**changes):
+        return call(
+            operation="output_summaries",
+            parameters={**params, "followup_review": options, **changes},
+        )
+
+    summary = inspect()
+    assert summary["source_counts"] == {"available": 4, "blocked": 0}
+    assert "followup_review" in summary
+    result = summary["followup_review"]
+    assert result["status"] == "linked", result
+    members = result["conformers"]
+    assert [m["candidate_id"] for m in members] == [first, second]
+    assert [m["degeneracy"] for m in members] == [1, 3]
+    assert [m["path"] for m in members] == [logs[0]["path"], logs[2]["path"]]
+    assert [m["single_point"]["path"] for m in members] == [logs[1]["path"], logs[3]["path"]]
+    assert [m["optimization"]["candidate_id"] for m in members] == ["0" * 64, "1" * 64]
+    thermal = _example(engine, "thermal_correction")
+    model = thermal["parameters"]
+    model.update(ensemble_only=True)
+    del model["reactions"]
+    model["species"]["OH"].update(smiles="[OH]", rmsd_angstrom=0.001, conformers=members)
+    checked = call(**thermal)
+    assert checked["status"] == "complete", checked
+    assert checked["conformers"][1]["weight"] == pytest.approx(0.75)
+    report_path = stem + "-linked.json"
+    saved = call(
+        operation="output_summaries",
+        parameters={**params, "followup_review": options},
+        output_path=report_path,
+    )
+    assert saved["source_counts"] == summary["source_counts"]
+    assert call(operation="load", path=report_path)["document"]["followup_review"] == result
+
+    # Missing a requested SP is not the same as explicitly planning Freq only.
+    setup = deepcopy(setup)
+    del setup["parameters"]["single_point_model"]
+    setup["output_stem"] = stem + "-only"
+    freq_only = call(**setup)["candidates"]
+    review = dict(options, candidates=freq_only, degeneracies={second: 3})
+    linked = inspect(sources=[logs[2]], followup_review=review)["followup_review"]
+    assert linked["status"] == "linked" and "single_point" not in linked["conformers"][0]
+
+    def refuses(**changes):
+        group = inspect(**changes)["followup_review"]
+        assert group["status"] == "blocked" and "conformers" not in group, group
+        return group["reason"]
+
+    assert refuses(sources=logs[:-1]) == "missing_followup_output"
+    assert refuses(sources=[*logs, logs[1]]) == "ambiguous_followup_output"
+    assert (
+        refuses(followup_review={**options, "degeneracies": {first: 2}})
+        == "explicit_candidate_degeneracies_required"
+    )
+    assert refuses(page={"limit": 2}) == "complete_followup_summary_required"
+    wrong = deepcopy(planned)
+    wrong[1]["artifacts"]["frequency"]["sha256"] = "0" * 64
+    assert (
+        refuses(followup_review={**options, "candidates": wrong})
+        == "followup_input_revision_mismatch"
+    )
+    unproven = root / (stem + "-scf.out")
+    unproven.write_text(_outputs(engine, first)[0][0])
+    assert (
+        refuses(sources=[dict(logs[0], path=unproven.name), *logs[1:]])
+        == "followup_frequency_evidence_missing"
+    )
+    parent.write_text(parent.read_text() + "\n")
+    assert refuses() == "optimization_source_revision_mismatch"
+    assert call(**thermal)["status"] != "complete"

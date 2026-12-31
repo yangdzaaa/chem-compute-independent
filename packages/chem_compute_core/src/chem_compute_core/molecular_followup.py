@@ -96,13 +96,20 @@ def save_followup(
     engine = request["engine"]
     stem = request["output_stem"] + "-" + row["candidate_id"][:16]
     suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
+    # Rebuild these decks in memory when pairing the returned logs. A title
+    # alone identifies geometry, not the optimization or the requested model.
+    row["followup_parameters"] = request["parameters"]
     row["artifacts"] = {
         role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
     }
+    row["review_sources"] = child_sources(engine, row["candidate_id"], inputs, request["parameters"])
+
+
+def child_sources(engine: str, title: str, inputs: Row, settings: Row) -> dict[str, Row]:
     level = "SCF" if engine == "gaussian" else "FINAL"
-    row["review_sources"] = {
-        role: {"engine": engine, "candidate_id": row["candidate_id"],
-               "level": level if role == "frequency" else request["parameters"]["single_point_model"]["method"]}
+    return {
+        role: {"engine": engine, "candidate_id": title,
+               "level": level if role == "frequency" else settings["single_point_model"]["method"]}
         for role in inputs
     }
 

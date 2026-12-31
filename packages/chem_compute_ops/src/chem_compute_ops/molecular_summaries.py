@@ -436,6 +436,93 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
     }}
 
 
+def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> dict[str, Any]:
+    """Bind all requested child sources, never infer their roles from file order."""
+    from chem_compute_core.molecular_analysis import finite
+    from chem_compute_core.molecular_followup import child_sources, validated_followup
+
+    if not isinstance(policy, dict) or set(policy) != {"candidates", "degeneracies", "max_rmsd_angstrom"}:
+        raise ValueError("explicit_followup_review_required")
+    planned = policy["candidates"]
+    if not isinstance(planned, list) or not planned:
+        raise ValueError("generated_followups_required")
+    if any(not isinstance(item, dict) or not isinstance(item.get("followup_parameters"), dict)
+           for item in planned):
+        raise ValueError("generated_followups_required")
+    keys = [item["candidate_id"] for item in planned]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate_optimized_geometry_selected")
+    weights = policy["degeneracies"]
+    if (not isinstance(weights, dict) or set(weights) != set(keys)
+            or any(type(n) is not int or n < 1 for n in weights.values())):
+        raise ValueError("explicit_candidate_degeneracies_required")
+    limit = policy["max_rmsd_angstrom"]
+    if not finite(limit) or limit <= 0:
+        raise ValueError("positive_optimization_frequency_rmsd_limit_required")
+
+    children = {}
+    for i, row in enumerate(rows, 1):
+        if row.get("status") != "available" or "thermal_source" not in row:
+            raise ValueError(f"output_{i}_not_available_for_followup")
+        title = row.get("echoed_candidate_id")
+        if not title or row.get("candidate_id") != title:
+            raise ValueError(f"output_{i}_requires_followup_title")
+        key = (row["engine"], title, row["level"])
+        if key in children:
+            raise ValueError("ambiguous_followup_output")
+        children[key] = (i, row)
+
+    conformers = []
+    matches = []
+    models: set[str] = set()
+    for item in planned:
+        title = item["candidate_id"]
+        settings = item["followup_parameters"]
+        engine = item["review_sources"]["frequency"]["engine"]
+        # Do not trust saved child paths or execute a supplied operation.
+        job = {"engine": engine, "parameters": settings, "output_stem": "review"}
+        candidate, inputs = validated_followup(job, service._source, service.readers[engine][1])
+        if (candidate["candidate_id"] != title
+                or item.get("optimization_source", settings["optimization_source"]) != settings["optimization_source"]):
+            raise ValueError("optimization_summary_geometry_mismatch")
+        models.add(identity([engine, candidate["smiles"], candidate["charge"], candidate["multiplicity"],
+                             candidate["atomnos"], settings["electronic_model"], settings.get("single_point_model")]))
+        if len(models) > 1:
+            raise ValueError("followup_review_requires_one_molecule_and_model")
+        expected = child_sources(engine, title, inputs, settings)
+        if set(inputs) != set(item["artifacts"]) or item["review_sources"] != expected:
+            raise ValueError("followup_input_roles_mismatch")
+        paired = {}
+        indices = {}
+        for role, deck in inputs.items():
+            if hashlib.sha256(deck.encode()).hexdigest() != item["artifacts"][role]["sha256"]:
+                raise ValueError("followup_input_revision_mismatch")
+            matched = children.pop((engine, title, expected[role]["level"]), None)
+            if matched is None:
+                raise ValueError("missing_followup_output")
+            index, row = matched
+            if role == "frequency" and not row.get("evidence", {}).get("vibrations", {}).get("frequency_count"):
+                raise ValueError("followup_frequency_evidence_missing")
+            task = {key: row[key] for key in ("task_id", "task_analysis_id", "calculation_id") if row.get(key)}
+            paired[role] = {**row["thermal_source"], **task}
+            indices[role] = index
+        parent = settings["optimization_source"]
+        if "optimization_task_id" in item:
+            parent = _summary_task_source(service, {**parent, "engine": engine, "task_id": item["optimization_task_id"]})
+        member = {
+            **paired["frequency"], "degeneracy": weights[title],
+            "optimization": {**parent, "max_rmsd_angstrom": limit},
+        }
+        if "single_point" in paired:
+            member["single_point"] = paired["single_point"]
+        conformers.append(member)
+        matches.append({"candidate_id": title, "outputs": indices})
+    if children:
+        raise ValueError("unexpected_followup_output")
+    return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
+            "scientifically_qualified": False}
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
@@ -557,6 +644,9 @@ def summaries(service, request):
             if isinstance(spec, dict)
             else spec
         )
+        if ("followup_review" in p and isinstance(parsing_spec, dict)
+                and parsing_spec.get("level") in ("SCF", "FINAL")):
+            parsing_spec.setdefault("include_evidence", True)
         operation = identity(parsing_spec)
         operation_keys[key] = operation
         operations[operation] = parsing_spec
@@ -626,6 +716,15 @@ def summaries(service, request):
             if groups:
                 result["geometry_review"] = groups
                 result["analysis_id"] = identity([science, groups])
+    if "followup_review" in p:
+        try:
+            if page is not None or prior is not None or not handoff or reviewing:
+                raise ValueError("complete_followup_summary_required")
+            links = _link_followups(service, rows, p["followup_review"])
+        except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+            links = {"status": "blocked", "reason": str(exc)}
+        result["followup_review"] = links
+        result["analysis_id"] = identity([science, links])
     if page is not None:
         result["page"] = page
     return result

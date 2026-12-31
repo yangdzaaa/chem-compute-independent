@@ -437,6 +437,10 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 读回 `candidates[0].artifacts.frequency` 和可选的 `single_point`，核对相对路径、摘要与输入文件。复杂约束、自定义同位素、无法确认的附加选项或无显式资源时不要删掉参数强行生成。两个新任务完成后，再分别汇总真实输出，并用各自的候选标识与摘要进入能量表。
 
+**子结果乱序返回时**：保留从优化结果生成独立输入时返回的 `candidates`（须含 `followup_parameters`）。把每个 `review_sources` 的值补上实际项目相对路径和所选段号，任意顺序放入 `output_summaries.parameters.sources`。给 `include_thermal_sources:true` 和 `followup_review:{"candidates":[...],"degeneracies":{"<候选完整 ID>":1,"<另一 ID>":3},"max_rmsd_angstrom":0.001}`（简并度、优化到频率的几何容差仅为示例）。不分页，勿与优化筛选混用。按实际等价性逐个给简并度，不按文件数推断。
+
+`followup_review.status="linked"` 仅表示母优化复查、输入重建摘要和子结果标识配对成功，**不证明真实作业使用过该输入或已达到热力学要求**。核对 `matches[].outputs` 中从 1 开始的本次清单行号。把 `followup_review.conformers` 原样给同物种的 `reaction_free_energies` 构象清单，再按实际模型、温度、参考态和单点比较容差核验。缺漏、重复、摘要变动或仅有 SCF 没有频率时检查拒绝原因；旧版无生成参数的记录仍可按下方逐项核对，不要手补来源。
+
 ```json mcp=visualization_molecular_analysis case=thermal_correction
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"orca","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.out","optimization":{"path":"oh-opt.out","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.out"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}
 ```
