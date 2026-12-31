@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from hashlib import sha256
+from itertools import product
 from typing import Any, Literal, Self
 
 from pydantic import Field, ValidationInfo, model_validator
@@ -360,6 +361,7 @@ def _series_labels(row: dict[str, Any], axis: str, scale: str | None) -> tuple[s
 
 def _page_plot(
     plot: SweepPlot, rows: list[dict[str, Any]], context: dict[str, Any], grid_sha256: str, total: int,
+    *, overlay_products: bool = False, variant_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from chem_compute_core.scientific_plot import (
         PlotAxis,
@@ -381,7 +383,7 @@ def _page_plot(
     }
     x_label, x_unit = axes[plot.axis]
     y_label, y_unit = plot.value_axis()
-    if "barrier_contrast" in context:
+    if "barrier_contrast" in context and not overlay_products:
         y_label += " (variant - baseline)"
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     omitted = []
@@ -411,33 +413,62 @@ def _page_plot(
         PlotSeriesStyle(marker="diamond", marker_size_pt=11),
     )
     datasets = []
-    for i, (group_labels, group) in enumerate(groups.items(), 1):
+    products = plot.products if overlay_products and plot.products else [plot.species]
+    roles = ["baseline", "variant"] if overlay_products and variant_context else [""]
+    if overlay_products:
+        report["series_values"] = "absolute_net_product_shares"
+    for i, ((group_labels, group), role, species) in enumerate(product(groups.items(), roles, products), 1):
         points, sources = [], {}
-        for row in group:
+        grid = context["barrier_contrast"]["variant_grid_sha256"] if role == "variant" else grid_sha256
+        reference = dict(grid_sha256=grid, metric=plot.metric, species=species)
+        if role:
+            reference["model_role"] = role
+        point_context = context
+        if role == "variant" and variant_context:
+            point_context = {**variant_context, **plot.split_basis(), "barrier_contrast": context["barrier_contrast"]}
+        for entry in group:
+            row = entry[role] if role else entry
             point_id = str(row["index"])
-            prediction = row["prediction"]
-            points.append(PlotPoint(
-                point_id=point_id, x=row[plot.axis], y=prediction[plot.metric][plot.species],
-            ))
-            sources[point_id] = {
-                **context, **{k: v for k, v in row.items() if k != "prediction"},
-                "steady_window": prediction["steady_window"],
-            }
-        label = ", ".join(group_labels) or plot.species
+            if overlay_products:
+                # Only paired observations reach this branch for a barrier contrast.
+                # Retain native indices and controls; never label a delta as a product share.
+                split = row["split"]
+                value = split["fractions"][species]
+                source = {k: v for k, v in row.items() if k not in {"prediction", "split", "value"}}
+                source.update({k: split[k] for k in (
+                    "leader", "lead_status", "denominator_per_site_s", "sampled_endpoints_support",
+                ) if k in split})
+                source.update(net_per_site_s=split["net_per_site_s"][species], fraction=value,
+                              steady_window=row.get("steady_window", row.get("prediction", {}).get("steady_window")))
+                if role:
+                    source.update(baseline_index=entry["baseline"]["index"], variant_index=entry["variant"]["index"])
+            else:
+                prediction = row["prediction"]
+                value = prediction[plot.metric][plot.species]
+                source = {k: v for k, v in row.items() if k != "prediction"}
+                source["steady_window"] = prediction["steady_window"]
+            points.append(PlotPoint(point_id=point_id, x=row[plot.axis], y=value))
+            sources[point_id] = {**point_context, **source}
+        label = ", ".join(group_labels) or species
+        if overlay_products:
+            label = ", ".join((species, *group_labels))
+            if role:
+                label = f"{role}: {label}"
         if "barrier_contrast" in context or "barrier_hypothesis" in context:
             label = f"Barrier hypothesis: {label}"
         datasets.append(PlotDataset(
             dataset_id=f"series-{i}", label=label,
             x_unit=x_unit, y_unit=y_unit, points=points, style=styles[(i - 1) % len(styles)],
             source=PlotSource(
-                source_ref=dict(grid_sha256=grid_sha256, metric=plot.metric, species=plot.species),
-                point_sources=sources, data_note="Independent endpoints; not proof of steady state.",
+                source_ref=reference, point_sources=sources,
+                data_note="Independent endpoints; not proof of steady state.",
             ),
         ))
+    subject = "Net product shares" if overlay_products else plot.species
     scope = f"{len(rows) - len(omitted)}/{total} conditions"
     document = ScientificPlot(
         figure_id=f"kinetic-sweep-{rows[0]['index']}", kind="scatter",
-        title=f"{plot.species} at {context['time_s']} s ({scope})",
+        title=f"{subject} at {context['time_s']} s ({scope})",
         x_axis=PlotAxis(label=x_label, unit=x_unit), y_axis=PlotAxis(label=y_label, unit=y_unit),
         datasets=datasets,
     )

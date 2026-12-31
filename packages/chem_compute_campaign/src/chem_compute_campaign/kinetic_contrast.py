@@ -158,7 +158,10 @@ def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, var
             k: meta[k] for k in ("scope", "hypothesis_ref", "direction", "baseline_task_id", "variant_task_id",
                                  "variant_grid_sha256", "variant_source_sha256", "barriers_ev") if k in meta
         })
-        rendered = _page_plot(plot, plot_rows, context, base["grid_sha256"], len(table))
+        rendered = _page_plot(
+            plot, plot_rows, context, base["grid_sha256"], len(table),
+            overlay_products=options.overlay_products, variant_context=variant["condition_context"],
+        )
         rendered.update(status=status, scope="paired_predictions")
         base["plot"] = rendered
     return base

@@ -50,10 +50,15 @@ class RecordedSweep(SweepPlot):
     page_ids: list[Name] = Field(default_factory=list)
     task_prefix: Name | None = None
     potential_scale: Literal["SHE", "RHE"] | None = None
+    overlay_products: bool = Field(
+        default=False, description="Show every listed net product share as a separate series and numeric CSV column.",
+    )
     include_table: bool = False
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.overlay_products and self.metric != "net_product_selectivity":
+            raise ValueError("overlay_products_requires_net_product_selectivity")
         if self.local_activation_indices and (
             self.axis != "temperature_k" or self.metric != "reservoir_production_per_site_s" or self.barrier_variant
         ):
@@ -163,6 +168,7 @@ def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None)
                 metrics[option.metric] = dict(
                     label=label, unit=unit, species=products[:12], species_count=len(products),
                     basis=option.split_basis()["basis"], product_source="steady_review.products",
+                    overlay_products_available=True,
                 )
                 break
     for metric in CONTROL_METRICS:
@@ -382,6 +388,8 @@ def recorded_sweep(
         series=series, source_ranges=sources, excluded_pages=excluded, missing_ranges=missing,
         failed_indices=failed, conflict_indices=sorted(conflicts), duplicate_indices=sorted(duplicates - conflicts),
     )
+    if options.overlay_products:
+        result["overlay_products"] = True
     if "neb_reference" in base:
         result["neb_reference"] = base["neb_reference"]
     if options.metric in CONTROL_METRICS:
@@ -399,7 +407,8 @@ def recorded_sweep(
     if options.include_table:
         result["table"] = table
     if options.include_plot:
-        rendered = _page_plot(plot, ordered, context, base["grid_sha256"], total)
+        rendered = _page_plot(plot, ordered, context, base["grid_sha256"], total,
+                              overlay_products=options.overlay_products)
         rendered.update(status=status, scope="recorded_grid", missing_ranges=missing)
         result["plot"] = rendered
     return result

@@ -1287,8 +1287,21 @@ three usable voltages. The largest computed product therefore changes
 H₂ → C₂H₆ → H₂. This is a comparison at sampled points, not a fitted
 crossover potential. Check `table[].split` for **all** products' rates and
 fractions, ties, numerical resolution and endpoint evidence. The figure
-shows the named product, not the winner alone. For a new sweep, the same
+shows the named product by default. For a new sweep, the same
 `axis`, `metric` and `species` also work directly in `page.plot`.
+
+**同图比较主副产物随温度或电位的切换** · Add `"overlay_products":true`
+to the recorded `kinetic_sweep` above. Each listed product has separate
+markers per fixed condition, with no interpolation. Use `potential_scale:"RHE"`
+only with recorded potential, scale and pH; each row uses its own temperature.
+The same task passed to `visualization_scientific_plot` with
+`operation:"from_kinetic_sweep"` saves an editable plot or, with
+`format:"csv"`, a numeric `fraction:<product>` column for each product.
+For a `barrier_variant`, the overlay shows absolute shares at matched points
+only, labelled baseline and variant. CSV retains unmatched rows and both
+`baseline_fraction:<product>` and `variant_fraction:<product>`; the selected
+`value` remains **variant minus baseline**. Neither a product split nor
+a change of leader identifies the microscopic mechanism.
 
 - The denominator is the sum of listed **net** molar rates, not gross
   formation, transient cumulative yield or total current. It uses

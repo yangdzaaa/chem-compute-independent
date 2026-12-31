@@ -132,6 +132,14 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             "leader", "lead_status", "sampled_endpoints_support", "net_per_site_s",
             "gross_formation_per_site_s", "denominator_per_site_s", "selectivity_sigma", "split",
         ])
+    shares = {}
+    if report.get("overlay_products"):
+        roles = ["baseline", "variant"] if "barrier_contrast" in report else [""]
+        for role in roles:
+            prefix = f"{role}_" if role else ""
+            for name in report["products"]:
+                shares[f"{prefix}fraction:{name}"] = (role, name)
+        fields.extend(shares)
     context = report["condition_context"]
     if "control_source" not in context and any("control_source" in row for row in report["table"]):
         fields.append("control_source")
@@ -157,6 +165,9 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             for key in ("net_per_site_s", "gross_formation_per_site_s", "selectivity_sigma")
         }
         values = {**split, **row, **selected}
+        for column, (role, name) in shares.items():
+            member = (row.get(role) or {}) if role else row
+            values[column] = member.get("split", {}).get("fractions", {}).get(name)
         if response and response["status"] == "ok":
             indices = shared[key + "_indices"]
             if row["index"] == indices[1]:
