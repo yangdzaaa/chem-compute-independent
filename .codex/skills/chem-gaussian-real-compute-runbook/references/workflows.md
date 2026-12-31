@@ -76,6 +76,8 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 
 分步提供优化和独立频率时，在 `prepare.optimization` 指定优化输出路径与 `max_rmsd_angstrom`。频率段与优化几何一致仍须复核原优化约束。
 
+若已在本项目分析过日志，可将顶层 `source_path`、`segment_index` 换为 `task_id`：`phase=paths`、`next` 取已分析 TS，`phase=endpoint` 取指定方向的 IRC。仅回查任务明确登记的单一项目内日志与分析段，核对文件摘要。多候选或另需轨迹证据时仍显式选择来源。手填路径与任务记录矛盾时先核对任务，不要改名覆盖既有输入。
+
 ```json mcp=visualization_molecular_analysis case=irc_prepare
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocshared":1,"memory":"1GB"}}}}
 ```

@@ -5369,3 +5369,80 @@ def test_uv_cclib_archive_components_keep_native_indices(analysis):
     partial = result_document(data, engine="orca", source={"path": "td2.out"})
     for line in call(**options, document=partial)["sticks"]:
         assert line["etsecs_status"] == "unmatched_state_count" and "etsecs" not in line
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_decks_from_imported_task_outside_its_workdir(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    project = root / ("import-irc-" + engine)
+    project.mkdir()
+    batch(project, engine)
+    ts = project / "ts.out"
+    if engine == "orca":
+        body = ts.read_text().replace(
+            "FINAL SINGLE POINT ENERGY -112.5\nTemperature", "Temperature"
+        )
+        ts.write_text(
+            body.replace(
+                "VIBRATIONAL FREQUENCIES",
+                "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+                "*** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY -112.5\n"
+                "OPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES",
+            )
+        )
+    for role in ("ts", "reverse"):
+        path = project / (role + ".out")
+        receipt = call(
+            tool="chem_compute_project_analyze",
+            engine=engine,
+            task_id=project.name + "-" + role,
+            backend="local",
+            log_path=str(path),
+            analysis_kind="log",
+            execute=True,
+        )
+        assert receipt["status"] == "ok", receipt.get("blockers")
+
+    args = _example(engine, "irc_prepare")
+    args.update(task_id=project.name + "-ts", output_stem=project.name)
+    del args["source_path"], args["segment_index"]
+    result = call(**args)
+    assert {job["direction"] for job in result["jobs"]} == {"forward", "reverse"}
+    assert result["source"]["task_id"] == args["task_id"] and result["source"]["task_analysis_id"]
+    assert result["source"]["path"] == ts.relative_to(root).as_posix()
+    assert result["source"]["sha256"] == hashlib.sha256(ts.read_bytes()).hexdigest()
+    again = call(**args, source_path=result["source"]["path"])
+    assert again["source"]["task_segment_index"] == 0 and len(again["jobs"]) == 2
+    assert all(job["input"]["reused"] for job in again["jobs"])
+    unrelated = root / (project.name + "-other")
+    unrelated.mkdir()
+    (unrelated / ts.name).write_bytes(ts.read_bytes())
+    bad = dict(args, output_stem=project.name + "-conflict")
+    assert call(**bad, source_path=unrelated.name + "/ts.out")["blockers"] == [
+        "task_output_identity_mismatch"
+    ]
+    assert call(**bad, segment_index=1)["blockers"] == ["task_segment_mismatch"]
+    assert not list(root.glob(bad["output_stem"] + "-*"))
+
+    endpoint = deepcopy(args)
+    endpoint.update(task_id=project.name + "-reverse")
+    endpoint["parameters"]["prepare"].update(phase="endpoint", direction="reverse")
+    minimum = call(**endpoint)
+    (job,) = minimum["jobs"]
+    assert job["task_family"] == "opt_freq" and job["direction"] == "reverse"
+    assert "1.080000" in (root / job["input"]["path"]).read_text()
+    assert minimum["source"]["task_id"] == endpoint["task_id"]
+    next_step = _example(engine, "irc_next")
+    del next_step["source_path"]
+    next_step.update(task_id=args["task_id"], output_stem=project.name)
+    next_step["parameters"]["prepare"].update(
+        directions=["reverse"],
+        paths={"reverse": dict(task_id=endpoint["task_id"], atom_map=[0, 1, 2])},
+    )
+    seeded = call(**next_step)
+    assert seeded["jobs"][0]["input"]["reused"]
+    assert seeded["jobs"][0]["input"]["sha256"] == job["input"]["sha256"]
+    ts.write_text(ts.read_text().replace("1.4", "1.7"))
+    assert call(**bad)["blockers"] == ["irc_preparation_source_revision_mismatch"]

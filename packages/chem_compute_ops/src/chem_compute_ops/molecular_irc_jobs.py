@@ -57,6 +57,14 @@ def prepare_irc_jobs(service, request):
         if irc.get("electronic_model", model) != model:
             raise ValueError("irc_preparation_electronic_model_mismatch")
         settings = {**settings, "spin_tolerance": irc.get("spin_tolerance", settings.get("spin_tolerance"))}
+    if phase in {"next", "paths", "endpoint"} and "source_path" not in request and request.get("task_id"):
+        resolved = _task_log(service, engine, {k: request[k] for k in ("task_id", "segment_index") if k in request})
+        if "path" not in resolved:
+            raise ValueError("irc_preparation_collected_parent_task_required")
+        request = dict(request, source_path=resolved["path"], segment_index=resolved["segment_index"])
+        if settings.get("expected_sha256", resolved["expected_sha256"]) != resolved["expected_sha256"]:
+            raise ValueError("irc_preparation_source_revision_mismatch")
+        settings = dict(settings, expected_sha256=resolved["expected_sha256"])
     if phase == "next":
         return _next_jobs(service, request, settings, stem)
     if phase == "frequency":
@@ -134,8 +142,11 @@ def _read_output(
         raise ValueError("irc_preparation_source_revision_mismatch")
     source: dict[str, Any] = {"path": path, "sha256": digest, "reader": version, "role": role}
     if task_id := spec.get("task_id"):
-        source.update(_task_source(service, engine, task_id, path, digest, len(source_bytes)))
+        source.update(_task_source(service, engine, task_id, path, digest, len(source_bytes),
+                                   segment_index=spec.get("segment_index")))
     selected = spec.get("segment_index")
+    if selected is None:
+        selected = source.get("task_segment_index")
     origin = [
         engine, role, digest, selected, source.get("task_id"), source.get("calculation_id"),
     ]
@@ -424,14 +435,6 @@ def _next_jobs(service, request, settings, stem):
         return _read_output(service, engine, version, reader, snapshot, spec, role, settings, names)
 
     path_names = {direction: f"{stem}-{direction}" for direction in directions}
-    if "source_path" not in request and request.get("task_id"):
-        resolved = _task_log(service, engine, {k: request[k] for k in ("task_id", "segment_index") if k in request})
-        if "path" not in resolved:
-            raise ValueError("irc_preparation_collected_parent_task_required")
-        request = dict(request, source_path=resolved["path"], segment_index=resolved["segment_index"])
-        if settings.get("expected_sha256", resolved["expected_sha256"]) != resolved["expected_sha256"]:
-            raise ValueError("irc_preparation_source_revision_mismatch")
-        settings = dict(settings, expected_sha256=resolved["expected_sha256"])
     parent, source, title = _transition_state(service, engine, version, reader, snapshot,
                                                 _parent_spec(request, settings), settings, path_names)
     parent_map = settings.get("parent_atom_map", list(range(len(numbers))))
@@ -1038,20 +1041,41 @@ def _handoff_record(source: dict[str, Any], record: dict[str, Any]) -> dict[str,
             **{k: source[k] for k in ("path", "sha256", "reader")}}
 
 
-def _task_source(service: Any, engine: str, task_id: str, path: str, digest: str, size: int) -> dict[str, Any]:
+def _task_source(
+    service: Any, engine: str, task_id: str, path: str, digest: str, size: int, *,
+    segment_index: int | None = None,
+) -> dict[str, Any]:
     record = service.read_task(task_id) if service.read_task else None
     if not record or record.get("output_origin") not in {"collected", "local_import"}:
         raise ValueError("irc_preparation_collected_parent_task_required")
     context = record.get("context") or {}
     workdir = (record.get("preparation_plan") or {}).get("local_bundle_dir") or context.get("workdir")
-    expected = (record.get("output_identity") or {}).get(Path(path).name)
-    if (
-        context.get("engine") != engine or not workdir
-        or Path(workdir) / Path(path).name != (service.files.root / path).resolve()
-        or expected != {"sha256": digest, "bytes": size}
-    ):
+    outputs = record.get("output_identity") or {}
+    analyzed_segment = None
+    if (context.get("engine") != engine or not workdir
+            or outputs.get(Path(path).name) != {"sha256": digest, "bytes": size}):
+        raise ValueError("irc_preparation_parent_output_identity_mismatch")
+    if (record["output_origin"] == "local_import" and len(outputs) == 1
+            and (record.get("operation_results") or {}).get("analyze")):
+        # An analysis task may own a separate workdir from the imported log.
+        # Bind both explicit and recovered paths to its registered project file.
+        from .molecular_summaries import registered_log, task_segment
+
+        query: dict[str, Any] = dict(operation="from_task", engine=engine, task_id=task_id, source_path=path)
+        if segment_index is not None:
+            query["segment_index"] = segment_index
+        task, current, result, parsed = service._task_source(query)
+        analyzed_segment = task_segment(parsed)
+        _, original_digest = registered_log(service, query, task, current, result)
+        if original_digest != digest or any(
+            current.get(key) != record.get(key) for key in ("calculation_id", "analysis_id")
+        ):
+            raise ValueError("irc_preparation_parent_output_identity_mismatch")
+    elif Path(workdir) / Path(path).name != (service.files.root / path).resolve():
         raise ValueError("irc_preparation_parent_output_identity_mismatch")
     return {
         "task_id": task_id, "calculation_id": record.get("calculation_id"),
+        "task_analysis_id": record.get("analysis_id"),
+        **({"task_segment_index": analyzed_segment} if analyzed_segment is not None else {}),
         "parent_event_id": record.get("event_id"), "output_origin": record["output_origin"],
     }
