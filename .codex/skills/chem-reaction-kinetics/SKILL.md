@@ -1693,6 +1693,31 @@ with the spatial results. Resume interrupted sampling from the returned `resume_
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. The weighted RMSE limit applies to the aggregate and each independent held-out condition, using its declared measurement error model. The bridge also requires full local parameter rank with a stable finite-difference check. Inspect `validation_weighted_rmse_by_condition` before accepting the prediction. A passing synthetic validation leaves scientific qualification unassessed. Resolve the held-out discrepancy or provide suitable independent observations before replay. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
+### Control on a fitted network · 复用已验证拟合网络补算单步控制度
+
+Do not substitute a fitted parameter derivative for a single transition
+state's degree of rate control. In a gated `fit_from_task` replay, request
+`handoff.steady_review` explicitly. This **does solve** from multiple
+starts and shifts each TS separately at fixed fitted state energies.
+The example assumes a synthetic 0.8-site pool and a distinct empty start.
+Replace both IDs, the reviewed gate, validation limit, products and starts.
+
+**Fragment:** Merge into the original batch with its snapshot token.
+
+```json mcp=chem_compute_campaign_plan_followups case=fit-local-control
+{"task":{"changes":[{"task_id":"control","task_family":"microkinetics",
+ "gate_status":"REPLACE_WITH_REVIEWED_GATE","depends_on":["fit"],
+ "fit_from_task":{"task_id":"fit","condition_id":"withheld","max_validation_weighted_rmse":0.001},
+ "handoff":{"model":"open","steady_review":{"product":"B","step_ev":1e-5,
+  "initials":[{"*":0.8,"X*":0}],"coverage_tolerance":1e-7}}}]}}
+```
+
+Check `fit_evidence.control_basis`, `model_applicability`, and
+`steady_review.control_probe`. A holdout at a shorter observation time
+does not validate this endpoint. The replay cannot extend the original
+horizon or replace barriers. An unresolved review is not a zero
+coefficient; bootstrap endpoint intervals are not control intervals.
+
 To replay an evaluated experiment design, bind its `design_id` and set `condition_id` to its original fixed-network training template. The bridge rebuilds the evaluated candidate and checks its coordinates against the fit receipt. This is a prospective prediction under the design assumptions, with template free energies held fixed. Check `model_applicability` for marginal training support at the requested kinetic endpoint, temperature, activities and any potential coordinates. Set `require_training_marginal_support=true` to withhold a prediction when a marginal axis is out of range or unassessed. Marginal coverage leaves joint support unassessed. Candidate replay is unavailable for an MD-bound template whose activity and thermal evidence would need rebinding. With `propagate_bootstrap=true`, set `joint_outputs=true` to obtain the parameter, coverage and product-flux covariance in a named order from the same fitted draws. It is conditional on the specified design and excludes new measurement error.
 
 ```json mcp=chem_compute_campaign_plan_followups case=fit-design-forward

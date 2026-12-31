@@ -92,8 +92,10 @@ def bind_fit(child, parent_item, fit, *, products=()):
     if type(require_support) is not bool:
         raise ValueError("require_training_marginal_support_must_be_boolean")
     handoff = child["handoff"]
-    if handoff.get("model") != "open" or set(handoff) - {"model", "time_s", "sample_times_s"}:
-        raise ValueError("fit_replay_uses_bound_condition_with_only_time_overrides")
+    if handoff.get("model") != "open" or set(handoff) - {
+        "model", "time_s", "sample_times_s", "steady_review",
+    }:
+        raise ValueError("fit_replay_uses_bound_condition_with_only_time_overrides_or_steady_review")
     limit = binding["max_validation_weighted_rmse"]
     validation = fit.get("independent_validation") or {}
     validation_rmse = (validation.get("metrics") or {}).get("weighted_rmse")
@@ -202,6 +204,17 @@ def bind_fit(child, parent_item, fit, *, products=()):
     if propagate:
         evidence["forward_uncertainty"] = _propagate(
             prepared, spec.parameters, handoff, uncertainty, products, joint=joint
+        )
+    if "steady_review" in handoff:
+        # Perturb the resolved network, not the fitted parameters (one shift
+        # may affect several steps). Bootstrap forward intervals do not
+        # describe uncertainty in the resulting local control coefficients.
+        network["steady_review"] = handoff["steady_review"]
+        evidence["control_basis"] = dict(
+            scope="single_resolved_network_not_parameter_sensitivity",
+            parameter_targets={p.id: p.targets for p in spec.parameters},
+            parameter_kinds={p.id: p.kind for p in spec.parameters},
+            bootstrap_control_intervals=False,
         )
     return network, evidence
 

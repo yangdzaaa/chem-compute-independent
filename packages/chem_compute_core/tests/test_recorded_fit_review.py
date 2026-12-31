@@ -157,6 +157,7 @@ def test_recorded_parameter_response_undoes_training_whitening_before_paging(pro
                 assert response["unit"] == row["sigma_basis"]
                 assert response["value_per_ev"] == pytest.approx((plus[i]-minus[i])/(2*h), rel=1e-5)
                 assert "weighted_jacobian_per_ev" not in str(page)
+    _verify_fitted_control(run, scope, fit, withheld)
     pick = FitReview(condition_id="low", parameter_id="exit_ts")
     next(r for r in fit["input_conditions"] if r["id"] == "low").pop("observation_correlation")
     rows = fit_review(fit, pick)["rows"]
@@ -164,3 +165,46 @@ def test_recorded_parameter_response_undoes_training_whitening_before_paging(pro
     fit.pop("holdout_intervals")
     row = fit_review(fit, FitReview(condition_id="withheld", parameter_id="exit_ts"))["rows"][0]
     assert row["parameter_response"]["status"] == "unavailable"
+
+
+def _verify_fitted_control(run, scope, fit, withheld):
+    from scipy.constants import Boltzmann, elementary_charge
+
+    review = dict(initials=[{"*": .8, "X*": 0}], coverage_tolerance=1e-7, product="B", step_ev=1e-5)
+    link = dict(task_id="fit", condition_id="withheld", max_validation_weighted_rmse=.001)
+
+    def child(name, **changes):
+        return dict(task_id=name, task_family="microkinetics", gate_status="PASS", depends_on=["fit"],
+                    fit_from_task=link, handoff=dict(model="open", steady_review=review, **changes))
+
+    batch = [child("steady"), child("early", time_s=.01), child("override", steps=[]), child("late", time_s=17)]
+    result = run(dict(task=dict(scope, changes=batch, detail_ids=[row["task_id"] for row in batch])))
+    assert result["reused"] == 1
+    saved = result["details"]
+    assert saved["steady"]["status"] == "ok", saved["steady"]["caveats"]
+    prediction, = saved["steady"]["required_followups"]
+    evidence = prediction["fit_evidence"]
+    assert evidence["problem_sha256"] == fit["problem_sha256"]
+    assert evidence["control_basis"]["parameter_targets"]["exit_ts"] == ["B_exit", "C_exit"]
+    assert not evidence["model_applicability"]["holdout_includes_output_endpoint"]
+    responses = prediction["steady_review"]["degree_of_rate_control"]
+    kt = Boltzmann * withheld["network"]["steps"][0]["temperature_k"] / elementary_charge
+    values = fit["parameter_values_ev"]
+
+    def flux(h):
+        # Perturb only B_exit. The fitted exit_ts shifts both exits.
+        g = values["surface_g"]
+        a = math.exp(-.77 / kt)
+        b = math.exp(-(.78 + values["exit_ts"] + h) / kt)
+        c = math.exp(-(.80 + values["exit_ts"]) / kt)
+        feed = .75*a + .04*b + .13*c
+        theta = feed / (feed + (a+b+c)*math.exp(g/kt))
+        return b * (math.exp(g/kt)*theta - .04*(1-theta))
+
+    step = review["step_ev"]
+    assert responses["B_exit"] == pytest.approx(kt * math.log(flux(-step)/flux(step))/(2*step), abs=1e-6)
+    early, = saved["early"]["required_followups"]
+    assert early["steady_review"]["status"] == "unresolved"
+    assert "degree_of_rate_control" not in early["steady_review"]
+    assert "fit_replay_uses_bound_condition" in str(saved["override"]["caveats"])
+    assert "fit_replay_time_outside_bound_horizon" in str(saved["late"]["caveats"])
