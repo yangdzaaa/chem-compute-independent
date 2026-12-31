@@ -44,6 +44,8 @@
 
 分开计算时用 `irc_endpoints`。同文件两向 IRC 在 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
+已得到 `endpoints_matched` 时，可把返回的 `irc` 原样作为 `irc_endpoints.parameters` 再核对，不带 `prepare`，无需重写输入。即使端点是单独的 Opt、Freq 也保留嵌套的 `optimization` 和几何容差；只核对两支和端点，不能代替 TS 与势垒核验。
+
 复查某个 IRC 点时，在 `irc_endpoints` 直接核对或 `prepare.phase="next"` 时另加同级参数 `parameters.path_scene={"direction":"forward","path_frame_index":1}`，明确电子模型。四份证据匹配后，用 `path_scene.document` 作为 `save` 的文档，随后按路径 `render` 查看所选帧或 `animation` 查看该方向。帧 0 是日志起始几何，不据此认定为 TS；按 `source.path_frames` 对应打印点号。坐标用 Å，已按 `atom_map` 排列。末帧是 IRC 末点而非另行优化的极小值；另一支单独选 `reverse`，不拼接、不插值。
 
 同一 Gaussian 段若依次打印两组相反方向的点号、各自起点与完成标志，可给两方向填写相同段号。返回的 `path_direction` 标明所用方向。缺完成标志或第二方向缺起点时，回查原输出，必要时准备独立方向的运行。

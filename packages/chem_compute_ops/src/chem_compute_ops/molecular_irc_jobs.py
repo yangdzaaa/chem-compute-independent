@@ -168,7 +168,11 @@ def _transition_state(service, engine, version, reader, snapshot, spec, settings
                            settings["optimization"], settings.get("parent_atom_map"), names)
 
 
-def _frequency_pair(service, engine, version, reader, snapshot, spec, settings, optimization, mapping, names=None):
+def _frequency_pair(
+    service: Any, engine: str, version: str, reader: Any, snapshot: Any, spec: dict[str, Any],
+    settings: dict[str, Any], optimization: dict[str, Any], mapping: list[int] | None,
+    names: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     refined, refined_source, _ = _read_output(service, engine, version, reader, snapshot, optimization,
                                               "optimization", settings)
     if refined.get("energy_scope", "molecular") != "molecular":
@@ -953,7 +957,7 @@ def _handoff_source(source: dict[str, Any], mapping: list[int]) -> dict[str, Any
             **({"optimization": source["optimization"]} if "optimization" in source else {})}
 
 
-def _handoff_record(source, record):
+def _handoff_record(source: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     return {**{k: v for k, v in record.items() if k != "inputs"},
             **{k: source[k] for k in ("path", "sha256", "reader")}}
 

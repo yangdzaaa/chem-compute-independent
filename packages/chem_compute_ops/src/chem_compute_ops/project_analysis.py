@@ -303,16 +303,33 @@ class ProjectAnalysisService:
             engine = request["engine"]
             version, reader = self.readers[engine]
 
-            snapshots = {}
-            def read(spec, role):
-                if spec["path"] not in snapshots:
-                    snapshots[spec["path"]] = self._source(spec["path"])
-                raw, digest = snapshots[spec["path"]]
-                extra = {"irc_source": self._source} if engine == "orca" and role in {"forward", "reverse"} else {}
+            parameters = request.get("parameters") or {}
+            snapshots: dict[str, tuple[bytes, str]] = {}
+
+            def snapshot(path: str) -> tuple[bytes, str]:
+                if path not in snapshots:
+                    snapshots[path] = self._source(path)
+                return snapshots[path]
+
+            def read(spec: dict[str, Any], role: str) -> dict[str, Any]:
+                if role in {"reactant", "product"} and "optimization" in spec:
+                    from .molecular_irc_jobs import _frequency_pair, _handoff_record
+
+                    if not parameters.get("electronic_model"):
+                        raise ValueError("split_endpoint_electronic_model_required")
+                    frequency, source, _ = _frequency_pair(
+                        self, engine, version, reader, snapshot, spec,
+                        {"phase": "review", "irc": parameters, "electronic_model": parameters["electronic_model"],
+                         "spin_tolerance": parameters.get("spin_tolerance")},
+                        spec["optimization"], spec["atom_map"],
+                    )
+                    return _handoff_record(source, frequency)
+                raw, digest = snapshot(spec["path"])
+                extra = {"irc_source": snapshot} if engine == "orca" and role in {"forward", "reverse"} else {}
                 record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role, **extra)
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
-            result = check_irc_request(request, request.get("parameters") or {}, read)
+            result = check_irc_request(request, parameters, read)
             if request.get("plot_path"):
                 from .molecular_plots import save_irc_plot
 

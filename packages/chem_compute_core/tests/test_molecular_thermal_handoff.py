@@ -1683,6 +1683,12 @@ def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, e
     assert report["conformers"][-1]["candidate_id"] == job["candidate_id"]
     assert report["conformers"][-1]["optimization"]["path"] == saddle["path"]
     assert report["conformers"][1]["candidate_id"] == endpoint["candidate_id"]
+    replay = dict(operation="irc_endpoints", engine=engine, parameters={
+        **matched["irc"], "path_scene": dict(direction="forward", path_frame_index=1),
+    })
+    view = call(**replay)
+    assert view["status"] == "matched", view["blockers"]
+    assert view["path_scene"]["document"]["source"]["witnesses"]["product"]["optimization"]["path"] == product["path"]
     settings["minima"]["product"]["expected_segment_sha256"] = "0" * 64
     wrong = call(**request)
     assert wrong["directions"]["forward"]["reason"] == "frequency_segment_revision_mismatch"
@@ -1690,6 +1696,9 @@ def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, e
     product_opt = root / product["path"]
     product_opt.write_text(product_opt.read_text() + "\n")
     assert call(**handoff)["reactions"][0]["status"] == "blocked"
+    changed = call(**replay)
+    assert changed["status"] == "blocked" and changed["path_scene"]["status"] == "blocked"
+    assert "document" not in changed["path_scene"]
 
 
 def test_same_endpoints_with_distinct_ts_shift_only_the_barriers(analysis):

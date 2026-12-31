@@ -253,6 +253,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 若两端各按一个整体计算，且 TS、反应物与产物各采用一个驻点，可在 `phase="next"` 明确给出热条件和三处简并度。要看实际的 IRC 电子能记录，在 `irc_endpoints`（直接核对或 `prepare.phase:"next"`）加顶层 `plot_path:"irc-iterations.plot.json"`。需明确模型，两向 ORCA 6.1 迭代表均与对应轨迹 XYZ 核对、端点匹配。图中每支各自从 **已位移的第 0 点** 开始：横轴是分支内的迭代号，不是反应坐标；纵轴是表中原始电子能 Eh，不是相对能、Gibbs 能或势垒。不画推断的 TS 能量，不连成路径。缺少一侧的表时检查 `plot.status` 与 `reason`，端点匹配本身不能补点。用 `visualization_scientific_plot` 的 load 查看点记录、源摘要，或将后续反应表导出 XLSX，按 “IRC iterations” 核对原表和 XYZ 标题的两个能量、XYZ 帧与含起始几何的路径帧编号。
 
+已得到 `endpoints_matched` 时，可把返回的 `irc` 原样作为 `irc_endpoints.parameters` 再核对，不带 `prepare`，无需重写输入。即使端点是单独的 Opt、Freq 也保留嵌套的 `optimization` 和几何容差；只核对两支和端点，不能代替 TS 与势垒核验。
+
 复查某个 IRC 点时，在 `irc_endpoints` 直接核对或 `prepare.phase="next"` 时另加同级参数 `parameters.path_scene={"direction":"forward","path_frame_index":1}`，明确电子模型。四份证据匹配后，用 `path_scene.document` 作为 `save` 的文档，随后按路径 `render` 查看所选帧或 `animation` 查看该方向。帧 0 是日志起始几何，不据此认定为 TS；按 `source.path_frames` 对应打印点号。坐标用 Å，已按 `atom_map` 排列。末帧是 IRC 末点而非另行优化的极小值；另一支单独选 `reverse`，不拼接、不插值。图上迭代 0 对应场景帧 1，按点记录中 `path_frame_index` 取帧；重新核对时沿用原文件及轨迹的摘要锁。
 
 仅在 `endpoints_matched` 后，将返回的 `reaction_request` 原样作为本工具的下一次输入。它锁定三处驻点、两向路径与原子映射，不预判热化学合格。逐项检查温度、标准态、虚频及正逆势垒；如需以虚频矢量验证起步方向，在 `thermal` 显式指定 `irc_min_abs_mode_overlap`，没有位移证据时不应报告势垒。分离反应物、不同化学计量或多构象集合须分别建模。
