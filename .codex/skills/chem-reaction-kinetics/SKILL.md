@@ -1049,6 +1049,21 @@ neither the modeled flux nor the reservoir reference. Do not merge distinct
 grid hashes by relabeling their voltage axes. Keep the snapshot token with
 the output so each point can be looked up in its source task.
 
+### Compare a barrier hypothesis · 对照两套已存模型的势垒变化
+
+For a second set of **already solved** pages in the same snapshot, add
+`"barrier_variant":{"task_id":"trial-a","page_ids":["trial-b"]}`
+to `kinetic_sweep`. Keep the baseline page selection separate. This tests
+changes to explicit standard forward barriers on an otherwise identical
+isothermal model, not a temperature table or tabulated potential response.
+Check `barrier_contrast.barriers_ev` and both source identifiers. The
+compact largest absolute change is a sampled point, not a derivative or
+significance test. Values and figure show **variant minus baseline**;
+the table retains both predicted endpoints. Missing, failed or ambiguous
+matches are not zeros. Matching uses the native potential, pH, temperature
+and explicit activity overrides, never the row number. Use `include_table`
+to inspect unmatched controls or export the same selection as CSV.
+
 ### Save the editable figure and spreadsheet without copying data · 将扫描覆盖度导出 CSV
 
 To check recorded names before choosing a quantity, start with only

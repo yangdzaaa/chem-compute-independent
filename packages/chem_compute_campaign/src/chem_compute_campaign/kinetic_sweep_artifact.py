@@ -51,7 +51,7 @@ def sweep_artifact(
     receipt = {
         key: report[key] for key in (
             "status", "grid_sha256", "usable_conditions", "total_conditions", "missing_ranges",
-            "failed_indices", "conflict_indices", "excluded_pages", "omitted_reasons",
+            "failed_indices", "conflict_indices", "barrier_contrast", "excluded_pages", "omitted_reasons",
         ) if key in report
     }
     receipt.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"])
@@ -91,10 +91,16 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     if report.get("axis") == "activity":
         fields.append("activity")
         shared.update(activity_species=report["activity_species"], activity_unit=report["axis_unit"])
+    if "barrier_contrast" in report:
+        fields.extend(["baseline", "variant"])
+        shared.update({k: report["barrier_contrast"][k] for k in (
+            "scope", "direction", "baseline_task_id", "variant_task_id", "variant_grid_sha256",
+            "variant_source_sha256", "barriers_ev",
+        )})
     if "transition_state" in report:
         shared.update(definition=report["definition"], target=report["target"])
         fields.extend(["transition_state", "review_status", "step_ev", "net_molar_products"])
-    if "basis" in shared:
+    if "basis" in shared and "barrier_contrast" not in report:
         fields.extend([
             "leader", "lead_status", "sampled_endpoints_support", "net_per_site_s",
             "gross_formation_per_site_s", "denominator_per_site_s", "selectivity_sigma", "split",

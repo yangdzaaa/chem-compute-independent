@@ -355,10 +355,12 @@ def _page_plot(
     }
     x_label, x_unit = axes[plot.axis]
     y_label, y_unit = plot.value_axis()
+    if "barrier_contrast" in context:
+        y_label += " (variant - baseline)"
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     omitted = []
     for original in rows:
-        row = plot.project(original)
+        row = original if "barrier_contrast" in context else plot.project(original)
         prediction = row.get("prediction", {})
         if row[plot.axis] is None or plot.species not in prediction.get(plot.metric, {}):
             omitted.append(row["index"])
@@ -393,8 +395,11 @@ def _page_plot(
                 **context, **{k: v for k, v in row.items() if k != "prediction"},
                 "steady_window": prediction["steady_window"],
             }
+        label = ", ".join(group_labels) or plot.species
+        if "barrier_contrast" in context:
+            label = f"Barrier hypothesis: {label}"
         datasets.append(PlotDataset(
-            dataset_id=f"series-{i}", label=", ".join(group_labels) or plot.species,
+            dataset_id=f"series-{i}", label=label,
             x_unit=x_unit, y_unit=y_unit, points=points, style=styles[(i - 1) % len(styles)],
             source=PlotSource(
                 source_ref=dict(grid_sha256=grid_sha256, metric=plot.metric, species=plot.species),

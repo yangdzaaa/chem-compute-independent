@@ -18,6 +18,13 @@ class ProductComparison(Input):
     barrier_errors: Literal["shared_additive_offsets"] | None = None
 
 
+class BarrierVariant(Input):
+    """Separate model in this snapshot with different explicit standard barriers only."""
+
+    task_id: Name
+    page_ids: list[Name] = Field(default_factory=list)
+
+
 class RecordedSweep(SweepPlot):
     """bridge_batch snapshot_page.inspect.kinetic_sweep on a saved snapshot.
 
@@ -28,6 +35,7 @@ class RecordedSweep(SweepPlot):
     """
 
     compare: ProductComparison | None = None
+    barrier_variant: BarrierVariant | None = None
     page_ids: list[Name] = Field(default_factory=list)
     task_prefix: Name | None = None
     potential_scale: Literal["SHE", "RHE"] | None = None
@@ -35,6 +43,14 @@ class RecordedSweep(SweepPlot):
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.barrier_variant:
+            if self.compare:
+                raise ValueError("choose_endpoint_or_barrier_comparison")
+            original = self.model_copy(update={"barrier_variant": None}).select(anchor, task_ids)
+            other = {self.barrier_variant.task_id, *self.barrier_variant.page_ids}
+            if not other <= set(task_ids) or original & other:
+                raise ValueError("choose_two_disjoint_sets_of_recorded_pages")
+            return original | other
         if self.compare and self.metric != "net_product_selectivity":
             raise ValueError("product_comparison_requires_net_product_selectivity")
         if self.task_prefix:
@@ -190,6 +206,17 @@ def _gaps(indices: list[int], total: int) -> list[list[int]]:
 def recorded_sweep(
     options: RecordedSweep, anchor: str, keys: set[str], records: dict[str, Any],
 ) -> dict[str, Any]:
+    if options.barrier_variant:
+        from .kinetic_contrast import contrast
+
+        other = options.barrier_variant
+        other_keys = {other.task_id, *other.page_ids}
+        if other.task_id not in records:
+            raise ValueError("barrier_variant_shard_unavailable")
+        view = options.model_copy(update={"barrier_variant": None, "include_table": True, "include_plot": False})
+        baseline = recorded_sweep(view, anchor, keys - other_keys, records)
+        variant = recorded_sweep(view, other.task_id, other_keys, records)
+        return contrast(options, records[anchor], records[other.task_id], baseline, variant)
     base = _page(records[anchor])
     if not base or not base.get("condition_context"):
         raise ValueError("recorded_condition_sweep_with_reference_context_required")

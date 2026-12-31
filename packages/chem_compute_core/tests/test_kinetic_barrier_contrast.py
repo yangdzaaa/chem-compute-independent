@@ -1,0 +1,136 @@
+"""Read a finite barrier perturbation as a paired prediction, not a rate-control derivative."""
+
+import csv
+import io
+from itertools import count
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from test_kinetic_sweep_report import page
+
+
+@pytest.fixture
+def project_session(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        numbers = count(3)
+
+        def invoke(task):
+            return call_mcp_tool(server, "chem_compute_campaign_plan_followups", dict(task=task), next(numbers))
+
+        def save(path, **fields):
+            args = dict(operation="from_kinetic_sweep", project_root=str(project), path=path, **fields)
+            request = dict(server="visualization", tool="visualization_scientific_plot", arguments=args)
+            return call_mcp_tool(server, "chem_compute_call_tool", request, next(numbers))["result"]
+
+        yield invoke, save
+
+
+def test_recorded_barrier_contrast_matches_conditions_not_row_numbers(project_session, tmp_path):
+    invoke, save = project_session
+
+    scope = dict(task_family="bridge_batch", project_id="test", batch_ref="contrast",
+                 source_ref="synthetic", changes_only=True)
+    base, alternative, tail, drift = [
+        page(name, start, limit) for name, start, limit in (
+            ("base", 0, 6), ("hypothesis", 0, 2), ("more", 2, 4), ("drift", 0, 6),
+        )
+    ]
+    for item in [base, alternative, tail, drift]:
+        data = item["handoff"]
+        data["time_s"] = 0.001
+        data.pop("sample_times_s", None)
+        if item is not base:
+            data["steps"][0]["forward_barrier_ev"] += 0.04
+            data["condition_sweep"].update(potentials_v=[0, -0.03, 0.08], ph_values=[2, 0])
+    drift["handoff"]["time_s"] *= 2
+    stored = invoke(dict(scope, items=[base, alternative, tail, drift]))
+    token = stored["snapshot_token"]
+
+    def inspect(**opts):
+        selection = dict(axis="potential_v", metric="coverage", species="H*", include_table=True)
+        request = dict(task_id="base", kinetic_sweep=selection | opts)
+        reply = invoke(dict(scope, since_token=token, snapshot_page=dict(inspect=request)))
+        assert reply["status"] == "ok", reply.get("caveats")
+        assert reply["solver_invocations"] == reply["snapshot_io"]["written_bytes"] == 0
+        return reply["kinetic_sweep"]
+
+    ordinary = inspect(page_ids=["hypothesis"])
+    assert ordinary["excluded_pages"] == {"hypothesis": "different_grid_or_reference"}
+    compared = inspect(barrier_variant=dict(task_id="hypothesis", page_ids=["more"]), include_plot=True)
+    assert compared["status"] == "partial" and compared["usable_conditions"] == 2
+    pair = compared["barrier_contrast"]
+    assert pair["variant_grid_sha256"] != compared["grid_sha256"]
+    assert pair["direction"] == "variant_minus_baseline"
+    assert pair["barriers_ev"]["tsC"] == pytest.approx(dict(baseline=0.65, variant=0.69, delta=0.04))
+    table = compared["table"]
+    assert len(table) == 8 and table[0]["reason"] == "no_matching_variant"
+    assert table[-1]["reason"] == "no_matching_baseline"
+    assert table[4]["value"] is None and table[4]["baseline"]["reason"]
+    for i, j in ((2, 1), (3, 0)):
+        r = table[i]
+        assert r["baseline"]["index"] == i and r["variant"]["index"] == j
+        assert r["baseline"]["ph"] == r["variant"]["ph"]
+        assert r["baseline"]["value"] == ordinary["table"][i]["value"]
+        assert r["value"] == pytest.approx(r["variant"]["value"]-r["baseline"]["value"])
+        assert r["value"] < 0
+    plot = compared["plot"]["document"]
+    assert "variant" in plot["y_axis"]["label"]
+    assert len(plot["datasets"]) == 2
+    assert all("hypothesis" in d["label"] for d in plot["datasets"])
+    selection = dict(axis="potential_v", metric="coverage", species="H*",
+                     barrier_variant=dict(task_id="hypothesis", page_ids=["more"]))
+    request = dict(scope, since_token=token,
+                   snapshot_page=dict(inspect=dict(task_id="base", kinetic_sweep=selection)))
+    saved = save("contrast.plot.json", task=request)
+    assert saved["status"] == "saved", saved
+    assert saved["figure_identity"] == compared["plot"]["figure_identity"]
+    assert saved["kinetic_sweep"]["solver_invocations"] == 0
+    saved = save("contrast.csv", format="csv", task=request)
+    assert saved["kinetic_sweep"]["barrier_contrast"] == pair
+    rows = list(csv.DictReader(io.StringIO((tmp_path / "project" / "contrast.csv").read_text())))
+    assert rows[0]["value"] == "" and float(rows[2]["value"]) == table[2]["value"]
+    assert rows[2]["variant_grid_sha256"] == pair["variant_grid_sha256"]
+    assert rows[2]["direction"] == "variant_minus_baseline"
+    assert compare_sources(table, ordinary["table"])
+    bad = inspect(barrier_variant=dict(task_id="drift"))
+    assert bad["status"] == "unavailable" and bad["usable_conditions"] == 0
+    assert bad["barrier_contrast"]["reason"] == "different_model_or_reference"
+    assert all(row["value"] is None for row in bad["table"])
+
+
+def compare_sources(table, original):
+    return all(t["baseline"] == r for t, r in zip(table[:6], original, strict=True))
+
+
+def test_distinct_reservoir_ids_cannot_turn_duplicate_controls_into_pairs():
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, recorded_sweep
+
+    def record(task_id, values, barrier):
+        steps = [dict(ts="ts", forward_barrier_ev=barrier)]
+        item = dict(task_id=task_id, handoff=dict(steps=steps, condition_sweep={}))
+        rows = [
+            dict(index=i, status="evaluated", temperature_k=300, potential_scale=None, potential_v=None, ph=None,
+                 reservoir=dict(id=f"{task_id}-{i}", activities={"gas": x, "buffer": y}),
+                 prediction=dict(steady_window="not_checked", coverage={"*": barrier}))
+            for i, (x, y) in enumerate(values)
+        ]
+        sweep = dict(type="open_condition_sweep", conditions=rows, total_conditions=len(rows),
+                     normalization="per_reference_site", offset=0, attempted_conditions=len(rows),
+                     grid_sha256=task_id*64, condition_context=dict(time_s=1))
+        return dict(item=item, parents={}, result=dict(status="ok", required_followups=[sweep]))
+
+    records = dict(a=record("a", [(0.1, 2), (0.3, 2), (0.5, 2)], 0.7),
+                   b=record("b", [(0.1, 2), (0.1, 2), (0.3, 3), (0.5, 2)], 0.8))
+    opts = RecordedSweep(metric="coverage", species="*", axis="activity", activity_species="gas",
+                         barrier_variant=dict(task_id="b"), include_table=True)
+    output = recorded_sweep(opts, "a", set(records), records)
+    assert output["usable_conditions"] == 1
+    assert output["barrier_contrast"]["unpaired_reasons"] == {
+        "repeated_condition": 3, "no_matching_variant": 1, "no_matching_baseline": 1,
+    }
+    assert output["table"][2]["value"] == pytest.approx(0.1)
+    assert output["barrier_contrast"]["largest_absolute_change"]["variant_index"] == 3
