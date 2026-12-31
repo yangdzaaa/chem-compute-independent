@@ -244,3 +244,47 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
             row["activity"] += 1000
         _write(query, rows)
         assert ml(query)["receipt"]["candidates"] == trained["candidates"]
+
+
+def test_mixed_replay_checks_declared_structure_before_intervals(tmp_path: Path) -> None:
+    query, rows = _table(tmp_path / "identity.csv")
+    query.update(export_model=True, coverage=.75)
+    query["rows"]["include_candidates"] = True
+    for i, row in enumerate(rows):
+        row.update(
+            element="Fe", species="O", settings_hash="pbe", reference="clean+O",
+            split="train" if i < 16 else "calibration" if i < 28 else "test",
+            structure_sha256=sha256(f"structure-{i}".encode()).hexdigest(),
+        )
+    for key, structure in (("001", rows[0]["structure_sha256"]), ("002", "b"*64)):
+        rows.append(dict(
+            rows[0], sample_id=key, source_sha256=sha256(key.encode()).hexdigest(), split="candidate",
+            activity="", material_id="material-" + key, parent_id="parent-" + key, rotation_group="rot-" + key,
+            structure_sha256=structure,
+        ))
+    _write(query, rows)
+    with _server(tmp_path) as ml:
+        stored = ml(query)
+        assert "receipt" in stored, str(stored.get("message"))
+        replay = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="reopen-mixed-csv", reference="workflows.md",
+        )["request"]
+        replay.update(
+            artifact=_save(tmp_path / "mixed.json", stored), expected_sha256=stored["receipt"]["artifact_sha256"],
+            interval_policy="supported_only", interval_contexts={
+                key: dict(element="Fe", species="O", settings_hash="pbe", reference="clean+O") for key in ("001", "002")
+            },
+        )
+        replay["candidates"].update(
+            csv_path=query["rows"]["csv_path"], expected_file_sha256=query["rows"]["expected_file_sha256"],
+            review_sample_ids=["001"],
+        )
+        result = ml(replay)
+        assert "receipt" in result, str(result.get("message"))
+        report = result["receipt"]
+        known, fresh = report["predictions"]
+        assert "lower" in fresh, fresh
+        assert "known_structure" in known["interval_evidence"]["reasons"] and "lower" not in known, known
+        audit = report["candidate_table"]
+        assert audit["records"][0]["structure_sha256"] == rows[0]["structure_sha256"]
+        assert audit["review"][0]["structure"] is None and audit["review_features"] == query["features"]

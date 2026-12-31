@@ -230,7 +230,17 @@ def expand_pool(
         checked = check_training_table(receipt, table, content)
         if not checked.get("candidate_records"):
             raise ValueError("candidate_csv_no_mixed_training_table")
-        records = checked["candidate_records"]
+        # Preserve the archived table audit. Only add partition hits after its
+        # exact replay; these are declared keys, not verified POSCAR bytes.
+        partitions: dict[str, set[str]] = {}
+        for sample in batch.rows:
+            if sample.structure_sha256:
+                partitions.setdefault(sample.structure_sha256, set()).add(sample.split or "train")
+        records = [
+            dict(record, structure_partitions=sorted(partitions[record["structure_sha256"]]))
+            if record.get("structure_sha256") in partitions else record
+            for record in checked["candidate_records"]
+        ]
         samples = receipt["request"]["candidates"]
         audit = dict(
             rows=len(records), rows_sha256=digest(samples), file_sha256=checked["file_sha256"],
@@ -256,6 +266,7 @@ def expand_pool(
     if structures:
         audit["checked_poscars"] = len(structures)
     if table.review_sample_ids:
+        audit["review_features"] = receipt["request"]["features"]
         audit["review"] = _review(table.review_sample_ids, batch, receipt["artifact"], samples, records, structures)
         audit["review_scope"] = (
             "Requested IDs across the full CSV. Distance uses the fitted feature support metric. "
