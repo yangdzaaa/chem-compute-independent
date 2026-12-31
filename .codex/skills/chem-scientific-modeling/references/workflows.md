@@ -405,3 +405,17 @@ XYZ 或 ExtXYZ 转 VASP 按元素首次出现的顺序稳定分组。保存 `ato
 `best.site_rows` 只在筛出的表层子集内编号。将 `site_source_indices` 用于原底物，输出 POSCAR 中按 `site_output_indices` 查候选位点，按 `fragment_anchor_indices` 查对应分子锚点。存在横向扰动时，还需实测锚点到位点的偏移。
 
 在 `structure_adsorption_batch_preflight` 中复核拟合前后的重复候选时，只传一个模板，明确给出 `adsorption.symprec_A`。每条 `fit_recheck` 记录需有唯一 `candidate_id`（非空且无首尾空白的字符串或非负整数），`rigid_A` 和 `fitted_A` 都用数值三元组表示笛卡尔坐标（Å），按同一 `adsorbate_indices` 顺序排列。未显式指定时先查模板预检返回的行序。保留 `retain_split_groups` 中拟合后分开的构型。匹配区分同元素上不同的 Direct 标记，几何分组不证明旋转后的约束子空间等价、吸附物手性相同或能量可复用。
+
+沿用 `selected_oh` 的 Cu₂O 基底和所选 OH。下面三个坐标对用于演示几何复核。先用实际返回的模板路径、分子源行和目标行替换示例。模板按 H、O 顺序接受坐标，源行 0、1 分别落在目标行 4、3。
+
+```json mcp=structure_adsorption_batch_preflight case=fit_split_merge
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/poses/POSCAR.ads_00_top"],"candidate_manifest_path":"/project/poses/adsorption_candidates.json","adsorbate_indices":[4,3],"adsorption":{"symprec_A":0.0001,"preserve_adsorbate_order":true,"proper_rotations_only":true,"ranges":{"Cu-Cu":[0.5,1.3],"Cu-O":[0.5,1.2],"Cu-H":[0.5,1.2],"H-O":[0.65,1.3],"O-O":[0.5,1.3]}},"fit_recheck":[{"candidate_id":"a","adsorbate_indices":[4,3],"adsorbate_symbols":["H","O"],"source_atom_indices":[0,1],"rigid_A":[[3,3,6.8],[3,3,5.8]],"fitted_A":[[3,3,6.8],[3,3,5.8]]},{"candidate_id":"b","adsorbate_indices":[4,3],"adsorbate_symbols":["H","O"],"source_atom_indices":[0,1],"rigid_A":[[6,3,6.8],[6,3,5.8]],"fitted_A":[[3,3,6.8],[3,3,5.8]]},{"candidate_id":"c","adsorbate_indices":[4,3],"adsorbate_symbols":["H","O"],"source_atom_indices":[0,1],"rigid_A":[[15,3,6.8],[15,3,5.8]],"fitted_A":[[6,3,6.8],[6,3,5.8]]}]}}
+```
+
+`a` 与 `c` 的刚体位置相差一个横向周期，拟合后分开。`a` 与 `b` 从不同位置汇聚。分别核对 `rigid_groups`、`retain_split_groups`、`fitted_groups` 和 `merged_fitted_groups`。重复率为重复样本数除以样本数。`merged_pair_fraction` 以刚体分组不同的无序候选对为分母，本例为 1/2，没有此类候选对时为 null。组内以首个代表为准，容差邻近关系没有传递性。
+
+默认按元素和冻结标记做几何匹配。要求同元素原子也逐行对应时设 `adsorption.preserve_adsorbate_order=true`，保留镜像分支时设 `adsorption.proper_rotations_only=true`。如有模板原始字节的 `source_poscar_sha256`，也传给每条记录。绑定分子清单后可传 `record_sha256` 和 `source_atom_indices`。遇到 `fit_template_mismatch`，按模板和实际源行重排两套坐标后重试。看 `checked_declaration_counts` 区分已核对的声明与仅按所给顺序计算的行。几何分组不能替代逐端点接触、键、电子态和能量核验。
+
+若缺少部分元素对范围，已知判据下观察到的断键或成键仍会报告 `declared_bond_change`，同时保留 `bond_evidence_gap`。核对 `reference_comparison.events` 中零基的 `broken` 和 `formed`。不要将缺少完整连接图的变化直接判为解离，也不要把变化后构型的能量沿用到原物种。
+
+全结构参照下，先检查 `reference_composition_delta`（有差异时返回目标减参照的元素数，H 为 −1 表示少一个氢），修正输入后重新映射。用 `endpoint_identity.mapped_components.initial` 和 `final` 中的目标零基行号及元素数追查氢的去向。键判据不全时片段为 null。结合成键行确认两个 H 是否连到同一 O，并另查表面接触和电荷，不能凭片段组成认定已生成游离水。仅发生 `anchor_switch` 也应单独保存位点分支。

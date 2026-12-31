@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from itertools import combinations
 from typing import TypedDict, cast
@@ -16,6 +17,8 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components, mini
 
 from chem_compute_ml.local_worker import optimizer_constraints
 
+_pairwise = cast(Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]], get_distances)
+
 
 def _unit(v):
     v = np.asarray(v, float)
@@ -24,7 +27,7 @@ def _unit(v):
     return v / np.linalg.norm(v)
 
 
-def _group(ids, n):
+def _group(ids: list[int], n: int) -> list[int]:
     if (
         not ids
         or any(type(i) is not int or not 0 <= i < n for i in ids)
@@ -54,8 +57,7 @@ def unwrap(a: ase.Atoms, ads: list[int]) -> NDArray[np.float64]:
     if len(ads) > 1:
         # Same minimum-image routine as Atoms.get_all_distances, without
         # copying constraints or calculating pair norms a second time.
-        pairwise = cast(Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]], get_distances)
-        vectors, distances = pairwise(xyz, cell=a.cell, pbc=a.pbc)
+        vectors, distances = _pairwise(xyz, cell=a.cell, pbc=a.pbc)
         if not np.all(distances[np.triu_indices(len(ads), 1)]):
             raise ValueError("coincident_adsorbate_atoms")
         tree = minimum_spanning_tree(distances)
@@ -139,12 +141,12 @@ def describe(a, p):
     short = []
     unknown = set()
     missing = set()
-    for ids, destination in [
+    for pairs, destination in [
         (((i, j) for i in ads for j in slab), contacts),
         (combinations(sorted(ads), 2), bonds),
         (combinations(slab, 2), substrate),
     ]:
-        for i, j in ids:
+        for i, j in pairs:
             e = edge(i, j)
             if e["state"] == "contact":
                 destination.append([i, j])
@@ -204,6 +206,12 @@ def describe(a, p):
     graph = np.zeros((len(ads), len(ads)))
     for i, j in bonds:
         graph[ads.index(i), ads.index(j)] = 1
+    component_indices = None
+    if "bonds" not in missing:
+        size, labels = connected_components(graph, directed=False)
+        component_indices = [[] for _ in range(size)]
+        for index, label in zip(ads, labels, strict=True):
+            component_indices[label].append(index)
     area = float(np.linalg.norm(np.cross(*a.cell[:2])))
     fragments = p.get("fragments", [ads])
     clearance = fragment_clearance(a, ads, fragments)
@@ -241,9 +249,8 @@ def describe(a, p):
         "short": short,
         "bonds": bonds,
         "substrate_edges": substrate,
-        "components": int(connected_components(graph, directed=False, return_labels=False))
-        if "bonds" not in missing
-        else None,
+        "components": len(component_indices) if component_indices is not None else None,
+        "component_indices": component_indices,
         "site_offset_A": offset,
         "axis": direction.tolist() if axis is not None else None,
         "tilt_deg": float(np.degrees(np.arccos(np.clip(direction @ n, -1, 1)))) if axis else None,
@@ -304,11 +311,13 @@ def compare_reference(reference, target, p, request):
 def equivalence(frames, p):
     """Surface-preserving space-group operations of each representative's slab."""
     import spglib
-    from ase.geometry import get_distances
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import maximum_bipartite_matching
 
     tolerance = p["symprec_A"]
+    for flag in ("preserve_adsorbate_order", "proper_rotations_only"):
+        if flag in p and type(p[flag]) is not bool:
+            raise ValueError(f"boolean_{flag}_required")
     if not 0 < tolerance < np.inf:
         raise ValueError("positive_symprec_A_required")
     groups_of_frames = []
@@ -323,30 +332,56 @@ def equivalence(frames, p):
         fractional = a.get_scaled_positions(wrap=False)
         types = a.numbers.copy()
         types[ads] += len(covalent_radii)
+        if p.get("preserve_adsorbate_order"):
+            types[ads] = np.arange(len(ads)) + types.max() + 1
         sym = spglib.get_symmetry(
             (a.cell.array, fractional[slab], types[slab]),
             symprec=p.get("slab_symprec_A", tolerance),
         )
         if not sym:
             return {"status": "not_evaluated", "reason": "slab_symmetry_unknown"}
+        # A single unmatched row rules out a bijection. Use the least frequent
+        # adsorbate label and reciprocal-vector bounds, not rounded Cartesian
+        # differences (which are unsafe for skewed periodic cells).
+        counts = Counter(types[ads])
+        anchor = min(ads, key=lambda k: counts[types[k]])
+        same_label = np.flatnonzero(types == types[anchor])
+        inverse = np.linalg.inv(a.cell.array)
+        bound = tolerance * np.linalg.norm(inverse, axis=0)
+        targets = {
+            j: frames[j].positions[same_label] @ inverse
+            for j in pending
+            if np.array_equal(a.numbers, frames[j].numbers)
+            and np.array_equal(a.pbc, frames[j].pbc)
+            and np.allclose(a.cell, frames[j].cell)
+        }
         for rotation, shift in zip(sym["rotations"], sym["translations"], strict=True):
-            if not pending:
+            if not targets:
                 break
+            if p.get("proper_rotations_only") and np.linalg.det(rotation) < 0:
+                continue
             transform = np.linalg.solve(a.cell.array, rotation.T @ a.cell.array)
             if not np.allclose(n @ transform, n):
                 continue
             positions = (fractional @ rotation.T + shift) @ a.cell.array
-            for j in sorted(pending):
+            origin = positions[anchor] @ inverse
+            for j in sorted(targets):
                 b = frames[j]
-                if not (np.array_equal(a.numbers, b.numbers) and np.allclose(a.cell, b.cell)):
+                delta = targets[j] - origin
+                delta[:, a.pbc] -= np.rint(delta[:, a.pbc])
+                slack = 1e-12 * (1 + np.abs(origin) + np.abs(targets[j]))
+                if not np.any(np.all(np.abs(delta) <= bound + slack, axis=1)):
                     continue
-                _, d = get_distances(positions, b.positions, a.cell, a.pbc)
+                _, d = _pairwise(positions, b.positions, a.cell, a.pbc)
                 limits = np.full(len(a), tolerance, dtype=float)
                 limits[slab] = p.get("slab_symprec_A", tolerance)
                 edges = csr_matrix((d <= limits[:, None]) & (types[:, None] == types))
                 if (maximum_bipartite_matching(edges) >= 0).all():
                     pending.remove(j)
+                    del targets[j]
                     members.append(j)
+        # Match order depends on the order of space-group operations.
+        members.sort()
     return {
         "status": "ok",
         "scope": "geometry only; no filtering",
@@ -356,12 +391,41 @@ def equivalence(frames, p):
     }
 
 
+def _fit_transitions(rigid: list[list[str | int]], fitted: list[list[str | int]]) -> dict[str, object]:
+    """Count pairs from distinct rigid groups without expanding a quadratic pair list."""
+    labels = {key: i for i, group in enumerate(rigid) for key in group}
+    size = len(labels)
+    distinct_pairs = (size**2 - sum(len(g) ** 2 for g in rigid)) // 2
+    merged = []
+    converged_pairs = 0
+    for group in fitted:
+        counts = Counter(labels[key] for key in group)
+        if len(counts) > 1:
+            merged.append(group)
+            converged_pairs += (len(group) ** 2 - sum(n**2 for n in counts.values())) // 2
+    return {
+        "sample_count": size,
+        "rigid_duplicate_fraction": (size - len(rigid)) / size,
+        "fitted_duplicate_fraction": (size - len(fitted)) / size,
+        "merged_fitted_groups": merged,
+        "distinct_rigid_pairs": distinct_pairs,
+        "merged_pairs": converged_pairs,
+        "merged_pair_fraction": converged_pairs / distinct_pairs if distinct_pairs else None,
+    }
+
+
 def fit_recheck(template, p, samples):
     """Audit rigid and fitted coordinates against exactly the same surface and atom order."""
     ads, _, _, _ = groups(template, p)
-    ids = [row["candidate_id"] for row in samples]
-    if not ids or len(ids) != len(set(ids)):
+    ids = [row.get("candidate_id") for row in samples]
+    if not ids or any(
+        not ((type(key) is int and key >= 0) or (isinstance(key, str) and key and key.strip() == key))
+        for key in ids
+    ) or len(ids) != len(set(map(str, ids))):
         raise ValueError("fit_recheck_requires_unique_candidates")
+    for sample in samples:
+        if "adsorbate_indices" in sample and _group(sample["adsorbate_indices"], len(template)) != ads:
+            raise ValueError("fit_adsorbate_order_mismatch")
     stages = {}
     for key in ("rigid_A", "fitted_A"):
         frames = []
@@ -371,6 +435,10 @@ def fit_recheck(template, p, samples):
                 raise ValueError("fit_coordinates_must_match_ordered_adsorbate_indices")
             frame = template.copy()
             frame.positions[ads] = positions
+            if len(ads) > 1:
+                _, distances = _pairwise(positions, cell=frame.cell, pbc=frame.pbc)
+                if np.any(distances[np.triu_indices(len(ads), 1)] <= 1e-12):
+                    raise ValueError("coincident_adsorbate_atoms")
             frames.append(frame)
         result = equivalence(frames, p)
         if result["status"] != "ok":
@@ -384,6 +452,11 @@ def fit_recheck(template, p, samples):
         "fitted_groups": stages["fitted_A"],
         "retain_split_groups": splits,
         "post_fit_duplicates": len(ids) - len(stages["fitted_A"]),
+        **_fit_transitions(stages["rigid_A"], stages["fitted_A"]),
+        "preserve_adsorbate_order": p.get("preserve_adsorbate_order", False),
+        "proper_rotations_only": p.get("proper_rotations_only", False),
+        "symprec_A": p["symprec_A"],
+        "slab_symprec_A": p.get("slab_symprec_A", p["symprec_A"]),
         "scope": "geometry on a shared substrate, no energy or basin inference",
     }
 
@@ -418,7 +491,12 @@ def rigid_splitter(
 ) -> Callable[[NDArray[np.float64]], RigidForces]:
     """Reuse one unwrapped mass frame for each available set of Cartesian vectors."""
     m = a.get_masses()[ids, None]
+    if not np.isfinite(m).all() or np.any(m <= 0):
+        raise ValueError("positive_finite_adsorbate_masses_required")
     xyz = unwrap(a, ids)
+    # Subtract a local origin before taking the weighted mean. Otherwise
+    # translating the molecule by many cells can induce an artificial torque.
+    xyz -= xyz[0].copy()
     rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
     inertia = (m * rho).T @ rho
     inverse_inertia = np.linalg.pinv(np.eye(3) * np.trace(inertia) - inertia, hermitian=True)
@@ -560,8 +638,11 @@ def trajectory(initial, final, p, snapshots):
             fmax.append(sample["active_max"])
         changes = []
         known_graphs = "bonds" not in previous["incomplete"] and "bonds" not in current["incomplete"]
-        broken = [e for e in previous["bonds"] if e not in current["bonds"]] if known_graphs else []
-        formed = [e for e in current["bonds"] if e not in previous["bonds"]] if known_graphs else []
+        # Both frames use the same atom order and range policy. A missing
+        # H-H criterion cannot erase an observed N-O edge change, but it
+        # prevents counting connected components of the complete graph.
+        broken = [e for e in previous["bonds"] if e not in current["bonds"]]
+        formed = [e for e in current["bonds"] if e not in previous["bonds"]]
         if not known_graphs:
             identity_incomplete = True
             if "bonds" not in previous["incomplete"] or step == 0:
@@ -572,7 +653,9 @@ def trajectory(initial, final, p, snapshots):
                 a[i].symbol == "H" for pair in broken for i in pair if any(i in e for e in formed)
             ):
                 changes.append("possible_proton_transfer")
-            if current["components"] > previous["components"]:
+            if not known_graphs:
+                changes.append("declared_bond_change")
+            elif current["components"] > previous["components"]:
                 separated = True
                 changes.append("dissociation")
             elif separated and current["components"] < previous["components"]:
