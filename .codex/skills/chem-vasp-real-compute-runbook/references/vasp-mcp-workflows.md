@@ -67,6 +67,12 @@ For a fixed-geometry single point, check the inputs before making any claim abou
 
 The dependency check returns `REVIEW` when no parent was declared for this input check. A declared but unverified relaxation still blocks the handoff. Acceptance of a relaxed-source result requires its accepted parent. Empty WAVECAR and CHGCAR files appear under `directory.empty_restart_artifacts` and provide no restart evidence.
 
+## PWscf geometry to POSCAR
+
+For an existing QE input use `structure.structure_convert_with_ase` with `input_format="espresso-in"`, `output_format="vasp"` and a new local `output_path`. Check `geometry_round_trip`, `espresso_site_labels` and, for constrained structures, `constraint_round_trip`. The ordered geometry is exported in Å. Cartesian QE `if_pos` triplets are mapped to equivalent VASP Direct flags only when representable. Keep a native QE job for distance or angle constraints. The POSCAR does not transfer pseudopotentials, species-specific electronic settings or isolation corrections.
+
+Use the receipt’s `output_sha256` as `expected_structure_sha256` in `vasp_recommend_task_settings` with the output directory, filename, target task and explicitly reviewed lattice periodicity. Check element runs and POTCAR order before preparing any job.
+
 ## Magnetism and vibration
 
 - Use `vasp.vasp_recommend_task_settings` with `include_element_magmom` for the packaged element table, or `magnetic_order` for Wyckoff candidates, explicit `inherit_bulk` site mapping, or `distance_afm` propagation. Distance propagation takes zero-based target anchors and optional excluded atoms. Review conflicts and unassigned indices before choosing a collinear candidate. Use `vasp.vasp_soc_magnetism_check(include_site_moments=true)` to compare the initial and final per-site collinear moments.

@@ -145,8 +145,23 @@ def checked_format(source):
         with open_with_compression(source, "rb") as stream:
             validate_vasp_selective_flags(stream)
     return fmt
+def espresso_source(source):
+    if vasp_parser_root is None:
+        raise ImportError("PWscf constraint checks unavailable")
+    if vasp_parser_root not in sys.path:
+        sys.path.insert(0, vasp_parser_root)
+    from structure_review_espresso_input import checked_espresso_structure
+    with open_with_compression(source, "rb") as stream:
+        raw = stream.read()
+    image, labels = checked_espresso_structure(raw)
+    if not append_paths:
+        report.update(source_sha256=sha256(raw).hexdigest(), espresso_site_labels=labels)
+    return image
 def snapshots(source):
     fmt = checked_format(source)
+    if fmt == "espresso-in":
+        yield espresso_source(source)
+        return
     if fmt in {"sdf","mol"}:
         raise ValueError("trajectory_target_or_source_not_supported")
     if fmt in {"xyz","extxyz"}:
@@ -195,7 +210,10 @@ if append_paths:
 else:
     fmt = checked_format(input_path)
     selected = int(frame) if frame else None
-    if fmt in {"sdf","mol","xyz","extxyz"}:
+    if fmt == "espresso-in":
+        selected_frame(1, selected, "multiple_structure_frames_require_explicit_frame_selection")
+        atoms = espresso_source(input_path)
+    elif fmt in {"sdf","mol","xyz","extxyz"}:
         with open_with_compression(input_path,"rb") as source:
             content = source.read()
         reader = sd_atoms if fmt in {"sdf","mol"} else read_xyz_record
@@ -305,7 +323,8 @@ charges = sorted({key for image in images for key in local_charge_columns(image)
 check_identity = typed and any(
     particle_columns(image) or declared_state(image) or native_frame(image)
     or "spin" in image.info for image in images)
-if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges:
+espresso_poscar = output_type == "vasp" and "espresso_site_labels" in report
+if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges or espresso_poscar:
     from chem_compute_core.project_constraints import (
         prepare_constrained_export, verify_constrained_export,
     )
@@ -348,7 +367,9 @@ if constrained or "atom_mapping" in report or source_sd or check_identity or pla
                 report["spin_annotation_transfer"]="verified"
         if charges:
             report.update(local_charge_columns=charges,local_charge_transfer="verified")
-        if source_sd or "atom_mapping" in report or check_identity or charges:
+        if espresso_poscar:
+            report["geometry_round_trip"] = "verified"
+        if source_sd or "atom_mapping" in report or check_identity or charges or espresso_poscar:
             report["output_sha256"] = sha256(staged.read_bytes()).hexdigest()
             Path(receipt).write_text(json.dumps(report),encoding="utf-8")
 Path(receipt).write_text(json.dumps(report), encoding="utf-8")
@@ -399,6 +420,19 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             next_actions=["Preserve the source CIF and supply an explicit ordered site model."],
         )
     else:
+        for reason in (
+            "espresso_constraints_not_representable", "invalid_espresso_if_pos",
+            "espresso_ordered_positions_required", "espresso_if_pos_readback_mismatch",
+        ):
+            if reason in (result.get("stderr") or ""):
+                result.update(
+                    blockers=[reason], constraint_round_trip="blocked", output_written=False,
+                    next_actions=[
+                        "Recover the original PWscf positions and complete binary if_pos triplets.",
+                        "Keep native distance or angle constraints in the original calculation.",
+                    ],
+                )
+                return result
         for reason in (
             "single_molecule_input_required",
             "invalid XYZ atom count or truncated frame",
