@@ -87,11 +87,13 @@ from servers.ml_reopen import (
     SavedElectronic,
     SavedJointRegression,
     SavedPrediction,
+    SavedPricePool,
     SavedRegression,
     parity_report,
     read_table,
     reopen_electronic,
     reopen_joint,
+    reopen_prices,
     reopen_regression,
     reopen_status_model,
     saved_table,
@@ -455,7 +457,9 @@ def tools() -> list[ToolSpec]:
                 " Include additional_sources for other DOS workdirs; multiple batches rehash only selected XML."
                 " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
                 " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
-                " and updated model only when ready. Supply budget={cost_unit,total,spent,reserved}"
+                " and updated model only when ready. For unchanged single-target worksheet prices, rows may"
+                " reuse the confirmed {receipt_path,expected_file_sha256,expected_plan_sha256} without picks."
+                " Supply budget={cost_unit,total,spent,reserved}"
                 " for refreshed charges; retry_failed releases explicit failures only across all targets."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
@@ -669,7 +673,7 @@ def _evaluation_schema() -> JsonDict:
         if model is PredictGrouped:
             acquisition = regression["$defs"]["Acquisition"]["properties"]
             acquisition["rows"] = {"oneOf": [
-                acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(),
+                acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(), SavedPricePool.model_json_schema(),
             ]}
         if model in (PredictGrouped, MultiobjectivePredict):
             key, ref = ("artifact", SavedRegression) if model is PredictGrouped else ("bundle", SavedJointRegression)
@@ -980,7 +984,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         raise ValueError("candidate_csv_requires_saved_regression")
                     acquisition = raw.get("acquisition") if grouped else None
                     rows = acquisition.get("rows") if isinstance(acquisition, dict) else None
-                    if rows == "review_csv" or isinstance(rows, dict):
+                    if isinstance(rows, dict) and "receipt_path" in rows:
+                        raw, original_pool = reopen_prices(project, raw)
+                        receipt = predictor(raw)
+                        if receipt["acquisition"]["pool_sha256"] != original_pool:
+                            raise ValueError("saved_prices_pool_mismatch")
+                    elif rows == "review_csv" or isinstance(rows, dict):
                         receipt = review_selection(project, raw, predictor)
                     else:
                         receipt = predictor(raw)

@@ -1220,7 +1220,15 @@ def test_review_to_response_csv_replays_the_same_plan(workflow: tuple[Path, Invo
     assert handoff["remaining_budget"] == 4
     next_query = dict(pool, artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
                       acquisition=dict(handoff["parameters"], rows=prediction["receipt"]["selection_sheet"]["priced_rows"]))
-    selected = ml(next_query)["receipt"]["acquisition"]["selected"]
+    direct = ml(next_query)["receipt"]["acquisition"]
+    assert handoff["previous_plan_sha256"] == plan["plan_sha256"]
+    assert not direct["parameters"].get("manual_sample_ids") and direct["parameters"]["budget"] == 4
+    pins = dict(ref, expected_plan_sha256=handoff["previous_plan_sha256"])
+    next_query["acquisition"]["rows"] = pins
+    reused = ml(next_query)
+    assert "receipt" in reused, str(reused)[:350]
+    assert reused["receipt"]["acquisition"] == direct
+    selected = direct["selected"]
     assert selected and {r["sample_id"] for r in selected}.isdisjoint({"s10", "s11", "s12", "s13"})
     assert "duplicate_or_excess_rows" in feed([*answer, answer[0]])["message"]
     assert "membership_mismatch" in feed(answer[1:])["message"]
@@ -1234,3 +1242,11 @@ def test_review_to_response_csv_replays_the_same_plan(workflow: tuple[Path, Invo
     request["feedback"]["new_batches"] = 0
     out = feed(status_only)["receipt"]
     assert not out["matrix"]["feedback"]["appended"] and out["next_round"]["remaining_budget"] == 4
+    pins["expected_plan_sha256"] = "0"*64
+    assert "saved_prediction_plan_mismatch" in ml(next_query)["message"]
+    pins["expected_plan_sha256"] = plan["plan_sha256"]
+    prediction["receipt"]["selection_sheet"]["priced_rows"][-1]["cost"] += 1
+    path.write_text(json.dumps(prediction))
+    assert "file_digest_mismatch" in ml(next_query)["message"]
+    pins["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert "continuation_model_pool_or_parameters_mismatch" in ml(next_query)["message"]

@@ -51,6 +51,12 @@ class SavedPrediction(SavedRegression):
     """Pinned successful predict_grouped_v1 result with a single-target acquisition plan."""
 
 
+class SavedPricePool(SavedPrediction):
+    """Priced rows only, from a confirmed worksheet for the same continuation pool."""
+
+    expected_plan_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+
+
 class ElectronicTable(SavedElectronic):
     operation: Literal["electronic_table_v1"]
     samples: list[str] | None = Field(default=None, min_length=1)
@@ -154,6 +160,48 @@ def _parse(content: bytes, kind: str) -> JsonDict:
     return data
 
 
+def _saved_selection(project: Path, source: SavedPrediction, expected: str | None, target: JsonDict | None) -> JsonDict:
+    data = _read_project_json(project, source)
+    if "result" in data:
+        if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
+            raise ValueError("invalid_saved_prediction_envelope")
+        data = data["result"]
+    receipt = data.get("receipt")
+    if (
+        data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
+        or data.get("status") != "ok" or data.get("operation") != "predict_grouped_v1"
+        or not isinstance(receipt, dict) or not isinstance(receipt.get("acquisition"), dict)
+    ):
+        raise ValueError("saved_prediction_requires_acquisition")
+    plan = receipt["acquisition"]
+    if (
+        plan.get("artifact_sha256") != receipt.get("artifact_sha256")
+        or plan.get("plan_sha256") != expected
+        or (target is not None and receipt.get("target") != target)
+    ):
+        raise ValueError("saved_prediction_plan_mismatch")
+    return receipt
+
+
+def reopen_prices(project: Path, request: JsonDict) -> tuple[JsonDict, str]:
+    """Only rejoin costs and identities. The predictor independently rebinds the complete priced pool."""
+    settings = request["acquisition"]
+    if not settings.get("continuation"):
+        raise ValueError("saved_prices_require_continuation")
+    source = SavedPricePool.model_validate(settings["rows"])
+    receipt = _saved_selection(project, source, source.expected_plan_sha256, request["artifact"]["target"])
+    plan = receipt["acquisition"]
+    sheet = receipt.get("selection_sheet")
+    if not isinstance(sheet, dict) or not isinstance(sheet.get("priced_rows"), list):
+        raise ValueError("saved_prices_require_confirmed_sheet")
+    if (
+        digest({k: v for k, v in plan.items() if k != "plan_sha256"}) != source.expected_plan_sha256
+        or plan.get("cost_unit") != settings.get("cost_unit")
+    ):
+        raise ValueError("saved_prices_plan_or_cost_unit_mismatch")
+    return dict(request, acquisition=dict(settings, rows=sheet["priced_rows"])), plan["pool_sha256"]
+
+
 def _reopen_plans(project: Path, request: JsonDict) -> JsonDict:
     """Read only explicit caller pins, never paths inside a prediction result."""
     current = request.get("feedback")
@@ -170,25 +218,8 @@ def _reopen_plans(project: Path, request: JsonDict) -> JsonDict:
             remaining -= Path(source.receipt_path).stat().st_size
             if remaining < 0:
                 raise ValueError("saved_prediction_history_exceeds_64_mib")
-            data = _read_project_json(project, source)
-            if "result" in data:
-                if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
-                    raise ValueError("invalid_saved_prediction_envelope")
-                data = data["result"]
-            receipt = data.get("receipt")
-            if (
-                data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
-                or data.get("status") != "ok" or data.get("operation") != "predict_grouped_v1"
-                or not isinstance(receipt, dict) or not isinstance(receipt.get("acquisition"), dict)
-            ):
-                raise ValueError("saved_prediction_requires_acquisition")
+            receipt = _saved_selection(project, source, current.get("expected_plan_sha256"), request.get("target"))
             plan = receipt["acquisition"]
-            if (
-                plan.get("artifact_sha256") != receipt.get("artifact_sha256")
-                or plan.get("plan_sha256") != current.get("expected_plan_sha256")
-                or ("target" in request and receipt.get("target") != request["target"])
-            ):
-                raise ValueError("saved_prediction_plan_mismatch")
             # bind_feedback still rehashes the plan and checks the exact parent
             # request, selected identities, costs, split and actual incoming labels.
             node["plan"] = plan
