@@ -447,6 +447,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **权重对应哪一帧？** 用 `scene`，`path` 给已保存的 `ensemble_only` 热表 JSON（不是配对摘要），`parameters` 给 `{"expected_sha256":"<实际热表摘要>","species":"molecule","conformer_indices":[1,0],"coordinate":[0,1]}`。多条件热表必须另选准确的 `case_id`。只读取已完整纳入的物种；省去 `conformer_indices` 即按该表零基索引列出全部构象。可选的测量按分子图原子零基顺序给距离、角或二面角。检查场景的 `source.frame_sources`：`conformer_index`、`weight`、`degeneracy`、`relative_g_kj_mol`、`atom_map` 与频率输出路径、段号、摘要。仅显示部分时不重新归一化。几何从选中频率段重新读取，权重取自已锁定热表并按表内 G 和简并度复核，不重新做单点或校正。保存场景后用 `render` 看单幅或 `sequence` 看离散结构，不能当作分子运动轨迹。
 
+**从已选构象继续准备量化输入**：对 `conformer_inputs` 预览或热表生成的场景，用 `export_data`、`format:"xyz"`；可用 `parameters.frame_index` 选择一个零基场景帧。写 `.extxyz` 时 `source_index` 记录各原子对应的源行号，写 `.xyz` 保持四列、在注释列出来源顺序。两者保留当前显示坐标、电荷和多重度，回执 `frame_origins` 对照帧号与来源；原 SD 文件图信息不能由 XYZ 完整表示。给 `candidate_preview_template` 补目标 `engine`、缺少的 `parameters.rmsd_angstrom` 后先预览；不要再次应用源映射。按实际模型另设计算路由和资源。不把原热表权重或筛选能当成新结构的结果。
+
 ```json mcp=visualization_molecular_analysis case=thermal_correction
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"orca","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.out","optimization":{"path":"oh-opt.out","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.out"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}
 ```

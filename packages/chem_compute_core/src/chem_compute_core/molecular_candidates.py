@@ -514,6 +514,73 @@ def _preview_scene(
     return scene.model_dump(mode="json")
 
 
+def conformer_scene_xyz(
+    document: dict[str, Any], indices: list[int], *, extended: bool,
+) -> tuple[bytes, list[dict[str, Any]], dict[str, Any]]:
+    """Keep displayed coordinates, state, and parent order; never apply an atom map twice."""
+    from ase.data import chemical_symbols
+
+    from .molecular_scene import MolecularScene
+    from .project_structure_io import read_xyz_record
+
+    scene = MolecularScene.model_validate(document)
+    origin = scene.source
+    records = origin["frame_sources"]
+    charge, multiplicity = origin["charge"], origin["multiplicity"]
+    digest = origin["source_sha256"]
+    if (not isinstance(records, list) or len(records) != len(scene.frames)
+            or type(charge) is not int or type(multiplicity) is not int
+            or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+        raise ValueError("conformer_scene_origin_invalid")
+    images = []
+    origins = []
+    scene_digest = scene.identity()
+    for index in indices:
+        positions = scene.frames[index]
+        record = records[index]
+        order = record["atom_map"]
+        frame = record["frame_index"]
+        if (type(frame) is not int or frame < 0 or not isinstance(order, list)
+                or any(type(i) is not int for i in order) or sorted(order) != list(range(len(positions)))):
+            raise ValueError("conformer_scene_parent_mapping_invalid")
+        properties = "species:S:1:pos:R:3" + (":source_index:I:1" if extended else "")
+        header = (
+            f'Properties={properties} pbc="F F F" charge={charge} multiplicity={multiplicity} '
+            f'cc_scene_sha256=sha256:{scene_digest} cc_scene_index={index} '
+            f'cc_parent_sha256=sha256:{digest} cc_parent_frame_index={frame}'
+        )
+        if not extended:
+            header += ' cc_parent_indices="' + " ".join(map(str, order)) + '"'
+        if "declared_native_frame" in record:
+            native = record["declared_native_frame"]
+            ensemble, native_index = native["ensemble_sha256"], native["frame_index"]
+            if not re.fullmatch("[a-fA-F0-9]{64}", ensemble) or type(native_index) is not int or native_index < 0:
+                raise ValueError("invalid_native_frame_identity")
+            header += f" native_ensemble_sha256=sha256:{ensemble} native_frame_index={native_index}"
+        lines = [str(len(positions)), header]
+        for z, xyz, parent in zip(scene.atomnos, positions, order, strict=True):
+            # ASE's extxyz writer defaults to eight decimals, which can
+            # change the identity of ten-decimal candidate input coordinates.
+            lines.append(chemical_symbols[z] + " " + " ".join(map(str, xyz)) + (f" {parent}" if extended else ""))
+        image = ("\n".join(lines) + "\n").encode()
+        restored, _ = read_xyz_record(image, 0)
+        if (restored.numbers.tolist() != scene.atomnos or restored.positions.tolist() != positions
+                or restored.info.get("charge") != charge or restored.info.get("multiplicity") != multiplicity
+                or (extended and restored.arrays["source_index"].tolist() != order)):
+            raise ValueError("conformer_scene_xyz_round_trip_mismatch")
+        images.append(image)
+        origins.append({
+            "scene_sha256": scene_digest, "scene_index": index, "frame_index": frame, "atom_map": order,
+            "source_sha256": digest, **{k: origin[k] for k in (
+                "analysis_id", "case_id", "species", "temperature_k"
+            ) if k in origin},
+        })
+    parameters = {key: origin[key] for key in (
+        "smiles", "charge", "multiplicity", "rmsd_angstrom", "symmetry_aware"
+    ) if key in origin}
+    return b"".join(images), origins, parameters
+
+
 def reviewed_candidates(
     raw: bytes,
     digest: str,
@@ -563,9 +630,13 @@ def reviewed_candidates(
             if not isinstance(options, dict) or options.keys() - {"coordinate", "frame_indices"}:
                 raise ValueError("invalid_conformer_scene_options")
             shown = _representative_indices(options.get("frame_indices", list(unique)), unique)
-            metadata["scene"] = _preview_scene(
+            scene = _preview_scene(
                 [unique[i] for i in shown], options, parameters["smiles"], source_path, digest, revision,
             )
+            scene["source"].update(
+                rmsd_angstrom=parameters["rmsd_angstrom"], symmetry_aware=parameters.get("symmetry_aware", False),
+            )
+            metadata["scene"] = scene
             selection["frame_indices"] = shown
         for row in rows:
             row.pop("coordinates", None)

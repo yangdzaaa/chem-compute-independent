@@ -3752,6 +3752,19 @@ def test_scene_from_pinned_ensemble_keeps_discrete_population_sources(analysis, 
     stored = call(operation="scene", path=name, parameters=opts, output_path=scene_name)
     assert stored["status"] == "saved"
     assert call(operation="load", path=scene_name)["document"] == scene
+    exported = call(
+        operation="export_data", path=scene_name, format="xyz", output_path=folder + ".extxyz"
+    )
+    assert [frame["frame_index"] for frame in exported["frame_origins"]] == [1, 0]
+    assert exported["frame_origins"][0]["atom_map"] == [1, 0]
+    assert exported["frame_origins"][0]["analysis_id"] == report["analysis_id"]
+    assert exported["frame_origins"][0]["temperature_k"] == 298.15
+    template = exported["candidate_preview_template"]
+    template["parameters"]["rmsd_angstrom"] = 0.001
+    reread = call(**template, engine=engine)
+    assert [row["candidate_id"] for row in reread["candidates"]] == [
+        frame["optimized_id"] for frame in source["frame_sources"]
+    ]
     still = call(operation="render", path=scene_name, output_stem=folder, formats=["png"], dpi=90)
     assert (root / still["artifacts"][0]["path"]).read_bytes().startswith(b"\x89PNG")
     assert view(conformer_indices=[0, 0])["status"] == "blocked"
@@ -3781,3 +3794,96 @@ def test_scene_from_pinned_ensemble_keeps_discrete_population_sources(analysis, 
     stale = root / report["conformers"][0]["path"]
     stale.write_text(stale.read_text() + "\n")
     assert view(case_id="first")["blockers"] == ["ensemble_scene_source_revision_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("engine", "smiles", "charge", "mult", "wrong"),
+    [("gaussian", "[OH]", 0, 2, 4), ("orca", "[OH+]", 1, 3, 1)],
+)
+def test_selected_molecular_scene_xyz_reenters_quantum_input_review(
+    analysis, engine, smiles, charge, mult, wrong
+):
+    from chem_compute_core.project_structure_io import read_xyz_record
+
+    root, call = analysis
+    stem = "roundtrip-" + engine
+    digest = "2" * 64
+    comment = f"charge={charge} multiplicity={mult} native_ensemble_sha256=sha256:{digest} native_frame_index="
+    initial = root / (stem + "-initial.xyz")
+    initial.write_text(
+        f"2\n{comment}7\nH 0.9712345679 0 0\nO 0 0 0\n2\n{comment}8\nO 0 0 0\nH 1.02 0 0\n"
+    )
+    preview = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=initial.name,
+        parameters=dict(
+            smiles=smiles,
+            charge=charge,
+            multiplicity=mult,
+            rmsd_angstrom=0.001,
+            review_only=True,
+            atom_maps=[[1, 0], [0, 1]],
+            preview_scene=dict(frame_indices=[1, 0]),
+        ),
+    )
+    scene = preview["scene"]
+    filename = stem + ".scene.json"
+    call(operation="save", path=filename, document=scene)
+    export = dict(operation="export_data", format="xyz", path=filename)
+    saved = call(**export, output_path=stem + ".extxyz")
+    payload = (root / saved["path"]).read_bytes()
+    assert saved["sha256"] == hashlib.sha256(payload).hexdigest()
+    for i, j in enumerate([1, 0]):
+        atoms, record = read_xyz_record(payload, i)
+        assert atoms.positions.tolist() == scene["frames"][i]
+        assert record["charge"]["value"] == charge and record["spin_multiplicity"]["value"] == mult
+        assert record["declared_native_frame"] == dict(ensemble_sha256=digest, frame_index=j + 7)
+        assert [a["parent_source_index"] for a in record["atom_properties"]] == scene["source"][
+            "frame_sources"
+        ][i]["atom_map"]
+    one = call(**export, output_path=stem + "-selected.xyz", parameters=dict(frame_index=1))
+    single = (root / one["path"]).read_bytes()
+    assert all(len(line.split()) == 4 for line in single.splitlines()[2:])
+    assert read_xyz_record(single, 0)[0].positions.tolist() == scene["frames"][1]
+    assert one["frame_origins"] == [saved["frame_origins"][1]]
+    assert one["frame_origins"][0]["scene_index"] == 1
+    assert one["frame_origins"][0]["frame_index"] == 0
+    assert one["frame_origins"][0]["atom_map"] == [1, 0]
+    for kind in ("xyz", "extxyz"):
+        collision = root / (stem + "-collision." + kind)
+        collision.write_text("existing")
+        assert call(**export, output_path=collision.name)["status"] == "blocked"
+        assert collision.read_text() == "existing"
+    legacy = call(
+        operation="export_data",
+        document={"atomnos": [1, 1], "frames": [[[0, 0, 0], [0.7, 0, 0]]]},
+        format="xyz",
+        output_path=stem + "-legacy.xyz",
+    )
+    assert "candidate_preview_template" not in legacy
+    assert read_xyz_record((root / legacy["path"]).read_bytes(), 0)[0].numbers.tolist() == [1, 1]
+
+    target = "orca" if engine == "gaussian" else "gaussian"
+    request = dict(saved["candidate_preview_template"], engine=target, output_stem=stem + "-new")
+    reviewed = call(**request)
+    assert [item["candidate_id"] for item in reviewed["candidates"]] == [
+        item["candidate_id"] for item in reversed(preview["candidates"])
+    ]
+    params = request["parameters"]
+    assert params["multiplicity"] == mult and params["charge"] == charge
+    assert "atom_maps" not in params
+    conflict = call(**dict(request, parameters=dict(params, multiplicity=wrong)))
+    assert conflict["blockers"] == ["candidate_electronic_state_mismatch"]
+    params.update(selection=reviewed["selection"], review_only=False)
+    if target == "orca":
+        params.update(nprocs=1, maxcore_mb=512, keywords="HF def2-SVP Opt")
+    else:
+        params.update(nprocshared=1, memory="512MB", route="# HF/def2-SVP Opt")
+    generated = call(**request)
+    assert generated["status"] == "complete", generated
+    for item in generated["candidates"]:
+        text = (root / item["artifact"]["path"]).read_text()
+        assert item["candidate_id"] in text and f"{charge} {mult}\n" in text
+    (root / saved["path"]).write_bytes(payload + b"\n")
+    assert call(**request)["blockers"] == ["candidate_source_revision_mismatch"]

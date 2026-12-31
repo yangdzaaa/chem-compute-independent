@@ -682,7 +682,7 @@ class ProjectAnalysisService:
                 pass
         return result, False
 
-    def _binary(self, path, raw):
+    def _binary(self, path: str, raw: bytes) -> dict[str, Any]:
         return save_binary(self.files, path, raw)
 
     def _convert_wavefunction(self, request):
@@ -946,7 +946,7 @@ class ProjectAnalysisService:
             from ase.io import write
 
             data = document.get("data", document)
-            stream = io.StringIO()
+            xyz_stream = io.StringIO()
             frames = data.get("atomcoords", data.get("frames"))
             parameters = request.get("parameters") or {}
             if "frame_index" in parameters:
@@ -954,9 +954,24 @@ class ProjectAnalysisService:
                 if type(index) is not int or not frames or not 0 <= index < len(frames):
                     raise ValueError("xyz_frame_index_out_of_range")
                 frames = [frames[index]]
+            origin = document.get("source")
+            if (document.get("schema_version") == "chem.compute.molecular-scene.v1"
+                    and isinstance(origin, dict) and "review_sha256" in origin and "frame_sources" in origin):
+                from chem_compute_core.molecular_candidates import conformer_scene_xyz
+
+                indices = [parameters["frame_index"]] if "frame_index" in parameters else list(range(len(frames)))
+                target = request["output_path"]
+                content, origins, settings = conformer_scene_xyz(
+                    document, indices, extended=Path(target).suffix.lower() == ".extxyz",
+                )
+                receipt = self._binary(target, content)
+                return {**receipt, "frame_origins": origins, "candidate_preview_template": {
+                    "operation": "conformer_inputs", "source_path": target,
+                    "parameters": {**settings, "review_only": True, "expected_sha256": receipt["sha256"]},
+                }}
             frames = [frame["coordinates"] if isinstance(frame, dict) else frame for frame in frames]
-            write(stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
-            return self._binary(request["output_path"], stream.getvalue().encode())
+            write(xyz_stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
+            return self._binary(request["output_path"], xyz_stream.getvalue().encode())
         if format == "cube":
             import numpy as np
             from ase import Atoms
@@ -1011,7 +1026,7 @@ class ProjectAnalysisService:
                     chunk = text[index:index + 30000]
                     sheet.append([key, "'" + chunk if chunk.startswith(("=", "+", "-", "@")) else chunk,
                         str(molecular.UNITS.get(key, "Not provided")), document.get("analysis_id")])
-            stream = io.BytesIO()
-            book.save(stream)
-            return self._binary(request["output_path"], stream.getvalue())
+            workbook_stream = io.BytesIO()
+            book.save(workbook_stream)
+            return self._binary(request["output_path"], workbook_stream.getvalue())
         raise ValueError("unsupported_scientific_data_export")
