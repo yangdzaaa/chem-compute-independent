@@ -206,3 +206,52 @@ def test_geometry_review_removes_affine_motion_and_periodic_images() -> None:
     assert checked["max_nonaffine_displacement_angstrom"] < 1e-10
     assert "large_cell_strain" in checked["reasons"]
     assert "large_nonaffine_displacement" not in checked["reasons"]
+
+
+def test_same_frame_force_review_never_needs_a_later_vasp_energy(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    root, _, _, route = workflow
+    work = root / "oxide-force"
+    work.mkdir()
+    (work / "POSCAR").write_text(
+        "oxide\n1\n6 0 0\n0 6 0\n0 0 10\nMg O\n1 1\nSelective dynamics\nCartesian\n"
+        "0 0 0 F F F\n0 0 2 F F T\n"
+    )
+    records = [
+        "VRHFIN =Mg: s\n VRHFIN =O: p\n ions per type = 1 1\n"
+        "direct lattice vectors     reciprocal lattice vectors\n"
+        "6 0 0 .166 0 0\n0 6 0 0 .166 0\n0 0 10 0 0 .1\n"
+    ]
+    for step, z, force in [(1, 2., -.4), (2, 1.96, .02)]:
+        records.append(
+            f"Iteration {step}( 1)\n free energy TOTEN = -{step}.2 eV\n"
+            " aborting loop because EDIFF is reached\n POSITION    TOTAL-FORCE\n ----\n"
+            f" 0 0 0 4 0 0\n 0 0 {z} 0 0 {force}\n ----\n free energy TOTEN = -{step}.2 eV\n"
+            " LOOP+: cpu time 1.0: real time 2.0\n"
+        )
+    (work / "OUTCAR").write_text("".join(records))
+    health = route(dict(server="vasp", tool="vasp_diagnose_convergence",
+                        arguments=dict(workdir=str(work), include_force_reference=True)))["trajectory_health"]
+    first = health["first_force_reference"]
+    assert "energy_ev" not in first and first["forces_ev_per_angstrom"][1][2] == -.4
+    example = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="active_projection")
+    row = example["arguments"]["aligned_frames"][0]
+    state = dict(charge=0, magnetic_state="nonmagnetic")
+    row.update(
+        mask_basis="direct", atom_map=[1, 0], dft=dict(first, **state, converged=True, settings_hash="fixture"),
+        ml=dict(
+            **state, weight_ref="synthetic", force_basis="raw", active_mask=[[0, 0, 1], [0, 0, 0]],
+            geometry=dict(first["geometry"], species=["O", "Mg"], positions_angstrom=[[0, 0, 2], [0, 0, 0]]),
+            forces_ev_per_angstrom=[[0, 0, -.25], [3, 0, 0]], energy_ev=-2.1,
+        ),
+    )
+    result = route(example)
+    checked, = result["aligned"]["frames"]
+    assert checked["status"] == "force_only" and checked["reason"] == "missing_finite_energy", checked
+    assert not result["comparisons"] and result["aligned"]["excluded_groups"] == [row["comparison_group"]]
+    all_atoms = checked["groups"]["all"]
+    assert all_atoms["max_vector_error"] == 1
+    assert all_atoms["active"]["max_vector_error"] == pytest.approx(.15)
+    assert all_atoms["active"]["dft_net_normal"] == -.4
+    row["ml"]["geometry"]["positions_angstrom"][0][2] = 1.96
+    mismatched, = route(example)["aligned"]["frames"]
+    assert mismatched["reason"] == "geometry_mismatch" and "groups" not in mismatched

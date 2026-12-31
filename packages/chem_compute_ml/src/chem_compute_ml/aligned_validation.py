@@ -683,11 +683,15 @@ def align(rows, *, allow_pending_references=False):
             if (name, key, model) in seen:
                 raise ValueError("duplicate_mapped_frame")
             seen.add((name, key, model))
-            if any(
-                type(f.get("energy_ev")) not in (int, float) or not isfinite(f["energy_ev"])
-                for f in (ml, dft)
-            ):
+            energies = (ml.get("energy_ev"), dft.get("energy_ev"))
+            if any(e is not None and (type(e) not in (int, float) or not isfinite(e)) for e in energies):
                 raise ValueError("missing_finite_energy")
+            if None in energies:
+                # A first-step force reference need not include energy. Never
+                # substitute the last ionic energy or rank a partial group.
+                report.update(metrics, status="force_only", reason="missing_finite_energy")
+                failed.add(name)
+                continue
             mask = dft["active_mask"]
             constraints = (
                 {"active_mask": mask, "mask_basis": row["mask_basis"]}
