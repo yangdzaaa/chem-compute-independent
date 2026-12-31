@@ -654,6 +654,64 @@ def _check_late_study(ml: Invoke, train: JsonDict, query: JsonDict, plan: JsonDi
     assert committed[0] == committed[1]
 
 
+def _saved_first_choice(
+    project: Path, route: Invoke, dos: JsonDict, body: JsonDict, plan: JsonDict,
+) -> JsonDict:
+    # The actual electronic result retains POSCAR hashes, not its path map.
+    source = dict(server="electronic-post", tool="sumo_band_dos_render", arguments=dos)
+    result = route(source)
+    saved = project / "candidate-result.json"
+    saved.write_text(json.dumps(result))
+    path = project / "candidate-request.json"
+    path.write_text(json.dumps(source))
+    request_bytes = path.read_bytes()
+    light = deepcopy(body)
+    inputs = light["arguments"]["request"]
+    inputs["feature_matrix"] = dict(
+        receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+    )
+    del inputs["dataset"]
+    options = light["arguments"]["selection_structures"]
+    options["samples"] = dict(request_path=str(path))
+    assert len(json.dumps(light)) < len(json.dumps(body))
+    response = route(light)["receipt"]
+    assert response["acquisition"] == plan
+    selected = plan["selected"]
+    first = selected[0]["sample_id"]
+    handoff = response["selection_structures"]
+    assert not handoff["blocked"] and handoff["source_xml_reread"]
+    item: JsonDict = handoff["items"][first]
+    origin = item["descriptor_origin"]
+    assert not origin["request_digest_checked"]
+    assert origin["xml_sha256"] == selected[0]["source_sha256"]
+    assert item["structure_sha256"] == selected[0]["structure_sha256"]
+    options["samples"] = origin["samples"]
+    assert options["samples"]["expected_file_sha256"] == hashlib.sha256(request_bytes).hexdigest()
+    checked = route(light)["receipt"]["selection_structures"]["items"][first]
+    assert checked["descriptor_origin"]["request_digest_checked"]
+    assert checked["preview_call"] == item["preview_call"]
+
+    xml = Path(dos["workdir"]) / origin["xml_path"]
+    before = xml.read_bytes()
+    try:
+        xml.write_bytes(before + b"\n")
+        blocked = route(light)["receipt"]["selection_structures"]
+        assert blocked["blocked"] == {first: "descriptor_xml_digest_mismatch"}
+        assert set(blocked["items"]) == {r["sample_id"] for r in selected[1:]}
+    finally:
+        xml.write_bytes(before)
+    path.write_bytes(request_bytes + b"\n")
+    assert "saved_dos_request_digest_mismatch" in route(light)["message"]
+    moved = path.rename(project / "moved-request.json")
+    assert "check request_path" in route(light)["message"]
+    moved.write_bytes(request_bytes)
+    options["samples"]["request_path"] = str(moved)
+    assert route(light)["receipt"]["selection_structures"]["items"][first]["preview_call"] == item["preview_call"]
+    options.pop("expected_plan_sha256")
+    assert "requires_expected_plan_sha256" in route(light)["message"]
+    return item
+
+
 def _check_previews(
     route: Invoke, project: Path, dos: JsonDict, query: JsonDict, plan: JsonDict, train: JsonDict, joint_query: JsonDict,
 ) -> None:
@@ -675,6 +733,10 @@ def _check_previews(
     selected = [r["sample_id"] for r in plan["selected"]]
     assert set(batch["items"]) == set(selected)
     item = batch["items"][selected[0]]
+    if "selection_sheet" in receipt:
+        saved_item = _saved_first_choice(project, route, dos, body, plan)
+        assert all(saved_item[k] == item[k] for k in ("selection", "canonical_call", "preview_call"))
+        item = saved_item
     assert item["selection"] == plan["selected"][0] and item["metadata"]["atoms"] == [2]
     assert item["selective_dynamics"] and not item["descriptor_task_verified"]
     assert item["site_atoms"] == {}  # Unused sample maps are not verified site selections.

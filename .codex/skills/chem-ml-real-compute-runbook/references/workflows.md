@@ -95,6 +95,13 @@
 }
 ```
 
+无需重贴样本列表时，`samples` 可改用 `{"request_path":"<项目内原始 DOS 请求绝对路径>.json"}`。
+这是原 `sumo_band_dos_render` 参数（含 workdir 和 dos_batch），**不是**电子结果。保留原
+`workdir` 和上轮 `acquisition.plan_sha256`（联选为 `plan.plan_sha256`）填入 `expected_plan_sha256`。
+只核对入选项的 XML 和结构。用 `selected[0].sample_id` 查 `items`，不要按文件顺序选第一行。
+首次读取不证明请求未经修改；下次直接用 `items[id].descriptor_origin.samples` 替换 `samples`
+以核对原文件摘要。若只移动了 JSON，更新 request_path 并保留摘要，附件则应恢复至原目录。
+
 多目录时，保留第一组 `workdir` 和 `samples`，在 `selection_structures` 内加
 `"additional_sources":[{"workdir":"<另一原目录>","samples":[...]}]`。
 每组照抄原始样本和相对路径，用唯一 ID 连接，不按批次或列表位置猜测。
@@ -102,7 +109,7 @@
 还会对入选项的原始 XML 或 XML.GZ 文件按字节核对 SHA-256（单文件最多
 128,000,000 字节），避免同名同内容 POSCAR 错连到另一批的电子态。
 核对 `items[id].descriptor_origin` 中的目录、原路径和摘要；未核实的条目见
-`blocked`，不能替换为同名文件。单目录单矩阵仍不重复读取 XML。
+`blocked`，不能替换为同名文件。单目录单矩阵且内联样本时仍不重复读取 XML。
 
 检查 `receipt.selection_structures`：`blocked` 逐样本说明无法交接的项，不会换选其他候选。保留 `handoff_sha256`，核对 `plan_sha256`、`items` 中的入选依据、费用、原任务和原子标签。按以下顺序把每个样本的调用对象交给 `chem_compute_call_tool`：
 

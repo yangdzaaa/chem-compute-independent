@@ -1,10 +1,12 @@
 """Bind a fresh ML selection to read-only canonical and VASP preview inputs."""
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
 
 from chem_compute_core.engine_worker import worker_local_directory
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -12,14 +14,21 @@ from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_
 from servers.ml_data import _check_dataset_paths, sha256_file
 
 
+class DosRequestRef(BaseModel):
+    """Project-local original DOS arguments. The retained selection plan is required."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_min_length=1)
+    request_path: str
+    expected_file_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+
 class SelectionSource(BaseModel):
     """Preserve one original DOS directory with its unmodified sample evidence."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, str_min_length=1)
     workdir: str
-    samples: list[JsonDict] = Field(
-        min_length=1,
-        description="Copy dos_batch.samples, including id, task_id, source_sha256, path and evidence.structure.path.",
+    samples: Annotated[list[JsonDict], Field(min_length=1)] | DosRequestRef = Field(
+        description="Original dos_batch.samples or project JSON input to sumo_band_dos_render in this workdir.",
     )
 
 
@@ -47,6 +56,38 @@ def _workdir(project: Path, value: str) -> Path:
     if not root.is_relative_to(project) or ".." in root.parts:
         raise _SelectionIssue("invalid_descriptor_workdir")
     return worker_local_directory(root, project_root=project)
+
+
+def _saved_samples(
+    project: Path, workdir: str, ref: DosRequestRef, remaining: int,
+) -> tuple[list[JsonDict], JsonDict, int]:
+    """A locator only: the plan, selected XML and structures remain independently checked."""
+    path = Path(ref.request_path)
+    if path.suffix.lower() != ".json":
+        raise ValueError("saved_dos_request_requires_json")
+    try:
+        _check_dataset_paths(project, {ref.request_path})
+        with path.open("rb") as stream:
+            content = stream.read(remaining + 1)
+    except (OSError, AuthorizationTicketRootPolicyError) as exc:
+        raise ValueError("saved_dos_request_unavailable: check request_path or restore original project file") from exc
+    if len(content) > remaining:
+        raise ValueError("saved_dos_requests_exceed_32_mib")
+    observed = sha256(content).hexdigest()
+    if ref.expected_file_sha256 and observed != ref.expected_file_sha256:
+        raise ValueError("saved_dos_request_digest_mismatch: restore original DOS request")
+    try:
+        raw = parse_json_record(content.decode("utf-8"))
+        if raw.get("server") == "electronic-post" and raw.get("tool") == "sumo_band_dos_render":
+            raw = raw["arguments"]
+        samples = raw["dos_batch"]["samples"]
+        if not isinstance(samples, list) or not samples or not all(isinstance(s, dict) for s in samples):
+            raise ValueError("missing_dos_samples")
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise ValueError("saved_dos_request_requires_original_arguments_not_result") from exc
+    if raw.get("workdir") != workdir:
+        raise ValueError("saved_dos_workdir_mismatch: use the original DOS workdir")
+    return samples, dict(request_path=ref.request_path, expected_file_sha256=observed), len(content)
 
 
 def _xml_digest(project: Path, root: Path, source: JsonDict) -> str:
@@ -166,13 +207,29 @@ def selected_structures(
         for matrix, data in zip(matrices, datasets, strict=True) if data
         for src in matrix["provenance"]
     }
-    verify_xml = len(matrices) > 1 or bool(options.additional_sources)
+    batches = [options, *options.additional_sources]
+    saved = any(isinstance(b.samples, DosRequestRef) for b in batches)
+    if saved and not options.expected_plan_sha256:
+        raise ValueError("saved_dos_request_requires_expected_plan_sha256")
+    verify_xml = saved or len(matrices) > 1 or bool(options.additional_sources)
     roots = {} if verify_xml else {options.workdir: _workdir(project, options.workdir)}
     by_id: dict[str, list[tuple[str, JsonDict]]] = {}
-    for batch in [options, *options.additional_sources]:
-        for sample in batch.samples:
-            if isinstance(sample.get("id"), str):
+    pins = {}
+    remaining = 32 * 1024 * 1024
+    selected_ids = {choice["sample_id"] for choice in plan["selected"]}
+    for batch in batches:
+        origin = None
+        if isinstance(batch.samples, DosRequestRef):
+            samples, pin, used = _saved_samples(project, batch.workdir, batch.samples, remaining)
+            remaining -= used
+            origin = dict(samples=pin, request_digest_checked=batch.samples.expected_file_sha256 is not None)
+        else:
+            samples = batch.samples
+        for sample in samples:
+            if isinstance(sample.get("id"), str) and sample["id"] in selected_ids:
                 by_id.setdefault(sample["id"], []).append((batch.workdir, sample))
+                if origin:
+                    pins[sample["id"]] = origin
     items, blocked = {}, {}
     reread = False
     for choice in plan["selected"]:
@@ -196,6 +253,8 @@ def selected_structures(
                     workdir=directory, xml_path=source["path"], xml_sha256=observed,
                     structure_path=sample["evidence"]["structure"]["path"],
                 )
+                if key in pins:
+                    item["descriptor_origin"].update(pins[key])
             items[key] = item
         except _SelectionIssue as exc:
             blocked[key] = str(exc)
