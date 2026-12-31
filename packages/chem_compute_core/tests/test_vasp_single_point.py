@@ -4,6 +4,7 @@ import hashlib
 import io
 
 import numpy as np
+import pytest
 from _mcp_router_helpers import load_chem_mcp_server
 from _mcp_test_helpers import skill_example
 from ase.io import read
@@ -82,7 +83,21 @@ def test_direct_geometry_preview_matches_independent_coordinates_and_pins_source
     assert list(source.parent.iterdir()) == [source]
 
 
-def test_prepare_with_pinned_geometry_still_requires_real_assets(tmp_path):
+@pytest.mark.parametrize("engine", ["cp2k", "qe"])
+def test_prepare_with_pinned_geometry_still_requires_real_assets(tmp_path, engine, monkeypatch):
+    from chem_compute_md import aimd_local_run
+
+    # Record the actual native input before the normal asset checks. Neither
+    # the renderer nor the file checks get replacement data.
+    decks = []
+    render = aimd_local_run.render
+
+    def record(*args, **kwargs):
+        deck, required = render(*args, **kwargs)
+        decks.append(deck)
+        return deck, required
+
+    monkeypatch.setattr(aimd_local_run, "render", record)
     # The documented H2 method references local assets that are deliberately absent.
     source = tmp_path / "POSCAR"
     source.write_text("H2\n2\n3 0 0\n0 3 0\n0 0 3\nH\n2\nCartesian\n0 0 0\n.37 0 0\n")
@@ -93,12 +108,27 @@ def test_prepare_with_pinned_geometry_still_requires_real_assets(tmp_path):
                        [.74, 0, 0])
     full = skill_example("chem-md-real-compute-runbook", TOOL, case="local-aimd-prepare", reference="cases.md")
     full["project_root"] = str(tmp_path)
+    if engine == "qe":
+        qe = skill_example("chem-md-real-compute-runbook", TOOL, case="local-qe-nvt-prepare", reference="cases.md")
+        full["protocol"].update(method=qe["protocol"]["method"], expected_version=qe["protocol"]["expected_version"],
+                                method_ref="qe-single-point-h2")
     inline = _call(full)
     full["protocol"]["geometry"] = preview["geometry_source"]["geometry"]
     pinned = _call(full)
     assert pinned["status"] == inline["status"] == "blocked"
     assert pinned["diagnostic"] == inline["diagnostic"]
-    assert "BASIS_MOLOPT" in pinned["diagnostic"]
+    assert ("BASIS_MOLOPT" if engine == "cp2k" else "H.upf") in pinned["diagnostic"]
+    assert len(decks) == 2 and decks[0] == decks[1]
+    deck = decks[1]
+    if engine == "qe":
+        atoms = read(io.StringIO(deck), format="espresso-in")
+        assert atoms.get_chemical_symbols() == ["H", "H"]
+        assert np.allclose(atoms.positions, [[0, 0, 0], [.74, 0, 0]])
+        assert np.allclose(atoms.cell.array, np.eye(3) * 6)
+        assert "K_POINTS gamma" in deck and "'scf'" in deck
+    else:
+        assert "RUN_TYPE ENERGY_FORCE" in deck and "PERIODIC XYZ" in deck
+        assert "H 0.74 0 0" in deck and "A 6 0 0" in deck
     assert pinned["geometry_source"] == preview["geometry_source"]
     full["protocol"]["geometry"]["vasp_path"] = "../POSCAR"
     assert _call(full)["blockers"] == ["vasp_geometry_invalid"]
