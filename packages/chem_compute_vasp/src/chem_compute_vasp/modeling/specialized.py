@@ -1030,7 +1030,11 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         evaluate_outcar_spectrum,
         read_outcar_spectrum,
     )
-    from chem_compute_vasp.force_metrics import check_hessian_subspace, poscar_mask_text
+    from chem_compute_vasp.force_metrics import (
+        check_hessian_subspace,
+        displacement_review,
+        poscar_mask_text,
+    )
 
     report = result["details"]
     if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
@@ -1101,7 +1105,6 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         active = sum(sum(row) for row in mask)
         incar_path = path.with_name("INCAR")
         settings = calculation_analysis.incar_values(incar_path.read_text()) if incar_path.is_file() else {}
-        check_hessian_subspace(mask, frequency.cell, settings.get("IBRION"))
         if spec.get("require_active_mode_count") and binding["expected_mode_count"] != active:
             raise ValueError("frequency_expected_modes_do_not_match_active_dof:" + role)
         geometry_sha256 = hashlib.sha256(frequency_bytes).hexdigest()
@@ -1112,11 +1115,33 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         )
         if observed.read_bytes() != frequency_bytes or (directory / "POSCAR").read_bytes() != measured:
             raise ValueError("frequency_geometry_changed_during_read:" + role)
+        # Recheck the current INCAR against the run even on a spectrum cache hit.
+        requested = settings.get("IBRION")
+        executed = spectrum.get("executed_ibrion")
+        if spectrum.get("executed_nions") not in (None, len(frequency)):
+            raise ValueError("frequency_executed_atom_count_mismatch:" + role)
+        if executed is not None and requested is not None and str(executed) != requested:
+            raise ValueError("frequency_executed_ibrion_mismatch:" + role)
+        ibrion = str(executed) if executed is not None else requested
+        if ibrion in {"5", "6"}:
+            review = displacement_review(
+                frequency_bytes.decode("utf-8"), ibrion, observed_modes=len(spectrum["modes"]),
+            )
+            if review["blockers"]:
+                raise ValueError(review["blockers"][0] + ":" + role)
+        else:
+            check_hessian_subspace(mask, frequency.cell, ibrion)
         replay[role] = {"reused": reused, "outcar_bytes_read": 0 if reused else stat.st_size}
         states[role] = evaluate_outcar_spectrum(
             spectrum, temperature=temperature, expected_mode_count=binding["expected_mode_count"],
             temperatures=spec.get("temperatures_k"), minimum_frequency_cm1=spec.get("minimum_frequency_cm1"),
         )
+        states[role]["parent_point"] = {
+            "key": point["key"], "structure_sha256": point["structure_sha256"],
+            "poscar_sha256": point["artifact_sha256"]["POSCAR"],
+        }
+        states[role]["executed_ibrion"] = executed
+        states[role]["executed_nions"] = spectrum.get("executed_nions")
         states[role]["frequency_poscar_sha256"] = geometry_sha256
         states[role]["active_dof"] = active
         corrections[role] = states[role]["frequency_correction_ev"]

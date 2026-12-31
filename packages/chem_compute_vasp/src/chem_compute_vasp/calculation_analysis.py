@@ -313,7 +313,8 @@ def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = N
         raise ValueError(summary["frequency_mode_blockers"][0])
     if conflicts := frequency_frame_conflicts(summary, poscar):
         raise ValueError(conflicts[0])
-    return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"]}
+    return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"],
+            "executed_ibrion": summary["ionic_settings"].get("IBRION"), "executed_nions": summary["nions"]}
 
 
 def outcar_harmonic_thermochemistry(outcar: Path, **settings: Any) -> dict[str, Any]:

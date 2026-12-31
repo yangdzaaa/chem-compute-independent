@@ -144,7 +144,7 @@ def test_clean_reference_closure(tmp_path, count):
                       tolerance_ev_per_angstrom2=.001)
     args = dict(workdir=str(tmp_path), task_family="convergence", analysis_parameters=params,
                 modeling_request=dict(axis="encut", values=[400, 500, 600], source_structure=source))
-    process = start_mcp_server("vasp")
+    process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache")})
     try:
         initialize_mcp(process)
         def call(mode):
@@ -194,6 +194,8 @@ def test_clean_reference_closure(tmp_path, count):
             )
         corrected = call("acceptance")
         assert corrected["status"] == "ok", corrected
+        if count == 1:
+            _check_selected_thermal_source(tmp_path, args, call)
         thermal = corrected["free_energy"]
         reference = next(point for point in plan["points"] if point["value"] == 400 and point["role"] == "reference")
         vib_poscar = tmp_path / reference["key"] / "vib" / "POSCAR"
@@ -266,3 +268,44 @@ def test_clean_reference_closure(tmp_path, count):
     finally:
         process.kill()
         process.wait()
+
+
+def _check_selected_thermal_source(root, args, call):
+    # Cu1 fixed; Cu2 and H mobile. The other roles have their own reviewed counts.
+    vib = root / "point-000/vib"
+    log = vib / "OUTCAR"
+    old = log.read_text()
+    args["reuse_observations"] = True
+    for header, reason in (
+        ("IBRION = 6 ionic relax", "selective_displacements_require_ibrion5:scan"),
+        ("IBRION = 5 ionic relax", "frequency_expected_modes_do_not_match_active_dof:scan"),
+        ("NIONS = 6", "frequency_executed_atom_count_mismatch:scan"),
+    ):
+        log.write_text(header + "\n" + old)
+        failed = call("acceptance")
+        assert "free_energy" not in failed
+        assert "free_energy:" + reason in failed["blockers"]
+
+    binding = args["free_energy"]["states"]["scan"]
+    binding["expected_mode_count"] = 6
+    modes = "".join(f"{i} f = {3*i} THz {100*i} cm-1 {12.398*i} meV\n" for i in range(1, 7))
+    valid = ("IBRION = 5 ionic relax\nNIONS = 3\n"
+             "position of ions in fractional coordinates (direct lattice)\n0 0 0\n.5 .5 .2\n.1 .1 .3\n\n"
+             + old.split("1 f =")[0] + modes + "General timing and accounting informations\n")
+    log.write_text(valid)
+    good = call("acceptance")
+    assert good["status"] == "ok", good["blockers"]
+    scan = good["free_energy"]["states"]["scan"]
+    assert scan["executed_ibrion"] == 5 and scan["executed_nions"] == 3
+    assert scan["parent_point"]["key"] == "point-000"
+    assert scan["parent_point"]["structure_sha256"] == binding["structure_sha256"]
+    assert scan["active_dof"] == 6 and scan["includes_zero_point_energy"]
+    assert call("acceptance")["free_energy"]["frequency_replay"]["scan"]["reused"]
+    (vib / "INCAR").write_text("IBRION=6\n")
+    assert "free_energy:frequency_executed_ibrion_mismatch:scan" in call("acceptance")["blockers"]
+    (vib / "INCAR").unlink()
+    log.write_text(valid.replace("0 0 0\n.5 .5 .2", ".5 .5 .2\n0 0 0"))
+    assert "free_energy:frequency_parent_executed_positions_mismatch" in call("acceptance")["blockers"]
+    log.write_text(old)
+    binding["expected_mode_count"] = 1
+    del args["reuse_observations"]
