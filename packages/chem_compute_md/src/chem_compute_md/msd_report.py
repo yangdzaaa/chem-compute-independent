@@ -14,6 +14,20 @@ from .msd_comparison import Record
 
 def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
     files = []
+    occupancy: dict[str, list[Record]] = {
+        "retained_origin_fraction": [],
+        "endpoint_occupied_fraction": [],
+    }
+    counts = (
+        (
+            "initially_occupied_origins",
+            "surviving_origins",
+            "reentered_origins",
+            "endpoint_occupied_fraction",
+        )
+        if conditions and "marker" in conditions[0]["msd_comparison"]
+        else ()
+    )
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow(
@@ -46,6 +60,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "log_log_unavailable",
             "log_log_point",
             "shared_lag",
+            *counts,
         ]
     )
     for i, condition in enumerate(conditions):
@@ -108,6 +123,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         if review.get("log_log_exponent") is not None
                         else None,
                         t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
+                        *(curve[key][k] if key in curve else None for key in counts),
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.
@@ -152,6 +168,26 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                     ),
                 )
             )
+            for key, group in occupancy.items():
+                if key not in curve or all(v is None for v in curve[key]):
+                    continue
+                points = [
+                    dict(x=t, y=v, point_id=f"condition-{i}-run-{j}-lag-{k}")
+                    for k, (t, v) in enumerate(zip(curve["lag_ps"], curve[key], strict=True))
+                    if v is not None
+                ]
+                group.append(
+                    dict(
+                        dataset_id=f"condition-{i}-run-{j}",
+                        label=condition["label"]
+                        + (f" (seed {curve['seed']})" if curve.get("seed") is not None else ""),
+                        x_unit="ps",
+                        y_unit="1",
+                        points=points,
+                        source=datasets[-1]["source"],
+                        style=dict(marker="circle", marker_size_pt=5, width_pt=0),
+                    )
+                )
             if len(series) == 1 and other:
                 datasets.append(
                     dict(
@@ -187,6 +223,27 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 (f"msd-{i}.png", render_plot(plot, dpi=160)),
             ]
         )
+    for key, slug, axis in (
+        ("retained_origin_fraction", "msd-retained", "Stayed at all observations"),
+        ("endpoint_occupied_fraction", "msd-endpoint", "In layer at endpoint, including returns"),
+    ):
+        if occupancy[key]:
+            region = conditions[0]["msd_comparison"]
+            lo, hi = region["layer_nm"]
+            plot = lag_plot(
+                slug,
+                f"{region['marker']} {lo:g} to {hi:g} nm, occupied origins",
+                occupancy[key],
+                None,
+                y_label=axis,
+                y_unit="1",
+            )
+            files.extend(
+                [
+                    (f"{slug}.plot.json", plot.model_dump_json().encode()),
+                    (f"{slug}.png", render_plot(plot, dpi=160)),
+                ]
+            )
     files.append(("msd.csv", stream.getvalue().encode()))
     return files
 

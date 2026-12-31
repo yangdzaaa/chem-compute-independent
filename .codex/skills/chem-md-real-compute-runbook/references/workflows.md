@@ -2362,4 +2362,6 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 }
 ```
 
-`cohort="survivors"` 要求每个已观测中间帧都在层内；`initial` 只要求起始在层内。单副本图以虚线给另一队列（已保存时）；竖线和拟合交接仅针对所选队列。查 msd.csv 的 origin_pairs、retained_origin_fraction 和 other_cohort_msd_nm2。profile-0.json 可回传 saved_profiles 切换原生分层、组别和队列，无需重新读轨迹。若旧精简结果缺失所需队列，使用原始完整 result 或重读。比较多副本时，任一副本缺观测的滞后均值留空，拟合支撑不一致则不给合并斜率。不将密度用的合并箱当成新的存留区域。连续留层只描述已保存观测，不排除帧间离开，也不校正漂移。
+`cohort="survivors"` 要求每个已观测中间帧都在层内；`initial` 只要求起始在层内。单副本图以虚线给另一队列（已保存时）；竖线和拟合交接仅针对所选队列。查 msd.csv 的 origin_pairs、retained_origin_fraction 和 other_cohort_msd_nm2。profile-0.json 可回传 saved_profiles 切换原生分层、组别和队列，无需重新读轨迹。
+
+同一份区域报告的 `msd-retained`（每次观测均在层内）和 `msd-endpoint`（终点在层内，含曾离开又返回者）分别按条件、副本给出实测滞后散点及 PNG。逐行核对 `msd.csv`：分母 `initially_occupied_origins` 只计起始在层内且确有该滞后终点的原子–时间对。前者分子为 `surviving_origins`，后者加 `reentered_origins`，不按离开次数累加；分母 0 留空。此比例不是首次返回率，重叠起点并非独立样本。旧档无返回数时不给终点曲线。若旧精简结果缺失所需队列，使用原始完整 result 或重读。比较多副本时，任一副本缺观测的滞后均值留空，拟合支撑不一致则不给合并斜率。不将密度用的合并箱当成新的存留区域。连续留层只描述已保存观测，不排除帧间离开，也不校正漂移。

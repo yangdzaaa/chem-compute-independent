@@ -23,6 +23,7 @@ def region_archive(transport: Record, edges: list[float]) -> Record:
                 field: row[field]
                 for field in (
                     "surviving_origins",
+                    "reentered_origins",
                     "initially_occupied_origins",
                     "retained_origin_fraction",
                     "lateral_msd_nm2",
@@ -37,6 +38,36 @@ def region_archive(transport: Record, edges: list[float]) -> Record:
             for row in transport[marker]
         ]
     return reduced
+
+
+def _occupancy(layer: Record, lags: int) -> Record:
+    """Count pairs, not distinct particles or first return events."""
+    total = layer.get("initially_occupied_origins")
+    kept = layer["surviving_origins"]
+    back = layer.get("reentered_origins")
+    if total is None:
+        return {}  # legacy compact survivor curves did not retain the denominator
+    if len(total) != lags or len(kept) != lags or (back is not None and len(back) != lags):
+        raise ValueError("layer origin counts need one entry per lag")
+    continuous = []
+    endpoints = []
+    for i, (n, k) in enumerate(zip(total, kept, strict=True)):
+        r = back[i] if back is not None else 0
+        if any(type(v) is not int or v < 0 for v in (n, k, r)) or k + r > n or (i == 0 and k != n):
+            raise ValueError("inconsistent layer survival and reentry counts")
+        continuous.append(k / n if n else None)
+        if back is not None:
+            endpoints.append((k + r) / n if n else None)
+    if layer.get("retained_origin_fraction", continuous) != continuous:
+        raise ValueError("retained fraction disagrees with observed layer origins")
+    result = dict(
+        initially_occupied_origins=total,
+        surviving_origins=kept,
+        retained_origin_fraction=continuous,
+    )
+    if back is not None:
+        result.update(reentered_origins=back, endpoint_occupied_fraction=endpoints)
+    return result
 
 
 def region_curve(run: Record, marker: str, layer_nm: list[float], cohort: str) -> Record:
@@ -118,7 +149,7 @@ def region_curve(run: Record, marker: str, layer_nm: list[float], cohort: str) -
         fit=fit,
         requested_fit_ps=[low, high],
         origin_pairs=pairs,
-        retained_origin_fraction=layer.get("retained_origin_fraction"),
+        **_occupancy(layer, len(time)),
         other_cohort_msd_nm2=layer.get(
             "lateral_msd_nm2" if initial else "initial_cohort_lateral_msd_nm2"
         ),

@@ -142,7 +142,11 @@ def compare_msd(
         members = [region_curve(run, marker, layer_nm, cohort) for run in runs]
         region = dict(marker=marker, layer_nm=layer_nm, cohort=cohort)
         scope = "Observed lag endpoints only. Survivors stay in the layer at saved observations; "
-        scope += "the initial cohort may leave. Neither tests unobserved exits or removes drift."
+        scope += (
+            "the initial cohort may leave. Endpoint occupancy includes survivors and returns "
+            "after observed absence, relative to occupied origins with measured endpoints. "
+            "Not a first return rate. Neither tests unobserved exits or removes drift."
+        )
         weighting = "equal replica means; within each run, observed origin pairs per lag"
     elif basis and component and not (marker or layer_nm or cohort):
         members = [_curve(run, basis, component) for run in runs]

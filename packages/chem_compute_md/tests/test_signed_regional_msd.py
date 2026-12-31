@@ -155,6 +155,21 @@ def test_sparse_msd_report_and_archived_cohort(tmp_path):
                 rows = list(csv.DictReader(stream))
             assert rows[1]["msd_nm2"] == "" and rows[1]["origin_pairs"] == "0"
             assert float(rows[1]["other_cohort_msd_nm2"]) == pytest.approx(0.0625**2)
+            occupied = coords[:, 1, 2] < 0.5
+            for lag, row in enumerate(rows):
+                pairs = [
+                    (i, j)
+                    for i, x in enumerate(ticks)
+                    for j, y in enumerate(ticks)
+                    if y - x == lag and occupied[i]
+                ]
+                stay = sum(all(occupied[i : j + 1]) for i, j in pairs)
+                end = sum(occupied[j] for _, j in pairs)
+                assert int(row["initially_occupied_origins"]) == len(pairs)
+                assert int(row["surviving_origins"]) == stay
+                assert int(row["reentered_origins"]) == end - stay
+                assert float(row["endpoint_occupied_fraction"]) == pytest.approx(end / len(pairs))
+            assert rows[4]["reentered_origins"] == "1"
             top.unlink()
             path.unlink()
             archive = review / layer["profile_file"]
@@ -169,7 +184,18 @@ def test_sparse_msd_report_and_archived_cohort(tmp_path):
                 ],
             )
             selection = args["msd_comparison"] | dict(cohort="initial")
-            reply = await call(request | dict(msd_comparison=selection))
+            reply = await call(
+                request
+                | dict(
+                    msd_comparison=selection, execute=True, profile_report=dict(destination="again")
+                )
+            )
+            for slug, last in [("msd-retained", 1 / 3), ("msd-endpoint", 2 / 3)]:
+                plot = json.loads((tmp_path / "again" / f"{slug}.plot.json").read_text())
+                series = plot["datasets"][0]
+                assert series["points"][-1]["y"] == pytest.approx(last)
+                assert series["points"][-1]["x"] == 4 and series["style"]["width_pt"] == 0
+                assert (tmp_path / "again" / f"{slug}.png").read_bytes().startswith(b"\x89PNG")
             initial = reply["profile_report"]["conditions"][0]["msd_comparison"]
             assert initial["fit_lag_ps"] == [0, 1, 2, 3, 4]
             assert initial["msd_nm2"] == pytest.approx((0.0625 * np.arange(5)) ** 2)
@@ -213,3 +239,16 @@ def test_survivor_means_use_joint_not_changing_lag_support():
     assert compared["sem_nm2"] == [0, None, 0, None, 0]
     assert compared["fit_status"] == "different_lag_support"
     assert "fit_handoff" not in compared
+
+
+def test_regional_occupancy_zero_support_and_legacy():
+    from chem_compute_md.msd_region_profile import _occupancy
+
+    layer = dict(initially_occupied_origins=[8, 0, 4], surviving_origins=[8, 0, 0])
+    legacy = _occupancy(layer, 3)
+    assert legacy["retained_origin_fraction"] == [1, None, 0]
+    assert "endpoint_occupied_fraction" not in legacy
+    measured = _occupancy(layer | dict(reentered_origins=[0, 0, 2]), 3)
+    assert measured["endpoint_occupied_fraction"] == [1, None, 0.5]
+    with pytest.raises(ValueError, match="reentry"):
+        _occupancy(layer | dict(reentered_origins=[0, 1, 2]), 3)
