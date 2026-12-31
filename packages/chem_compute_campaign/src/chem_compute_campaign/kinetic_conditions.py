@@ -220,6 +220,11 @@ def potential_response(data):
     ]
     return request, dict(
         cfg.model_dump(),
+        unshifted=dict(
+            sample_times_s=request.get("sample_times_s", []),
+            species_g_ev={name: species[name]["g_ev"] for name in species if name in surface},
+            forward_barriers_ev={step["ts"]: step["forward_barrier_ev"] for step in steps},
+        ),
         interpolation_bracket_v=[point.potential_v for point in bracket],
         constant_potential_verified=False,
     )
@@ -288,7 +293,14 @@ def condition(data):
     if corrections.keys() != cfg.transfer_coefficients.keys():
         raise ValueError("unexpected_transfer_coefficient")
     return dict(request, species=species, steps=steps), dict(
-        cfg.model_dump(), shifts=corrections, constant_potential_verified=False
+        cfg.model_dump(), shifts=corrections, constant_potential_verified=False,
+        unshifted=dict(
+            sample_times_s=request.get("sample_times_s", []),
+            species_g_ev={name: request["species"][name]["g_ev"] for name in (cfg.electron, cfg.proton)},
+            forward_barriers_ev={
+                step["ts"]: step["forward_barrier_ev"] for step in request["steps"] if step["ts"] in corrections
+            },
+        ),
     )
 
 

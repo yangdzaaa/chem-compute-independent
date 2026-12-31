@@ -2,6 +2,7 @@
 
 import math
 from collections import Counter
+from typing import Any
 
 import numpy as np
 
@@ -12,6 +13,31 @@ from .open_kinetics import net_product_selectivity, resolved_open_network, windo
 
 def _same(left, right):
     return math.isclose(left, right, abs_tol=1e-12, rel_tol=1e-10)
+
+
+def _spatial_network(prediction: dict[str, Any]) -> dict[str, Any]:
+    """Carry the physical electrode inputs through the standard kMC mapper once."""
+    document = resolved_open_network(prediction)
+    binding: dict[str, Any] = dict(document=document)
+    if "che" in prediction or "potential_response" in prediction:
+        from .kinetic_conditions import Conditions, PotentialResponse
+
+        key, model = ("che", Conditions) if "che" in prediction else ("potential_response", PotentialResponse)
+        evidence = prediction[key]
+        # Restore only overwritten terms from the original input. Do not
+        # subtract a rounded shift or reapply CHE to resolved energies.
+        base = evidence.get("unshifted")
+        if not base:
+            raise ValueError("refresh_electrode_parent_for_unshifted_inputs")
+        document["sample_times_s"] = base["sample_times_s"]
+        for name, energy in base["species_g_ev"].items():
+            document["species"][name] = dict(document["species"][name], g_ev=energy)
+        barriers = base["forward_barriers_ev"]
+        for step in document["steps"]:
+            if step["ts"] in barriers:
+                step["forward_barrier_ev"] = barriers[step["ts"]]
+        binding[key] = {name: evidence[name] for name in model.model_fields}
+    return binding
 
 
 def bind_spatial(item, prediction):
@@ -119,7 +145,7 @@ def bind_spatial(item, prediction):
             prediction, binding["film_replay"], context, mapping
         )
     else:
-        network = dict(context, document=resolved_open_network(prediction), source=mapping)
+        network = dict(context, **_spatial_network(prediction), source=mapping)
     mapped = dict(document, network=network)
     activities = prediction["reservoir_activities"]
     reaction_conditions = {

@@ -504,3 +504,81 @@ def test_grid_reference_and_per_rule_stage_balance(invoke):
     balances = [row["potential_response"]["local_balance_at_stage"] for row in stage["rates"]]
     assert [row["source"] for row in balances] == ["adsorption", "rearrangement"]
     assert [row["delta_omega_ev"] for row in balances] == pytest.approx([-0.06, 0.06])
+
+
+def test_linked_spatial_conditions_replay_unshifted_model_and_protect_reservoirs(invoke):
+    from chem_compute_core.electrochemistry import nernst_ev_per_ph
+
+    serial = iter(range(5, 80))
+
+    def mapped(case, field):
+        handoff = skill_example("chem-reaction-kinetics", TOOL, case=case)["task"]["handoff"]
+        doc = handoff["document"]
+        source = doc["network"].pop("document")
+        source[field] = doc["network"].pop(field)
+        source["sample_times_s"] = [doc["equilibration_s"]]
+        doc["network"].pop("potential_protocol", None)
+        label = doc["network"].pop("source")
+        doc["lattice"] = dict(mode="explicit", source=label, sites=[
+            dict(id=f"s{i}", site_type="A", initial="*") for i in range(4)
+        ])
+        doc["rules"][0].pop("local_balance", None)
+        handoff["options"].update(event_budget=1000, detail="replicas")
+        parent = dict(task_id="mean", task_family="microkinetics", gate_status="PASS", handoff=source)
+        gas = "H+" if field == "che" else "C(g)"
+        child = dict(task_id="sites", task_family="microkinetics", gate_status="PASS", handoff=handoff,
+                     depends_on=["mean"], spatial_from_task=dict(task_id="mean", mapping_ref=label, products=[gas]))
+        return parent, child
+
+    def batch(parent, child):
+        task = dict(task_family="bridge_batch", items=[child, parent], detail_ids=["sites", "mean"])
+        return invoke(dict(task=task), next(serial))["details"]
+
+    def evaluate(parent, child, field):
+        results = batch(parent, child)
+        assert results["sites"]["status"] == "ok", results["sites"]["caveats"]
+        mean, = results["mean"]["required_followups"]
+        spatial, = results["sites"]["required_followups"]
+        direct = deepcopy(child["handoff"])
+        doc = direct["document"]
+        doc["network"]["source"] = doc["lattice"]["source"]
+        raw = deepcopy(parent["handoff"])
+        doc["network"][field] = raw.pop(field)
+        doc["network"]["document"] = raw
+        direct_out = invoke({"task": dict(parent, handoff=direct)}, next(serial))["required_followups"][0]
+        key = field + "_sha256"
+        assert spatial["input_receipt"][key] == direct_out["input_receipt"][key]
+        assert spatial["input_receipt"]["network_input_sha256"] == direct_out["input_receipt"]["network_input_sha256"]
+        assert spatial["windows"] == direct_out["windows"]
+        rate, = spatial["rates"]
+        proof = rate["provenance"][field]
+        assert proof["input_sha256"] == spatial["input_receipt"][key]
+        assert proof["constant_potential_verified"] is False
+        for direction in ("forward_s_inv", "reverse_s_inv"):
+            assert rate["provenance"]["upstream_rate"][direction] == mean["rates"][0][direction]
+        return proof, spatial
+
+    parent, child = mapped("spatial_che_protocol", "che")
+    reference, initial = evaluate(parent, child, "che")
+    assert reference["reaction_shift_ev"] == pytest.approx(0.04)
+    assert reference["convention"]["potential_scale"] == "RHE" and reference["ph"] == 7
+    proposal = deepcopy(child)
+    proposal["handoff"]["document"]["inventory"] = {"e": dict(initial_amount=1, source="fixture")}
+    failed = batch(parent, proposal)
+    assert "lattice_CHE_reservoir_cannot_use_finite_inventory" in str(failed["sites"]["caveats"])
+    che = parent["handoff"]["che"]
+    che["convention"]["potential_scale"] = "SHE"
+    che["potential_v"] = 0.04 - 7 * nernst_ev_per_ph(300)
+    converted, equivalent = evaluate(parent, child, "che")
+    assert converted["reaction_shift_ev"] == pytest.approx(reference["reaction_shift_ev"])
+    assert converted["input_sha256"] != reference["input_sha256"]
+    for key in ("forward_s_inv", "reverse_s_inv"):
+        assert equivalent["rates"][0][key] == pytest.approx(initial["rates"][0][key])
+    che["potential_v"] += 0.02
+    changed, _ = evaluate(parent, child, "che")
+    assert changed["reaction_shift_ev"] == pytest.approx(0.06)
+    assert changed["evaluated_network_sha256"] != converted["evaluated_network_sha256"]
+    parent, child = mapped("spatial_fixed_potential", "potential_response")
+    grid, model = evaluate(parent, child, "potential_response")
+    assert grid["interpolation_bracket_v"] == [0.0, 0.2]
+    assert model["rates"][0]["forward_s_inv"] == pytest.approx(0.810147, rel=2e-6)

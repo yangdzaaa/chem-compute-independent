@@ -561,6 +561,16 @@ For a controlled synthetic lattice with no MD or representative periodic-frame p
 }
 ```
 
+For a fixed-potential parent, keep `che` or `potential_response` on the
+**open** model only. The bridge restores the unshifted energies, barriers
+and requested sample times, then applies the same convention through the
+kMC mapper once. Do not copy a shifted barrier into a new reference model.
+Check `input_receipt.che_sha256` or `potential_response_sha256` against a
+direct run, then inspect `rates[].provenance` for the actual shifts or
+interpolation bracket. Equivalent SHE/RHE descriptions can give the same
+directional rates while retaining different input evidence. Neither permits
+an independent electron/proton inventory on a CHE site model.
+
 Use `options.diagnostics.local_flux` to count an event direction when at least one external neighboring site matches a declared type, occupation and edge kind immediately before the event. Read the matched count and signed reservoir flux alongside residence-time coverage, block errors and paired-block correlation. Predicates may overlap. `active_site_contributions` allocates each matched event equally to the sites whose occupations change, then divides by the number of sites of each type. With `detail="replicas"`, `replica_blocks` gives matched counts and neighbor-state coverage in production-block order. A product contribution fraction needs a positive product flux resolved by an approximate 95% t interval across independent replicas and a bounded overall Fieller interval.
 
 Use `options.diagnostics.coordination` to condition a neighbor count on the occupied time of a selected central site type and state. Set `orientation` to `outgoing`, `incoming`, or `undirected`. The result gives mean neighbors per occupied central site, a delete-one-replica error when supported, and the connected pair correlation. No observed central occupation leaves the estimate unset. A valid topology with no matching edges gives zero when the central state is observed. Use a supercell with distinct periodic neighbors if a short repeat aliases an edge.
