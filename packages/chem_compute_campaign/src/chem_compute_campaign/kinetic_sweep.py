@@ -83,7 +83,10 @@ def recorded_controls(review: dict[str, Any], metric: str) -> dict[str, dict[str
 class SweepPlot(Input):
     """Editable scatter plot for this page only. Omit failed points, never fill them with zero."""
 
-    axis: Literal["potential_v", "ph", "temperature_k"]
+    axis: Literal["potential_v", "ph", "temperature_k", "activity"]
+    activity_species: Name | None = Field(
+        default=None, description="For axis=activity only: a species explicitly varied in reservoir_cases.activities.",
+    )
     metric: Literal[
         "coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s", "net_product_selectivity",
         "degree_of_rate_control", "degree_of_selectivity_control",
@@ -94,6 +97,8 @@ class SweepPlot(Input):
     electron_equivalents: dict[Name, Positive] | None = None
 
     def resolved(self, context: dict[str, Any]) -> Self:
+        if (self.axis == "activity") != (self.activity_species is not None):
+            raise ValueError("activity_species_required_only_for_activity_axis")
         if (self.metric in CONTROL_METRICS) != (self.transition_state is not None):
             raise ValueError("transition_state_required_only_for_control_metrics")
         if self.metric != "net_product_selectivity":
@@ -119,6 +124,13 @@ class SweepPlot(Input):
                     electron_equivalents=self.electron_equivalents)
 
     def project(self, row: dict[str, Any]) -> dict[str, Any]:
+        if self.axis == "activity":
+            # Only actual controls are an abscissa. Neither a case name nor an
+            # inferred pressure conversion is evidence of a varied activity.
+            value = row.get("reservoir", {}).get("activities", {}).get(self.activity_species)
+            row = dict(row, activity=value, activity_species=self.activity_species)
+            if value is None:
+                row.setdefault("reason", "reservoir_activity_not_recorded")
         if self.metric in CONTROL_METRICS and self.transition_state and "prediction" in row:
             prediction = row["prediction"]
             if self.metric in prediction:  # Already reduced by a read-only snapshot inspection.
@@ -272,7 +284,10 @@ def _series_labels(row: dict[str, Any], axis: str, scale: str | None) -> tuple[s
         labels.append(f"pH {row['ph']}")
     if axis != "potential_v" and row["potential_v"] is not None:
         labels.append(f"{row['potential_v']} V vs {scale}")
-    if "reservoir" in row:
+    if axis == "activity":
+        controls = row["reservoir"]["activities"]
+        labels.extend(f"a({key})={controls[key]}" for key in sorted(controls) if key != row["activity_species"])
+    elif "reservoir" in row:
         labels.append(f"reservoir: {row['reservoir']['id']}")
     return tuple(labels)
 
@@ -296,6 +311,7 @@ def _page_plot(
         "potential_v": (f"Potential vs {scale}", "V"),
         "temperature_k": ("Temperature", "K"),
         "ph": ("pH", None),
+        "activity": (f"Activity of {plot.activity_species}", "dimensionless"),
     }
     x_label, x_unit = axes[plot.axis]
     y_label, y_unit = plot.value_axis()

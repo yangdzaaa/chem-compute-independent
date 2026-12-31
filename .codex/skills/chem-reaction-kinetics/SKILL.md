@@ -1746,6 +1746,27 @@ grid. Inspect `page:{"limit":1,"detail":"full","offset":0}` for
 `prediction.rates[].neb_evidence`, including source direction, frequency hashes
 and the adjustment of the reverse barrier for the network endpoints.
 
+### Coverage versus reservoir activity · 表面覆盖度随活度变化
+
+**Recorded:** 用已存的等温扫描作图，替换批次、令牌、任务和物种名。活度无量纲，不是压力。
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-activity
+{"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"synthetic",
+ "batch_ref":"hopping","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"grid","kinetic_sweep":{
+   "axis":"activity","activity_species":"H","metric":"coverage","species":"H_bridge",
+   "include_plot":true,"include_table":true
+ }}}}}
+```
+
+Read `kinetic_sweep_options.axes.activity.controls` on a recorded page
+for available activity names and ranges. `activity_species` is the
+controlled reservoir; `species` is the response. Only explicit overrides
+in `reservoir_cases[].activities` supply x coordinates. A stored zero is
+valid; an omitted override is not zero. Each combination of other explicit
+activities, temperature, pH and applied potential forms a separate series.
+The same axis works in `page.plot` and the usual saved CSV route.
+
 ### Other backend interfaces
 
 The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.

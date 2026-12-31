@@ -1,5 +1,7 @@
 """Reuse the reviewed thermally corrected surface hop without retyping either barrier."""
 
+import csv
+import io
 import math
 from copy import deepcopy
 from functools import lru_cache
@@ -121,9 +123,19 @@ def test_saved_neb_parent_drives_compact_sweep_and_selected_cantera_condition(in
     page, = linked["details"]["grid"]["required_followups"]
     assert linked["reused"] == 1 and page["evaluated_conditions"] == 2
     assert all("rates" not in row["prediction"] for row in page["conditions"])
-    options = dict(axis="temperature_k", metric="coverage", species="H_bridge", include_table=True)
-    read = invoke(dict(scope, since_token=linked["snapshot_token"], snapshot_page=dict(
-        inspect=dict(task_id="grid", kinetic_sweep=options))))
+    hit, = guide("--examples", "表面覆盖度随活度变化", "--limit", "1")
+    assert hit["template_kind"] == "recorded"
+    selection = guide("--example", hit["id"])["template"]["task"]
+    selection["since_token"] = linked["snapshot_token"]
+    read = invoke(selection)
+    options = invoke(dict(selection, snapshot_page=dict(inspect=dict(task_id="grid"))))
+    controls = options["kinetic_sweep_options"]["axes"]["activity"]["controls"]
+    assert controls == [dict(activity_species="H", distinct_values=2, minimum=0.5, maximum=2.0)]
+    data, = read["kinetic_sweep"]["plot"]["document"]["datasets"]
+    assert [point["x"] for point in data["points"]] == [0.5, 2]
+    assert [point["y"] for point in data["points"]] == [
+        row["prediction"]["coverage"]["H_bridge"] for row in page["conditions"]
+    ]
     assert read["solver_invocations"] == 0
     assert read["kinetic_sweep"]["neb_reference"] == page["neb_reference"]
     mapped = linked["details"]["mapped"]
@@ -131,3 +143,31 @@ def test_saved_neb_parent_drives_compact_sweep_and_selected_cantera_condition(in
     check = mapped["required_followups"][0]["parent_comparison"]
     assert check["gas_partial_pressures_bar"]["H"] == 0.5
     assert max(map(abs, check["coverage_difference"].values())) < 1e-7
+
+
+def test_explicit_activity_axis_never_merges_other_controls_or_imputes_omissions():
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, recorded_sweep
+
+    rows = [
+        dict(index=i, status="evaluated", temperature_k=300, ph=None, potential_v=None, potential_scale=None,
+             reservoir=dict(id=str(i), activities=controls),
+             prediction=dict(coverage={"X": i / 10}, steady_window="within_tolerance"))
+        for i, controls in enumerate([{"A": 0, "B": 2}, {"A": 1, "B": 2}, {"A": 1, "B": 3}, {"B": 2}])
+    ]
+    page = dict(type="open_condition_sweep", condition_context=dict(time_s=1), conditions=rows,
+                grid_sha256="e" * 64, total_conditions=4, normalization="per_reference_site",
+                offset=0, attempted_conditions=4)
+    record = dict(parents={}, result=dict(status="ok", required_followups=[page]))
+    choice = RecordedSweep(axis="activity", activity_species="A", species="X", metric="coverage",
+                           include_plot=True, include_table=True)
+    report = recorded_sweep(choice, "grid", {"grid"}, {"grid": record})
+    assert report["status"] == "partial"
+    assert [group["count"] for group in report["series"]] == [2, 1]
+    assert report["plot"]["omitted_indices"] == [3]
+    assert report["omitted_reasons"] == {"reservoir_activity_not_recorded": 1}
+    assert report["plot"]["document"]["x_axis"]["label"] == "Activity of A"
+    csv_rows = list(csv.DictReader(io.StringIO(sweep_csv(report, "token"))))
+    assert csv_rows[0]["activity"] == "0" and csv_rows[3]["activity"] == ""
+    assert csv_rows[0]["activity_species"] == "A" and csv_rows[0]["activity_unit"] == "dimensionless"
+    assert csv_rows[3]["value"] == ""

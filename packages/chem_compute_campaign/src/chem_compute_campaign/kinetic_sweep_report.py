@@ -76,6 +76,17 @@ def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None)
         values = {row[axis] for row in rows if row.get(axis) is not None}
         if values:
             axes[axis] = dict(unit=unit, distinct_values=len(values), minimum=min(values), maximum=max(values))
+    controls: dict[str, set[float]] = {}
+    for row in rows:
+        for name, value in row.get("reservoir", {}).get("activities", {}).items():
+            controls.setdefault(name, set()).add(value)
+    if controls:
+        axes["activity"] = dict(
+            unit="dimensionless", species_count=len(controls),
+            controls=[dict(activity_species=name, distinct_values=len(controls[name]),
+                           minimum=min(controls[name]), maximum=max(controls[name]))
+                      for name in sorted(controls)[:12]],
+        )
     metrics = {}
     for metric in ("coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s"):
         names = sorted({
@@ -263,14 +274,14 @@ def recorded_sweep(
     count = sum(len(points) for points in groups.values())
     status = "unavailable" if not count else "partial" if count < total or excluded else "ok"
     plot = SweepPlot(axis=options.axis, metric=options.metric, species=options.species,
-                     transition_state=options.transition_state,
+                     activity_species=options.activity_species, transition_state=options.transition_state,
                      products=options.products, electron_equivalents=options.electron_equivalents)
     result = dict(
         **{**plot.model_dump(exclude_none=True), **plot.split_basis()},
         status=status, grid_sha256=base["grid_sha256"],
         condition_context=context, total_conditions=total, usable_conditions=count,
         scientific_qualification="not_evaluated", value_unit=plot.value_axis()[1],
-        axis_unit={"potential_v": "V", "temperature_k": "K", "ph": None}[options.axis],
+        axis_unit={"potential_v": "V", "temperature_k": "K", "ph": None, "activity": "dimensionless"}[options.axis],
         series=series, source_ranges=sources, excluded_pages=excluded, missing_ranges=missing,
         failed_indices=failed, conflict_indices=sorted(conflicts), duplicate_indices=sorted(duplicates - conflicts),
     )
@@ -280,7 +291,7 @@ def recorded_sweep(
         result["definition"] = "-k_B T d ln(target) / d G_TS; fixed state energies"
         result["target"] = ("net molar share of reviewed products"
                             if options.metric == "degree_of_selectivity_control" else "net product rate")
-    if options.metric == "net_product_selectivity" or options.metric in CONTROL_METRICS:
+    if options.axis == "activity" or options.metric == "net_product_selectivity" or options.metric in CONTROL_METRICS:
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
     if options.compare:
         result["comparison"] = comparison

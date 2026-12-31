@@ -79,6 +79,9 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     shared = {k: report[k] for k in (
         "species", "metric", "value_unit", "basis", "products", "electron_equivalents", "denominator_unit",
     ) if k in report}
+    if report.get("axis") == "activity":
+        fields.append("activity")
+        shared.update(activity_species=report["activity_species"], activity_unit=report["axis_unit"])
     if "transition_state" in report:
         shared.update(definition=report["definition"], target=report["target"])
         fields.extend(["transition_state", "review_status", "step_ev", "net_molar_products"])
