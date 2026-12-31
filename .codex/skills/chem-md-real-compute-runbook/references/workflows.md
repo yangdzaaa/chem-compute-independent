@@ -822,7 +822,7 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 **逐种子保留 GROMACS 生产热力学数据。** 从预检到提交、续算和回收，在相同的 `gromacs_pipeline` 或 `pipeline` 中保留 `"collect_thermo":["Temperature","Pressure","Density"]`（也可选 `Volume`，默认不导出）。按生产段实际 `nstenergy` 选择采样间隔，工具不改 MDP。每种量从该种子的生产 EDR 单独导出带单位 XVG，记录 EDR、生产 MDP 和 XVG 哈希；这不是平衡段尾窗检查。`complete` 只复核，不重做导出。收集 `operation="collect"` 返回清单而非下载文件。检查整体状态、`replica_results` 和 `thermo_results`；缺失项见 `missing_terms`，不可用的种子不给分析输入，也不能把不完整回收说成全部成功。
 
-将成功种子的 XVG 原样传入本地项目，取该种子 `thermo_results[i].thermo_inputs.Temperature`，加本地 `path` 即可调用 `md_analysis_energy_table`；其他指标同理，不需重填列名或摘要。逐种子分别出报告后可用 `thermo_saved` 比较。不要把种子当连续时间段拼接，不按种子号推定独立或跨种子自动合并。
+将成功种子的 XVG 原样传入本地项目，取该种子 `thermo_results[i].thermo_inputs.Temperature`，加本地 `path` 即可调用 `md_analysis_energy_table`；其他指标同理，不需重填列名或摘要。**一次对照多个种子**：把完整 `thermo_results` 原样传给 `md_analysis_energy_table`（最多 8 项），配 `path` 和同一 `column="Temperature"`（或其他已导出的指标）；不再传 `gromacs_energy`。可选绝对起点 `production_start_ps`。需要文件时，加 `execute=true` 和 `thermo_report={"destination":"temperatures"}`，得到逐种子完整 CSV、独立曲线、可编辑图和 `analysis.json`。核对 `complete`、`excluded_seeds`、`gromacs_runs` 内的时间范围、行数和样本诊断。回收失败或未请求该列的项不入图；已声明成功但本地 XVG 缺失或校验失败则停下检查文件，不给替代数值。不要把种子当连续时间段拼接，不按种子号推定独立或跨种子自动合并。
 
 **从 GROMACS 计划保留速度和对应拓扑。** 在 `md_system_preflight` 的 `parameters.gromacs_pipeline`、项目准备与 `md_engine_gromacs_run` 的 `pipeline` 中从一开始明确设置 `collect_current=true`。默认关闭，不改变 MDP 和既有脚本的回收量。只用于无偏、定胞生产段；NPT 平衡后生产应设 `pcoupl=no`，显式给出 `nstvout`。例如 `dt=0.002`、`nstxout-compressed=10`、`nstxout=5`、`nstvout=5`、`nstfout=0` 时，XTC 每 0.02 ps 记录位置，另从 TRR 每 0.01 ps 读取速度。`nstxout` 和 `nstfout` 必须是 0 或速度间隔的正整数倍，确保每个 TRR 记录有速度；速度样本 16–250000 条。采样间隔应按体系验证，不能把 XTC 当速度或以位置差分替代实测速度。
 

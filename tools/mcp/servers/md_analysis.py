@@ -34,6 +34,15 @@ def tools() -> list[ToolSpec]:
     from chem_compute_md.msd_profile import GromacsMsdSource
 
     digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    energy_terms = ["Temperature", "Pressure", "Density", "Volume"]
+    seed_energy = object_schema({
+        term:object_schema({
+            "column":{"enum":[term]},
+            "gromacs_energy":{"type":"array","minItems":1,"maxItems":1,"items":object_schema({
+                "path":{"type":"string","minLength":1},"expected_sha256":digest,"source_edr_sha256":digest,
+            },required=["path","expected_sha256","source_edr_sha256"])},
+        },required=["column","gromacs_energy"]) for term in energy_terms
+    })
     openmm_binding = {
         **object_schema(
             {
@@ -622,6 +631,12 @@ def tools() -> list[ToolSpec]:
                     }, required=["destination"]) | {
                         "description":"OpenMM, LAMMPS or GROMACS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
+                    "thermo_results":{"type":"array","minItems":1,"maxItems":8,"items":object_schema({
+                        "seed":{"type":"integer","minimum":1},
+                        "status":{"enum":["ok","unavailable"]},
+                        "missing_terms":{"type":"array","items":{"enum":energy_terms}},
+                        "thermo_inputs":seed_energy,
+                    },required=["seed","status","missing_terms"]),"description":"Copy GROMACS collect thermo_results unchanged, with local project path and column Temperature, Pressure, Density or Volume. Compare native seed traces, reporting exclusions. No pooling."},
                     "thermo_window_origin":{"enum":["absolute","first_retained"],"description":"Only with thermo_window_ps. Default absolute; first_retained measures ps from each run's first archived selected observation, not an equilibration estimate."},
                     "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed ps interval (absolute by default) using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
                     "thermo_saved":{"type":"array","minItems":2,"maxItems":6,
@@ -1593,7 +1608,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
     report = arguments.get("thermo_report")
-    engines = {"openmm_production", "lammps_production", "gromacs_energy", "thermo_saved"}.intersection(arguments)
+    engines = {"openmm_production", "lammps_production", "gromacs_energy", "thermo_saved", "thermo_results"}.intersection(arguments)
     if len(engines) > 1:
         raise ValueError("choose one thermo engine")
     if "thermo_window_origin" in arguments and "thermo_window_ps" not in arguments:
@@ -1624,6 +1639,12 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
                 paths.file, arguments["thermo_saved"], column, destination,
                 window=arguments.get("thermo_window_ps"),
                 window_origin=arguments.get("thermo_window_origin", "absolute"),
+            )
+        elif "thermo_results" in arguments:
+            from chem_compute_md.gromacs_thermo import compare_seeds
+
+            result = compare_seeds(
+                paths.file, arguments["thermo_results"], column, arguments.get("production_start_ps", 0), destination,
             )
         elif "gromacs_energy" in arguments:
             from chem_compute_md.gromacs_thermo import summarize as summarize_gromacs

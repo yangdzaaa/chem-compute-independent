@@ -61,6 +61,8 @@ def summarize(
     column: str,
     start_ps: float,
     destination: Path | None,
+    *,
+    traces: list[JsonDict] | None = None,
 ) -> JsonDict:
     if column not in _UNITS:
         raise ValueError("unsupported GROMACS energy column")
@@ -157,9 +159,7 @@ def summarize(
         scientific_qualification_passed=False,
         scope="One declared trajectory. Equal observed row weights, no interpolation. A matching boundary and clock do not prove checkpoint continuity, stationarity, or equilibration. Units from Grace headers. EDR identities, if supplied, are provenance only; only XVGs are read locally.",
     )
-    if destination is not None:
-        from .openmm_thermo_report import publish
-
+    if destination is not None or traces is not None:
         trace = dict(
             time_ps=times,
             segment=data[:, 2].astype(int),
@@ -168,5 +168,82 @@ def summarize(
             selected=np.arange(len(records)) >= first,
         )
         trace[column] = data[:, 1]
-        result["report"] = publish(destination, result, [trace])
+        if traces is not None:
+            traces.append(trace)
+        if destination is not None:
+            from .openmm_thermo_report import publish
+
+            result["report"] = publish(destination, result, [trace])
+    return result
+
+
+def compare_seeds(
+    resolve: Callable[[str], Path],
+    entries: list[JsonDict],
+    column: str,
+    start_ps: float,
+    destination: Path | None,
+) -> JsonDict:
+    """A collection is NOT a concatenated energy series or an independent sample."""
+    seeds = [row["seed"] for row in entries]
+    if not 1 <= len(entries) <= 8 or len(set(seeds)) != len(seeds):
+        raise ValueError("require one to eight distinct GROMACS seed entries")
+    runs: list[JsonDict] = []
+    skipped = []
+    traces: list[JsonDict] = []
+    for entry in entries:
+        seed = entry["seed"]
+        option = entry.get("thermo_inputs", {}).get(column)
+        if entry["status"] != "ok" or entry["missing_terms"] or not option:
+            skipped.append(
+                dict(
+                    seed=seed,
+                    reason="unavailable_seed" if entry["status"] != "ok" else "missing_term",
+                    missing_terms=entry["missing_terms"],
+                )
+            )
+            continue
+        if option["column"] != column:
+            raise ValueError("thermo_inputs column and requested quantity disagree")
+        row = summarize(
+            resolve,
+            option["gromacs_energy"],
+            column,
+            start_ps,
+            None,
+            traces=traces if destination else None,
+        )
+        row.update(seed=seed)
+        runs.append(row)
+    if not runs:
+        raise ValueError("no successful seed contains this production observable")
+    for row in runs:
+        source = row["gromacs_energy"][0]
+        row["shared_source_with"] = [
+            other["seed"]
+            for other in runs
+            if other is not row
+            and any(
+                source[k] == other["gromacs_energy"][0][k]
+                for k in ("source_edr_sha256", "source_sha256")
+            )
+        ]
+    result: JsonDict = dict(
+        status="ok",
+        column=column,
+        unit=_UNITS[column],
+        requested_start_ps=start_ps,
+        gromacs_runs=runs,
+        excluded_seeds=skipped,
+        complete=not skipped,
+        manifest_sha256=hashlib.sha256(
+            json.dumps([column, start_ps, entries], sort_keys=True).encode()
+        ).hexdigest(),
+        scientific_qualification_passed=False,
+        scope="Each seed uses its own production window and diagnostics. Excluded seeds contribute no observations. No averaging or independent-replica inference. A shared source marks matching EDR or XVG hashes, not necessarily overlapping observations.",
+    )
+    if destination is not None:
+        from .openmm_thermo_report import publish
+
+        result["report"] = publish(destination, result, traces)
     return result

@@ -46,10 +46,13 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
     datasets = []
     sampled = False
     lammps = "lammps_runs" in result
-    gromacs = "gromacs_energy" in result
-    single = lammps or gromacs
-    irregular = (lammps and not result["uniform_steps"]) or (gromacs and not result["uniform_time"])
-    for row, series in zip([result] if single else result["replicas"], traces, strict=True):
+    single = lammps or "gromacs_energy" in result
+    gromacs = "gromacs_energy" in result or "gromacs_runs" in result
+    rows = [result] if single else result["gromacs_runs" if gromacs else "replicas"]
+    irregular = (lammps and not result["uniform_steps"]) or (
+        gromacs and any(not r["uniform_time"] for r in rows)
+    )
+    for row, series in zip(rows, traces, strict=True):
         key = "dynamics" if single else f"seed-{row['seed']}"
         filename = f"{key}.csv"
         stream = io.StringIO(newline="")
@@ -94,9 +97,10 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
             )
         )
     guides = []
-    if column in {"temperature_k", "pressure_bar"} and result["replicas"][0][
-        f"target_{column}"
-    ] is not None:
+    if (
+        column in {"temperature_k", "pressure_bar"}
+        and result["replicas"][0][f"target_{column}"] is not None
+    ):
         guides.append(
             dict(
                 guide_id="target",
@@ -118,6 +122,7 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
                 if result["replicas"][0].get("production_ensemble") == "nvt"
                 else "OpenMM production"
             )
+            + (" (partial seed set)" if result.get("excluded_seeds") else "")
             + (" (sampled extrema)" if sampled else ""),
             x_axis=dict(label="Simulation time", unit="ps"),
             y_axis=dict(
@@ -140,7 +145,9 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
 
 def publish(destination: Path, result: JsonDict, traces: list[JsonDict]) -> JsonDict:
     manifest: JsonDict = dict(
-        schema_version="chem.compute.md.gromacs-thermo.v1"
+        schema_version="chem.compute.md.gromacs-thermo-seeds.v1"
+        if "gromacs_runs" in result
+        else "chem.compute.md.gromacs-thermo.v1"
         if "gromacs_energy" in result
         else "chem.compute.md.lammps-thermo.v1"
         if "lammps_runs" in result

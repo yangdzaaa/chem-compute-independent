@@ -1,5 +1,7 @@
 """Production energy exports, bound and replayed per seed without remote execution."""
 
+import csv
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -123,6 +125,42 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
                 == source["gromacs_energy"][0]["source_edr_sha256"]
             )
 
+    def compare(members, **params):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_energy_table",
+                arguments=dict(
+                    path=str(work),
+                    column="Temperature",
+                    thermo_results=members,
+                    production_start_ps=0.04,
+                    **params,
+                ),
+            )
+        )
+
+    measured = compare(results, execute=True, thermo_report=dict(destination="temperatures"))
+    assert measured["status"] == "ok", str(measured)[:800]
+    comparison = measured["result"]
+    assert comparison["complete"] and "mean" not in comparison
+    assert [r["mean"] for r in comparison["gromacs_runs"]] == [113, 115]
+    folder = work / "temperatures"
+    graph = json.loads((folder / "thermo.plot.json").read_text())
+    assert [d["label"] for d in graph["datasets"]] == ["Seed 7", "Seed 9"]
+    assert graph["datasets"][0]["points"][0]["x"] == 0.04
+    with (folder / "seed-9.csv").open() as f:
+        log = list(csv.DictReader(f))
+    assert len(log) == 11 and sum(r["selected"] == "True" for r in log) == 9
+    assert compare([results[0], results[0]])["status"] == "error"
+    reused = compare([results[0], dict(results[0], seed=10)])["result"]
+    assert reused["gromacs_runs"][0]["shared_source_with"] == [10]
+    without_temperature = dict(
+        results[1], thermo_inputs={"Pressure": results[1]["thermo_inputs"]["Pressure"]}
+    )
+    absent = compare([results[0], without_temperature])["result"]
+    assert not absent["complete"] and absent["excluded_seeds"][0]["reason"] == "missing_term"
+    assert [r["seed"] for r in absent["gromacs_runs"]] == [7]
     replay = args | dict(pipeline=dict(args["pipeline"], resume={"7": "complete", "9": "complete"}))
     resumed, blockers = _gromacs_run_plan(replay, run_id="replay")
     assert not blockers
@@ -157,6 +195,12 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
     (work / "r9_production.Pressure.xvg").unlink()
     partial = gromacs_runtime.md_engine_gromacs_run(args)
     assert partial["status"] == "BLOCK"
+    remaining = compare(partial["thermo_results"])["result"]
+    assert not remaining["complete"] and remaining["excluded_seeds"][0]["seed"] == 9
+    assert [r["mean"] for r in remaining["gromacs_runs"]] == [113]
+    assert compare(partial["thermo_results"][1:])["status"] == "error"
+    (work / "r7_production.Temperature.xvg").write_text("edited")
+    assert compare(results)["status"] == "error"
     assert partial["thermo_results"][0] == results[0]
     assert partial["thermo_results"][1] == dict(
         seed=9, status="unavailable", missing_terms=["Pressure"]
