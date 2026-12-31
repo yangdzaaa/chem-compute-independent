@@ -51,7 +51,7 @@ def prepare_irc_jobs(service, request):
     stem = request["output_stem"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,89}", stem):
         raise ValueError("irc_input_stem_must_be_a_basename")
-    if phase in {"next", "mode_seeds"}:
+    if phase in {"next", "mode_seeds"} or (phase in {"frequency", "paths", "endpoint"} and "irc" in settings):
         irc = settings["irc"]
         model = settings["electronic_model"]
         if irc.get("electronic_model", model) != model:
@@ -69,11 +69,13 @@ def prepare_irc_jobs(service, request):
         return _next_jobs(service, request, settings, stem)
     if phase == "frequency":
         optimization = dict(settings["optimization"])
-        if request.get("source_path") != optimization.get("path") or (
+        if not optimization.get("path") or request.get("source_path", optimization["path"]) != optimization["path"] or (
             request.get("segment_index", optimization.get("segment_index")) != optimization.get("segment_index")
         ):
             raise ValueError("optimization_source_selection_mismatch")
         if "task_id" in request:
+            if optimization.get("task_id", request["task_id"]) != request["task_id"]:
+                raise ValueError("optimization_task_selection_mismatch")
             optimization["task_id"] = request["task_id"]
         mapping = settings.get("parent_atom_map", list(range(len(settings["irc"]["atomnos"]))))
         job = _frequency_job(service, engine, version, reader, service._source, settings, optimization,
@@ -114,6 +116,22 @@ def prepare_irc_jobs(service, request):
     if phase == "mode_seeds":
         result = _mode_jobs(service, engine, record, source, settings, reader, stem)
         return {"status": "ok", "result": result}
+    # Direct paths and endpoints use the printed order. If the user already
+    # supplied a state (e.g. copied from next), do not silently ignore it.
+    charge, multiplicity = record["state"]
+    expected = settings.get("irc", {})
+    for key, actual in (("charge", charge), ("multiplicity", multiplicity)):
+        for declared in (settings, expected):
+            if key in declared and (type(declared[key]) is not int or declared[key] != actual):
+                raise ValueError(role + "_state_mismatch")
+    if "isotope_masses_amu" in expected:
+        raise ValueError("irc_seed_requires_explicit_isotope_input")
+    printed = record["frames"][-1][0]
+    source.update(charge=charge, multiplicity=multiplicity, printed_atomnos=printed)
+    if "atomnos" in expected:
+        order = settings.get("parent_atom_map", list(range(len(printed))))
+        mapped_frames(record, order, expected["atomnos"], role)
+        source["canonical_to_printed"] = order
     jobs = [_write_job(service, engine, name, direction, phase, record["inputs"][direction])
             for direction, name in names.items()]
     return {"status": "ok", "result": {
@@ -144,6 +162,9 @@ def _read_output(
     if task_id := spec.get("task_id"):
         source.update(_task_source(service, engine, task_id, path, digest, len(source_bytes),
                                    segment_index=spec.get("segment_index")))
+        for key in ("task_analysis_id", "calculation_id"):
+            if key in spec and source.get(key) != spec[key]:
+                raise ValueError("task_analysis_identity_mismatch")
     selected = spec.get("segment_index")
     if selected is None:
         selected = source.get("task_segment_index")

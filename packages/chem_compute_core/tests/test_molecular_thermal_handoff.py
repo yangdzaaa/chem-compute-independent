@@ -1656,6 +1656,14 @@ def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, e
     assert job["role"] == "ts" and job["task_family"] == "freq"
     assert (job["charge"], job["multiplicity"]) == (0, 2)
     assert job["spin_check"]["observed"] is None
+    # Already pinned: no duplicate source path/index needed for this job.
+    once = {k: v for k, v in manual.items() if k not in ("source_path", "segment_index")}
+    repeated, = call(**once)["jobs"]
+    assert repeated["input"]["sha256"] == job["input"]["sha256"]
+    assert call(**once, source_path="other.log")["blockers"] == ["optimization_source_selection_mismatch"]
+    conflict = deepcopy(once)
+    conflict["parameters"]["prepare"]["optimization"]["task_id"] = "old"
+    assert call(**conflict, task_id="new")["blockers"] == ["optimization_task_selection_mismatch"]
     changed = deepcopy(manual)
     changed["parameters"]["prepare"]["irc"]["multiplicity"] = 4
     assert call(**changed)["blockers"] == ["optimization_electronic_state_mismatch"]
@@ -5432,6 +5440,25 @@ def test_irc_decks_from_imported_task_outside_its_workdir(analysis, engine):
     del args["source_path"], args["segment_index"]
     result = call(**args)
     assert {job["direction"] for job in result["jobs"]} == {"forward", "reverse"}
+    source = result["source"]
+    assert (source["charge"], source["multiplicity"], source["printed_atomnos"]) == (0, 2, [6, 8, 1])
+    guarded = deepcopy(args)
+    guarded["output_stem"] += "-state"
+    prep = guarded["parameters"]["prepare"]
+    prep.update(irc=dict(charge=0, multiplicity=4, atomnos=[8, 6, 1]), parent_atom_map=[1, 0, 2])
+    assert call(**guarded)["blockers"] == ["transition_state_state_mismatch"]
+    prep["irc"].update(charge=2, multiplicity=2)
+    assert call(**guarded)["blockers"] == ["transition_state_state_mismatch"]
+    prep["irc"]["charge"] = 0
+    prep["parent_atom_map"] = [0, 1, 2]
+    assert call(**guarded)["blockers"] == ["transition_state_atom_map_mismatch"]
+    assert not list(root.glob(guarded["output_stem"] + "-*"))
+    prep["parent_atom_map"] = [1, 0, 2]
+    verified = call(**guarded)
+    assert verified["source"]["canonical_to_printed"] == [1, 0, 2]
+    for job in verified["jobs"]:
+        deck = (root / job["input"]["path"]).read_text()
+        assert "0 2\nC 0.0000000000" in deck
     assert result["source"]["task_id"] == args["task_id"] and result["source"]["task_analysis_id"]
     assert result["source"]["path"] == ts.relative_to(root).as_posix()
     assert result["source"]["sha256"] == hashlib.sha256(ts.read_bytes()).hexdigest()
