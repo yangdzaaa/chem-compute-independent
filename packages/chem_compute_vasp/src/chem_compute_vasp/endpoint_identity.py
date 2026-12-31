@@ -76,6 +76,15 @@ def parent_geometry(raw: bytes, expected: object) -> JsonDict:
     return {"child_input": "POSCAR", **expected}
 
 
+def distance_roundoff(bound: float) -> float:
+    """Allow a few binary last places for coordinate subtraction and the MIC norm.
+
+    This does not estimate physical or printed-coordinate uncertainty. For example,
+    translating a 2.3 Å separation to 10.3 - 8 moves it two ULPs above the cutoff.
+    """
+    return 8 * math.ulp(bound)
+
+
 def _distance_rows(
     frame: Atoms, centers: list[int], neighbors: list[int] | None = None, *, pbc: list[bool] | None = None,
 ) -> Iterator[NDArray[np.float64]]:
@@ -118,21 +127,22 @@ def _hydrogen_assignment(
 
     current, distance, expected = nearest(after)
     prior, initial, expected_initial = (current, distance, expected) if before is after else nearest(before)
-    initially_bound = prior == owner + 1 and initial <= upper
-    if distance > upper:
+    limit = upper + distance_roundoff(upper)
+    initially_bound = prior == owner + 1 and initial <= limit
+    if distance > limit:
         state = "detached" if initially_bound else "owner_absent"
-    elif current is None or (initial <= upper and prior is None):
+    elif current is None or (initial <= limit and prior is None):
         state = "ambiguous"
     elif current == owner + 1:
         state = "retained" if initially_bound else "owner_acquired"
-    elif initially_bound and expected > upper:
+    elif initially_bound and expected > limit:
         state = "transferred"
     else:
         state = "owner_mismatch"
     return {
-        "h_1based": h + 1, "owner_1based": current if distance <= upper else None,
+        "h_1based": h + 1, "owner_1based": current if distance <= limit else None,
         "nearest_1based": current, "distance_ang": distance, "expected_owner_1based": owner + 1,
-        "expected_distance_ang": expected, "initial_owner_1based": prior if initial <= upper else None,
+        "expected_distance_ang": expected, "initial_owner_1based": prior if initial <= limit else None,
         "initial_expected_distance_ang": expected_initial, "max_ang": upper, "state": state,
     }
 
@@ -183,16 +193,20 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
             raise ValueError("endpoint_equivalence_groups_invalid")
         grouped.update(dict.fromkeys(sites, sites[0]))
 
-    def contacts(frame: Atoms) -> list[tuple[int, int]]:
+    roundoff = distance_roundoff(maximum)
+
+    def contacts(frame: Atoms) -> tuple[list[tuple[int, int]], float]:
+        nearest = math.inf
         selected = [j - 1 for j in slab]
         pairs: list[tuple[int, int]] = []
         rows = _distance_rows(frame, [i - 1 for i in ads], selected, pbc=pbc)
         for i, distances in zip(ads, rows, strict=True):
-            pairs.extend((i, slab[j]) for j in np.flatnonzero(distances <= maximum))
-        return pairs
+            nearest = min(nearest, float(np.min(distances)))
+            pairs.extend((i, slab[j]) for j in np.flatnonzero(distances <= maximum + roundoff))
+        return pairs, nearest
 
-    before = contacts(parent)
-    after = before if parent is atoms else contacts(atoms)
+    before, initial_min = contacts(parent)
+    after, final_min = (before, initial_min) if parent is atoms else contacts(atoms)
 
     def classes(pairs: list[tuple[int, int]]) -> Counter[tuple[int, int]]:
         return Counter((i, grouped.get(j, j)) for i, j in pairs)
@@ -209,6 +223,8 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
         state = "coordination_migration"
     return {
         "state": state, "max_distance_angstrom": maximum,
+        "initial_min_distance_angstrom": initial_min, "final_min_distance_angstrom": final_min,
+        "cutoff_roundoff_angstrom": roundoff,
         "initial_pairs_1based": [list(pair) for pair in before],
         "final_pairs_1based": [list(pair) for pair in after],
         "equivalent_sites_1based": equivalents,

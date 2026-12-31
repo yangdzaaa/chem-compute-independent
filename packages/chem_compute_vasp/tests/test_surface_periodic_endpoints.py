@@ -151,6 +151,7 @@ def _check_lower_face_shear(server, ids, project):
             # Same sqrt(.75**2 + 2**2) distance; the second endpoint changes Cu row.
             assert result["endpoint_identity"]["classification"] == classification
             contact = result["geometry"]["surface_contact"]
+            assert contact["final_min_distance_angstrom"] == pytest.approx(np.hypot(.75, 2))
             assert contact["initial_pairs_1based"] == [[3, 1]]
             assert contact["final_pairs_1based"] == [[3, 1 if y == 8 else 2]]
             assert result["original_species_energy_ev"] == (-10.5 if y == 8 else None)
@@ -190,3 +191,27 @@ def test_tilted_slab_contacts_and_alignment_match_cartesian_enumeration(axis):
     assert result["height_error_ang"] == pytest.approx(2.)
     assert result["lateral_displacement_ang"] == pytest.approx(.75)
     assert result["rmsd_ang"]["adsorbate"] == pytest.approx(np.linalg.norm(v))
+
+
+def test_rigid_translation_does_not_cross_inclusive_contact_or_species_thresholds():
+    def structure(z, oxygen, hydrogen):
+        return _poscar([(0, 0, z), (4, 0, z), (0, 0, oxygen), (0, 0, hydrogen)]).replace(" F F F", " T T T")
+
+    spec = dict(_profile(), periodic_boundary_flags=[True, True, False])
+    spec["bonds"][0]["min_ang"] = 1.2
+    before = structure(0, 2.3, 3.5)
+    same = compare_geometry_text(before, structure(8, 10.3, 11.5), spec)
+    assert not same["blockers"]
+    assert same["bonds"][0]["state"] == same["hydrogen_assignments"][0]["state"] == "retained"
+    contact = same["surface_contact"]
+    assert contact["state"] == "retained"
+    assert contact["initial_min_distance_angstrom"] == 2.3
+    assert contact["final_min_distance_angstrom"] == 10.3 - 8
+    assert contact["cutoff_roundoff_angstrom"] < 1e-13
+
+    lifted = compare_geometry_text(before, structure(8, 10.3000001, 11.5000001), spec)
+    assert lifted["blockers"] == ["surface_contact_desorbed"]
+    stretched = compare_geometry_text(before, structure(8, 10.3, 11.5000001), spec)
+    assert stretched["surface_contact"]["state"] == "retained"
+    assert stretched["bonds"][0]["state"] == "broken"
+    assert stretched["hydrogen_assignments"][0]["state"] == "detached"

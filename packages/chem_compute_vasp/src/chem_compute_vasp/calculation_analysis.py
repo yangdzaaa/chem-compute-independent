@@ -20,6 +20,7 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_vasp.endpoint_identity import (
     check_metric_evidence,
     classify_endpoint,
+    distance_roundoff,
     endpoint_images,
     hydrogen_assignments,
     image_distances,
@@ -467,7 +468,8 @@ def _distance_bounds(rule: JsonDict, *, hydrogen: bool = False) -> tuple[float, 
         raise ValueError("distance_range_invalid") from exc
     if not 0 <= lo <= hi or not math.isfinite(hi):
         raise ValueError("distance_range_invalid")
-    return lo, hi
+    # Hydrogen assignments retain the declared upper bound in their output.
+    return (lo, hi) if hydrogen else (lo - distance_roundoff(lo), hi + distance_roundoff(hi))
 
 
 def compare_geometry_text(

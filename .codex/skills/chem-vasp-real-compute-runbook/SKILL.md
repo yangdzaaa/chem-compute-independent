@@ -493,7 +493,7 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run","adsorbate_indices_1based":[2],"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.5,"max_ang":1.5}]}}
 ```
 
-检查吸附位点时，按实际行号和几何依据提供 `scientific_spec.adsorbate_indices_1based`、`surface_contact.max_distance_angstrom` 及内部键或氢归属。若已核实面内周期方向，在同一 `scientific_spec` 下设置 `periodic_boundary_flags`。例如按 a、b、c 排列的晶胞以 b 和 c 张成表面时传 `[false,true,true]`；接触、键、氢归属与候选对齐只沿这两个晶格向量取最小像。不声明时接触仍默认 a、b。复查 `geometry.surface_contact` 的初末接触对和 `endpoint_identity`；迁移、失去接触或解离的终态可另行检查，但不能把原始能量记在原位点名下。
+检查吸附位点时，按实际行号和几何依据提供 `scientific_spec.adsorbate_indices_1based`、`surface_contact.max_distance_angstrom` 及内部键或氢归属。若已核实面内周期方向，在同一 `scientific_spec` 下设置 `periodic_boundary_flags`。例如按 a、b、c 排列的晶胞以 b 和 c 张成表面时传 `[false,true,true]`；接触、键、氢归属与候选对齐只沿这两个晶格向量取最小像。不声明时接触仍默认 a、b。复查 `geometry.surface_contact` 的初末接触对和 `initial_min_distance_angstrom`、`final_min_distance_angstrom`，等距离不代表同一行原子。`cutoff_roundoff_angstrom` 仅处理浮点末位差异，不是物理误差或文件精度。再看 `endpoint_identity`；迁移、失去接触或解离的终态可另行检查，但不能把原始能量记在原位点名下。
 
 在已回收的同一弛豫中执行 `chem_compute_project_vasp_assess` 可按新容差复核。保留提交时的 `scientific_spec` 和计算 ID。完成复核后，后续复核与 `chem_compute_project_advance` 默认沿用最近一次实际计算过的标准，包括未通过的标准。替换条件时给出完整 `scientific_spec`。新输入或重提后重新回收，不能沿用上一作业的资格。
 
