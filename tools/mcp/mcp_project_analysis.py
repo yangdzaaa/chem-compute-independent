@@ -74,17 +74,35 @@ def _analyze_orca_output(
         return receipt("blocked", "orca_log_path_required")
     if not execute_requested:
         return receipt("planned")
+
+    def safe_code(exc: ValueError | OSError) -> str:
+        code = str(exc)
+        return code if re.fullmatch(
+            r"(?:orca_|output_)[a-z0-9_]+|ambiguous_restart_after_termination", code
+        ) else "orca_summary_unavailable"
+
+    problem_code = "orca_summary_unavailable"
+    row: object = None
     try:
         with verified_output_snapshot([path]) as snapshot:
             raw = (snapshot.directory / path.name).read_bytes()
-            row = read_scientific(path.name, raw, summary_level="FINAL", summary_evidence=True)
-            if not isinstance(row, dict):
-                return receipt("blocked", "orca_summary_unavailable")
+            try:
+                row = read_scientific(path.name, raw, summary_level="FINAL", summary_evidence=True)
+            except ValueError as exc:
+                # Finish the snapshot's post-parse source verification before
+                # offering a file-level review. Never bind an unparsed task.
+                problem_code = safe_code(exc)
     except (ValueError, OSError) as exc:
-        code = str(exc)
-        if not re.fullmatch(r"(?:orca_|output_)[a-z0-9_]+|ambiguous_restart_after_termination", code):
-            code = "orca_summary_unavailable"
-        return receipt("blocked", code)
+        return receipt("blocked", safe_code(exc))
+    if not isinstance(row, dict):
+        source = dict(
+            path=path.relative_to(project_root).as_posix(), engine="orca", level="FINAL",
+            expected_sha256=snapshot.identity[path.name]["sha256"],
+        )
+        return receipt(
+            "blocked", problem_code, review_scope="verified_file_not_task_result",
+            diagnostic_request=dict(operation="output_summaries", parameters=dict(sources=[source], detail="compact")),
+        )
     evidence = row["evidence"]
     return receipt(
         "ok", output_identity=snapshot.identity, output_origin=snapshot.origin,

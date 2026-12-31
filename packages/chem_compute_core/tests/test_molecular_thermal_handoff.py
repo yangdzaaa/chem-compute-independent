@@ -5553,3 +5553,80 @@ def test_selected_failure_evidence_reopens_prior_verified_optimization(analysis,
     path.write_text(sep.join([opt, sp.splitlines()[0] + "\n" + termination + "\n"]))
     (unknown,) = call(**request)["rows"]
     assert unknown["failure_evidence"]["symptoms"] == []
+
+
+def test_orca_blocked_project_analysis_offers_verified_file_diagnostic(analysis):
+    root, call = analysis
+    opt, freq, _ = _outputs("orca", "e" * 64)[0]
+    directory = root / "partial-orca"
+    directory.mkdir()
+    log = directory / "import.out"
+    log.write_text(
+        opt
+        + "INPUT FILE\n"
+        + freq.splitlines()[0]
+        + "\nERROR: Not enough memory available\nORCA finished by error termination in SCF\n"
+    )
+    receipt = call(
+        tool="chem_compute_project_analyze",
+        engine="orca",
+        task_id="broken-step",
+        backend="local",
+        log_path=str(log),
+        analysis_kind="log",
+        execute=True,
+    )
+    assert receipt["status"] == "blocked" and receipt["blockers"] == [
+        "orca_unambiguous_uncorrected_single_point_required"
+    ]
+    assert not receipt["execution_performed"] and not receipt.get("analysis_result")
+    assert receipt["review_scope"] == "verified_file_not_task_result"
+    req = receipt["diagnostic_request"]
+    (source,) = req["parameters"]["sources"]
+    assert "task_id" not in source and source["path"] == "partial-orca/import.out"
+    assert source["expected_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    (row,) = call(**req)["rows"]
+    assert row["status"] == "blocked" and row["failure_evidence"]["segment"] == 1
+    assert row["failure_evidence"]["symptoms"][0]["code"] == "memory_error"
+    settings = _example("orca", "optimized_inputs")["parameters"]
+    del settings["optimization_source"]
+    settings.update(charge=0, multiplicity=2)
+    req["output_stem"] = "recovered-step"
+    req["parameters"]["optimization_review"] = {"orca": settings}
+    (checked,) = call(**req)["rows"]
+    (earlier,) = call(**checked["optimization"]["prior_segments_request"])["rows"]
+    assert earlier["optimization"]["status"] == "ready" and earlier["segment"] == 0
+    log.write_text(
+        log.read_text().replace(
+            "Not enough memory available", "No basis functions assigned to atom 1"
+        )
+    )
+    (stale,) = call(**req)["rows"]
+    assert (
+        stale["reason"] == "reviewed_source_revision_mismatch" and "failure_evidence" not in stale
+    )
+    assert "prior_segments_request" not in stale["optimization"]
+
+
+def test_orca_diagnostic_requires_post_parse_file_verification(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from chem_compute_orca import scientific_reader
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_project_analysis import _analyze_orca_output
+
+    path = tmp_path / "changed.out"
+    path.write_text("SCF NOT CONVERGED\nORCA finished by error termination in SCF\n")
+
+    def change_on_failure(name, raw, **kwargs):
+        path.write_bytes(raw.replace(b"SCF", b"XYZ"))
+        raise ValueError("orca_test_failure")
+
+    monkeypatch.setattr(scientific_reader, "read_scientific", change_on_failure)
+    receipt = _analyze_orca_output(
+        dict(log_path=str(path)), project_root=tmp_path, task_id="changed", workdir=tmp_path,
+        backend="local", execute_requested=True,
+    )
+    assert receipt["blockers"] == ["output_changed_during_parse"]
+    assert "diagnostic_request" not in receipt

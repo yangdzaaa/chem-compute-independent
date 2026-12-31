@@ -1129,9 +1129,8 @@ def summaries(service, request):
         try:
             if "task_id" in row and "sha256" in result and result["sha256"] != spec.get("expected_sha256"):
                 raise ValueError("task_output_identity_mismatch")
-            if result["status"] == "available" and "expected_sha256" in spec and (
-                "sha256" not in result or spec["expected_sha256"] != result["sha256"]
-            ):
+            if ("expected_sha256" in spec and (result["status"] == "available" or "sha256" in result)
+                    and ("sha256" not in result or spec["expected_sha256"] != result["sha256"])):
                 raise ValueError("reviewed_source_revision_mismatch")
             if (
                 result["status"] == "available"
