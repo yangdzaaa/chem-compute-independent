@@ -923,6 +923,8 @@ def ensemble_scene(
     reader = readers[case["engine"]][1]
     structures = []
     smiles = rows[0].get("input_smiles", rows[0]["smiles"])
+    if not isinstance(smiles, str):
+        raise ValueError("ensemble_scene_molecular_graph_required")
     for i in indices:
         entry = rows[i]
         raw, sha = source(entry["path"])

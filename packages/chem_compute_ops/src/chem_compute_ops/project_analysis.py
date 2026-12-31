@@ -128,11 +128,12 @@ class ProjectAnalysisService:
         return {"status":"ok","result":{**metadata,"engine":engine,"source_sha256":digest,"status":status,
                 "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
 
-    def _load(self, path):
+    def _load(self, path: str) -> dict[str, Any]:
         with self.files.open_binary(path) as stream:
-            return json.loads(stream.read())
+            document: dict[str, Any] = json.loads(stream.read())
+            return document
 
-    def _save(self, path, document, base=None):
+    def _save(self, path: str, document: dict[str, Any], base: str | None = None) -> dict[str, Any]:
         saved = self.files.save(path, {"format": "text", "type": "file",
             "content": json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n", "base_sha256": base})
         return {"status": "saved", "path": path, "sha256": saved["hash"],
@@ -645,7 +646,7 @@ class ProjectAnalysisService:
             return {"status": "blocked", "reason": exc.code}
         return {"status": "saved", **saved}
 
-    def _finish(self, request, result):
+    def _finish(self, request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         if request.get("output_path"):
             receipt = self._save(request["output_path"], result, request.get("base_sha256"))
             if request.get("plot_path") and "plot" in result:
