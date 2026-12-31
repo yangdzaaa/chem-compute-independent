@@ -13,7 +13,7 @@ from chem_compute_vasp.calculation_analysis import (
     terminal_geometry_review,
 )
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
-from chem_compute_vasp.execution_settings import OutcarSettings
+from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
 from chem_compute_vasp.terminal_energy import (
     oszicar_conflicts,
@@ -504,6 +504,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         incar=incar,
         oszicar_summary=oszicar or {},
         outcar_summary=outcar or {},
+        observed_settings=log,
     )
     check = check_executed_method(
         incar or None, log, (outcar or {}).get("ionic_settings") or {}, duplicate_keys=duplicate_keys,
@@ -762,6 +763,7 @@ def classify_vasp_convergence(
     incar: dict[str, str],
     oszicar_summary: JsonDict,
     outcar_summary: JsonDict,
+    observed_settings: OutcarSettings | None = None,
 ) -> JsonDict:
     """Classify electronic and ionic convergence using task-appropriate evidence."""
     from servers.vasp_incar_profiles import float_or_none, normalize_incar_value, normalize_profile
@@ -770,6 +772,14 @@ def classify_vasp_convergence(
     nsw = float_or_none(incar.get("NSW"))
     is_static = normalized_task in {"static", "single_point", "singlepoint"} or nsw == 0
     ibrion = normalize_incar_value(incar["IBRION"]) if "IBRION" in incar else None
+    # Use the same streamed parameter block for a collected relaxation without
+    # INCAR. This is not a reconstruction of the submitted input.
+    observed = observed_settings or OutcarSettings()
+    printed = observed.parameters
+    if (ibrion is None and not is_static and not {"IBRION", "NSW"} & observed.prior_parameters.keys()
+            and printed.get("IBRION") in {"1", "2", "3"}
+            and (int_or_none(printed.get("NSW")) or 0) > 0):
+        ibrion = printed["IBRION"]
     is_frequency = normalized_task in {"phonon", "frequency", "freq"} or ibrion in {
         "5",
         "6",
@@ -822,6 +832,18 @@ def classify_vasp_convergence(
             "reason": "OUTCAR explicitly reports a failed electronic cycle for the final force frame.",
         }
     ediffg = float_or_none(incar.get("EDIFFG", "").upper().replace("D", "E"))
+    submitted_ediffg = ediffg
+    printed_threshold = printed.get("EDIFFG")
+    threshold_source = None
+    if (ediffg is None and "EDIFFG" not in incar and not is_frequency and not is_static
+            and ibrion in {"1", "2", "3"} and printed_threshold
+            and "EDIFFG" not in observed.prior_parameters):
+        echo = observed.echo.get("EDIFFG")
+        use_echo = (echo is not None and "EDIFFG" not in observed.prior_echo and
+                    within_print_resolution("EDIFFG", echo, printed_threshold, "outcar.parameters"))
+        threshold_source = "outcar.incar" if use_echo else "outcar.parameters"
+        value = echo if use_echo and echo is not None else printed_threshold
+        ediffg = float_or_none(value.upper().replace("D", "E"))
     recovered = not is_frequency and recovered_force_endpoint(outcar_summary, ediffg)
     if ionic_marker and not is_static and completed and (not outcar_summary.get("nelm_reached") or recovered):
         if not is_frequency and ediffg is not None:
@@ -843,11 +865,21 @@ def classify_vasp_convergence(
                     "active_force_unavailable" if reason == "active_force_not_converged" else reason
                     for reason in check["blockers"]
                 ]
+            if threshold_source:
+                check.update(observed_ediffg=ediffg, ediffg_source=threshold_source)
+                metric = check.get("active_max_force_ev_per_ang" if ediffg < 0 else "absolute_energy_change_ev")
+                if (metric is not None and printed_threshold and threshold_source == "outcar.parameters"
+                        and within_print_resolution("EDIFFG", str(-metric if ediffg < 0 else metric),
+                                                    printed_threshold, threshold_source)):
+                    status = "unknown"
+                    check["blockers"] = [b for b in check["blockers"] if b not in {
+                        "active_force_not_converged", "adjacent_ionic_energy_change_missing_or_above_threshold",
+                    }] + ["rounded_ediffg_requires_original_incar"]
             return {
                 "status": status,
                 "mode": "ionic_and_electronic",
                 "criterion": "EDIFFG",
-                "thresholds": {"EDIFF": ediff, "EDIFFG": ediffg},
+                "thresholds": {"EDIFF": ediff, "EDIFFG": submitted_ediffg},
                 "evidence": check,
                 "reason": ", ".join(check["blockers"]) or "Final ionic criterion satisfied.",
             }

@@ -403,6 +403,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 初力近零时用 `absolute_change_ev_per_ang` 读带符号的末值减初值，不报相对变化。最近五步连续交替升降（`alternating_last_five`）时先复核电子收敛、离子优化器与步长。单次回升不足以支持重启，短轨迹不预测剩余步数。
 新运行、离子步缺号或已记录的优化参数变化会切断力趋势窗口。按最新连续段末五步判断交替振荡，首段不足五步时不补齐。结合 `trajectory_health.segments` 查看以前各段及电子失败记录。复核提示不触发取消或重投。缺少独立验证的预测器时，`remaining_steps` 保持 `insufficient_evidence`。
 
+若 OSZICAR 离子步重新从 1 开始，按重启边界拆分并匹配各自 OUTCAR 和结构，通过 `previous_workdir` 对照，不拼接力窗口。缺少 INCAR 时，普通弛豫仍可根据 OUTCAR 明示的 IBRION、NSW 和 EDIFFG 核对停止标记。`diagnosis.convergence.evidence.observed_ediffg` 和 `ediffg_source` 说明核对值和出处，不代替原始输入。遇到 `rounded_ediffg_requires_original_incar`，末步接近打印精度边界，需找回提交时 INCAR 再判断。
+
 若 `failure_class=earlier_electronic_nonconvergence`，先定位失败步，再核对末轮 EDIFF、活动力与停止标记。负 EDIFFG 的末态可单独评价。正 EDIFFG 还依赖相邻能量，频率需要各位移的电子收敛。若 OUTCAR 最后一个离子能量段为空、重复或含无效数，不用较早的 SCF 值补齐，重新收回同次输出。
 
 各组的活动力与全体系采用同一投影。变胞时以对应力表之前的晶格为准。遇到坏晶格或 POSCAR 与 NIONS 不符时保留原始力，活动力和跨缺口趋势未知。检查文件身份与最后一张完整的晶格和力表后再分析。显式 EDIFFG 弛豫还需核实末次 SCF，全部固定时不能以零投影判定力收敛。NSW=0 的静态计算可直接按电子判据处理。

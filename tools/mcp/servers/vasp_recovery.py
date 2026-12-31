@@ -934,6 +934,20 @@ def vasp_recovery_advice(
     markers = set((diagnosis.get("outcar_summary") or {}).get("error_markers") or [])
     markers.update((diagnosis.get("stderr_summary") or {}).get("markers") or [])
     recommendations = []
+    evidence = diagnosis["convergence"].get("evidence") or {}
+    blockers = evidence.get("blockers") or []
+    if "oszicar_contains_restarted_segments" in blockers:
+        recommendations.append(
+            "Separate OSZICAR at the ionic step reset. Match each run to its own OUTCAR and structures; "
+            "use previous_workdir for the earlier run instead of joining their force windows."
+        )
+    if "rounded_ediffg_requires_original_incar" in blockers:
+        recommendations.append("Recover the submitted INCAR: the printed EDIFFG cannot resolve the final step.")
+    elif "active_force_not_converged" in blockers:
+        recommendations.append(
+            "Compare the final active force with negative EDIFFG and check the matching POSCAR constraints "
+            "before accepting the accuracy marker."
+        )
     if failure_class == "electronic_nonconvergence":
         recommendations.append(
             "Check the last failed SCF against EDIFF and NELM. Compare energy and eigenvalue "

@@ -140,3 +140,58 @@ def test_compact_replay_matches_full_oszicar_after_append_and_replacement(tmp_pa
             digests.append(digest)
     if digests:  # Optional pymatgen can be absent in a minimal installation.
         assert len(set(digests)) == 4
+
+
+def test_missing_incar_does_not_hide_oszicar_restart_or_failed_active_force(tmp_path):
+    folder = tmp_path / "collected"
+    _run(folder, [0., .12, .21], [.50, .31, .28])
+    (folder / "INCAR").unlink()
+    args = dict(workdir=str(folder), compact=True, include_static_recommendation=True, ionic_iterations=[3])
+    report = _call(**args)
+    check = report["diagnosis"]["convergence"]
+    assert report["failure_class"] == "completed_without_required_accuracy"
+    assert check["status"] == "not_converged"
+    assert check["thresholds"]["EDIFFG"] is None
+    assert check["evidence"]["observed_ediffg"] == -.03
+    assert check["evidence"]["active_max_force_ev_per_ang"] == pytest.approx(.28)
+    assert "active_force_not_converged" in check["evidence"]["blockers"]
+    assert "EDIFFG" in report["recommendations"][0]
+    assert report["static_recommendation"] is None
+    assert report["step_review"]["nelm_contacts"]["count"] == 3
+    [last] = report["step_review"]["frames"]
+    assert last["scf_converged"] and last["nelm_contact"]
+    assert not any("ALGO" in msg for msg in report["recommendations"])
+
+    path = folder / "OUTCAR"
+    original = path.read_text()
+    path.write_text(original.replace("0 0 0.28", "0 0 0.01"))
+    closed = _call(**args)
+    assert closed["failure_class"] == "converged"
+    assert closed["static_recommendation"] is None
+    osz = folder / "OSZICAR"
+    single = osz.read_text()
+    osz.write_text(single * 2)
+    mixed = _call(**args)
+    assert mixed["failure_class"] == "output_alignment_unverified"
+    assert "oszicar_contains_restarted_segments" in mixed["diagnosis"]["convergence"]["evidence"]["blockers"]
+    assert "previous_workdir" in mixed["recommendations"][0]
+    assert mixed["step_review"] == closed["step_review"]
+
+    osz.write_text(single)
+    near = original.replace("0 0 0.28", "0 0 0.029")
+    path.write_text(near)
+    rounded = _call(**args)["diagnosis"]["convergence"]
+    assert rounded["status"] == "unknown"
+    assert "rounded_ediffg_requires_original_incar" in rounded["evidence"]["blockers"]
+    path.write_text(near.replace("NELM = 2", "INCAR:\n EDIFFG = -0.026\n\nNELM = 2"))
+    precise = _call(**args)["diagnosis"]["convergence"]
+    assert precise["status"] == "not_converged"
+    assert precise["evidence"]["ediffg_source"] == "outcar.incar"
+    assert precise["evidence"]["observed_ediffg"] == -.026
+
+    path.write_text(original.replace("EDIFFG = -0.03", "EDIFFG = 0.001"))
+    energy = _call(**args)["diagnosis"]["convergence"]
+    assert energy["status"] == "converged"
+    assert energy["evidence"]["energy_threshold_ev"] == .001
+    assert energy["evidence"]["absolute_energy_change_ev"] == 0.
+    assert energy["evidence"]["active_max_force_ev_per_ang"] == .28
