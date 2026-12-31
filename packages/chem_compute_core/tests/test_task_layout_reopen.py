@@ -279,3 +279,33 @@ def test_dated_import_cannot_shadow_issued_native_history(project):
     for doc in docs:
         record = _tasks(project, record_ref=doc["record_ref"])["record"]
         assert record == json.loads(Path(doc["path"]).read_text())
+
+
+def test_import_can_restore_predecessor_missing_from_native_deltas(project, monkeypatch):
+    import json
+
+    from chem_compute_ops.project_task_store import _task_authority_store, read_task_record
+
+    _, args, _ = project
+    folder = Path(args["project_root"]) / "01_资料"
+    folder.mkdir(exist_ok=True)
+    ref = save_task_event(args, action="status", result=dict(status="running", job_id="777"))
+    original = latest_task(args)
+    (folder / "prior.json").write_text(json.dumps(original))
+    save_task_event(args, action="status", result=dict(status="completed", job_id="777"))
+    current = latest_task(args)
+    backend = type(_task_authority_store(args, read_only=True))
+    history = backend.read_history
+
+    def retained(store, key, **kwargs):
+        rows = history(store, key, **kwargs)
+        return rows[1:] if key.scope == "daily_task" else rows
+
+    monkeypatch.setattr(backend, "read_history", retained)
+    with pytest.raises(ValueError, match="task_record_missing"):
+        read_task_record(ref, args)
+    query = dict(view="organize", legacy_record_paths=["01_资料/prior.json"])
+    assert _tasks(project, **query)["status"] == "planned"
+    assert _tasks(project, **query, execute=True)["status"] == "organized"
+    assert read_task_record(ref, args) == original
+    assert latest_task(args) == current

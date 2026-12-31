@@ -237,7 +237,7 @@ def preflight_legacy_documents(
     # Legacy event pointers are consulted before native deltas. A stale export
     # must never take over an already-issued chem-task:// revision.
     for task, checks in history_checks.items():
-        for native in _task_history_records({**arguments, "task_id": task}, set(checks), project):
+        for native in _task_history_records({**arguments, "task_id": task}, set(checks), project, retained_only=True):
             indices = checks[native["event_id"]]
             item = planned[indices[0]]
             exported = _read_task_record(item.path, project, expected_sha256=item.sha256)

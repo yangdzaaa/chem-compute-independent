@@ -1808,12 +1808,25 @@ def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonD
     return next(_task_history_records(values, {event_id}, project), None)
 
 
-def _task_history_records(values: JsonDict, event_ids: set[str], project: Path) -> Iterator[JsonDict]:
+def _task_history_records(
+    values: JsonDict, event_ids: set[str], project: Path, *, retained_only: bool = False,
+) -> Iterator[JsonDict]:
     """Resolve requested revisions in one forward replay of the native history."""
     key = _task_authority_key(values)
     project_digest, _, task_id = key.entity_id.partition(":")
     reconstructed: JsonDict = {}
-    for event in _task_authority_store(values, read_only=True).read_history(key):
+    history = _task_authority_store(values, read_only=True).read_history(key)
+    if retained_only:
+        # The batch may be restoring the missing predecessor of the first
+        # native delta. That predecessor has no native revision to compare.
+        retained = {
+            event.payload.get("event_id") or (event.payload.get("record") or {}).get("event_id")
+            for event in history
+        }
+        event_ids = event_ids.intersection(retained)
+        if not event_ids:
+            return
+    for event in history:
         payload = event.payload
         if payload.get("version") == EVENT_SCHEMA:
             previous_event_id = payload.get("previous_event_id")
@@ -1852,6 +1865,10 @@ def _task_history_records(values: JsonDict, event_ids: set[str], project: Path) 
             reconstructed = deepcopy(_checked_task_payload(key, payload)["record"])
         if reconstructed.get("event_id") in event_ids:
             yield _task_record_for_project(reconstructed, project)
+            if retained_only:
+                event_ids.remove(reconstructed["event_id"])
+                if not event_ids:
+                    return
 
 
 def _read_task_record(
