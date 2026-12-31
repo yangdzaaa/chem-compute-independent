@@ -85,6 +85,7 @@ from servers.ml_reopen import (
     ElectronicTable,
     GroupedParity,
     SavedElectronic,
+    SavedPrediction,
     SavedRegression,
     parity_report,
     read_table,
@@ -320,6 +321,9 @@ def tools() -> list[ToolSpec]:
                 " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
                 " JSON result (up to 32 MiB). The same reference works in matrix_regression_v1 additional_batches "
                 "(64 MiB total). Do not repeat dataset or adsorption_study."
+                " For matrix_regression_v1 feedback.plan and previous plans use the original plan or"
+                " {receipt_path, expected_file_sha256} of a successful predict_grouped_v1 project result."
+                " Keep each expected_plan_sha256 separately. No predictions become labels."
                 " A study with known labels is replay-only at prediction, not an acquisition pool."
                 " For ordinary descriptor CSV and static XML without DOS, adsorption_table_v1 checks one "
                 "explicit isolated reference, clean slab and adsorbed run per sample. Use frozen_slab "
@@ -641,6 +645,11 @@ def _evaluation_schema() -> JsonDict:
             ]
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
+    feedback = schema["$defs"]["AcquisitionFeedback"]["properties"]
+    feedback["plan"] = {"oneOf": [
+        {**feedback["plan"], "not": {"required": ["receipt_path"]}},
+        SavedPrediction.model_json_schema(),
+    ]}
     props["request"] = {"oneOf": variants}
     inspection = _dataset_schema("sissopp_inspection", SissoppInspection)
     schema["$defs"].update(inspection["$defs"])
@@ -845,7 +854,7 @@ def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
     elif source.get("operation") == "matrix_regression_v1":
         expanded, electronic = reopen_electronic(project, source)
         if electronic is None:
-            return raw
+            return dict(raw, regression=expanded)
         key, audit = "reopened_electronic", electronic
     else:
         return raw

@@ -229,6 +229,7 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
         assert "SavedElectronicRegression" in str(schema["properties"]["request"])
         schema = schema["$defs"]
         assert "review_csv" in str(schema["Acquisition"]["properties"]["rows"])
+        assert "SavedPrediction" in str(schema["AcquisitionFeedback"]["properties"]["plan"])
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
         assert "completed_from_study" in str(schema["MatrixDescriptorBatch"]["properties"]["labels"])
@@ -858,3 +859,51 @@ def test_manual_review_preserves_text_ids_after_sort(workflow: tuple[Path, Invok
     assert {r["parent_id"] for r in selected} == {"001", "1E4"}
     path.write_text(path.read_text().replace("id:001", "1"))
     assert "digest_mismatch" in ml(query)["message"]
+
+
+def test_reopen_each_acquisition_without_using_predictions_as_labels(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    root, ml, _, _ = workflow
+
+    def save(name: str, data: JsonDict) -> JsonDict:
+        path = root / (name + ".json")
+        content = json.dumps(data).encode()
+        path.write_bytes(content)
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(content).hexdigest())
+
+    request, pool, plan = _same_pool(ml)
+    base = {k: v for k, v in request.items() if k not in ("feedback", "additional_batches")}
+    before = save("fit", ml(base))
+    prediction = ml(dict(pool, artifact=before))
+    assert prediction["receipt"]["acquisition"] == plan
+    label = request["additional_batches"][0]["labels"][0]
+    label["label"] = -2.37  # separate synthetic observation, not the forecast
+    inline = ml(request)["receipt"]
+    feedback = request["feedback"]
+    feedback["plan"] = save("selected", prediction)
+    assert len(json.dumps(feedback)) < len(json.dumps(plan)) / 3
+    update = ml(request)
+    current = update["receipt"]
+    assert current["artifact_sha256"] == inline["artifact_sha256"]
+    assert current["next_round"] == inline["next_round"]
+    assert current["matrix"]["feedback"]["appended"] == [label["sample_id"]]
+    assert current["request"]["rows"][-1]["label"] == -2.37
+    after = save("updated", update)
+    comparison = ml(dict(operation="grouped_parity_v1", **after, compare_to=before,
+                         feedback_round=True, scope="independent_test"))
+    assert comparison["receipt"]["overall"]["model"]["rows"] == 2 and not comparison["training_executed"]
+    selection = dict(current["next_round"]["parameters"], rows=pool["acquisition"]["rows"])
+    second = ml(dict(pool, artifact=after, expected_sha256=current["artifact_sha256"], acquisition=selection))
+    plan2 = second["receipt"]["acquisition"]
+    assert not {r["sample_id"] for r in plan2["selected"]}.intersection(r["sample_id"] for r in plan["selected"])
+    next_feedback = dict(
+        previous=feedback, plan=save("next", second), expected_plan_sha256=plan2["plan_sha256"], new_batches=0,
+        outcomes=[dict(sample_id=plan2["selected"][0]["sample_id"], status="running")], next_round={},
+    )
+    status = dict(request, feedback=next_feedback)
+    assert ml(status)["receipt"]["artifact_sha256"] == current["artifact_sha256"]
+    old = feedback["plan"]
+    feedback["plan"] = next_feedback["plan"]
+    assert "saved_prediction_plan_mismatch" in ml(status)["message"]
+    feedback["plan"] = old
+    Path(old["receipt_path"]).write_text("{}")
+    assert "saved_prediction_file_digest_mismatch" in ml(status)["message"]

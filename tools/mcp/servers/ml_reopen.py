@@ -38,6 +38,10 @@ class SavedElectronic(SavedRegression):
     """Pinned project JSON result from electronic-post/sumo_band_dos_render."""
 
 
+class SavedPrediction(SavedRegression):
+    """Pinned successful predict_grouped_v1 result with a single-target acquisition plan."""
+
+
 class ElectronicTable(SavedElectronic):
     operation: Literal["electronic_table_v1"]
     samples: list[str] | None = Field(default=None, min_length=1)
@@ -102,7 +106,8 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
 
 
 def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
-    kind = "electronic" if isinstance(source, SavedElectronic) else "regression"
+    kind = ("electronic" if isinstance(source, SavedElectronic)
+            else "prediction" if isinstance(source, SavedPrediction) else "regression")
     path = Path(source.receipt_path)
     if path.suffix.lower() != ".json":
         raise ValueError(f"saved_{kind}_requires_project_json")
@@ -123,6 +128,48 @@ def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
     return data
 
 
+def _reopen_plans(project: Path, request: JsonDict) -> JsonDict:
+    """Read only explicit caller pins, never paths inside a prediction result."""
+    current = request.get("feedback")
+    expanded = request.copy()
+    parent, field = expanded, "feedback"
+    remaining = 2 * _MAX_BYTES
+    while isinstance(current, dict):
+        node = current.copy()
+        parent[field] = node
+        ref = current.get("plan")
+        if isinstance(ref, dict) and "receipt_path" in ref:
+            source = SavedPrediction.model_validate(ref)
+            _check_dataset_paths(project, {source.receipt_path})
+            remaining -= Path(source.receipt_path).stat().st_size
+            if remaining < 0:
+                raise ValueError("saved_prediction_history_exceeds_64_mib")
+            data = _read_project_json(project, source)
+            if "result" in data:
+                if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
+                    raise ValueError("invalid_saved_prediction_envelope")
+                data = data["result"]
+            receipt = data.get("receipt")
+            if (
+                data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
+                or data.get("status") != "ok" or data.get("operation") != "predict_grouped_v1"
+                or not isinstance(receipt, dict) or not isinstance(receipt.get("acquisition"), dict)
+            ):
+                raise ValueError("saved_prediction_requires_acquisition")
+            plan = receipt["acquisition"]
+            if (
+                plan.get("artifact_sha256") != receipt.get("artifact_sha256")
+                or plan.get("plan_sha256") != current.get("expected_plan_sha256")
+                or ("target" in request and receipt.get("target") != request["target"])
+            ):
+                raise ValueError("saved_prediction_plan_mismatch")
+            # bind_feedback still rehashes the plan and checks the exact parent
+            # request, selected identities, costs, split and actual incoming labels.
+            node["plan"] = plan
+        parent, field, current = node, "previous", current.get("previous")
+    return expanded
+
+
 def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict | None]:
     """Expand each referenced batch independently, before the normal conversion and split."""
     remaining = 2 * _MAX_BYTES
@@ -139,6 +186,8 @@ def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
             raise ValueError("saved_electronic_batches_exceed_64_mib")
         return _one_electronic(project, source, item, request["operation"])
 
+    if request["operation"] == "matrix_regression_v1" and request.get("feedback"):
+        request = _reopen_plans(project, request)
     expanded, audit = expand(request)
     batches = request.get("additional_batches")
     if request["operation"] == "matrix_regression_v1" and isinstance(batches, list) and batches:
