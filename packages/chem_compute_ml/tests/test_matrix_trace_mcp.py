@@ -661,3 +661,49 @@ def test_saved_dos_column_cannot_change_energy_window_at_prediction(
     pool["descriptor_tables"] = [altered]
     for policy in ("use", "bypass"):
         assert "descriptor_recipe_mismatch" in ml(dict(query, cache_policy=policy))["message"]
+
+
+def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, render, _ = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    args = synthetic.inputs(root)
+    del args["dataset"]["study"]
+    for spec in args["dataset"]["files"].values():
+        del spec["energy"]
+    sample = args["dos_batch"]["samples"][0]
+    pos = root / "1.pos"
+    pos.write_text(pos.read_text().replace("Fe", "C"))
+    xml = root / "1.xml"
+    xml.write_text(synthetic.xml(["C", "H"], -13, 1))
+    sample["source_sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest()
+    adsorbate = args["dataset"]["files"]["1"]["adsorption"]
+    adsorbate.update(parent_id="C", substrate_id="C")
+    original = render(args)
+    first = _training(original)
+    second = dict(_training(original), target=dict(name="charge", unit="1", source="synthetic"))
+    for target in (first, second):
+        target.pop("folds")
+        target.update(leave_out_by="parent_id")
+        for row in target["labels"]:
+            row.update(reference=target["target"]["name"], settings_hash=target["target"]["name"] + "-method")
+    for row in second["labels"]:
+        row["label"] /= 10
+    fit = dict(operation="multiobjective_matrix_v1", targets=[first, second])
+    adsorbate.update(atoms=[1], species=["C"])
+    changed = render(args)
+    assert changed["feature_matrix"]["values"] == original["feature_matrix"]["values"]
+    wrong = dict(fit, targets=[first, dict(second, **changed)])
+    assert "multiobjective_shared_input_mismatch:charge:1:species" in ml(wrong)["message"]
+    joined = ml(fit)["receipt"]
+    rows = [dict(sample_id=r["sample_id"], material_id=r["material_id"], parent_id=r["parent_id"],
+                 rotation_group=r["rotation_group"], cost=1) for r in first["labels"]]
+    selection = dict(rows=rows, count=1, budget=2, cost_unit="job", outside="explore", diversity_weight=0.5,
+                     objectives=dict(gap=dict(direction="minimize"), charge=dict(direction="maximize")))
+    query = dict(operation="predict_multiobjective_v1", selection=selection, bundle=joined["bundle"],
+                 expected_bundle_sha256=joined["bundle_sha256"], **original)
+    replay = ml(query)["receipt"]["plan"]
+    assert replay["excluded"] == {"seen_identity": 4}
+    assert replay["cost"] == 0 and replay["selected"] == []

@@ -203,3 +203,10 @@ def test_blind_front_requires_distinct_labels_and_independent_test_groups():
     inputs["targets"][1]["target"]["name"] = "ENERGY"
     with pytest.raises(ValueError, match="multiobjective_duplicate_target"):
         fit_multiobjective(inputs)
+
+
+def test_shared_feature_conflict_identifies_target_sample_and_column():
+    fit = _inputs()
+    fit["targets"][1]["feature_matrix"] = matrix(0, 9, offset=-1)
+    with pytest.raises(ValueError, match="multiobjective_shared_input_mismatch:charge_transfer:s0:metal/s/combined/states"):
+        fit_multiobjective(fit)

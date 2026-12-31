@@ -236,6 +236,7 @@ def fit_multiobjective(raw):
     units = {item.target.name: item.target.unit for item in request.targets}
     projected = _objective_feedback(request.feedback, units) if request.feedback else {}
     inputs, membership, protected = {}, {}, None
+    observations = {}
     configuration = None
     for item, original in zip(request.targets, raw["targets"], strict=True):
         key = item.target.name
@@ -263,6 +264,27 @@ def fit_multiobjective(raw):
         identity = _identity(batch.rows)
         held = {sample: row for sample, row in identity.items() if row["split"] in ("calibration", "test")}
         current = (matrix["spec"], batch.leave_out_by, batch.folds, batch.coverage is not None)
+        # Joint predictions must replay *one* input per sample against all
+        # models. Keep the existing membership hash stable for saved plans;
+        # the per-target replay hashes already bind these observations.
+        metadata = (item.dataset or {}).get("sample_metadata", {})
+        for record in batch.rows:
+            sample = record.sample_id
+            observation = record.electronic_observation_sha256
+            meta = metadata.get(sample, {})
+            previous, origin = observations.setdefault(sample, (observation, meta))
+            if configuration != current or sample not in membership:
+                continue
+            prior = membership[sample]["values"]
+            if prior != record.values:
+                field = next(col.name for col, old, new in zip(batch.features, prior, record.values, strict=True)
+                             if old != new)
+            elif previous != observation:
+                field = next((k for k in ("species", "site_label") if origin.get(k) != meta.get(k)),
+                             "electronic_observation_sha256")
+            else:
+                continue
+            raise ValueError(f"multiobjective_shared_input_mismatch:{key}:{sample}:{field}")
         if configuration is not None and (current != configuration or held != protected):
             raise ValueError(f"multiobjective_incompatible_holdout_or_descriptors:{key}")
         configuration, protected = current, held
