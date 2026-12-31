@@ -103,6 +103,16 @@ def _ensemble_models(run):
     ]
 
 
+def _barrier_shifts(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, dict[str, float]]:
+    return {
+        key: {a["label"]: b[field] - a[field] for a, b in pairs}
+        for key, field in (
+            ("forward_barrier_shift_kj_mol", "forward_barrier_kj_mol"),
+            ("reverse_barrier_shift_kj_mol", "reverse_barrier_kj_mol"),
+        )
+    }
+
+
 def _single_point_shifts(
     left: dict[str, Any], original: dict[str, Any], right: dict[str, Any], corrected: dict[str, Any],
 ) -> dict[str, Any]:
@@ -123,11 +133,8 @@ def _single_point_shifts(
     pairs = list(zip(left["reactions"], right["reactions"], strict=True))
     return {
         "status": "compared", "single_point_model": model, "analysis_ids": [left["analysis_id"], right["analysis_id"]],
-        **{key: {a["label"]: b[column] - a[column] for a, b in pairs} for key, column in (
-            ("right_minus_left_kj_mol", "delta_g_kj_mol"),
-            ("forward_barrier_shift_kj_mol", "forward_barrier_kj_mol"),
-            ("reverse_barrier_shift_kj_mol", "reverse_barrier_kj_mol"),
-        )},
+        "right_minus_left_kj_mol": {a["label"]: b["delta_g_kj_mol"] - a["delta_g_kj_mol"] for a, b in pairs},
+        **_barrier_shifts(pairs),
     }
 
 
@@ -275,6 +282,21 @@ def evaluate(p, source, readers, *, cached_parse=None):
                     for u, v in zip(a["reactions"], b["reactions"], strict=True)
                 },
             )
+            # Net reaction comparisons permit different conformers. Attribute a
+            # barrier shift to alternative saddles only for identical endpoints.
+            matched, unmatched = [], []
+            for u, v in zip(a["reactions"], b["reactions"], strict=True):
+                if "ts" not in u:
+                    continue
+                endpoints = u["reactants"].keys() | u["products"].keys()
+                if a["engine"] != b["engine"] or any(x["species"][n] != y["species"][n] for n in endpoints):
+                    unmatched.append(u["label"])
+                else:
+                    matched.append((u, v))
+            if unmatched:
+                item.update(barrier_comparison_reason="different_endpoint_ensembles", skipped_barriers=unmatched)
+            if matched:
+                item.update(_barrier_shifts(matched), analysis_ids=[a["analysis_id"], b["analysis_id"]])
         except ERRORS as exc:
             item["reason"] = str(exc)
     for left, right in p.get("compare_single_point", []):

@@ -1425,6 +1425,13 @@ def test_irc_barrier_composite_roundtrip(analysis, engine):
     plot = call(tool="visualization_scientific_plot", operation="load", path=f"{engine}-corrected.plot.json")["document"]
     assert "SP MP2/def2-TZVP" in plot["title"] and "corrected" in plot["title"]
     assert plot["datasets"][1]["points"][0]["y"] == pytest.approx(.03 * kj)
+    comparison["parameters"]["plot_reaction"] = dict(label="transfer", compare=["thermal", "corrected"])
+    paired_path = f"{engine}-paired.plot.json"
+    assert call(**comparison, plot_path=paired_path)["plot"]["status"] == "saved"
+    overlay = call(tool="visualization_scientific_plot", operation="load", path=paired_path)["document"]
+    assert "SP MP2/def2-TZVP" in overlay["title"]
+    assert [overlay["datasets"][i]["points"][0]["y"] for i in (1, 4)] == pytest.approx([.02 * kj, .03 * kj])
+    assert overlay["datasets"][4]["source"]["output_identity"]["ts-sp.out"]["sha256"] == refs["ts"]["expected_sha256"]
     workbook = f"{engine}-difference.xlsx"
     call(operation="export_data", document=result, format="xlsx", output_path=workbook)
     book = load_workbook(root / workbook, read_only=True)
@@ -1540,3 +1547,63 @@ def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, e
     product_opt = root / product["path"]
     product_opt.write_text(product_opt.read_text() + "\n")
     assert call(**handoff)["reactions"][0]["status"] == "blocked"
+
+
+def test_same_endpoints_with_distinct_ts_shift_only_the_barriers(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import physical_constants
+
+    root, call = analysis
+    batch(root, "gaussian")
+    search = _example("gaussian", "irc_barrier")
+    search["parameters"]["prepare"]["write_stationary_xyz"] = False
+    cases = []
+    for label in ("first", "second"):
+        if label == "second":
+            source = root / "ts.out"
+            search["source_path"] = "new-ts.out"
+            (root / search["source_path"]).write_text(source.read_text().replace("-112.44", "-112.435"))
+        request = call(**search)["reaction_request"]
+        cases.append(dict(id=label, engine="gaussian", parameters=request["parameters"]))
+    pair = ["first", "second"]
+    request = dict(operation="reaction_free_energies", plot_path="alternatives.plot.json", parameters=dict(
+        cases=cases, compare=[pair], plot_reaction=dict(label="transfer", compare=pair),
+    ))
+    report = call(**request)
+    difference, = report["comparisons"]
+    assert difference["right_minus_left_kj_mol"] == {"transfer": 0}
+    shift = .005 * physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
+    assert difference["forward_barrier_shift_kj_mol"]["transfer"] == pytest.approx(shift)
+    assert difference["reverse_barrier_shift_kj_mol"]["transfer"] == pytest.approx(shift)
+    assert report["plot"]["status"] == "saved"
+    tool = "visualization_scientific_plot"
+    plot = call(tool=tool, operation="load", path=request["plot_path"])["document"]
+    assert len(plot["datasets"]) == 6
+    for i, run in enumerate(report["runs"]):
+        levels = plot["datasets"][i*3:i*3+3]
+        assert [points["points"][0]["y"] for points in levels] == pytest.approx([
+            0, run["reactions"][0]["forward_barrier_kj_mol"], run["reactions"][0]["delta_g_kj_mol"],
+        ])
+        assert levels[1]["source"]["analysis_id"] == run["analysis_id"]
+        assert levels[1]["source"]["point_sources"]["left"]["case_id"] == pair[i]
+    assert "first vs second" in plot["title"]
+    assert plot["datasets"][1]["points"][1]["x"] < plot["datasets"][4]["points"][0]["x"]
+    exported = call(tool=tool, operation="export", path=request["plot_path"], output_stem="route-pair", formats=["svg"])
+    assert exported["figure_identity"] == call(tool=tool, operation="validate", document=plot)["figure_identity"]
+    assert (root / "route-pair.svg").stat().st_size > 500
+    reversed_selection = deepcopy(request)
+    reversed_selection["parameters"]["plot_reaction"]["compare"] = pair[::-1]
+    reversed_selection["plot_path"] = "wrong-pair.plot.json"
+    assert call(**reversed_selection)["plot"]["status"] == "blocked"
+    # Endpoint identity is a separate requirement from balanced net stoichiometry.
+    alternate = root / "alternate-product.out"
+    alternate.write_text((root / "product.out").read_text().replace("-112.47", "-112.48"))
+    search["parameters"]["prepare"]["minima"]["product"]["path"] = alternate.name
+    cases[1]["parameters"] = call(**search)["reaction_request"]["parameters"]
+    request["plot_path"] = "other-endpoints.plot.json"
+    blocked = call(**request)
+    comparison, = blocked["comparisons"]
+    assert comparison["status"] == "compared" and "forward_barrier_shift_kj_mol" not in comparison
+    assert comparison["skipped_barriers"] == ["transfer"]
+    assert comparison["barrier_comparison_reason"] == "different_endpoint_ensembles"
+    assert blocked["plot"]["status"] == "blocked" and not (root / request["plot_path"]).exists()

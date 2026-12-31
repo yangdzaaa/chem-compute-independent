@@ -84,14 +84,55 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
     return plot
 
 
+def _level_title(label: str, conditions: dict[str, Any], cases: str = "") -> str:
+    suffix = f" · {cases}" if cases else ""
+    if high := conditions.get("single_point_model"):
+        suffix += f" · SP {high['method']}/{high['basis']}"
+    return f"{label} · {conditions['temperature_k']:g} K · {conditions['target']}{suffix}"
+
+
+def _paired_levels(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
+    pair, label = selection["compare"], selection.get("label")
+    if ("case_id" in selection or not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
+            or not isinstance(label, str)):
+        raise ValueError("plot_reaction_requires_label_and_ordered_pair")
+    matches = [
+        row for row in report.get("comparisons", [])
+        if row["status"] == "compared" and [row["left"], row["right"]] == pair
+        and label in row.get("forward_barrier_shift_kj_mol", {})
+    ]
+    if len(matches) != 1:
+        raise ValueError("plot_requires_unique_compared_barriers")
+    comparison = matches[0]
+    first, second = [reaction_plot(report, {"case_id": case, "label": label}) for case in pair]
+    for plot, side, case, offset, color in (
+        (first, "left", pair[0], -.19, "#0072B2"), (second, "right", pair[1], .19, "#D55E00"),
+    ):
+        for i, data in enumerate(plot.datasets):
+            data.dataset_id = f"{side}.{data.dataset_id}"
+            data.label = f"{case} · {data.label}"
+            data.style.color = color
+            for point, extent in zip(data.points, (-.15, .15), strict=True):
+                point.x = i + offset + extent
+            for evidence in data.source.point_sources.values():
+                evidence["comparison"] = comparison
+    return ScientificPlot(
+        figure_id=identity([report["analysis_id"], selection, "paired-gibbs-levels-v1"]),
+        title=_level_title(label, second.datasets[0].source.point_sources["left"]["conditions"], f"{pair[0]} vs {pair[1]}"),
+        x_axis=first.x_axis, y_axis=first.y_axis, datasets=first.datasets + second.datasets,
+    )
+
+
 def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> ScientificPlot:
     """Draw stationary Gibbs levels only. Neither an electronic IRC trace nor an interpolation."""
     from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
 
     if selection is None:
         selection = {}
-    if not isinstance(selection, dict) or selection.keys() - {"case_id", "label"}:
+    if not isinstance(selection, dict) or selection.keys() - {"case_id", "label", "compare"}:
         raise ValueError("plot_reaction_requires_label_and_optional_case_id")
+    if "compare" in selection:
+        return _paired_levels(report, selection)
     run = report
     if "runs" in report:
         runs = [r for r in report["runs"] if r["id"] == selection.get("case_id")]
@@ -129,16 +170,15 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
                 engine=run["engine"], parser_contract=run["reader"], analysis_id=run["analysis_id"],
                 point_sources={"left": evidence, "right": evidence}, data_status="complete",
                 data_note="Relative ensemble Gibbs energy; stationary levels, not an IRC trajectory.",
-                output_identity={m["path"]: {"sha256": m["sha256"]} for m in members},
+                output_identity={
+                    source["path"]: {"sha256": source["sha256"]} for m in members
+                    for source in (m, m.get("optimization"), m.get("single_point")) if source
+                },
             ),
         ))
-    conditions = run["conditions"]
-    suffix = f" · {run['id']}" if "id" in run else ""
-    if high := conditions.get("single_point_model"):
-        suffix += f" · SP {high['method']}/{high['basis']}"
     return ScientificPlot(
         figure_id=identity([report["analysis_id"], selection, "gibbs-levels-v1"]),
-        title=f"{row['label']} · {conditions['temperature_k']:g} K · {conditions['target']}{suffix}",
+        title=_level_title(row["label"], run["conditions"], str(run.get("id", ""))),
         x_axis=PlotAxis(label="Stationary states", tick_labels={i: v[0] for i, v in enumerate(levels)},
                         major_step=1, bounds=(-.5, len(levels)-.5)),
         y_axis=PlotAxis(label="Relative Gibbs energy", unit="kJ/mol"), datasets=datasets,

@@ -130,6 +130,8 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 
 检查 `single_points.status` 与 `jobs`。回收后，把每项 `review_source` 加入 `output_summaries.parameters.sources`，补上实际 `path` 和所选 `segment_index`，设 `include_thermal_sources:true`。将各行 `thermal_source` 按 job 的 `role` 填回上例的 `prepare.single_points`（`reactant`、`ts`、`product`），不手抄能量。仅缺项会再次给出输入，混用标题或来源应重审。齐全后用返回的 `comparison_request` 调用本工具。基准 `thermal` 与校正 `corrected` 各自计算；只对完全相同的热源、路径与条件，按 G + E(SP) − E(原) 比较。XLSX 的 Comparisons 页和 `comparisons` 返回反应差值变化与正、逆势垒变化，均为校正减基准，单位 kJ/mol。核对 `runs` 各项状态，`ready_for_comparison` 本身不是计算结果。
 
+将 `comparison_request` 加顶层 `plot_path:"barriers.plot.json"` 和 `parameters.plot_reaction:{"label":"transfer","compare":["thermal","corrected"]}` 可并排重开两套 Gibbs 台阶。各自以本组反应物为零，非连续 IRC；左蓝、右橙，差值均右减左。若要比同端点的两个 TS，将两份 `reaction_request` 的 engine 与 parameters 原样放入 `cases`，分别加 id 为 A、B，使用 `parameters.compare:[["A","B"]]` 和 `parameters.plot_reaction:{"label":"transfer","compare":["A","B"]}`。仅比较已核对为同一反应、同一模型且共用两端构象与来源的路径。不同端点仍可能返回净反应差，但不据此归因于过渡态或画双路径图。用 `visualization_scientific_plot` 的 load 和 export 查数值、输出 SVG。
+
 若 `phase:"next"` 的方向行出现 `irc_terminal_connectivity_mismatch`，按公共原子序检查 `terminal_bonds` 与 `expected_bonds`。方向标签不代表反应物或产物。两端恰好对调时只建议 `assignment_candidate`，不会交换方向或写错误的优化输入。确认编号、成键阈值和反应定义后才用该建议更新 `prepare.irc.expected_assignment` 并重新调用；两向回到同一侧时不推断分配。此筛查不替代最终优化、频率、立体化学与 RMSD 复核。
 
 从已复核的虚频分别试做正、负位移的极小值优化时，先 `import` TS 输出，再 `vibration` 查看最后一帧的目标位移。将场景的 `source` 整体填入 `mode_review`，也可用下文 `vibration_request` 回读场景的 `source`。按实际 TS（及伴随文件）摘要、段号、溶剂和原子映射替换下例，不要手造标题或沿用示例索引。
