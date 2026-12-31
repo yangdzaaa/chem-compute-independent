@@ -32,7 +32,7 @@
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
-原生 LAMMPS、OpenMM DCD 和 AIMD 用 `detail="full"`，省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
+原生 LAMMPS、OpenMM DCD 和 AIMD 的界面分析用 `detail="full"`（仅体相径向分布可用下文 `detail="rdf"`），省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
 
 跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
 
@@ -893,6 +893,14 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
+
+#### 从 LAMMPS 项目回收生产时序
+
+已准备并回收日志的线性 LAMMPS 项目，可把分析结果里的 `thermo_inputs` 整体传给 `md_analysis_energy_table`。只读各运行目录的 `log.lammps`，核对文件摘要与准备时记录的时间步、单位、阶段范围；不重读 dump 或重启二进制。旧版没有分阶段归一方式记录的准备计划不会生成交接参数。没有交接记录时仍可用 `lammps_final_step`、`lammps_units` 单独检查日志分段均值；不能由 dump 输出间隔反推积分步长。另核对 stdout 和 stderr 中有无引擎错误。
+
+- 只拼接声明 dump 后的各个 run，排除此前的最小化、预热。若后续项目明确从 restart 续算，把各自的 `thermo_inputs` 按顺序放进首份请求的 `lammps_restarts`（最多再接 15 份，所有日志共不超过 32 MiB）。各段选同一列 `column`，例如 `Press`、`Temp` 或 `TotEng`。要求同一单位制、固定积分步长、阶段端点吻合且相邻边界实测值一致，公共端点只计一次。无法核对时分开分析；边界一致不证明重启链真实连续，也不构成独立副本。
+- 使用原始整数步号，零步对应 0 ps，`real` 积分步长按 fs、`metal` 按 ps。可传绝对 `production_start_ps`（含端点）。压强换算为 bar，温度 K，能量 kJ/mol，保留是否按原子归一。均值按实测行等权；非均匀时钟不给等间隔采样诊断，不补点。
+- 默认只读。额外给 `"execute":true,"thermo_report":{"destination":"review"}` 才写入首份运行目录下的新目录。查看 `dynamics.csv` 的原值、换算值、`selected` 与阶段号，和 `analysis.json` 的 `stages`（零基对应日志和原表序号）。`thermo.plot.json`、`thermo.png` 显示选中记录，非均匀时只画散点；超 1024 点时仅显示首尾和分组极值，CSV 与统计仍使用原始记录。
 
 #### 复核 OpenMM 生产段温压和能量
 

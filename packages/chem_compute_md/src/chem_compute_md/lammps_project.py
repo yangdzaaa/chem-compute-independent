@@ -95,6 +95,7 @@ def inspect_deck(deck, input_names, first_step=0):
     dump_closed = False
     fixes = {}
     stages = []
+    norm = False
     for line in deck.splitlines():
         fields = line.split("#", 1)[0].split()
         if not fields:
@@ -186,6 +187,12 @@ def inspect_deck(deck, input_names, first_step=0):
                     raise ValueError(
                         "LAMMPS long-range Coulomb requires kspace_style before dynamics"
                     )
+            if key == "thermo_style":
+                norm = False
+            if key == "thermo_modify" and "norm" in args:
+                for i, option in enumerate(args):
+                    if option == "norm":
+                        norm = args[i + 1 : i + 2] in (["yes"], ["on"], ["true"], ["1"])
             if key == "run":
                 if len(args) != 1 or not args[0].isdigit() or not int(args[0]):
                     raise ValueError("LAMMPS run requires positive literal steps")
@@ -212,6 +219,7 @@ def inspect_deck(deck, input_names, first_step=0):
                 stages.append(
                     dict(
                         start_step=start,
+                        thermo_per_atom=norm,
                         end_step=first_step + steps,
                         integrators=integrators,
                         group_coverage="all" if groups == ["all"] else "unverified",
@@ -460,7 +468,12 @@ class LammpsProjectEngine(NativeProjectEngine):
             with path.open(errors="replace") as stream:
                 if any(ENGINE_ERROR.search(line) for line in stream):
                     raise ValueError(f"engine error or lost atoms in {name}")
+        from chem_compute_md.lammps_thermo import thermo_inputs
+
+        handoff = thermo_inputs(workdir, observation, column)
         runs = thermo_runs(workdir / "log.lammps", column, observation["last_step"], style)
+        if handoff and handoff != thermo_inputs(workdir, observation, column):
+            raise ValueError("LAMMPS log changed during analysis")
         return {
             "status": "ok",
             "output_parsed": True,
@@ -468,6 +481,7 @@ class LammpsProjectEngine(NativeProjectEngine):
             "column": column,
             "native_units": style,
             "runs": runs,
+            **({"thermo_inputs": handoff} if handoff else {}),
             "trajectory": str(workdir / observation["trajectory"]),
             "native": observation["native"],
             "expected_last_step": observation["last_step"],

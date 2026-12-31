@@ -107,6 +107,14 @@ def tools() -> list[ToolSpec]:
         "time_unit": {"enum": ["fs", "ps", "ns"]},
     }
     temperature = {"type": "number", "exclusiveMinimum": 0}
+    lammps_production = object_schema({
+        "units":{"enum":["real","metal"]},
+        "dt":{"type":"number","exclusiveMinimum":0},
+        "stage_steps":{"type":"array","minItems":2,"items":{"type":"integer","minimum":0}},
+        "per_atom":{"type":"array","minItems":1,"items":{"type":"boolean"}},
+        "restart":{"type":"boolean"},
+        "deck_sha256":digest, "log_sha256":digest, "manifest_sha256":digest,
+    },required=["units","dt","stage_steps","per_atom","restart","deck_sha256","log_sha256","manifest_sha256"])
     step_clock = object_schema({
         "dt_ps": {"type": "number", "exclusiveMinimum": 0},
         "origin_ps": {"type": "number"},
@@ -494,7 +502,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a table column or pass thermo_inputs from a complete unbiased OpenMM run to check all production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
+            description="Summarize a table column or pass thermo_inputs from a complete unbiased OpenMM run or a checked LAMMPS project to check production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
@@ -504,7 +512,7 @@ def tools() -> list[ToolSpec]:
                     "thermo_report":object_schema({
                         "destination":{"type":"string","minLength":1},
                     }, required=["destination"]) | {
-                        "description":"OpenMM only. With execute=true, write full production CSV per seed and one selected trace to a new report directory directly under path. Never edits existing outputs."
+                        "description":"OpenMM or LAMMPS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
                     "openmm_production": object_schema({
                         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
@@ -516,7 +524,11 @@ def tools() -> list[ToolSpec]:
                     },required=["seeds","temperature","manifest_sha256"]) | {
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
                     },
-                    "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM only. Inclusive absolute simulation time, not elapsed production time."},
+                    "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press or a supported energy column."},
+                    "lammps_restarts":{"type":"array","minItems":1,"maxItems":15,
+                        "description":"Additional ordered LAMMPS project thermo_inputs with the same column and clock. All logs combined up to 32 MiB. Requires a shared step and agreeing selected value; does not establish checkpoint lineage.",
+                        "items":object_schema({"path":{"type":"string"},"column":{"type":"string"},"lammps_production":lammps_production},required=["path","column","lammps_production"])},
+                    "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM or LAMMPS project only. Inclusive absolute simulation time, not elapsed production time."},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
                     "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
                     "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
@@ -1264,13 +1276,14 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
     report = arguments.get("thermo_report")
-    if bool(report) != arguments.get("execute", False) or (report and "openmm_production" not in arguments):
-        raise ValueError("thermo_report requires openmm_production and execute=true")
-    if "openmm_production" in arguments:
-        from chem_compute_md.openmm_thermo import summarize
-
+    production = "openmm_production" in arguments or "lammps_production" in arguments
+    if bool(report) != arguments.get("execute", False) or (report and not production):
+        raise ValueError("thermo_report requires project thermo_inputs and execute=true")
+    if "lammps_restarts" in arguments and "lammps_production" not in arguments:
+        raise ValueError("lammps_restarts requires a primary lammps_production input")
+    if production:
         if set(arguments) & {"lammps_final_step", "continuous_restart", "lammps_units", "delimiter"}:
-            raise ValueError("OpenMM thermo_inputs cannot be mixed with other table options")
+            raise ValueError("project thermo_inputs cannot be mixed with other table options")
         paths = _project_paths(arguments["path"])
         try:
             destination = paths.destination(report["destination"]) if report else None
@@ -1278,13 +1291,27 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             raise ValueError("thermo destination_already_exists") from exc
         if destination and (destination.parent != paths.root or destination.name.startswith("seed-")):
             raise ValueError("thermo_report requires a new non-seed directory under the run root")
-        result = summarize(
-            paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0),
-            destination=destination,
-        )
+        if "lammps_production" in arguments:
+            from chem_compute_md.lammps_thermo import summarize as summarize_lammps
+
+            if "openmm_production" in arguments:
+                raise ValueError("choose one thermo engine")
+            logs = [(paths.file("log.lammps"), arguments["lammps_production"])]
+            for follow in arguments.get("lammps_restarts", []):
+                if follow["column"] != column:
+                    raise ValueError("use the same column for every LAMMPS log")
+                logs.append((_project_paths(follow["path"]).file("log.lammps"), follow["lammps_production"]))
+            result = summarize_lammps(logs, column, arguments.get("production_start_ps", 0), destination)
+        else:
+            from chem_compute_md.openmm_thermo import summarize
+
+            result = summarize(
+                paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0),
+                destination=destination,
+            )
         return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
     if "production_start_ps" in arguments:
-        raise ValueError("production_start_ps requires openmm_production")
+        raise ValueError("production_start_ps requires project thermo_inputs")
     if "lammps_final_step" in arguments:
         from chem_compute_md.thermo_log import thermo_runs
 

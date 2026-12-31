@@ -1,6 +1,9 @@
 """Inspect completed LAMMPS thermo blocks separately across restarts."""
 
+import math
 import re
+from pathlib import Path
+from typing import Any
 
 # LAMMPS Error::one includes a rank, sometimes also tagged by the launcher.
 # Match diagnostic lines, excluding echoed input, comments and variable names.
@@ -11,7 +14,7 @@ ENGINE_ERROR = re.compile(
 )
 
 
-def _conversion(column, style):
+def _conversion(column: str, style: str) -> tuple[str, float]:
     if style not in ("real", "metal"):
         raise ValueError("unsupported LAMMPS unit style")
     if column in ("TotEng", "PotEng", "KinEng", "E_pair", "E_mol"):
@@ -25,7 +28,16 @@ def _conversion(column, style):
     raise ValueError("no unit conversion for this thermo column")
 
 
-def thermo_runs(path, column, expected_step, style=None, continuous=False):
+def thermo_runs(
+    path: Path,
+    column: str,
+    expected_step: int,
+    style: str | None = None,
+    continuous: bool = False,
+    *,
+    tables: list[Any] | None = None,
+    dt: float | None = None,
+) -> list[dict[str, Any]]:
     import numpy as np
     from pymatgen.io.lammps.outputs import parse_lammps_log
 
@@ -49,11 +61,17 @@ def thermo_runs(path, column, expected_step, style=None, continuous=False):
             words = line.split()
             if style and words[:1] == ["units"] and words[1:2] != [style]:
                 raise ValueError("LAMMPS unit declaration conflicts with log")
+            if (
+                dt is not None
+                and words[:1] == ["timestep"]
+                and (len(words) < 2 or not math.isclose(float(words[1]), dt))
+            ):
+                raise ValueError("LAMMPS timestep conflicts with project clock")
             if ENGINE_ERROR.search(line):
                 raise ValueError("engine error or lost atoms")
     if pending:
         raise ValueError("incomplete final LAMMPS thermo run")
-    result = []
+    result: list[dict[str, Any]] = []
     for table in parse_lammps_log(str(path)):
         if table.empty or "Step" not in table or column not in table:
             raise ValueError("missing thermo data")
@@ -63,7 +81,9 @@ def thermo_runs(path, column, expected_step, style=None, continuous=False):
             raise ValueError("nonfinite thermo or non-increasing steps")
         if not np.equal(steps, np.trunc(steps)).all():
             raise ValueError("non-integer thermo step")
-        extra = {}
+        extra: dict[str, Any] = {}
+        if tables is not None:
+            tables.append(table)
         if continuous and result:
             if steps[0] != result[-1]["end_step"] or not np.isclose(
                 values[0], result[-1]["last"], rtol=1e-7, atol=1e-10

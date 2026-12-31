@@ -1,4 +1,4 @@
-"""Portable, per-seed production tables and one selected thermodynamic trace."""
+"""Portable OpenMM or LAMMPS production tables and a selected thermodynamic trace."""
 
 from __future__ import annotations
 
@@ -44,9 +44,11 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
     column, unit = result["column"], result["unit"]
     datasets = []
     sampled = False
-    for row, series in zip(result["replicas"], traces, strict=True):
-        seed = row["seed"]
-        filename = f"seed-{seed}.csv"
+    lammps = "lammps_runs" in result
+    irregular = lammps and not result["uniform_steps"]
+    for row, series in zip([result] if lammps else result["replicas"], traces, strict=True):
+        key = "dynamics" if lammps else f"seed-{row['seed']}"
+        filename = f"{key}.csv"
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
         writer.writerow(series)
@@ -60,8 +62,8 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
         sampled |= reduced
         datasets.append(
             dict(
-                dataset_id=f"seed-{seed}",
-                label=f"Seed {seed}",
+                dataset_id=key,
+                label="Observed" if lammps else f"Seed {row['seed']}",
                 x_unit="ps",
                 y_unit=unit,
                 points=[
@@ -82,7 +84,9 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
                     else "All selected production records.",
                 ),
                 style=dict(
-                    marker="circle" if len(values) < 80 else "none", marker_size_pt=3, width_pt=1.1
+                    marker="circle" if irregular or len(values) < 80 else "none",
+                    marker_size_pt=3,
+                    width_pt=0 if irregular else 1.1,
                 ),
             )
         )
@@ -99,9 +103,17 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
     plot = ScientificPlot.model_validate(
         dict(
             figure_id="thermo",
-            title="OpenMM production" + (" (sampled extrema)" if sampled else ""),
+            kind="scatter" if irregular else "line",
+            title=("LAMMPS" if lammps else "OpenMM")
+            + " production"
+            + (" (sampled extrema)" if sampled else ""),
             x_axis=dict(label="Simulation time", unit="ps"),
-            y_axis=dict(label=LABELS[column], unit=unit),
+            y_axis=dict(
+                label=(column + (" per atom" if result["energy_per_atom"] else ""))
+                if lammps
+                else LABELS[column],
+                unit=unit,
+            ),
             datasets=datasets,
             guides=guides,
             style=_style()
@@ -114,7 +126,9 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
 
 def publish(destination: Path, result: JsonDict, traces: list[JsonDict]) -> JsonDict:
     manifest: JsonDict = dict(
-        schema_version="chem.compute.md.openmm-thermo.v1",
+        schema_version="chem.compute.md.lammps-thermo.v1"
+        if "lammps_runs" in result
+        else "chem.compute.md.openmm-thermo.v1",
         file_sha256={},
         source_manifest_sha256=result["manifest_sha256"],
         column=result["column"],
