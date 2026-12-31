@@ -4,6 +4,17 @@
 
 开发仓库只用于修改代码。安装目录保存程序，实际项目目录保存任务，外部证据目录保存授权和执行证据。这三个目录应分开；程序会拒绝把源码或安装目录及其子目录当作实际项目。
 
+## 监控与原会话连接
+
+监控直发使用发行依赖中的 `aiohttp` 访问当前用户持有的本机 Unix 套接字。默认检查
+`$CODEX_HOME/app-server-control/app-server-control.sock`（未设置 `CODEX_HOME` 时使用 `~/.codex`）。
+若已有持有原会话的 [Codex App Server](https://developers.openai.com/codex/app-server/)，可在启动 MCP 的环境中设置
+`CHEM_COMPUTE_CODEX_APP_SERVER_SOCKET` 为该私有套接字的绝对路径。不要传网络地址，也不要为接管已打开的会话另起服务。
+worker 只检查原会话及活动轮次，忙时调用 `turn/steer` 并校验轮次 ID，空闲时调用 `turn/start`。不会创建替代会话、强制恢复未加载的会话或中断其他工作。
+
+桌面宿主未开放套接字时，绑定会话的 MCP 服务与 worker 在相同用户、临时目录和 `CHEM_COMPUTE_EVIDENCE_ROOT` 下可以通过一次性本机连接把提醒带入下一次工具回执。窗口为 8 秒。
+未能接入时按[投递与确认](MCP_USAGE.md)处理。安装不会启用桌面钩子，也不会强制重启旧进程。
+
 ## 本机托管安装
 
 本机 macOS 使用现有共享 Python，不为每次升级创建环境。在主工作区执行以下命令，每次使用新的发行目录。

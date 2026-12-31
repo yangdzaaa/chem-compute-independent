@@ -242,6 +242,9 @@ def _start(arguments: JsonDict) -> JsonDict:
         "sampled_count": 0,
         "suppressed_event_count": 0,
         "wake_count": 0,
+        "queued_count": 0,
+        "delivery_status": "none",
+        "awaiting_acknowledgement": False,
         "last_sampled_at": None,
         "last_notified_at": None,
         "consecutive_observation_failures": 0,
@@ -300,6 +303,8 @@ def _start(arguments: JsonDict) -> JsonDict:
                     "monitor_dir": str(directory),
                     "job_ids": settings["job_ids"],
                     "thread_id": settings["codex_thread_id"],
+                    "delivery_mode": current.get("delivery_mode", "queue"),
+                    "effective_notification_profile": current.get("effective_notification_profile"),
                     "registration_reused": True,
                     "can_promote_to_success": False,
                 }
@@ -319,6 +324,7 @@ def _start(arguments: JsonDict) -> JsonDict:
         "pid": child_pid,
         "monitor_dir": str(directory),
         "poll_seconds": settings["poll_seconds"],
+        "delivery_mode": settings["delivery_mode"],
         "effective_notification_profile": settings["effective_notification_profile"],
         "notification_reason": settings["notification_reason"],
         "deadline": datetime.fromtimestamp(state["deadline"], UTC).isoformat(),
@@ -326,9 +332,11 @@ def _start(arguments: JsonDict) -> JsonDict:
         "codex_wakeup": {
             "enabled": bool(settings["codex_thread_id"]),
             "mode": "event_driven" if settings["codex_thread_id"] else "not_bound",
-            "mechanism": "codex queue --thread <current-thread> --resume"
-            if settings["codex_thread_id"]
-            else None,
+            "delivery_mode": settings["delivery_mode"],
+            "mechanism": (
+                "codex queue --thread <current-thread> --resume" if settings["delivery_mode"] == "queue"
+                else "Codex App Server or a bound MCP response, with safe queue fallback"
+            ) if settings["codex_thread_id"] else None,
             "thread_id": settings["codex_thread_id"],
             "event_types": sorted(WAKEUP_EVENT_TYPES),
             "wake_on": settings["wake_on"],
@@ -431,6 +439,7 @@ def register_submission_monitor(arguments: JsonDict, result: JsonDict) -> JsonDi
         "thread_id": (receipt.get("codex_wakeup") or {}).get("thread_id")
         or receipt.get("thread_id"),
         "registration_reused": receipt.get("registration_reused", False),
+        "delivery_mode": receipt.get("delivery_mode"),
         "effective_notification_profile": receipt.get("effective_notification_profile"),
         "notification_reason": receipt.get("notification_reason"),
         "submission_preserved": True,

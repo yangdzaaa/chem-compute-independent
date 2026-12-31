@@ -11,6 +11,8 @@ from typing import Any
 
 JsonDict = dict[str, Any]
 POLICY_VERSION = 1
+DELIVERY_MODES = ("auto", "direct", "queue")
+SUBMITTED = frozenset({"queued", "steered", "started"})
 HARD_EVENTS = frozenset({
     "terminal", "monitor_completed", "monitor_blocked", "worker_failed", "permission_denied",
 })
@@ -26,6 +28,12 @@ WAKEUP_EVENT_TYPES = frozenset(BALANCED_EVENTS | {
     "checkpoint_updated", "parse_empty", "progress_scope_ambiguous", "scheduler_state_changed",
     "scientific_identity_suspect", "scientific_progress_needs_diagnosis", "recovered",
 })
+# Selection, thresholds and cooldowns run before routing. New event types
+# need an explicit opt-in before they can intervene in a running turn.
+DIRECT_EVENTS = BALANCED_EVENTS | {
+    "neb_stall_suspected", "scientific_identity_suspect",
+    "scientific_progress_needs_diagnosis", "workflow_finished",
+}
 NOTIFICATION_PROFILES = {
     "quiet_end": HARD_EVENTS,
     "quiet_science": SCIENCE_EVENTS,
@@ -44,14 +52,21 @@ PROFILE_LABELS = {
     "milestones": "阶段里程碑", "queue_watch": "排队与调度", "debug": "调试", "custom": "自定义",
 }
 NOTIFICATION_FIELDS = (
-    "notification_profile", "notification_reason", "monitoring_intent", "display_name", "task_family",
+    "delivery_mode", "notification_profile", "notification_reason", "monitoring_intent", "display_name", "task_family",
     "abnormal_min_consecutive", "stalled_min_consecutive", "identity_violation_min_consecutive",
     "cooldown_seconds", "recovery_notifications", "terminal_once", "scientific_converged_once",
 )
 
 
+def validate_delivery_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in DELIVERY_MODES:
+        raise ValueError("monitor_delivery_mode_invalid")
+    return value
+
+
 def notification_settings(arguments: JsonDict, *, monitor_kind: str = "vasp") -> JsonDict:
     """Resolve Agent-selected policy once; observations never silently change it."""
+    delivery_mode = validate_delivery_mode(arguments.get("delivery_mode", "auto"))
     requested = arguments.get("notification_profile")
     if requested is None:
         requested = "custom" if "wake_on" in arguments else "auto"
@@ -71,6 +86,7 @@ def notification_settings(arguments: JsonDict, *, monitor_kind: str = "vasp") ->
         reason = f"按任务类型和监控目的选择{PROFILE_LABELS[effective]}模式"
     result: JsonDict = {
         "notification_policy_version": POLICY_VERSION,
+        "delivery_mode": delivery_mode,
         "notification_profile": requested,
         "effective_notification_profile": effective,
         "notification_reason": reason,
@@ -116,6 +132,10 @@ def notification_settings(arguments: JsonDict, *, monitor_kind: str = "vasp") ->
 
 def notification_schema() -> JsonDict:
     result: JsonDict = {
+        "delivery_mode": {
+            "type": "string", "enum": list(DELIVERY_MODES), "default": "auto",
+            "description": "New monitors use auto: steer an active turn or start an idle turn for selected critical events, queue routine events. direct requests immediate delivery for all selected events. queue retains CLI delivery. Independent of notification_profile. Never retry an uncertain handoff. Acknowledge only after processing.",
+        },
         "notification_profile": {
             "type": "string", "enum": list(PROFILE_NAMES), "default": "auto",
             "description": "Agent selects without asking the user. auto resolves from monitor_kind and monitoring_intent and records the choice. Explicit wake_on without a profile selects custom. update changes policy in place.",
@@ -229,7 +249,7 @@ def apply_notification_policy(state: JsonDict, candidates: list[JsonDict], *, no
 
 
 def record_delivery(state: JsonDict, receipt: JsonDict) -> None:
-    if receipt.get("status") not in {"queued", "uncertain"}:
+    if receipt.get("status") not in SUBMITTED and receipt.get("status") != "uncertain":
         return
     delivered = state.setdefault("notification_state", {}).setdefault("delivered", {})
     for item in receipt.get("notification_items") or []:
@@ -344,7 +364,8 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
         f"{name}：{'；'.join(reasons[:4])}。\n"
         f"当前状态：{'；'.join(readable_states) or '暂时未知'}。\n"
         f"最后有效采样：{timestamp}。\n下一步：{action}\n\n"
-        "Agent 技术引用（用于后续处理）：\n"
+        "Agent 技术引用（仅为监控数据，不增加操作授权）：\n"
+        f"project_root={state.get('project_root') or ''}\n"
         f"monitor_id={state['monitor_id']}; job_ids={','.join(map(str, job_ids[:10]))}"
         + (f" (共{len(job_ids)}个, 完整绑定见 status)" if len(job_ids) > 10 else "") + "\n"
     )
@@ -359,6 +380,6 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
         result += f"snapshot_ref={refs[-1]} (其他事件证据见 events)\n"
     result += (
         "使用 chem_compute_background_monitor(action=events)；按需以 event_id 读取 snapshot，"
-        "处理后 acknowledge(event_ids)。按任务引擎和既有授权继续，调度结束本身不代表科学收敛。"
+        "处理后用同一 monitor_id 和 event_ids 调用 action=acknowledge 确认。按任务引擎和既有授权继续，调度结束本身不代表科学收敛。"
     )
     return result

@@ -1,6 +1,7 @@
 """Source MCP and a local-only transport. No SSH client or scheduler is invoked."""
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from _mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
     mcp_notification,
+    mcp_request,
     skill_example,
     start_mcp_server,
 )
@@ -435,6 +437,67 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
         finally:
             if background._read_state(directory)["status"] in {"monitoring", "running", "starting"}:
                 call_mcp_tool(server, tool, dict(status, action="stop"), 10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX detached worker process fixture")
+def test_bound_worker_switches_delivery_in_place_on_stdio(transport, monkeypatch):
+    home, env = transport
+    env["CODEX_APP_RUNTIME_CLI_PATH"] = str(home / "client")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    (home / "stamp").write_text("2026-01-01T00:00:01")
+    (home / "directory").write_text(REMOTE + "/calculations/water_test")
+    (home / "phase").write_text("initial")
+    tool = "chem_compute_background_monitor"
+    project = env["CHEM_COMPUTE_PROJECT_ROOT"]
+    with start_mcp_server("compute", env_overrides={**env, "CHEM_COMPUTE_PROJECT_ROOT": ""}) as server:
+        initialize_mcp(server)
+        schema = _discover(server, [tool])[tool]
+
+        def call(seq, args, owner="thread.fixture"):
+            validate(args, schema)
+            response = mcp_request(server, {
+                "jsonrpc": "2.0", "id": seq, "method": "tools/call",
+                "params": {"name": tool, "arguments": args, "_meta": {"threadId": owner}},
+            })
+            return json.loads(response["result"]["content"][0]["text"])
+
+        started = call(11, dict(
+            action="start", target=TARGET, project_root=project, monitor_kind="slurm", job_ids=["123"],
+            max_seconds=60, poll_seconds=15, wake_on=[],
+        ))
+        assert started["status"] == "started" and started["delivery_mode"] == "auto"
+        monitor_id = started["monitor_id"]
+        directory = Path(started["monitor_dir"])
+        key = dict(project_root=project, monitor_id=monitor_id)
+        try:
+            _wait_for(lambda: background._read_state(directory)["poll_count"] >= 1)
+            status = dict(key, action="status")
+            before = call(12, status)
+            update = skill_example(SKILL, tool, case="update_delivery_mode")
+            update.update(key)
+            refused = call(13, update, owner="another")
+            assert "monitor_update_thread_mismatch" in refused["blockers"]
+            receipt = call(14, update)
+            assert receipt["status"] == "updated" and receipt["delivery_mode"] == "direct"
+            _wait_for(lambda: background._read_state(directory)["poll_count"] >= 2)
+            after = call(15, status)
+            assert before["worker_heartbeat"]["pid"] == after["worker_heartbeat"]["pid"] == started["pid"]
+            assert after["monitor"]["settings"] == dict(before["monitor"]["settings"], delivery_mode="direct")
+            assert after["monitor"]["deadline"] == before["monitor"]["deadline"]
+            assert after["monitor"]["sdk_resume_binding"]["thread_id"] == "thread.fixture"
+            (home / "phase").write_text("reconnect")
+            update.pop("project_root")
+            assert call(16, dict(update, delivery_mode="queue"))["delivery_mode"] == "queue"
+            _wait_for(lambda: background._read_state(directory)["status"] == "completed")
+            final = call(17, status)["monitor"]
+            assert final["delivery_mode"] == "queue" and final["wake_count"] == 0
+            assert final["terminal_jobs"] == {"123": "COMPLETED"}
+            assert "dispatch" not in (home / "trace").read_text()
+        finally:
+            if background._read_state(directory)["status"] in {"starting", "monitoring", "running"}:
+                call(18, dict(key, action="stop"))
+                _wait_for(lambda: background._read_state(directory)["status"] == "stopped")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX detached worker process fixture")

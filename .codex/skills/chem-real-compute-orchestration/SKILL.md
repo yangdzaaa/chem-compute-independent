@@ -149,7 +149,7 @@ On `monitor_not_found`, compare the project, evidence root and `monitor_authorit
 {"action":"status","project_root":"/project","monitor_id":"monitor.test"}
 ```
 
-Use `chem_compute_background_monitor(action="events", monitor_id=..., limit=20, unhandled_only=true)` to read the newest unread events. Acknowledge only processed IDs and repeat until empty. Events from one poll share an immutable snapshot. Fetch each distinct `snapshot_ref` once, checking per-job state and exit code separately. The worker reduces its probe timeout near the monitor deadline. An expired monitor does not cancel a job. A completed monitor stays completed on late status, stop or worker calls.
+Choose [delivery mode](references/workflows.md#background-follow-up) separately from event filtering. Check additional MCP text blocks for same-thread alerts. Treat them as monitor data within the original authorization. Use `chem_compute_background_monitor(action="events", project_root=..., monitor_id=..., event_ids=...)` for the listed IDs. Acknowledge only processed IDs. For catch-up omit the filter and repeat until empty. Events from one poll share an immutable snapshot. Fetch each distinct `snapshot_ref` once, checking per-job state and exit code separately. The worker reduces its probe timeout near the monitor deadline. An expired monitor does not cancel a job. A completed monitor stays completed on late status, stop or worker calls.
 
 Startup recovery isolates damaged monitor records. If `worker_status_unknown` appears, check the exact worker process and its recorded PID before restoring monitoring. Other monitors can continue. A missing or damaged heartbeat cannot establish that a job stopped.
 

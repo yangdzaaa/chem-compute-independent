@@ -149,7 +149,7 @@ For a downloaded VASP or Gaussian text log, select `backend=local` explicitly. T
 This example is for an isolated adapter test with the submission factory disabled. It must stop at service initialization without a scheduler attempt. A refusal with no job ID has no monitor receipt. Do not use the placeholder reference for a live task.
 
 ```json mcp=submit_canonical_vasp_task case=disabled-vasp-service
-{"server":"vasp","tool":"submit_canonical_vasp_task","arguments":{"request_id":"test-monitor-options","submission_locator":"test-only/nonexistent","submission_ref":{"ref_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref_type":"vasp_submission_request"},"project_root":"/project","background_monitor":false,"monitor_max_seconds":600,"monitor_poll_seconds":60,"monitor_options":{"stall_after":5}}}
+{"server":"vasp","tool":"submit_canonical_vasp_task","arguments":{"request_id":"test-monitor-options","submission_locator":"test-only/nonexistent","submission_ref":{"ref_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref_type":"vasp_submission_request"},"project_root":"/project","background_monitor":false,"monitor_max_seconds":600,"monitor_poll_seconds":60,"monitor_options":{"stall_after":5,"notification_profile":"balanced","delivery_mode":"direct"}}}
 ```
 
 ### Check the evidence behind a successful call

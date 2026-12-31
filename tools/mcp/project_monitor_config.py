@@ -10,6 +10,7 @@ from chem_compute_vasp.scientific_monitor import IntactAdsorbateMonitorProfile
 from chem_compute_vasp.scientific_monitor import validate_profile as validate_scientific_profile
 from chem_mcp_shared import JsonDict, remote_read_path_blocker
 from monitor_notifications import notification_settings
+from project_monitor_codex import control_socket
 from project_monitor_values import (
     MAX_JOB_IDS,
     MAX_POLL_SECONDS,
@@ -137,7 +138,8 @@ def _validated_start(arguments: JsonDict) -> JsonDict:
     codex_cli_path = _codex_cli_path() if codex_thread_id else None
     if (monitor_kind == "slurm" or arguments.get("_submission_followup")) and not codex_thread_id:
         raise ValueError("monitor_current_codex_thread_required")
-    if codex_thread_id and not codex_cli_path:
+    if (codex_thread_id and not codex_cli_path
+            and (notifications["delivery_mode"] != "direct" or control_socket() is None)):
         raise ValueError("monitor_codex_cli_unavailable")
     raw_task_refs = arguments.get("task_refs")
     if raw_task_refs is not None:

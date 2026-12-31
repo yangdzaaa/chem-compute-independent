@@ -133,7 +133,7 @@ def _reset_observation(state: JsonDict, new: JsonDict, *, missed_change: bool) -
         job: value for job, value in (state.get("terminal_jobs") or {}).items() if job in retained
     }
     if state.get("completion_reason") == "all_jobs_terminal" and not requested.issubset(state["terminal_jobs"]):
-        for field in ("completion_reason", "delivery_deadline", "delivery_finished_at", "task_complete"):
+        for field in ("completion_reason", "delivery_deadline", "transport_finished_at", "delivery_finished_at", "task_complete"):
             state.pop(field, None)
         state["status"] = "monitoring"
     for field in (
@@ -188,6 +188,7 @@ def _write_heartbeat(directory: Path, state: JsonDict) -> None:
         "monitor_id": str(state.get("monitor_id") or directory.name),
         "pid": os.getpid(),
         "heartbeat_at": _utc_now(),
+        "supports_delivery_mode": True,
         "status": state.get("status"),
         "poll_count": state.get("poll_count", 0),
     }

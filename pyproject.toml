@@ -34,6 +34,7 @@ conflicts = [
 
 [dependency-groups]
 dev = [
+  "aiohttp>=3.12,<4",
   "cclib>=1.8.1,<2",
   "pre-commit>=4.0",
   "pytest>=8.0",

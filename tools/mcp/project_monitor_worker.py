@@ -70,7 +70,8 @@ def monitor_tick(
     settings = state["settings"]
     observation_revision = state.get("observation_revision")
     needs_delivery_window = settings.get("monitor_kind") == "slurm" or (
-        settings.get("submission_followup") and settings.get("codex_thread_id")
+        (settings.get("submission_followup") or settings.get("delivery_mode"))
+        and settings.get("codex_thread_id")
     )
     if now >= float(state["deadline"]):
         event = {

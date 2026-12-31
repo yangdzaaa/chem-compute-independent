@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import monitor_storage
 from chem_mcp_shared import JsonDict
-from monitor_notifications import NOTIFICATION_FIELDS
+from monitor_notifications import NOTIFICATION_FIELDS, validate_delivery_mode
 from project_monitor_config import _monitor_directory, _validated_start
 from project_monitor_delivery import _refresh_notification_delivery
 from project_monitor_process import (
@@ -30,7 +31,6 @@ from project_monitor_store import (
     _atomic_json,
     _file_lock,
     _load_events,
-    _load_wakeup_receipts,
     _observation_changed,
     _read_state,
     _reload_monitor_settings,
@@ -45,7 +45,46 @@ from project_monitor_values import (
     _recoverable_monitor,
     _recovering_status,
     _utc_now,
+    current_sdk_monitor_thread,
 )
+from servers.authorization import EVIDENCE_ROOT_ENV, configured_authorization_context
+
+
+def _resolve_delivery_update(arguments: JsonDict, monitor_id: str) -> JsonDict:
+    """Find an existing binding without inferring a project from the server cwd."""
+    root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT")
+    if root and Path(root).is_absolute():
+        return {**arguments, "project_root": root}
+    thread = current_sdk_monitor_thread()
+    base = Path(os.environ.get(EVIDENCE_ROOT_ENV) or "")
+    if not (thread and arguments.keys() == {"action", "monitor_id", "delivery_mode"}
+            and base.is_absolute() and base.is_dir() and base.resolve() == base
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", monitor_id)):
+        raise ValueError("monitor_project_root_required")
+    # Probe the exact ID only. Never follow a link, read another monitor,
+    # create a project, or choose among multiple matches.
+    scopes = [base]
+    projects = base / "projects"
+    if not projects.is_symlink() and projects.is_dir():
+        scopes.extend(child for child in projects.iterdir() if re.fullmatch("[0-9a-f]{16}", child.name))
+    matches = []
+    for scope in scopes:
+        parent = scope / "background-monitors"
+        path = parent / monitor_id
+        if not scope.is_symlink() and not parent.is_symlink() and path.is_dir() and path.resolve() == path:
+            matches.append(path)
+    if len(matches) != 1:
+        raise ValueError("monitor_project_root_required")
+    state = _read_state(matches[0])
+    if ((state.get("sdk_resume_binding") or {}).get("thread_id") != thread
+            or (state.get("codex_wakeup") or {}).get("thread_id") != thread
+            or not state.get("project_root") or state.get("monitor_id") != monitor_id):
+        raise ValueError("monitor_update_binding_mismatch")
+    resolved = {**arguments, "project_root": state["project_root"]}
+    context = configured_authorization_context(resolved, create_directories=False)
+    if Path(context["evidence_root"]) != matches[0].parent.parent:
+        raise ValueError("monitor_update_binding_mismatch")
+    return resolved
 
 
 def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
@@ -74,35 +113,21 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
             return {"status": "worker_upgrade_required", "monitor_id": state["monitor_id"],
                     "reason": "正在运行的旧版进程不支持热更新; 保留其控制与读取, 升级工作进程后可使用同一监视器 ID。"}
         changes = {key: value for key, value in arguments.items() if key in allowed}
-        merged = {**state["settings"], **changes}
-        # Persisted options include VASP defaults even for Slurm-only workers.
-        # Validate explicit overrides but do not replay those derived fields.
-        if merged.get("monitor_kind") == "slurm":
-            for field in ("stall_after", "walltime_minimum_loops"):
-                if field not in changes:
-                    merged.pop(field, None)
-        # An explicitly unbound registration must not adopt the updating process's chat.
-        merged["codex_thread_id"] = merged.get("codex_thread_id") or ""
-        for field in ("job_ids", "workdirs"):
-            values = merged.get(field)
-            if isinstance(values, list):
-                merged[field] = list(dict.fromkeys(str(value).strip() for value in values))
-        # Re-select profile defaults only when policy selection changes, never replay old events.
-        if ("notification_profile" in changes or (
-            "monitoring_intent" in changes and merged.get("notification_profile") != "custom"
-        )) and "wake_on" not in changes:
-            merged.pop("wake_on", None)
-            for field in ("abnormal_min_consecutive", "stalled_min_consecutive", "identity_violation_min_consecutive", "cooldown_seconds", "notification_reason"):
-                if field not in changes:
-                    merged.pop(field, None)
-        elif "wake_on" in changes and "notification_profile" not in changes:
-            merged["notification_profile"] = "custom"
-        original_max = merged["max_seconds"]
-        merged["max_seconds"] = max(original_max, merged.get("poll_seconds", 180))
-        settings = _validated_start(merged)
-        settings["max_seconds"] = original_max
-        if state["settings"].get("submission_followup"):
-            settings["submission_followup"] = True
+        thread = current_sdk_monitor_thread()
+        bound = (state.get("codex_wakeup") or {}).get("thread_id")
+        if "delivery_mode" in changes and thread and bound and bound != thread:
+            raise ValueError("monitor_update_thread_mismatch")
+        if ("delivery_mode" in changes and "delivery_mode" not in state["settings"]
+                and _worker_is_alive(directory) is not False):
+            # A new worker may be running with an unchanged legacy state.
+            heartbeat = _worker_receipt(directory / "heartbeat.json") or {}
+            process = _worker_receipt(directory / "process.json") or {}
+            if not (heartbeat.get("supports_delivery_mode") is True
+                    and heartbeat.get("monitor_id") == state["monitor_id"]
+                    and type(process.get("pid")) is int and process["pid"] == heartbeat.get("pid")):
+                return {"status": "worker_upgrade_required", "monitor_id": state["monitor_id"],
+                        "reason": "尚未确认当前进程支持切换投递方式。保留原监控和作业。"}
+        settings = _updated_settings(state["settings"], changes)
         observation_changed = _observation_changed(state["settings"], settings)
         if observation_changed:
             if state["status"] not in {"starting", "monitoring", "running", "event_ready"}:
@@ -122,10 +147,53 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         _append_registry_event(directory, action="updated")
         return {
             "status": "updated", "monitor_id": state["monitor_id"], "settings_revision": revision,
+            "delivery_mode": settings.get("delivery_mode", "queue"),
             "deadline": datetime.fromtimestamp(state["deadline"], UTC).isoformat(),
             "settings": settings, "worker_reload": "next_poll_or_sleep_check",
             "remote_job_changed": False,
         }
+
+
+def _updated_settings(previous: JsonDict, changes: JsonDict) -> JsonDict:
+    if changes.keys() == {"delivery_mode"}:
+        # Do not re-resolve executable paths or reselect policy defaults.
+        mode = validate_delivery_mode(changes["delivery_mode"])
+        if mode != "direct" and previous.get("codex_thread_id") and not previous.get("codex_cli_path"):
+            raise ValueError("monitor_codex_cli_unavailable")
+        return {**previous, "delivery_mode": mode}
+    merged = {**previous, **changes}
+    # Persisted options include VASP defaults even for Slurm-only workers.
+    # Validate explicit overrides but do not replay those derived fields.
+    if merged.get("monitor_kind") == "slurm":
+        for field in ("stall_after", "walltime_minimum_loops"):
+            if field not in changes:
+                merged.pop(field, None)
+    # An explicitly unbound registration must not adopt the updating process's chat.
+    merged["codex_thread_id"] = merged.get("codex_thread_id") or ""
+    for field in ("job_ids", "workdirs"):
+        values = merged.get(field)
+        if isinstance(values, list):
+            merged[field] = list(dict.fromkeys(str(value).strip() for value in values))
+    # Re-select profile defaults only when policy selection changes, never replay old events.
+    if ("notification_profile" in changes or (
+        "monitoring_intent" in changes and merged.get("notification_profile") != "custom"
+    )) and "wake_on" not in changes:
+        merged.pop("wake_on", None)
+        for field in ("abnormal_min_consecutive", "stalled_min_consecutive", "identity_violation_min_consecutive", "cooldown_seconds", "notification_reason"):
+            if field not in changes:
+                merged.pop(field, None)
+    elif "wake_on" in changes and "notification_profile" not in changes:
+        merged["notification_profile"] = "custom"
+    original_max = merged["max_seconds"]
+    merged["max_seconds"] = max(original_max, merged.get("poll_seconds", 180))
+    settings = _validated_start(merged)
+    settings["max_seconds"] = original_max
+    if previous.get("submission_followup"):
+        settings["submission_followup"] = True
+    if "delivery_mode" not in merged:
+        # A policy update cannot upgrade a running legacy executable.
+        settings.pop("delivery_mode", None)
+    return settings
 
 
 def _explicit_renewal(state: JsonDict, arguments: JsonDict) -> bool:
@@ -146,6 +214,15 @@ def _explicit_renewal(state: JsonDict, arguments: JsonDict) -> bool:
     return True
 
 
+def _event_ids(arguments: JsonDict) -> list[str]:
+    ids = arguments.get("event_ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+            or any(not isinstance(key, str) or not key.strip() for key in ids)
+            or len(ids) != len(set(ids))):
+        raise ValueError("monitor_event_ids_required_or_invalid")
+    return ids
+
+
 def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) -> JsonDict:
     action = str(arguments.get("action") or "").strip().lower()
     if "review_samples" in arguments and action != "assess_events":
@@ -157,17 +234,25 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     if action == "recover_all":
         return recover_background_monitors(arguments.get("evidence_root"))
     monitor_id = str(arguments.get("monitor_id") or "")
+    if action == "update" and "project_root" not in arguments:
+        arguments = _resolve_delivery_update(arguments, monitor_id)
     directory = _monitor_directory(arguments, monitor_id)
     state = _read_state(directory)
     if action == "assess_events":
         return assess_events(directory, state, arguments)
     if action == "update":
+        if (state.get("monitor_id") != monitor_id or (
+            state.get("project_root") and state["project_root"] != str(Path(arguments["project_root"]).resolve())
+        )):
+            raise ValueError("monitor_update_binding_mismatch")
         return _update_monitor(directory, arguments)
     # Detecting a dead worker can dispatch pending wakeups. Acknowledge
     # under the delivery lock before any later status check can send them.
     if action not in {"recover", "stop", "acknowledge"} and not read_only:
         state = _refresh_worker_state(directory, state)
     if action == "recover":
+        if state.get("status") == "delivery_uncertain":
+            _refresh_notification_delivery(directory, state)
         if not _recoverable_monitor(state) and not _explicit_renewal(state, arguments):
             return {
                 "status": "not_recoverable",
@@ -178,6 +263,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         with _file_lock(directory / "recovery.lock"):
             alive = _worker_is_alive(directory)
             state = _read_state(directory)
+            if state.get("status") == "delivery_uncertain":
+                _refresh_notification_delivery(directory, state)
             renew = _explicit_renewal(state, arguments)
             if not _recoverable_monitor(state) and not renew:
                 return {
@@ -203,7 +290,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 previous = state["deadline"]
                 state["settings"]["max_seconds"] = arguments["max_seconds"]
                 state["deadline"] = time.time() + arguments["max_seconds"]
-                for key in ("completion_reason", "delivery_deadline", "delivery_finished_at", "task_complete"):
+                for key in ("completion_reason", "delivery_deadline", "transport_finished_at", "delivery_finished_at", "task_complete"):
                     state.pop(key, None)
                 renewal = {"previous_deadline": previous, "deadline": state["deadline"],
                            "remote_job_changed": False}
@@ -224,12 +311,15 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             return {"status": "recovered", "monitor_id": monitor_id, "pid": pid,
                     "can_promote_to_success": False, **renewal}
     if action == "status":
-        if not read_only:
-            _refresh_notification_delivery(directory, state)
+        history = None if read_only else _load_events(directory, limit=None)
+        attempts = _refresh_notification_delivery(directory, state, history=history)
+        state["delivery_mode"] = state["settings"].get("delivery_mode", "queue")
+        if attempts:
+            state["last_wakeup"] = attempts[-1]
         heartbeat = _worker_receipt(directory / "heartbeat.json") or {}
         process = _worker_receipt(directory / "process.json") or {}
         stamp = _parse_utc_timestamp(heartbeat.get("heartbeat_at"))
-        evidence = {"status": "unknown"}
+        evidence: JsonDict = {"status": "unknown"}
         if (stamp and heartbeat.get("monitor_id") == monitor_id
                 and type(process.get("pid")) is int and 0 < process["pid"] < 2**31
                 and type(heartbeat.get("pid")) is int
@@ -252,7 +342,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 "latest_snapshot_ref": latest,
                 "can_promote_to_success": False,
             }
-        history = _load_events(directory, limit=None)
+        assert history is not None
         # These samples are private input to the stall detector. Retain them
         # in storage and send just the per-directory counts over MCP.
         series = state.pop("trend_history", {})
@@ -265,7 +355,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             "monitor_authority": monitor_storage.authority_backend(),
             "worker_heartbeat": evidence,
             "recent_events": history[-10:],
-            "recent_wakeups": _load_wakeup_receipts(directory)[-10:],
+            "recent_wakeups": attempts[-10:],
             "latest_snapshot_ref": latest,
             "can_promote_to_success": False,
         }
@@ -274,7 +364,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("monitor_event_limit_out_of_range")
         unhandled_only = arguments.get("unhandled_only", True) is not False
-        events = _load_events(directory, limit=None if unhandled_only else limit)
+        event_ids = _event_ids(arguments) if "event_ids" in arguments else None
+        events = _load_events(directory, limit=None if unhandled_only else limit, event_ids=event_ids)
         if unhandled_only:
             events = [event for event in events if not event.get("handled")][-limit:]
         return {"status": "ok", "monitor_id": monitor_id, "events": events, "can_promote_to_success": False}
@@ -345,10 +436,13 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             "can_promote_to_success": False,
         }
     if action == "acknowledge":
+        thread = current_sdk_monitor_thread()
+        bound = (state.get("codex_wakeup") or {}).get("thread_id")
+        original = (state.get("sdk_resume_binding") or {}).get("thread_id")
+        if (original and (thread != original or bound != original)) or (thread and bound and thread != bound):
+            raise ValueError("monitor_acknowledge_thread_mismatch")
         legacy_worker = monitor_storage.legacy_worker_storage(directory)
-        event_ids = [str(value) for value in arguments.get("event_ids") or []]
-        if not event_ids or len(event_ids) > 100 or len(event_ids) != len(set(event_ids)):
-            raise ValueError("monitor_event_ids_required_or_invalid")
+        event_ids = _event_ids(arguments)
         with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "handled.lock"):
             known = {str(item.get("event_id")): item for item in _load_events(directory, event_ids=event_ids)}
             if set(event_ids) - known.keys():
@@ -356,7 +450,9 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             for event_id in event_ids:
                 event = known[event_id]
                 if not event.get("handled"):
-                    event.update(handled=True, handled_at=_utc_now())
+                    event.update(handled=True, handled_at=_utc_now(), delivery_status="acknowledged")
+                    if thread:
+                        event["acknowledged_by_thread_id"] = thread
                     monitor_storage.write(directory, "event:" + event["event_id"], event)
                     if legacy_worker:
                         with (directory / "handled.jsonl").open("a", encoding="utf-8") as handle:

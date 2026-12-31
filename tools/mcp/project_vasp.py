@@ -1887,6 +1887,7 @@ def project_vasp_tools(executor, *, facade=None):
 def _project_vasp_action_tools(actions):
     from chem_compute_campaign.free_energy_profile import CHEProfile, SiteComparison
     from mcp_schemas import neb_restart_schema
+    from project_monitor_catalog import submission_monitor_options_schema
 
     profile_schema = CHEProfile.model_json_schema()
     profile_definitions = profile_schema.pop("$defs")
@@ -1933,7 +1934,7 @@ def _project_vasp_action_tools(actions):
             "codex_thread_id": {"type": "string"},
             "monitor_max_seconds": {"type": "integer", "minimum": 60, "maximum": 604800},
             "monitor_poll_seconds": {"type": "integer", "minimum": 15, "maximum": 3600},
-            "monitor_options": {"type": "object", "description": "Agent-selected notification_profile, reason, debounce and wake_on for the submitted stage monitor."},
+            "monitor_options": submission_monitor_options_schema(),
         }
     )
     return [

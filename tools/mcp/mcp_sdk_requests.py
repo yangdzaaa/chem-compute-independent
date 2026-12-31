@@ -29,6 +29,7 @@ from mcp_results import project_local_batch_versions
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
 from mcp_tool_registry import build_tools, dispatch_tools
 from project_background import sdk_monitor_thread_binding
+from project_monitor_handoff import take_for_reply
 
 from mcp import types as mcp_types
 
@@ -117,7 +118,7 @@ def _request_context_thread_identifiers(app: Server) -> list[tuple[str, object]]
     """Read every host-provided thread identifier without collapsing aliases."""
     try:
         context = app.request_context
-    except (LookupError, RuntimeError):
+    except (AttributeError, LookupError, RuntimeError):
         return []
     identifiers: list[tuple[str, object]] = []
     # MCP SDK versions expose the host metadata in slightly different places:
@@ -160,16 +161,7 @@ def _validated_thread_id(value: object, *, source: str) -> str | None:
     return value.strip()
 
 
-def _sdk_request_thread_binding(
-    app: Server,
-    canonical_tool: str,
-    arguments: Mapping[str, object],
-) -> tuple[str | None, JsonDict | None]:
-    """Resolve a wakeup target from this request, never from shared process state."""
-    if canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS and not (
-        canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
-    ):
-        return None, None
+def _host_thread(app: Server) -> tuple[str | None, JsonDict | None]:
     identifiers = _request_context_thread_identifiers(app)
     host_thread_id = None
     host_identifier_keys: set[str] = set()
@@ -185,6 +177,22 @@ def _sdk_request_thread_binding(
                 "details": {"keys": sorted(host_identifier_keys)},
             }
         host_thread_id = candidate
+    return host_thread_id, None
+
+
+def _sdk_request_thread_binding(
+    app: Server,
+    canonical_tool: str,
+    arguments: Mapping[str, object],
+) -> tuple[str | None, JsonDict | None]:
+    """Resolve a wakeup target from this request, never from shared process state."""
+    if canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS and not (
+        canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
+    ):
+        return None, None
+    host_thread_id, error = _host_thread(app)
+    if error:
+        return None, error
 
     explicit_present = "codex_thread_id" in arguments
     explicit_thread_id = (
@@ -425,7 +433,7 @@ async def _handle_sdk_call_tool(
         )
         try:
             with sdk_monitor_thread_binding(thread_id or None):
-                return invoke_mcp_tool(
+                outcome = invoke_mcp_tool(
                     server,
                     name,
                     tools,
@@ -435,6 +443,14 @@ async def _handle_sdk_call_tool(
                     if not routed and isinstance(execution_binding, dict)
                     else None,
                 )
+                if binding_tool in _DIRECT_SLURM_SUBMIT_TOOLS and outcome.get("call_status") == "ok":
+                    payload = outcome.get("payload")
+                    if isinstance(payload, dict):
+                        source_arguments = nested_arguments if nested_arguments is not None else call_arguments
+                        _register_direct_slurm_submit_monitor(
+                            source_arguments, payload, codex_thread_id=thread_id
+                        )
+                return outcome
         finally:
             if token is not None:
                 local_read_check_cancelled.reset(token)
@@ -442,13 +458,6 @@ async def _handle_sdk_call_tool(
     outcome = await anyio.to_thread.run_sync(
         invoke, limiter=local_batch_limiter if local_batch else None
     )
-    if binding_tool in _DIRECT_SLURM_SUBMIT_TOOLS and outcome.get("call_status") == "ok":
-        payload = outcome.get("payload")
-        if isinstance(payload, dict):
-            source_arguments = nested_arguments if nested_arguments is not None else call_arguments
-            _register_direct_slurm_submit_monitor(
-                source_arguments, payload, codex_thread_id=thread_id
-            )
     if outcome["call_status"] == "error":
         return mcp_error_call_result(outcome)
     receipt_arguments = nested_arguments if nested_arguments is not None else call_arguments
@@ -509,9 +518,18 @@ async def _handle_sdk_call_tool(
             and call_arguments.get("text_mode") == "summary",
         )
 
-    if local_batch:
-        return await anyio.to_thread.run_sync(render, limiter=local_batch_limiter)
-    return render()
+    reply = await anyio.to_thread.run_sync(render, limiter=local_batch_limiter) if local_batch else render()
+    if server == "compute" and isinstance(reply, mcp_types.CallToolResult) and not reply.isError:
+        # Desktop hosts without a control socket can carry one pending alert
+        # on the bound thread's next response. Never alter the tool payload.
+        if thread_id is None:
+            try:
+                thread_id, _ = _host_thread(app)
+            except ValueError:
+                return reply
+        if thread_id and (alert := await anyio.to_thread.run_sync(take_for_reply, thread_id)):
+            reply.content.append(mcp_types.TextContent(type="text", text=alert))
+    return reply
 
 
 async def run_sdk_mcp_server(server: str) -> None:

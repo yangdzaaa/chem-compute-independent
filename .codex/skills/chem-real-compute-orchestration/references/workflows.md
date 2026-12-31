@@ -845,13 +845,28 @@ a sourced user revision before refreshing it; preserve all human prose outside t
 ## Background Follow-Up
 
 Choose monitor notification policy as the Agent; do not ask the user to choose from a menu.
-On submit use `monitor_options` with `notification_profile`, a short `notification_reason`, and a readable `display_name`.
-Default `auto` resolves to `quiet_science` for VASP and `quiet_end` for scheduler-only monitoring.
+On submit use `monitor_options` with `notification_profile`, `delivery_mode`, a short `notification_reason`, and a readable `display_name`.
+The default profile `auto` resolves to `quiet_science` for VASP and `quiet_end` for scheduler-only monitoring.
 `monitoring_intent=short/at_risk/diagnostic/milestones/queue` selects quiet_end/balanced/debug/milestones/queue_watch.
 Routine checkpoints, initial SCF progress and one-off identity suspicions stay in the database without waking the chat.
 Use debug only for an actual diagnostic task. Use `action=update` to tune an existing supported worker in place,
 retaining its ID, deadline, bindings, snapshots and delivery/handled history. Status records the effective policy and counters.
 An already-running legacy worker reports `worker_upgrade_required`; do not claim it adopted new behavior or stop it implicitly.
+New monitors default to `delivery_mode=auto`. Of the selected events, terminal, convergence, abnormal, stalled,
+identity, walltime and monitoring alerts request immediate attention. Progress and milestones queue.
+Choose `direct` for immediate delivery of every selected event or `queue` for the original CLI queue.
+Pass the mode at the top level on start or update. An update never restarts a job.
+
+```json mcp=chem_compute_background_monitor case=update_delivery_mode
+{"action":"update","project_root":"/project","monitor_id":"monitor.test","delivery_mode":"direct"}
+```
+
+Direct targets the original active turn (`steered`) or starts a turn in the same idle thread (`started`).
+Without a control socket, a matching MCP response can carry an extra alert text block. Check the original
+event IDs before acting. If no message was sent, the worker can fall back to `queued`. Check
+`monitor.last_wakeup` for transport, fallback reason and resume warning. For `uncertain`, reconcile on
+the bound thread and never resend blindly. Only a fully acknowledged batch increases `wake_count`.
+Use `action=acknowledge` with the same project, monitor and only the IDs actually handled.
 Wake messages start with readable Chinese facts and a next step; retain tool hints and exact references below.
 `status` exposes `sampled_count`, `suppressed_event_count`, `wake_count`, `last_sampled_at`, `last_notified_at`,
 `effective_notification_profile`, and `latest_snapshot_ref`. Suppression counts cover the most recent retained 10,000

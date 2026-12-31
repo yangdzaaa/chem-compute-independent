@@ -31,6 +31,8 @@ def _source_fingerprint() -> str:
         root / "project_monitor_store.py",
         root / "project_monitor_process.py",
         root / "project_monitor_delivery.py",
+        root / "project_monitor_codex.py",
+        root / "project_monitor_handoff.py",
         root / "project_monitor_events.py",
         root / "project_monitor_observation.py",
         root / "project_monitor_worker.py",

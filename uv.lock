@@ -575,6 +575,7 @@ source = { virtual = "." }
 
 [package.dev-dependencies]
 dev = [
+    { name = "aiohttp" },
     { name = "cclib" },
     { name = "jsonschema" },
     { name = "mcp" },
@@ -593,6 +594,7 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiohttp", specifier = ">=3.12,<4" },
     { name = "cclib", specifier = ">=1.8.1,<2" },
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "mcp", specifier = ">=1.28.0,<2" },

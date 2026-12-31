@@ -705,7 +705,9 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             monitor = payload.get("background_monitor")
             if isinstance(monitor, dict) and (monitor.get("status") or monitor.get("monitor_id")):
                 receipt["background_monitor"] = {
-                    key: monitor[key] for key in ("status", "monitor_id", "monitor_authority") if key in monitor
+                    key: monitor[key] for key in (
+                        "status", "monitor_id", "monitor_authority", "delivery_mode", "effective_notification_profile"
+                    ) if key in monitor
                 }
                 reason = monitor.get("reason")
                 if monitor.get("status") in {"failed", "skipped"} and isinstance(reason, str):

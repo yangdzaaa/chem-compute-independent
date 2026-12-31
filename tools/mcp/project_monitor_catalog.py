@@ -23,8 +23,10 @@ def background_monitor_tools() -> list[ToolSpec]:
             description=(
                 "Start or control a bounded detached read-only monitor. The default vasp mode observes "
                 "Slurm plus VASP progress and markers; monitor_kind=slurm observes exact Slurm job IDs "
-                "for any engine without reading calculation files. Selected events queue a message to "
-                "the bound Codex thread after notification policy and debounce. Agent chooses notification_profile "
+                "for any engine without reading calculation files. Selected events go to the bound Codex thread "
+                "after debounce. Choose delivery_mode independently of notification_profile. update changes it "
+                "in place. queued, steered and started await acknowledgement. For uncertain delivery check the "
+                "original thread and events before acting. Never send a second copy. Agent chooses notification_profile "
                 "without a user menu; auto records its effective choice. For action=start, always pass "
                 "the exact project_root, target, job_ids, and (for VASP mode) remote_root plus workdirs "
                 "under that root; monitor_id is returned for later actions. update preserves ID, deadline and bindings. "
@@ -54,7 +56,7 @@ def background_monitor_tools() -> list[ToolSpec]:
                     },
                     "evidence_root": {"type": "string"},
                     "monitor_kind": {"type": "string", "enum": ["vasp", "slurm"], "default": "vasp"},
-                    "project_root": {"type": "string", "description": "Required for action=start. Exact local project root used to bind task/monitor identity; pass it rather than relying on process defaults."},
+                    "project_root": {"type": "string", "description": "Exact local project root. Required at start. A delivery_mode-only update can omit it for a unique monitor on this SDK thread or an explicitly configured project."},
                     "codex_thread_id": {
                         "type": "string",
                         "description": "Codex thread identifier for event delivery. SDK calls bind this to host-provided request metadata. Slurm mode requires an explicit request binding or caller argument and never infers a chat from shared process environment; only legacy direct VASP calls may use the validated CODEX_THREAD_ID compatibility source.",
@@ -106,7 +108,8 @@ def background_monitor_tools() -> list[ToolSpec]:
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
                     "unhandled_only": {"type": "boolean", "default": True},
-                    "event_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100, "uniqueItems": True},
+                    "event_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                                  "description": "Filter events to a notification's IDs or acknowledge exactly those already processed."},
                     },
                     required=["action"],
                 ),

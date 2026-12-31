@@ -279,7 +279,7 @@ def test_three_configured_stalled_observations_wake_once(tmp_path, queue_calls):
     assert len(queue_calls) == 1
     background.monitor_tick(tmp_path, state, lambda _args: snapshot(job_state="COMPLETED"))
     assert len(queue_calls) == 2
-    assert state["wake_count"] == 2
+    assert state["queued_count"] == 2 and state["wake_count"] == 0
 
 
 def test_pending_output_does_not_count_as_stall_then_running_stall_wakes(
@@ -927,13 +927,17 @@ def test_conflicting_terminal_observation_waits_for_reconciliation(tmp_path, que
 
 def test_failed_delivery_remains_retryable_under_notification_policy(tmp_path, monkeypatch):
     state = quiet_state(abnormal_min_consecutive=1)
-    codes = iter([1, 0])
-    monkeypatch.setattr(__import__('subprocess'), "run", lambda *args, **kwargs: SimpleNamespace(returncode=next(codes), stdout="", stderr=""))
+    results = iter((
+        SimpleNamespace(returncode=1, stdout="", stderr="queue rejected"),
+        SimpleNamespace(returncode=0, stdout="queued", stderr=""),
+    ))
+    monkeypatch.setattr(__import__('subprocess'), "run", lambda *args, **kwargs: next(results))
     value = snapshot(fatal_markers=[{"marker": "BRMIX"}])
     background.monitor_tick(tmp_path, state, lambda _args: value)
     assert state["wake_count"] == 0
+    assert state["delivery_status"] == "failed" and state["failed_attempt_count"] == 1
     background._dispatch_pending_wakeups(tmp_path, state)
-    assert state["wake_count"] == 1
+    assert state["queued_count"] == 1 and state["wake_count"] == 0
     assert background._dispatch_pending_wakeups(tmp_path, state) is None
 
 
@@ -965,7 +969,7 @@ def test_recovery_message_is_opt_in_and_abnormal_recurrence_is_cooled(tmp_path, 
     background._atomic_json(tmp_path / "state.json", state)
     restored = background._read_state(tmp_path)
     background.monitor_tick(tmp_path, restored, abnormal)
-    assert restored["wake_count"] == len(queue_calls)
+    assert restored["queued_count"] == len(queue_calls) and restored["wake_count"] == 0
 
 
 def test_suppressed_terminal_after_convergence_settles_delivery_window(tmp_path, queue_calls):

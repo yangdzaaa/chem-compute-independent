@@ -398,8 +398,8 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 
 通过 `chem_compute_project_submit` 提交单个远端 Slurm 任务时，若返回了已确认的 job ID 并保存了任务记录，项目入口会在当前 Codex 会话可绑定时自动启动只读后台监视器。可用 `background_monitor=false` 关闭，或用 `background_monitor=true` 明确开启；SDK 调用从每次请求的宿主元数据读取会话 ID，`codex_thread_id` 参数不能替代缺失的宿主绑定，`monitor_max_seconds` 和 `monitor_poll_seconds` 可调整监视时限与查询间隔。预览、本机任务、非 Slurm 后端、提交状态不确定或没有可靠 job ID 时不会建立 Slurm 监视。返回的 `background_monitor` 状态与 `monitor_id` 用于查看和管理监视器。监视注册失败不会重提作业，应保留 job ID 并单独修复监视；Slurm 终态不等于结果解析、科学收敛或科学资格通过。原生数组按精确子任务 ID 登记，`chem_compute_real_run_submit` 可复用相同登记函数；直接 domain 或 SSH 提交后，调用方必须取得精确 job ID 并显式注册。后台监视按任务类型只读查询 Slurm 与所需引擎输出，通知策略选中的事件才进入注册会话，不提交、取消或重启作业。MCP 启动时扫描外部证据目录中的活动注册，恢复已死亡的 worker；可用 `recover`/`recover_all` 显式触发恢复。到期表示监控结束且任务未确认完成，不表示作业完成。
 
-后台监控默认每 180 秒采样，Agent 自行选择通知模式，无需让用户逐次选择。提交时可传
-`monitor_options={"notification_profile":"auto","display_name":"Cu111四层模型结构优化","notification_reason":"常规弛豫，只提醒收敛、终止及持续异常"}`。
+后台监控默认每 180 秒采样。Agent 根据任务选择要提醒的事件（`notification_profile`）和投递方式（`delivery_mode`）。两者相互独立，提交时可传
+`monitor_options={"notification_profile":"balanced","delivery_mode":"direct","display_name":"Cu111四层模型结构优化"}`。
 精确绑定目录的单个 VASP 作业读取进度、结构身份和收敛证据；其他引擎或数组默认跟踪精确 Slurm 作业号。
 采样、后台事件和会话唤醒分别处理，普通检查点或输出增长继续入库。
 
@@ -419,7 +419,7 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 常规默认配置为异常连续 3 次、停滞连续 6 次、身份违例至少 2 次确认、同类异常冷却 1800 秒，恢复消息默认关闭。
 已有趋势与身份确认计数直接复用，不再叠加相同等待窗口。持续同一异常只提醒一次；恢复后的同类异常仍受冷却限制。
 科学收敛及终止分别去重，已报告收敛后的正常结束合并；失败、超时等终态仍提醒。
-`status` 返回 `sampled_count`、`suppressed_event_count`（最近保留的 10,000 条事件中曾被抑制的独立事件数，包含已确认处理的事件）、`wake_count`（确认入队次数）、
+`status` 的 `monitor` 返回 `sampled_count`、`suppressed_event_count`（最近保留的 10,000 条事件中曾被抑制的独立事件数，包含已确认处理的事件）、`wake_count`（整批事件均已确认处理的通知次数）、
 `last_sampled_at`、`last_notified_at` 和 `effective_notification_profile`。
 `status.latest_snapshot_ref` 可直接作为 `action="snapshot"` 的 `snapshot_ref` 读取，并校验返回内容与该引用绑定的 SHA-256 一致；事件达到连续确认阈值时，事件快照引用指向确认该阈值的采样，同时保留首次观察的哈希。
 
@@ -428,6 +428,32 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 最近快照、事件及投递/处理去重状态，不触碰远端作业。修改模式时未明确传入的阈值采用新模式默认值。
 工作进程在下一次采样或每秒等待检查时读取新配置；并发采样保存不会覆盖更新。
 正在运行的旧版进程会明确返回 `worker_upgrade_required`，仍保留原有停止和读取兼容，不伪称热更新成功。
+
+**投递与确认**
+
+只有通过筛选、去重和冷却的事件才投递。新监控默认 `delivery_mode="auto"`。旧记录未指定方式时继续排队。
+
+| 方式 | 选中事件的去向 |
+| --- | --- |
+| `auto` | 终态、科学收敛、持续异常、停滞、结构问题、墙时风险、监控故障和到期优先直发。普通进度、检查点、排队变化和里程碑排队。同次采样的紧急与常规事件分批投递。 |
+| `direct` | 对选中的所有事件尝试直发。只向原会话的活动轮次追加消息，或在同一空闲会话开始新轮次。 |
+| `queue` | 继续用 `codex queue --thread … --message … --resume`。恢复会话失败时检查 `resume_warning`，不能从退出码推断 Agent 已经收到消息。 |
+
+用 `chem_compute_background_monitor` 修改已有监控，无需停监或重提。优先带上原 `project_root`。在原会话中仅改变投递方式时，如果宿主有明确的项目根目录，或能在已配置的证据目录中唯一核实绑定，也可直接调用
+
+```json
+{"action":"update","monitor_id":"当前监控ID","delivery_mode":"direct"}
+```
+
+直发需要持有原会话的 [Codex App Server](https://developers.openai.com/codex/app-server/) 支持本机连接。
+没有可用控制套接字时，worker 短暂等待该会话的下一条 Chem Compute MCP 回执，可在附加文字块内带回提醒。
+若没有对应回执，或直发在写入前明确失败，才降级排队。长任务既没有可用控制连接也没有 MCP 往返时，提醒仍可能延迟。见[安装说明](MCP_PORTABLE_INSTALL.md#监控与原会话连接)。
+
+在 `status` 里核对 `monitor.last_wakeup` 和 `recent_wakeups` 的 `route`、`transport`、`fallback_reason` 和事件 ID。
+投递记录的 `queued`、`steered`、`started` 分别表示已入队、已追加到活动轮次、已在原会话启动新轮次。
+`failed` 表示明确失败，可按原重试上限处理。请求发出后丢失应答、worker 在记录中途退出或通过 MCP 回执带回但尚未确认时，按 `uncertain` 处理，禁止盲目重发。
+`monitor.awaiting_acknowledgement` 标记待处理事件。按消息中的 `event_ids` 调用 `action="events"`，核实并处理后，使用相同项目和监控 ID 调用 `action="acknowledge"`，仅列出实际处理的 ID。
+全批确认后状态为 `acknowledged`，原投递状态保留在 `transport_status`。重复确认不会重复计数。采样结束与消息处理互相独立，`queued_count`、`steered_count`、`started_count` 都单独统计。
 
 唤醒消息上方用中文说明任务、当前状态、提醒原因、最后有效采样和下一步，下方保留 Agent 所需的 monitor/job/event ID、
 任务与快照引用及工具提示，不嵌入完整快照。Agent 按需读取 `events`/`snapshot` 后 `acknowledge`。

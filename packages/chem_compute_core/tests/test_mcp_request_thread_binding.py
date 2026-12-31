@@ -181,6 +181,8 @@ def test_direct_slurm_submit_tools_expose_scoped_monitor_options():
 
 
 def test_direct_submit_sdk_call_registers_only_returned_job_ids(monkeypatch, tmp_path):
+    current_sdk_monitor_thread = load_mcp_module('project_monitor_values').current_sdk_monitor_thread
+
     app = _RequestApp({"codex_thread_id": "thread.direct"})
     captured = {}
     registered = []
@@ -200,26 +202,29 @@ def test_direct_submit_sdk_call_registers_only_returned_job_ids(monkeypatch, tmp
 
 
     monkeypatch.setattr(load_mcp_module('mcp_sdk_requests'), "invoke_mcp_tool", fake_invoke)
-    monkeypatch.setattr(
-        __import__("project_background"),
-        "register_submission_monitor",
-        lambda arguments, result: registered.append((dict(arguments), dict(result)))
-        or {"status": "registered", "monitor_id": "monitor.direct"},
-    )
+    def register(arguments, result):
+        captured["registration"] = current_sdk_monitor_thread()
+        registered.append((dict(arguments), dict(result)))
+        return {"status": "registered", "monitor_id": "monitor.direct"}
+
+    monkeypatch.setattr(__import__("project_background"), "register_submission_monitor", register)
     response = anyio.run(
         load_mcp_module('mcp_sdk_requests')._handle_sdk_call_tool,
         app,
         "remote-cluster",
         {"remote_submit_gaussian_slurm": SimpleNamespace(input_schema={})},
         "remote_submit_gaussian_slurm",
-        {"project_root": str(tmp_path), "target": "cluster-a"},
+        {"project_root": str(tmp_path), "target": "cluster-a", "monitor_options": {"delivery_mode": "direct"}},
     )
 
     assert captured["thread"] == "thread.direct"
+    assert captured["registration"] == "thread.direct"
+    assert current_sdk_monitor_thread() is None
     assert response.structuredContent["background_monitor"]["status"] == "registered"
     assert len(registered) == 1
     monitor_arguments, submitted = registered[0]
     assert monitor_arguments["codex_thread_id"] == "thread.direct"
+    assert monitor_arguments["monitor_options"] == {"delivery_mode": "direct"}
     assert submitted["job_ids"] == ["12345"]
 
 
@@ -357,6 +362,25 @@ def test_sdk_handler_injects_metadata_before_invocation(monkeypatch):
     )
 
     assert captured["arguments"]["codex_thread_id"] == "thread.host"
+
+
+def test_sdk_monitor_read_can_carry_an_alert_only_to_the_host(monkeypatch):
+    sdk = load_mcp_module("mcp_sdk_requests")
+    calls = []
+    monkeypatch.setattr(sdk, "take_for_reply", lambda thread: calls.append(thread) or "other monitor")
+    monkeypatch.setattr(sdk, "invoke_mcp_tool", lambda *_a, **_kw: {
+        "call_status": "ok", "result_status": "ok", "payload": {"status": "ok"},
+    })
+    name = "chem_compute_background_monitor"
+    for metadata, explicit in (({}, {"codex_thread_id": "thread.other"}), ({"threadId": "thread.me"}, {})):
+        result = anyio.run(
+            sdk._handle_sdk_call_tool, _RequestApp(metadata), "compute",
+            {name: SimpleNamespace(input_schema={})}, name,
+            {"action": "status", "monitor_id": "first", **explicit},
+        )
+        assert result.structuredContent == {"status": "ok"}
+        assert (result.content[-1].text == "other monitor") == bool(metadata)
+    assert calls == ["thread.me"]
 
 
 def test_sdk_monitor_update_does_not_inject_a_new_recipient(monkeypatch):

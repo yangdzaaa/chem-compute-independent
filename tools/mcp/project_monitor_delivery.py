@@ -5,11 +5,20 @@ import hashlib
 import subprocess
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
-from monitor_notifications import WAKEUP_EVENT_TYPES, readable_wakeup, record_delivery
+from monitor_notifications import (
+    DIRECT_EVENTS,
+    SUBMITTED,
+    WAKEUP_EVENT_TYPES,
+    readable_wakeup,
+    record_delivery,
+)
+from project_monitor_codex import queue_target, send_direct
+from project_monitor_handoff import offer_to_reply
 from project_monitor_store import (
     _append_wakeup_receipt,
     _file_lock,
@@ -60,9 +69,10 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
         )
         if not wake_on:
             return None
+        history = _load_events(directory, limit=None)
         events = [
             event
-            for event in _load_events(directory, limit=None)
+            for event in history
             if not event.get("handled")
             and event.get("event_type") in wake_on
             and event.get("event_id")
@@ -71,107 +81,128 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
         if not events:
             return None
         protected: set[str] = set()
-        failed_attempts: dict[str, int] = {}
-        for receipt in _latest_attempts(directory):
-            status = receipt.get("status")
-            for value in receipt.get("event_ids", []):
-                event_id = str(value)
-                attempting_at = _parse_utc_timestamp(receipt.get("attempted_at"))
-                lease_expired = (
-                    status == "attempting"
-                    and (
-                        attempting_at is None
-                        or (datetime.now(UTC) - attempting_at).total_seconds()
-                        > WAKEUP_ATTEMPT_LEASE_SECONDS
-                    )
-                )
-                if status in {"uncertain", "queued"} or (
-                    status == "attempting" and not lease_expired
-                ):
-                    protected.add(event_id)
-                elif status == "failed" or lease_expired:
-                    failed_attempts[event_id] = failed_attempts.get(event_id, 0) + 1
-        pending = [
-            event
-            for event in events
-            if str(event["event_id"]) not in protected
-            and failed_attempts.get(str(event["event_id"]), 0) < MAX_WAKEUP_ATTEMPTS
-        ][:100]
-        if not pending:
-            return None
-        event_ids = [str(event["event_id"]) for event in pending]
-        event_types = sorted({str(event["event_type"]) for event in pending})
-        batch_id = hashlib.sha256(
-            f"{state['monitor_id']}|{'|'.join(sorted(event_ids))}".encode()
-        ).hexdigest()
-        receipt = {
-            "batch_id": batch_id,
-            "attempt_id": uuid.uuid4().hex,
-            "monitor_id": str(state["monitor_id"]),
-            "thread_id": str(binding["thread_id"]),
-            "event_ids": event_ids,
-            "event_types": event_types,
-            "attempt_numbers": {
-                event_id: failed_attempts.get(event_id, 0) + 1
-                for event_id in event_ids
-            },
-            "attempted_at": _utc_now(),
-            "status": "attempting",
-            "notification_items": [
-                {"scope": event["notification"]["scope"], "episode": event["notification"]["episode"],
-                 "event_type": event["event_type"], "details": {
-                     key: (event.get("details") or {}).get(key)
-                     for key in ("job_id", "allocation_epoch", "scheduler_state")
-                 }}
-                for event in pending if event.get("notification")
-            ],
-            "notified_at_epoch": time.time(),
-        }
-        _append_wakeup_receipt(directory, receipt)
-        command = [
-            str(binding["cli_path"]),
-            "queue",
-            "--thread",
-            str(binding["thread_id"]),
-            "--message",
-            _codex_wakeup_message(
-                str(state["monitor_id"]),
-                str(state.get("project_root") or ""),
-                str(directory),
-                event_ids,
-                event_types,
-                state=state,
-                events=pending,
-            ),
-            "--resume",
+        failures: Counter[str] = Counter()
+        for receipt in _latest_attempts(directory, recover_incomplete=True):
+            if receipt.get("status") == "failed":
+                failures.update(map(str, receipt["event_ids"]))
+            else:
+                # Includes uncertain and interrupted attempts. The send may
+                # have succeeded just before the worker lost its receipt.
+                protected.update(map(str, receipt.get("event_ids", [])))
+        mode = (state.get("settings") or {}).get("delivery_mode", "queue")
+        batches: dict[str, list[JsonDict]] = {"direct": [], "queue": []}
+        for event in events:
+            eid = str(event["event_id"])
+            if eid in protected or failures[eid] >= MAX_WAKEUP_ATTEMPTS:
+                continue
+            direct = mode == "direct" or (mode == "auto" and event["event_type"] in DIRECT_EVENTS)
+            batch = batches["direct" if direct else "queue"]
+            if len(batch) < 100:
+                batch.append(event)
+        sent = [
+            _deliver_batch(directory, state, binding, mode, route, pending, failures)
+            for route, pending in batches.items() if pending
         ]
-        try:
-            result = subprocess.run(
-                command,
-                cwd=directory,
-                capture_output=True,
-                text=True,
-                timeout=WAKEUP_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            receipt.update(status="uncertain", failure_class="codex_queue_timeout")
-        except OSError as exc:
-            receipt.update(status="failed", failure_class=f"codex_queue_{type(exc).__name__}")
-        else:
-            output = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
-            receipt.update(
-                status="queued" if result.returncode == 0 else "failed",
-                returncode=result.returncode,
-                resume_warning="warning" in output and "resume" in output,
-            )
-        receipt["finished_at"] = _utc_now()
-        _append_wakeup_receipt(directory, receipt)
-        _refresh_notification_delivery(directory, state)
-        return receipt
+        if not sent:
+            return None
+        _refresh_notification_delivery(directory, state, history=history)
+        return sent[-1]
 
 
-def _latest_attempts(directory: Path) -> list[JsonDict]:
+def _queue(binding: JsonDict, message: str, directory: Path) -> JsonDict:
+    if not binding.get("cli_path"):
+        return {"status": "failed", "failure_class": "monitor_codex_cli_unavailable"}
+    command = [str(binding["cli_path"]), "queue", "--thread", str(binding["thread_id"]),
+               "--message", message, "--resume", *queue_target()]
+    try:
+        result = subprocess.run(
+            command, cwd=directory, capture_output=True, text=True, errors="replace",
+            timeout=WAKEUP_TIMEOUT_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "uncertain", "failure_class": "codex_queue_timeout"}
+    except OSError as exc:
+        return {"status": "failed", "failure_class": f"codex_queue_{type(exc).__name__}"}
+    output = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    warning = "resum" in output and any(w in output for w in ("warn", "fail", "unable", "could not", "error"))
+    if result.returncode == 0:
+        status = "queued"
+    elif result.returncode > 0 and not warning and "queued" not in output and (
+        output.strip() in {"failed", "queue failed", "queue rejected"}
+        or output.lstrip().startswith((
+            "error: unexpected argument", "error: unrecognized subcommand",
+            "error: the following required arguments were not provided",
+        ))
+    ):
+        status = "failed"
+    else:
+        # An unexplained failure can happen after the server accepted the
+        # message (for example while reporting the result). Never replay it.
+        status = "uncertain"
+    return {
+        "status": status, "returncode": result.returncode, "resume_warning": warning,
+        "resume_status": "failed" if warning else "unconfirmed",
+    }
+
+
+def _deliver_batch(
+    directory: Path, state: JsonDict, binding: JsonDict, mode: str, route: str,
+    pending: list[JsonDict], failures: Counter[str],
+) -> JsonDict:
+    event_ids = [str(event["event_id"]) for event in pending]
+    event_types = sorted({str(event["event_type"]) for event in pending})
+    message = _codex_wakeup_message(
+        str(state["monitor_id"]), str(state.get("project_root") or ""), str(directory),
+        event_ids, event_types, state=state, events=pending,
+    )
+    receipt: JsonDict = {
+        "batch_id": hashlib.sha256(
+            f"{state['monitor_id']}|{'|'.join(sorted(event_ids))}".encode()
+        ).hexdigest(),
+        "attempt_id": uuid.uuid4().hex,
+        "monitor_id": str(state["monitor_id"]),
+        "thread_id": str(binding["thread_id"]),
+        "delivery_mode": mode, "route": route, "transport": route,
+        "event_ids": event_ids, "event_types": event_types,
+        "attempt_numbers": {eid: failures[eid] + 1 for eid in event_ids},
+        "attempted_at": _utc_now(), "status": "attempting",
+        "notification_items": [
+            {"scope": event["notification"]["scope"], "episode": event["notification"]["episode"],
+             "event_type": event["event_type"], "details": {
+                 key: (event.get("details") or {}).get(key)
+                 for key in ("job_id", "allocation_epoch", "scheduler_state")
+             }}
+            for event in pending if event.get("notification")
+        ],
+        "notified_at_epoch": time.time(),
+    }
+    _append_wakeup_receipt(directory, receipt)
+    if any(
+        item.get(key) is not None and item[key] != receipt["thread_id"]
+        for item, key in ((state.get("settings") or {}, "codex_thread_id"),
+                          (state.get("sdk_resume_binding") or {}, "thread_id"))
+    ):
+        receipt.update(status="failed", failure_class="codex_thread_binding_mismatch")
+    elif route == "direct":
+        receipt.update(send_direct(receipt["thread_id"], message, receipt["attempt_id"]))
+        if (
+            receipt.get("fallback_reason") in {
+                "codex_app_server_socket_unavailable", "codex_app_server_unavailable",
+                "codex_thread_not_active_or_idle",
+            }
+            and (state.get("sdk_resume_binding") or {}).get("thread_id") == receipt["thread_id"]
+        ):
+            receipt.update(offer_to_reply(receipt["thread_id"], message, receipt["attempt_id"]) or {})
+    if receipt["status"] == "attempting" and (route == "queue" or receipt.get("fallback_reason")):
+        receipt.update(_queue(binding, message, directory), transport="queue")
+    if receipt["status"] == "attempting":
+        receipt.update(status="uncertain", failure_class="codex_missing_confirmation")
+    receipt["finished_at"] = _utc_now()
+    _append_wakeup_receipt(directory, receipt)
+    return receipt
+
+
+def _latest_attempts(directory: Path, *, recover_incomplete: bool = False) -> list[JsonDict]:
     """An attempt and its final receipt share attempted_at, regardless of DB order."""
     latest_by_attempt: dict[str, JsonDict] = {}
     for receipt in _load_wakeup_receipts(directory):
@@ -186,6 +217,18 @@ def _latest_attempts(directory: Path) -> list[JsonDict]:
             previous.get("finished_at") or ""
         ):
             latest_by_attempt[key] = receipt
+    # A crash between issuing a mutation and writing its reply cannot prove
+    # non-delivery. Never consume the retry budget for an unknown outcome.
+    for receipt in latest_by_attempt.values():
+        if receipt.get("status") == "attempting":
+            stamp = _parse_utc_timestamp(receipt.get("attempted_at"))
+            if recover_incomplete or stamp is None or (datetime.now(UTC) - stamp).total_seconds() > WAKEUP_ATTEMPT_LEASE_SECONDS:
+                receipt.update(status="uncertain", failure_class="codex_attempt_interrupted")
+                if recover_incomplete:
+                    # Only the next sender, under wakeup.lock, can prove
+                    # there is no previous sender still recording its reply.
+                    receipt["finished_at"] = _utc_now()
+                    _append_wakeup_receipt(directory, receipt)
     return list(latest_by_attempt.values())
 
 
@@ -221,9 +264,9 @@ def _finish_delivery_if_settled(
         for event in selected:
             receipts = attempts_by_event.get(str(event["event_id"]), [])
             statuses = [str(item.get("status") or "") for item in receipts]
-            if "queued" in statuses:
+            if SUBMITTED.intersection(statuses):
                 continue
-            if "uncertain" in statuses:
+            if "uncertain" in statuses or "attempting" in statuses:
                 uncertain = True
                 continue
             failed_count = sum(status == "failed" for status in statuses)
@@ -245,18 +288,67 @@ def _finish_delivery_if_settled(
             )
     state["status"] = outcome
     if outcome == "delivery_pending":
+        state.pop("transport_finished_at", None)
         state.pop("delivery_finished_at", None)
     else:
-        state["delivery_finished_at"] = _utc_now()
+        state["transport_finished_at"] = _utc_now()
+        if outcome == "delivery_uncertain" or state.get("awaiting_acknowledgement"):
+            state.pop("delivery_finished_at", None)
+        else:
+            state["delivery_finished_at"] = state["transport_finished_at"]
     state["updated_at"] = _utc_now()
     return outcome
 
 
-def _refresh_notification_delivery(directory: Path, state: JsonDict) -> None:
-    queued = []
-    for receipt in _latest_attempts(directory):
+def _refresh_notification_delivery(
+    directory: Path, state: JsonDict, *, history: list[JsonDict] | None = None,
+) -> list[JsonDict]:
+    """Project explicit acknowledgements without replacing the transport evidence."""
+    attempts = _latest_attempts(directory)
+    if history is None:
+        selected = {eid for row in attempts if row.get("status") != "failed" for eid in row.get("event_ids", [])}
+        history = _load_events(directory, limit=None, event_ids=sorted(selected)) if selected else []
+    handled = {
+        str(item["event_id"]): item.get("handled_at") for item in history if item.get("handled")
+    }
+    submitted = []
+    acknowledged = []
+    pending = set()
+    for receipt in attempts:
+        if receipt.get("status") == "attempting" and state.get("status") == "delivery_uncertain":
+            receipt.update(status="uncertain", failure_class="codex_attempt_interrupted")
         record_delivery(state, receipt)
-        if receipt.get("status") == "queued":
-            queued.append(receipt)
-    state["wake_count"] = len(queued)
-    state["last_notified_at"] = max((str(row.get("finished_at") or row.get("attempted_at") or "") for row in queued), default=None)
+        status = receipt.get("status")
+        if status in SUBMITTED:
+            submitted.append(receipt)
+        elif status not in {"uncertain", "attempting"}:
+            continue
+        event_ids = set(receipt.get("event_ids") or [])
+        remaining = event_ids.difference(handled)
+        if event_ids and not remaining:
+            receipt.update(
+                status="acknowledged", transport_status=status,
+                acknowledged_at=max(str(handled[eid] or "") for eid in event_ids) or None,
+            )
+            acknowledged.append(receipt)
+        else:
+            pending.update(remaining)
+    counts = Counter(row.get("transport_status", row["status"]) for row in attempts)
+    state.update(
+        wake_count=len(acknowledged), queued_count=counts["queued"], steered_count=counts["steered"],
+        started_count=counts["started"], submitted_count=len(submitted),
+        uncertain_count=sum(row["status"] == "uncertain" for row in attempts),
+        transport_uncertain_count=counts["uncertain"], failed_attempt_count=counts["failed"],
+        awaiting_acknowledgement=bool(pending), unacknowledged_event_count=len(pending),
+        delivery_status=attempts[-1]["status"] if attempts else "none",
+        last_notified_at=max((row.get("finished_at") or row.get("attempted_at") or "" for row in submitted), default=None),
+        last_acknowledged_at=max((row["acknowledged_at"] or "" for row in acknowledged), default=None),
+    )
+    if pending:
+        state.pop("delivery_finished_at", None)
+    elif acknowledged and state.get("status") in {"delivery_uncertain", "completed", "expired"}:
+        if state["status"] == "delivery_uncertain":
+            state["status"] = "expired" if state.get("completion_reason") == "deadline_reached" else "completed"
+        if state["last_acknowledged_at"]:
+            state["delivery_finished_at"] = state["last_acknowledged_at"]
+    return attempts

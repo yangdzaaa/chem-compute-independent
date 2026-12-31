@@ -467,7 +467,7 @@ def _clone_large_asset(source: Path, target: Path) -> bool:
 def _write_snapshot(root: Path, launch_root: Path, *, managed: bool = False) -> None:
     workbench_assets = _workbench_assets(SOURCE_ROOT, verify_hashes=False)
     root.mkdir()
-    requirements = {"mcp>=1.28.0,<2", "PyYAML>=6.0", "jsonschema>=4.23"}
+    requirements = {"mcp>=1.28.0,<2", "PyYAML>=6.0", "jsonschema>=4.23", "aiohttp>=3.12,<4"}
     versions = {}
     inventory = {}
     buffer = memoryview(bytearray(256 * 1024))

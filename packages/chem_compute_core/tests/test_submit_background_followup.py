@@ -64,6 +64,7 @@ def test_confirmed_submit_registers_once_after_task_record_and_strips_monitor_op
             "codex_thread_id": "thread.test",
             "monitor_max_seconds": 1200,
             "monitor_poll_seconds": 30,
+            "monitor_options": {"notification_profile": "balanced", "delivery_mode": "direct"},
         }
     )
 
@@ -87,6 +88,9 @@ def test_confirmed_submit_registers_once_after_task_record_and_strips_monitor_op
     assert monitor_arguments["codex_thread_id"] == "thread.test"
     assert monitor_arguments["monitor_max_seconds"] == 1200
     assert monitor_arguments["monitor_poll_seconds"] == 30
+    assert monitor_arguments["monitor_options"] == {
+        "notification_profile": "balanced", "delivery_mode": "direct",
+    }
     assert submitted["job_id"] == "12345"
     assert all(
         key not in seen[0]
@@ -95,6 +99,7 @@ def test_confirmed_submit_registers_once_after_task_record_and_strips_monitor_op
             "codex_thread_id",
             "monitor_max_seconds",
             "monitor_poll_seconds",
+            "monitor_options",
         )
     )
 
