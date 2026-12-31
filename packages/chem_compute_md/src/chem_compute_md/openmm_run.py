@@ -480,24 +480,22 @@ def _explicit_elements(topology, amber):
     return [element.atomic_number for element in elements]
 
 
-def _export_final_frame(seed_dir, numbers, run, sim, protocol):
+def _export_final_frame(seed_dir, numbers, run, sim, protocol, *, gro_source=None, top=None):
     """Publish the last saved structure only after matching it to the live checkpoint."""
     import mdtraj as md
     import numpy as np
-    from ase import Atoms
-    from ase.io import write
     from openmm import unit
 
     from chem_compute_md.online import check_trr_records
 
     last = run["segments"][-1]
-    records = check_trr_records(last["path"], len(numbers))
+    records = check_trr_records(last["path"], sim.system.getNumParticles())
     with md.open(last["path"], "r") as reader:
         if len(reader) != records or records != protocol.segment_steps // protocol.output_stride:
             raise ValueError("unexpected final TRR frame count")
         reader.seek(len(reader) - 1)
         xyz, times, steps, boxes = reader.read(n_frames=1)[:4]
-    state = sim.context.getState(positions=True)
+    state = sim.context.getState(positions=True, velocities=gro_source is not None)
     positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
     cell = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
     time_ps = run["last_step"] * protocol.dt_ps
@@ -512,22 +510,40 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol):
         or not np.array_equal(boxes[0], cell.astype(np.float32))
     ):
         raise ValueError("final TRR frame disagrees with OpenMM checkpoint")
-    atoms = Atoms(
-        numbers=numbers,
-        positions=xyz[0].astype(float) * 10,
-        cell=boxes[0].astype(float) * 10,
-        pbc=True,
-        info=dict(
-            md_step=run["last_step"],
-            md_time_ps=time_ps,
-            seed=run["seed"],
-            source_trr_sha256=last["files"]["trajectory.trr"],
-        ),
-    )
-    path = seed_dir / "final.extxyz"
+    path = seed_dir / ("final.gro" if gro_source is not None else "final.extxyz")
     with TemporaryDirectory(prefix=".openmm-", dir=seed_dir) as temporary:
         staging = Path(temporary) / path.name
-        write(staging, atoms, format="extxyz", write_results=False)
+        if gro_source is not None:
+            from chem_compute_md.openmm_gro import write_final_gro
+
+            velocities = state.getVelocities(asNumpy=True).value_in_unit(
+                unit.nanometer / unit.picosecond
+            )
+            extra = write_final_gro(staging, gro_source, run, positions, velocities, cell, time_ps)
+            extra.update(
+                length_unit="nm", structure_inputs=dict(coordinate=str(path), topology=top)
+            )
+        else:
+            from ase import Atoms
+            from ase.io import write
+
+            atoms = Atoms(
+                numbers=numbers,
+                positions=xyz[0].astype(float) * 10,
+                cell=boxes[0].astype(float) * 10,
+                pbc=True,
+                info=dict(
+                    md_step=run["last_step"],
+                    md_time_ps=time_ps,
+                    seed=run["seed"],
+                    source_trr_sha256=last["files"]["trajectory.trr"],
+                ),
+            )
+            write(staging, atoms, format="extxyz", write_results=False)
+            extra = dict(
+                length_unit="angstrom",
+                scope="Geometry only, original TRR images and topology order; no velocities or labels.",
+            )
         digest = _hash(staging)
         try:
             os.link(staging, path)
@@ -543,9 +559,8 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol):
         reused=reused,
         step=run["last_step"],
         time_ps=time_ps,
-        length_unit="angstrom",
         source_trr_sha256=last["files"]["trajectory.trr"],
-        scope="Geometry only, original TRR images and topology order; no velocities or labels.",
+        **extra,
     )
 
 
@@ -609,6 +624,7 @@ def _advance(
     seed,
     max_segments,
     numbers,
+    export_gro,
     umbrella,
     activity,
 ):
@@ -742,10 +758,20 @@ def _advance(
     _bind_interface(run, topology_info, analysis_topology, numbers)
     if umbrella is not None:
         _umbrella_evidence(sim, run, umbrella, protocol, topology_info)
-    if numbers is not None and run["complete"]:
+    for key, enabled in (("final_frame", numbers is not None), ("final_gro", export_gro)):
+        if not enabled or not run["complete"]:
+            continue
         try:
-            run["final_frame"] = _export_final_frame(seed_dir, numbers, run, sim, protocol)
-            if not run["final_frame"]["reused"]:
+            run[key] = _export_final_frame(
+                seed_dir,
+                numbers,
+                run,
+                sim,
+                protocol,
+                gro_source=analysis_topology if key == "final_gro" else None,
+                top=topology_info["topology_sources"][0]["path"] if key == "final_gro" else None,
+            )
+            if not run[key]["reused"]:
                 activity["files_written"] = True
         except (
             OSError,
@@ -756,7 +782,7 @@ def _advance(
             mm.OpenMMException,
         ) as exc:
             # A derived-file conflict does not invalidate the completed run.
-            run["final_frame"] = dict(status="blocked", diagnostic=str(exc))
+            run[key] = dict(status="blocked", diagnostic=str(exc))
     return run
 
 
@@ -803,8 +829,13 @@ def run_openmm(arguments):
     export = arguments.get("export_final_frame", False)
     if type(export) is not bool:
         raise ValueError("export_final_frame must be boolean")
-    if (max_segments == 0 or selected is not None) and export:
-        raise ValueError("checkpoint verification requires export_final_frame=false")
+    export_gro = arguments.get("export_final_gro", False)
+    if type(export_gro) is not bool or (export_gro and amber):
+        raise ValueError("export_final_gro must be boolean and requires GRO/TOP when enabled")
+    if (max_segments == 0 or selected is not None) and (export or export_gro):
+        raise ValueError(
+            "checkpoint verification requires export_final_frame=false and export_final_gro=false"
+        )
     numbers = _explicit_elements(prepared[1], amber) if export else None
     grid = arguments.get("distance_umbrella_grid")
     umbrellas = []
@@ -826,6 +857,10 @@ def run_openmm(arguments):
             topology if amber else coordinate,
             topology_info["topology_sha256" if amber else "coordinate_sha256"],
         )
+    initialization = (
+        "New runs generate seeded thermal velocities after minimization; input velocities "
+        "are not used. Resumes load the original OpenMM checkpoint."
+    )
     if arguments.get("execute") is not True:
         return dict(
             status="planned",
@@ -834,8 +869,10 @@ def run_openmm(arguments):
             files_written=False,
             qualification_boundary="Topology and protocol preview only",
             export_final_frame=export,
+            export_final_gro=export_gro,
             **({"distance_umbrella": umbrellas[0].model_dump()} if len(umbrellas) == 1 else {}),
             **({"distance_umbrella_grid": grid} if grid is not None else {}),
+            initial_velocities=initialization,
             topology=topology_info,
             protocol=protocol.model_dump(),
             seeds=seeds,
@@ -892,6 +929,7 @@ def run_openmm(arguments):
                     seed,
                     budget,
                     numbers,
+                    export_gro,
                     umbrella,
                     activity,
                 )
@@ -904,7 +942,9 @@ def run_openmm(arguments):
         if selected is not None:
             runs[-1]["verification_only"] = not budget
     complete = all(
-        row["complete"] and (not export or row["final_frame"]["status"] == "verified")
+        row["complete"]
+        and (not export or row["final_frame"]["status"] == "verified")
+        and (not export_gro or row["final_gro"]["status"] == "verified")
         for row in runs
     )
     result = dict(
@@ -916,6 +956,7 @@ def run_openmm(arguments):
         **activity,
         qualification_boundary="Local OpenMM trajectory and checkpoint evidence; equilibration and sampling quality unassessed",
         scientific_qualification_passed=False,
+        initial_velocities=initialization,
         topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )

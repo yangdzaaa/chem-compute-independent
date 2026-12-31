@@ -773,6 +773,24 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 `export_final_frame` 默认为 `false`。上例启用它，需要 ASE 和每个粒子明确的原子序数。若拓扑缺少原子序数或含虚拟位点，先核实真实原子映射，可关闭导出保留原生 TRR 分析。每个种子生产完成后核对末段帧数、末步、时间、坐标和晶胞。仅在 `replicas[].final_frame.status=verified` 时用 `path` 和 `sha256` 交接。ExtXYZ 的坐标和行晶格矢量从 TRR 的 nm 转为 Å，保留三向周期、原子顺序和原始映像；`md_step`、`md_time_ps` 和 `source_trr_sha256` 标明来源。可用 ASE 读取构型，跨胞分子按拓扑恢复后再截取。文件没有速度、能量和力标签，继续积分仍用原始检查点。
 
+若后续还需要沿用 GRO/TOP，用下面完整的单种子示例（与上例平台不同，请使用独立目录；同种子、同协议和同目录可复用已完成的段）：
+
+```json mcp=md_engine_openmm_run case=final_gro
+{
+  "coordinate": "input.gro", "topology": "test.top", "output_dir": "output",
+  "seeds": [11], "execute": true, "max_segments": 2, "export_final_gro": true,
+  "protocol": {
+    "temperature_k": 300, "pressure_bar": 1, "dt_ps": 0.001,
+    "friction_per_ps": 1, "cutoff_nm": 0.8, "max_force_kj_mol_nm": 10,
+    "em_iterations": 30, "nvt_steps": 4, "npt_steps": 4, "barostat_interval": 2,
+    "production_steps": 16, "segment_steps": 8, "output_stride": 2, "platform": "Reference"
+  }
+}
+```
+
+`export_final_gro` 默认关闭，限单帧 GRO 配套 TOP；不要求猜测元素。核对 `final_gro.status=verified`，用 `structure_inputs` 覆盖原请求的坐标和拓扑，**更换输出目录并设 execute=false** 复核新起点。保留原 TOP 与各级 include、核对 `topology_sources`。原生产段仍用原 `interface_inputs` 分析，不替换其拓扑或时钟。若文件冲突或固定列溢出会报告 blocked，保留检查点，不截断数字。
+按 [GROMACS GRO 约定](https://manual.gromacs.org/2022/reference-manual/file-formats.html#gro) 保存输入标识、末步晶胞及坐标（nm，分辨率 0.001）、检查点速度（nm/ps，分辨率 0.0001）。标题时间对应坐标；[LangevinMiddle](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html) 返回半步速度，不是整步速度。新 OpenMM 运行最小化后重新生成速度，从零计时。跨引擎使用前复核半步约定、约束、偏置、温压耦合及参数并重编 TPR；这不是连续重启或无损交接。只核查（max_segments=0）或选择部分种子推进时，两种导出均须关闭。
+
 已完成的同一运行可开启导出重调，无须重新积分。`max_segments` 默认每种子每次新算一段。`execution_performed` 表示本次启动了最小化或积分，`execution_completed` 表示所有种子已跑完，`files_written` 表示本次写入了检查点段或构型。只补导出时可见 `false / true / true`，再读同一结果则为 `false / true / false`。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
 
 转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。

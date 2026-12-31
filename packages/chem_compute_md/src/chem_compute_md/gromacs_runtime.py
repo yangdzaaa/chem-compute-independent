@@ -196,7 +196,7 @@ def tools() -> list[ToolSpec]:
                     "advance_seeds": {
                         "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Only start or continue these seeds. Verify the rest without writing. Keep seeds in original grid order. Requires positive max_segments and export_final_frame=false.",
+                        "description": "Only start or continue these seeds. Verify the rest without writing. Keep seeds in original grid order. Requires positive max_segments with both final exports disabled.",
                     },
                     "max_segments": {
                         "type": "integer", "minimum": 0, "maximum": 8, "default": 1,
@@ -206,6 +206,10 @@ def tools() -> list[ToolSpec]:
                             "Check checkpoint_chain.barostat for pressure proposal timing after a "
                             "restart. Verified hashes do not imply bitwise continuation."
                         ),
+                    },
+                    "export_final_gro": {
+                        "type": "boolean", "default": False,
+                        "description": "GRO/TOP only. Export verified final coordinates, box and checkpoint leapfrog velocities for new inputs, not restart. New OpenMM runs reinitialize velocities. Requires positive max_segments without advance_seeds.",
                     },
                     "export_final_frame": {
                         "type": "boolean", "default": False,
