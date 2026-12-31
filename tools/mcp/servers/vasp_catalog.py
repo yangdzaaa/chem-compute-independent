@@ -1382,6 +1382,8 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                             "system": {"type": "string"},
                             "slab": {"type": "string"},
                             "adsorbate": {"type": "string"},
+                            "axis": {"enum": ["a", "b", "c"], "default": "c",
+                                     "description": "Average over planes of constant fractional coordinate."},
                             "verify_reference_inputs": {
                                 "type": "boolean",
                                 "description": "Compare explicit ENCUT and dipole settings in the INCAR beside each CHGCAR before subtraction.",

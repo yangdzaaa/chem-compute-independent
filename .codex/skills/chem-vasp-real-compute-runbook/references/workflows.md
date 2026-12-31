@@ -1070,6 +1070,17 @@ With `dos_batch.persistent_cache`, changes to the neutrality threshold, slab cut
 
 ## 电荷差分与成键
 
+三份 VASP CHGCAR 已回收时，按复合物、冻结基底和冻结吸附物选文件。先确认相同晶格、原点、势与方法，片段位置不单独弛豫。文件必须是同一坐标系，程序不会平移体数据或插值调整网格。示例选 a 方向，即平行 b、c 的面。省略 `axis` 仍按 c。仅看曲线时省略 `volume_output`。
+
+```json mcp=vasp_charge_post_check case=planar_electron_transfer
+{"server":"vasp","tool":"vasp_charge_post_check","arguments":{"workdir":"/path/to/collected-charge","charge_difference":{"system":"system/CHGCAR","slab":"slab/CHGCAR","adsorbate":"adsorbate/CHGCAR","axis":"a","volume_output":"CHGDIFF"}}}
+```
+
+- `sources` 给出各文件摘要、组分数与总密度积分（电子数），请对照每份 SCF 的 NELECT。相减顺序是复合物减两份片段，正号表示电子增加，不强制总差为零。磁化块、增强占据不计入总电子密度。各份 INCAR 在对应目录时可用 `verify_reference_inputs` 补查 ENCUT 和偶极设置。
+- 画曲线用 `distance_angstrom` 与 `delta_density_e_per_angstrom3`。截面累计量 `cumulative_delta_electrons_e` 按 `cut_distance_angstrom` 积分半开区间 [0,cut)，已经计入截面积。起点是原生网格零点，末点含完整晶胞，不是原子电荷。
+- `volume_output` 只写新文件。指定 CHGDIFF 或 CHGDIFF.gz 时，把 `field_source` 原样传给下游 `critic2_run_and_parse` 的 `observation.source`，使用同一 `workdir` 和 `parse_only=true` 复查切片。差分场不能替代 CHGCAR 续算。
+
+
 Supply the combined CHGCAR and the atom-mapped `density_parts`. Set each fragment's `expected_electrons` from its SCF output. The check compares the combined grid integral to XML `NELECT` and each fragment to its declared electron count before interpreting the residual. Opposite fragment errors can otherwise cancel. Restore the matching native files or correct a misdeclared count and retry. The declared fragment counts remain separate from derivation or task identity evidence.
 
 ```json mcp=sumo_band_dos_render case=collinear_spin_density

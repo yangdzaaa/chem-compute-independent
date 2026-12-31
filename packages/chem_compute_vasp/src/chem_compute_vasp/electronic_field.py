@@ -3,7 +3,7 @@
 import gzip
 import hashlib
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from itertools import chain, islice, product
 from math import isfinite, prod
@@ -194,7 +194,7 @@ def component_headers(stream: Any, shape: Sequence[int]) -> Iterator[int]:
         raise ValueError("incomplete_spinor_grid_metadata")
 
 
-def remaining_components(stream, shape):
+def remaining_components(stream: Any, shape: Sequence[int]) -> int:
     count = 1
     for _ in component_headers(stream, shape):
         for _ in grid_blocks(stream, shape):
@@ -268,7 +268,7 @@ def grid_sections(
     return results, count
 
 
-def site_stencil(fractional, shape):
+def site_stencil(fractional: Any, shape: Sequence[int]) -> tuple[Any, Any, Any]:
     """Periodic trilinear stencil as sorted file offsets and their weights."""
     import numpy as np
 
@@ -283,15 +283,21 @@ def site_stencil(fractional, shape):
     return offsets[order], weights[order], np.repeat(np.arange(len(base)), 8)[order]
 
 
-def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, planar=True, collinear_spin=False):
+def reduce_grid(
+    streams: Sequence[Any], shape: Sequence[int], fractional: Any = (), *,
+    elf: bool = False, difference: bool = False, planar: bool = True, collinear_spin: bool = False,
+    axis: int = 2, difference_sink: Callable[[Any], None] | None = None,
+) -> dict[str, Any]:
     import numpy as np
 
-    nx, ny, nz = shape
-    plane_size = nx * ny
-    if planar and nz > 100000:
+    depth = shape[axis]
+    stride = prod(shape[:axis])
+    plane_size = prod(shape) // depth
+    if planar and depth > 100000:
         raise ValueError("plane_count_limit")
-    profile = np.zeros(nz) if planar else None
-    offsets, weights, sites = site_stencil(fractional, shape) if len(fractional) else ((), (), ())
+    profile = np.zeros(depth) if planar else None
+    if len(fractional):
+        offsets, weights, sites = site_stencil(fractional, shape)
     sampled = np.zeros(len(fractional))
     totals = np.zeros(len(streams))
     positive = negative = difference_total = 0.0
@@ -321,10 +327,15 @@ def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, p
         if elf and (values.min() < -1e-6 or values.max() > 1 + 1e-6):
             raise ValueError("elf_outside_unit_interval")
         start = i * BLOCK_POINTS
+        if difference_sink is not None:
+            difference_sink(values)
         if profile is not None:
-            plane = np.arange(start, start + len(values)) // plane_size
-            profile[plane[0] : plane[-1] + 1] += np.bincount(plane - plane[0], weights=values)
-        if len(offsets):
+            plane = np.arange(start, start + len(values)) // stride
+            if axis == 2:
+                profile[plane[0] : plane[-1] + 1] += np.bincount(plane - plane[0], weights=values)
+            else:
+                profile += np.bincount(plane % depth, weights=values, minlength=depth)
+        if len(fractional):
             lo, hi = np.searchsorted(offsets, [start, start + len(values)])
             np.add.at(sampled, sites[lo:hi], weights[lo:hi] * values[offsets[lo:hi] - start])
     if collinear_spin:

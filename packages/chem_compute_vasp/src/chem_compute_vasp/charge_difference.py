@@ -2,40 +2,25 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import math
 import re
+from contextlib import ExitStack
 from pathlib import Path
-from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 from typing import Any
 
 
-def planar_charge_difference(
-    system_path: Path,
-    slab_path: Path,
-    adsorbate_path: Path,
-    *,
-    volume_output: Path | None = None,
-) -> dict[str, Any]:
+def _validate_fragments(system: Any, slab: Any, adsorbate: Any) -> None:
     import numpy as np
-    from pymatgen.io.vasp.outputs import Chgcar
 
-    system, slab, adsorbate = (
-        Chgcar.from_file(str(path)) for path in (system_path, slab_path, adsorbate_path)
-    )
-    matrix = system.structure.lattice.matrix
-    volume = system.structure.volume
-    if not np.isfinite(volume) or volume <= 0:
-        raise ValueError("invalid_charge_grid_cell")
-    total = system.data["total"]
     for fragment in (slab, adsorbate):
-        if total.shape != fragment.data["total"].shape:
-            raise ValueError("charge_grid_shape_mismatch")
-        if not np.allclose(fragment.structure.lattice.matrix, matrix, rtol=0, atol=1e-6):
+        if not np.allclose(fragment.lattice.matrix, system.lattice.matrix, rtol=0, atol=1e-6):
             raise ValueError("charge_grid_lattice_mismatch")
     # The fragment grids must describe atoms at the same sites as the parent.
-    parent_sites = list(system.structure)
-    fragment_sites = [site for fragment in (slab, adsorbate) for site in fragment.structure]
+    parent_sites = list(system)
+    fragment_sites = [site for fragment in (slab, adsorbate) for site in fragment]
     symbols = {site.species_string for site in parent_sites}
     if len(parent_sites) != len(fragment_sites) or symbols != {
         site.species_string for site in fragment_sites
@@ -48,50 +33,114 @@ def planar_charge_difference(
         ]
         if len(parent_coords) != len(fragment_coords):
             raise ValueError("charge_fragment_composition_mismatch")
-        matches = system.structure.lattice.get_all_distances(parent_coords, fragment_coords) <= 1e-5
+        matches = system.lattice.get_all_distances(parent_coords, fragment_coords) <= 1e-5
         if not (np.all(matches.sum(axis=0) == 1) and np.all(matches.sum(axis=1) == 1)):
             raise ValueError("charge_fragment_geometry_mismatch")
 
-    planar = (
-        total.mean(axis=(0, 1))
-        - slab.data["total"].mean(axis=(0, 1))
-        - adsorbate.data["total"].mean(axis=(0, 1))
-    ) / volume
-    if not np.isfinite(planar).all():
-        raise ValueError("nonfinite_charge_density")
-    height = volume / np.linalg.norm(np.cross(matrix[0], matrix[1]))
-    normal_distances = np.arange(total.shape[2]) * height / total.shape[2]
-    if volume_output is not None:
-        from pymatgen.io.vasp.inputs import Poscar
 
-        difference = total - slab.data["total"] - adsorbate.data["total"]
-        if not np.isfinite(difference).all():
-            raise ValueError("nonfinite_charge_difference_volume")
-        poscar = Poscar(system.structure, comment="CHGDIFF: system - slab - adsorbate")
-        with TemporaryDirectory(prefix="chgdiff-", dir=volume_output.parent) as temporary:
-            staging = Path(temporary) / "CHGDIFF"
-            Chgcar(poscar, {"total": difference}).write_file(staging)
-            with staging.open("rb") as source:
-                destination = volume_output.open("xb")
-                try:
-                    with destination:
-                        copyfileobj(source, destination)
-                except BaseException:
-                    volume_output.unlink(missing_ok=True)
-                    raise
+def _publish_volume(staging: Path, destination: Path) -> str:
+    digest = hashlib.sha256()
+    with staging.open("rb") as source:
+        output = destination.open("xb")
+        try:
+            with output:
+                while block := source.read(1 << 20):
+                    output.write(block)
+                    digest.update(block)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+    return digest.hexdigest()
+
+
+def planar_charge_difference(
+    system_path: Path,
+    slab_path: Path,
+    adsorbate_path: Path,
+    *,
+    volume_output: Path | None = None,
+    axis: str = "c",
+) -> dict[str, Any]:
+    """Reduce native total-density blocks. Positive values mean electron accumulation."""
+    import numpy as np
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from chem_compute_vasp.electronic_field import (
+        observed_grid,
+        plane_geometry,
+        read_grid_header,
+        reduce_grid,
+    )
+
+    index = "abc".index(axis)
+    paths = {"system": system_path, "slab": slab_path, "adsorbate": adsorbate_path}
+    sources: dict[str, dict[str, Any]] = {role: {} for role in paths}
+    artifact: dict[str, Any] = {}
+    with ExitStack() as scratch:
+        with ExitStack() as inputs:
+            streams = [
+                inputs.enter_context(observed_grid(path, sources[role])) for role, path in paths.items()
+            ]
+            headers = [read_grid_header(stream) for stream in streams]
+            system, shape = headers[0]
+            if any(grid != shape for _, grid in headers[1:]):
+                raise ValueError("charge_grid_shape_mismatch")
+            _validate_fragments(system, headers[1][0], headers[2][0])
+            geometry = plane_geometry(system, index)
+            volume = system.volume
+            depth = shape[index]
+            if volume_output is not None:
+                folder = scratch.enter_context(TemporaryDirectory(prefix="chgdiff-", dir=volume_output.parent))
+                staging = Path(folder) / "CHGDIFF"
+                if volume_output.suffix == ".gz":
+                    stream = inputs.enter_context(gzip.open(staging, "wt"))
+                else:
+                    stream = inputs.enter_context(staging.open("w"))
+                poscar = Poscar(system, comment="CHGDIFF: system - slab - adsorbate")
+                stream.write(poscar.get_str().rstrip() + "\n\n" + " ".join(map(str, shape)) + "\n")
+                pending = np.empty(0)
+
+                def write_block(values: Any) -> None:
+                    nonlocal pending
+                    combined = np.concatenate((pending, values))
+                    stop = len(combined) // 5 * 5
+                    np.savetxt(stream, combined[:stop].reshape(-1, 5), fmt="%.14E")
+                    pending = combined[stop:].copy()
+
+            reduced = reduce_grid(
+                streams, shape, difference=True, axis=index,
+                difference_sink=write_block if volume_output is not None else None,
+            )
+            if volume_output is not None and len(pending):
+                np.savetxt(stream, pending[None, :], fmt="%.14E")
+        planar = reduced["profile"] / volume
+        cumulative = np.r_[0., np.cumsum(reduced["profile"]) / depth]
+        if not np.isfinite(planar).all() or not np.isfinite(cumulative).all() or not all(map(
+            math.isfinite, [*reduced["input_means"], reduced["accumulation"], reduced["depletion"]]
+        )):
+            raise ValueError("nonfinite_charge_density")
+        if volume_output is not None:
+            artifact = {
+                "total_density_artifact": str(volume_output),
+                "total_density_sha256": _publish_volume(staging, volume_output),
+            }
+    for role, value, count in zip(paths, reduced["input_means"], reduced["component_counts"], strict=True):
+        sources[role].update(integral_e=value, component_count=count)
+    height = geometry["period_normal_angstrom"]
+    cuts = (np.arange(depth + 1) * height / depth).tolist()
     return {
         "status": "ok",
         "schema_version": "chem.compute.vasp.planar-charge-difference.v1",
-        "paths": {
-            "system": str(system_path),
-            "slab": str(slab_path),
-            "adsorbate": str(adsorbate_path),
-        },
-        "grid_shape": list(total.shape),
-        "distance_along_ab_plane_normal_angstrom": normal_distances.tolist(),
-        "delta_density_e_per_angstrom3": planar.tolist(),
-        "integrated_delta_charge_e": float(planar.mean() * volume),
-        **({"total_density_artifact": str(volume_output)} if volume_output else {}),
+        "paths": {k: str(v) for k, v in paths.items()},
+        "sources": sources, "grid_shape": list(shape), "cell_volume_angstrom3": volume,
+        **geometry, **artifact,
+        **({"distance_along_ab_plane_normal_angstrom": cuts[:-1]} if index == 2 else {}),
+        "distance_angstrom": cuts[:-1], "delta_density_e_per_angstrom3": planar.tolist(),
+        "cut_distance_angstrom": cuts, "cumulative_delta_electrons_e": cumulative.tolist(),
+        "integrated_delta_charge_e": reduced["difference_integral"],
+        "accumulation_e": reduced["accumulation"], "depletion_e": reduced["depletion"],
+        "convention": "electron_number_system_minus_slab_minus_adsorbate",
+        "integration_interval": "[0,cut) native planes", "nelect_verified": False,
     }
 
 

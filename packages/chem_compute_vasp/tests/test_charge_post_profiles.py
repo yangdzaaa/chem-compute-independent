@@ -45,10 +45,16 @@ def charge():
         ids = count(2)
 
         def invoke(folder, operation="work_function", **attrs):
-            request = skill_example("chem-vasp-real-compute-runbook", "vasp_charge_post_check",
-                                    case="slab_work_function")
-            options = request["arguments"].get(operation, {})
-            request["arguments"] = {"workdir": str(folder), operation: {**options, **attrs}}
+            if operation == "slice":
+                args = skill_example("chem-vasp-real-compute-runbook", "critic2_run_and_parse", case="grid_slice")
+                args["workdir"] = str(folder)
+                args["observation"].update(attrs)
+                request = {"server": "electronic-post", "tool": "critic2_run_and_parse", "arguments": args}
+            else:
+                case = "planar_electron_transfer" if operation == "charge_difference" else "slab_work_function"
+                request = skill_example("chem-vasp-real-compute-runbook", "vasp_charge_post_check", case=case)
+                options = request["arguments"].get(operation, {})
+                request["arguments"] = {"workdir": str(folder), operation: {**options, **attrs}}
             envelope = call_mcp_tool(server, "chem_compute_call_tool", request, next(ids))
             assert envelope.get("result"), envelope.get("error")
             return envelope["result"]
@@ -131,3 +137,68 @@ def test_charge_series_cannot_borrow_one_vacuum_for_multiple_fermi_levels(tmp_pa
     assert correct["points"][0]["potential_v"] == pytest.approx(2.)
     (tmp_path / "pot2").write_bytes((tmp_path / "pot1").read_bytes())
     assert run()["reason"] == "distinct_charge_series_locpot_sources_required"
+
+
+def test_difference_to_slice_includes_cell_factor_once_and_keeps_signed_residual(tmp_path, charge):
+    from pymatgen.io.vasp.outputs import Chgcar
+
+    one = np.ones((8, 2, 2))
+    delta = one * np.array([-3, -1, 0, 0, 1, 1, 3, 7])[:, None, None]
+    for role, values, positions in (
+        ("system", [5*one + delta, 10*one], ION + "\n.75 .5 .5"),
+        ("slab", [3*one], "1.5 .25 .5"), ("adsorbate", [2*one], ".75 .5 .5"),
+    ):
+        folder = tmp_path / role
+        folder.mkdir()
+        (folder / "CHGCAR").write_bytes(native_field(
+            values, cell=CELL, positions=positions, counts="2" if role == "system" else "1", augment=True,
+        ))
+    result = charge(tmp_path, "charge_difference")
+    assert result["status"] == "ok", result
+    assert result["distance_angstrom"] == pytest.approx(np.arange(8)*.5)
+    assert result["cut_distance_angstrom"] == pytest.approx(np.arange(9)*.5)
+    assert result["cumulative_delta_electrons_e"] == pytest.approx(np.array([0, -3, -4, -4, -4, -3, -2, 1, 8])/8)
+    assert result["delta_density_e_per_angstrom3"] == pytest.approx(delta[:, 0, 0]/40)
+    assert result["integrated_delta_charge_e"] == pytest.approx(1.)
+    assert result["accumulation_e"] == pytest.approx(1.5)
+    assert result["depletion_e"] == pytest.approx(-.5)
+    assert result["sources"]["system"]["component_count"] == 2
+    assert {k: v["integral_e"] for k, v in result["sources"].items()} == {"system": 6, "slab": 3, "adsorbate": 2}
+    for name, identity in result["sources"].items():
+        assert identity["source_sha256"] == hashlib.sha256((tmp_path / name / "CHGCAR").read_bytes()).hexdigest()
+    field = tmp_path / "CHGDIFF"
+    assert result["field_source"]["source_sha256"] == hashlib.sha256(field.read_bytes()).hexdigest()
+    np.testing.assert_allclose(Chgcar.from_file(field).data["total"], delta)
+    check = charge(tmp_path, "slice", source=result["field_source"], slice_index_0based=7)
+    np.testing.assert_allclose(check["slice"]["values"], delta[7]/40)
+    assert check["planar_average"] == pytest.approx(result["delta_density_e_per_angstrom3"])
+    assert charge(tmp_path, "charge_difference")["reason"] == "charge_difference_volume_output_exists"
+    fragment = tmp_path / "adsorbate" / "CHGCAR"
+    fragment.write_bytes(native_field([one], cell=CELL, positions=".8125 .5 .5"))
+    assert charge(tmp_path, "charge_difference", volume_output="new")["reason"] == "charge_fragment_geometry_mismatch"
+    fragment.write_bytes(native_field([one], cell=CELL, positions=".75 .5 .5") + b"8 2 2\n1 2\n")
+    assert charge(tmp_path, "charge_difference", volume_output="new")["status"] == "BLOCK"
+    assert not (tmp_path / "new").exists()
+
+
+def test_difference_preserves_native_grid_order_across_blocks_and_gzip(tmp_path, monkeypatch):
+    import gzip
+
+    from chem_compute_vasp.charge_difference import planar_charge_difference
+    from pymatgen.io.vasp.outputs import Chgcar
+
+    from chem_compute_vasp import electronic_field
+
+    monkeypatch.setattr(electronic_field, "BLOCK_POINTS", 7)
+    grids = np.arange(60.).reshape(3, 4, 5)
+    system, slab, adsorbate = [tmp_path / key for key in ("system.gz", "slab", "adsorbate")]
+    system.write_bytes(gzip.compress(native_field([grids], cell=CELL, counts="2", positions=ION+"\n.75 .5 .5")))
+    slab.write_bytes(native_field([grids/2], cell=CELL, positions=ION))
+    adsorbate.write_bytes(native_field([grids/4], cell=CELL, positions=".75 .5 .5"))
+    for index, axis in enumerate("abc"):
+        field = tmp_path / (axis + ".gz")
+        report = planar_charge_difference(system, slab, adsorbate, volume_output=field, axis=axis)
+        expected = np.moveaxis(grids, index, 0).mean(axis=(1, 2)) / 160
+        assert report["delta_density_e_per_angstrom3"] == pytest.approx(expected)
+        assert ("distance_along_ab_plane_normal_angstrom" in report) == (axis == "c")
+        np.testing.assert_allclose(Chgcar.from_file(field).data["total"], grids/4)

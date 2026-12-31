@@ -271,7 +271,13 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 raise ValueError("volume_output_requires_existing_parent_under_workdir")
             if output.exists() or output.is_symlink():
                 raise FileExistsError("charge_difference_volume_output_exists")
-        return planar_charge_difference(*paths, volume_output=output)
+        result = planar_charge_difference(*paths, volume_output=output, axis=sources.get("axis", "c"))
+        if output and output.name in {"CHGDIFF", "CHGDIFF.gz"}:
+            result["field_source"] = {
+                "id": "chgdiff-" + result["total_density_sha256"][:12],
+                "path": str(output.relative_to(workdir)), "source_sha256": result["total_density_sha256"],
+            }
+        return result
     except ImportError:
         return {"status": "BLOCK", "blockers": ["pymatgen_charge_parser_unavailable"]}
     except (OSError, ValueError, IndexError, KeyError) as exc:
