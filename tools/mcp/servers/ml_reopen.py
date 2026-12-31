@@ -44,6 +44,7 @@ class GroupedParity(SavedRegression):
     scope: Literal["out_of_fold", "independent_test"]
     source_table: CsvReference | None = None
     compare_to: SavedRegression | None = None
+    feedback_round: bool = False
     linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
     export_format: Literal["csv", "svg"] | None = None
@@ -76,7 +77,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         table_sha = source.expected_file_sha256
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
-        options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot,
+        options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
     )
 
 

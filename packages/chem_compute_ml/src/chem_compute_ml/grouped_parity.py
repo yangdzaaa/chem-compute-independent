@@ -226,13 +226,61 @@ def _check_metrics(receipt: JsonDict, scope: str, summary: JsonDict) -> None:
         raise ValueError("saved_regression_evaluation_metric_mismatch")
 
 
+def _feedback_link(current: JsonDict, previous: JsonDict) -> JsonDict:
+    """Allow one recorded append-only feedback transition on an unchanged independent test."""
+    for run in (current, previous):
+        model, matrix = run.get("artifact"), run.get("matrix")
+        if (
+            not isinstance(model, dict) or not isinstance(matrix, dict)
+            or run.get("artifact_sha256") != digest(model)
+            or model.get("request_sha256") != run["request_sha256"]
+            or model.get("dataset_version") != run["dataset_version"]
+            or model.get("matrix_spec") != matrix.get("spec")
+            or model.get("selected_features") != run["selected_features"]
+        ):
+            raise ValueError("feedback_comparison_requires_bound_matrix_models")
+    link = current["matrix"].get("feedback")
+    if (
+        not isinstance(link, dict) or link.get("previous_artifact_sha256") != previous["artifact_sha256"]
+        or link.get("previous_dataset_sha256") != previous["dataset_version"]["sha256"]
+        or current["matrix"]["spec"] != previous["matrix"]["spec"]
+    ):
+        raise ValueError("feedback_comparison_wrong_parent")
+    continuation = current.get("next_round")
+    if continuation is not None and (
+        not isinstance(continuation, dict) or continuation.get("previous_plan_sha256") != link.get("plan_sha256")
+    ):
+        raise ValueError("feedback_comparison_wrong_plan")
+    request = current["request"]
+    n = len(previous["request"]["rows"])
+    extra = request["rows"][n:]
+    ids = [r["sample_id"] for r in extra]
+    if (
+        not extra or any(r.get("split") != "train" for r in extra)
+        or digest(dict(request, rows=request["rows"][:n])) != previous["request_sha256"]
+        or link.get("appended") != ids or link.get("completed") != sorted(ids)
+        or any(set(ids).intersection(link.get(key, [])) for key in ("failed", "pending", "running", "disputed"))
+    ):
+        raise ValueError("feedback_comparison_not_training_append")
+    return dict(
+        plan_sha256=link["plan_sha256"], completed=ids,
+        previous_artifact_sha256=previous["artifact_sha256"], current_artifact_sha256=current["artifact_sha256"],
+        previous_dataset_sha256=previous["dataset_version"]["sha256"],
+        training_rows_before=previous["dataset_version"]["partitions"]["train"]["count"],
+        training_rows_after=current["dataset_version"]["partitions"]["train"]["count"],
+        scope="Current minus previous error on the same retained test. Not causal gain or a fresh blind evaluation.",
+    )
+
+
 def _pair(
     receipt: JsonDict, reference: JsonDict, points: list[JsonDict], scope: str, weights: dict[str, float],
-) -> None:
+    feedback_round: bool,
+) -> JsonDict | None:
     """Validate both evaluations first; a partial intersection is never a comparison."""
     target, other, _ = _points(reference, scope, weights, None)
     request, second = receipt["request"], reference["request"]
-    if (
+    link = _feedback_link(receipt, reference) if feedback_round else None
+    if not link and (
         target != request["target"] or request["features"] != second["features"]
         or receipt["dataset_version"]["sha256"] != reference["dataset_version"]["sha256"]
         or request.get("leave_out_by") != second.get("leave_out_by")
@@ -243,28 +291,34 @@ def _pair(
         raise ValueError("parity_incompatible_samples")
     for row in points:
         partner = lookup[row["sample_id"]]
-        if any(row[key] != partner[key] for key in ("label", "group", "fold", "training_median")):
+        if (
+            any(row[key] != partner[key] for key in ("label", "group", "fold"))
+            or (not link and row["training_median"] != partner["training_median"])
+        ):
             raise ValueError("parity_incompatible_partitions")
         row.update(
             comparison_request_index=partner["request_index"],
             comparison_prediction=partner["prediction"],
+            comparison_training_median=partner["training_median"],
             comparison_prediction_minus_label=partner["prediction_minus_label"],
             comparison_absolute_error=partner["absolute_error"],
             absolute_error_delta=row["absolute_error"] - partner["absolute_error"],
             comparison_outside_selected_features=partner["outside_selected_features"],
         )
+    return link
 
 
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
-    comparison: tuple[JsonDict, str] | None = None, plot: str = "parity",
+    comparison: tuple[JsonDict, str] | None = None, plot: str = "parity", feedback_round: bool = False,
 ) -> JsonDict:
     import numpy as np
 
     target, points, linear = _points(receipt, scope, weights, linear_feature)
-    if comparison is not None:
-        _pair(receipt, comparison[0], points, scope, weights)
+    if feedback_round and (comparison is None or scope != "independent_test"):
+        raise ValueError("feedback_comparison_requires_independent_test_and_parent")
+    link = _pair(receipt, comparison[0], points, scope, weights, feedback_round) if comparison else None
     groups = np.array([r["group"] for r in points])
     folds = {r["group"]: r["fold"] for r in points}
     relative = np.array([r["weight"] for r in points])
@@ -355,6 +409,14 @@ def grouped_parity(
             comparison_outside_rows=sum(bool(r["comparison_outside_selected_features"]) for r in points),
             scope="A minus B absolute error. Same rows and weights. Range strata use A; no automatic selection.",
         )
+    if link:
+        previous_baseline = np.array([abs(r["comparison_training_median"] - r["label"]) for r in points])
+        link["previous_median_errors"] = summarize(previous_baseline, groups, relative)
+        link["group_mae_change"] = report["model_comparison"]["model_minus_comparison_group_mae"]
+        link["median_group_mae_change"] = (
+            overall["training_median"]["group_mae"] - link["previous_median_errors"]["group_mae"]
+        )
+        report["feedback_round"] = link
     if export_format:
         if export_format == "csv":
             content = _csv(points, by_group, report)

@@ -308,3 +308,56 @@ def test_project_candidate_table_checks_complete_pool_before_paging(reopened: Re
     rows[-1].update(index_unit="1", sample_id=training[0]["sample_id"])
     write()
     assert "candidate_csv_repeated_identity" in ml(query)["message"]
+
+
+def test_saved_feedback_round_error_change_on_fixed_test_without_refitting(reopened: Reopened) -> None:
+    import csv
+    import io
+
+    project, ml, _ = reopened
+    prior: JsonDict = {}
+
+    def record(request: JsonDict) -> JsonDict:
+        response = ml(request)
+        if request["operation"] == "matrix_regression_v1":
+            prior.update(response["receipt"])
+        return response
+
+    def save(name: str, data: JsonDict) -> JsonDict:
+        path = project / f"{name}.json"
+        path.write_text(json.dumps(data))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    training_input, _, plan = _same_pool(record)
+    current = ml(training_input)["receipt"]
+    options = dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv",
+                   compare_to=save("before", prior), **save("after", current))
+    assert "parity_incompatible" in ml(options)["message"]
+    options.update(feedback_round=True)
+    output = ml(options)
+    assert output["status"] == "ok", str(output)[:400]
+    result = output["receipt"]
+    assert not output["training_executed"] and not result["inference_executed"]
+    comparison = result["feedback_round"]
+    assert comparison["plan_sha256"] == plan["plan_sha256"]
+    assert comparison["completed"] == [plan["selected"][0]["sample_id"]]
+    assert (comparison["training_rows_before"], comparison["training_rows_after"]) == (4, 5)
+    assert comparison["group_mae_change"] == pytest.approx(
+        current["test_group_validation"]["group_mae"] - prior["test_group_validation"]["group_mae"]
+    )
+    table = list(csv.DictReader(io.StringIO(result["export"]["content"])))
+    assert {r["sample_id"] for r in table} == {"s7", "s8"}
+    assert all(float(r["training_median"]) != float(r["comparison_training_median"]) for r in table)
+    assert "requires_independent_test" in ml(dict(options, scope="out_of_fold"))["message"]
+    bad = deepcopy(current)
+    bad["matrix"]["feedback"]["previous_artifact_sha256"] = "f" * 64
+    assert "wrong_parent" in ml(dict(options, **save("stale", bad)))["message"]
+    bad = deepcopy(current)
+    bad["next_round"]["previous_plan_sha256"] = "b" * 64
+    assert "wrong_plan" in ml(dict(options, **save("old-plan", bad)))["message"]
+    bad = deepcopy(current)
+    bad["matrix"]["feedback"]["completed"].append(plan["selected"][1]["sample_id"])
+    assert "not_training_append" in ml(dict(options, **save("pending", bad)))["message"]
+    bad = deepcopy(prior)
+    bad["artifact"]["training_median"] += 10
+    assert "requires_bound" in ml(dict(options, compare_to=save("other-model", bad)))["message"]

@@ -309,6 +309,8 @@ def tools() -> list[ToolSpec]:
                 " Optional compare_to={receipt_path, expected_file_sha256} pairs two stored predictions"
                 " by sample ID with the same target, dataset and folds; reports primary minus comparator"
                 " absolute errors. Do not combine with linear_feature."
+                " For one verified matrix feedback append only, use feedback_round=true with the current"
+                " receipt, compare_to the direct parent, scope=independent_test. Not a fresh blind test."
                 " SVG plot=absolute_error compares absolute model errors on x against the second model"
                 " or requested linear / default median baseline errors on y."
                 " Optional linear_feature fits one prespecified training-only linear reference per fold, "
