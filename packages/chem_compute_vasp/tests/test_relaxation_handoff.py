@@ -35,7 +35,11 @@ def run_files(folder, forces, *, stop=STOP, pending="", failures=()):
 
 @pytest.fixture(scope="module")
 def compute():
-    with start_mcp_server("compute") as server:
+    yield from _compute_session({})
+
+
+def _compute_session(env):
+    with start_mcp_server("compute", env_overrides=env) as server:
         initialize_mcp(server)
         ids = count(2)
 
@@ -240,3 +244,106 @@ def test_static_selection_is_bound_across_advice_recommendation_and_compilation(
     assert compute(parent, next_call["tool"], **args)["status"] == "REVIEW"
     run_files(parent, [.4, .3, .2], stop="")
     assert compute(parent, include_static_recommendation=True)["static_recommendation"] is None
+
+
+@pytest.fixture
+def local_compute(tmp_path):
+    yield from _compute_session({"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+
+
+def test_selected_relaxed_site_projections_bind_static_and_dos_previews(tmp_path, local_compute):
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    parent = tmp_path / "relax"
+    parent.mkdir()
+    table = (
+        " magnetization (x)\n # of ion      s      p      d      tot\n -----\n"
+        " 1 0 0 1.27 1.27\n 2 0 0 -0.31 -0.31\n -----\n tot 0 0 0.96 0.96\n"
+    )
+    run_files(parent, [.4, .3, .2, .15, .1, .01], stop=table + STOP)
+    incar, output = parent / "INCAR", parent / "OUTCAR"
+    incar.write_text(incar.read_text() + "ISPIN = 2\nMAGMOM = 2 -1\n")
+    output.write_text(output.read_text().replace(
+        "NELM = 2", "ISPIN = 2\nnumber of ions NIONS = 2\nVRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\nNELM = 2",
+    ))
+    (parent / "POSCAR").write_text(POSCAR.replace("0 0 .2", "0 0 .3"))
+    original = {file: file.read_bytes() for file in parent.iterdir()}
+    advice = local_compute(parent, compact=True, include_static_recommendation=True)
+    followup = advice["static_recommendation"]
+    args = dict(followup["arguments"])
+    args.pop("workdir")
+    args.update(periodic_boundary_flags=[True, True, False], maximum_reciprocal_spacing_inv_angstrom=.5)
+    assert "expected_collinear_moments_mu_b" not in local_compute(
+        parent, followup["tool"], **args,
+    )["application_plan"]["preview_parameters"]
+    # Existing bulk mappings are candidates, not an automatic seed selection.
+    bulk = local_compute(parent, followup["tool"], **args, magnetic_order={
+        "mode": "inherit_bulk", "bulk_workdir": str(parent), "bulk_site_map": [0, 1], "scale": 1,
+    })
+    candidate = bulk["recommendation"]["magnetic_order"]["candidates"][0]
+    plan = bulk["application_plan"]
+    proposed = plan["preview_parameters"]
+    unselected = local_compute(tmp_path / "candidate", plan["preview_tool"], **proposed)
+    assert "MAGMOM" not in incar_values(unselected["files"]["INCAR"]["content"])
+    proposed["incar_overrides"].update(candidate["incar_overrides"])
+    proposed["expected_collinear_moments_mu_b"] = candidate["moments_mu_b"]
+    confirmed = local_compute(tmp_path / "candidate", plan["preview_tool"], **proposed)
+    active = incar_values(confirmed["files"]["INCAR"]["content"])
+    assert active["MAGMOM"] == "1.27 -0.31" and active["ISPIN"] == "2"
+    args["magnetic_order"] = {
+        "mode": "relaxed_sites",
+        "expected_source_outcar_sha256": advice["diagnosis"]["outcar_summary"]["source_sha256"],
+    }
+    for target in ("static", "dos"):
+        args["task_family"] = target
+        selected = local_compute(parent, followup["tool"], **args)
+        plan = selected["application_plan"]
+        preview = plan["preview_parameters"]
+        assert preview["expected_collinear_moments_mu_b"] == [1.27, -.31]
+        assert preview["task_family"] == target and "electronic_next" not in plan
+        child = tmp_path / target
+        result = local_compute(child, plan["preview_tool"], **preview)
+        assert result["status"] == "preview"
+        assert not child.exists()
+        altered = dict(preview, write=True, incar_overrides={"ISPIN": 2, "MAGMOM": "-0.31 1.27"})
+        rejected = local_compute(child, plan["preview_tool"], **altered)
+        assert rejected["blockers"] == ["magmom_mismatch_at_zero_based_site:0"]
+        assert not child.exists()
+        reasons = {
+            "NSW": "离子已达到弛豫停止条件。固定末帧不做离子步。",
+            "ENCUT": "用模板的 400 eV 测试交接。仍须对照实际赝势并检验截断能。",
+            "EDIFF": "以模板的 1E-5 eV 试算电子收敛。待检查投影稳定性。",
+            "ISMEAR": "使用高斯展宽作为试算起点。还需核对占据。",
+            "SIGMA": "用 0.05 eV 作小展宽起点。待核对网格依赖。",
+            "ISPIN": "沿用母计算的两通道共线自旋设置。",
+            "MAGMOM": "保留母计算末步两个位点的有符号投影顺序用于磁对称性。",
+            "LWAVE": "在静态阶段保留波函数。便于后续复核。",
+            "LCHARG": "静态阶段输出自洽密度。" if target == "static" else "固定密度阶段不重写源密度。",
+            "LORBIT": "DOS 阶段需要逐原子分波投影。",
+            "NEDOS": "试用 2001 个能量点。仍需核对峰宽与能量范围。",
+            "ICHARG": "DOS 使用固定密度。必须另行提供核对过的自旋极化 CHGCAR。",
+        }
+        preview["parameter_reasons"] = {k: reasons[k] for k in result["missing_incar_parameter_reasons"]}
+        published = local_compute(child, plan["preview_tool"], **dict(preview, write=True))
+        assert published["status"] == "partial", published.get("blockers")  # POTCAR is deferred
+        assert (child / "POSCAR").read_bytes() == original[parent / "CONTCAR"]
+        actual = incar_values((child / "INCAR").read_text())
+        assert actual["MAGMOM"] == "1.27 -0.31" and actual["ISPIN"] == "2"
+        assert actual["NSW"] == "0"
+        if target == "dos":
+            assert actual["ICHARG"] == "11"
+            assert "fixed_density_dos_requires_matching_spin_polarized_chgcar" in selected["warnings"]
+            assert not (child / "CHGCAR").exists()
+    assert {file: file.read_bytes() for file in parent.iterdir()} == original
+    for text, reason in (
+        (output.read_text() + "\n", "magnetic_source_outcar_changed"),
+        (output.read_text().replace("ISPIN = 2", "ISPIN = 2\nLSORBIT = T"), "final_collinear_magnetization_table_required"),
+        (output.read_text().replace("VRHFIN =Cu:", "VRHFIN =H:"), "magnetic_source_species_mismatch"),
+        (output.read_text().replace(table, ""), "final_collinear_magnetization_table_required"),
+    ):
+        output.write_text(text)
+        if reason != "magnetic_source_outcar_changed":
+            args["magnetic_order"]["expected_source_outcar_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        rejected = local_compute(parent, followup["tool"], **args)
+        assert rejected["recommendation"]["magnetic_order"] == {"status": "unavailable", "reason": reason}
+        assert rejected["application_plan"]["preview_parameters"] is None

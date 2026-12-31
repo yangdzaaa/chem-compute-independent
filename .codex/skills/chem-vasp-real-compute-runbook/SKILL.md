@@ -129,7 +129,7 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 {"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/oxide","task_family":"slab","periodic_boundary_flags":[false,true,true],"maximum_reciprocal_spacing_inv_angstrom":0.32,"magnetic_order":{"mode":"site_groups","site_groups":[{"symbol":"Fe","indices":[0],"moment_mu_b":4},{"symbol":"Fe","indices":[1],"moment_mu_b":4}]}}}
 ```
 
-从 `recommendation.magnetic_order.candidates` 逐个合并 `incar_overrides` 到预览参数的同名字段，保留其他已核实的设置。将所选候选的 `moments_mu_b` 原样传入编译和预检的 `expected_collinear_moments_mu_b`，复查 `input_settings.collinear_seed_matches`。位点不符时按从 0 开始的索引核对符号与排序。未传期望值时该项为空。
+`inherit_bulk`、`site_groups`、`wyckoff` 和 `distance_afm` 只生成候选，即使只有一个候选也不自动写入预览。从 `recommendation.magnetic_order.candidates` 逐个合并 `incar_overrides` 到预览参数的同名字段，保留其他已核实的设置。将所选候选的 `moments_mu_b` 原样传入编译和预检的 `expected_collinear_moments_mu_b`，复查 `input_settings.collinear_seed_matches`。位点不符时按从 0 开始的索引核对符号与排序。未传期望值时该项为空。
 
 候选只覆盖平行及单组反向的共线初值，不能推定氧化态、U 值或基态。SOC 需按自旋基底另给矢量。比较独立启动、同结构同方法的收敛解，检查末态局域磁矩、总磁矩、能量和几何。未完成的候选保留待查。
 
@@ -404,7 +404,9 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/relax","compact":true,"include_static_recommendation":true}}
 ```
 
-仅在终点有完整收敛记录、`terminal_geometry_review.status=matched` 且未发现续算阻断时，才会给出 `static_recommendation`。返回 null 时先核实缺失或冲突的证据。把建模确认的 `periodic_boundary_flags` 和采样精度补到其 `arguments`，再将整个调用交给 `chem_compute_call_tool`。将返回的 `application_plan.preview_parameters` 连同新目录交给 `vasp_input_bundle_compile`。保留两次调用的 `expected_structure_sha256`，它核对选择的原始 CONTCAR 字节；若出现 `structure_identity_changed`，请重新核对末态而非直接更新摘要。独立选取 CONTCAR 不推断同目录输出同源。此处仅交接几何选择，不继承原方法或检查点，也不替代项目验收。
+仅在终点有完整收敛记录、`terminal_geometry_review.status=matched` 且未发现续算阻断时，才会给出 `static_recommendation`。返回 null 时先核实缺失或冲突的证据。把建模确认的 `periodic_boundary_flags` 和采样精度补到其 `arguments`，再将整个调用交给 `chem_compute_call_tool`。将返回的 `application_plan.preview_parameters` 连同新目录交给 `vasp_input_bundle_compile`。保留两次调用的 `expected_structure_sha256`，它核对选择的原始 CONTCAR 字节；若出现 `structure_identity_changed`，请重新核对末态而非直接更新摘要。独立选取 CONTCAR 不推断同目录输出同源。默认仅交接几何选择，不继承原方法或检查点，也不替代项目验收。
+
+需要把共线弛豫末步的投影磁矩作为初值时，在上述本地推荐参数中保留 `structure_path="CONTCAR"`、`expected_structure_sha256` 和周期设置，添加 `magnetic_order={"mode":"relaxed_sites","expected_source_outcar_sha256":"<诊断中的 diagnosis.outcar_summary.source_sha256>"}`。选择 `task_family="static"` 或 `"dos"`，审阅 `recommendation.magnetic_order` 和方法设置。仅在同目录原子顺序、末帧、摘要和完整投影表核对通过后，预览才会包含原顺序的 `ISPIN=2`、未缩放的 `MAGMOM` 和 `expected_collinear_moments_mu_b`，三项一起传入新目录编译。投影不等于原 INCAR 初值，也不保证维持磁态。非共线、SOC、缺表或来源冲突须另行核对，不自动回退到元素表。不复制波函数、电荷密度或赝势。默认 DOS 使用 `ICHARG=11`，磁矩用于磁对称性，不能替代同一结构与方法的自旋极化 CHGCAR。没有匹配文件先做自洽静态。按预览的 `missing_incar_parameter_reasons` 补齐逐项中文依据后再写入。
 
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 

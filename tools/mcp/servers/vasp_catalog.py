@@ -1946,11 +1946,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "magnetic_order": {
                         "type": "object",
-                        "description": "Specify site_groups, enumerate Wyckoff candidates, inherit mapped bulk moments or propagate AFM from bulk distances. These are collinear seeds. SOC candidates omit INCAR overrides and require explicit vectors.",
+                        "description": "Specify site_groups, enumerate Wyckoff candidates, inherit mapped bulk moments or propagate AFM from bulk distances. For local static or DOS, relaxed_sites requires CONTCAR, expected_structure_sha256 and expected_source_outcar_sha256. It previews the final site projections as unscaled collinear seeds. SOC candidates omit INCAR overrides and require explicit vectors.",
                         "properties": {
                             "mode": {
                                 "type": "string",
-                                "enum": ["wyckoff", "inherit_bulk", "distance_afm", "site_groups"],
+                                "enum": ["wyckoff", "inherit_bulk", "distance_afm", "site_groups", "relaxed_sites"],
                             },
                             "site_groups": {
                                 "type": "array", "minItems": 1, "maxItems": 16,
@@ -1984,7 +1984,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                             },
                             "expected_source_outcar_sha256": {
                                 "type": "string", "pattern": "^[0-9a-f]{64}$",
-                                "description": "For inherit_bulk or distance_afm, bind the outcar_sha256 from site_magnetization.",
+                                "description": "For relaxed_sites, bind diagnosis.outcar_summary.source_sha256. For inherit_bulk or distance_afm, bind the outcar_sha256 from site_magnetization.",
                             },
                             "bulk_site_map": {
                                 "type": "array",

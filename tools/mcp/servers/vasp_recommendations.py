@@ -11,7 +11,9 @@ from chem_compute_vasp.input_validation import normalize_task_family as normaliz
 from chem_compute_vasp.magnetic_seeds import (
     element_table_magmom,
     inherit_collinear_moments,
+    magnetic_candidate,
     propagate_bulk_afm_candidate,
+    read_collinear_site_moments,
     site_group_candidates,
     wyckoff_magnetic_candidates,
 )
@@ -125,6 +127,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     if not selected.strip() or ".." in PurePosixPath(selected).parts:
         return _invalid_structure(backend, source_workdir, selected)
     if is_remote_backend(backend):
+        if (arguments.get("magnetic_order") or {}).get("mode") == "relaxed_sites":
+            return {**_invalid_structure(backend, source_workdir, selected),
+                    "blockers": ["relaxed_site_moments_require_local_collection"]}
         from chem_mcp_shared import (
             is_remote_sensitive_content_name,
             is_safe_remote_snapshot_basename,
@@ -359,7 +364,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 seed = {**seed, "status": "collinear_candidate_only"}
             recommendation["element_magmom"] = seed
     if isinstance(magnetic_order := arguments.get("magnetic_order"), dict):
-        order = _recommend_magnetic_order(structure_path, magnetic_order, poscar)
+        if magnetic_order.get("mode") == "relaxed_sites":
+            order = _relaxed_site_order(workdir, selected, intent, arguments, magnetic_order)
+        else:
+            order = _recommend_magnetic_order(structure_path, magnetic_order, poscar)
         if order.get("status") != "unavailable":
             for source in ("structure", "outcar"):
                 key = f"source_{source}_sha256"
@@ -373,6 +381,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 candidate.pop("incar_overrides", None)
             order["status"] = "collinear_candidate_only"
             warnings.append("soc_requires_explicit_vector_moments_in_spinor_basis")
+        if order.get("method") == "relaxed_sites.v1" and intent == "dos":
+            warnings.append("fixed_density_dos_requires_matching_spin_polarized_chgcar")
         recommendation["magnetic_order"] = order
     if schedule := arguments.get("aimd_temperature_schedule"):
         if family != "aimd":
@@ -491,6 +501,37 @@ def recommend_aimd_temperature_schedule(settings: JsonDict) -> JsonDict:
         "method": f"AIMD-calculation.pure_dft.{mode}.v1",
         "incar_overrides": overrides,
         "requires_review": True,
+    }
+
+
+def _relaxed_site_order(
+    workdir: Path, selected: str, intent: str, arguments: JsonDict, settings: JsonDict,
+) -> JsonDict:
+    """Use the final projected table as a reviewed initial guess, not a spin constraint."""
+    if (selected != "CONTCAR" or intent not in {"static", "dos"}
+            or not arguments.get("expected_structure_sha256")
+            or not settings.get("expected_source_outcar_sha256")):
+        return {"status": "unavailable", "reason": "reviewed_contcar_and_outcar_required"}
+    if (set(settings) - {"mode", "expected_source_outcar_sha256", "expected_source_structure_sha256"}
+            or arguments.get("include_element_magmom")):
+        return {"status": "unavailable", "reason": "conflicting_relaxed_site_seed_settings"}
+    for name in ("CONTCAR", "OUTCAR", "INCAR", "POSCAR"):
+        source = workdir / name
+        if source.is_symlink() or not source.is_file():
+            return {"status": "unavailable", "reason": "regular_relaxation_files_required"}
+    try:
+        state = read_collinear_site_moments(workdir)
+    except (ImportError, OSError, TypeError, ValueError, KeyError, IndexError) as exc:
+        return {"status": "unavailable", "reason": str(exc)}
+    if (state["structure_sha256"] != arguments["expected_structure_sha256"]
+            or state["geometry_check"] != "matched" or state["species_check"] != "matched"):
+        return {"status": "unavailable", "reason": "magnetic_source_identity_unverified"}
+    return {
+        "status": "candidate", "method": "relaxed_sites.v1",
+        "source_structure": state["structure"], "source_structure_sha256": state["structure_sha256"],
+        "source_outcar": state["outcar"], "source_outcar_sha256": state["outcar_sha256"],
+        "geometry_check": state["geometry_check"], "species_check": state["species_check"],
+        "candidates": [magnetic_candidate("final_collinear_projection", state["moments_mu_b"])],
     }
 
 
@@ -665,6 +706,10 @@ def _sampling_preview(recommendation: JsonDict, family: str, digest: str | None)
             if key in {"LDIPOL", "IDIPOL"}
         },
     }
+    if order and order.get("method") == "relaxed_sites.v1":
+        candidate = order["candidates"][0]
+        preview["incar_overrides"].update(candidate["incar_overrides"])
+        preview["expected_collinear_moments_mu_b"] = candidate["moments_mu_b"]
     selective = recommendation["selective_dynamics"]
     if selective["strategy"] == "fix_bottom_slab_layers" and selective["fixed_atom_indices"]:
         mobile = set(selective["mobile_atom_indices"])
