@@ -548,6 +548,14 @@ class ProjectAnalysisService:
                     loaded["ensemble_actions"] = actions
             if (isinstance(document, dict) and document.get("schema_version") == "molecular.spectra.v1"
                     and isinstance(document.get("rows"), list)):
+                if document["rows"] and all(isinstance(row, dict) and row.get("kind") == "nmr"
+                                            and row.get("status") == "available" for row in document["rows"]):
+                    groups = document.get("weighted")
+                    use_groups = groups and all(isinstance(g, dict) and g.get("status") == "available" for g in groups)
+                    loaded["nmr_export_template"] = {
+                        "operation": "export_data", "format": "xlsx", "path": request["path"],
+                        "parameters": {"expected_sha256": digest, "plot_series": "weighted" if use_groups else "sources"},
+                    }
                 cases = [row["case"] for row in document["rows"] if isinstance(row, dict)
                          and row.get("kind") == "uv_vis" and row.get("status") == "available"
                          and type(row.get("case")) is int and row["case"] >= 0 and row.get("sticks") and not row.get("omitted")]
@@ -673,30 +681,36 @@ class ProjectAnalysisService:
                     replay["plot"] = self._save_plot(request, chart)
             return self._finish(request, replay)
         paired_plot: ScientificPlot | None = None
-        if operation == "export_data" and "plot_ensemble" in (request.get("parameters") or {}):
+        if operation == "export_data" and {"plot_series", "plot_ensemble"}.intersection(request.get("parameters") or {}):
             from chem_compute_core.molecular_cycles import archived_populations
+            from chem_compute_core.molecular_spectra import archived_nmr
 
-            from chem_compute_ops.molecular_plots import ensemble_plot
+            from chem_compute_ops.molecular_plots import batch_plot, ensemble_plot
 
             options = request["parameters"]
+            nmr = "plot_series" in options
+            key = "plot_series" if nmr else "plot_ensemble"
+            kind = "nmr" if nmr else "ensemble"
             if ("document" in request or not request.get("path") or request.get("format") != "xlsx"
                     or not request.get("plot_path") or not request.get("output_path")
-                    or set(options) != {"plot_ensemble", "expected_sha256"}):
-                raise ValueError("pinned_ensemble_report_and_distinct_xlsx_plot_paths_required")
-            paths = [Path(request[k]) for k in ("path", "output_path", "plot_path")]
-            if len(set(paths)) != 3:
-                raise ValueError("pinned_ensemble_report_and_distinct_xlsx_plot_paths_required")
+                    or set(options) != {key, "expected_sha256"}
+                    or len({Path(request[k]) for k in ("path", "output_path", "plot_path")}) != 3):
+                raise ValueError(f"pinned_{kind}_report_and_distinct_xlsx_plot_paths_required")
             raw, digest = self._source(request["path"])
             if digest != options["expected_sha256"]:
-                raise ValueError("archived_ensemble_revision_mismatch")
-            selection = options["plot_ensemble"]
-            document = archived_populations(json.loads(raw), selection)
+                raise ValueError(f"archived_{kind}_revision_mismatch")
+            selection = options[key]
+            document = archived_nmr(json.loads(raw)) if nmr else archived_populations(json.loads(raw), selection)
             archive = {"path": request["path"], "sha256": digest, "analysis_id": document["analysis_id"],
-                       "scope": "saved_comparison_only_not_reparsed", "selection": selection}
+                       "scope": "saved_nmr_only_not_reparsed" if nmr else "saved_comparison_only_not_reparsed",
+                       "selection": selection}
             document["archive_source"] = archive
-            paired_plot = ensemble_plot(document, selection)
+            paired_plot = batch_plot(document, selection) if nmr else ensemble_plot(document, selection)
             for series in paired_plot.datasets:
-                series.source.field_parameters["archive_source"] = archive
+                if nmr:
+                    series.source.spectrum_parameters["archive_source"] = archive
+                else:
+                    series.source.field_parameters["archive_source"] = archive
         elif operation == "scene" and "document" not in request:
             raw, digest = self._source(request["path"])
             document = json.loads(raw)

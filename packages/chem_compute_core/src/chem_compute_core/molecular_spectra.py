@@ -1381,6 +1381,33 @@ def _nmr_standard(
             "reference_method": spec["method"], "reference_basis": spec["basis"]}
 
 
+def _batch_identity(rows: list[Any], compared: list[Any], weighted: list[Any]) -> str:
+    if weighted:
+        return identity([rows, compared, weighted])
+    return identity([rows, compared] if compared else rows)
+
+
+def archived_nmr(document: dict[str, Any]) -> dict[str, Any]:
+    """Restore omitted samples for compact reports, not weights or assignments."""
+    rows = document.get("rows")
+    if (document.get("schema_version") != "molecular.spectra.v1" or not isinstance(rows, list)
+            or not rows or any(not isinstance(row, dict) or row.get("kind") != "nmr"
+                               or row.get("status") != "available" for row in rows)):
+        raise ValueError("available_nmr_batch_required")
+    if document.get("detail") == "compact":
+        rows = [dict(row) for row in rows]
+        for row in rows:
+            spec = row["request"]
+            doc = result_document({"magnetic_lines": row["sticks"]}, engine=row["engine"], source=row["source"])
+            curve = spectrum(doc, kind="nmr", fwhm=spec["fwhm"], **spec.get("options", {}))
+            row["points"] = curve["points"]
+    # The full analysis ID includes the original samples (even on compact
+    # reports), site mappings, reference, comparisons and population evidence.
+    if _batch_identity(rows, document["comparisons"], document["weighted"]) != document.get("analysis_id"):
+        raise ValueError("archived_nmr_analysis_identity_mismatch")
+    return {**document, "rows": rows}
+
+
 def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
     cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     snapshots: dict[str, tuple[bytes, str]] = {}
@@ -1683,12 +1710,7 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
     compared = [compare_sticks(spec, rows) for spec in p.get("comparisons", [])]
 
     weighted = [weighted_spectrum(spec, rows, read_weight_source, readers=readers) for spec in bindings]
-    if weighted:
-        analysis_id = identity([rows, compared, weighted])
-    elif compared:
-        analysis_id = identity([rows, compared])
-    else:
-        analysis_id = identity(rows)
+    analysis_id = _batch_identity(rows, compared, weighted)
     if detail == "compact":
         rows = [{key: val for key, val in row.items() if key != "points"} for row in rows]
     return dict(

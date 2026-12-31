@@ -270,6 +270,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 **多构象快速交换 NMR。** 仅当实验时间尺度上这些构象快速互换、且可逐一指认同一核时使用。把每个构象的 `review_sources.nmr` 补入各自日志或已分析任务，声明相同的元素、同位素（如 `"element":"H","isotope":"1H"`）、参考及线形，作为 `spectra_batch.parameters.sources`。用已经验收的 `ensemble_only` 热表，增加同级 `"weighted":[{"reaction_path":"pop.json","reaction_sha256":"热表摘要","species":"A","nmr_exchange":"fast","confirm_site_order":true}]`。多温度报告另给 `case_id`。程序按各自的共同优化段配对，不按日志顺序。若无法确认对称核跨构象的归属，不要给确认；不自动等效化或推断交换快慢。
 
+**从已有 NMR 批次同时导出表和图。** 对各行均可用的 NMR 归档执行 `load`，沿用 `nmr_export_template`，补上不同的新 `output_path`（XLSX）与 `plot_path`（可编辑图稿 JSON）。按需求选 `parameters.plot_series="sources"`（各样品）或 `"weighted"`（已算好的加权组）；后者不会重算布居或擅自切到快速交换。保留模板摘要。用 Archive 页和图稿的 `source.spectrum_parameters.archive_source` 对账；源谱点号按原日志零基原子索引，快速交换谱按热表图的零基原子索引，跨构象查 NMR contributions，不按行号配对。图稿区分用户声明的模型与日志 route；手填参考不代表验证过标准物。compact 只按原设置恢复曲线采样并核对完整分析身份，不重新读日志。
+
 外部 NMR 日志没有 `nmr_followup` 时，各源还需 `expected_sha256` 或已分析任务及明确的 `environment`。在加权项的 `members` 逐一给 `{"case":1,"conformer":0,"atom_map":[0,2,1],"max_rmsd_angstrom":0.001}`（示意，映射为**热表分子图顺序→该 NMR 输出原子编号**，零基），复核原频率结构。每核先按热表占比平均各向同性屏蔽，再用参考屏蔽减去均值，最后展宽。加权项中的 `experimental` 按图中核编号匹配，残差为计算减实验。提供 `plot_path` 生成可编辑谱图；用 `export_data` 导出 XLSX，在 `NMR averages` 看位移与屏蔽（ppm），`NMR contributions` 及 `Weighted members` 对账。原同源加权叠谱不是快速交换模型。
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。

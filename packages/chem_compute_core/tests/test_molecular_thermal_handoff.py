@@ -7177,3 +7177,69 @@ def test_nmr_manual_calibrations_retain_sample_conditions(analysis, engine):
         assert row[header.index("shielding_ppm")] == 25.2
         assert row[header.index("environment")] == "Water"
     book.close()
+
+
+@pytest.mark.parametrize("engine,detail", [("gaussian", "compact"), ("orca", "full")])
+def test_nmr_archive_exports_paired_chart_and_workbook_without_logs(analysis, engine, detail):
+    root, call = analysis
+    stem = "paired-nmr-" + engine
+    sources, pair = _nmr_fast_panel(root, call, engine)
+    pair.update(nmr_exchange="fast", confirm_site_order=True)
+    saved = call(
+        operation="spectra_batch",
+        output_path=stem + ".json",
+        parameters=dict(sources=sources, weighted=[pair], detail=detail),
+    )
+    for path in [pair["reaction_path"], *(s["path"] for s in sources)]:
+        log = root / path
+        log.rename(log.with_suffix(".removed"))
+    loaded = call(operation="load", path=saved["path"])
+    request = loaded["nmr_export_template"]
+    assert request["parameters"] == dict(expected_sha256=saved["sha256"], plot_series="weighted")
+    for mode in ("weighted", "sources"):
+        request["parameters"]["plot_series"] = mode
+        workbook = stem + mode + ".xlsx"
+        chart = stem + mode + ".plot.json"
+        result = call(**request, output_path=workbook, plot_path=chart)
+        assert result["plot"]["status"] == "saved", result
+        plot = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
+        assert plot["figure_id"] == saved["analysis_id"]
+        book = load_workbook(root / workbook, read_only=True)
+        header, receipt = book["Archive"].values
+        assert receipt[header.index("sha256")] == saved["sha256"]
+        assert receipt[header.index("selection")] == mode
+        header, sample, *_ = book["Spectra"].values
+        assert json.loads(sample[header.index("archive_source")]) == result["archive_source"]
+        if mode == "weighted":
+            (dataset,) = plot["datasets"]
+            header, h1, h2 = book["NMR averages"].values
+            for peak, line in zip(dataset["sticks"], [h1, h2], strict=True):
+                assert int(peak["point_id"]) == line[header.index("atom_index")]
+                assert peak["x"] == pytest.approx(line[header.index("chemical_shift_ppm")])
+            parameters = dataset["source"]["spectrum_parameters"]
+            assert [v["weight"] for v in parameters["members"]] == pytest.approx([0.75, 0.25])
+            assert parameters["raw_sticks"][0]["shielding_ppm"] == pytest.approx(27.5)
+        else:
+            header, *curves = book["Curves"].values
+            assert len(plot["datasets"]) == 2
+            for i, dataset in enumerate(plot["datasets"]):
+                points = [v[header.index("y")] for v in curves if v[header.index("case")] == i]
+                assert len(points) == 301
+                assert [p["y"] for p in dataset["points"]] == pytest.approx(points)
+        for dataset in plot["datasets"]:
+            assert (
+                dataset["source"]["spectrum_parameters"]["archive_source"]
+                == result["archive_source"]
+            )
+        book.close()
+    archive = root / request["path"]
+    raw = loaded["document"]
+    raw["weighted"][0]["members"][0]["weight"] = 0
+    archive.write_text(json.dumps(raw))
+    request.update(output_path=stem + "-invalid.xlsx", plot_path=stem + "-invalid.plot.json")
+    assert call(**request)["blockers"] == ["archived_nmr_revision_mismatch"]
+    request["parameters"]["expected_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert call(**request)["blockers"] == ["archived_nmr_analysis_identity_mismatch"]
+    assert (
+        not (root / request["output_path"]).exists() and not (root / request["plot_path"]).exists()
+    )
