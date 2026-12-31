@@ -10,7 +10,7 @@ from jsonschema import validate
 
 def call(tool, **args):
     server = load_chem_mcp_server()
-    request = {"server": "vasp", "tool": tool}
+    request = {"server": tool.split("_", 1)[0], "tool": tool}
     [spec] = server.chem_compute_list_tools({**request, "detail": "input"})["tools"]
     validate(args, spec["inputSchema"])
     reply = server.chem_compute_call_tool({**request, "arguments": args, "execution_mode": "assist"})
@@ -122,3 +122,63 @@ def test_repeated_species_order_must_match_every_declared_potential(tmp_path):
     (output / "POTCAR").write_text(same.removesuffix("End of Dataset\n"))
     verified = call("vasp_validate_input_set", workdir=str(output))
     assert "potcar_dataset_terminator_mismatch" in verified["problems"]
+
+
+def test_builder_receipt_replays_row_mapping_with_partial_flags(tmp_path, monkeypatch):
+    from _mcp_test_helpers import skill_example
+    from pymatgen.io.vasp.inputs import Poscar
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    parent = tmp_path / "POSCAR"
+    parent.write_text(
+        "slab\n1\n6 0 0\n1 6 0\n2 1 18\nCu O\n3 1\nSelective dynamics\nDirect\n"
+        "0 0 .1 F F F\n.25 .25 .2 T F T\n.5 .5 .1 F T T\n.75 .75 .2 T T T\n"
+    )
+    doped = tmp_path / "doped.vasp"
+    builder = "structure_build_dopant"
+    example = skill_example("chem-vasp-real-compute-runbook", builder, case="partial_defect_source")["arguments"]
+    built = call(builder, **dict(example, structure_path=str(parent), output_path=str(doped)))
+    assert built["output_to_parent_indices"] == [0, 2, 1, 3]
+    recommend = "vasp_recommend_task_settings"
+    settings = dict(workdir=str(tmp_path), task_family="relax", periodic_boundary_flags=[True, True, False],
+                    maximum_reciprocal_spacing_inv_angstrom=.35)
+    source = dict(parent_path="POSCAR", builder_receipt=built["builder_receipt"])
+    plan = call(recommend, defect_source=source, **settings)
+    assert plan["status"] == "REVIEW", plan.get("blockers")
+    mapping = plan["modeling_source"]
+    assert mapping["source_indices"] == built["output_to_parent_indices"]
+    assert mapping["defect"]["site_index"] == 1 and mapping["defect"]["output_index"] == 2
+    assert mapping["species_order"] == ["Cu", "O"]
+    args = plan["application_plan"]["preview_parameters"]
+    assert args["poscar_path"] == str(doped)
+    assert "sha256:" + args["expected_structure_sha256"] == source["builder_receipt"]["output_hash"]
+    potcar = tmp_path / "POTCAR"
+    potcar.write_text(_dataset("Cu") + _dataset("O"))
+    output = tmp_path / "new"
+    args.update(workdir=str(output), project_root=str(tmp_path), potcar_path=str(potcar),
+                defer_potcar=False, potential_mapping={"Cu": "Cu", "O": "O"})
+    compiler = "vasp_input_bundle_compile"
+    preview = call(compiler, **args)
+    assert preview["status"] == "preview", preview.get("blockers")
+    reasons = {k: f"合成掺杂样例逐项复核 {k}" for k in preview["missing_incar_parameter_reasons"]}
+    saved = call(compiler, **dict(args, write=True, parameter_reasons=reasons))
+    assert saved["status"] == "compiled", saved.get("blockers")
+    poscar = Poscar.from_file(output / "POSCAR", check_for_potcar=False)
+    assert [list(row) for row in poscar.selective_dynamics] == [
+        [False]*3, [False, True, True], [True, False, True], [True]*3,
+    ]
+    assert (output / "POSCAR").read_bytes() == doped.read_bytes()
+    vacancy = call("structure_build_defect", structure_path=str(parent), output_path=str(tmp_path / "vac.vasp"),
+                   site_index=0, defect_type="vacancy")
+    vac = call(recommend, **settings, defect_source=dict(source, builder_receipt=vacancy["builder_receipt"]))
+    assert vac["modeling_source"]["source_indices"] == [1, 2, 3]
+    assert vac["modeling_source"]["defect"]["output_index"] is None
+    changed = dict(built["builder_receipt"])
+    changed["operation_parameters"] = dict(changed["operation_parameters"], site_index=2)
+    stale = call(recommend, **settings, defect_source=dict(source, builder_receipt=changed))
+    assert stale["blockers"] == ["defect_builder_receipt_mismatch"]
+    parent.write_text(parent.read_text().replace("T F T", "T T T"))
+    assert call(recommend, **settings, defect_source=source)["blockers"] == ["defect_parent_identity_changed"]
+    doped.write_text(doped.read_text().replace("T F T", "F F F"))
+    assert call(compiler, **args)["blockers"] == ["structure_identity_changed"]

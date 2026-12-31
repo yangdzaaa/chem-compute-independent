@@ -222,6 +222,18 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
 
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
+    if "defect_source" in arguments:
+        from servers.authorization import AuthorizationTicketRootPolicyError
+        from servers.vasp_defect_source import bind, select
+
+        try:
+            if (is_remote_backend(backend)
+                    or normalize_task_family(str(arguments.get("task_family") or "relax")) not in {"relax", "static"}):
+                raise ValueError("defect_source_requires_local_relax_or_static")
+            arguments = select(arguments)
+        except (AuthorizationTicketRootPolicyError, OSError, TypeError, KeyError, ValueError, AttributeError) as exc:
+            reason = str(exc) if str(exc).startswith("defect_") else "invalid_defect_source"
+            return {**_invalid_structure(backend, source_workdir, ""), "blockers": [reason]}
     supercell_source = None
     supercell_masks = None
     if "supercell_matrix" in arguments:
@@ -408,6 +420,12 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             "blockers": ["structure_source_missing" if content is None else "structure_identity_changed"],
             "structure_sha256": digest,
         }
+    if "defect_source" in arguments and content is not None:
+        try:
+            candidate_identity = bind(workdir, arguments["defect_source"], content)
+        except (AuthorizationTicketRootPolicyError, OSError, TypeError, KeyError, ValueError, AttributeError) as exc:
+            reason = str(exc) if str(exc).startswith("defect_") else "invalid_defect_source"
+            return {**_invalid_structure(backend, source_workdir, selected), "blockers": [reason]}
     if "candidate_manifest_path" in arguments:
         try:
             if content is None:
@@ -493,7 +511,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
         preserve_unconstrained=(
-            "candidate_manifest_path" in arguments
+            "candidate_manifest_path" in arguments or "defect_source" in arguments
             or (candidate_identity or {}).get("operation") in {"supercell_transform", *_DEFECT_OPERATIONS}
         ),
         boundary=boundary,

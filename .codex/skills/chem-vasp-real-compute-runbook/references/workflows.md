@@ -154,6 +154,22 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 
 ## 缺陷与收敛序列
 
+原胞或超胞 POSCAR 已含部分方向冻结、希望只选一个母位点时，先调用
+`structure_build_dopant`，或用 `structure_build_defect` 生成空位或替位。
+以下示例在已有表面第 2 行替换为 O，母结构和输出目录按研究体系指定：
+
+```json mcp=structure_build_dopant case=partial_defect_source
+{"server":"structure","tool":"structure_build_dopant","arguments":{"structure_path":"/project/POSCAR","site_index":1,"dopant_symbol":"O","output_path":"/project/doped.vasp"}}
+```
+
+给 `vasp_recommend_task_settings` 传 `workdir="/project"`、`task_family="relax"` 或
+`"static"`、实际 `periodic_boundary_flags` 和目标采样间距。将 `defect_source.parent_path`
+设为原文件 `"POSCAR"`，`defect_source.builder_receipt` 填上一步的完整 `builder_receipt`；
+不要重复填输出路径、复制坐标或指定底层冻结。工具根据原文件和回执重建元素分组，
+按生成文件逐行核对坐标和冻结标记。核对 `modeling_source.source_indices` 与建模的
+`output_to_parent_indices` 一致；替位后的行号是 `modeling_source.defect.output_index`，
+空位则为 null。磁矩和赝势按**新文件**的行序和元素块指定。该回执不声明电荷态。
+
 已有 `vasp_modeling_defect_candidates` 的中性空位或替位候选时，将选中的完整
 `candidates[i]` 原样交给 `vasp_recommend_task_settings.modeling_candidate`，
 指定本地 `workdir`、`task_family="relax"` 或 `"static"`。用

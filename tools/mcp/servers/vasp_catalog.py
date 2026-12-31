@@ -2087,6 +2087,23 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     **periodic_sampling_properties(),
                     **vasp_structure_selection_properties(),
                     "supercell_matrix": _supercell_matrix(),
+                    "defect_source": {
+                        "type": "object", "additionalProperties": False,
+                        "description": (
+                            "Local relax/static from structure_build_defect (vacancy or substitution) or "
+                            "structure_build_dopant. Supply the original parent_path and unchanged builder_receipt "
+                            "instead of structure_path. Review zero-based modeling_source.source_indices after grouping. "
+                            "Not a charge-state assignment."
+                        ),
+                        "required": ["parent_path", "builder_receipt"],
+                        "properties": {
+                            "parent_path": {"type": "string", "minLength": 1},
+                            "builder_receipt": {"type": "object", "required": [
+                                "builder_receipt_id", "operation", "parent_refs", "output_path",
+                                "output_hash", "operation_parameters", "tool_backend",
+                            ]},
+                        },
+                    },
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",
