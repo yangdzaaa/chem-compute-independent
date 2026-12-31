@@ -1975,3 +1975,17 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 查看 `profile_report.conditions[0].msd_comparison`；只读单次分析移除 project_root、execute 及 profile_report，直接查 `msd_comparison`。已有新版方向性分析结果或精简 profile-0.json 时，可改传上节的 saved_profiles 加 msd_comparison，不再读轨迹。旧结果未记录 source_stride 时须重读，避免沿用降采样导致的错误跨胞位移。核对表面、原子组和漂移参考。这里是全部选定 C/N 原子的联合 MSD，不按分箱筛选；层内存留条件改用 transport_fit_ps。非均匀采样不可套用等间隔块分析。
 
 `basis` 可取 lab（含仿射运动）或 nonaffine，`component` 为 parallel、normal 或 total，对应 2、1、3 维。仅同滞后网格等权汇总，不按块数或重叠原点数加权。拟合支撑不一致时不给合并斜率，检查原始时钟或提供 step_clock。保留非正斜率，检查 nonpositive_slope_seeds。正的均值斜率可用 fit_handoff.arguments 直接调 md_analysis_diffusion_from_msd，核对实际拟合窗、残差和对数斜率；受控模式另补证据引用。比较图 msd-0.png 和可编辑 msd-0.plot.json 按条件编号，竖线表示共同拟合窗端点；单副本误差棒是块 SEM，多副本仅对均值画副本间 SEM，逐行数值在 msd.csv。副本独立性、扩散区间和有限尺寸影响仍须另验。
+
+### 非均匀采样下的层内斜率对照
+
+```json mcp=md_analysis_interface case=signed_transport
+{
+  "topology":"top.gro", "paths":["trace-0.trr"], "seed":11,
+  "replicas":[{"seed":19,"paths":["trace-1.trr"]}],
+  "surface":[0], "carbon":[1], "nitrogen":[2], "edges_nm":[0,0.5],
+  "discard_ps":0, "stride":1, "block_frames":6, "sampling_tick_ps":0.25,
+  "max_interval_ps":0.5, "transport_fit_ps":[0.25,0.75]
+}
+```
+
+用实测时间端点检查各层 `fit_support`。当一个副本的横向 MSD 随拟合滞后减小，负斜率不是负扩散系数，但不能删去该副本后仅对正值取平均。示例按 `transport.C[0].signed_slope_nm2_ps` 查带符号均值、SEM、负斜率数及实际滞后；`negative_member_slope` 表示不再给出选择性合并的扩散候选或配对差。各副本的 `blocks` 按块而非按独立副本计数。查看 `signed_survivor_minus_cohort_slope_nm2_ps` 时，只有同滞后支撑的层内连续存留和初始队列才配对。先核实离层偏差、漂移、拟合窗和块独立性，再判断是否有扩散区间。

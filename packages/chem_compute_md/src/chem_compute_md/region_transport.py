@@ -89,6 +89,13 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
         ],
         lateral_msd_nm2=msd,
         initial_cohort_lateral_msd_nm2=cohort_msd,
+        signed_slope_nm2_ps=fit.get("slope"),
+        initial_cohort_signed_slope_nm2_ps=cohort_fit.get("slope"),
+        signed_survivor_minus_cohort_slope_nm2_ps=(
+            fit["slope"] - cohort_fit["slope"]
+            if same_support and "slope" in fit and "slope" in cohort_fit
+            else None
+        ),
         candidate_diffusion_cm2_s=survivor_diffusion,
         initial_cohort_diffusion_cm2_s=cohort_diffusion,
         survivor_minus_cohort_cm2_s=paired_difference,
@@ -160,16 +167,21 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None, *
                     continue
                 s = slice(start, stop)
                 parts.append(_region(mask[s], t[s], positions[s], normal[s], params, lags, tick))
-            stats["blocks"] = aggregate(parts)
+            stats["blocks"] = aggregate(parts, blocks=True)
             result[label].append(stats)
     return result
 
 
-def aggregate(parts):
+def aggregate(parts, *, blocks=False):
     result = {
         "mean_complete_residence_ps": _summary([row["mean_complete_residence_ps"] for row in parts])
     }
-    for key in ("candidate_diffusion_cm2_s", "survivor_minus_cohort_cm2_s"):
+    for key in (
+        "signed_slope_nm2_ps",
+        "signed_survivor_minus_cohort_slope_nm2_ps",
+        "candidate_diffusion_cm2_s",
+        "survivor_minus_cohort_cm2_s",
+    ):
         fitted = [row for row in parts if row[key] is not None]
         summary = _summary([row[key] for row in fitted])
         if fitted:
@@ -182,7 +194,26 @@ def aggregate(parts):
                 summary.update(mean=None, sem=None, status="different_lag_support")
             else:
                 summary["lags_ps"] = support[0]
+        if key.startswith("signed_"):
+            summary["negative_members"] = sum(row[key] < 0 for row in fitted)
         result[key] = summary
+    # A decreasing curve has no physical candidate D. If its slope was
+    # measured, however, averaging just the surviving positive estimates
+    # conditions on the sign of the signal (even for the paired contrast).
+    for key, signed in (
+        ("candidate_diffusion_cm2_s", "signed_slope_nm2_ps"),
+        ("survivor_minus_cohort_cm2_s", "signed_survivor_minus_cohort_slope_nm2_ps"),
+    ):
+        summary = result[key]
+        withheld = result[signed]["contributing_replicas"] - summary["contributing_replicas"]
+        if withheld:
+            summary.update(
+                mean=None,
+                sem=None,
+                status="negative_member_slope",
+                withheld_members=withheld,
+            )
+            summary.pop("lags_ps", None)
     paired = result["survivor_minus_cohort_cm2_s"]
     paired["ci95_cm2_s"] = None
     if paired["sem"] is not None:
@@ -190,6 +221,9 @@ def aggregate(parts):
 
         radius = paired["sem"] * t.ppf(0.975, paired["contributing_replicas"] - 1)
         paired["ci95_cm2_s"] = [float(paired["mean"] - radius), float(paired["mean"] + radius)]
+    if blocks:
+        for summary in result.values():
+            summary["contributing_blocks"] = summary.pop("contributing_replicas")
     return result
 
 

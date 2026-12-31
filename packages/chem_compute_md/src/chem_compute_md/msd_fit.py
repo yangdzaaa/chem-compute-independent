@@ -112,8 +112,16 @@ def fit_msd(time: list[Any], msd: list[Any], parameters: MsdFitParameters) -> di
             fit = linregress(relative, y)
             slope = float(fit.slope)
             intercept = float(fit.intercept - slope * x[0])
+            if not math.isfinite(slope):
+                raise ValueError("nonfinite_msd_fit")
             if slope < 0:
-                return {**result, "reason": "negative_msd_slope"}
+                # Preserve the diagnostic for unbiased signed aggregation, never as a D.
+                return {
+                    **result,
+                    "reason": "negative_msd_slope",
+                    "slope": slope,
+                    "slope_unit": f"{parameters.msd_unit}/{parameters.time_unit}",
+                }
             predicted = slope * relative + fit.intercept
             residuals = y - predicted
             rmse = float(np.linalg.norm(residuals) / np.sqrt(len(x)))
