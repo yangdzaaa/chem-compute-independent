@@ -1,0 +1,191 @@
+"""Opt-in measured TRR and matching processed TOP, even with coordinate XTC."""
+
+import hashlib
+import shlex
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from chem_compute_md.gromacs_request_plan import _gromacs_run_plan
+from chem_compute_md.project_engine import MdProjectEngine
+from chem_compute_md.trr_current import current_inputs
+from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+from packages.chem_compute_md.tests.test_trr_current import CELL, SPEED, TIMES, XYZ, _fixture
+
+from chem_compute_md import gromacs_runtime
+
+
+def _args(tmp_path):
+    args = request(tmp_path, tmp_path / "replicas", collect_current=True)
+    args.update(operation="collect", execute=True, execution_mode="assist", deffnm="current")
+    args["pipeline"]["mdp"]["production"] = (
+        "integrator=md\nnsteps=317\ndt=.002\ntcoupl=v-rescale\ncontinuation=yes\npcoupl=no\n"
+        "ref-t=300\nnstxout-compressed=10\nnstxout=5\nnstvout=5\n"
+    )
+    return args
+
+
+def test_pipeline_current_opt_in(tmp_path):
+    args = _args(tmp_path)
+    pipeline = args["pipeline"]
+    legacy = pipeline.copy()
+    legacy.pop("collect_current")
+    default, blockers = _gromacs_run_plan(args | dict(pipeline=legacy), run_id="default")
+    assert not blockers
+    assert "r7_production.trr" not in default["artifact_names"]
+    assert "r7_production.processed.top" not in default["artifact_names"]
+    plan, blockers = _gromacs_run_plan(args, run_id="focused")
+    assert not blockers
+    assert plan["pipeline"]["interface_inputs"]["paths"] == ["r7_production.xtc"]
+    assert plan["pipeline"]["interface_inputs"]["expected_last_step"] == 310
+    assert {"r7_production.trr", "r7_production.processed.top", "r7_production.mdp"} <= set(
+        plan["artifact_names"]
+    )
+    assert (
+        "gromacs_current_artifacts_missing"
+        in _gromacs_run_plan(args | dict(artifact_names=["r7_production.xtc"]), run_id="partial")[1]
+    )
+    prepared = MdProjectEngine(None).check(
+        {"input.gro": b"input", "system.top": b"input"},
+        dict(parameters=dict(gromacs_pipeline=pipeline), resources=args["resources"]),
+    )
+    assert prepared["current_plans"][0]["step_interval"] == 5
+    assert prepared["current_plans"][0]["expected_last_step"] == 315
+    # A velocity-only TRR may accompany an XTC; never identify the XTC as velocities.
+    mdp = pipeline["mdp"]
+    base = mdp["production"]
+    mdp["production"] = base.replace("nstxout=5", "nstxout=0")
+    assert not _gromacs_run_plan(args, run_id="velocity_only")[1]
+    mdp["production"] = base.replace("nstxout-compressed=10", "nstxout-compressed=0")
+    trr_plan, blockers = _gromacs_run_plan(args, run_id="trr_only")
+    assert not blockers
+    assert trr_plan["artifact_names"].count("r7_production.trr") == 1
+    assert (
+        trr_plan["pipeline"]["replicas"][0]["production_artifacts"].count("r7_production.trr") == 1
+    )
+    for old, new in (
+        ("nstvout=5", "nstvout=0"),
+        ("nstvout=5", "nstvout=10"),
+        ("nstvout=5", "nstvout=5\nnstfout=2"),
+        ("pcoupl=no", "pcoupl=C-rescale"),
+        ("pcoupl=no", "pcoupl=no\nelectric-field-x=1 0 0 0"),
+        ("pcoupl=no", "pcoupl=no\nfree-energy=yes"),
+        ("317", "60"),
+    ):
+        mdp["production"] = base.replace(old, new)
+        assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="rejected")[1]
+
+
+def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
+    xdr = pytest.importorskip("MDAnalysis.lib.formats.libmdaxdr")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _args(tmp_path)
+    work = tmp_path / "replicas"
+    work.mkdir()
+    _fixture(tmp_path)
+    plan, blockers = _gromacs_run_plan(args, run_id="synthetic")
+    assert not blockers
+    for name in plan["artifact_names"]:
+        (work / name).write_text(name + "\n")
+    (work / "current.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    for row in plan["pipeline"]["replicas"]:
+        base = row["production_prefix"]
+        (work / f"{base}.mdp").write_text(args["pipeline"]["mdp"]["production"])
+        (work / f"{base}.processed.top").write_text(
+            f"; {base}\n" + (tmp_path / "ions.top").read_text()
+        )
+        (work / f"{base}.gro").write_text((tmp_path / "ions.gro").read_text().replace("Ions", base))
+        with xdr.TRRFile(str(work / f"{base}.trr"), "w") as writer:
+            for i, v in enumerate(SPEED):
+                writer.write(
+                    XYZ[i].astype("f"),
+                    v * (1 if row["seed"] == 7 else 2),
+                    None,
+                    CELL,
+                    5 * i,
+                    TIMES[i],
+                    0,
+                    2,
+                )
+        with xdr.XTCFile(str(work / f"{base}.xtc"), "w") as writer:
+            for i in range(0, len(SPEED), 2):
+                writer.write(XYZ[i].astype("f"), CELL, 5 * i, TIMES[i], 1000)
+        # No scheduler or engine: execute just the generated production binding.
+        # The actual check binds the processed TOP to its pre-mdrun receipt.
+        script = row["bash"].splitlines()
+        check = next(line for line in script if "CURRENT_INPUT_MISMATCH" in line)
+        stamp = next(line for line in script if line.endswith(f" > {base}.sha256"))
+        (work / "system.top").write_bytes((tmp_path / "ions.top").read_bytes())
+        (work / f"r{row['seed']}_npt.gro").write_bytes((tmp_path / "ions.gro").read_bytes())
+        subprocess.run(["bash", "-ec", stamp], cwd=work, check=True)
+        processed = work / f"{base}.processed.top"
+        original = processed.read_bytes()
+        processed.write_bytes(original + b"; changed\n")
+        assert (
+            subprocess.run(["bash", "-ec", check], cwd=work, capture_output=True).returncode == 67
+        )
+        processed.write_bytes(original)
+        subprocess.run(["bash", "-ec", check], cwd=work, check=True)
+        subprocess.run(["bash", "-ec", script[-1]], cwd=work, check=True)
+
+    def isolated(**kwargs):
+        command = shlex.split(kwargs["remote_command"])[-1]
+        done = subprocess.run(
+            ["bash", "-ec", command], cwd=tmp_path, capture_output=True, text=True, check=True
+        )
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
+    result = gromacs_runtime.md_engine_gromacs_run(args)
+    assert result["collection_performed"], result.get("blockers")
+    rows = result["replica_results"]
+    assert [r["seed"] for r in rows] == [7, 9]
+    first = rows[0]["trr_current"]
+    assert first["paths"] == ["r7_production.trr"]
+    assert first["topology"] == "r7_production.processed.top"
+    assert first["coordinate"] == "r7_production.gro"
+    assert first["expected_sha256"]["paths"] == [
+        hashlib.sha256((work / "r7_production.trr").read_bytes()).hexdigest()
+    ]
+    estimates = []
+    for row in rows:
+        payload = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_transport_properties",
+                arguments=dict(
+                    project_root=str(work),
+                    method="green_kubo",
+                    property="conductivity",
+                    trr_current=row["trr_current"],
+                    temperature_k=300,
+                    max_lag=8,
+                ),
+            )
+        )
+        assert payload["status"] == "ok", str(payload)[:760]
+        current = payload["result"]["current_source"]
+        assert current["expected_files_verified"] and current["step_range"] == [0, 315]
+        assert current["selected_rows"] == 64
+        estimates.append(payload["result"]["estimate"])
+    np.testing.assert_allclose(estimates[1], 4 * np.asarray(estimates[0]))
+    for key in ("coordinate", "topology", "paths"):
+        with pytest.raises(ValueError, match="SHA-256"):
+            current_inputs(work.joinpath, first | {key: rows[1]["trr_current"][key]})
+    with pytest.raises(ValueError, match="velocity TRR"):
+        current_inputs(work.joinpath, first | dict(paths=["r7_production.xtc"]))
+    changed = args["pipeline"]["mdp"]
+    changed["production"] = changed["production"].replace("ref-t=300", "ref-t=330")
+    assert (
+        "gromacs_current_production_mdp_mismatch"
+        in gromacs_runtime.md_engine_gromacs_run(args)["blockers"]
+    )
+    changed["production"] = changed["production"].replace("ref-t=330", "ref-t=300")
+    (work / "r7_production.processed.top").write_bytes(b"different")
+    failed = gromacs_runtime.md_engine_gromacs_run(args)
+    assert "gromacs_production_artifact_mismatch" in failed["blockers"]
+    assert all("trr_current" not in r for r in failed["replica_results"])

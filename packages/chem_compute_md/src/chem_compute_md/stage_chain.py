@@ -1,5 +1,6 @@
 """Generate stand-alone Bash for an isolated GROMACS replica. Never execute it here."""
 
+import hashlib
 import math
 import re
 import shlex
@@ -116,6 +117,42 @@ def _trajectory(mdp, timing):
     return suffix, interval, contract
 
 
+def _current_clock(mdp: dict[str, str], start: int, end: int) -> dict[str, int | float]:
+    """Every TRR record must carry measured velocities, not necessarily coordinates."""
+    interval = int(mdp.get("nstvout", "0"))
+    if interval <= 0 or any(
+        int(mdp.get(field, "0")) < 0 or int(mdp.get(field, "0")) % interval
+        for field in ("nstxout", "nstfout")
+    ):
+        raise ValueError(
+            "production: collect_current requires nstvout > 0; nstxout and nstfout "
+            "must be zero or multiples of nstvout"
+        )
+    if (
+        mdp.get("pcoupl", "no") != "no"
+        or any(
+            any(float(value) != 0 for value in mdp.get(field, "").split())
+            for field in ("deform", "accelerate", "cos-acceleration")
+        )
+        or any(
+            (float((mdp.get(f"electric-field-{axis}") or "0").split()[0]) != 0) for axis in "xyz"
+        )
+        or mdp.get("free-energy", "no") != "no"
+        or mdp.get("pull", "no") != "no"
+        or mdp.get("awh", "no") != "no"
+    ):
+        raise ValueError("production: collect_current needs fixed-cell unbiased production")
+    first, last = start + (-start) % interval, end - end % interval
+    if not 16 <= 1 + (last - first) // interval <= 250000:
+        raise ValueError("production: collect_current needs 16-250000 velocity records")
+    return dict(
+        first_step=first,
+        max_step_gap=interval,
+        dt_ps=float(mdp["dt"]),
+        origin_ps=float(mdp.get("tinit", 0)),
+    )
+
+
 def _production_dhdl(mdp):
     if mdp.get("free-energy") != "yes" or mdp.get("separate-dhdl-file", "yes") != "yes":
         return None
@@ -206,6 +243,7 @@ def stage_plan(options, coordinate, topology):
         "equilibration",
         "plumed",
         "production_max_hours",
+        "collect_current",
         "require_contiguous_time",
     }:
         raise ValueError("expected mdp, seeds and optional resume")
@@ -264,6 +302,17 @@ def stage_plan(options, coordinate, topology):
     suffix, interval, contract = _trajectory(settings["production"], timing["production"])
     dhdl = _production_dhdl(settings["production"])
     plumed = options.get("plumed")
+    collect_current = options.get("collect_current", False)
+    if type(collect_current) is not bool or (collect_current and plumed is not None):
+        raise ValueError(
+            "collect_current requires a boolean and unbiased production without PLUMED"
+        )
+    if collect_current:
+        stage = timing["production"]
+        clock = _current_clock(settings["production"], stage["start_step"], stage["end_step"])
+        velocity_step = int(clock["max_step_gap"])
+        last_velocity = stage["end_step"] - stage["end_step"] % velocity_step
+        production_digest = hashlib.sha256((mdp["production"].rstrip() + "\n").encode()).hexdigest()
     plumed_file = None
     plumed_outputs = []
     if plumed is not None:
@@ -412,10 +461,33 @@ def stage_plan(options, coordinate, topology):
         if dhdl_path:
             artifacts.append(dhdl_path)
         artifacts.append(f"{production_base}.gro")
+        current = {}
+        if collect_current:
+            # Do not bind a processed TOP replaced after grompp to measured
+            # velocities. The production input receipt already covers it.
+            lines.append(
+                f"test ! -L {production_base}.sha256 && {input_hashes} | cmp - {production_base}.sha256 "
+                "|| { echo CURRENT_INPUT_MISMATCH >&2; exit 67; }"
+            )
+            velocity_file = f"{production_base}.trr"
+            processed = f"{production_base}.processed.top"
+            deck = f"{production_base}.mdp"
+            if velocity_file not in artifacts:
+                artifacts.append(velocity_file)
+            artifacts.extend([processed, deck])
+            current["current_plan"] = dict(
+                coordinate=f"{production_base}.gro",
+                topology=processed,
+                paths=[velocity_file],
+                step_clock=clock,
+                step_interval=velocity_step,
+                expected_last_step=last_velocity,
+                source_mdp=deck,
+                source_mdp_sha256=production_digest,
+            )
         manifest = f"{production_base}.trajectory.sha256"
         lines.extend(
-            f"test -f {name} && test -s {name} && test ! -L {name} || exit 67"
-            for name in artifacts
+            f"test -f {name} && test -s {name} && test ! -L {name} || exit 67" for name in artifacts
         )
         lines.append(f"test ! -L {manifest}")
         hashes = f"sha256sum {' '.join(artifacts)}"
@@ -431,6 +503,7 @@ def stage_plan(options, coordinate, topology):
             dict(
                 seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base,
                 production_artifacts=artifacts,
+                **current,
                 **({"dhdl_path": dhdl_path} if dhdl_path else {}),
             )
         )

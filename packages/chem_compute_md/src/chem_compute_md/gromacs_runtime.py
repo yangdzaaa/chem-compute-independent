@@ -246,7 +246,7 @@ def tools() -> list[ToolSpec]:
                         "verify_packmol_positions":{"type":"boolean","description":"Check the initial GRO atom positions against the original recipe and topology order, including each region of a shared salt ion."},
                         "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
                         "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
-                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
+                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. collect_current=true also binds a measured velocity TRR and processed TOP for fixed-cell production. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
                     }},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
@@ -291,6 +291,10 @@ def tools() -> list[ToolSpec]:
                             "resume": {
                                 "type": ["string", "object"],
                                 "description": "Dynamics stage or per-seed stage map. A completed seed requires its original trajectory checksum manifest including the final production GRO.",
+                            },
+                            "collect_current": {
+                                "type": "boolean",
+                                "description": "Also collect production TRR, processed TOP and MDP for charge-current analysis. Fixed-cell unbiased production only. Set nstvout explicitly; nstxout and nstfout must be zero or multiples of nstvout. No MDP settings are modified.",
                             },
                             "production_max_hours": {
                                 "type": "number", "exclusiveMinimum": 0,
@@ -1333,6 +1337,30 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         ):
             blockers.append("gromacs_production_artifact_mismatch")
             status = "BLOCK"
+        if status == "ok":
+            for replica in plan["pipeline"]["replicas"]:
+                current = replica.get("current_plan")
+                if current and collected.get(current["source_mdp"]) != current["source_mdp_sha256"]:
+                    blockers.append("gromacs_current_production_mdp_mismatch")
+                    status = "BLOCK"
+                    break
+        if status == "ok":
+            for row, replica in zip(replica_results, plan["pipeline"]["replicas"], strict=True):
+                if current := replica.get("current_plan"):
+                    inputs = dict(current)
+                    inputs.pop("source_mdp")
+                    row["production_mdp_sha256"] = inputs.pop("source_mdp_sha256")
+                    # These three files were written in the same production
+                    # stage and matched this seed's exact artifact manifest.
+                    row["trr_current"] = dict(
+                        **inputs,
+                        same_atom_order=True,
+                        expected_sha256=dict(
+                            coordinate=collected[inputs["coordinate"]],
+                            topology=collected[inputs["topology"]],
+                            paths=[collected[path] for path in inputs["paths"]],
+                        ),
+                    )
     if project_record is not None:
         _record_gromacs_project_event(
             arguments,

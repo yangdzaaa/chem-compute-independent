@@ -811,11 +811,16 @@ def tools() -> list[ToolSpec]:
                     "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
                     "step_clock":step_clock,
                     "same_atom_order":{"const":True},
+                    "step_interval":{"type":"integer","minimum":1},
+                    "expected_sha256":object_schema({
+                        "coordinate":digest,"topology":digest,
+                        "paths":{"type":"array","minItems":1,"maxItems":32,"items":digest},
+                    },required=["coordinate","topology","paths"]),
                     "by_molecule_type":{"type":"boolean","description":"Also sum currents by TOP molecule type, 2-32 types, at most 1 million type-frame vectors. Group auto terms are not single-ion self terms."},
                     "expected_last_step":{"type":"integer"},
                     "production_start_ps":{"type":"number","minimum":0},
                 },required=["coordinate","topology","paths","step_clock","same_atom_order"]) | {
-                    "description":"Conductivity from all fixed atomic charges and measured periodic TRR velocities. Confirm full-system GRO and preprocessed TOP order. Uniform steps, fixed box, up to 250000 unique observations and one matching overlap per boundary."
+                    "description":"Conductivity from all fixed atomic charges and measured periodic TRR velocities. A completed GROMACS pipeline with collect_current provides per-seed trr_current including ordered file digests. Confirm full-system GRO and preprocessed TOP order. Uniform steps, fixed box, up to 250000 unique observations and one matching overlap per boundary."
                 },
                 "lammps_shear":object_schema({
                     **lammps_receipt, "lammps_restarts":lammps_restarts,

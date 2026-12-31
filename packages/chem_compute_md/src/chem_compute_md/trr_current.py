@@ -148,8 +148,17 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
     steps = data[:, 0].astype(np.int64)
     if source.get("expected_last_step", steps[-1]) != steps[-1]:
         raise ValueError("unexpected final TRR step")
+    expected = source.get("expected_sha256")
+    if expected is not None and expected != dict(
+        coordinate=info["coordinate_sha256"],
+        topology=info["topology_sha256"],
+        paths=[item["source_sha256"] for item in segments],
+    ):
+        raise ValueError("TRR current GRO, TOP or velocity SHA-256 mismatch")
     time = check_step_clock(data[:, 1], steps, None, clock)
     gaps = np.diff(steps)
+    if "step_interval" in source and np.any(gaps != source["step_interval"]):
+        raise ValueError("TRR velocity cadence differs from declared step_interval")
     if not np.isfinite(data).all() or np.any(gaps != gaps[0]) or np.any(np.diff(data[:, 1]) <= 0):
         raise ValueError("require a complete uniform measured TRR clock")
     first = int(
@@ -161,6 +170,7 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
     evidence = dict(
         **info,
         step_clock=clock,
+        expected_files_verified=expected is not None,
         current_history_sha256=hashlib.sha256(np.ascontiguousarray(data[:, 2:], dtype="<f8")).hexdigest(),
         ordered_charges_sha256=hashlib.sha256(charges.astype("<f8")).hexdigest(),
         segments=segments,

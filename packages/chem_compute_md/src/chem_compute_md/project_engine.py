@@ -89,6 +89,16 @@ class MdProjectEngine(NativeProjectEngine):
                 "input_file": coordinate,
                 "pipeline_sha256": _pipeline_digest(pipeline),
                 "analysis_inputs": workflow["interface_inputs"],
+                **(
+                    {
+                        "current_plans": [
+                            dict(seed=row["seed"], **row["current_plan"])
+                            for row in workflow["replicas"]
+                        ]
+                    }
+                    if pipeline.get("collect_current")
+                    else {}
+                ),
             }
         names = list(contents)
         blockers = (
