@@ -371,6 +371,8 @@ def tools() -> list[ToolSpec]:
                 "Set candidates.from_training_table=true to reread the original mixed CSV and restore"
                 " its feature order. Optional candidates.export_format=csv exports this page with source"
                 " records, target units and descriptor support under candidate_table.export. "
+                "Use compact=true with CSV export for the table without duplicate row arrays. "
+                "With cache_policy=use, hit or coalesced pages do not run prediction again. "
                 "Independent candidate CSVs may pair poscar_path with poscar_sha256 and reference with settings_hash. "
                 "Keep declared structure_sha256, element and species. With supported_only and no interval_contexts "
                 "reuse complete CSV context; conflicts with manually supplied metadata withhold that interval only. "
@@ -923,6 +925,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             predictor = partial(
                                 predict, candidate_csv_sha256=table["file_sha256"],
                                 csv_records={r["sample_id"]: r for r in table["records"]},
+                                csv_export=table.get("export_format") == "csv",
                             )
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
@@ -946,7 +949,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         receipt = dict(receipt, selection_structures=selected_structures(project, raw, plan, options))
                     return _preview_result(
                         operation, mode, receipt=receipt,
-                        prediction_executed=True, independent_validation=False,
+                        prediction_executed=not grouped or receipt.get("cache_status") not in ("hit", "coalesced"),
+                        independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":
                     sparse_receipt = fit_sparse_multiobjective(raw)

@@ -488,7 +488,7 @@ def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Pat
         first = ml(dict(default, page_size=2))["receipt"]
         query["expected_pool_sha256"] = first["page"]["pool_sha256"]
         reviewed = ml(query)
-        assert reviewed["prediction_executed"] and not reviewed["training_executed"]
+        assert not reviewed["prediction_executed"] and not reviewed["training_executed"]
         short = reviewed["receipt"]
         assert short["cache_status"] == "hit"
         assert len(json.dumps(short)) * 20 < len(json.dumps(full))
@@ -498,5 +498,9 @@ def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Pat
         assert short["candidate_table"]["review"] == full["candidate_table"]["review"]
         assert short["candidate_table"]["records_sha256"] == full["candidate_table"]["records_sha256"]
         table_data = ml(dict(query, candidates=dict(pool, export_format="csv")))["receipt"]["candidate_table"]
+        compact = ml(dict(query, compact=True, candidates=dict(pool, export_format="csv")))
+        assert not compact["prediction_executed"] and compact["receipt"]["cache_status"] == "hit"
+        small = compact["receipt"]["candidate_table"]
+        assert small["review"] == table_data["review"] and small["export"] == dict(table_data["export"], rows=2)
         records = list(csv.DictReader(io.StringIO(table_data["export"]["content"])))
         assert [(r["sample_id"], r["csv_record_number"]) for r in records] == [("id:0499", "501"), ("id:0003", "5")]

@@ -1160,7 +1160,10 @@ Unrecognized columns, invalid selected values, failed sources and duplicate
 sample/task/source identities block the request. Nothing is silently dropped.
 Inspect `table_audit` for repeated numeric vectors and shared vector-label
 pairs. Independent replicates can have identical values; check actual lineage
-before relying on them. Save the result and use the parity example below.
+before relying on them. Save the result and use the parity example below
+with the same project root and the saved JSON file's own path and SHA-256.
+Its default example scope is `out_of_fold` for this ordinary grouped CSV.
+Switch to `independent_test` only for a separately assigned test partition.
 A gain over the training median in these folds alone does not justify screening.
 
 - Use `ml-train/ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Pass the original grouped or matrix regression, its receipt and the independently retained `expected_regression_receipt_sha256`. Use `out_of_fold` for grouped validation. Use `independent_test` only with the original distinct `train`, `calibration` and `test` groups. The example uses the out-of-fold scope. Replace `project_root`, `regression`, `regression_receipt` and its digest with values from your run.
@@ -1192,7 +1195,7 @@ A gain over the training median in these folds alone does not justify screening.
     "operation": "grouped_parity_v1",
     "receipt_path": "<absolute_project_receipt.json>",
     "expected_file_sha256": "<file_sha256>",
-    "scope": "independent_test",
+    "scope": "out_of_fold",
     "evaluation_weights": {},
     "export_format": "svg"
   }

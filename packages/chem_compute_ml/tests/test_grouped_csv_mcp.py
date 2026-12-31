@@ -201,9 +201,14 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
         assert fit["candidates"][1]["outside_features"] == ["width"]
         table = {k: query["rows"][k] for k in ("csv_path", "expected_file_sha256")}
         saved = _save(tmp_path / "model.json", result)
-        parity = dict(saved, operation="grouped_parity_v1", source_table=table,
-                      scope="out_of_fold", export_format="csv")
-        report = ml(parity)
+        parity = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="grouped-parity",
+        )["request"]
+        parity.update(saved, source_table=table)
+        plot = ml(parity)["receipt"]
+        assert plot["scope"] == "out_of_fold" and plot["export"]["format"] == "svg"
+        report = ml(dict(parity, export_format="csv"))
+        assert plot["points_sha256"] == report["receipt"]["points_sha256"]
         assert "receipt" in report, str(report)[:500]
         records = list(csv.DictReader(io.StringIO(report["receipt"]["export"]["content"])))
         assert len(records) == 32
@@ -217,7 +222,7 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
         for offset, position in enumerate((2, 15)):
             page = ml(replay)
             assert "receipt" in page, str(page)[:500]
-            assert page["prediction_executed"] and not page["training_executed"]
+            assert page["prediction_executed"] is (offset == 0) and not page["training_executed"]
             prediction = page["receipt"]
             assert not prediction["reopened_training"]["refitted"]
             output = prediction["candidate_table"]["export"]
@@ -231,7 +236,10 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
             assert entry["descriptor_support"] == prediction["domain"][0]["status"]
             replay.update(page_offset=1, expected_pool_sha256=prediction["page"]["pool_sha256"])
         assert "feature_or_target_mismatch" in ml(dict(replay, features=query["features"][::-1]))["message"]
-        assert "export_requires_full_domain" in ml(dict(replay, compact=True))["message"]
+        compact = ml(dict(replay, compact=True))["receipt"]
+        assert compact["candidate_table"]["export"] == dict(output, rows=1)
+        assert "records" not in compact["candidate_table"] and "domain" not in compact and "predictions" not in compact
+        assert compact["page"] == prediction["page"] and compact["count"] == 2
         assert "source_table_mismatch" in ml(dict(
             replay, candidates=dict(replay["candidates"], expected_file_sha256="f"*64),
         ))["message"]
@@ -259,7 +267,7 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
         assert len(trained["predictions"]) == 16
         assert trained["training_bounds"][1][0] == 1.5
         table.update(expected_file_sha256=query["rows"]["expected_file_sha256"])
-        holdout = ml(dict(parity, **_save(tmp_path/"holdout.json", explicit), scope="independent_test"))
+        holdout = ml(dict(parity, **_save(tmp_path/"holdout.json", explicit), scope="independent_test", export_format="csv"))
         assert "receipt" in holdout, str(holdout)[:500]
         records = list(csv.DictReader(io.StringIO(holdout["receipt"]["export"]["content"])))
         assert len(records) == 8

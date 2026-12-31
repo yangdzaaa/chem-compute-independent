@@ -502,7 +502,7 @@ def _check_runtime_versions(artifact: dict[str, object]) -> None:
         raise ValueError("dependency_version_mismatch")
 
 
-def predict(raw, *, cache=None, candidate_csv_sha256=None, csv_records=None):
+def predict(raw, *, cache=None, candidate_csv_sha256=None, csv_records=None, csv_export=False):
     view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
     if view.page_offset and view.page_size is None:
         raise ValueError("prediction_page_offset_requires_page_size")
@@ -546,7 +546,7 @@ def predict(raw, *, cache=None, candidate_csv_sha256=None, csv_records=None):
             # pool. Its failure must not block a request that can score the pool.
             analysis = compute()
             checksum, status = digest(analysis), "bypassed"
-    return _page_prediction(analysis, view, status, checksum)
+    return _page_prediction(analysis, view, status, checksum, csv_export=csv_export)
 
 
 def _qualify_intervals(request, predictions, domains, metadata, provenance, calibration, *, csv_records=None):
@@ -970,7 +970,7 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
     return result
 
 
-def _page_prediction(analysis, request, status, checksum):
+def _page_prediction(analysis, request, status, checksum, *, csv_export=False):
     result = analysis.copy()
     predictions = result["predictions"]
     count = len(predictions)
@@ -990,7 +990,7 @@ def _page_prediction(analysis, request, status, checksum):
         result.update(count=count, prediction_sha256=prediction_sha or digest(predictions))
         result.pop("input_links", None)
         if "domain" in result:
-            domain = result.pop("domain")
+            domain = result["domain"] if csv_export else result.pop("domain")
             result["domain_summary"] = dict(
                 outside_count=sum(item["status"] == "outside" for item in domain),
                 unverified_count=sum(item["status"] == "unverified" for item in domain),

@@ -50,7 +50,7 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         result = train(batch)
         fit = result["receipt"]
         assert "artifact" not in fit
-        query.update(_save(path, result), evaluation_weights=weights)
+        query.update(_save(path, result), scope="independent_test", evaluation_weights=weights)
         original = dict(
             operation="feature_explanation_v1", scope="independent_test", evaluation_weights=weights,
             regression=batch, regression_receipt=fit, expected_regression_receipt_sha256=digest(fit),

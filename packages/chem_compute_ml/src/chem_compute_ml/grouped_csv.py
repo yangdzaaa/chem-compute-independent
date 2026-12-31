@@ -230,8 +230,6 @@ def expand_pool(
         raise ValueError("candidate_csv_prediction_only")
     if table.review_only and (not table.review_sample_ids or request.get("page_size") is not None):
         raise ValueError("candidate_csv_review_only_requires_ids_instead_of_paging")
-    if table.export_format and request.get("compact"):
-        raise ValueError("candidate_csv_export_requires_full_domain")
     if table.from_training_table and "features" not in request:
         request = dict(request, features=receipt["request"]["features"])
     if table.target != batch.target or TypeAdapter(list[Column]).validate_python(request["features"]) != batch.features:
@@ -437,6 +435,9 @@ def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
         audit["records"] = audit["records"][offset:offset + len(receipt["predictions"])]
     if audit.get("export_format"):
         audit["export"] = candidate_export(receipt, audit, offset)
+        if "domain_summary" in receipt:  # compact: discard row arrays only after the checked export.
+            audit["export"]["rows"] = len(audit.pop("records"))
+            receipt = {k: v for k, v in receipt.items() if k not in ("domain", "predictions")}
     return dict(receipt, candidate_table=audit)
 
 
