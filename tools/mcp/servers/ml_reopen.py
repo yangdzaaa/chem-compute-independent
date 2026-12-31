@@ -33,6 +33,10 @@ class SavedRegression(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class SavedElectronic(SavedRegression):
+    """Pinned project JSON result from electronic-post/sumo_band_dos_render."""
+
+
 class GroupedParity(SavedRegression):
     """Report retained OOF or independent predictions without fitting or running the estimator."""
 
@@ -66,21 +70,65 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     )
 
 
-def _read(project: Path, source: SavedRegression) -> JsonDict:
+def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
+    kind = "electronic" if isinstance(source, SavedElectronic) else "regression"
     path = Path(source.receipt_path)
     if path.suffix.lower() != ".json":
-        raise ValueError("saved_regression_requires_project_json")
+        raise ValueError(f"saved_{kind}_requires_project_json")
     _check_dataset_paths(project, {source.receipt_path})
-    with path.open("rb") as stream:
-        content = stream.read(_MAX_BYTES + 1)
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"saved_{kind}_file_unavailable") from exc
     if len(content) > _MAX_BYTES:
-        raise ValueError("saved_regression_exceeds_32_mib")
+        raise ValueError(f"saved_{kind}_exceeds_32_mib")
     if sha256(content).hexdigest() != source.expected_file_sha256:
-        raise ValueError("saved_regression_file_digest_mismatch")
+        raise ValueError(f"saved_{kind}_file_digest_mismatch")
     try:
         data = parse_json_record(content.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
-        raise ValueError("invalid_saved_regression_json") from exc
+        raise ValueError(f"invalid_saved_{kind}_json") from exc
+    return data
+
+
+def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Read the complete successful electronic-post result, not paths or recipes inside it."""
+    source = SavedElectronic.model_validate(request["feature_matrix"])
+    data = _read_project_json(project, source)
+    if "result" in data:
+        if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
+            raise ValueError("invalid_saved_electronic_envelope")
+        data = data["result"]
+    if data.get("status") != "ok" or not isinstance(data.get("feature_matrix"), dict):
+        raise ValueError("requires_complete_electronic_result")
+    if {"dataset", "adsorption_study", "datasets", "feature_matrices"} & request.keys():
+        raise ValueError("saved_electronic_result_conflicting_sources")
+    matrix = data["feature_matrix"]
+    dataset = data.get("dataset")
+    study = data.get("adsorption_study")
+    expanded = dict(request, feature_matrix=matrix)
+    if dataset is not None:
+        if not isinstance(dataset, dict):
+            raise ValueError("invalid_saved_electronic_dataset")
+        expanded["dataset"] = dataset
+    if study is not None:
+        if not isinstance(study, dict) or dataset is None:
+            raise ValueError("invalid_saved_adsorption_study")
+        if request["operation"] == "matrix_regression_v1":
+            expanded["adsorption_study"] = study
+        elif request.get("acquisition") or request.get("screen"):
+            raise ValueError("saved_adsorption_study_not_blind_pool")
+    return expanded, dict(
+        file_sha256=source.expected_file_sha256, matrix_sha256=digest(matrix),
+        dataset_sha256=digest(dataset) if dataset is not None else None,
+        study_sha256=study.get("sha256") if study else None, labels_from_study="adsorption_study" in expanded,
+        original_calculation_files_reread=False,
+    )
+
+
+def _read(project: Path, source: SavedRegression) -> JsonDict:
+    data = _read_project_json(project, source)
     if "result" in data and isinstance(data["result"], dict):
         data = data["result"]
     if "receipt" in data:

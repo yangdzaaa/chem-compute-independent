@@ -75,9 +75,11 @@ from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
 from servers.ml_reopen import (
     GroupedParity,
+    SavedElectronic,
     SavedRegression,
     parity_report,
     read_table,
+    reopen_electronic,
     reopen_regression,
 )
 from servers.ml_round_evaluation import tools as round_evaluation_tools
@@ -285,6 +287,10 @@ def tools() -> list[ToolSpec]:
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
                 " Local batch accepts only feature_explanation_v1, which explains an inline regression with an optional regression_receipt"
                 " and explicit scope (training, out_of_fold or independent_test)."
+                " For matrix_regression_v1 and predict_grouped_v1, feature_matrix may be"
+                " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
+                " JSON result (up to 32 MiB). Do not repeat dataset or adsorption_study."
+                " A study with known labels is replay-only at prediction, not an acquisition pool."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
@@ -544,7 +550,19 @@ def _evaluation_schema() -> JsonDict:
             table = _dataset_schema("request", GroupedCsv if model is GroupedRegression else CandidateCsv)
             regression["$defs"].update(table["$defs"])
             grouped_props[key] = {"oneOf": [grouped_props[key], table["properties"]["request"]]}
+        body = regression["properties"]["request"]
+        if model is StudyRegression:
+            # One pinned source replaces every inline electronic attachment. When
+            # there is no study the ordinary converter still requires labels and target.
+            fields = {k: v for k, v in body["properties"].items() if k not in ("dataset", "adsorption_study")}
+            fields["feature_matrix"] = SavedElectronic.model_json_schema()
+            variants.append(dict(
+                body, properties=fields, title="SavedElectronicRegression",
+                required=[k for k in body["required"] if k != "adsorption_study"],
+            ))
         if model is PredictGrouped:
+            fields = body["properties"]
+            fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
             artifact = regression["properties"]["request"]["properties"]["artifact"]
             artifact["oneOf"] = [
                 {"not": {"required": ["receipt_path"]}}, SavedRegression.model_json_schema(),
@@ -776,6 +794,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 raise ValueError("inline_regression_does_not_read_artifacts")
             try:
                 operation = raw["operation"]
+                electronic = None
+                if (operation in ("matrix_regression_v1", "predict_grouped_v1")
+                        and isinstance(raw.get("feature_matrix"), dict) and "receipt_path" in raw["feature_matrix"]):
+                    raw, electronic = reopen_electronic(project, raw)
                 if operation == "grouped_parity_v1":
                     return _preview_result(
                         operation, mode, receipt=parity_report(project, raw),
@@ -798,6 +820,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
                     receipt = predictor(raw)
+                    if electronic is not None:
+                        receipt = dict(receipt, reopened_electronic=electronic)
                     if restored is not None:
                         if table_audit := restored.pop("candidate_table", None):
                             start = raw.get("page_offset", 0)
@@ -831,6 +855,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     receipt = dict(
                         grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix
                     )
+                    if electronic is not None:
+                        receipt = dict(receipt, reopened_electronic=electronic)
                     if (raw.get("feedback") or {}).get("next_round") is not None:
                         receipt["next_round"] = next_round(
                             AcquisitionFeedback.model_validate(raw["feedback"]), receipt.get("artifact_sha256"),

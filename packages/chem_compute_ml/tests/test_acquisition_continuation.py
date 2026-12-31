@@ -224,6 +224,7 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
         assert "SelectionSource" in schema["$defs"]
         assert "sissopp_inspection" in schema["properties"]
         assert "energy_contrast" in str(schema["properties"]["request"])
+        assert "SavedElectronicRegression" in str(schema["properties"]["request"])
         schema = schema["$defs"]
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]

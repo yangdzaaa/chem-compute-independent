@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_ml.tests.test_acquisition_continuation import (
     workflow as workflow,
 )
@@ -265,3 +266,62 @@ def test_adsorption_study_cannot_be_spliced_from_another_dos_window(
     assert ml(dict(request, **wider))["status"] == "ok"
     study["feature_units"][name] = study["associations"][0]["unit"] = "eV"
     assert "adsorption_feature_unit_mismatch" in ml(dict(request, **wider))["message"]
+
+
+def test_saved_electronic_result_preserves_study_and_model_without_manual_copying(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, _, route = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    folder = root / "saved-electronic"
+    folder.mkdir()
+    args = synthetic.inputs(folder)
+    output = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+    assert output["status"] == "ok", str(output)[:200]
+    path = folder / "full.json"
+
+    def save(payload: JsonDict) -> JsonDict:
+        path.write_text(json.dumps(payload))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    settings = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="saved-electronic",
+        reference="workflows.md",
+    )["request"]
+    settings.pop("feature_matrix")
+    inline = dict(settings, **{k: output[k] for k in ("feature_matrix", "dataset", "adsorption_study")})
+    source = save(output)
+    request = dict(settings, feature_matrix=source)
+    assert len(json.dumps(request)) * 10 < len(json.dumps(inline))
+    response = ml(request)
+    assert response["status"] == "ok", str(response)[:320]
+    fit = response["receipt"]
+    assert fit["reopened_electronic"]["labels_from_study"]
+    assert fit["reopened_electronic"]["file_sha256"] == source["expected_file_sha256"]
+    reference = ml(inline)["receipt"]
+    for field in ("request", "request_sha256", "matrix", "predictions", "artifact_sha256"):
+        assert fit[field] == reference[field]
+    query = dict(operation="predict_grouped_v1", feature_matrix=source, artifact=fit["artifact"],
+                 expected_sha256=fit["artifact_sha256"])
+    replay = ml(query)["receipt"]
+    assert replay["predictions"] == fit["export_check"]
+    assert not replay["reopened_electronic"]["labels_from_study"]
+    assert replay["input_links"] == ml(dict(query, feature_matrix=output["feature_matrix"],
+                                             dataset=output["dataset"]))["receipt"]["input_links"]
+    rows = [dict(sample_id=r["sample_id"], material_id=r["material_id"], parent_id=r["parent_id"],
+                 rotation_group=r["rotation_group"], cost=1) for r in fit["request"]["rows"]]
+    plan = dict(count=1, rows=rows, budget=1, cost_unit="job", diversity_weight=.2, outside="explore")
+    assert "saved_adsorption_study_not_blind_pool" in ml(dict(query, acquisition=plan))["message"]
+    path.write_text(path.read_text() + "\n")
+    assert "saved_electronic_file_digest_mismatch" in ml(request)["message"]
+    partial = save(dict(output, status="partial"))
+    assert "requires_complete_electronic_result" in ml(dict(request, feature_matrix=partial))["message"]
+    envelope = save(dict(result=output, result_status="ok"))
+    assert ml(dict(query, feature_matrix=envelope))["receipt"]["predictions"] == replay["predictions"]
+    assert "ml_dataset_source_path_invalid" in ml(dict(request, feature_matrix=dict(
+        source, receipt_path=str(root.parent / "full.json"),
+    )))["blockers"]
+    output["adsorption_study"]["observations"][0]["terms_ev"][0] += 1
+    altered = save(output)
+    assert "adsorption_evidence_mismatch" in ml(dict(request, feature_matrix=altered))["message"]

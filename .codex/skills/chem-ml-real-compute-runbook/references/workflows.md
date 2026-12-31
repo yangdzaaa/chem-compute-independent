@@ -210,3 +210,31 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `expected_file_sha256` 是保存时核对的原文件字节摘要（例如用 `shasum -a 256`），`expected_sha256` 和 `expected_dataset_sha256` 分别使用独立保留的 `receipt.artifact_sha256` 和 `receipt.dataset_version.sha256`。三者不可互换。不要临时用待核验文件中的字段覆盖原记录。
 - 比较 `receipt.reopened_training` 中的训练请求摘要、各分区计数与摘要及标签来源。重新核验的是保存的记录，不是重读原始 DFT 文件或重新训练。修改文件后必须先核对原件；不能靠换掉文件摘要绕过训练行或标签不一致。
 - 只读项目内非符号链接文件。路径始终取客户端明确给出的绝对路径，不沿着回执中的引用另读文件。无需保存文件时仍可把原始模型对象直接放在 `artifact` 中。
+
+
+### 从项目内电子分析结果建表
+
+用 `electronic-post/sumo_band_dos_render` 的完整成功结果，不能用分页明细、失败结果或摘要替代。
+把 `result` 对象作为一个 JSON 文件保存在项目内（不超过 32 MiB），对保存后的原始字节独立计算 SHA-256。
+在原 `ml-train/ml_train_evaluate_predictions` 请求中按下例引用，不再另贴 `dataset` 或
+`adsorption_study`。示例假设该文件带有完整可用的吸附研究；没有吸附研究时仍须提供同一批
+`labels` 和 `target`。路径和摘要须替换为实际值；按真实独立组数调整折数。
+
+```json mcp=ml_train_evaluate_predictions case=saved-electronic
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"matrix_regression_v1","seed":7,"folds":2,"trees":4,"export_model":true,
+    "feature_matrix":{
+      "receipt_path":"<project_root>/full.json",
+      "expected_file_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}
+```
+
+核对 `receipt.reopened_electronic` 的文件与矩阵摘要、`receipt.matrix.trainable_samples` 和
+`receipt.request.rows`。仍按原规则核验描述符、任务、样本、来源、单位和能量分解；不会沿文件内的路径再读计算文件。
+对已保存的同一特征定义做 `predict_grouped_v1` 预测时，`feature_matrix` 也可用这种引用，另传固定的
+`artifact` 和 `expected_sha256`。带研究标签的结果只用于数值复算，不能作为盲选池；
+需要选样时应使用独立的无标签候选导出。训练行复算不能当作独立测试。
