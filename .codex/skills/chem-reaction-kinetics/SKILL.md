@@ -957,6 +957,41 @@ Then use `operation="export"` with the same path, a new `output_stem` and
 its point sources include the condition index, physical settings and status, and
 the dataset source identifies the grid. A picture alone does not establish a steady state.
 
+### Report a saved sweep without running the solver again
+
+Store the pages as separate `microkinetics` items of one persistent
+`bridge_batch`. For example, give the same complete network and grid to
+`part-a`, `part-b` and `part-c` with page offsets 0, 2, 4 and limit 2.
+Keep the returned `snapshot_token`. Do **not** resend the network or copy
+predictions to assemble a curve. Reuse the exact project, source and batch
+identifiers and substitute that token for `since_token` below.
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-sweep
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"curve",
+  "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+  "snapshot_page":{"inspect":{"task_id":"part-a","kinetic_sweep":{
+    "task_prefix":"part-","axis":"potential_v","species":"H*","metric":"coverage"
+  }}}}}
+```
+
+The anchor `task_id` selects the grid. Instead of a common prefix, use
+`page_ids:["part-b","part-c"]` for an explicit selection. With neither,
+only the anchor is read. Inspect `kinetic_sweep.status`, `excluded_pages`,
+and the inclusive grid-index ranges in `source_ranges` and `missing_ranges`.
+Equal overlaps count once. Conflicting observations, failed points and pages
+from other grids, references or parents do not contribute. Series minima and
+maxima describe recorded points only; they do not estimate a continuous optimum.
+
+To retrieve just one quantity across the grid set `include_table:true` or
+`include_plot:true` or both inside `kinetic_sweep`. The table is in grid order,
+with null values and reasons for failed rows; absent indices remain absent.
+Use the editable `plot.document` as above. For a CHE scan, set
+`potential_scale:"RHE"` or `"SHE"` for display. Conversion uses the **point's**
+temperature and pH and retains the native voltage and scale. This changes
+neither the modeled flux nor the reservoir reference. Do not merge distinct
+grid hashes by relabeling their voltage axes. Keep the snapshot token with
+the output so each point can be looked up in its source task.
+
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep

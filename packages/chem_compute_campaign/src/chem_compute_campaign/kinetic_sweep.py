@@ -68,6 +68,11 @@ class SweepPlot(Input):
     metric: Literal["coverage", "reservoir_production_per_site_s"]
     species: Name
 
+    def value_axis(self) -> tuple[str, str]:
+        if self.metric == "coverage":
+            return "Surface amount", "1/reference site"
+        return "Net production", "1/(reference site s)"
+
 
 class SweepPage(Input):
     plot: SweepPlot | None = None
@@ -170,6 +175,21 @@ def _condition_context(cfg: SweepNetwork) -> dict[str, Any]:
     return context
 
 
+def _series_labels(row: dict[str, Any], axis: str, scale: str | None) -> tuple[str, ...]:
+    # One independent series per fixed physical condition. Never join
+    # samples across a pH, temperature, potential or activity change.
+    labels = []
+    if axis != "temperature_k":
+        labels.append(f"{row['temperature_k']} K")
+    if axis != "ph" and row["ph"] is not None:
+        labels.append(f"pH {row['ph']}")
+    if axis != "potential_v" and row["potential_v"] is not None:
+        labels.append(f"{row['potential_v']} V vs {scale}")
+    if "reservoir" in row:
+        labels.append(f"reservoir: {row['reservoir']['id']}")
+    return tuple(labels)
+
+
 def _page_plot(
     plot: SweepPlot, rows: list[dict[str, Any]], context: dict[str, Any], grid_sha256: str, total: int,
 ) -> dict[str, Any]:
@@ -189,10 +209,7 @@ def _page_plot(
         "ph": ("pH", None),
     }
     x_label, x_unit = axes[plot.axis]
-    if plot.metric == "coverage":
-        y_label, y_unit = "Surface amount", "1/reference site"
-    else:
-        y_label, y_unit = "Net production", "1/(reference site s)"
+    y_label, y_unit = plot.value_axis()
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     omitted = []
     for row in rows:
@@ -200,18 +217,7 @@ def _page_plot(
         if row[plot.axis] is None or plot.species not in prediction.get(plot.metric, {}):
             omitted.append(row["index"])
             continue
-        # One independent series per fixed physical condition. Never join
-        # samples across a pH, temperature, potential or activity change.
-        labels = []
-        if plot.axis != "temperature_k":
-            labels.append(f"{row['temperature_k']} K")
-        if plot.axis != "ph" and row["ph"] is not None:
-            labels.append(f"pH {row['ph']}")
-        if plot.axis != "potential_v" and row["potential_v"] is not None:
-            labels.append(f"{row['potential_v']} V vs {scale}")
-        if "reservoir" in row:
-            labels.append(f"reservoir: {row['reservoir']['id']}")
-        groups.setdefault(tuple(labels), []).append(row)
+        groups.setdefault(_series_labels(row, plot.axis, scale), []).append(row)
     report: dict[str, Any] = dict(
         **plot.model_dump(), scope="returned_page", omitted_indices=omitted, total_conditions=total,
     )

@@ -474,7 +474,7 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
-        projections = {"md_elapsed", "local_exposure", "finite_film"}
+        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep"}
         if (
             not isinstance(request, dict)
             or request.keys() - ({"task_id", "input"} | projections)
@@ -511,6 +511,14 @@ class Snapshot:
             reply["input"] = record["item"]
         followups = response["required_followups"]
         result = followups[0] if followups else {}
+        if "kinetic_sweep" in request:
+            from .kinetic_sweep_report import RecordedSweep, recorded_sweep
+
+            options = RecordedSweep.model_validate(request["kinetic_sweep"])
+            keys = options.select(key, self.manifest["task_ids"])
+            pages = self._load_records(keys - {key}, recover=True) or {}
+            reply["kinetic_sweep"] = recorded_sweep(options, key, keys, {**pages, key: record})
+            reply["snapshot_io"]["read_bytes"] = self.bytes_read
         if "md_elapsed" in request:
             from .bridge_md_elapsed import inspect_md_layer
 
