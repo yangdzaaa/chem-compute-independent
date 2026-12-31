@@ -61,7 +61,12 @@ def interpolate_neb_candidates(request: NebInterpolationRequest) -> tuple[LocalM
     return tuple(candidates)
 
 
-def _check_fixed_atoms(initial: LocalStructureSnapshot, other: LocalStructureSnapshot) -> None:
+def _check_fixed_atoms(
+    initial: LocalStructureSnapshot,
+    other: LocalStructureSnapshot,
+    *,
+    allow_periodic_images: bool = False,
+) -> None:
     """Fixed sites have a one-to-one mapping and cannot drift along the path."""
     if initial.constraints != other.constraints or initial.atom_identity != other.atom_identity:
         raise ValueError("map_endpoint_atom_identities_before_interpolation")
@@ -69,6 +74,10 @@ def _check_fixed_atoms(initial: LocalStructureSnapshot, other: LocalStructureSna
     if fixed:
         delta = (np.asarray(other.fractional_coordinates)[fixed]
                  - np.asarray(initial.fractional_coordinates)[fixed])
+        if allow_periodic_images:
+            # Only the minimum-image route connects translated endpoints without
+            # moving a fixed site. Never wrap a nonperiodic lattice direction.
+            delta -= np.rint(delta) * np.asarray(initial.pbc)
         displacement = delta @ np.asarray(initial.lattice_angstrom)
         if not np.all(np.linalg.norm(displacement, axis=1) <= _POSITION_ATOL_ANGSTROM):
             raise ValueError("neb_fixed_atom_moved")
@@ -91,7 +100,11 @@ def _validated_interpolation(
         raise ValueError("NEB endpoints must have identical cells")
     if request.initial_structure.pbc != request.final_structure.pbc:
         raise ValueError("NEB endpoints must have identical periodic-boundary flags")
-    _check_fixed_atoms(request.initial_structure, request.final_structure)
+    _check_fixed_atoms(
+        request.initial_structure,
+        request.final_structure,
+        allow_periodic_images=request.shortest_cartesian,
+    )
     from ase.mep import interpolate
 
     images = [snapshot_to_ase(request.initial_structure)]
@@ -133,7 +146,9 @@ def _validated_interpolation(
             constraints=initial.constraints,
         ).model_copy(update={"atom_identity": initial.atom_identity})
         endpoint = index in (0, len(images) - 1)
-        _check_fixed_atoms(initial, snapshot)
+        _check_fixed_atoms(
+            initial, snapshot, allow_periodic_images=endpoint and request.shortest_cartesian
+        )
         source = initial if index == 0 else request.final_structure
         reference = source.fractional_coordinates if endpoint else start
         displacement = (

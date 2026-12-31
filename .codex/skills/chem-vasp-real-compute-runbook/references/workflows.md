@@ -622,6 +622,8 @@ For NEB, require these before submit:
 
 核对两端 `source_sha256` 与原任务以及显式映射，确认采用最短周期笛卡尔位移或改为 `shortest_cartesian=false` 沿未包裹坐标直接连接。将返回的 `interpolation_call` 原样交给 `chem_compute_call_tool`，检查 `neb_path` 的端点、候选及固定组，再将完整路径交给项目准备预览。首轮路径传 `neb_path`，不同时传 `neb_restart`。显式指定本地授权的 `input_bundle_arguments.potcar_path` 和赝势族；仅远端有库时，远端只预览须显式 `defer_potcar=true`，不能与本地来源并用。此调用使用已读取的快照；端点若变更须重新核对。仅做原文件核查时省略 `interpolation`，同序同元素不证明身份正确。
 
+直接向 `vasp_modeling_neb_interpolate` 提供已对应的建模快照时，若两端固定原子仅在周期轴上相差整数晶格平移，可显式选 `shortest_cartesian=true`。此时保留两端原坐标，固定原子的中间像沿用起点表示；非周期轴上的平移、固定原子的真实位移仍会阻止插值。沿未包裹坐标直接连接时必须先核对固定原子的表示一致。只有三维周期快照可继续生成 VASP 图像，不能为了写文件补改周期声明。
+
 The registered `vasp_neb_input_consistency_gate` checks the endpoint atom counts and species order. Supply one `IMAGES` integer from 1 through 32, excluding both endpoints. This is the supported Chem Compute path size. Duplicate keys after case normalization, invalid counts and disagreement with `neb_images` block the check. Match the directory sequence to the original input before retrying. Review warnings for non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT`.
 
 项目准备、暂存及提交复核均使用上述 1–32 张中间图像的范围。本地建模仍可保留更长路径。上传前核对路径中的图像数和最终 INCAR 唯一的 `IMAGES` 声明。遇到 `neb_candidate_invalid` 先核查所选路径与本地 `neb-path.json`。遇到 `neb_input_tree_read_failed` 或 `neb_input_tree_truncated` 时重新读取原目录，核对每张图像及回执，切勿凭残缺输出重投。
