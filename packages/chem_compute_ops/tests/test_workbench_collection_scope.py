@@ -75,3 +75,58 @@ def test_workbench_collect_only_named_artifacts_and_report_which_were_observed(a
         assert refreshed["selected_artifacts"] == selected
         assert list(refreshed["output_identity"]) == ["water.log"]
         assert not refreshed.get("can_choose_artifacts")
+
+        # A subsequent attempt is distinct from the receipt for the displayed
+        # bytes. Opening a fresh application must still show one of two.
+        identity = refreshed["output_identity"]
+        for status in ("blocked", "failed"):
+            monkeypatch.setattr(runtime, "collect", lambda *args, state=status: {
+                "status": state, "blockers": ["fixture_retry_failed"],
+            })
+            assert run()["status"] == status
+            reopened = type(app)(root, configuration=app.configuration, engines=app.engines)
+            restored = reopened.call("tasks", {"view": "full"})["tasks"][0]
+            assert restored["selected_artifacts"] == selected
+            assert restored["output_identity"] == identity
+            assert client.get(base).json()["tasks"][0]["selected_artifacts"] == selected
+
+        # A default retry finding only the same optional file isn't enough.
+        monkeypatch.setattr(runtime, "collect", collect)
+        assert run()["status"] == "collected"
+        assert client.get(base).json()["tasks"][0]["selected_artifacts"] == selected
+
+        def complete(arguments, names):
+            receipt = collect(arguments, names)
+            receipt["output_identity"]["water.721.err"] = {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}
+            return receipt
+
+        monkeypatch.setattr(runtime, "collect", complete)
+        assert run()["status"] == "collected"
+        refreshed = client.get(base).json()["tasks"][0]
+        assert not refreshed.get("selected_artifacts")
+        assert set(refreshed["output_identity"]) == set(selected)
+        assert refreshed["output_identity"]["water.log"] == identity["water.log"]
+
+        # Same bytes, different explicit scope is still a meaningful change.
+        assert run(artifact_names=selected)["status"] == "collected"
+        assert client.get(base).json()["tasks"][0]["selected_artifacts"] == selected
+        assert run()["status"] == "collected"
+        assert not client.get(base).json()["tasks"][0].get("selected_artifacts")
+
+
+def test_selection_legacy_receipt_requires_matching_bytes_and_attempt():
+    from chem_compute_ops.project_task_events import _analysis_values
+    from chem_compute_ops.task_record_storage import collection_selection
+
+    names = ["water.log", "water.chk"]
+    identity = {"water.log": {"sha256": "a" * 64, "bytes": 2}}
+    receipt = {"output_identity": identity, "selected_artifacts": names}
+    previous = {"output_identity": identity, "operation_results": {"collect": receipt}, "output_origin": "collected"}
+    assert collection_selection(previous) == names
+    other = {"water.log": {"sha256": "b" * 64, "bytes": 2}}
+    assert not collection_selection({**previous, "output_identity": other})
+    for same, output in ((False, identity), (True, other), (True, identity)):
+        record = {}
+        _analysis_values(record, previous, {"output_origin": "collected", "output_identity": output},
+                         action="status", same_calculation=same)
+        assert record.get("selected_artifacts", []) == (names if same and output == identity else [])

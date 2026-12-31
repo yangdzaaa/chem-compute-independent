@@ -21,6 +21,7 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ops import project_task_store as tasks
 from chem_compute_ops.output_identity import safe_file_identity
 from chem_compute_ops.task_record_storage import (
+    collection_selection,
     incomplete_collection_names,
     interrupted_artifact_names,
     meaningful_task_change,
@@ -498,6 +499,18 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
     # the last operation receipt, and clear it on a new allocation.
     pending = incomplete_collection_names(previous) if same_calculation else set()
     collecting = action == "collect" or (action == "analyze" and result.get("collect_executed") is True)
+    # The latest operation may be a blocked retry, not the receipt for the
+    # visible files. Keep the user's scope with those files, never merge bytes
+    # from another attempt or treat absent optional outputs as verified.
+    selected = collection_selection(result) if collecting else []
+    if not selected and same_calculation and record["output_origin"] == "collected":
+        prior = collection_selection(previous)
+        outputs = record["output_identity"]
+        covered = collecting and result.get("output_identity") and set(prior).issubset(outputs)
+        if prior and not covered and all(outputs.get(k) == v for k, v in previous["output_identity"].items()):
+            selected = prior
+    if selected:
+        record["selected_artifacts"] = selected
     if action in {"collect", "analyze"} and result.get("collection_status") == "interrupted":
         # Even a failed transfer with no published output saw the manifest.
         # A combined collect/parse request is persisted as an analyze event.

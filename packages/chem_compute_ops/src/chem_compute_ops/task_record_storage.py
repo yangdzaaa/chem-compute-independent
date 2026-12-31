@@ -74,6 +74,19 @@ def observation_failed(action: str, result: JsonDict) -> bool:
     return status in {"unknown", "blocked", "error"}
 
 
+def collection_selection(record: JsonDict) -> list[str]:
+    """Scope of the verified output, including older receipt-only records."""
+    if not record.get("output_identity") or record.get("output_origin") != "collected":
+        return []
+    names = record.get("selected_artifacts")
+    if names is None:
+        receipt = (record.get("operation_results") or {}).get("collect")
+        if not isinstance(receipt, dict) or receipt.get("output_identity") != record["output_identity"]:
+            return []
+        names = receipt.get("selected_artifacts")
+    return list(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else []
+
+
 def incomplete_collection_names(record: JsonDict) -> set[str]:
     """Restore the expected set, including partial receipts written before it was persisted."""
     if "incomplete_collection" in record:
@@ -226,6 +239,7 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         "input_identity",
         "output_identity",
         "incomplete_collection",
+        "selected_artifacts",
         "analysis_id",
         "scheduler_terminal_confirmed",
         "submission_uncertain",

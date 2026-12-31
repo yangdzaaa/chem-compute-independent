@@ -48,6 +48,7 @@ from chem_compute_ops.project_task_store import (
 from chem_compute_ops.task_record_storage import (
     EVENT_SCHEMA,
     apply_record_changes,
+    collection_selection,
     incomplete_collection_names,
     observation_failed,
     scheduler_member_fields,
@@ -848,9 +849,8 @@ class ProjectApplication:
                 "configuration_required" if plan.get("check_id") else "not_checked"))
             base = {key: value for key, value in record.items() if not listing or key not in {
                 "operation_results", "last_observation", "preparation_plan", "input_snapshots"}}
-            collected = operations.get("collect") or {}
-            if collected.get("selected_artifacts") and collected.get("output_identity") == full.get("output_identity"):
-                base["selected_artifacts"] = collected["selected_artifacts"]
+            if selected := collection_selection(full):
+                base["selected_artifacts"] = selected
             if ("collect" in actions and not full.get("output_identity") and not incomplete
                     and full.get("scheduler_terminal_confirmed") and not full.get("submission_uncertain")
                     and context.get("backend") == "remote" and "collect" not in self.actions):
