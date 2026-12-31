@@ -73,6 +73,7 @@ def capture_profile(
                 "duplicates_removed",
                 "sampling_tick_ps",
                 "orientation_observations",
+                "charge_profile",
             )
             if k in run
         }
@@ -419,6 +420,16 @@ def summarize(
     edges = _grid(profile["edges_nm"])
     target = edges if target_edges is None else _grid(target_edges)
     summary.update(edges_nm=target.tolist(), native_edges_nm=edges.tolist(), weighting=weighting)
+    if any("charge_profile" in run for run in runs):
+        from .charge_archive import reduce_charge
+
+        for run in summary["runs"]:
+            reduce_charge(run, edges, target, weighting)
+        summary["charge_scope"] = (
+            "Signed density at bin centers; cumulative charge from the supplied left boundary. "
+            "Frames include pending data. No block SEM for pending data or elapsed charge. "
+            "Verify surface, charge source and electrode selection; not an electrostatic potential."
+        )
     if "orientation_observations" in runs[0]:
         from .orientation_profile import summarize as orientation_summary
 

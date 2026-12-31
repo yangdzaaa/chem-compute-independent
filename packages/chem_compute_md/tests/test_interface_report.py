@@ -249,3 +249,58 @@ def test_streamed_summary_does_not_invent_layer_covariance():
     measured["number_nm3"] = measured["mol_L"]
     with pytest.raises(ValueError, match="inconsistent"):
         compare_profiles([raw], [dict(label="streamed")], None)
+
+
+def test_charge_uses_instantaneous_area_and_separates_reference_edges(tmp_path):
+    from chem_compute_md.interface import analyze_frames
+    from chem_compute_md.interface_report import compare_profiles
+
+    times = [0, 1, 3, 4]
+    area = np.array([1.0, 2.0, 1.5, 1.0])
+    charge = np.array([0.5, 0.8, 0.4, 0.1])
+
+    def profile(start):
+        return analyze_frames(
+            times_ps=times,
+            boxes_nm=[[a, 1, 2] for a in area],
+            xyz_nm=[[[0, 0, 1], [0.1, 0.1, 1.2], [0.5, 0.5, 0.5]]] * 4,
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[start, 0.1, 0.4],
+            block_frames=2,
+            stride=1,
+            sampling_tick_ps=1,
+            max_interval_ps=2,
+            charge_profile=dict(
+                charges_e=[0, 0, 0],
+                source_ref="varying",
+                electrode_atoms=[0],
+                time_dependent=dict(
+                    time_ps=times,
+                    atom_indices=[0, 1],
+                    charges_e=np.column_stack((-charge, charge)).tolist(),
+                ),
+            ),
+        )
+
+    first, second = profile(-0.1), profile(-0.2)
+    dst = tmp_path / "comparison"
+    sources = [dict(label="a"), dict(label="b")]
+    result = compare_profiles([first, second], sources, dst, profile_weighting="elapsed")
+    expected = -np.average((charge / area)[:-1], weights=np.diff(times))
+    for i, row in enumerate(result["conditions"], 1):
+        saved = row["runs"][0]["charge_profile"]
+        assert saved["time_dependent_charge"]["frame_count"] == 4
+        assert saved["cumulative_e_nm2"] == pytest.approx([0, expected, 0])
+        figure = json.loads((dst / f"charge-cumulative-{i}.plot.json").read_text())
+        assert len(figure["datasets"]) == 1
+        assert figure["datasets"][0]["points"][0]["x"] == [-0.1, -0.2][i - 1]
+    first["pending_frames"] = 1
+    data = compare_profiles([first], sources[:1], None)["conditions"][0]["runs"][0][
+        "charge_profile"
+    ]
+    assert data["density_block_sem_e_nm3"] is None
+    first["charge_profile"]["cumulative_e_nm2"][1] += 0.1
+    with pytest.raises(ValueError, match="inconsistent signed"):
+        compare_profiles([first], sources[:1], None)

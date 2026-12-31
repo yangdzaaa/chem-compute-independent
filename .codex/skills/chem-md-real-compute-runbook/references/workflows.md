@@ -214,6 +214,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **从力场读取静态电荷。** 已有中性全体系 XTC/TRR 时，传 `project_root`、以同序 GRO 作 `topology`，并将 `charge_profile` 中的 `charges_e` 和 `source_ref` **同时替换**为 `processed_top={"path":"processed.top","coordinate_sha256":"…","topology_sha256":"…","same_atom_order":true}`。用项目内不含 include 或条件指令的预处理 TOP；两处省略号换为 GRO 和 TOP 的真实摘要，例如同一种子 `trr_current.expected_sha256` 的 `coordinate` 与 `topology`。可继续给 `electrode_atoms`。支持 `full` 和 `density`，要求 OpenMM 可解析、无虚拟位点和炼金扰动。若 XDR 经筛选或重排，不要确认 `same_atom_order`。工具检查 GRO/TOP 原子和残基顺序，不能用无标签的轨迹证明身份。核对 `charge_profile.fixed_charge_source` 的来源与有序电荷摘要；这是指定力场的静态输入，不是动态原子电荷，不能搭配 `time_dependent`。
 
+**存档电荷剖面。** 初次运行带 `charge_profile` 和 `profile_report`，之后以 `saved_profiles` 读取归档，不再传电荷数组、TOP 或轨迹。看 `charge.csv`、`charge-density` 和 `charge-cumulative` 图稿。每个副本单列，带符号电荷密度按瞬时面积、层宽归一，绘于层中心（e/nm³）；累计面电荷从首条箱边取零，绘于实际箱边（e/nm²），不同积分起点分图，不是电势。用 `profile_edges_nm` 合并整箱时按宽度积分，仅保留原边界处可复用的累计误差，不用单箱误差猜测协方差。电荷均值包含未满块的帧；有未满块或按时长加权时不标电荷块标准误。核对 `runs[].charge_profile` 的电荷来源、中性、范围外电荷与电极选择。
+
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。

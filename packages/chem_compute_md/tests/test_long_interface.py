@@ -1641,7 +1641,9 @@ def test_signed_orientation_reopen_after_gapped_restart(series, tmp_path, monkey
 
 
 def test_fixed_top_interface_charge(series, tmp_path, monkeypatch):
+    import csv
     import hashlib
+    import json
     from pathlib import Path
 
     pytest.importorskip("openmm")
@@ -1687,6 +1689,8 @@ ALL 1
         topology=gro.name,
         paths=paths,
         edges_nm=[-0.1, 0.1, 0.3, 0.6],
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
         charge_profile=dict(processed_top=ref, electrode_atoms=[0]),
     )
 
@@ -1704,7 +1708,12 @@ ALL 1
 
     full = call()
     first = call(detail="density", paths=paths[:1])
-    resumed = call(detail="density", resume_state=first["resume_state"])
+    resumed = call(
+        detail="density",
+        resume_state=first["resume_state"],
+        execute=True,
+        profile_report=dict(destination="fixed", label="surface"),
+    )
     assert resumed["duplicates_removed"] == 1 and resumed["new_frames"] == 3
     # Three quarters of the C observations lie in the middle layer.
     for result in [full, resumed]:
@@ -1731,3 +1740,39 @@ ALL 1
         top.read_text().replace("2 C 2 MOL C", "2 N 2 MOL N").replace("3 N 2 MOL N", "3 C 2 MOL C")
     )
     call("names differ", charge_profile=dict(processed_top=ref | dict(topology_sha256=digest(top))))
+    for path in (gro, top, *map(Path, paths)):
+        path.unlink()
+    row = resumed["profile_report"]["conditions"][0]
+    assert row["runs"][0]["charge_profile"]["compensation"][
+        "compensation_fraction"
+    ] == pytest.approx(1)
+    saved = dict(label="cell", path="fixed/profile-0.json", sha256=row["profile_sha256"])
+    params = dict(
+        project_root=str(tmp_path), saved_profiles=[saved], profile_edges_nm=[-0.1, 0.3, 0.6]
+    )
+    early = call()["profile_report"]["conditions"][0]["runs"][0]["charge_profile"]
+    assert early["density_e_nm3"] == pytest.approx([0.025 / 0.4, -0.025 / 0.3])
+    assert early["density_block_sem_e_nm3"] is None
+    assert early["cumulative_block_sem_e_nm2"] == pytest.approx(
+        np.array(full["charge_profile"]["cumulative_block_sem_e_nm2"])[[0, 2, 3]]
+    )
+    result = call(
+        profile_weighting="elapsed", execute=True, profile_report=dict(destination="time")
+    )
+    profile = result["profile_report"]["conditions"][0]["runs"][0]["charge_profile"]
+    q = (-0.5 + 0.8 * 5 / 7) / 4
+    assert profile["fixed_charge_source"] == evidence
+    assert profile["cumulative_e_nm2"] == pytest.approx([0, q, 0])
+    assert profile["cumulative_block_sem_e_nm2"] is None
+    with (tmp_path / "time/charge.csv").open() as handle:
+        table = list(csv.DictReader(handle))
+    assert [float(r["density_e_nm3"]) for r in table] == pytest.approx([q / 0.4, -q / 0.3])
+    assert all(not r["density_block_sem_e_nm3"] for r in table)
+    for slug, x, y in [
+        ("density", [0.1, 0.45], [q / 0.4, -q / 0.3]),
+        ("cumulative", [-0.1, 0.3, 0.6], [0, q, 0]),
+    ]:
+        plot = json.loads((tmp_path / f"time/charge-{slug}.plot.json").read_text())
+        points = plot["datasets"][0]["points"]
+        assert [pt["x"] for pt in points] == pytest.approx(x)
+        assert [pt["y"] for pt in points] == pytest.approx(y)

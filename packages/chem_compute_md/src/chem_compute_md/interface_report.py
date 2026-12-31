@@ -245,14 +245,22 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
         key, "Atomic concentration"
     )
     unit = "1" if radial else "mol/L"
+    charge = key in {"density_e_nm3", "cumulative_e_nm2"}
+    if charge:
+        y_label, unit = (
+            ("Signed charge density", "e/nm³")
+            if key == "density_e_nm3" else ("Cumulative areal charge", "e/nm²")
+        )
     datasets = []
     palette = ["#11658C", "#BB491C", "#2A804E", "#864895"]
     for i, row in enumerate(rows):
         edges = np.asarray(row["edges_nm"])
         centers = edges[1:] if key == "coordination" else (edges[:-1] + edges[1:]) / 2
+        if key == "cumulative_e_nm2":
+            centers = edges
         data = row[key]
         values, errors = (
-            (data["mean"], data["sem"]) if radial else (data["mol_L"], data["sem_mol_L"])
+            (data["mean"], data["sem"]) if radial or charge else (data["mol_L"], data["sem_mol_L"])
         )
         points = [
             dict(x=x, y=y, error=error, point_id=f"condition-{i}-bin-{j}")
@@ -267,13 +275,15 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
                 x_unit="nm",
                 y_unit=unit,
                 points=points,
-                style=dict(color=palette[i], marker="circle", marker_size_pt=5, width_pt=1.6),
+                style=dict(color=palette[i % len(palette)], marker="circle", marker_size_pt=5, width_pt=1.6),
                 source=dict(
                     engine="md_analysis_interface",
                     source_sha256=row["profile_sha256"],
                     source_ref={"file": row["profile_file"]},
                     data_note="Directed pair g(r) at shell midpoints; cumulative coordination at upper edges. Missing SEM unavailable."
                     if radial
+                    else "Integrated charge from the first recorded edge. Missing SEM unavailable."
+                    if key == "cumulative_e_nm2"
                     else "Layer means at bin centers. Missing errors are unavailable. Independence not verified.",
                 ),
             )
@@ -282,7 +292,7 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
         dict(
             figure_id=f"rdf-{key}" if radial else f"density-{key}",
             title=f"{y_label} ({rows[0]['weighting']})"
-            if radial
+            if radial or charge
             else f"{key} atomic concentration ({rows[0]['weighting']})",
             x_axis=dict(
                 label="Radius" if radial else "Signed surface distance",
@@ -698,6 +708,10 @@ def compare_profiles(
             files.extend(hydrogen_files(rows, pair_runs))
         elif not (motion_only or alignment_only):
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
+        if any("charge_scope" in row for row in rows):
+            from .charge_archive import files as charge_files
+
+            files.extend(charge_files(rows, _plot))
         if any("orientation" in row for row in rows):
             from .orientation_profile import files as orientation_files
 
