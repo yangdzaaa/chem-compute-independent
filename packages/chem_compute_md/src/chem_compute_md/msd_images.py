@@ -18,6 +18,8 @@ def sample_path(
     raw: int,
     stride: int,
     vectors: Callable[[Array, Array], Array],
+    *,
+    origins: Array | None = None,
 ) -> Array:
     """Stream one post-discard chunk, even if it contributes no selected frames.
 
@@ -29,7 +31,9 @@ def sample_path(
     if not np.isfinite(xyz).all() or not np.isfinite(box).all() or np.any(np.linalg.det(box) <= 0):
         raise ValueError("invalid pre-stride MSD coordinates or cell")
     inv = np.linalg.inv(box)
-    frac = xyz @ inv
+    # With measured unwrapped laboratory coordinates, remove only the
+    # instantaneous origin and affine cell deformation for the material path.
+    frac = (xyz if origins is None else xyz - origins[:, None]) @ inv
     carry = state.get("image_path")
     if carry is None:
         if raw:
@@ -39,13 +43,20 @@ def sample_path(
     else:
         previous, image, displacement = np.asarray(carry, dtype=float)[:, None]
     delta = np.diff(frac, axis=0, prepend=previous)
-    steps = vectors(delta @ box, box)
-    # The difference of the nearest and raw fractional displacements is
-    # an integer lattice translation, including in an unreduced basis.
-    shifts = np.rint(steps @ inv - delta)
-    images = np.cumsum(np.concatenate((image, shifts)), axis=0)[1:]
+    selected = slice((-raw) % stride, None, stride)
+    if origins is None:
+        steps = vectors(delta @ box, box)
+        # The difference of the nearest and raw fractional displacements is
+        # an integer lattice translation, including in an unreduced basis.
+        shifts = np.rint(steps @ inv - delta)
+        images = np.cumsum(np.concatenate((image, shifts)), axis=0)[1:]
+        image = images[-1:]
+        path = [frac[selected], images[selected]]
+    else:
+        steps = delta @ box
+        path = [xyz[selected]]
     cumulative = np.cumsum(np.concatenate((displacement, steps)), axis=0)[1:]
-    state["image_path"] = [a[-1].tolist() for a in (frac, images, cumulative)]
+    state["image_path"] = [a[-1].tolist() for a in (frac, image, cumulative)]
     half_height = 0.5 / np.linalg.norm(inv, axis=1).max(axis=1)
     ratio = np.linalg.norm(steps, axis=2) / half_height[:, None]
     state["flagged_intervals"] = state.get("flagged_intervals", 0) + int(
@@ -53,11 +64,13 @@ def sample_path(
     )
     state["max_image_ratio"] = max(state.get("max_image_ratio", 0.0), float(ratio.max()))
     state["image_stride"] = stride
-    selected = slice((-raw) % stride, None, stride)
-    return np.stack([a[selected] for a in (frac, images, cumulative)], axis=1)
+    return np.stack([*path, cumulative[selected]], axis=1)
 
 
 def block_paths(coords: Array, cell: Array) -> tuple[Array, Array]:
+    if coords.shape[1] == 2:
+        # Explicit images fix the laboratory origin even in a changing cell.
+        return coords[:, 1] - coords[:1, 1], coords[:, 0]
     frac, images, displacement = coords.transpose(1, 0, 2, 3)
     # The first retained position of each block fixes that block's image
     # origin, as in the existing stride=1 estimator.

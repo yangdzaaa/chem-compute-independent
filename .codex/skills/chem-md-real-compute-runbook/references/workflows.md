@@ -32,7 +32,7 @@
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
-原生 LAMMPS、OpenMM DCD 和 AIMD 的界面分析用 `detail="full"`（体相径向分布或氢键驻留也可用下文 `detail="rdf"`、`detail="hydrogen"`），省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
+原生 LAMMPS、OpenMM DCD 和 AIMD 的界面分析用 `detail="full"`（体相示踪位移、径向分布或氢键驻留可用下文 `detail="msd"`、`detail="rdf"`、`detail="hydrogen"`），省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
 
 跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
 
@@ -290,6 +290,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
   "profile_report":{"label":"O tracer","destination":"water-review"},"execute":true
 }
 ```
+
+已有 OpenMM DCD 或 LAMMPS dump 时，换成相应的 `paths`，沿用原拓扑和上文的 `native` 时钟；XDATCAR 或带时钟的 MLMD extxyz 则传 `aimd`，不用另造拓扑。上述原生输入在丢弃前最多五百万个原子位置，按副本顺序完整读取，不传 `resume_state`、`chunk_frames` 或 `extract`。先用所有保留的原始帧跟踪跨胞位移，再按 `stride` 取样；`pending_frames` 不进入块平均。LAMMPS 请核对 `lammps_coordinates` 与 `block_msd.lammps_ids`（逐原子或逐分子列表时提供）：`explicit` 保留展开位移，非仿射分量扣除盒原点及晶胞形变；检查续算时 image 是否被重置。没有显式像时仍依赖相邻保存帧的最短镜像。可照用 `profile_report` 存档、用 `saved_profiles` 重开，不把帧数、块数或重启文件数当独立副本数。
 
 要计算分子自扩散，删掉上例的 `mobile_atoms`，改在顶层传 `"molecules":[{"bonds":[[0,1],[0,2]],"masses_da":[16,1,1]}]`，另选新输出目录。示例采用合成质量；实际按拓扑中每个目标分子列出完整连通键图、按升序原子索引填写真实质量（Da），不能共享原子。每个保存帧先沿键按最短镜像重构完整分子，再求质量加权质心、跟踪跨胞路径，最后等权平均各分子的平方位移。此方法假定各键与相邻帧质心移动都可按最短镜像确定，无法恢复漏存的绕盒次数。检查 `observable="molecular_com_self_msd"` 和 `origin_molecule_pairs_per_block`，分子-时间原点对数不是独立样本数。
 

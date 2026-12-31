@@ -742,7 +742,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     rdf_only = options.get("detail") == "rdf"
     hbond_only = options.get("detail") == "hydrogen"
     standalone = msd_only or rdf_only or hbond_only
-    native_bulk = (rdf_only or hbond_only) and ("native" in options or "aimd" in options)
+    native_bulk = standalone and ("native" in options or "aimd" in options)
 
     if standalone:
         allowed = {
@@ -796,7 +796,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             allowed.difference_update(
                 {"growing", "chunk_frames", "rebuild_changed", "openmm_binding", "step_clock"}
             )
-            if hbond_only:
+            if hbond_only or msd_only:
                 allowed.difference_update({"extract","sampling_tick_ps","max_interval_ps"})
             if options.get("replica_workers", 1) != 1:
                 raise ValueError("bounded native analysis reads one replica at a time")
@@ -1211,6 +1211,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.bulk_hydrogen import bounded_hydrogen
 
             bounded_analysis = bounded_hydrogen
+        elif msd_only:
+            from chem_compute_md.bulk_msd import bounded_msd
+
+            bounded_analysis = bounded_msd
         else:
             from chem_compute_md.bulk_rdf import bounded_frames
 
@@ -1221,10 +1225,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if "native" in options:
         from chem_compute_md.trajectory_sources import native_frames
 
-        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen") or options.pop(
+        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen", "msd") or options.pop(
             "resume_state", None
         ):
-            raise ValueError("native files require full, rdf or hydrogen detail without resume_state")
+            raise ValueError("native files require full, rdf, msd or hydrogen detail without resume_state")
         result = native_frames(
             paths,
             topology,
@@ -1235,16 +1239,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             options,
             bounded_analysis if native_bulk else analyze_frames,
             paired=tracking is not None and "representative_pair" in tracking,
-            full=not native_bulk,
+            full=not native_bulk or msd_only,
         )
         return finish_full(result)
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
-        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen") or options.pop(
+        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen", "msd") or options.pop(
             "resume_state", None
         ):
-            raise ValueError("AIMD trajectories require full, rdf or hydrogen detail without resume_state")
+            raise ValueError("AIMD trajectories require full, rdf, msd or hydrogen detail without resume_state")
         result = aimd_frames(
             paths[0],
             options.pop("aimd"),
@@ -1351,29 +1355,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             hbond_only=hbond_only,
         )
 
-        if rdf_only or msd_only:
+        if rdf_only:
             from chem_compute_md.bulk_rdf import site_summary
 
-        if rdf_only:
             radial = result["rdf"]
             radial["site_summary"] = {
                 key: site_summary(radial[key], top) for key in ("reference", "neighbors")
             }
         if msd_only:
-            block = result["block_msd"]
-            block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"], top)
-            if "molecule_blocks" in block:
-                # Ranges and local template order identify every index without
-                # copying a long flat vector into each replica and curve.
-                block.pop("mobile_atom_indices")
-            block["interpretation"] = (
-                "Equal weight per molecular center of mass. Bonds use nearest images at "
-                "each saved frame before sampling. Verify whole molecules and their masses."
-                if centers is not None else
-                "Equally weighted atomic sites, not molecular centers of mass. "
-                "Hydrogen displacements include molecular rotation and internal vibrations. "
-                "Check topology names, drift and diffusion regime before interpretation."
-            )
+            from chem_compute_md.msd_sites import summarize_sites
+
+            summarize_sites(result["block_msd"], top)
         verify_binding(result)
         verify_sources()
         return result

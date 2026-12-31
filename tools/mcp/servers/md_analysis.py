@@ -242,7 +242,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},
@@ -306,7 +306,7 @@ def tools() -> list[ToolSpec]:
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Retain signed slopes rather than pooling positive candidates alone. Uses saved frames before stride."},
-                    "detail":{"type":"string","enum":["full","density","msd","rdf","hydrogen"],"description":"For hydrogen-bond residence without a surface choose hydrogen with hbonds and stride 1. Supply a time grid for XTC/TRR only. Native and AIMD use their declared frame spacing. Bulk RDF with rdf_sites and rdf_edges_nm requires no surface. XTC/TRR streams; native DCD, LAMMPS and AIMD inputs use bounded full reads up to five million atom positions before cropping. For XTC/TRR bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Native and AIMD accept full, rdf or hydrogen. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
+                    "detail":{"type":"string","enum":["full","density","msd","rdf","hydrogen"],"description":"For hydrogen-bond residence without a surface choose hydrogen with hbonds and stride 1. Supply a time grid for XTC/TRR only. Native and AIMD use their declared frame spacing. Bulk RDF with rdf_sites and rdf_edges_nm requires no surface. XTC/TRR streams; native DCD, LAMMPS and AIMD inputs use bounded full reads up to five million atom positions before cropping. For bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Native and AIMD accept full, rdf, msd or hydrogen. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
@@ -482,8 +482,9 @@ def tools() -> list[ToolSpec]:
                 {"required":["detail","paths","discard_ps","stride","rdf_sites","rdf_edges_nm"],
                  "properties":{"detail":{"const":"rdf"}},
                  "anyOf":[{"required":["topology"]},{"required":["aimd"]}]},
-                {"required":["detail","paths","topology","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
+                {"required":["detail","paths","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
                  "properties":{"detail":{"const":"msd"}},
+                 "anyOf":[{"required":["topology"]},{"required":["aimd"]}],
                  "oneOf":[
                      {"required":["molecule_blocks"]},
                      {"required":["molecules"],"properties":{"molecules":{"minItems":1}}},
@@ -1128,15 +1129,15 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
     if ("native" in options or "aimd" in options) and (
-        options.get("detail") in ("density","msd") or state
-        or (options.get("detail") in ("rdf","hydrogen") and (encoding != "json" or resume_response != "full"))
+        options.get("detail") == "density" or state
+        or (options.get("detail") in ("rdf","hydrogen","msd") and (encoding != "json" or resume_response != "full"))
     ):
         return md_boundary_payload({
             "status": "blocked",
             "readiness": readiness,
             "blockers": ["md_native_full_analysis_required"],
             "diagnostic": (
-                "Use detail=full, rdf or hydrogen without resume options for native or AIMD trajectories. "
+                "Use detail=full, rdf, msd or hydrogen without resume options for native or AIMD trajectories. "
                 "For smaller replies use response_detail=compact."
             ),
             "scientific_qualification_passed": False,

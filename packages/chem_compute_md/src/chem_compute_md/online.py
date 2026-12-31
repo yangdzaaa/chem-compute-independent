@@ -2,7 +2,7 @@
 
 import hashlib
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from functools import lru_cache
 from math import ceil, lcm
@@ -499,7 +499,12 @@ def report(stats, options, result):
         )
 
 
-def _msd_moment(state, name, shape):
+_Array = NDArray[np.float64]
+
+
+def _msd_moment(
+    state: dict[str, Any], name: str, shape: tuple[int, ...]
+) -> _Array:
     # A JSON round trip can represent an all-zero M2 or covariance as integers.
     return np.asarray(state[name], dtype=float) if name in state else np.zeros(shape)
 
@@ -526,8 +531,17 @@ def _fit_mask(
 
 
 def observe_msd(
-    state, coords, cell, time, width, lag_count, unwrap, *, direction=None, verified_lags=None
-):
+    state: dict[str, Any],
+    coords: _Array,
+    cell: _Array,
+    time: _Array,
+    width: int,
+    lag_count: int,
+    unwrap: Callable[[_Array, _Array], tuple[_Array, _Array]],
+    *,
+    direction: dict[str, Any] | None = None,
+    verified_lags: _Array | None = None,
+) -> None:
     """Use only origin pairs inside a complete frame block."""
     if not np.isfinite(coords).all():
         raise ValueError("nonfinite MSD coordinates or drift reference")
@@ -641,7 +655,9 @@ def observe_msd(
     )
 
 
-def _directional_msd(lab, nonaffine, box, lag_count, mobile):
+def _directional_msd(
+    lab: _Array, nonaffine: _Array, box: _Array, lag_count: int, mobile: int
+) -> _Array:
     normal = np.cross(box[:, 0], box[:, 1])
     normal /= np.linalg.norm(normal, axis=1, keepdims=True)
     components = np.empty((2, 3, lag_count))
@@ -656,7 +672,7 @@ def _directional_msd(lab, nonaffine, box, lag_count, mobile):
     return components
 
 
-def _observe_adjacent_msd(state, current):
+def _observe_adjacent_msd(state: dict[str, Any], current: _Array) -> None:
     last = state.get("last")
     if last is not None:
         pair = np.stack((last, current))
@@ -674,7 +690,7 @@ def _observe_adjacent_msd(state, current):
     state["last"] = current.tolist()
 
 
-def _msd_correlation(adjacent):
+def _msd_correlation(adjacent: dict[str, Any]) -> list[Any]:
     last = np.asarray(adjacent["last"])
     result = np.full(last.shape, None)
     if adjacent.get("count", 0) >= 8:
@@ -683,13 +699,22 @@ def _msd_correlation(adjacent):
         result[supported] = np.clip(
             np.asarray(adjacent["covariance"])[supported] / scale[supported], -1, 1
         )
-    return result.tolist()
+    return list(result.tolist())
 
 
-def _directional_report(state, count, direction, mobile, origins, lag_ps, *, verified):
+def _directional_report(
+    state: dict[str, Any],
+    count: int,
+    direction: dict[str, Any],
+    mobile: int,
+    origins: NDArray[np.int64],
+    lag_ps: _Array,
+    *,
+    verified: bool,
+) -> dict[str, Any]:
     mean = np.asarray(state["mean"])
     sem = np.sqrt(np.maximum(state["m2"], 0) / (count * (count - 1))) if count > 1 else None
-    rows = {}
+    rows: dict[str, Any] = {}
     slopes = state.get("slope_mean")
     fit_lags = None
     if slopes is not None:
@@ -743,7 +768,14 @@ def _directional_report(state, count, direction, mobile, origins, lag_ps, *, ver
     )
 
 
-def report_msd(state, width, lag_count, *, direction=None, verified_lags=None):
+def report_msd(
+    state: dict[str, Any],
+    width: int,
+    lag_count: int,
+    *,
+    direction: dict[str, Any] | None = None,
+    verified_lags: _Array | None = None,
+) -> dict[str, Any]:
     mean = np.asarray(state["mean"])
     count = state["blocks"]
     sem = (

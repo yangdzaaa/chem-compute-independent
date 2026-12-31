@@ -757,11 +757,18 @@ def native_frames(
         _step_lags_ps=lags,
         **options,
     )
-    if result.get("detail") in ("rdf", "hydrogen"):
+    if result.get("detail") in ("rdf", "hydrogen", "msd"):
         result["source_format"] = "lammps-dump" if engine.startswith("lammps") else "openmm-dcd"
     if result.get("detail") == "hydrogen" and engine.startswith("lammps"):
         for bond in result["hydrogen_residence"]:
             bond["lammps_ids"] = [identity[j] for j in bond["triple"]]
+    if result.get("detail") == "msd":
+        from .msd_sites import summarize_sites
+
+        block = result["block_msd"]
+        summarize_sites(block, top, spec.get("topology_symbols"))
+        if engine.startswith("lammps") and "mobile_atom_indices" in block:
+            block["lammps_ids"] = [identity[j] for j in block["mobile_atom_indices"]]
     if result.get("detail") == "rdf":
         from .bulk_rdf import site_summary
 
@@ -1215,6 +1222,10 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continua
         _step_lags_ps=lags,
         **options,
     )
+    if result.get("detail") == "msd":
+        from .msd_sites import summarize_sites
+
+        summarize_sites(result["block_msd"], None, symbols)
     if result.get("detail") == "rdf":
         from .bulk_rdf import site_summary
 

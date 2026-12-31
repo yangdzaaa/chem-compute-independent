@@ -82,3 +82,92 @@ def expand_blocks(blocks: list[dict[str, Any]], atoms: int) -> Iterable[dict[str
                 yield dict(bonds=[[i + a, i + b] for a, b in bonds], masses_da=masses)
         else:
             raise ValueError("molecular block bonds must span exactly the local atom indices")
+
+
+def select_sites(
+    direction: dict[str, Any] | None,
+    centers: MolecularCenters | None,
+    default: list[int],
+    atoms: int,
+    width: int,
+    lag: int | None,
+    tick: float | None,
+) -> tuple[list[int], list[int]]:
+    tracers = (direction or {}).get("mobile_atoms", default)
+    if centers is not None:
+        tracers = centers.indices
+    drift = direction.get("drift_atoms", []) if direction is not None else []
+    if direction is not None:
+        if lag is None or set(direction) - {"mobile_atoms", "drift_atoms", "fit_ps"}:
+            raise ValueError("msd_directional requires msd_block_max_lag_frames and known options")
+        if (
+            not tracers
+            or any(type(i) is not int or not 0 <= i < atoms for i in tracers)
+            or len(set(tracers)) != len(tracers)
+        ):
+            raise ValueError("MSD mobile_atoms must be nonempty, valid and unique")
+        if (
+            len(set(drift)) != len(drift)
+            or set(drift).intersection(tracers)
+            or any(type(i) is not int or not 0 <= i < atoms for i in drift)
+        ):
+            raise ValueError(
+                "MSD drift reference atoms must be valid, unique and disjoint from mobile atoms"
+            )
+        fit = direction.get("fit_ps")
+        if fit is not None and (
+            len(fit) != 2 or not np.isfinite(fit).all() or not 0 <= fit[0] < fit[1]
+        ):
+            raise ValueError("MSD fit_ps must contain increasing nonnegative times")
+    msd_ids = tracers + drift
+    positions = len(msd_ids) if centers is None else len(centers.offsets) + len(drift)
+    if lag is not None and (
+        tick or not 1 <= lag <= min(64, width - 1) or width * positions > 16384
+    ):
+        raise ValueError(
+            "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions or mass centers"
+        )
+    return tracers, msd_ids
+
+
+def record_sites(
+    block: dict[str, Any],
+    options: dict[str, Any],
+    stride: int,
+    direction: dict[str, Any] | None,
+    tracers: list[int],
+    centers: MolecularCenters | None,
+) -> None:
+    block["source_stride"] = stride
+    block["observable"] = "atom_self_msd"
+    block["mobile_atom_indices"] = tracers
+    block["mobile_selection"] = (
+        "explicit" if "mobile_atoms" in (direction or {}) else "carbon_and_nitrogen"
+    )
+    if centers is not None:
+        block.update(
+            observable="molecular_com_self_msd",
+            mobile_selection="molecule_centers",
+        )
+        group_key = "molecules" if "molecules" in options else "molecule_blocks"
+        block[group_key] = options[group_key]
+        component = block["directional"]
+        component["origin_molecule_pairs_per_block"] = component.pop("origin_atom_pairs_per_block")
+
+
+def summarize_sites(block: dict[str, Any], top: Any, symbols: list[str] | None = None) -> None:
+    from .bulk_rdf import site_summary
+
+    block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"], top, symbols)
+    if "molecule_blocks" in block:
+        # Ranges and local template order identify every index without
+        # copying a long flat vector into each replica and curve.
+        block.pop("mobile_atom_indices")
+    block["interpretation"] = (
+        "Equal weight per molecular center of mass. Bonds use nearest images at "
+        "each saved frame before sampling. Verify whole molecules and their masses."
+        if block["observable"] == "molecular_com_self_msd"
+        else "Equally weighted atomic sites, not molecular centers of mass. "
+        "Hydrogen displacements include molecular rotation and internal vibrations. "
+        "Check topology names, drift and diffusion regime before interpretation."
+    )
