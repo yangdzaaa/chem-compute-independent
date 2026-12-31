@@ -371,3 +371,62 @@ def test_control_socket_only_supports_direct_registration(monitor, monkeypatch):
     for mode in ("auto", "queue"):
         with pytest.raises(ValueError, match="monitor_codex_cli_unavailable"):
             background._validated_start(dict(args, delivery_mode=mode))
+
+
+@pytest.mark.parametrize("first_result", ["queued", "failed", "uncertain"])
+def test_explicit_renewal_has_its_own_deadline_receipt(monitor, monkeypatch, first_result):
+    """An old expiry must not absorb its replacement or exhaust its send budget."""
+    args, directory, state = monitor
+    state["settings"].update(delivery_mode="queue", cooldown_seconds=3600, wake_on=["monitor_completed"],
+                             job_ids=["123", "124"])
+    state.update(deadline=time.time() - 1)
+    sent = []
+
+    def queue(*_):
+        sent.append(True)
+        return {"status": first_result}
+
+    monkeypatch.setattr(delivery, "_queue", queue)
+    monkeypatch.setattr("project_monitor_control._worker_is_alive", lambda _: False)
+    monkeypatch.setattr("project_monitor_control._spawn_worker", lambda _: 123)
+    control = background.background_monitor_control
+    renewal = dict(args, action="recover", max_seconds=180)
+
+    def expire(current):
+        result = background.monitor_tick(
+            directory, current, lambda _: pytest.fail("deadline must not poll"), now=current["deadline"] + 1,
+        )
+        background._atomic_json(directory / "state.json", result)
+        return result
+
+    state = expire(state)
+    if first_result == "failed":
+        state = expire(expire(state))
+        assert state["status"] == "delivery_failed" and len(sent) == 3
+    else:
+        assert len(sent) == 1
+    first, = control(dict(args, action="events"))["events"]
+    assert first["details"]["remaining_job_ids"] == ["123", "124"]
+    if first_result == "uncertain":
+        assert control(renewal)["status"] == "not_recoverable"
+    if first_result != "failed":
+        control(dict(args, action="acknowledge", event_ids=[first["event_id"]]))
+    assert control(dict(args, action="recover"))["status"] == "not_recoverable"
+    resumed = control(renewal)
+    assert resumed["status"] == "recovered" and not resumed["remote_job_changed"]
+    first_result = "queued"
+    prior = len(sent)
+    restored = background._read_state(directory)
+    restored["terminal_jobs"] = {"123": "FAILED"}
+    second = expire(restored)
+    assert second["status"] == "expired" and len(sent) == prior + 1
+    assert second["last_event_id"] != first["event_id"]
+    # Replaying the same deadline after an interrupted state write remains idempotent.
+    second.update(status="starting", recovery_count=3)
+    expire(second)
+    assert len(sent) == prior + 1
+    history = control(dict(args, action="events", unhandled_only=False))["events"]
+    assert len(history) == 2
+    assert history[0]["details"] == first["details"]
+    assert history[1]["details"]["remaining_job_ids"] == ["124"]
+    assert history[1]["notification"]["eligible"]

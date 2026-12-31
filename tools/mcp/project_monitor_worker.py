@@ -74,17 +74,22 @@ def monitor_tick(
         and settings.get("codex_thread_id")
     )
     if now >= float(state["deadline"]):
+        # A worker restart replays the same window. Only an explicit renewal
+        # gets a fresh event, notification cooldown and acknowledgement.
+        marker = f"renewal:{state['renewal_count']}" if state.get("renewal_count") else ""
+        key = f"{state['monitor_id']}|monitor_completed|deadline"
+        if marker:
+            key += "|" + marker
         event = {
             "event_id": uuid.uuid4().hex,
             "monitor_id": str(state["monitor_id"]),
             "event_type": "monitor_completed",
             "severity": "info",
             "observed_at": _utc_now(),
-            "dedupe_key": hashlib.sha256(
-                f"{state['monitor_id']}|monitor_completed|deadline".encode()
-            ).hexdigest(),
+            "dedupe_key": hashlib.sha256(key.encode()).hexdigest(),
             "details": {
                 "reason": "deadline_reached",
+                **({"marker": marker} if marker else {}),
                 "poll_count": state.get("poll_count", 0),
                 "remaining_job_ids": sorted(
                     set(state["settings"]["job_ids"])

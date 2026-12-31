@@ -198,7 +198,9 @@ def _updated_settings(previous: JsonDict, changes: JsonDict) -> JsonDict:
 
 def _explicit_renewal(state: JsonDict, arguments: JsonDict) -> bool:
     """Only an explicit, bounded recover can reopen an expired observation."""
-    if state.get("status") != "expired" or "max_seconds" not in arguments:
+    # Failure to deliver an expiry notice must not strand an unfinished job.
+    # An uncertain notification still requires acknowledgement before renewal.
+    if state.get("status") not in {"expired", "delivery_failed"} or "max_seconds" not in arguments:
         return False
     if state.get("completion_reason") != "deadline_reached" or state.get("task_complete") is not False:
         return False
@@ -288,6 +290,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             renewal = {}
             if renew:
                 previous = state["deadline"]
+                state["renewal_count"] = int(state.get("renewal_count") or 0) + 1
                 state["settings"]["max_seconds"] = arguments["max_seconds"]
                 state["deadline"] = time.time() + arguments["max_seconds"]
                 for key in ("completion_reason", "delivery_deadline", "transport_finished_at", "delivery_finished_at", "task_complete"):

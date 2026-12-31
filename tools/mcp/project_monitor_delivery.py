@@ -56,6 +56,13 @@ def _codex_wakeup_message(
     return readable_wakeup({**state, "monitor_id": monitor_id, "project_root": project_root}, events)
 
 
+def _current_notice(state: JsonDict, event: JsonDict) -> bool:
+    """Preserve old expiries in history without retrying or charging them to a new window."""
+    if event.get("event_type") != "monitor_completed" or not state.get("renewal_count"):
+        return True
+    return (event.get("details") or {}).get("marker") == f"renewal:{state['renewal_count']}"
+
+
 def _dispatch_pending_wakeups(
     directory: Path, state: JsonDict, *, event_id: str | None = None,
 ) -> JsonDict | None:
@@ -78,7 +85,7 @@ def _dispatch_pending_wakeups(
         events = [
             event
             for event in history
-            if not event.get("handled")
+            if not event.get("handled") and _current_notice(state, event)
             and (event_id is None or event.get("event_id") == event_id)
             and event.get("event_type") in wake_on
             and event.get("event_id")
@@ -257,7 +264,8 @@ def _finish_delivery_if_settled(
     selected = [] if not wake_on else [
         event
         for event in _load_events(directory, limit=None)
-        if not event.get("handled") and event.get("event_type") in wake_on and event.get("event_id")
+        if not event.get("handled") and _current_notice(state, event)
+        and event.get("event_type") in wake_on and event.get("event_id")
         and (event.get("notification") or {}).get("eligible", True)
     ]
     if not binding.get("enabled"):

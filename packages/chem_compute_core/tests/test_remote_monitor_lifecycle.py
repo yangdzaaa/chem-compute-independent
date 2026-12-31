@@ -348,7 +348,8 @@ def test_invalid_renewal_keeps_expired_record(monitor_context, monkeypatch, over
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX detached worker process fixture")
-def test_expired_observer_extends_only_its_observation_window(transport, monkeypatch):
+@pytest.mark.parametrize("notice_failed", [False, True])
+def test_expired_observer_extends_only_its_observation_window(transport, monkeypatch, notice_failed):
     home, env = transport
     env["CODEX_APP_RUNTIME_CLI_PATH"] = str(home / "client")
     for key, value in env.items():
@@ -360,15 +361,16 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
     status.update(project_root=project, monitor_id=state["monitor_id"])
     day = 86400
     end = time.time() - 120
+    wake_on = ["monitor_completed"] if notice_failed else []
     settings = background._validated_start({
         "target": TARGET, "monitor_kind": "slurm", "job_ids": ["123"], "poll_seconds": 60,
-        "max_seconds": 3 * day, "codex_thread_id": "thread.fixture", "wake_on": [],
+        "max_seconds": 3 * day, "codex_thread_id": "thread.fixture", "wake_on": wake_on, "delivery_mode": "queue",
     })
     state.update(
         settings=settings, project_root=project, deadline=end,
         source_sha256=background._source_fingerprint(), notification_policy_version=1,
         settings_revision=0, codex_wakeup={"enabled": True, "thread_id": "thread.fixture",
-            "cli_path": env["CODEX_APP_RUNTIME_CLI_PATH"], "wake_on": []},
+            "cli_path": env["CODEX_APP_RUNTIME_CLI_PATH"], "wake_on": wake_on},
     )
     directory = background._monitor_directory(status, state["monitor_id"])
     directory.mkdir(parents=True)
@@ -383,6 +385,7 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
         result["observed_at"] = datetime.fromtimestamp(when, UTC).isoformat()
         return result
 
+    monkeypatch.setattr("project_monitor_delivery._queue", lambda *_: {"status": "failed"})
     # Advance the injected poll clock, retaining real snapshots, state and events.
     for index, step in enumerate(("initial", "offline", "initial", "expired")):
         phase.write_text(step)
@@ -396,7 +399,13 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
         elif step == "offline":
             assert state["consecutive_observation_failures"] == 1
             assert state["last_valid_sampled_at"] == last_valid and not state.get("terminal_jobs")
-    assert state["status"] == "expired" and not state["task_complete"] and state["poll_count"] == 3
+    if notice_failed:
+        for _ in range(2):
+            state = background.monitor_tick(directory, state, snapshot, now=end + 1)
+            background._save_worker_state(directory, state)
+        assert state["failed_attempt_count"] == 3
+    status_before = "delivery_failed" if notice_failed else "expired"
+    assert state["status"] == status_before and not state["task_complete"] and state["poll_count"] == 3
     assert "expired observe" not in trace.read_text()
     events = background._load_events(directory)
     assert sum(event["details"].get("reason") == "deadline_reached" for event in events) == 1, events
@@ -410,7 +419,7 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
             validate(args, schema)
             return call_mcp_tool(server, tool, args, seq)
 
-        assert call_mcp_tool(server, tool, status, 4)["monitor"]["status"] == "expired"
+        assert call_mcp_tool(server, tool, status, 4)["monitor"]["status"] == status_before
         assert recover(5)["status"] == "not_recoverable"
         assert recover(6, max_seconds=day, job_ids=["999"])["status"] != "recovered"
         assert background._read_state(directory)["deadline"] == end
@@ -424,6 +433,7 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
             assert resumed["monitor_id"] == state["monitor_id"] and not resumed["remote_job_changed"]
             _wait_for(lambda: background._read_state(directory)["status"] == "completed")
             current = call_mcp_tool(server, tool, status, 8)["monitor"]
+            assert current["failed_attempt_count"] == (3 if notice_failed else 0)
             assert current["terminal_jobs"] == {"123": "COMPLETED"} and current["recovery_count"] == 1
             assert before + day <= current["deadline"] <= time.time() + day
             assert current["poll_count"] == 4 and current["wake_count"] == 0
