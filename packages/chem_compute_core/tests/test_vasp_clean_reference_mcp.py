@@ -197,6 +197,7 @@ def test_clean_reference_closure(tmp_path, count):
         if count == 1:
             _check_selected_thermal_source(tmp_path, args, call)
         thermal = corrected["free_energy"]
+        assert thermal["clean_reference"] == "relaxed"
         reference = next(point for point in plan["points"] if point["value"] == 400 and point["role"] == "reference")
         vib_poscar = tmp_path / reference["key"] / "vib" / "POSCAR"
         original_geometry = vib_poscar.read_text()
@@ -231,6 +232,34 @@ def test_clean_reference_closure(tmp_path, count):
             assert "free_energy" not in failed
         else:
             assert thermal["selected_ev_per_angstrom2"] == pytest.approx(.04 - (f + .02) / 40)
+            assert thermal["face_resolution"] == "mean_only"
+            assert thermal["phase_fields"] == {
+                "temperature_k": 300, "exposed_area_angstrom2": 40,
+                "reference_surface_free_energy_ev": pytest.approx(1.6 - f - .02),
+            }
+            params["clean_reference"] = "frozen"
+            frozen = call("acceptance")["free_energy"]
+            params["clean_reference"] = "relaxed"
+            assert frozen["clean_reference"] == "frozen"
+            common = dict(method_ref="fixture:method", surface_ref="fixture:Cu-both-faces",
+                          solvent_ref="vacuum", reference_ref=thermal["reference_ref"])
+            phases = [
+                dict(**common, **item["phase_fields"], id=item["clean_reference"],
+                     source_ref="fixture:" + item["clean_reference"], energy_model="fixed_charge_che",
+                     electrons_consumed=0, protons_consumed=0)
+                for item in (frozen, thermal)
+            ]
+            review = call_mcp_tool(process, "vasp_task_family_check", dict(
+                workdir=str(tmp_path), task_family="slab", surface_phase_diagram=dict(
+                    baseline=dict(**common, temperature_k=300, potential_scale="SHE", potential_v=0, ph=7),
+                    phases=phases, conditions=[dict(potential_v=0, ph=7)], potential_scale="SHE",
+                    potential_bounds_v=[-1, 1], ph_bounds=[0, 14], tie_tolerance_ev_per_angstrom2=1e-9,
+                ),
+            ))
+            [point] = review["conditions"]
+            energies = point["surface_free_energies_ev_per_angstrom2"]
+            assert energies["relaxed"] == thermal["selected_ev_per_angstrom2"]
+            assert energies["frozen"] - energies["relaxed"] == pytest.approx(.4 / 40)
         del args["free_energy"]
         args["axis_checks"] = {"vacuum": {"values": [12, 15, 18], "tolerance": .0001}}
         missing = call("acceptance")

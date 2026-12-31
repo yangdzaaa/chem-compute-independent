@@ -1217,6 +1217,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         relaxed = component["relaxed_value"] + (corrections["scan"] - corrections["relaxed_clean"]) / n + common
         output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
                       closure_error_ev=(relaxed - frozen) * n - cost)
+    output["clean_reference"] = report["clean_reference"]
     output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
     output["solution_shift_ev_per_molecule"] = -solution_shift
     if "gas_reference" in spec:
@@ -1299,6 +1300,13 @@ def _surface_thermal_result(states, corrections, report, component, spec):
                 terms["relaxed_clean"] - bulk - reservoir_shift) / area
             row["deformation_free_energy_ev"] = component["deformation_ev"] + terms["scan"] - terms["relaxed_clean"]
         row["selected_ev_per_angstrom2"] = row[selected + "_ev_per_angstrom2"]
+        # A CHE phase uses a whole-slab excess energy, not the normalized
+        # mean or an inferred single-face value. The user supplies the
+        # voltage/pH baseline, source and stoichiometry after review.
+        row["phase_fields"] = {
+            "temperature_k": t, "exposed_area_angstrom2": area,
+            "reference_surface_free_energy_ev": row["selected_ev_per_angstrom2"] * area,
+        }
         if reservoirs:
             thermal_shift = row["selected_ev_per_angstrom2"] - component[selected + "_value"] + reservoir_shift / area
             row["reservoir_range_ev_per_angstrom2"] = [value + thermal_shift for value in component["reservoir_range"]]
@@ -1308,7 +1316,8 @@ def _surface_thermal_result(states, corrections, report, component, spec):
     primary = reservoirs["chemical_potentials_ev"] if reservoirs else None
     result = {**evaluate(temperature, corrections, primary), "states": states, "reference_ref": spec["reference_ref"],
               "reference_adjustment_ev_per_bulk_cell": adjustment, "exposed_area_angstrom2": area,
-              "surface_faces": report["surface_faces"], "scope": "fixed_geometry_harmonic_surface_mean",
+              "surface_faces": report["surface_faces"], "clean_reference": selected,
+              "scope": "fixed_geometry_harmonic_surface_mean",
               "face_resolution": "mean_only" if report["surface_faces"] == "asymmetric_average" else "equivalent_face"}
     if reservoirs:
         result["reservoirs"] = reservoirs
