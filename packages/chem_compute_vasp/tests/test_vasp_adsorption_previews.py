@@ -71,6 +71,7 @@ def test_native_surface_batch_to_independent_previews(tmp_path):
             assert preview["structure_identity"]["source_sha256"] == row["structure_sha256"]
             assert not target.exists()
         assert [path.read_bytes() for path in paths] == original
+        _check_ionic_limits(run, project, args, rows[1], paths[1])
         pending = run(recommend, **dict(args, candidate_batch={}))
         assert pending["summary"]["review"] == 3
         assert all("application_plan" not in row for row in pending["results"])
@@ -129,3 +130,41 @@ def test_native_surface_batch_to_independent_previews(tmp_path):
         assert run(recommend, **moved_args, structure_path="POSCAR")["status"] == "BLOCK"
         (folder / manifest.name).write_text(json.dumps({"candidates": []}))
         assert run(recommend, **moved_args)["status"] == "BLOCK"
+
+
+def _check_ionic_limits(run, project, args, default_row, bridge):
+    from pymatgen.io.vasp.inputs import Incar
+
+    tool = "vasp_recommend_task_settings"
+    alternate = run(tool, **args, method_profile="relax")["results"][1]
+    single_args = {k: v for k, v in args.items() if k != "candidate_batch"}
+    single_args["structure_path"] = str(bridge)
+    default = run(tool, **single_args)
+    selected = run(tool, **single_args, method_profile="relax")
+    for index, (regular, relax) in enumerate(((default_row, alternate), (default, selected))):
+        template = int(regular["recommendation"]["incar"]["NSW"]["recommended"])
+        reviewed = int(relax["recommendation"]["incar"]["NSW"]["recommended"])
+        assert template != reviewed
+        for name, row, expected in (
+            ("default", regular, template), ("relax", relax, reviewed), ("custom", relax, 37),
+        ):
+            folder = project / f"limit-{index}-{name}"
+            params = dict(
+                row["application_plan"]["preview_parameters"], project_root=str(project),
+                workdir=str(folder),
+            )
+            if name == "default":
+                assert "NSW" not in params["incar_overrides"]
+            if name == "custom":
+                params["incar_overrides"] = dict(params["incar_overrides"], NSW=expected)
+            preview = run("vasp_input_bundle_compile", **params)
+            assert preview["status"] == "preview", preview.get("blockers")
+            reasons = {
+                key: f"合成表面弛豫复核 {name} 的 {key} 初始参数。"
+                for key in preview["missing_incar_parameter_reasons"]
+            }
+            params.update(write=True, parameter_reasons=reasons)
+            receipt = run("vasp_input_bundle_compile", **params)
+            assert receipt["status"] == "partial", receipt.get("blockers")
+            assert Incar.from_file(folder / "INCAR")["NSW"] == expected
+            assert (folder / "POSCAR").read_bytes() == bridge.read_bytes()

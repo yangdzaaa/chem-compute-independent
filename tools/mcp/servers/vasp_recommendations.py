@@ -788,6 +788,12 @@ def _sampling_preview(recommendation: JsonDict, family: str, digest: str | None)
             if key in {"LDIPOL", "IDIPOL"}
         },
     }
+    # The compiler starts from task_family, not the reviewed method profile.
+    # Carry only a different ionic limit; a later explicit override still wins.
+    if family in {"slab", "adsorption"}:
+        nsw = recommendation["incar"].get("NSW", {}).get("recommended")
+        if nsw is not None and nsw != INCAR_PROFILE_DEFAULTS[family].get("NSW"):
+            preview["incar_overrides"]["NSW"] = nsw
     if order and order.get("method") == "relaxed_sites.v1":
         candidate = order["candidates"][0]
         preview["incar_overrides"].update(candidate["incar_overrides"])
