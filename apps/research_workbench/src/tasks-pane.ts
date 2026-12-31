@@ -126,6 +126,7 @@ export class TasksPane {
   private readonly list = document.createElement("nav");
   private collection = "";
   private readonly collectionFilters = new Map<string, HTMLButtonElement>();
+  private historyView?: { key: string; node: HTMLDetailsElement };
   private outputView?: { key: string; node: HTMLElement };
   private readonly filter = document.createElement("input");
   private readonly comparison = document.createElement("details");
@@ -775,7 +776,7 @@ export class TasksPane {
     this.bindArguments(task);
     if (this.playback && (!task || this.playback.key !== this.replayKey(task)))
       this.playback = undefined;
-    if (!task) { this.outputView = undefined; const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
+    if (!task) { this.historyView = undefined; this.outputView = undefined; const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
     const heading = document.createElement("h2"); heading.textContent = task.title || this.id(task);
     const stages = document.createElement("div"); stages.className = "wb-task-stages";
     this.addFields(stages, [
@@ -911,9 +912,6 @@ export class TasksPane {
     ]);
     const artifactText = document.createElement("pre"); artifactText.textContent = JSON.stringify(task.artifacts || task.outputs || [], null, 2);
     logs.append(logsTitle, logText, logDetails, artifactText);
-    const history = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "任务历史与输入 / 输出来源";
-    const historyText = document.createElement("pre"); history.append(summary, historyText);
-    history.ontoggle = () => { if (history.open) void this.api.get<unknown>("tasks", `${this.id(task)}/history`).then(value => { historyText.textContent = JSON.stringify(value, null, 2); }).catch(error => { historyText.textContent = errorText(error); }); };
     const blockers = document.createElement("pre"); blockers.textContent = [...(task.blockers || []), ...(task.configuration_blockers || [])].join("\n"); blockers.hidden = !blockers.textContent;
     const headline = document.createElement("p"); headline.className = "wb-task-headline";
     const jobId = observation.job_id || task.job_id;
@@ -964,8 +962,67 @@ export class TasksPane {
       this.detail.append(selected);
     }
     this.addOutputs(task);
-    this.detail.append(scheduler, stageDetails, provenance, logs, history);
+    this.detail.append(scheduler, stageDetails, provenance, logs, this.taskHistory(task));
     this.renderOperation();
+  }
+
+  private taskHistory(task: Task): HTMLDetailsElement {
+    const project = this.api.project, id = this.id(task);
+    const key = JSON.stringify([project?.id, project?.root, this.runKey(task), task.task_record_ref, task.event_id]);
+    if (task.event_id && !task.stale && this.historyView?.key === key) return this.historyView.node;
+    const node = document.createElement("details"), title = document.createElement("summary");
+    title.textContent = "任务历史与输入 / 输出来源";
+    const text = document.createElement("pre");
+    node.append(title, text);
+    if (task.stale) {
+      this.historyView = undefined;
+      text.textContent = "当前任务未核实，请刷新后查看历史。";
+      return node;
+    }
+    this.historyView = { key, node };
+    let pending = false, loaded = false;
+    node.ontoggle = async () => {
+      if (!node.open || pending || loaded || this.historyView?.node !== node) return;
+      pending = true;
+      text.textContent = "正在读取任务历史…";
+      try {
+        const result = await this.api.get<Task>("tasks", id + "/history");
+        if (this.closed || this.historyView?.node !== node) return;
+        const events: Task[] = result.events;
+        if (result.task_id !== id || (task.task_record_ref && result.task_record_ref !== task.task_record_ref) ||
+            !Array.isArray(events) || events.some(event => !event || (event.task_id && event.task_id !== id)))
+          throw new Error("任务历史与当前记录不一致，请刷新后核对。");
+        const latest = events[events.length - 1]?.event_id;
+        const lines = events.slice(-6).reverse().map(event => {
+          const when = Number(event.recorded_at_ns || event.event_recorded_at_ns) / 1e6;
+          const time = new Date(when);
+          // A delta only names the jobs that changed. Never fill gaps from the current task.
+          const jobs = event.job_ids ?? (Array.isArray(event.changes) && event.changes.find((item: Task) =>
+            item?.path?.length === 1 && item.path[0] === "job_ids")?.value);
+          const action = actions.find(([name]) => name === event.action)?.[1] || event.action;
+          return [
+            task.event_id && latest === task.event_id && event.event_id === latest ? "当前记录" : "历史",
+            Number.isFinite(time.valueOf()) ? formatLocalTime(time.toISOString()) : "",
+            action, formatStatus(event.status),
+            Array.isArray(jobs) && jobs.length ? "作业 " + jobs.slice(0, 4).join("、") +
+              (jobs.length > 4 ? " 等 " + jobs.length + " 项" : "") : ""
+          ].filter(Boolean).join(" · ");
+        });
+        const notice = task.event_id && latest && task.event_id !== latest ? "历史与列表版本不同，请刷新核对。\n" : "";
+        text.textContent = notice + (lines.length ? "最近 " + lines.length + " 条变更 · 只读\n" + lines.join("\n") : "暂无历史记录。");
+        const raw = document.createElement("details"), summary = document.createElement("summary");
+        summary.textContent = "原始变更记录 · " + events.length + " / " + (result.total ?? events.length);
+        raw.append(summary);
+        raw.ontoggle = () => {
+          if (!raw.open || raw.childElementCount !== 1) return;
+          const pre = document.createElement("pre"); pre.textContent = JSON.stringify(result, null, 2); raw.append(pre);
+        };
+        node.append(raw);
+        loaded = true;
+      } catch (error) { text.textContent = errorText(error); }
+      finally { pending = false; }
+    };
+    return node;
   }
 
   private linked(parent: Task, child: Task): boolean {

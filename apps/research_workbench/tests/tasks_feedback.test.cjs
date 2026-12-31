@@ -1714,3 +1714,51 @@ test("accounting separates terminal timeout, successful allocation and contradic
   assert.match(pane.list.textContent,/超时/);
   assert.doesNotMatch(pane.list.textContent,/其他状态/);
 });
+
+test("same snapshot refresh retains lazy task history; only explicit job changes describe earlier events", async () => {
+  let task = {task_id:"one",event_id:"r2",calculation_id:"c",job_ids:["702"],task_record_ref:"ref-one"};
+  const events = [
+    {task_id:"one",event_id:"r1",action:"status",status:"failed",changes:[{path:["job_ids"],value:["701"]}]},
+    {task_id:"one",event_id:"r1b",action:"collect",status:"failed",changes:[]},
+    {task_id:"one",event_id:"r2",action:"status",status:"running",changes:[{path:["job_ids"],value:["702"]}]},
+  ];
+  let reads = 0, resolve;
+  const api = {get:async(_,path)=>{
+    if (!path) return {tasks:[{...task},{task_id:"two", event_id:"b"}]};
+    reads++;
+    return new Promise(done=>{ resolve=done; });
+  }};
+  const pane = new TasksPane(new Element("section"), api, ()=>{}, ()=>false, ()=>{});
+  await pane.selectTask("one");
+  const history = ()=>all(pane.detail).find(e=>e.tagName==="details" && e.textContent.startsWith("任务历史"));
+  const open = ()=>{const el=history();el.open=true;return el.ontoggle();};
+  assert.equal(reads,0);
+  const pending = open();
+  await pane.refresh();
+  assert.ok(history().open);
+  resolve({task_id:"one",task_record_ref:"ref-one",events,total:3}); await pending;
+  const description = ()=>all(history()).find(e=>e.tagName==="pre").textContent;
+  assert.match(description(), /当前.*运行中.*702/);
+  assert.match(description(), /历史.*失败.*701/);
+  assert.doesNotMatch(description().split("\n").find(line=>line.includes("回收")), /70[12]/);
+  await pane.refresh(); await open();
+  assert.equal(reads,1);
+  assert.match(history().textContent,/原始.*记录/);
+  const raw = all(history()).find(e=>e.tagName==="details" && e.textContent.startsWith("原始变更记录"));
+  assert.doesNotMatch(raw.textContent,/r1b/); raw.open=true; raw.ontoggle();
+  assert.match(raw.textContent,/r1b/);
+  task.event_id="r3"; await pane.refresh();
+  assert.doesNotMatch(history().textContent,/701/);
+  const mismatch=open();
+  resolve({task_id:"one",task_record_ref:"different",events}); await mismatch;
+  assert.match(history().textContent,/不一致/); assert.doesNotMatch(history().textContent,/701/);
+  task.stale=true;await pane.refresh();assert.match(history().textContent,/未核实/);
+  task.stale=false;await pane.refresh();
+  const outdated=open();resolve({task_id:"one",task_record_ref:"ref-one",events});await outdated;
+  assert.match(description(),/版本不同/);assert.doesNotMatch(description(),/当前记录/);
+  task.event_id="r4";await pane.refresh();
+  const late=open();
+  await pane.selectTask("two");
+  resolve({task_id:"one",task_record_ref:"ref-one",events}); await late;
+  assert.doesNotMatch(history().textContent,/701|702/);
+});
