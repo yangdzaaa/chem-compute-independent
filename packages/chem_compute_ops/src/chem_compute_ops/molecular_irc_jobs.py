@@ -146,7 +146,7 @@ def _read_output(
         **options,
     )
     source["segment"] = record["segment"]
-    if role in ("optimization", "frequency"):
+    if role in ("optimization", "frequency") or "candidate_id" in spec or "expected_segment_sha256" in spec:
         _verify_thermal_source(spec, {**record, "sha256": digest}, role)
         source.update({k: spec[k] for k in ("candidate_id", "expected_segment_sha256") if k in spec})
     if "expected_trajectory_sha256" in spec and (
@@ -606,7 +606,8 @@ def _mode_jobs(
         job: dict[str, Any] = dict(
             task_id=task_id, task_family="opt_freq", sign=seed["sign"], candidate_id=seed["candidate_id"],
             atom_map=mapping, review_source=dict(engine=engine, level="SCF" if engine == "gaussian" else "FINAL",
-                                                 candidate_id=seed["candidate_id"]),
+                                                 candidate_id=seed["candidate_id"], atom_map=mapping,
+                                                 include_evidence=True),
         )
         if _existing_attempt(service, engine, task_id, text, job):
             waiting.append(job)

@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v45"
+VERSION = "gaussian.scientific-reader.v46"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -306,7 +306,7 @@ def read_scientific(
         segment, previous, scope = selected_segment(text, segment_index, include_previous=bool(irc_role))
         selected = int(scope["segment_index"])
         source = {**scope}
-        if irc_role in ("stationary", "frequency", "optimization", "single_point"):
+        if irc_role:
             source["segment_sha256"] = hashlib.sha256(segment.encode()).hexdigest()
         parser = Gaussian
     if parser is Gaussian and contains_orca_output(segment):

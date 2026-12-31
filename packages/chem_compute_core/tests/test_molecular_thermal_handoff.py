@@ -752,6 +752,62 @@ def _check_mode_seeds(root, call, parent, scene, name):
     wrong["parameters"]["prepare"]["mode_review"]["frequency_cm1"] = -101
     assert call(**wrong)["status"] == "blocked"
     assert not list(root.glob(wrong["output_stem"] + "*"))
+    _review_mode_minima(root, call, parent, result["jobs"], name)
+
+
+def _review_mode_minima(root, call, parent, jobs, name):
+    """The owner assigned each collected minimum; seed signs do not decide the pathway."""
+    endpoint_request = deepcopy(parent)
+    options = endpoint_request["parameters"]["prepare"]
+    options["write_stationary_xyz"] = False
+    sources = []
+    gaussian = parent["engine"] == "gaussian"
+    roles = ("reactant", "product")  # deliberately not assigned by displacement sign
+    for role, job in zip(roles, jobs, strict=True):
+        sample = (root / (role + ".out")).read_text()
+        output = root / (name + "-" + role + ".out")
+        route, body = sample.split("\n", 1)
+        if not gaussian:
+            body = body.replace("VIBRATIONAL FREQUENCIES", "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+                                "*** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY -112.5\n"
+                                "OPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES")
+            body = body.replace("FINAL SINGLE POINT ENERGY -112.5\nTemperature", "Temperature")
+        title = job["candidate_id"] if gaussian else "# " + job["candidate_id"]
+        text = route + " Opt Freq\n" + title + "\n" + body
+        if role == "product":
+            # Same file and candidate title, different Opt Freq segment.
+            separator = "--Link1--\n" if gaussian else "INPUT FILE\n"
+            text = text.replace("-112.47", "-112.49") + separator + text
+        output.write_text(text)
+        sources.append(dict(job["review_source"], path=output.name, segment_index=int(role == "product")))
+    review = call(operation="output_summaries", parameters=dict(sources=sources, include_thermal_sources=True))
+    assert review["source_counts"]["available"] == 2, [r.get("reason") for r in review["rows"]]
+    options["minima"] = minima = {role: row["thermal_source"] for role, row in zip(roles, review["rows"], strict=True)}
+    for ref, job in zip(minima.values(), jobs, strict=True):
+        assert ref["atom_map"] == job["atom_map"]
+    invalid = dict(sources[0], atom_map=[0, 0, 2])
+    malformed = call(operation="output_summaries", parameters=dict(sources=[invalid], include_thermal_sources=True))
+    assert malformed["rows"][0]["reason"] == "thermal_atom_map_not_bijective"
+    prepared = call(**endpoint_request)
+    assert prepared["status"] == "endpoints_matched", [d.get("reason") for d in prepared["directions"].values()]
+    ref = minima["product"]
+    transfer = prepared["reaction_request"]
+    report = call(**transfer)
+    assert report["status"] == "complete", report["conformers"]
+    assert report["conformers"][1].get("candidate_id") == ref["candidate_id"]
+    assert report["conformers"][1]["atom_map"] == jobs[1]["atom_map"]
+    ref["candidate_id"] = minima["reactant"]["candidate_id"]
+    rejected = call(**endpoint_request)
+    assert "reaction_request" not in rejected
+    assert rejected["directions"]["forward"]["reason"] == "product_candidate_title_missing_or_mismatched"
+    ref["candidate_id"] = jobs[1]["candidate_id"]
+    assert report["conformers"][1]["printed_g_hartree"] == pytest.approx(-112.47)
+    ref["segment_index"] = 0
+    assert call(**endpoint_request)["directions"]["forward"]["reason"] == "product_segment_revision_mismatch"
+    # Legacy source selection without optional pins must still resolve the requested segment.
+    minima["product"] = {key: ref[key] for key in ("path", "segment_index", "atom_map")}
+    old = call(**endpoint_request)
+    assert call(**old["reaction_request"])["conformers"][1]["printed_g_hartree"] == pytest.approx(-112.49)
 
 
 def _direct_mode_review(root, call, engine):

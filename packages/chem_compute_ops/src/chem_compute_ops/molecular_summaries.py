@@ -113,6 +113,15 @@ def summaries(service, request):
                 )
                 if result.get("echoed_candidate_id"):
                     ref["candidate_id"] = result["echoed_candidate_id"]
+                if "atom_map" in spec:
+                    # The review supplies the order, the output supplies the count.
+                    # Element and endpoint identity still require the full IRC check.
+                    order = spec["atom_map"]
+                    count = result.get("evidence", {}).get("geometry", {}).get("atom_count")
+                    if (not isinstance(order, list) or not order or len(order) != count
+                            or any(type(index) is not int for index in order) or sorted(order) != list(range(count))):
+                        raise ValueError("thermal_atom_map_not_bijective")
+                    ref["atom_map"] = order
                 row["thermal_source"] = ref
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
@@ -125,7 +134,7 @@ def summaries(service, request):
     for key, spec in unique.items():
         parsing_spec = (
             {k: v for k, v in spec.items() if k not in (
-                "candidate_id", "expected_sha256", "expected_segment_sha256",
+                "candidate_id", "expected_sha256", "expected_segment_sha256", "atom_map",
             )}
             if isinstance(spec, dict)
             else spec
