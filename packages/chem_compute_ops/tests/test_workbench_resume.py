@@ -367,3 +367,46 @@ def test_monitor_rejects_unverified_pending_or_stale_project_rows(bench):
                      {"scheduler": {"allocation_epoch": "new"}},
                      {"last_observation": {"scheduler": {"jobs": {"lookup_by_job": {"41": {"JobId": 42}}}}}}):
         assert not with_scientific_progress(bench.project, bench.store, dict(bench.task, **mismatch), {})
+
+
+def test_verified_requeue_restarts_sampling_same_job_without_reusing_terminal_receipt(bench):
+    from chem_compute_ops.workbench_service import monitor_run
+
+    bench.task.update(calculation_id="same", scheduler_terminal_confirmed=False)
+    first = bench.start()
+    original = monitor_run(bench.task)
+    bench.save(bench.key, {"run": original, "status": "terminal_observed", "error": "previous-attempt"})
+    terminal = bench.store.read(bench.key)
+    bench.task["scheduler_identity"] = {"job_id": "41", "submit_time": "2025-04-03T15:00:00"}
+    observe_projects(first)
+    assert not bench.calls  # Late metadata is not a requeue.
+    identity = bench.task["scheduler_identity"]
+    identity["requeue_verified"] = True
+    for mismatch in ({"submit_time": "Unknown"}, {"job_id": "42"}, {"target": "elsewhere"}):
+        assert monitor_run({**bench.task, "scheduler_identity": {**identity, **mismatch}}) == original
+    first.close()
+    restarted = bench.start()
+    bench.project.application.task = lambda task_id: bench.task
+    observe_projects(restarted)
+    current = bench.store.read(bench.key).payload
+    assert bench.calls == ["status"]
+    assert current["status"] == "observing" and current["run"] != original and not current.get("error")
+    assert bench.store.read_revision(bench.key, terminal.revision).payload == terminal.payload
+    observe_projects(restarted)
+    assert bench.calls == ["status"]  # Do not resample at every tick.
+    bench.task["scheduler_identity"]["submit_time"] = "2025-04-04T15:00:00"
+    observe_projects(restarted)
+    assert bench.calls == ["status", "status"]
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_verified_requeue_cannot_reset_stop_or_extend_requested_deadline(bench, stopped):
+    from chem_compute_ops.workbench_service import monitor_run
+
+    expired = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    bench.save(bench.key, {"run": monitor_run(bench.task), "status": "stopped" if stopped else "terminal_observed",
+                           "deadline": None if stopped else expired})
+    bench.task["scheduler_identity"] = {"job_id": "41", "requeue_verified": True, "submit_time": "2025-04-03T15:00:00"}
+    observe_projects(bench.start())
+    assert not bench.calls
+    assert bench.store.read(bench.key).payload["status"] == ("stopped" if stopped else "paused_deadline")

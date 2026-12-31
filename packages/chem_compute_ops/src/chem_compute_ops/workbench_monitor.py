@@ -353,6 +353,21 @@ def _legacy_worker_is_live(project: WorkbenchProject, monitor_id: str,
         return False
 
 
+def _sampling_state(payload: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    previous = payload.get("run")
+    if previous == run:
+        return payload
+    if not isinstance(previous, dict) or "requeue_submit_time" not in run:
+        return {}
+    if previous.get("job_ids") != run["job_ids"] or previous.get("target") != run["target"]:
+        return {}
+    # Only scheduling evidence expires. A verified requeue cannot override
+    # an explicit stop or start a fresh monitoring budget.
+    if _stopped(payload):
+        return payload
+    return {key: payload[key] for key in ("started_at", "deadline") if key in payload}
+
+
 def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: str, run: dict[str, Any]) -> None:
     # An active worker is left alone. Dead/missing workers are observed by the
     # ordinary service sampler, without restarting or stopping the old worker.
@@ -368,7 +383,7 @@ def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: 
             schema_ref="chem_compute.workbench.monitor.v1",
             expected_revision=current.revision if current else 0,
             payload={
-                **(current.payload if current and current.payload.get("run") == run else {}),
+                **(_sampling_state(current.payload, run) if current else {}),
                 "status": "external_worker_active",
                 "stale": True,
                 "legacy_monitor_id": monitor_id,
@@ -390,7 +405,7 @@ def _observe(service: WorkbenchService, project: WorkbenchProject, task_id: str,
     key = DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":" + task_id)
     with project_file_lock(lock_path):
         current = store.read(key)
-        previous = current.payload if current and current.payload.get("run") == run else {}
+        previous = _sampling_state(current.payload, run) if current else {}
         if _stopped(previous) or previous.get("status") == "terminal_observed":
             return
         now = datetime.now(UTC)

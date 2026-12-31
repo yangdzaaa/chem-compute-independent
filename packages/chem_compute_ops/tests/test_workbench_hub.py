@@ -562,3 +562,29 @@ def test_unverified_member_cannot_become_a_failure_or_confirm_termination():
     for row in ({"JobState": "RUNNING"}, {"JobId": "510_3", "JobState": "COMPLETED"}):
         rows["510_1"] = row
         assert scheduler_member_fields(jobs, sample)["members"][0]["state"] == "UNKNOWN"
+
+
+def test_hub_and_task_detail_exclude_the_previous_requeue_attempt(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "requeued"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    store = service.operations[project.id].store
+    stamp = "2025-04-03T15:00:00"
+    identity = {"job_id": "51", "target": "offline", "submit_time": stamp, "requeue_verified": True}
+    _seed_record(project, target="offline", cpu=1, extra={"job_ids": ["51"], "scheduler_identity": identity})
+    monkeypatch.setattr(service, "start", lambda: None)
+    run = {"job_ids": ["51"], "target": "offline"}
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        for revision, attempt in enumerate([None, run, {**run, "requeue_submit_time": stamp}]):
+            payload = {"task_id": "same-task", "status": "observing" if revision == 2 else "terminal_observed"}
+            if attempt:
+                payload["run"] = attempt
+            store.compare_and_set(DurableStateWriteRequest(
+                key=DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":same-task"),
+                schema_ref="chem_compute.workbench.monitor.v1", expected_revision=revision,
+                payload=payload, recorded_at=datetime.now(UTC),
+            ))
+            for url in ("/api/tasks", f"/api/projects/{project.id}/tasks/"):
+                task = client.get(url).json()["tasks"][0]
+                assert task.get("monitor") == (payload if revision == 2 else None)

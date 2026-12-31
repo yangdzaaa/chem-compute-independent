@@ -25,6 +25,7 @@ from .workbench_service import (
     WorkbenchProject,
     WorkbenchService,
     list_project_tasks,
+    monitor_matches,
     monitor_run,
     observation_is_stale,
     sse_encode,
@@ -448,7 +449,7 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
                 scheduler["stale"] = scheduler.get("query_status") == "failed" or observation_is_stale(
                     observed_at, service.monitor_seconds
                 )
-            if record and ("run" not in record.payload or record.payload["run"] == monitor_run(task)):
+            if record and monitor_matches(record.payload, monitor_run(task)):
                 task["monitor"] = record.payload
                 scheduler.update(
                     {

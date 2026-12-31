@@ -60,7 +60,24 @@ def monitor_run(task: dict[str, Any]) -> dict[str, Any]:
     if (task.get("backend") or context.get("backend")) == "local":
         return {"local_run_id": task.get("local_run_id")}
     jobs = task.get("job_ids") or ([task["job_id"]] if task.get("job_id") else [])
-    return {"job_ids": sorted(map(str, jobs)), "target": task.get("target") or context.get("target")}
+    ids = sorted(map(str, jobs))
+    run = {"job_ids": ids, "target": task.get("target") or context.get("target")}
+    identity = task.get("scheduler_identity") or {}
+    stamp = identity.get("submit_time")
+    if (identity.get("requeue_verified") is True
+            and str(identity.get("job_id")) in ids
+            and identity.get("target", run["target"]) == run["target"]):
+        # Reconciliation has already verified the new allocation. A raw
+        # scheduler timestamp or late identity enrichment is not a requeue.
+        from .project_task_actions import valid_submit_time
+
+        if valid_submit_time(stamp):
+            run["requeue_submit_time"] = stamp
+    return run
+
+
+def monitor_matches(payload: dict[str, Any], run: dict[str, Any]) -> bool:
+    return payload.get("run") == run or ("run" not in payload and "requeue_submit_time" not in run)
 
 
 def list_project_tasks(service: WorkbenchService, project: WorkbenchProject, *,
@@ -632,6 +649,7 @@ class WorkbenchService:
                 errors.append({"project_id": project_id, "project_root": item["root"], "error": item.get("error")})
                 continue
             project_rows: list[dict[str, Any]] = []
+            requeues: dict[str, dict[str, Any]] = {}
             try:
                 project = self.project(project_id)
                 operations = self.operations[project_id]
@@ -649,6 +667,8 @@ class WorkbenchService:
                     row = _task_overview_row(entry.payload, entry.recorded_at.isoformat(), self.monitor_seconds)
                     if row is not None:
                         row = with_scientific_progress(project, operations.store, raw, row)
+                        if (raw.get("scheduler_identity") or {}).get("requeue_verified") is True:
+                            requeues[row["task_id"]] = monitor_run(raw)
                         project_rows.append({**row, "project_id": project_id, "project_name": item["name"],
                                              "project_root": str(project.root)})
             except Exception as exc:
@@ -659,8 +679,9 @@ class WorkbenchService:
             try:
                 monitors = operations.monitor_records([row["task_id"] for row in project_rows])
                 for row in project_rows:
-                    if (monitor := monitors.get(row["task_id"])) is not None and (
-                        "run" not in monitor.payload or monitor.payload["run"] == monitor_run(row)
+                    monitor = monitors.get(row["task_id"])
+                    if monitor is not None and monitor_matches(
+                        monitor.payload, requeues.get(row["task_id"]) or monitor_run(row)
                     ):
                         row["monitor"] = dict(monitor.payload)
             except Exception as exc:
