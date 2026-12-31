@@ -240,11 +240,19 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 ### 复用已核对的优化、频率和单点输出
 
-以下 OH 双重态用独立的优化、频率和 MP2 单点作自参照，只核对交接与记账。示例方法与容差不构成推荐。先执行 `output_summaries`，将三个 `rows[].thermal_source` 分别合并进第二例构象的 `optimization`、构象本身和 `single_point`，保留各处的容差与简并度。若从 `conformer_inputs` 开始，可在首例每个来源填写实际回显的 `candidate_id`。只在单文件结果可用时给出交接对象，分片清单或失败行不能作为完整日志传递。
+以下 OH 双重态用独立的优化、频率和 MP2 单点作自参照，只核对交接与记账。示例方法与容差不构成推荐。先执行 `output_summaries`，将三个 `rows[].thermal_source` 分别合并进下方 `thermal_correction` 构象的 `optimization`、构象本身和 `single_point`，保留各处的容差与简并度。若从 `conformer_inputs` 开始，可在首例每个来源填写实际回显的 `candidate_id`。只在单文件结果可用时给出交接对象，分片清单或失败行不能作为完整日志传递。
 
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"gaussian","path":"oh-opt.log","level":"SCF"},{"engine":"gaussian","path":"oh-freq.log","level":"SCF"},{"engine":"gaussian","path":"oh-sp.log","level":"MP2"}]}}}
 ```
+
+只完成优化时，先在上例只保留第一项来源，用返回的 `thermal_source` 整体替换下面的 `optimization_source`（零摘要只是占位符）。一次生成独立频率和高层级单点输入；不做单点时删掉 `single_point_model`。不提交作业。必须检查候选图、原子顺序、计算模型和资源；电荷及多重度取自输出。两份输入使用同一优化坐标的新候选标识，不要求与优化前相同。在干净目录运行，确认目标软件支持方法与基组；不复制波函数、检查点或力常数。
+
+```json mcp=visualization_molecular_analysis case=optimized_inputs
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"gaussian","output_stem":"oh-next","parameters":{"optimization_source":{"path":"oh-opt.log","segment_index":0,"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000","expected_segment_sha256":"0000000000000000000000000000000000000000000000000000000000000000"},"smiles":"[OH]","spin_tolerance":0.05,"electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas"},"nprocshared":1,"memory":"512MB"}}}
+```
+
+读回 `candidates[0].artifacts.frequency` 和可选的 `single_point`，核对相对路径、摘要与输入文件。复杂约束、自定义同位素、无法确认的附加选项或无显式资源时不要删掉参数强行生成。两个新任务完成后，再分别汇总真实输出，并用各自的候选标识与摘要进入能量表。
 
 ```json mcp=visualization_molecular_analysis case=thermal_correction
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.log","optimization":{"path":"oh-opt.log","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.log"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}

@@ -40,9 +40,14 @@ class ProjectAnalysisService:
     def conformer_inputs(self,request,writers):
         from chem_compute_core.molecular_candidates import candidates
 
-        raw,digest=self._source(request["source_path"])
         params=request["parameters"]
         engine=request["engine"]
+        if "optimization_source" in params:
+            from chem_compute_core.molecular_followup import followup_inputs
+
+            version, reader = self.readers[engine]
+            return followup_inputs(request, self._source, version, reader, self._binary)
+        raw,digest=self._source(request["source_path"])
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         rows=list(candidates(raw,params))
         rejected = 0

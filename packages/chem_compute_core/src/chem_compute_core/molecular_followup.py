@@ -1,0 +1,93 @@
+"""Prepare independent fixed-geometry calculations from one reviewed optimization."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from .molecular_candidates import candidates
+from .molecular_irc import check_spin
+from .molecular_reactions import _verify_thermal_source
+
+Row = dict[str, Any]
+
+
+def optimized_candidate(record: Row, seed: Row, settings: Row) -> Row:
+    """Bind the evaluated Cartesian geometry, not the initial input, to the declared graph."""
+    for name in ("charge", "multiplicity"):
+        if name in settings and (type(settings[name]) is not int or settings[name] != seed[name]):
+            raise ValueError("optimization_electronic_state_mismatch")
+    if record.get("geometry_constraints"):
+        raise ValueError("constrained_optimization_requires_review")
+    xyz = f"{len(seed['atomnos'])}\noptimized\n{seed['coordinates']}\n"
+    # One frame, kept in source order. No deduplication, hence no RMSD filter.
+    row, = candidates(xyz.encode(), {
+        "smiles": settings["smiles"], "charge": seed["charge"], "multiplicity": seed["multiplicity"],
+    }, single_frame=True)
+    del row["coordinates"]
+    row["spin_check"] = check_spin(record, settings.get("spin_tolerance"))
+    return row
+
+
+def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
+    """Only allow a correlated method reportable by the selected reader in the same medium."""
+    if "single_point_model" not in settings:
+        return None
+    low = settings["electronic_model"]
+    model: Row = settings["single_point_model"]
+    if (
+        not isinstance(model, dict)
+        or not isinstance(model.get("method"), str) or model["method"] not in supported
+        or model.get("environment") != low["environment"]
+        or model.get("solvation_model") != low.get("solvation_model")
+        or not isinstance(model.get("basis"), str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*().,_-]{0,79}", model["basis"])
+        or model["basis"].casefold() in {"gen", "genecp"}
+    ):
+        raise ValueError("explicit_correlated_model_same_environment_required")
+    return model
+
+
+def followup_inputs(
+    request: Row, read_source: Callable[[str], tuple[bytes, str]], version: str,
+    reader: Callable[..., Row], save: Callable[[str, bytes], Row],
+) -> Row:
+    engine, params = request["engine"], request["parameters"]
+    pin = params["optimization_source"]
+    resources = {"gaussian": {"memory", "nprocshared"}, "orca": {"nprocs", "maxcore_mb"}}[engine]
+    allowed = {"optimization_source", "electronic_model", "single_point_model", "smiles", "spin_tolerance",
+               "charge", "multiplicity"} | resources
+    if params.keys() - allowed:
+        raise ValueError("unsupported_optimization_followup_option")
+    if not isinstance(pin, dict) or not all(pin.get(key) for key in ("path", "expected_sha256", "expected_segment_sha256")):
+        raise ValueError("reviewed_optimization_source_required")
+    path, selected = pin["path"], pin.get("segment_index")
+    if (type(selected) is not int or selected < 0 or request.get("source_path", path) != path
+            or request.get("segment_index", selected) != selected):
+        raise ValueError("optimization_source_selection_mismatch")
+    if resources - params.keys():
+        raise ValueError("explicit_followup_resources_required")
+    if not isinstance(params.get("smiles"), str) or not params["smiles"].strip():
+        raise ValueError("explicit_followup_smiles_required")
+    model = params.get("electronic_model")
+    if not isinstance(model, dict) or not all(model.get(k) for k in ("method", "basis", "environment")):
+        raise ValueError("explicit_electronic_model_required")
+    if not isinstance(request.get("output_stem"), str) or not request["output_stem"].strip():
+        raise ValueError("followup_output_stem_required")
+    raw, digest = read_source(path)
+    if pin["expected_sha256"] != digest:
+        raise ValueError("optimization_source_revision_mismatch")
+    record = reader(path, raw, segment_index=selected, irc_role="optimization", irc_prepare=params)
+    record["sha256"] = digest
+    _verify_thermal_source(pin, record, "optimization")
+    row = record["optimized_candidate"]
+    stem = request["output_stem"] + "-" + row["candidate_id"][:16]
+    suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
+    row["artifacts"] = {
+        role: save(stem + "-" + role + suffix, text.encode()) for role, text in record["inputs"].items()
+    }
+    return {"status": "ok", "result": {
+        "status": "complete", "engine": engine, "source_path": path, "source_sha256": digest,
+        "optimization_source": pin, "reader": version, "candidates": [row], "scientifically_qualified": False,
+    }}

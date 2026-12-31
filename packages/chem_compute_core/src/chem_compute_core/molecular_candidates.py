@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -121,7 +122,9 @@ def check_xyz_graph(molecule: Mol, canonical: str | None = None) -> None:
         raise ValueError("candidate_stereochemistry_changed")
 
 
-def candidates(raw, parameters):
+def candidates(
+    raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False,
+) -> Iterator[dict[str, Any]]:
     from rdkit import Chem
 
     from .project_structure_io import read_xyz_record, xyz_frame_offsets
@@ -143,8 +146,10 @@ def candidates(raw, parameters):
         or (sum(z) - q - m + 1) % 2
     ):
         raise ValueError("smiles_charge_or_multiplicity_mismatch")
-    threshold = parameters["rmsd_angstrom"]
-    if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0:
+    threshold = None if single_frame else parameters["rmsd_angstrom"]
+    if not single_frame and (
+        threshold is None or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0
+    ):
         raise ValueError("positive_rmsd_required")
     kept: list[tuple[str, int, list[list[float]]]] = []
     maps = parameters.get("atom_maps")
@@ -154,6 +159,8 @@ def candidates(raw, parameters):
         raise ValueError("skip_invalid_frames_requires_boolean")
     count = 0
     for i, (start, end) in enumerate(xyz_frame_offsets(raw)):
+        if single_frame and i:
+            raise ValueError("one_optimized_geometry_required")
         count += 1
         if maps is not None and i >= len(maps):
             raise ValueError("per_frame_metadata_count_mismatch")
@@ -172,7 +179,7 @@ def candidates(raw, parameters):
             continue
         coords = atoms.positions.tolist()
         candidate_id = identity([canonical, q, m, z, coords])
-        row = dict(
+        row: dict[str, Any] = dict(
             frame_index=i,
             atom_map=order,
             degeneracy=degeneracies[i] if degeneracies is not None else None,
@@ -186,7 +193,7 @@ def candidates(raw, parameters):
             row["declared_native_frame"] = metadata["declared_native_frame"]
         for previous, previous_frame, other in kept:
             distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
-            if distance < threshold:
+            if threshold is not None and distance < threshold:
                 row["rmsd_angstrom"] = distance
                 row["duplicate_of"] = previous
                 row["duplicate_of_frame_index"] = previous_frame

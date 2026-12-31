@@ -31,7 +31,7 @@ def printed_path_frames(frames, frame_offsets, point_offsets, completion, role):
     return [frames[end - 1] for end in bounds]
 
 
-def continuation_seed(record, role, settings):
+def continuation_seed(record: dict[str, Any], role: str, settings: dict[str, Any]) -> dict[str, Any]:
     """Check geometry and state before writing a fresh molecular input."""
     if record.get("energy_scope", "molecular") != "molecular" or not record["frames"]:
         raise ValueError("molecular_irc_seed_required")
@@ -119,6 +119,21 @@ def _rmsd(numbers: list[int], left: ArrayLike, right: ArrayLike) -> float:
     align: Callable[[Atoms, Atoms], None] = minimize_rotation_and_translation
     align(a, b)
     return float(np.sqrt(np.mean(np.sum((a.positions - b.positions) ** 2, axis=1))))
+
+
+def check_optimization_tail(
+    frames: list[tuple[list[int], list[list[float]]]], starts: list[int], energy_end: int,
+) -> None:
+    """A final orientation may repeat the evaluated structure, never silently replace it."""
+    if not starts or starts[0] >= energy_end:
+        raise ValueError("optimization_geometry_before_energy_required")
+    if starts[-1] < energy_end:
+        return
+    evaluated = next(i for i in reversed(range(len(starts))) if starts[i] < energy_end)
+    numbers, reference = frames[evaluated]
+    for atoms, xyz in frames[evaluated + 1:]:
+        if atoms != numbers or not _rmsd(numbers, reference, xyz) <= 1e-5:
+            raise ValueError("optimization_unevaluated_geometry")
 
 
 def molecular_bonds(numbers: list[int], xyz: ArrayLike, scale: float) -> list[list[int]]:
@@ -236,8 +251,8 @@ def check_minimum_modes(record, last, role):
         raise ValueError(role + "_minimum_frequency_evidence_invalid")
 
 
-def check_model(route, model):
-    def has(word):
+def check_model(route: str, model: dict[str, Any]) -> None:
+    def has(word: str) -> re.Match[str] | None:
         return re.search(r"(?<![\w+-])" + re.escape(word) + r"(?![\w+-])", route, re.I)
 
     if not all(isinstance(model[k], str) and model[k].strip() for k in ("method", "basis", "environment")):

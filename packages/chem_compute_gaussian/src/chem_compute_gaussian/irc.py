@@ -6,7 +6,12 @@ from bisect import bisect_left
 from itertools import pairwise
 from typing import Any
 
-from chem_compute_core.molecular_irc import _rmsd, continuation_seed, printed_path_frames
+from chem_compute_core.molecular_irc import (
+    _rmsd,
+    check_optimization_tail,
+    continuation_seed,
+    printed_path_frames,
+)
 
 from .electronic_summary import _TOTAL_ASSIGNMENT
 from .family_evidence import (
@@ -373,6 +378,8 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         if role == "optimization":
             if not converged or not re.search(r"\bopt(?:[\s=(]|$)", route, re.I):
                 raise ValueError("gaussian_optimized_reference_unavailable")
+            if (energy := segment.rfind("SCF Done:")) >= 0:
+                check_optimization_tail(frames, [header.start() for header in headers], energy)
             if _CONSTRAINT_OPTIONS.search(route):
                 record["geometry_constraints"] = True
             return {**record, "route": route}
@@ -539,7 +546,9 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
                 raise ValueError("gaussian_single_gibbs_correction_required")
             record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
     return record
-def render_continuation(record, role, settings):
+
+
+def render_continuation(record: dict[str, Any], role: str, settings: dict[str, Any]) -> dict[str, str]:
     from .toolkit import render_gaussian_input
 
     seed = continuation_seed(record, role, settings)
@@ -576,6 +585,23 @@ def render_continuation(record, role, settings):
     cores, memory = settings["nprocshared"], settings["memory"]
     if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
         raise ValueError("valid_gaussian_irc_resources_required")
+    if role == "optimization":
+        from chem_compute_core.molecular_followup import followup_model, optimized_candidate
+
+        high = followup_model(settings, {"MP2", "MP3", "MP4", "MP4(DQ)", "MP4(SDQ)", "MP4(SDTQ)", "CCSD", "CCSD(T)"})
+        candidate = optimized_candidate(record, seed, settings)
+        record["optimized_candidate"] = candidate
+        routes = {"frequency": f"#p {chemistry} Freq"}
+        if high:
+            target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]
+            routes["single_point"] = f"#p {target} SP"
+        return {
+            name: render_gaussian_input("freq" if name == "frequency" else "sp", {
+                **seed, "route": route, "title": candidate["candidate_id"],
+                "memory": memory, "nprocshared": cores,
+            }).text
+            for name, route in routes.items()
+        }
     jobs = {}
     for direction, stem in settings["stems"].items():
         if role == "transition_state":

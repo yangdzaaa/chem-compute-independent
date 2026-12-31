@@ -75,7 +75,7 @@ def analysis(tmp_path_factory):
             validate(args, schema)
             receipt = invoke("chem_compute_call_tool", server="visualization", tool=TOOL, arguments=args)
             assert receipt["call_status"] == "ok", receipt
-            return receipt["result"]["result"]
+            return receipt["result"].get("result", receipt["result"])
 
         yield root, call
     finally:
@@ -292,3 +292,76 @@ def test_generated_frequency_reuses_only_verified_parent_through_stdio(analysis)
         assert parent["segment"]["segment_sha256"] == hashlib.sha256(opt.encode()).hexdigest()
         assert parent["spin_check"]["observed"] == 0.75
         assert parent["checkpoint_name_matched"] is True
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_reviewed_optimization_generates_independent_thermal_inputs(analysis, engine):
+    root, call = analysis
+    key = "9" * 64
+    (opt, _, _), geometry, end = _outputs(engine, key)
+    gaussian = engine == "gaussian"
+    # The optimized structure differs from the first frame.
+    opt = opt.replace(geometry, geometry.replace("0.97", "1.04") + geometry)
+    review = _example(engine, "thermal_sources")
+    sources = review["parameters"]["sources"]
+    first = deepcopy(review)
+    first["parameters"]["sources"] = sources[:1]
+    path = root / sources[0]["path"]
+    path.write_text(opt)
+    request = _example(engine, "optimized_inputs")
+    settings = request["parameters"]
+    parent = settings["optimization_source"] = call(**first)["rows"][0]["thermal_source"]
+    candidate, = call(**request)["candidates"]
+    new = candidate["candidate_id"]
+    assert new != key and parent["candidate_id"] == key
+    assert (candidate["charge"], candidate["multiplicity"]) == (0, 2)
+    assert candidate["spin_check"]["observed"] == 0.75
+    (_, freq, sp), _, _ = _outputs(engine, new)
+    for role, sample, item in zip(("frequency", "single_point"), (freq, sp), sources[1:], strict=True):
+        artifact = candidate["artifacts"][role]
+        content = (root / artifact["path"]).read_text()
+        assert artifact["sha256"] == hashlib.sha256(content.encode()).hexdigest()
+        assert new in content and "0.970000" in content and "1.040000" not in content
+        assert ("Freq" if role == "frequency" else "SP") in content
+        assert ("HF" if role == "frequency" else "MP2") in content
+        if gaussian:
+            assert "%chk" not in content and "0 2\n" in content
+            route = next(line for line in content.splitlines() if line.startswith("#"))
+        else:
+            assert "NoAutoStart" in content and "* xyz 0 2" in content
+            route = content.splitlines()[0]
+        (root / item["path"]).write_text(route + "\n" + sample.split("\n", 1)[1])
+    opt_source, freq_source, sp_source = [row["thermal_source"] for row in call(**review)["rows"]]
+    reaction = _example(engine, "thermal_correction")
+    member = reaction["parameters"]["species"]["OH"]["conformers"][0]
+    member.update(freq_source)
+    member["optimization"].update(opt_source)
+    member["single_point"].update(sp_source)
+    result = call(**reaction)
+    assert result["status"] == "complete"
+    assert result["conformers"][0]["g_hartree"] == pytest.approx(-75.19)
+    assert result["conformers"][0]["optimization"]["candidate_id"] == key
+    assert result["conformers"][0]["candidate_id"] == new
+    rejected = deepcopy(request)
+    rejected["output_stem"] = "rejected"
+    temp = rejected["parameters"]
+    temp["single_point_model"]["environment"] = "Water"
+    assert call(**rejected)["blockers"] == ["explicit_correlated_model_same_environment_required"]
+    del temp["single_point_model"]
+    temp["multiplicity"] = 4
+    assert call(**rejected)["blockers"] == ["optimization_electronic_state_mismatch"]
+    del temp["multiplicity"]
+    temp["optimization_source"]["expected_segment_sha256"] = "0" * 64
+    assert call(**rejected)["blockers"] == ["optimization_segment_revision_mismatch"]
+    temp["optimization_source"] = parent
+    del temp["memory" if gaussian else "nprocs"]
+    assert call(**rejected)["blockers"] == ["explicit_followup_resources_required"]
+    assert not list(root.glob("rejected*"))
+    del settings["single_point_model"]
+    only, = call(**request)["candidates"]
+    assert list(only["artifacts"]) == ["frequency"] and only["artifacts"]["frequency"]["reused"]
+    path.write_text(opt.replace(end, ""))
+    assert call(**request)["blockers"] == ["optimization_source_revision_mismatch"]
+    path.write_text(opt.replace(end, geometry.replace("0.97", "0.99") + end))
+    settings["optimization_source"] = call(**first)["rows"][0]["thermal_source"]
+    assert call(**request)["blockers"] == ["optimization_unevaluated_geometry"]

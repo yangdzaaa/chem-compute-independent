@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v42"
+VERSION = "gaussian.scientific-reader.v43"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -322,7 +322,7 @@ def read_scientific(
                   "segment": {"history": [], "history_truncated": False, **source},
                   "echoed_candidate_id": _candidate_title(segment),
                   **_spin_values(parse_spin_diagnostics(segment))}
-        if irc_prepare is not None:
+        if irc_prepare is not None and irc_role is not None:
             from .irc import render_continuation
 
             record["custom_isotopes"] = bool(re.search(
@@ -382,6 +382,15 @@ def read_scientific(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
             thermal_metadata=parsed,
         )
+        if irc_role == "optimization" and irc_prepare is not None:
+            from .irc import render_continuation
+
+            _accepted_energy(parsed, "SCF")
+            record.update(_thermal_spin(segment))
+            record["custom_isotopes"] = bool(re.search(
+                r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
+            ))
+            record["inputs"] = render_continuation(record, irc_role, irc_prepare)
         tag = _candidate_title(segment)
         if irc_role == "stationary" and record.get("internal_frequency") and previous:
             parent = _internal_parent(previous, segment, selected, tag)

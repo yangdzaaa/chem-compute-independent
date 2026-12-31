@@ -79,3 +79,13 @@ def test_native_frame_inventory_does_not_imply_statistical_degeneracy():
     (row,) = candidates(raw, dict(smiles="O", charge=0, multiplicity=1, rmsd_angstrom=0.1))
     assert row["declared_native_frame"] == {"ensemble_sha256": digest, "frame_index": 4}
     assert row["degeneracy"] is None
+
+
+def test_followup_checks_exactly_one_geometry_without_a_deduplication_threshold():
+    params = dict(smiles="[OH]", charge=0, multiplicity=2)
+    frame = b"2\nOH\nO 0 0 0\nH 0.97 0 0\n"
+    only, = candidates(frame, params, single_frame=True)
+    original, = candidates(frame, dict(params, rmsd_angstrom=0.1))
+    assert only == original
+    with pytest.raises(ValueError, match="one_optimized_geometry_required"):
+        list(candidates(frame + frame, params, single_frame=True))

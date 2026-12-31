@@ -6,7 +6,11 @@ import re
 from pathlib import Path
 
 from ase.data import atomic_numbers
-from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
+from chem_compute_core.molecular_irc import (
+    check_optimization_tail,
+    continuation_seed,
+    printed_path_frames,
+)
 
 from .electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from .inputs import printed_number
@@ -59,6 +63,22 @@ def render_continuation(record, role, settings, segment):
     echoed_blocks = set(re.findall(r"(?im)^[ \t]*%(\w+)", echo))
     if {name.casefold() for name in echoed_blocks} - {"pal", "maxcore", "irc"}:
         raise ValueError("orca_irc_seed_has_unhandled_input_blocks")
+    if role == "optimization":
+        from chem_compute_core.molecular_followup import followup_model, optimized_candidate
+
+        from .electronic_methods import CORRELATED_METHODS
+
+        high = followup_model(settings, CORRELATED_METHODS)
+        candidate = optimized_candidate(record, seed, settings)
+        record["optimized_candidate"] = candidate
+        routes = {"frequency": f"{method_basis} Freq NoAutoStart"}
+        if high:
+            tail = method_basis[len(f"{model['method']} {model['basis']}"):]
+            routes["single_point"] = f"{high['method']} {high['basis']}{tail} SP NoAutoStart"
+        return {
+            name: conformer_input({**seed, "candidate_id": candidate["candidate_id"]}, {**settings, "keywords": route})
+            for name, route in routes.items()
+        }
     jobs = {}
     for direction in settings["stems"]:
         if role == "transition_state":
@@ -319,6 +339,9 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         if role == "optimization":
             if not opt:
                 raise ValueError("orca_optimized_reference_unavailable")
+            energies = list(final_energy_records(segment))
+            if energies:
+                check_optimization_tail(frames, [header.start() for header in headers], energies[-1][0])
             if _CONSTRAINTS.search(segment):
                 record["geometry_constraints"] = True
             return {**record, "route": route}
