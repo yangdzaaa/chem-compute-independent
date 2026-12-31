@@ -738,3 +738,29 @@ def test_recent_preparations_are_bounded_read_only_and_exclude_private_arguments
         for marker in ("private", "operation_id", "request_id", "owner_pid", "foreign", "check-only"):
             assert marker not in response.text
         assert not app.calls
+
+
+def test_loaded_document_views_use_only_the_version_opened_in_this_project(setup):
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+
+    service, project, _ = setup
+    project.analysis = ProjectAnalysisService(project.files)
+    path = project.root / "history.json"
+    path.write_text('{"sample": "A"}')
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/analysis"
+        loaded = client.post(url, json={"operation": "load", "path": path.name}).json()
+        binding = {"project_id": project.id, "path": path.name, "sha256": loaded["sha256"]}
+        body = {"operation": "export_data", "path": path.name, "output_path": "copy.json"}
+        for bad in ({"project_id": "other"}, {"path": "other.json"}):
+            response = client.post(url, json={**body, "document_binding": {**binding, **bad}})
+            assert response.status_code == 400
+        path.write_text('{"sample": "B"}')
+        stale = client.post(url, json={**body, "document_binding": binding})
+        assert stale.status_code == 400 and stale.json()["error"] == "analysis_document_changed_reopen"
+        assert not (project.root / "copy.json").exists()
+        current = client.post(url, json={"operation": "load", "path": path.name}).json()
+        binding["sha256"] = current["sha256"]
+        assert client.post(url, json={**body, "document_binding": binding}).status_code == 200
+        assert project.analysis.execute({"operation": "load", "path": "copy.json"})["document"] == {"sample": "B"}
+        assert client.post(url, json={**body, "output_path": "classic.json"}).status_code == 200

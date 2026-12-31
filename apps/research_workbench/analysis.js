@@ -22,6 +22,7 @@ const drafts = new Map();
 const entry = new URLSearchParams(location.search);
 const fields = ["operation", "engine", "task", "source", "path", "output", "stem", "parameters", "options", "document"];
 const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
+const documentViews = new Set([...molecularViews,"plot_export","slice_export","render","animation","sequence"]);
 let analysisBinding = null, generation = 0;
 let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
@@ -191,6 +192,10 @@ function requestBody(){
     if (!body.task_id) throw new Error("请选择已分析任务。");
     delete body.engine; // Read the engine from the selected authority record.
   }
+  if (documentViews.has(body.operation) && revision && revision.path === body.path && !body.document) {
+    if ($("document").value !== savedText) throw new Error("文档已编辑，请先保存要使用的版本。");
+    body.document_binding = {project_id:active, path:revision.path, sha256:revision.hash};
+  }
   if (molecularViews.has(body.operation) && analysisBinding && !body.path) {
     if ($("document").value !== savedText) throw new Error("文档已编辑，请另存后按路径读取。");
     if (body.engine !== analysisBinding.engine ||
@@ -250,6 +255,11 @@ async function execute(body){
     if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
+      return;
+    }
+    if (!response.ok && body.document_binding && result.error === "analysis_document_changed_reopen") {
+      $("status").textContent = "磁盘文档已变化，未使用新版本。";
+      $("result").textContent = "已保留原文档。请选择“读取共享文档”核对最新版本后再操作。";
       return;
     }
     if (!response.ok && body.analysis_binding && result.error === "analysis_source_changed_reopen") {

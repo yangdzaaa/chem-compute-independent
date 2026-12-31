@@ -180,3 +180,21 @@ test("saving a displayed import or task checks the displayed revision, not just 
     assert.equal(context.requestBody().operation,initial.operation);
   }
 });
+
+test("reopening a saved document after a project switch keeps its own read version", async () => {
+  const {get,context} = await open("file=history.json");
+  get("operation").value = "tables";
+  const a = context.requestBody();
+  assert.equal(a.document_binding.sha256,"version1");
+  assert.equal(a.document_binding.project_id,"A");
+  assert.equal(a.document_binding.path,"history.json");
+  assert.equal(a.document,undefined);
+  get("project").value = "B"; context.changeProject();
+  get("operation").value = "tables";
+  get("path").value = "history.json";
+  assert.equal(context.requestBody().document_binding,undefined);
+  get("project").value = "A"; context.changeProject();
+  assert.deepEqual(context.requestBody().document_binding,a.document_binding);
+  get("path").value = "other.json";
+  assert.equal(context.requestBody().document_binding,undefined);
+});

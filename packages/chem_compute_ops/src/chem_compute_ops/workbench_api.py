@@ -85,8 +85,27 @@ _MOLECULAR_VIEWS = {
 }
 
 
+_DOCUMENT_VIEWS = _MOLECULAR_VIEWS | {"plot_export", "slice_export", "render", "animation", "sequence"}
+
+
 def _analysis_request(project: WorkbenchProject, body: dict[str, Any]) -> dict[str, Any]:
     """Resolve a small, project-bound reference instead of round-tripping scientific arrays."""
+    if "document_binding" in body:
+        reference = body["document_binding"]
+        if (
+            not isinstance(reference, dict)
+            or reference.get("project_id") != project.id
+            or not reference.get("path")
+            or reference["path"] != body.get("path")
+            or body.get("operation") not in _DOCUMENT_VIEWS
+            or "analysis_binding" in body or "document" in body
+        ):
+            raise ValueError("analysis_document_binding_mismatch")
+        # Pass the exact readback to the operation, not a path to reopen after checking.
+        loaded = project.analysis.execute({"operation": "load", "path": reference["path"]})
+        if not loaded.get("sha256") or loaded["sha256"] != reference.get("sha256"):
+            raise ValueError("analysis_document_changed_reopen")
+        return {**{key: value for key, value in body.items() if key != "path"}, "document": loaded["document"]}
     if "analysis_binding" not in body:
         return body
     binding = body["analysis_binding"]
