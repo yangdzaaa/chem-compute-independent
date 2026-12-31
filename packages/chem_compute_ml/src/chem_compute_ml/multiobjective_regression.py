@@ -1,6 +1,7 @@
 """Train and acquire material candidates with several measured responses."""
 
 from collections import Counter
+from math import isfinite
 from types import SimpleNamespace
 from typing import ClassVar, Literal
 
@@ -224,6 +225,60 @@ def _objective_feedback(feedback, units):
     return projected
 
 
+def _point_error(point, model, key, label):
+    prediction = point["prediction"]
+    if point["sample_id"] != key or type(prediction) not in (int, float) or not isfinite(prediction - label):
+        raise ValueError("invalid_selected_prediction:" + key)
+    return dict(
+        artifact_sha256=model, prediction=prediction, error=prediction - label,
+        absolute_error=abs(prediction - label),
+        **{k: point[k] for k in ("interval_evidence", "lower", "upper") if k in point},
+    )
+
+
+def _forecast_review(feedback, verified, target, rows):
+    """Use only frozen plan forecasts and observations already bound to that attempt."""
+    current = feedback.expected_plan_sha256
+    unit = feedback.plan["units"][target]
+    plans = {}
+    while feedback:
+        plans[feedback.expected_plan_sha256] = feedback.plan
+        feedback = feedback.previous
+    observations = {row["sample_id"]: row for row in rows}
+    report = []
+    unavailable = {}
+    for key in verified["appended"]:
+        origin = verified.get("late_from_plan", {}).get(key, current)
+        plan = plans[origin]
+        primary = plan.get("selected_predictions", {}).get(key, {}).get(target)
+        if not primary:
+            unavailable[key] = "original_prediction_not_retained"
+            continue  # Never score with a refit.
+        source = observations[key]
+        label = source["label"]
+        item = dict(
+            sample_id=key, task_id=source["task_id"], source_sha256=source["source_sha256"],
+            plan_sha256=origin, predicted_at=plan["parameters"]["predicted_at"],
+            reference_available_at=source.get("reference_available_at"), observed=label,
+            primary=_point_error(primary, plan["targets"][target]["artifact_sha256"], key, label),
+        )
+        comparison = plan.get("disagreement", {})
+        if comparison.get("target") == target and "selected_predictions" in comparison:
+            other = _point_error(comparison["selected_predictions"][key], comparison["alternative_sha256"], key, label)
+            gap = abs(primary["prediction"] - other["prediction"])
+            if not isfinite(gap) or comparison["unit"] != plan["units"][target]:
+                raise ValueError("invalid_selected_disagreement:" + key)
+            item.update(alternative=other, model_disagreement=gap)
+        elif comparison.get("target") == target:
+            unavailable[key] = "alternative_prediction_not_retained"
+        report.append(item)
+    return dict(
+        target=target, unit=unit, rows=report, unavailable=unavailable,
+        scope="Prediction minus appended label on a selected batch. Absolute model gap is not confidence "
+              "or performance. No independent test, calibration or chronology inferred from a plan digest.",
+    )
+
+
 def fit_multiobjective(raw):
     request = MultiobjectiveFit.model_validate(raw)
     names = {item.target.name for item in request.targets}
@@ -307,6 +362,10 @@ def fit_multiobjective(raw):
                 summary[key]["tuning_work"] = receipt["tuning_work"]
         if "feedback" in matrix:
             summary[key]["feedback"] = matrix["feedback"]
+            if request.feedback and matrix["feedback"]["appended"]:
+                summary[key]["feedback"]["forecast_review"] = _forecast_review(
+                    request.feedback, matrix["feedback"], key, batch["rows"],
+                )
     bundle = dict(
         schema="chem.ml.multiobjective.v1", models=models,
         membership_sha256=digest(membership), holdout_sha256=digest(protected),
@@ -505,12 +564,14 @@ def _predict_pool(request):
                 domains[sample] = row
     scores, excluded = _objective_values(dict(sorted(selection.objectives.items())), scored)
     disagreement = {}
+    alternatives = {}
     if alternative is not None:
         compared = _predict(
             PredictGrouped(
                 operation="predict_grouped_v1", artifact=alternative,
                 expected_sha256=comparison.comparison.sha256, feature_matrix=request.feature_matrix,
                 dataset=request.dataset, interval_policy="supported_only",
+                interval_contexts=request.interval_contexts.get(comparison.target, {}),
             ), bind_pool=False, prepared_matrix=(features, spec, vectors),
         )
         for row in compared["predictions"]:
@@ -519,6 +580,7 @@ def _predict_pool(request):
             if not np.isfinite(gap):
                 raise ValueError("multiobjective_nonfinite_disagreement")
             disagreement[sample] = gap
+            alternatives[sample] = row
     if selection.include_cost_in_front:
         for row in selection.rows:
             scores[row.sample_id].append(row.cost)
@@ -562,9 +624,13 @@ def _predict_pool(request):
     chosen = {row["sample_id"] for row in plan["selected"]}
     plan["selected_predictions"] = {key: value for key, value in scored.items() if key in chosen}
     if comparison is not None:
+        if selection.manual_sample_ids:
+            for row in plan["selected"]:
+                row["model_disagreement"] = disagreement[row["sample_id"]]
         plan["disagreement"] = dict(
             target=comparison.target, unit=plan["units"][comparison.target],
             alternative_sha256=comparison.comparison.sha256,
+            selected_predictions={k: alternatives[k] for k in ids if k in chosen},
             scope="Absolute same-target prediction gap." if selection.manual_sample_ids else
                   "Absolute same-target prediction gap. Used within Pareto fronts.",
         )

@@ -335,6 +335,12 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
     assert returned["targets"]["charge_transfer"]["feedback"]["late_from_plan"] == {
         running["sample_id"]: plan["plan_sha256"],
     }
+    audit = returned["targets"]["charge_transfer"]["feedback"]["forecast_review"]
+    observation, = audit["rows"]
+    assert audit["unit"] == "1" and observation["plan_sha256"] == plan["plan_sha256"]
+    assert observation["primary"]["artifact_sha256"] == initial["bundle"]["models"]["charge_transfer"]["sha256"]
+    assert observation["primary"]["prediction"] == plan["selected_predictions"][running["sample_id"]]["charge_transfer"]["prediction"]
+    assert "alternative" not in observation and observation["observed"] == old["label"]
     late["feedback"]["outcomes"]["energy"].append(report)
     assert "multiobjective_invalid_target_feedback:energy" in rpc(late)["message"]
 
@@ -918,3 +924,61 @@ def test_reopen_each_acquisition_without_using_predictions_as_labels(workflow: t
     feedback["plan"] = old
     Path(old["receipt_path"]).write_text("{}")
     assert "saved_prediction_file_digest_mismatch" in ml(status)["message"]
+
+
+def test_manual_joint_forecasts_are_compared_only_with_appended_labels(rpc: Invoke) -> None:
+    fit = _inputs(small=False)
+    alt = deepcopy(fit)
+    alt["targets"][0]["seed"] = 934
+    initial = rpc(fit)["receipt"]
+    alternate = rpc(alt)["receipt"]
+    query = _selection(initial, offset=0)
+    other = alternate["bundle"]["models"]["energy"]
+    query["disagreement"] = dict(target="energy", comparison=other)
+    query["selection"].update(manual_sample_ids=["s14", "s10"])
+    plan = rpc(query)["receipt"]["plan"]
+    complete, missing = plan["selected"]
+    key = complete["sample_id"]
+    first = plan["selected_predictions"][key]["energy"]
+    second = plan["disagreement"]["selected_predictions"][key]
+    check = rpc(_selection(alternate, offset=0))["receipt"]["candidates"]
+    assert second == next(row["predictions"]["energy"] for row in check if row["sample_id"] == key)
+    assert complete["model_disagreement"] == abs(first["prediction"] - second["prediction"])
+    identity = {k: complete[k] for k in (
+        "sample_id", "source_sha256", "task_id", "material_id", "parent_id", "rotation_group",
+    )}
+    energy = fit["targets"][0]
+    energy["additional_batches"] = [dict(
+        feature_matrix=query["feature_matrix"], labels=[dict(energy["labels"][0], **identity, label=-1.22)],
+    )]
+    fit["feedback"] = dict(
+        plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches={"energy": 1},
+        outcomes=dict(
+            energy=[dict(sample_id=missing["sample_id"], status="running")],
+            charge_transfer=[dict(sample_id=key, status="failed")],
+        ),
+    )
+    result = rpc(fit)["receipt"]
+    assert "forecast_review" not in result["targets"]["charge_transfer"]["feedback"]
+    review = result["targets"]["energy"]["feedback"]["forecast_review"]
+    assert review["unit"] == "eV" and review["target"] == "energy"
+    row, = review["rows"]
+    assert row["observed"] == -1.22 and row["sample_id"] == key and row["plan_sha256"] == plan["plan_sha256"]
+    assert row["model_disagreement"] == complete["model_disagreement"]
+    assert row["primary"]["artifact_sha256"] == initial["bundle"]["models"]["energy"]["sha256"]
+    assert row["alternative"]["artifact_sha256"] == other["sha256"]
+    for field, point in (("primary", first), ("alternative", second)):
+        assert row[field]["error"] == pytest.approx(point["prediction"] + 1.22)
+        assert row[field]["absolute_error"] == abs(row[field]["error"])
+        assert row[field]["interval_evidence"]["status"] == "withheld" and "lower" not in row[field]
+
+    # An older checksum-bound plan only kept an unsigned gap. Neither
+    # possible alternative point can be reconstructed from that information.
+    legacy = deepcopy(plan)
+    legacy["disagreement"].pop("selected_predictions")
+    legacy.pop("plan_sha256")
+    legacy["plan_sha256"] = digest(legacy)
+    fit["feedback"].update(plan=legacy, expected_plan_sha256=legacy["plan_sha256"])
+    previous = rpc(fit)["receipt"]["targets"]["energy"]["feedback"]["forecast_review"]
+    assert previous["unavailable"] == {key: "alternative_prediction_not_retained"}
+    assert "alternative" not in previous["rows"][0]
