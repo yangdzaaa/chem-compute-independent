@@ -55,6 +55,9 @@ export class StructureControls {
   private readonly nativeDetails = section("原生高级操作");
   private readonly selectedSites: ImageSite[] = [];
   private readonly measurements = new Group();
+  private periodicMeasurements: ImageSite[][] = [];
+  private measuredSites = new Map<number, string>();
+  private measurementGeometry = "";
   private readonly elementLegend = document.createElement("div");
   private readonly preset: HTMLSelectElement;
   private readonly background: HTMLSelectElement;
@@ -137,7 +140,7 @@ export class StructureControls {
     loadView.onclick = () => file.click(); viewButtons.append(saveView, loadView); display.append(viewButtons);
     const viewHint = document.createElement("small"); viewHint.textContent = "视图配置只保存受支持的相机、预设、元素颜色/显示半径、显示尺度、图层、周期范围与 PNG 选项；不保存原子或全部原生高级状态。"; display.append(viewHint);
     const selected = section("选择与测量", true); this.selection.className = "wb-selection-info"; selected.append(this.selection);
-    const clear = document.createElement("button"); clear.textContent = "清除测量"; clear.onclick = () => { this.viewer?.avr.Measurement.measure([]); this.clearMeasurements(); }; selected.append(clear);
+    const clear = document.createElement("button"); clear.textContent = "清除测量"; clear.onclick = () => { this.clearMeasurements(); }; selected.append(clear);
     this.polyCenter = select("多面体中心元素", [], () => {});
     this.polyNeighbor.placeholder = "邻居元素，例如 O"; this.polyNeighbor.setAttribute("aria-label", "多面体邻居元素");
     this.polyDistance.type = "number"; this.polyDistance.min = "0"; this.polyDistance.step = "0.1"; this.polyDistance.value = "2.5"; this.polyDistance.setAttribute("aria-label", "配位距离上限 (Å)");
@@ -296,8 +299,58 @@ export class StructureControls {
   private measure(): void {
     if (!this.viewer) return;
     const sites = this.selectedSites;
-    if (!sites.some(site => site.offset.some(Boolean))) { this.viewer.avr.Measurement.measure(this.viewer.avr.selectedAtomsIndices); return; }
+    if (!sites.some(site => site.offset.some(Boolean))) {
+      this.viewer.avr.Measurement.measure([...this.viewer.avr.selectedAtomsIndices]);
+      this.rememberMeasurements();
+      return;
+    }
     if (sites.length < 2 || sites.length > 4) { this.notify("跨胞测量请选择 2–4 个显示站点。", true); return; }
+    this.periodicMeasurements.push([...sites]);
+    this.drawPeriodicMeasurement(sites, true); this.viewer.tjs.render();
+    this.rememberMeasurements();
+  }
+
+  // WEAS draws annotations at the positions at measurement time. Retain
+  // identities only for the measured sites, independently of later picks.
+  private rememberMeasurements(geometry = this.currentGeometry?.()): void {
+    if (!geometry) return;
+    const indices = this.periodicMeasurements.flat().map(site => site.index);
+    for (const layer of Object.values(this.viewer.avr.Measurement.settings) as {indices: number[]}[]) indices.push(...layer.indices);
+    this.measuredSites = new Map(indices.map(i => [i, geometry.site_ids[i]]));
+    this.measurementGeometry = this.measurementKey(geometry);
+  }
+  private measurementKey(geometry: Geometry): string {
+    return JSON.stringify([this.periodicMeasurements.length ? geometry.cell : null,
+      Array.from(this.measuredSites.keys(), i => geometry.positions[i])]);
+  }
+  refreshMeasurements(geometry: Geometry): void {
+    if (!this.viewer || !this.measuredSites.size) return;
+    const matches = (i: number) => !!geometry.site_ids[i] && geometry.site_ids[i] === this.measuredSites.get(i);
+    const native = this.viewer.avr.Measurement;
+    const layers = Object.values(native.settings) as {indices: number[]; toDict(): unknown}[];
+    const valid = layers.filter(layer => layer.indices.every(matches));
+    const periodic = this.periodicMeasurements.filter(sites => sites.every(site =>
+      matches(site.index) && site.offset.every((n, axis) => !n || geometry.pbc[axis])));
+    if (valid.length === layers.length && periodic.length === this.periodicMeasurements.length &&
+        this.measurementGeometry === this.measurementKey(geometry)) return;
+    // WEAS removes old lines from the scene on redraw, but does not
+    // dispose their per-measurement geometries and materials.
+    for (const objects of Object.values(native.meshes) as any[][]) {
+      for (const object of objects) { object.geometry?.dispose(); object.material?.dispose(); }
+    }
+    if (valid.length !== layers.length) {
+      // The native settings store merges objects, so reset before replacing.
+      native.measure([]);
+      if (valid.length) native.setSettings(Object.fromEntries(valid.map((layer, i) => ["measurement-" + i, layer.toDict()])));
+    } else if (layers.length) native.drawMeasurements();
+    this.clearPeriodicGraphics();
+    this.periodicMeasurements = periodic;
+    periodic.forEach(sites => this.drawPeriodicMeasurement(sites, false));
+    this.rememberMeasurements(geometry);
+    this.viewer.tjs.render();
+  }
+
+  private drawPeriodicMeasurement(sites: ImageSite[], announce: boolean): void {
     const atoms = this.viewer.avr.atoms;
     const positions = sites.map(site => {
       const result = new Vector3(...atoms.positions[site.index]);
@@ -315,10 +368,17 @@ export class StructureControls {
     const label = document.createElement("span"); label.className = "wb-measurement-label"; label.textContent = value;
     label.title = sites.map(site => `${atoms.attributes.atom.chem_compute_site_id[site.index]} + [${site.offset}]`).join(" → ");
     const object = new CSS2DObject(label); object.position.copy(positions.reduce((sum, p) => sum.add(p), new Vector3()).divideScalar(positions.length));
-    this.measurements.add(line, object); this.viewer.tjs.render(); this.notify(`跨胞测量：${value} · ${sites.map(site => `#${site.index + 1}+[${site.offset}]`).join(" → ")}`);
+    this.measurements.add(line, object);
+    if (announce) this.notify(`跨胞测量：${value} · ${sites.map(site => `#${site.index + 1}+[${site.offset}]`).join(" → ")}`);
   }
   private clearMeasurements(): void {
-    this.measurements.traverse((object: any) => { object.geometry?.dispose(); object.material?.dispose(); object.element?.remove(); }); this.measurements.clear(); this.viewer?.tjs.render();
+    this.measuredSites.clear();
+    this.periodicMeasurements = [];
+    if (this.viewer && Object.keys(this.viewer.avr.Measurement.settings).length) this.viewer.avr.Measurement.measure([]);
+    this.clearPeriodicGraphics(); this.viewer?.tjs.render();
+  }
+  private clearPeriodicGraphics(): void {
+    this.measurements.traverse((object: any) => { object.geometry?.dispose(); object.material?.dispose(); object.element?.remove(); }); this.measurements.clear();
   }
   private showPolyhedra(): void {
     if (!this.viewer || !this.source) return;

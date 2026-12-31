@@ -45,3 +45,50 @@ test("displayed site numbers match the sidebar without renumbering stored or cus
   controls.cleanup.forEach(fn => fn());
   assert.equal(manager.drawAtomLabels, draw);
 });
+
+test("measurements follow coordinate edits, not a new selection or a reused atom number", () => {
+  const geometry = {
+    site_ids: ["O", "H1", "H2"], positions: [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+    cell: [[3, 0, 0], [0, 3, 0], [0, 0, 3]], pbc: [true, true, true],
+  };
+  const redraws = [];
+  const native = {
+    settings: {}, meshes: {},
+    measure(indices) {
+      if (!indices.length) { this.settings = {}; return; }
+      this.settings[Object.keys(this.settings).length] = {indices, toDict() { return this; }};
+    },
+    drawMeasurements() { redraws.push(Object.values(this.settings).map(s => s.indices.join("-"))); },
+    setSettings(settings) { Object.assign(this.settings, settings); this.drawMeasurements(); },
+  };
+  const avr = { Measurement: native, selectedAtomsIndices: [0, 1] };
+  const controls = Object.assign(Object.create(api.StructureControls.prototype), {
+    viewer: { avr, tjs: { render() {} } }, currentGeometry: () => geometry,
+    selectedSites: [], periodicMeasurements: [], clearPeriodicGraphics() {},
+  });
+  controls.measure();
+  avr.selectedAtomsIndices.push(2);
+  controls.measure();
+  avr.selectedAtomsIndices.splice(0);
+  controls.refreshMeasurements(geometry);
+  assert.equal(redraws.length, 0);
+  geometry.positions[1][0] = 1.25;
+  controls.refreshMeasurements(geometry);
+  assert.deepEqual(redraws, [["0-1", "0-1-2"]]);
+  geometry.site_ids[2] = "H3";
+  controls.refreshMeasurements(geometry);
+  assert.deepEqual(redraws[1], ["0-1"]);
+  geometry.site_ids.reverse();
+  controls.refreshMeasurements(geometry);
+  assert.deepEqual(native.settings, {});
+  const image = [{ index: 1, offset: [0, 0, 0] }, { index: 1, offset: [1, 0, 0] }];
+  controls.periodicMeasurements = [image];
+  controls.rememberMeasurements();
+  controls.drawPeriodicMeasurement = sites => assert.equal(sites, image);
+  geometry.cell[0][0] = 4;
+  controls.refreshMeasurements(geometry);
+  assert.equal(controls.periodicMeasurements.length, 1);
+  geometry.pbc[0] = false;
+  controls.refreshMeasurements(geometry);
+  assert.equal(controls.periodicMeasurements.length, 0);
+});

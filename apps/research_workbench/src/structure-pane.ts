@@ -266,6 +266,7 @@ export class StructurePane {
     this.stage.dataset.dirty = String(this.dirty);
     this.stage.dataset.atomCount = String(this.viewer?.avr.atoms.symbols.length || 0);
     const geometry = this.viewer ? this.geometry() : this.source;
+    this.controls.refreshMeasurements(geometry);
     this.metadata.textContent = JSON.stringify({ format: this.source.format, engine: this.source.engine, atoms: geometry.symbols.length, source_sha256: this.source.source_sha256, coordinates: "cartesian", length_unit: "angstrom", pbc: geometry.pbc, editable: this.source.editable, capabilities: this.source.capabilities, constraints: geometry.constraints, site_properties: geometry.site_properties, blockers: this.source.blockers, metadata: this.source.metadata }, null, 2);
   }
 
