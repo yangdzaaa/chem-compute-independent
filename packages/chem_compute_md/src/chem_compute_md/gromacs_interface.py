@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict, quote_linux
 
@@ -22,15 +23,10 @@ def inspect_inputs(seed: int, coordinate: str) -> str:
     )
 
 
-def handoff(
-    inputs: JsonDict,
-    pipeline: JsonDict,
-    stdout: str,
-    collected: dict[str, str],
-    outputs: dict[int, int | None],
-    bound: dict[tuple[int, str], list[str]],
-    expected_gro: str,
-) -> JsonDict:
+InputStamps = dict[tuple[int, str, int], list[str]]
+
+
+def input_stamps(stdout: str) -> InputStamps:
     observed: dict[tuple[int, str, int], list[str]] = {}
     for line in stdout.splitlines():
         if match := re.fullmatch(
@@ -38,6 +34,18 @@ def handoff(
         ):
             key = (int(match[1]), match[2], int(match[3]))
             observed.setdefault(key, []).append(match[4])
+    return observed
+
+
+def handoff(
+    inputs: JsonDict,
+    pipeline: JsonDict,
+    observed: InputStamps,
+    collected: dict[str, str],
+    outputs: dict[int, int | None],
+    bound: dict[tuple[int, str], list[str]],
+    expected_gro: str,
+) -> JsonDict:
     groups = []
     excluded = []
     deck = pipeline["mdp"]
@@ -106,4 +114,68 @@ def handoff(
     )
     if rest:
         result["interface_inputs"]["replicas"] = rest
+    return result
+
+
+def project_handoff(
+    root: Path,
+    pipeline: JsonDict,
+    workflow: JsonDict,
+    deffnm: str,
+    expected_gro: str,
+    identities: JsonDict,
+) -> JsonDict:
+    """Use verified project file identities, reading only small local stamp files."""
+
+    def lines(name: str) -> list[str]:
+        identity = identities.get(name)
+        path = root / name
+        if not identity or identity.get("bytes", 0) > 65536:
+            return []
+        try:
+            if path.is_symlink() or not path.is_file():
+                return []
+            with path.open("rb") as stream:
+                data = stream.read(65537)
+            if len(data) > 65536 or hashlib.sha256(data).hexdigest() != identity["sha256"]:
+                return []
+            return data.decode("ascii").splitlines()
+        except (OSError, UnicodeError):
+            return []
+
+    observed: InputStamps = {}
+    bound: dict[tuple[int, str], list[str]] = {}
+    exits: dict[int, int | None] = {}
+    for line in lines(f"{deffnm}.replicas.tsv")[1:]:
+        if re.fullmatch(r"[0-9]{1,10}\t[0-9]{1,3}", line):
+            seed, code = map(int, line.split())
+            exits[seed] = code if seed not in exits else None
+    coordinate = pipeline["coordinate"]
+    for seed in pipeline["seeds"]:
+        base = f"r{seed}_"
+        for stage, expected in (
+            ("em", {4: coordinate}),
+            ("nvt", {2: base + "nvt.mdp"}),
+            ("production", {1: base + "production.tpr", 2: base + "production.mdp"}),
+        ):
+            for n, line in enumerate(lines(f"{base}{stage}.sha256"), 1):
+                match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+                if match and expected.get(n) == match[2]:
+                    observed[(seed, stage, n)] = [match[1]]
+        for line in lines(f"{base}production.trajectory.sha256"):
+            if match := re.fullmatch(r"([0-9a-f]{64})  (\S+)", line):
+                bound.setdefault((seed, match[2]), []).append(match[1])
+    collected = {name: info["sha256"] for name, info in identities.items()}
+    result = handoff(
+        workflow["interface_inputs"], pipeline, observed, collected, exits, bound, expected_gro
+    )
+    if pipeline.get("collect_thermo"):
+        from .gromacs_thermo import collected_inputs
+
+        rows, changed = collected_inputs(
+            workflow["replicas"], collected, exits, bound, verified=True
+        )
+        result["thermo_results"] = rows
+        if changed:
+            result["thermo_mdp_mismatch"] = True
     return result

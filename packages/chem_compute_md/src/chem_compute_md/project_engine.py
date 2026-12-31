@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -11,10 +12,12 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
 from chem_compute_md import gromacs_runtime
-from chem_compute_md.stage_chain import stage_plan
+from chem_compute_md.stage_chain import stage_plan as build_stages
+
+stage_plan: Callable[[dict[str, Any], str, str], dict[str, Any]] = build_stages
 
 
-def _pipeline(arguments):
+def _pipeline(arguments: Any) -> dict[str, Any] | None:
     source = (arguments.get("parameters") or {}).get("gromacs_pipeline")
     if source is None:
         return None
@@ -24,7 +27,15 @@ def _pipeline(arguments):
     }
 
 
-def _pipeline_digest(pipeline):
+def _workflow(pipeline: dict[str, Any]) -> dict[str, Any]:
+    return stage_plan(
+        {k: v for k, v in pipeline.items() if k not in {"coordinate", "topology"}},
+        pipeline["coordinate"],
+        pipeline["topology"],
+    )
+
+
+def _pipeline_digest(pipeline: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(pipeline, sort_keys=True).encode()).hexdigest()
 
 
@@ -71,15 +82,7 @@ class MdProjectEngine(NativeProjectEngine):
             coordinate, topology = pipeline["coordinate"], pipeline["topology"]
             if not all(contents.get(name) for name in (coordinate, topology)):
                 raise ValueError("gromacs_pipeline_coordinates_or_topology_missing")
-            workflow = stage_plan(
-                {
-                    key: value
-                    for key, value in pipeline.items()
-                    if key not in {"coordinate", "topology"}
-                },
-                coordinate,
-                topology,
-            )
+            workflow = _workflow(pipeline)
             blockers = resource_blockers(arguments)
             return {
                 "blockers": [],
@@ -134,6 +137,30 @@ class MdProjectEngine(NativeProjectEngine):
             from chem_compute_md.lammps_project import LammpsProjectEngine
 
             return LammpsProjectEngine(self.runtime).call(action, arguments)
+        if action == "collect" and (pipeline := _pipeline(arguments)):
+            result = super().call(action, arguments)
+            prepared = arguments.get("_project_preparation_plan") or {}
+            if (
+                result.get("status") != "collected"
+                or not result.get("integrity_passed")
+                or result.get("blockers")
+            ):
+                return result
+            if prepared.get("check", {}).get("pipeline_sha256") != _pipeline_digest(pipeline):
+                return dict(result, md_handoff_unavailable="missing_or_changed_pipeline_plan")
+            coordinate = (prepared.get("input_identity") or {}).get(pipeline["coordinate"], {})
+            if not coordinate.get("sha256"):
+                return dict(result, md_handoff_unavailable="missing_input_gro_identity")
+            from .gromacs_interface import project_handoff
+
+            return result | project_handoff(
+                Path(arguments["workdir"]),
+                pipeline,
+                _workflow(pipeline),
+                arguments.get("deffnm") or "md",
+                coordinate["sha256"],
+                result["output_identity"],
+            )
         if action not in {"submit", "analyze"}:
             return super().call(action, arguments)
         args = {
@@ -181,20 +208,20 @@ class MdProjectEngine(NativeProjectEngine):
 
     def output_names(self, arguments: Any) -> Any:
         if pipeline := _pipeline(arguments):
-            plan, blockers = gromacs_runtime._gromacs_run_plan(
-                {
-                    **arguments,
-                    "operation": "preview",
-                    "pipeline": pipeline,
-                    "expected_input_identity": {
-                        pipeline[k]: {"sha256": "0" * 64} for k in ("coordinate", "topology")
-                    },
-                },
-                run_id="artifact_plan",
-            )
-            if blockers:
-                raise ValueError(", ".join(blockers))
-            return plan["artifact_names"]
+            from .gromacs_request_plan import _SAFE_BASENAME_RE, pipeline_artifacts
+
+            workflow = _workflow(pipeline)
+            deffnm = arguments.get("deffnm") or "md"
+            names = pipeline_artifacts(workflow, deffnm)
+            if any(not _SAFE_BASENAME_RE.fullmatch(name) or ".." in name for name in names):
+                raise ValueError("gromacs_artifact_name_invalid")
+            # Small, optional pipeline receipts; do not transfer trajectories again.
+            stamps = [
+                f"r{seed}_{tail}.sha256"
+                for seed in pipeline["seeds"]
+                for tail in ("em", "nvt", "production", "production.trajectory")
+            ]
+            return list(dict.fromkeys([*names, *stamps]))
         deffnm = str(arguments.get("deffnm") or Path(arguments.get("input_file") or "run.tpr").stem)
         return [deffnm + suffix for suffix in (".log", ".edr", ".xtc", ".gro", ".cpt")] + [
             "stdout",

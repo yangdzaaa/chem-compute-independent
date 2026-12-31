@@ -820,6 +820,8 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 `dt` 是积分步长，real 用 fs、metal 用 ps；速度分别从 Å/fs 或 Å/ps 转成 nm/ps，汇总为 e nm/ps 的总电流。分析前按 ID 排序，核对每帧的电荷和类型，同一步的续段边界需逐原子速度完全一致、位置相同或仅差晶格平移（`periodic_restart`）才去重。接受标准文本 dump 的正交或受限三斜周期盒，最多 32 段、累计五百万个原子记录和 25 万个去重时间点。检查 `current_source` 中的文件哈希、时窗、盒体积及单位，`by_atom_type` 是按 2–32 种原子类型（不是分子或示踪粒子）拆分，最多一百万条类型–时间组合；交叉项包含两个方向。也可删掉 `execute` 和 `gk_report`，选择 `method="einstein_helfand"` 并指定拟合上下界。合成短序列仅示范读取和换算，不能证明平台或收敛。
 
+**使用普通项目回收。** 已通过原生项目准备的 `parameters.gromacs_pipeline` 可走现有 `chem_compute_project_collect`。默认回收额外带上各阶段的小校验单，不重复传输大轨迹。完成后先检查回收状态，再查看顶层 `interface_inputs`、`interface_exclusions`，启用生产热力学导出时还有 `thermo_results`。以实际文件所在的项目工作目录作为下面的本地分析根目录，不必再跑底层引擎回收或重复下载。旧目录、定制文件子集或缺准备记录时可能只有文件或部分可核实的输入；“已回收”不是每个种子都可分析。
+
 **从 GROMACS 回收核对每个种子的坐标轨迹。** 检查 `md_engine_gromacs_run` 的 `operation="collect"` 返回的整体状态、各种子退出码和 `interface_exclusions`。仅用结果顶层 `interface_inputs`，不要用计划中的同名路径模板代替已核验的回收。它依赖原始 GRO、初始化种子的 NVT MDP、生产 MDP/TPR 的准备记录及生产 XTC/TRR 摘要。旧任务缺少相关记录时不能自动绑定。手工转移完整的输入 GRO 和各条轨迹到同一本地目录；将 `interface_inputs` 原样传给 `md_analysis_interface`，另给 `project_root` 和实际所需分析选项，例如 `detail="msd"`、`msd_directional={"mobile_atoms":[0]}`、`block_frames=50`、`msd_block_max_lag_frames=10`、`discard_ps=0`、`stride=1`（按体系选择原子和时长）。不要混用其他批次或去掉 `gromacs_binding`。文件核对包括种子号、原始 GRO 字节、采样时钟和完整轨迹；不证明平衡、独立或模型相同，排除的种子不能算作成功。
 
 **逐种子保留 GROMACS 生产热力学数据。** 从预检到提交、续算和回收，在相同的 `gromacs_pipeline` 或 `pipeline` 中保留 `"collect_thermo":["Temperature","Pressure","Density"]`（也可选 `Volume`，默认不导出）。按生产段实际 `nstenergy` 选择采样间隔，工具不改 MDP。每种量从该种子的生产 EDR 单独导出带单位 XVG，记录 EDR、生产 MDP 和 XVG 哈希；这不是平衡段尾窗检查。`complete` 只复核，不重做导出。收集 `operation="collect"` 返回清单而非下载文件。检查整体状态、`replica_results` 和 `thermo_results`；缺失项见 `missing_terms`，不可用的种子不给分析输入，也不能把不完整回收说成全部成功。

@@ -1319,7 +1319,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         if status == "ok":
             status = "BLOCK"
     replica_results = []
-    thermo_results = []
+    thermo_results: list[JsonDict] = []
     interface: JsonDict = {}
     dhdl: JsonDict = {}
     if plan.get("pipeline"):
@@ -1354,45 +1354,23 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             status = "BLOCK"
         if execution.get("status") == "completed" and "gromacs_artifact_manifest_incomplete" not in blockers:
             from .gromacs_interface import handoff as interface_handoff
+            from .gromacs_interface import input_stamps
 
             template = plan["pipeline"]["interface_inputs"]
             interface = interface_handoff(
-                template, arguments["pipeline"], str(execution.get("stdout") or ""),
+                template, arguments["pipeline"], input_stamps(str(execution.get("stdout") or "")),
                 collected, outputs, bound, plan["input_digests"][template["topology"]],
             )
-        for replica in plan["pipeline"]["replicas"]:
-            if not (thermo := replica.get("thermo_plan")):
-                continue
-            from .gromacs_thermo import energy_inputs
+        if any("thermo_plan" in replica for replica in plan["pipeline"]["replicas"]):
+            from .gromacs_thermo import collected_inputs
 
-            seed = replica["seed"]
-            exports = thermo["exports"]
-            absent = [term for term, name in exports.items() if name not in collected]
-            row = dict(seed=seed, status="unavailable", missing_terms=absent)
-            if (
-                execution.get("status") == "completed"
-                and outputs.get(seed) == 0
-                and "gromacs_artifact_manifest_incomplete" not in blockers
-                and all(
-                    name in collected and bound.get((seed, name)) == [collected[name]]
-                    for name in replica["production_artifacts"]
-                )
-            ):
-                if collected[thermo["source_mdp"]] != thermo["source_mdp_sha256"]:
-                    if "gromacs_thermo_production_mdp_mismatch" not in blockers:
-                        blockers.append("gromacs_thermo_production_mdp_mismatch")
-                    status = "BLOCK"
-                else:
-                    row.update(
-                        status="ok",
-                        thermo_inputs={
-                            term: energy_inputs(
-                                name, collected[name], collected[thermo["source_edr"]], term
-                            )
-                            for term, name in exports.items()
-                        },
-                    )
-            thermo_results.append(row)
+            thermo_results, changed = collected_inputs(
+                plan["pipeline"]["replicas"], collected, outputs, bound,
+                verified=execution.get("status") == "completed" and "gromacs_artifact_manifest_incomplete" not in blockers,
+            )
+            if changed:
+                blockers.append("gromacs_thermo_production_mdp_mismatch")
+                status = "BLOCK"
         if status == "ok":
             for replica in plan["pipeline"]["replicas"]:
                 current = replica.get("current_plan")

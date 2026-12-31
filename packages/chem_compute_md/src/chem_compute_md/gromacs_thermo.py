@@ -247,3 +247,45 @@ def compare_seeds(
 
         result["report"] = publish(destination, result, traces)
     return result
+
+
+def collected_inputs(
+    replicas: list[JsonDict],
+    collected: dict[str, str],
+    outputs: dict[int, int | None],
+    bound: dict[tuple[int, str], list[str]],
+    *,
+    verified: bool,
+) -> tuple[list[JsonDict], bool]:
+    """Use the same per-seed production receipt for engine and project collections."""
+    results = []
+    changed = False
+    for replica in replicas:
+        if not (thermo := replica.get("thermo_plan")):
+            continue
+        seed = replica["seed"]
+        exports = thermo["exports"]
+        absent = [term for term, name in exports.items() if name not in collected]
+        row: JsonDict = dict(seed=seed, status="unavailable", missing_terms=absent)
+        if (
+            verified
+            and outputs.get(seed) == 0
+            and all(
+                name in collected and bound.get((seed, name)) == [collected[name]]
+                for name in replica["production_artifacts"]
+            )
+        ):
+            if collected[thermo["source_mdp"]] != thermo["source_mdp_sha256"]:
+                changed = True
+            else:
+                row.update(
+                    status="ok",
+                    thermo_inputs={
+                        term: energy_inputs(
+                            name, collected[name], collected[thermo["source_edr"]], term
+                        )
+                        for term, name in exports.items()
+                    },
+                )
+        results.append(row)
+    return results, changed

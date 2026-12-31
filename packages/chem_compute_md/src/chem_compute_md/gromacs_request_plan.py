@@ -109,6 +109,31 @@ def _declared_ssh_hosts() -> set[str]:
     return hosts
 
 
+def pipeline_artifacts(pipeline: JsonDict, deffnm: str) -> list[str]:
+    """Production outputs independent of SSH context and requested subsets."""
+    suffix = pipeline["interface_inputs"]["paths"][0].rsplit(".", 1)[1]
+    artifact_names = [f"{deffnm}.replicas.tsv", pipeline["interface_inputs"]["topology"]]
+    artifact_names.extend(pipeline.get("plumed", {}).get("outputs", []))
+    for replica in pipeline["replicas"]:
+        seed = replica["seed"]
+        artifact_names.append(f"r{seed}_stages.log")
+        artifact_names.extend(
+            f"r{seed}_{stage}.{ext}"
+            for stage in ("em", "nvt", "npt", "production")
+            for ext in ("log", "edr")
+        )
+        artifact_names.extend(
+            f"r{seed}_production.{ext}" for ext in ("tpr", "cpt", "gro", suffix)
+        )
+        if replica.get("dhdl_path"):
+            artifact_names.append(replica["dhdl_path"])
+        if "current_plan" in replica or "thermo_plan" in replica:
+            artifact_names.extend(
+                name for name in replica["production_artifacts"] if name not in artifact_names
+            )
+    return artifact_names
+
+
 def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, list[str]]:
     operation = str(arguments.get("operation") or "").strip().lower()
     target = normalize_remote_target(optional_string(arguments.get("target")))
@@ -204,26 +229,7 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
     if not artifact_names:
         artifact_names = [item.format(deffnm=deffnm) for item in GROMACS_DEFAULT_ARTIFACTS]
         if pipeline:
-            suffix = pipeline["interface_inputs"]["paths"][0].rsplit(".", 1)[1]
-            artifact_names = [f"{deffnm}.replicas.tsv", pipeline["interface_inputs"]["topology"]]
-            artifact_names.extend(pipeline.get("plumed", {}).get("outputs", []))
-            for replica in pipeline["replicas"]:
-                seed = replica["seed"]
-                artifact_names.append(f"r{seed}_stages.log")
-                artifact_names.extend(
-                    f"r{seed}_{stage}.{ext}"
-                    for stage in ("em", "nvt", "npt", "production")
-                    for ext in ("log", "edr")
-                )
-                artifact_names.extend(
-                    f"r{seed}_production.{ext}" for ext in ("tpr", "cpt", "gro", suffix)
-                )
-                if replica.get("dhdl_path"):
-                    artifact_names.append(replica["dhdl_path"])
-                if "current_plan" in replica or "thermo_plan" in replica:
-                    artifact_names.extend(
-                        name for name in replica["production_artifacts"] if name not in artifact_names
-                    )
+            artifact_names = pipeline_artifacts(pipeline, deffnm)
     if operation == "collect" and pipeline and any(
         "current_plan" in row and not set(row["production_artifacts"]).issubset(artifact_names)
         for row in pipeline["replicas"]

@@ -52,12 +52,12 @@ gmx() {
 
 def test_production_thermo_collection(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
-    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
     from mcp_router_call import chem_compute_call_tool
 
-    work = tmp_path / "replicas"
-    work.mkdir()
+    work = tmp_path / "project" / "replicas"
+    work.mkdir(parents=True)
     args = request(tmp_path, work)
     args.update(operation="collect", execute=True, execution_mode="assist", deffnm="heat")
     default, blockers = _gromacs_run_plan(args, run_id="default")
@@ -103,6 +103,12 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
     )
     assert response["status"] == "ok", str(response)[:600]
     results = response["result"]["thermo_results"]
+    native = _project_collect(args, work)
+    assert native["status"] == "collected", str(native)[:640]
+    assert native["thermo_results"] == results
+    assert native["interface_inputs"] == response["result"]["interface_inputs"]
+    assert native["files_written"] is False
+    assert len(native["artifacts"]) == len(set(x["name"] for x in native["artifacts"]))
     assert [row["seed"] for row in results] == [7, 9]
     for row in results:
         assert row["status"] == "ok"
@@ -269,12 +275,12 @@ def test_collect_binds_transferred_seed_trajectories(tmp_path, monkeypatch, suff
     import numpy as np
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
-    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
     from mcp_router_call import chem_compute_call_tool
 
-    work = tmp_path / "replicas"
-    work.mkdir()
+    work = tmp_path / "project" / "replicas"
+    work.mkdir(parents=True)
     args = request(tmp_path, work)
     args.update(operation="collect", execute=True, execution_mode="assist", deffnm="motion")
     if suffix == "trr":
@@ -333,7 +339,10 @@ def test_collect_binds_transferred_seed_trajectories(tmp_path, monkeypatch, suff
 
     result = collect()
     assert not result["interface_exclusions"], result["interface_exclusions"]
-    inputs = result["interface_inputs"]
+    project = _project_collect(args, work)
+    assert project["status"] == "collected", str(project)[:640]
+    assert project["interface_inputs"] == result["interface_inputs"]
+    inputs = project["interface_inputs"]
 
     def analyze(**updates):
         payload = dict(
@@ -384,3 +393,45 @@ def test_collect_binds_transferred_seed_trajectories(tmp_path, monkeypatch, suff
     ]
     assert partial["interface_inputs"]["seed"] == 9
     assert "replicas" not in partial["interface_inputs"]
+    partial_project = _project_collect(args, work)
+    assert partial_project["interface_exclusions"] == partial["interface_exclusions"]
+    assert partial_project["interface_inputs"] == partial["interface_inputs"]
+    (work / "r9_production.trajectory.sha256").unlink()
+    old = _project_collect(args, work)
+    assert old["status"] == "collected" and "interface_inputs" not in old
+    assert [s["seed"] for s in old["interface_exclusions"]] == [7, 9]
+
+
+def _project_collect(args, work):
+    from project_host import native_application_result
+
+    def reject(**kwargs):
+        pytest.fail("local project collection must not access remote services")
+
+    contents = {k: (work / k).read_bytes() for k in args["expected_input_identity"]}
+    params = dict(gromacs_pipeline=args["pipeline"])
+    checks = MdProjectEngine(None).check(
+        contents, dict(parameters=params, resources=args["resources"])
+    )
+    prepared = dict(
+        check=checks,
+        engine_adapter_version=checks["engine_adapter_version"],
+        input_identity=args["expected_input_identity"],
+    )
+    return native_application_result(
+        "collect",
+        dict(
+            project_root=str(work.parent),
+            task_id="verify",
+            engine="md",
+            backend="local",
+            execute=True,
+            workdir=str(work),
+            parameters=params,
+            execution_mode="assist",
+            deffnm=args["deffnm"],
+            _project_preparation_plan=prepared,
+        ),
+        executor=reject,
+        transfer=reject,
+    )
