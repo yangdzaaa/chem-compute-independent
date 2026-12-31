@@ -257,6 +257,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250}},"engine":"orca"}}
 ```
 
+同一反应的溶剂核对：`conditions.environment` 与 `solvation_model` 是声明；`route_corrections` 和 `solvation_keywords_by_species` 只列日志中可见的模型关键词，不证明全部介质设置相同。一个物种的构象或同一步的参与物（包括 TS 和交换参照）不能把 CPCM、SMD 混算。不同介质或理论层级请分列 `cases` 独立核算；未参与本式的物种不改变本式判定。
+
 若两端各按一个整体计算，且 TS、反应物与产物各采用一个驻点，可在 `phase="next"` 明确给出热条件和三处简并度。要看实际的 IRC 电子能记录，在 `irc_endpoints`（直接核对或 `prepare.phase:"next"`）加顶层 `plot_path:"irc-iterations.plot.json"`。需明确模型，两向 ORCA 6.1 迭代表均与对应轨迹 XYZ 核对、端点匹配。图中每支各自从 **已位移的第 0 点** 开始：横轴是分支内的迭代号，不是反应坐标；纵轴是表中原始电子能 Eh，不是相对能、Gibbs 能或势垒。不画推断的 TS 能量，不连成路径。缺少一侧的表时检查 `plot.status` 与 `reason`，端点匹配本身不能补点。用 `visualization_scientific_plot` 的 load 查看点记录、源摘要，或将后续反应表导出 XLSX，按 “IRC iterations” 核对原表和 XYZ 标题的两个能量、XYZ 帧与含起始几何的路径帧编号。
 
 已得到 `endpoints_matched` 时，可把返回的 `irc` 原样作为 `irc_endpoints.parameters` 再核对，不带 `prepare`，无需重写输入。即使端点是单独的 Opt、Freq 也保留嵌套的 `optimization` 和几何容差；只核对两支和端点，不能代替 TS 与势垒核验。

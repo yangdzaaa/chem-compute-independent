@@ -485,13 +485,15 @@ def _route_corrections(engine: str, route: str) -> dict[str, list[str]]:
     return {"dispersion_keywords": sorted(set(dispersion)), "solvation_keywords": sorted(set(solvent))}
 
 
-def _population_routes(engine: str, row: dict[str, Any]) -> None:
+def _population_routes(engine: str, row: dict[str, Any], *, compare_dispersion: bool) -> None:
     """Check each stage before accepting geometry or treating it as a duplicate reference."""
     reference = row["route_corrections"] = _route_corrections(engine, row["route"])
     if parent := row.get("optimization"):
         parent["route_corrections"] = _route_corrections(engine, parent["route"])
-        if parent["route_corrections"] != reference:
+        if compare_dispersion and parent["route_corrections"] != reference:
             raise ValueError("optimization_frequency_route_corrections_mismatch")
+        if parent["route_corrections"]["solvation_keywords"] != reference["solvation_keywords"]:
+            raise ValueError("optimization_frequency_solvation_keywords_mismatch")
     if point := row.get("single_point"):
         high = point["route_corrections"] = _route_corrections(engine, point["route"])
         if high["solvation_keywords"] != reference["solvation_keywords"]:
@@ -547,6 +549,18 @@ def _ensemble(rows: list[dict[str, Any]], rt: float, temperature: float) -> dict
     }
 
 
+def _reaction_solvents(row: dict[str, Any], participants: set[str], conformers: list[dict[str, Any]]) -> None:
+    """Conformers are already uniform within a species. Check only this equation's terms."""
+    evidence = {
+        c["species"]: c["route_corrections"]["solvation_keywords"]
+        for c in conformers if c["species"] in participants and c["status"] == "used"
+    }
+    if any(evidence.values()):
+        row["solvation_keywords_by_species"] = evidence
+        if len({tuple(keywords) for keywords in evidence.values()}) > 1:
+            raise ValueError("mixed_reaction_solvation_keywords")
+
+
 def _reaction(row, reaction, species, ensembles, conformers):
     check_isotopes = any(
         "isotope_masses_amu" in species[name]
@@ -584,6 +598,7 @@ def _reaction(row, reaction, species, ensembles, conformers):
     if atoms != atoms2 or charge != charge2:
         raise ValueError("reaction_not_balanced")
     names = set(left) | set(right)
+    _reaction_solvents(row, names | ({reaction["ts"]} if "ts" in reaction else set()), conformers)
     row.update(delta_g_kj_mol=(b - a) * KJ, reactants=left, products=right)
     row["delta_h_kj_mol"] = None
     if all(ensembles[name].get("h_hartree") is not None for name in names):
@@ -681,6 +696,7 @@ def _exchange(row, reaction, p, ensembles, conformers):
                 "freeenergy": ensembles[name]["g_hartree"],
             },
         }
+    _reaction_solvents(row, set(names.values()), conformers)
     if absolute:
         values = reservoir_exchange(
             docs["initial"]["data"],
@@ -1476,8 +1492,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                             raise ValueError("ts_irc_origin_mismatch")
                     if overlap_limit is not None:
                         project_irc_mode(engine, row, record, conf, overlap_limit, reader, snapshot)
-                if only:
-                    _population_routes(engine, row)
+                _population_routes(engine, row, compare_dispersion=only)
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append((i, ordered))
@@ -1492,12 +1507,17 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     r.update(status="blocked", reason="mixed_cp_and_uncorrected_conformers")
         # Compare independently at each level. A correlated SP may legitimately
         # use a different dispersion treatment from the thermal calculation.
+        used = [r for r in rows if r["status"] == "used"]
         if only:
-            used = [r for r in rows if r["status"] == "used"]
-            if len({identity([r["route_corrections"], r.get("single_point", {}).get("route_corrections")])
-                    for r in used}) > 1:
-                for r in used:
-                    r.update(status="blocked", reason="mixed_conformer_route_corrections")
+            corrections = {identity([r["route_corrections"], r.get("single_point", {}).get("route_corrections")])
+                           for r in used}
+            conflict = "mixed_conformer_route_corrections"
+        else:
+            corrections = {identity(r["route_corrections"]["solvation_keywords"]) for r in used}
+            conflict = "mixed_conformer_solvation_keywords"
+        if len(corrections) > 1:
+            for r in used:
+                r.update(status="blocked", reason=conflict)
         ensembles[name] = _ensemble(rows, rt, temperature)
         conformers.extend(rows)
     reactions = []

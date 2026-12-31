@@ -5630,3 +5630,106 @@ def test_orca_diagnostic_requires_post_parse_file_verification(tmp_path, monkeyp
     )
     assert receipt["blockers"] == ["output_changed_during_parse"]
     assert "diagnostic_request" not in receipt
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_reaction_solvent_footprint_is_scoped_to_equation(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    base = batch(root, engine)["parameters"]
+    del base["species"]["ts"], base["reactions"][0]["ts"]
+    saved = {key: (root / (key + ".out")).read_text() for key in ("reactant", "second", "product")}
+    cases = []
+
+    def add(label, *, solvent="Water", model="CPCM", mixed="", declared=False):
+        p = deepcopy(base)
+        p["environment"] = solvent
+        if declared:
+            p["solvation_model"] = model
+        for spec in p["species"].values():
+            for item in spec["conformers"]:
+                key = item["path"][:-4]
+                keyword = "SMD" if key == mixed else model
+                tag = (
+                    f"SCRF=({keyword},Solvent={solvent})"
+                    if engine == "gaussian"
+                    else f"{keyword}({solvent})"
+                )
+                item["path"] = f"{engine}-{label}-{key}.out"
+                (root / item["path"]).write_text(saved[key].replace("def2-SVP", "def2-SVP " + tag))
+        cases.append(dict(id=label, engine=engine, parameters=p))
+        return p
+
+    aligned = add("explicit", declared=True)
+    add("independent", model="SMD", solvent="Ethanol", declared=True)
+    cross = add("cross", mixed="product")
+    add("within", mixed="second")
+    spectator = add("spectator")
+    spectator["species"]["other"] = deepcopy(cross["species"]["product"])
+    spectator["reactions"].append(
+        dict(label="different", reactants={"reactant": 1}, products={"other": 1})
+    )
+    redox = add("exchange")
+    for role in ("reactant", "product"):
+        reduced = deepcopy(redox["species"][role])
+        reduced.update(charge=-1, multiplicity=1)
+        member = reduced["conformers"][0]
+        text = (
+            (root / member["path"])
+            .read_text()
+            .replace("Charge .... 0", "Charge .... -1")
+            .replace("Mult .... 2", "Mult .... 1")
+            .replace("Charge = 0 Multiplicity = 2", "Charge = -1 Multiplicity = 1")
+        )
+        if role == "product":
+            text = text.replace("CPCM", "SMD")
+        member["path"] = "red-" + member["path"]
+        (root / member["path"]).write_text(text)
+        reduced["conformers"] = [member]
+        redox["species"][role + "-reduced"] = reduced
+    redox["reactions"] = [
+        dict(
+            label="redox",
+            exchange=dict(
+                kind="reduction",
+                initial="reactant",
+                final="reactant-reduced",
+                reference_initial="product",
+                reference_final="product-reduced",
+                reference_label="synthetic",
+                reference_value=0.3,
+                electrons=1,
+            ),
+        )
+    ]
+
+    result = call(operation="reaction_free_energies", parameters=dict(cases=cases))
+    runs = {r["id"]: r for r in result["runs"]}
+    for label in ("explicit", "independent"):
+        assert runs[label]["status"] == "complete", runs[label]
+    assert runs["explicit"]["conditions"]["solvation_model"] == aligned["solvation_model"]
+    assert runs["independent"]["conditions"]["environment"] == "Ethanol"
+    for label in ("cross", "exchange"):
+        (reaction,) = runs[label]["reactions"]
+        assert (
+            reaction["reason"] == "mixed_reaction_solvation_keywords"
+            and "delta_g_kj_mol" not in reaction
+        )
+        assert reaction.get("reduction_potential_v") is None
+        assert all(row["status"] == "complete" for row in runs[label]["ensembles"].values())
+        assert all("printed_g_hartree" in row for row in runs[label]["conformers"])
+    assert runs["cross"]["reactions"][0]["solvation_keywords_by_species"] == {
+        "reactant": ["CPCM"],
+        "product": ["SMD"],
+    }
+    assert all(
+        row["reason"] == "mixed_conformer_solvation_keywords" and "weight" not in row
+        for row in runs["within"]["conformers"]
+        if row["species"] == "reactant"
+    )
+    valid, rejected = runs["spectator"]["reactions"]
+    assert valid["status"] == "complete" and rejected["status"] == "blocked"
+    assert valid["delta_g_kj_mol"] == pytest.approx(
+        runs["explicit"]["reactions"][0]["delta_g_kj_mol"]
+    )

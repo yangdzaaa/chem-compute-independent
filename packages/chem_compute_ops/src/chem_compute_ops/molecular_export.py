@@ -290,6 +290,7 @@ def molecular_sheets(book, document):
                 "analysis_ids",
                 "temperature_k", "reactants", "products", "ts", "delta_g_kj_mol", "delta_h_kj_mol",
                 "forward_barrier_kj_mol", "reverse_barrier_kj_mol", "kind", "participants", "analysis_id",
+                "solvation_keywords_by_species",
             ],
             ({**r, **context(run)} for run in runs for r in run.get("reactions", [])),
         )
@@ -996,6 +997,7 @@ def molecular_sheets(book, document):
             "protons",
             "analysis_ids",
             "reason",
+            "solvation_keywords_by_species",
         ],
         document["reactions"],
     )

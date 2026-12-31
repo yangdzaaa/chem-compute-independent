@@ -116,6 +116,8 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB"}},"engine":"gaussian"}}
 ```
 
+同一反应的溶剂核对：`conditions.environment` 与 `solvation_model` 是声明；`route_corrections` 和 `solvation_keywords_by_species` 只列日志中可见的模型关键词，不证明全部介质设置相同。一个物种的构象或同一步的参与物（包括 TS 和交换参照）不能把 CPCM、SMD 混算。不同介质或理论层级请分列 `cases` 独立核算；未参与本式的物种不改变本式判定。
+
 若两端各按一个整体计算，且 TS、反应物与产物各采用一个驻点，可在 `phase="next"` 明确给出热条件和三处简并度。仅在 `endpoints_matched` 后，将返回的 `reaction_request` 原样作为本工具的下一次输入。它锁定三处驻点、两向路径与原子映射，不预判热化学合格。逐项检查温度、标准态、虚频及正逆势垒；如需以虚频矢量验证起步方向，在 `thermal` 显式指定 `irc_min_abs_mode_overlap`，没有位移证据时不应报告势垒。分离反应物、不同化学计量或多构象集合须分别建模。
 
 `write_stationary_xyz=true` 另在项目内写入三份带电荷、多重度与来源摘要的 ExtXYZ，路径见 `structures`。两端是经核验的优化极小值，不是 IRC 的末步坐标。只需热表时可省略该选项。
