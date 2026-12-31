@@ -529,8 +529,21 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 or arguments.keys() - {"backend", "workdir", "task_family", "mode", "elastic_stress_series",
                                        "workers", "reuse_observations"}):
             raise ValueError("elastic_stress_series_requires_separate_local_elastic_eos_workdir")
+        spec = arguments["elastic_stress_series"]
+        if ("plan_id" in spec) == ("modeling_request" in spec):
+            raise ValueError("elastic_series_requires_one_source")
+        if "point_keys" in spec and mode == "acceptance":
+            raise ValueError("elastic_point_keys_only_for_preflight")
+        if "plan_id" in spec:
+            from servers.vasp_elastic_archive import inspect_archived_elastic
+
+            try:
+                return inspect_archived_elastic(Path(arguments["workdir"]), spec, preflight=mode != "acceptance")
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                reason = str(exc) if str(exc).startswith(("elastic_", "specialized_")) else "elastic_archive_invalid"
+                return {"status": "needs_attention", "blockers": [reason], "can_promote_to_success": False}
         return specialized.inspect_elastic_series(
-            Path(arguments["workdir"]).resolve(), arguments["elastic_stress_series"]["modeling_request"],
+            Path(arguments["workdir"]).resolve(), spec["modeling_request"],
             preflight=mode != "acceptance", cache=_family_cache(arguments, Path(specialized.__file__)),
             point_keys=arguments["elastic_stress_series"].get("point_keys"),
             workers=arguments.get("workers", 1),

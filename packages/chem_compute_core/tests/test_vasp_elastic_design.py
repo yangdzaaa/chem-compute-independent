@@ -202,3 +202,88 @@ def test_elastic_series_preflight_and_static_readback(tmp_path, monkeypatch):
     assert stale["retry_points"] == ["candidate-004"]
     assert stale["points"][5]["blocker"] == "specialized_output_cell_mismatch"
     assert "analysis" not in stale
+
+
+def test_saved_elastic_plan_uses_current_analysis_digest_without_live_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from chem_compute_campaign.specialized_vasp_workflow import _save
+    from chem_compute_core.workflow_envelope import StageReceipt, _receipt_ref, output_refs_sha256
+    from chem_compute_ops.research_plan_store import ResearchPlanStore
+    from chem_compute_vasp.modeling.specialized import read_specialized_observation
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    plan_id = "research-plan.elastic_fixture"
+    recipe = "vasp.elastic-lifecycle.v1"
+    request = _args()
+    request["strain_matrices"] = {"paired_cartesian_amplitudes": [0.01]}
+    parameters = {"policy": SPECIALIZED_POLICY}
+    entries = build_specialized_series("elastic", request, parameters)
+    execution = {
+        "incar_overrides": {"NSW": 0, "IBRION": -1, "ISIF": 2, "ENCUT": 400},
+        "kpoints": [1, 1, 1], "submit_authorized": True, "remote_workdir": "/example",
+    }
+    store = ResearchPlanStore(tmp_path)
+    store.write({
+        "plan_id": plan_id, "recipe_id": recipe,
+        "recipe_inputs": {"modeling_request": request, "analysis_parameters": parameters,
+                          "execution": execution},
+    })
+
+    def save(stage, data):
+        return _save(SimpleNamespace(
+            project_root=str(tmp_path), workflow_id=plan_id, recipe_id=recipe,
+            stage=SimpleNamespace(stage_id=stage), attempt_id="attempt.latest",
+        ), data)
+
+    rows, refs = [], []
+    for entry in entries:
+        folder = tmp_path / entry["key"]
+        _write_static(folder, entry["poscar"], request["source_structure"]["lattice_angstrom"])
+        observation = read_specialized_observation(str(folder), entry)
+        observation["artifact_hashes"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in folder.iterdir() if path.name != "POTCAR"
+        }
+        rows.append(observation)
+        refs.append(save(entry["key"] + "-parse", observation))
+        folder.rename(tmp_path / ("moved-" + entry["key"]))
+    [(tool, arguments)] = specialized_analysis_calls("elastic", request, parameters, rows)
+    analyzed = _call(tool, arguments)
+    save("analyze", {"kind": "elastic", "results": [], "observations": []})
+    ref = save("analyze", {"kind": "elastic", "results": [analyzed], "observations": rows,
+                           "scientific_qualification_passed": False, "claim_release": False})
+    receipt = StageReceipt(
+        workflow_id=plan_id, recipe_id=recipe, stage_id="analyze", attempt_id=ref.attempt_id,
+        state="completed", output_refs=[ref], input_refs=refs, input_hash=output_refs_sha256(refs),
+        predecessor_refs=[_receipt_ref(item) for item in refs],
+        output_collected=True, output_parsed=True, integrity_passed=True,
+    )
+    store.write_receipt(plan_id, {
+        "plan_id": plan_id, "status": "completed", "stage_receipts": [receipt.model_dump(mode="json")],
+    })
+    args = skill_example(
+        "chem-vasp-real-compute-runbook", "vasp_task_family_check", case="elastic_plan_readback"
+    )["arguments"]
+    args["workdir"] = str(tmp_path)
+    args["elastic_stress_series"]["plan_id"] = plan_id
+    result = _call("vasp_task_family_check", args)
+    assert result["status"] == "ok", result
+    assert result["analysis_record_sha256"] == ref.sha256
+    assert result["analysis"]["bulk_modulus_gpa"] == pytest.approx(60)
+    assert not result["live_files_checked"] and not result["scheduler_submit_performed"]
+    for row in csv.DictReader(StringIO(result["stiffness_csv"])):
+        assert row["plan_id"] == plan_id and row["analysis_record_sha256"] == ref.sha256
+    preview = _call("vasp_task_family_check", dict(
+        args, mode="preflight", elastic_stress_series={"plan_id": plan_id, "point_keys": ["candidate-003"]},
+    ))
+    [point] = preview["points"]
+    assert point["input_bundle_arguments"] == {
+        "incar_overrides": execution["incar_overrides"], "kpoints": [1, 1, 1],
+        "poscar_content": entries[4]["poscar"],
+    }
+    archived = tmp_path / ".chem-compute" / "specialized" / plan_id / f"analyze.{ref.sha256}.json"
+    archived.write_bytes(archived.read_bytes() + b" ")
+    stale = _call("vasp_task_family_check", args)
+    assert "stiffness_csv" not in stale and "analysis" not in stale
+    assert stale["blockers"] == ["specialized_record_hash_mismatch"]

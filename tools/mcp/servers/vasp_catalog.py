@@ -642,8 +642,12 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "object", "additionalProperties": False,
                         "description": "Local elastic_eos: preview or replay host and candidate-NNN "
                                        "static cells. Return clamped-ion stiffness and point residuals as CSV in GPa.",
-                        "required": ["modeling_request"],
+                        "oneOf": [{"required": ["modeling_request"]}, {"required": ["plan_id"]}],
                         "properties": {
+                            "plan_id": {
+                                "type": "string", "pattern": r"^research-plan\.[A-Za-z0-9_-]{8,64}$",
+                                "description": "With workdir=project root, replay the saved analyze receipt, not live files.",
+                            },
                             "modeling_request": {
                                 "type": "object", "description": "vasp_modeling_elastic_strains arguments.",
                             },

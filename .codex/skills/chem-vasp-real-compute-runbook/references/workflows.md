@@ -197,6 +197,24 @@ kbar × −0.1 and subtracts the host stress. Review `retry_points` and
 Two amplitudes return separate fits as well as the joint fit. No fit by itself
 confirms linearity, a stress-free host, convergence or stability.
 
+For an already analyzed `vasp.elastic-lifecycle.v1` plan, use its exact
+`plan_id` from `chem_compute_research_list_plans`, **not** a scheduler job ID.
+Use the project root as `workdir` and replace the entire modeling request with
+the ID. Example (substitute the saved project and plan):
+
+```json mcp=vasp_task_family_check case=elastic_plan_readback
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"task_family":"elastic_eos","workdir":"/project","backend":"local","mode":"acceptance","elastic_stress_series":{"plan_id":"research-plan.example123"}}}
+```
+
+This reads the saved analysis attempt and verifies its digest, ordered source
+observations and fit input. It does not reread live calculations, contact a queue
+or re-fit the data. Check `analysis_attempt_id`, `analysis_record_sha256` and
+`plan_status` separately from tool success. The archive is historical evidence,
+not proof that files have not changed. A selected preflight recovers the original
+static method arguments without inheriting paths or execution authorization.
+Use a fresh destination and review the potential choice and settings before
+compiling a replacement; use the local collection route to inspect new results.
+
 Save `stiffness_csv` and `points_csv` as UTF-8 without rewriting the
 line endings. The GPa matrix identifies its fit and the second table by SHA-256.
 The second table links the original stresses, engineering strains and signed
