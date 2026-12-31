@@ -401,6 +401,14 @@ export class TasksPane {
     this.selectedId = this.id(task);
     this.selectResult(this.selectedId);
     this.render();
+    // Overview and comparison links can select a row outside the scrollport.
+    // Move only this list, and only for an explicit selection, never polling.
+    if (!this.list.clientHeight) return;
+    const row = this.list.querySelector('button[aria-pressed="true"]')?.getBoundingClientRect();
+    if (!row) return;
+    const box = this.list.getBoundingClientRect();
+    if (row.top < box.top || row.height > this.list.clientHeight) this.list.scrollTop += row.top - box.top;
+    else if (row.bottom > box.bottom) this.list.scrollTop += row.bottom - box.bottom;
   }
 
   private recoveryWarning(task: Task): string {

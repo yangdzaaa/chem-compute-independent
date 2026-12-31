@@ -1762,3 +1762,26 @@ test("same snapshot refresh retains lazy task history; only explicit job changes
   resolve({task_id:"one",task_record_ref:"ref-one",events}); await late;
   assert.doesNotMatch(history().textContent,/701|702/);
 });
+
+test("opening a task reveals its row without moving the list on refresh", async () => {
+  const rows = [{task_id:"first"}, {task_id:"last"}];
+  const pane = new TasksPane(new Element("section"), {get:async()=>({tasks:rows})}, ()=>{}, ()=>false, ()=>{});
+  const list = pane.list;
+  list.clientHeight=200; list.scrollTop=0;
+  list.getBoundingClientRect=()=>({top:100,bottom:300});
+  list.querySelector=selector=>{
+    assert.equal(selector, 'button[aria-pressed="true"]');
+    const button=list.children.find(row=>row.attributes["aria-pressed"]==="true");
+    return {getBoundingClientRect:()=>{
+      const top=(button.dataset.taskId==="last"?900:100)-list.scrollTop;
+      return {top,bottom:top+45,height:45};
+    }};
+  };
+  await pane.selectTask("last");
+  assert.equal(list.scrollTop,645);
+  list.scrollTop=127;
+  await pane.refresh();
+  assert.equal(list.scrollTop,127);
+  await pane.selectTask("first");
+  assert.equal(list.scrollTop,0);
+});
