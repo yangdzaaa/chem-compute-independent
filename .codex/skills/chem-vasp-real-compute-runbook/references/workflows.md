@@ -282,11 +282,24 @@ For a cutoff–mesh interaction check at fixed geometry, supply the structure sn
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/cutoff-mesh","task_family":"convergence","mode":"acceptance","reuse_observations":true,"modeling_request":{"request_id":"cutoff-mesh","axis":"encut_kpoints","values":{"encut":[400,500],"kpoints":[[2,2,1],[4,4,1]]}},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.002,"interaction_tolerance_ev_per_atom":0.001,"max_additional_values":1}}}
 ```
 
+联合扫描用 `points[].energy_ev`（`energy_kind=e_0_energy`，每个模拟胞的零展宽能量），
+不是 `electronic_free_energy_ev`。按 `details.shift_pairs_from_to` 逐对检查：
+每项为末点减起点、再除以原子数。截断能变化依次用 000→002、001→003，
+网格变化用 000→001、002→003。交互项是密网格上的截断能变化减去疏网格上的变化。
+不存在统一的“最后一点”参考。两级都满足容差只给 `review`，不等于已选定收敛参数。
+独立单轴扫描要核对至少三点的剩余能量极差，最后两点相同不能排除振荡。
+
 Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. The reported SHA-256 covers the compressed bytes. The XML framing check hashes those bytes in the same pass. A cold point separately reads XML for Pymatgen interpretation. `replay.artifact_hash_bytes_read` measures bytes from provenance hashing, including the framing pass. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
 
 An `encut_kpoints` scan can be the primary review alongside independent `axis_checks` such as cutoff and vacuum. Supply each check's own `values` and `tolerance` and optionally its `max_additional_values`. Use the returned `missing_steps` to find the unresolved axis, then recover the listed points under its subdirectory.
 
 For receipt-bound acceptance, add `input_sha256_by_point` to the convergence arguments or to an individual `axis_checks` entry. For that scan, map every point key, including reference keys when present, to prepared hashes for POSCAR, INCAR, KPOINTS and POTCAR. A digest mismatch identifies the input to recover under `review_artifacts`. Successful points retain the input binding alongside XML readback.
+For receipt-bound, fixed-geometry cutoff or mesh scans, the verified POTCAR
+file hash is also compared across points. Distinct hashes with the same XML
+titles produce `incomparable_settings`; inspect `comparable_point_groups`
+and `differing_settings`. This flags unverified equivalence, not proof of
+different physics. Do not re-label an existing receipt to make it match.
+Unbound scans do not verify POTCAR bytes.
 
 ## 表面热力学与振动
 

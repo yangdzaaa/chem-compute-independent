@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 from _mcp_router_helpers import load_chem_mcp_server
 from _mcp_test_helpers import skill_example
 from jsonschema import validate
@@ -146,3 +147,104 @@ def test_collected_local_scan_matches_snapshot_and_isolates_wrong_mask(tmp_path)
     preview = retry["points"][2]["input_bundle_arguments"]
     assert preview["incar_overrides"]["ENCUT"] == 600
     assert preview["poscar_path"] == str(source) and preview["write"] is False
+
+
+def _joint_fixture(tmp_path, axis, energies):
+    """Use independent final energy and free-energy series on a skew three-site cell."""
+    from packages.chem_compute_campaign.tests.test_specialized_vasp_workflow import xml_for
+
+    poscar = (
+        "Al scan\n1\n6 0 0\n1 7 0\n2 1 8\nAl\n3\nDirect\n"
+        "0 0 0\n0.25 0.25 0.25\n0.5 0.5 0.5\n"
+    )
+    (tmp_path / "POSCAR").write_text(poscar)
+    fixture = {"structure": {
+        "lattice_angstrom": [[6, 0, 0], [1, 7, 0], [2, 1, 8]], "species": ["Al"] * 3,
+        "fractional_coordinates": [[0, 0, 0], [.25, .25, .25], [.5, .5, .5]],
+    }}
+    params = dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.001)
+    meshes = [[3, 2, 2], [6, 4, 4]]
+    if axis == "encut_kpoints":
+        values = {"encut": [380, 520], "kpoints": meshes}
+        params["interaction_tolerance_ev_per_atom"] = .0004
+    else:
+        values = [380, 420, 480, 520]
+        params["expected_settings"] = {"mesh": meshes[-1]}
+    args = dict(workdir=str(tmp_path), task_family="convergence", backend="local", mode="preflight",
+                modeling_request=dict(axis=axis, values=values, request_id="Al-grid",
+                                      structure_path="POSCAR", periodic_boundary_flags=[True]*3),
+                analysis_parameters=params)
+    planned = call(CHECK, args)
+    assert planned["status"] == "ok", planned
+    bindings = {}
+    for i, (point, energy) in enumerate(zip(planned["points"], energies, strict=True)):
+        req = point["input_bundle_arguments"]
+        directory = Path(req["workdir"])
+        directory.mkdir()
+        cutoff = req["incar_overrides"]["ENCUT"]
+        mesh = " ".join(map(str, req["kpoints"]))
+        (directory / "INCAR").write_text(f"ENCUT={cutoff}\nNSW=0\nIBRION=-1\n")
+        (directory / "KPOINTS").write_text(f"Gamma\n0\nGamma\n{mesh}\n0 0 0\n")
+        (directory / "POTCAR").write_text("synthetic dataset A\n")
+        (directory / "POSCAR").write_text(poscar)
+        (directory / "CONTCAR").write_text(poscar)
+        (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
+        xml = xml_for(fixture).replace(">-12<", f">{energy}<").replace(
+            f'name="e_fr_energy">{energy}<', f'name="e_fr_energy">{-22 - i}<'
+        ).replace("</parameters>", f'<i name="ENCUT">{cutoff}</i></parameters>').replace(
+            'type="int">1 1 1</v>', f'type="int">{mesh}</v>'
+        ).replace("</atominfo>", '<array name="atomtypes"><set><rc>'
+                  '<c>3</c><c>Al</c><c>27</c><c>3</c><c>PAW_PBE Al</c></rc></set></array></atominfo>')
+        (directory / "vasprun.xml").write_text(xml)
+        bindings[point["key"]] = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                                  for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR")}
+    args["modeling_request"]["expected_structure_sha256"] = planned["structure_source"]["expected_structure_sha256"]
+    return dict(args, mode="acceptance", reuse_observations=True, input_sha256_by_point=bindings)
+
+
+def test_joint_review_distinguishes_pinned_datasets_with_identical_titles(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = _joint_fixture(tmp_path, "encut_kpoints", [-21, -21.0009, -21.0015, -21.0021])
+    complete = call(CHECK, args)
+    report = complete["details"]
+    assert report["status"] == "review", report
+    assert report["cutoff_shifts_ev_per_atom"] == pytest.approx([-.0005, -.0004])
+    assert report["mesh_shifts_ev_per_atom"] == pytest.approx([-.0003, -.0002])
+    assert report["interaction_ev_per_atom"] == pytest.approx(.0001)
+    assert report["shift_pairs_from_to"] == {
+        "cutoff": [["point-000", "point-002"], ["point-001", "point-003"]],
+        "mesh": [["point-000", "point-001"], ["point-002", "point-003"]],
+    }
+    assert complete["points"][3]["energy_kind"] == "e_0_energy"
+    assert complete["points"][3]["electronic_free_energy_ev"] == -25
+    assert not complete["can_promote_to_success"]
+
+    path = tmp_path / "point-001" / "POTCAR"
+    path.write_text("synthetic dataset B\n")
+    damaged = call(CHECK, args)
+    assert damaged["retry_points"] == ["point-001"]
+    assert damaged["replay"]["hits"] == 3
+    assert damaged["points"][1]["review_artifacts"] == ["POTCAR"]
+    args["input_sha256_by_point"]["point-001"]["POTCAR"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    mixed = call(CHECK, args)
+    assert mixed["details"]["status"] == "incomparable_settings", mixed["details"]
+    assert mixed["details"]["differing_settings"] == ["potcar_sha256"]
+    assert mixed["details"]["comparable_point_groups"] == [["point-000", "point-002", "point-003"], ["point-001"]]
+    assert "interaction_ev_per_atom" not in mixed["details"]
+
+
+def test_joint_scan_does_not_hide_large_shift_or_two_point_tail(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    cross = _joint_fixture(tmp_path, "encut_kpoints", [-21.0, -20.976, -21.0, -21.0])
+    report = call(CHECK, cross)["details"]
+    assert report["status"] == "extend_series"
+    assert report["mesh_shifts_ev_per_atom"] == pytest.approx([.008, 0])
+    assert report["interaction_ev_per_atom"] == pytest.approx(-.008)
+    assert not report.get("recommended_input")
+    series = tmp_path / "encut"
+    series.mkdir()
+    single = _joint_fixture(series, "encut", [-21.0, -20.976, -21.0, -21.0])
+    tail = call(CHECK, single)["details"]
+    assert tail["status"] == "extend_series" and tail["recommended_value"] is None
+    assert tail["remaining_range_ev_per_atom"] == pytest.approx([.008, .008, 0, 0])
+    assert tail["refinement"]["stable_suffix_points"] == 2

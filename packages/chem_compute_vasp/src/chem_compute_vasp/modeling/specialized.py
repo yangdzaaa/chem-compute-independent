@@ -588,6 +588,10 @@ def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) 
         "axis": "encut_kpoints", "status": "review" if accepted else "extend_series",
         "scope": "two_level_cutoff_mesh_interaction_at_fixed_geometry",
         "cutoff_shifts_ev_per_atom": cutoff_shifts, "mesh_shifts_ev_per_atom": mesh_shifts,
+        "shift_pairs_from_to": {
+            "cutoff": [[rows[i]["key"], rows[i + 2]["key"]] for i in (0, 1)],
+            "mesh": [[rows[i]["key"], rows[i + 1]["key"]] for i in (0, 2)],
+        },
         "interaction_ev_per_atom": interaction, "tolerance_ev_per_atom": tolerance,
         "interaction_tolerance_ev_per_atom": interaction_tolerance,
         "point_keys": [row["key"] for row in rows], "fixed_settings": rows[0]["fixed_settings"],
@@ -858,6 +862,11 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                     hashed_bytes += count
 
                 observation = read_specialized_observation(str(directory), entry, observe_xml_read=count_xml_bytes)
+                # All four-input pins were checked above. Identical XML dataset
+                # labels alone cannot establish that two pinned POTCARs match.
+                if (expected_inputs and not parameters.get("observable")
+                        and request["axis"] in ("encut", "kpoints", "encut_kpoints")):
+                    observation["fixed_settings"]["potcar_sha256"] = digests["POTCAR"]
                 digests["OUTCAR"] = observation["outcar_sha256"]
                 digests[xml_name] = observation["xml_sha256"]
                 return {"artifact_sha256": digests, "observation": observation}
@@ -867,6 +876,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             )
             observed = record["observation"]
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
+                         energy_kind=observed["energy_kind"],
                          electronic_free_energy_ev=observed["electronic_free_energy_ev"],
                          reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
                          executed_scan_settings=observed["executed_scan_settings"],
