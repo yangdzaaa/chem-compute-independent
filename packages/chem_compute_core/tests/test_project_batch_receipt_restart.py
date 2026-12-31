@@ -13,6 +13,8 @@ pytest_plugins = ["test_project_execution_flow"]
 @pytest.mark.parametrize("receipt", [
     dict(scheduler_submit_attempted=True, scheduler_submit_outcome_known=False),
     dict(blockers=["scheduler_receipt_unconfirmed"]),
+    dict(scheduler_submit_attempted=True, scheduler_submission_confirmed=False),
+    dict(scheduler_request_sent=True, scheduler_submission_confirmed=False),
     dict(details={"submission": {"scheduler_submit_outcome_known": False}}),
 ])
 def test_batch_resume_after_interrupted_acknowledgement(project, receipt):
@@ -56,7 +58,7 @@ def test_batch_resume_after_interrupted_acknowledgement(project, receipt):
         result = first.result(timeout=10)
     assert result["progress"]["reconcile_task_ids"] == ["lost", "timeout"]
     lost = result["tasks"][1]["submission"]
-    assert lost["submission_uncertain"] and lost["scheduler_request_sent"] is None
+    assert lost["submission_uncertain"] and lost["scheduler_request_sent"] is receipt.get("scheduler_request_sent")
     assert not lost["retry_permitted"] and lost["task_card"]["next_action"] == "reconcile"
     key = {**args, **tasks[1]}
     assert latest_task(key)["submission_uncertain"] and submission_reserved(key)

@@ -530,6 +530,11 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         # submission_attempted flag even when the scheduler receipt was lost.
         if hydrated.get("backend") != "local" and any(
             submission_requires_reconciliation(layer, str(layer.get("status") or "").strip().lower())
+            or (
+                not (result.get("job_id") or result.get("job_ids"))
+                and layer.get("scheduler_submit_outcome_known") is not True
+                and (layer.get("scheduler_submit_attempted") is True or layer.get("scheduler_request_sent") is True)
+            )
             for layer in (result, submission)
         ):
             outcome["submission_uncertain"] = result["submission_uncertain"] = True
@@ -620,7 +625,8 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             result["blockers"] = [*(result.get("blockers") or []), str(exc)]
     if action == "submit" and hydrated.get("backend") != "local":
         result["persistence_status"] = "failed" if result.get("recording_error") else persistence
-        result["scheduler_request_sent"] = True if result.get("job_id") else (
+        sent = result.get("scheduler_request_sent") is True or submission.get("scheduler_request_sent") is True
+        result["scheduler_request_sent"] = True if result.get("job_id") or sent else (
             None if outcome["submission_uncertain"] else False
         )
         if result["persistence_status"] != "saved" or outcome["submission_uncertain"]:
