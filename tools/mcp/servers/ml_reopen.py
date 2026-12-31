@@ -1,11 +1,13 @@
 """Read one pinned project-local grouped regression receipt, never a serialized Python model."""
 
+import csv
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.electronic_table import project_table
 from chem_compute_ml.grouped_csv import (
     MAX_TABLE_BYTES,
     CandidateCsv,
@@ -34,6 +36,22 @@ class SavedRegression(BaseModel):
 
 class SavedElectronic(SavedRegression):
     """Pinned project JSON result from electronic-post/sumo_band_dos_render."""
+
+
+class ElectronicTable(SavedElectronic):
+    operation: Literal["electronic_table_v1"]
+    samples: list[str] | None = Field(default=None, min_length=1)
+    features: list[str] | None = Field(default=None, min_length=1)
+
+
+def saved_table(project: Path, request: JsonDict) -> JsonDict:
+    source = ElectronicTable.model_validate(request)
+    try:
+        return project_table(
+            _read_project_json(project, source), source.expected_file_sha256, source.samples, source.features,
+        )
+    except (AttributeError, IndexError, KeyError, TypeError, csv.Error) as exc:
+        raise ValueError("malformed_saved_electronic_table") from exc
 
 
 class GroupedParity(SavedRegression):

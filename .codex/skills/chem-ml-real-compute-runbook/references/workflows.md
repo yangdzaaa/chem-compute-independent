@@ -250,6 +250,36 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。
 
+### 查看已存的电子描述符与缺失来源
+
+将 `electronic-post/sumo_band_dos_render` 在 `dataset.detail=true` 下返回的完整结果
+另存为项目内 JSON（最多 32 MiB），核对文件摘要。摘要或分页不能代替完整结果。
+不重读原计算目录。按 `dataset.samples` 和 `dataset.feature_columns` 指定样本和性质，
+两者分别可省略以使用原顺序；最多选 8192 个单元格。以下为合成样本：
+
+```json mcp=ml_train_evaluate_predictions case=electronic-table
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"electronic_table_v1",
+    "receipt_path":"<absolute project path>/electronic.json",
+    "expected_file_sha256":"<file SHA-256>",
+    "samples":["4","2","3","1"],
+    "features":["metal.bader_net","dos.metal.s.unpolarized.center_ev"]
+  }
+}
+```
+
+- `receipt.export.content` 为每个样本一行的 CSV。零保留为数值；空值查相应
+  `_missing_reason` 列。每个性质有 `_unit` 列。按文本导入标识，避免电子表格自动改写。
+- `receipt.rows[].cells` 区分实际性质来源摘要、参考和原子索引，行首摘要是 XML 记录，
+  不是所有伴随文件的摘要。核对 `issues`、`source_check`、`source_blockers`；
+  声明的母体不代表已验证。工具成功读表不等于原计算成功。
+- `source_status` 为 `partial` 或 `blocked` 的表只能排查，即使选出的值都不缺失。
+  只有完整来源通过原有核对（`complete_dataset_checked=true`），才可按普通候选表规则
+  使用 `features` 和原 CSV，仍须核实单位、模型特征、窗口、任务与独立组；
+  没有验证标签，也不提交计算。原始电子矩阵训练继续使用下节入口。
+
 ### 从项目内电子分析结果建表
 
 用 `electronic-post/sumo_band_dos_render` 的完整成功结果，不能用分页明细、失败结果或摘要替代。

@@ -1058,6 +1058,10 @@ connected groups, or replace it by `leave_out_by="parent_id"` with complete
 rotation and distinct source identities. Explicit train/calibration/test splits
 still require coverage and the ordinary split metadata.
 
+To [inspect saved electronic descriptors and missing cells](references/workflows.md#查看已存的电子描述符与缺失来源),
+use `electronic_table_v1` with a pinned detailed result and optional ordered
+`samples` and `features`. Partial tables remain for inspection only.
+
 For a partially measured table set `rows.include_candidates=true`. Keep every
 `<column>_unit`, descriptor, group and status complete. Use `split=candidate`
 **only** with an empty active response. Leave split empty on labelled rows for

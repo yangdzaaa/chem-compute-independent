@@ -325,3 +325,94 @@ def test_saved_electronic_result_preserves_study_and_model_without_manual_copyin
     output["adsorption_study"]["observations"][0]["terms_ev"][0] += 1
     altered = save(output)
     assert "adsorption_evidence_mismatch" in ml(dict(request, feature_matrix=altered))["message"]
+
+
+def test_project_saved_partial_observations_with_zero_and_missing_values(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, ml, _, route = workflow
+    root = project / "partial-table"
+    root.mkdir()
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    args = import_module("test_electronic_survey").density_inputs(root)
+    del args["dataset"]["study"]
+
+    def render() -> JsonDict:
+        return route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+
+    path = root / "result.json"
+    bader, center = "metal.bader_net", "dos.metal.s.unpolarized.center_ev"
+    settings = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="electronic-table",
+    )["request"]
+
+    def save(result: JsonDict) -> JsonDict:
+        path.write_text(json.dumps(result))
+        return dict(settings, receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    full = render()
+    assert full["status"] == "ok"
+    response = ml(save(full))
+    assert "receipt" in response, str(response)[:500]
+    assert response["receipt"]["complete_dataset_checked"]
+    assert not response["training_executed"] and not response["receipt"]["training_ready"]
+    # Independent synthetic model, to verify the ordinary table prediction handoff.
+    descriptors = response["receipt"]
+    fitted = ml(dict(
+        operation="grouped_regression_v1", export_model=True, features=descriptors["features"],
+        target=dict(name="score", unit="1", source="synthetic"), trees=8, folds=3, seed=1,
+        rows=[dict(sample_id=f"t{i}", parent_id=f"p{i}", material_id=f"m{i}",
+                   values=[i / 10, i / 5], label=float(i)) for i in range(9)],
+    ))
+    assert "receipt" in fitted, str(fitted)[:500]
+    fit = fitted["receipt"]
+    model = root / "model.json"
+    model.write_text(json.dumps(fit))
+    pool = root / "descriptors.csv"
+    pool.write_bytes(descriptors["export"]["content"].encode())
+    query = dict(
+        operation="predict_grouped_v1", expected_sha256=fit["artifact_sha256"], features=descriptors["features"],
+        artifact=dict(receipt_path=str(model), expected_file_sha256=hashlib.sha256(model.read_bytes()).hexdigest()),
+        candidates=dict(csv_path=str(pool), target=fit["request"]["target"],
+                        expected_file_sha256=descriptors["export"]["sha256"]),
+    )
+    predicted = ml(query)
+    assert "receipt" in predicted, str(predicted)[:500]
+    assert [row["sample_id"] for row in predicted["receipt"]["predictions"]] == settings["samples"]
+    (root / "2/ACF.dat").unlink()
+    (root / "3.xml").unlink()
+    result = render()
+    assert result["status"] == "partial" and result["dataset"]["csv"] is None
+    request = save(dict(result_status="partial", result=result))
+    (root / "1.xml").unlink()  # Inspection must not reopen the calculation.
+    response = ml(request)
+    assert "receipt" in response, str(response)[:500]
+    table = response["receipt"]
+    assert table["source_status"] == "partial" and not table["complete_dataset_checked"]
+    assert not table["original_calculation_files_reread"] and not table["training_ready"]
+    assert table["missing_count"] == 3
+    output = table["export"]
+    assert output["sha256"] == hashlib.sha256(output["content"].encode()).hexdigest()
+    rows = list(csv.DictReader(io.StringIO(output["content"])))
+    assert [r["sample_id"] for r in rows] == settings["samples"]
+    assert list(rows[0])[5:7] == [bader, center]
+    assert all(r["status"] == "partial" and r[bader+"_unit"] == "e" and r[center+"_unit"] == "eV" for r in rows)
+    assert float(rows[0][bader]) == .5 and float(rows[1][center]) == 0
+    assert rows[1][bader] == "" and rows[1][bader+"_missing_reason"] == "file_missing_or_oversized"
+    assert rows[2][bader] == rows[2][center] == "" and rows[2][bader+"_missing_reason"] == "source_unavailable"
+    origin = table["rows"][0]
+    assert origin["task_id"] == "task4"
+    assert origin["cells"][bader]["source_sha256"] == hashlib.sha256((root/"4/ACF.dat").read_bytes()).hexdigest()
+    assert origin["cells"][bader]["atoms"] == [1]
+    single = ml(dict(request, samples=["4"], features=[center]))["receipt"]
+    assert not single["missing_count"] and single["source_status"] == "partial"
+    assert not single["complete_dataset_checked"]
+    intact = ml(dict(request, samples=["4"]))["receipt"]["export"]
+    pool.write_bytes(intact["content"].encode())
+    query["candidates"]["expected_file_sha256"] = intact["sha256"]
+    assert "grouped_csv_ineligible" in ml(query)["message"]
+    for options in (dict(samples=["1", "1"]), dict(features=["invented"])):
+        assert "unknown_or_duplicate" in ml(dict(request, **options))["message"]
+    result["dataset"]["rows"][0][center] = 22
+    assert "observation_mismatch" in ml(save(result))["message"]
+    assert "file_digest_mismatch" in ml(request)["message"]

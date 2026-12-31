@@ -81,6 +81,7 @@ from servers.ml_materialized_state_collection import tools as materialized_state
 from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
 from servers.ml_reopen import (
+    ElectronicTable,
     GroupedParity,
     SavedElectronic,
     SavedRegression,
@@ -88,6 +89,7 @@ from servers.ml_reopen import (
     read_table,
     reopen_electronic,
     reopen_regression,
+    saved_table,
 )
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
@@ -312,6 +314,9 @@ def tools() -> list[ToolSpec]:
                 " formula; evaluate_withheld=true compares a fixed formula on omitted rows, never refits."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
+                " electronic_table_v1 reads a pinned electronic-post detailed JSON (receipt_path, "
+                "expected_file_sha256); optional ordered samples and features select up to 8192 cells. "
+                "Inspect export.content, source_status, issues and missing reasons. Partial data remain review only."
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
@@ -563,7 +568,7 @@ def _evaluation_schema() -> JsonDict:
     props = schema["properties"]
     variants = [props["request"]]
     for model in (
-        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity,
+        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
@@ -813,6 +818,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "predict_grouped_v1",
             "feature_explanation_v1",
             "grouped_parity_v1",
+            "electronic_table_v1",
             "multiobjective_matrix_v1",
             "sparse_multiobjective_v1",
             "predict_multiobjective_v1",
@@ -825,6 +831,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if (operation in ("matrix_regression_v1", "predict_grouped_v1")
                         and isinstance(raw.get("feature_matrix"), dict) and "receipt_path" in raw["feature_matrix"]):
                     raw, electronic = reopen_electronic(project, raw)
+                if operation == "electronic_table_v1":
+                    return _preview_result(operation, mode, receipt=saved_table(project, raw))
                 if operation == "grouped_parity_v1":
                     return _preview_result(
                         operation, mode, receipt=parity_report(project, raw),
