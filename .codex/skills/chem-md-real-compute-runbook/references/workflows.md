@@ -555,6 +555,10 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 仅在时间与所有数值列完全一致时去掉跨文件重复前缀，冲突、重置或没有新增记录则停下核对原始输出。按合并后的时间序列做分块或去相关，不跨缺口补点。`gromacs_dhdl.windows[].segments` 记录各段哈希、去重数及原始数值行至合并行的对应关系。BAR/MBAR 可用 `include_sample_indices` 查看各段保留的零基数值行号，不计注释和表头。连续时钟不证明重启因果链，也不证明副本独立、平衡或自由能收敛。
 
+**带走估计与诊断。** 在原生 XVG 请求中加入 `project_root` 即可用项目内相对路径，默认只读。要导出，再传 `execute=true` 和 `dhdl_report={"destination":"review","compact":true}`；目录须为新目录。保留 `analysis.json`、`manifest.json`、`windows.csv`、`estimates.csv`、`dhdl.png` 与可编辑的 `dhdl.plot.json`，完整矩阵和已请求的行号存入分析文件，紧凑响应不重复传大表。
+
+TI 图用实际 λ 和时间平均导数；BAR 是相邻态对的差值，不能把每对误差独立相加。两者的误差棒仅在请求分块且可用时表示块均值的标准误。MBAR 以首个采样态为参考，按原生状态编号标出采样态和只回评的目标态，误差棒用 PyMBAR 的标准不确定度。`state-pairs.csv` 按原生编号列出所有矩阵元素和有方向的重叠，不把回评态当作连通证据。权重有效样本数描述权重集中程度，不等于按时间自相关估计的独立样本数。
+
 原生 TI 和 BAR 都报告末态减初态的自由能差。以下反向窗口按 1 → 0.5 → 0 积分，核对 `result_state_indices`、`uncertainty.lambda_values` 和导数列 `derivative_column`。带状态标记的 XVG 需按原生方式读取，以免误把势能列当成导数。若导数标签与窗身份不符，检查原始 MDP 和文件来源，必要时重新导出。无状态索引的均值、`ti_windows` 和纯数值 TI 仍从最小 λ 积分到最大 λ。分块区间不涵盖 λ 网格误差，短轨迹只用于流程验证。[GROMACS 自由能积分公式](https://manual.gromacs.org/2022.2/reference-manual/algorithms/free-energy-calculations.html#equation-eqdela)
 
 ```json mcp=md_analysis_free_energy case=gromacs_dhdl_reverse_ti

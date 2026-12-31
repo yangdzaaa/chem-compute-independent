@@ -668,6 +668,12 @@ def tools() -> list[ToolSpec]:
                         "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                     }, required=["lambda", "time_ps", "dudlambda_kj_mol"]),
                 },
+                "project_root": {"type":"string","minLength":1,"description":"Scope all native XVG windows and continuations to one project, including relative paths."},
+                "execute":{"type":"boolean","default":False},
+                "dhdl_report":object_schema({
+                    "destination":{"type":"string","minLength":1},
+                    "compact":{"type":"boolean","default":False},
+                },required=["destination"]) | {"description":"Write native GROMACS TI, BAR or MBAR analysis JSON, state and window CSV, PNG and editable plot into a new directory. Requires project_root and execute=true. Compact returns estimates and manifest; the archive keeps full matrices and requested sample indices."},
                 "gromacs_dhdl_windows": {
                     "type": "array", "minItems": 2, "maxItems": 128,
                     "items": object_schema({
@@ -1580,9 +1586,37 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
         mbar_delta,
     )
     options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
+    project = options.pop("project_root", None)
+    report = options.pop("dhdl_report", None)
+    destination = None
     try:
+        if bool(report) != options.pop("execute", False) or (report and not project):
+            raise ValueError("dhdl_report requires project_root and execute=true; no other writes supported")
+        if project:
+            if "gromacs_lambda_states" not in options:
+                raise ValueError("DHDL project reports require native GROMACS lambda states")
+            paths = _project_paths(project)
+            windows = []
+            for row in options["gromacs_dhdl_windows"]:
+                item = {**row, "path":str(paths.file(row["path"]))}
+                if "continuations" in row:
+                    item["continuations"] = [
+                        {**part, "path":str(paths.file(part["path"]))}
+                        for part in row["continuations"]
+                    ]
+                windows.append(item)
+            options["gromacs_dhdl_windows"] = windows
+            if report:
+                try:
+                    destination = paths.destination(report["destination"])
+                except FileExistsError as exc:
+                    raise ValueError("DHDL destination_already_exists") from exc
         if "gromacs_lambda_states" in options:
             result = estimate_gromacs_dhdl(options)
+            if report and destination is not None:
+                from chem_compute_md.dhdl_report import write_dhdl_report
+
+                result = write_dhdl_report(destination, result, readiness, report.get("compact", False))
         elif options.get("method") == "mbar":
             result = mbar_delta(options)
         else:
@@ -1598,7 +1632,7 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
                 "scientific_qualification_passed": False,
             }
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         return md_boundary_payload(
             {
                 "status": "blocked",
