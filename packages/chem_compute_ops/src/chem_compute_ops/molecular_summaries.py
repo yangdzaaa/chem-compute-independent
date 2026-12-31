@@ -1,7 +1,11 @@
 """Concurrent independent output snapshots. Changed bytes always invalidate a summary."""
 
+import hashlib
+import json
 import os
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +222,97 @@ def _optimization_comparisons(rows: list[dict[str, Any]]) -> list[dict[str, Any]
             **({"same_geometry_as_output": same} if same != output else {}),
         })
     return comparisons
+
+
+FollowupWriter = Callable[[str, bytes], dict[str, Any]]
+
+
+@contextmanager
+def staged_followup_outputs(service: Any) -> Iterator[FollowupWriter]:
+    # Detect pre-existing conflicts across the whole selection. The normal
+    # revision-aware writer still checks each file against concurrent changes.
+    pending: dict[str, tuple[bytes, dict[str, Any]]] = {}
+
+    def reserve(path: str, contents: bytes) -> dict[str, Any]:
+        if path in pending:
+            raise ValueError("duplicate_optimization_followup_path")
+        try:
+            existing = service.files.get(path, content=False)
+        except ProjectFileError as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            if existing.get("hash") != hashlib.sha256(contents).hexdigest():
+                raise ValueError("optimization_followup_path_conflict:" + path)
+        receipt: dict[str, Any] = {}
+        pending[path] = (contents, receipt)
+        return receipt
+
+    yield reserve
+    for path, (contents, receipt) in pending.items():
+        receipt.update(service._binary(path, contents))
+
+
+def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupWriter) -> dict[str, Any]:
+    """Recheck every selected output from a saved review before writing the first deck."""
+    from chem_compute_core.molecular_followup import save_followup, validated_followup
+
+    params = request["parameters"]
+    selection = params["optimization_selection"]
+    if (set(params) != {"optimization_selection"} or not isinstance(selection, dict)
+            or set(selection) != {"outputs", "expected_sha256"} or "segment_index" in request or "task_id" in request):
+        raise ValueError("explicit_optimization_summary_selection_required")
+    raw, digest = service._source(request["source_path"])
+    if digest != selection["expected_sha256"]:
+        raise ValueError("optimization_summary_revision_mismatch")
+    summary = json.loads(raw)
+    if not isinstance(summary, dict) or summary.get("schema_version") != "molecular.summary.v1":
+        raise ValueError("molecular_summary_required")
+    rows, outputs = summary["rows"], selection["outputs"]
+    if (not isinstance(outputs, list) or not outputs
+            or any(type(i) is not int or not 1 <= i <= len(rows) for i in outputs)
+            or len(set(outputs)) != len(outputs)):
+        raise ValueError("distinct_one_based_review_outputs_required")
+    engine = request["engine"]
+    version, reader = service.readers[engine]
+    staged = []
+    seen: set[str] = set()
+    for output in outputs:
+        entry = rows[output - 1]
+        review = entry.get("optimization") or {}
+        if entry.get("engine") != engine or entry.get("status") != "available" or review.get("status") != "ready":
+            raise ValueError(f"output_{output}_not_ready_for_{engine}_followup")
+        proposal = review["followup_request"]
+        options = proposal["parameters"]
+        pin = options["optimization_source"]
+        if (proposal["engine"] != engine or pin["path"] != entry["path"] or pin["segment_index"] != entry["segment"]
+                or pin["expected_sha256"] != entry["sha256"]
+                or pin["expected_segment_sha256"] != entry["reviewed_segment"]["sha256"]
+                or pin.get("candidate_id") != entry.get("echoed_candidate_id")):
+            raise ValueError("optimization_summary_source_mismatch")
+        if "task_id" in entry:
+            source = _summary_task_source(service, {**pin, "task_id": entry["task_id"], "engine": engine})
+            if any(source.get(k) != entry.get(k) for k in ("task_analysis_id", "calculation_id")):
+                raise ValueError("task_analysis_identity_mismatch")
+        # Do not execute a saved tool call or trust its output destination.
+        job = {"engine": engine, "output_stem": request["output_stem"], "parameters": options}
+        candidate, inputs = validated_followup(job, service._source, reader)
+        if candidate["candidate_id"] != review["candidate_id"]:
+            raise ValueError("optimization_summary_geometry_mismatch")
+        if candidate["candidate_id"] in seen:
+            raise ValueError("duplicate_optimized_geometry_selected")
+        seen.add(candidate["candidate_id"])
+        candidate.update(output=output, optimization_source=pin)
+        if "task_id" in entry:
+            candidate["optimization_task_id"] = entry["task_id"]
+        staged.append((job, candidate, inputs))
+    for job, candidate, inputs in staged:
+        save_followup(job, candidate, inputs, reserve)
+    return {"status": "ok", "result": {
+        "status": "complete", "engine": engine, "source_path": request["source_path"],
+        "source_sha256": digest, "reader": version, "candidates": [item[1] for item in staged],
+        "scientifically_qualified": False,
+    }}
 
 
 def summaries(service, request):

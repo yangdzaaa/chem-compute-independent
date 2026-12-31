@@ -41,11 +41,16 @@ class ProjectAnalysisService:
 
         params=request["parameters"]
         engine=request["engine"]
-        if "optimization_source" in params:
+        if "optimization_selection" in params or "optimization_source" in params:
             from chem_compute_core.molecular_followup import followup_inputs
 
-            version, reader = self.readers[engine]
-            return followup_inputs(request, self._source, version, reader, self._binary)
+            from .molecular_summaries import selected_followups, staged_followup_outputs
+
+            with staged_followup_outputs(self) as save:
+                if "optimization_selection" in params:
+                    return selected_followups(self, request, save)
+                version, reader = self.readers[engine]
+                return followup_inputs(request, self._source, version, reader, save)
         raw,digest=self._source(request["source_path"])
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         metadata: dict[str, Any] = {}

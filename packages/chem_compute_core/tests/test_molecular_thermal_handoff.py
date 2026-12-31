@@ -2073,7 +2073,15 @@ def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(an
     assert verified["parameters"]["optimization_source"] == good["thermal_source"]
     candidate, = call(**verified)["candidates"]
     assert candidate["multiplicity"] == 2
+    saved = call(**review, output_path=task + "-review.json")
+    replay = _example(engine, "selected_optimized_inputs")
+    replay.update(source_path=saved["path"], output_stem=followup["output_stem"])
+    replay["parameters"]["optimization_selection"].update(outputs=[1], expected_sha256=saved["sha256"])
+    selected, = call(**replay)["candidates"]
+    assert selected["optimization_task_id"] == task
+    assert selected["artifacts"]["frequency"]["reused"] is True
     log.write_text(opt.replace("0.97", "0.98"))
+    assert call(**replay)["status"] == "blocked"
     review["parameters"]["sources"] = [source]
     stale, = call(**review)["rows"]
     assert stale["status"] == "blocked" and "thermal_source" not in stale
@@ -2154,3 +2162,75 @@ def test_summary_reviews_optimization_before_offering_followup(analysis, engine)
     assert sorted(item["artifacts"]) == ["frequency", "single_point"]
     (root / sources[0]["path"]).write_text(wrong)
     assert call(**followup)["blockers"] == ["optimization_source_revision_mismatch"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_select_saved_optimization_outputs_then_review_child_titles(analysis, engine):
+    root, call = analysis
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    specs = _example(engine, "thermal_sources")["parameters"]["sources"]
+    files = []
+    study = dict(operation="output_summaries", output_stem=f"batch-{engine}", output_path=f"review-{engine}.json",
+                 parameters=dict(sources=[], optimization_review={engine: options}))
+    for i, distance in enumerate(["0.97", "0.98", "0.97", "0.97"]):
+        (opt, freq, _), _, _ = _outputs(engine, str(i) * 64)
+        path = root / f"batch-{engine}-{i}.out"
+        path.write_text((freq if i == 3 else opt).replace("0.97", distance))
+        files.append(path)
+        study["parameters"]["sources"].append(dict(specs[0], path=path.name))
+    saved = call(**study)
+    assert saved["optimization_counts"] == {"ready": 3, "blocked": 1}
+    stem = f"chosen-{engine}"
+    request = _example(engine, "selected_optimized_inputs")
+    request.update(source_path=study["output_path"], output_stem=stem)
+    choice = request["parameters"]["optimization_selection"]
+    choice["expected_sha256"] = saved["sha256"]
+    reviewed = call(**request)
+    assert reviewed["status"] == "complete", reviewed
+    assert [item["output"] for item in reviewed["candidates"]] == [2, 1]
+    assert len(list(root.glob(stem + "-*"))) == 4
+    assert all(a["reused"] for item in call(**request)["candidates"] for a in item["artifacts"].values())
+    chosen, other = reviewed["candidates"]
+    assert chosen["candidate_id"] != other["candidate_id"]
+    assert chosen["optimization_source"]["path"] == files[1].name
+    child_sources = []
+    for role, part in (("frequency", 1), ("single_point", 2)):
+        text = (root / chosen["artifacts"][role]["path"]).read_text()
+        assert "0.980000" in text and chosen["candidate_id"] in text
+        sample = _outputs(engine, chosen["candidate_id"])[0][part].replace("0.97", "0.98")
+        line = next(line for line in text.splitlines() if line.startswith("#" if engine == "gaussian" else "!"))
+        path = root / f"child-{engine}-{role}.out"
+        path.write_text(line + "\n" + sample.split("\n", 1)[1])
+        child_sources.append(dict(chosen["review_sources"][role], path=path.name))
+    child_sources.append(dict(other["review_sources"]["frequency"], path=child_sources[0]["path"]))
+    children = call(operation="output_summaries", parameters=dict(sources=child_sources, include_thermal_sources=True))
+    freq_result, sp_result, wrong = children["rows"]
+    assert wrong["reason"] == "candidate_title_missing_or_mismatched" and "thermal_source" not in wrong
+    thermal = _example(engine, "thermal_correction")
+    member = thermal["parameters"]["species"]["OH"]["conformers"][0]
+    member.update(freq_result["thermal_source"])
+    member["optimization"].update(chosen["optimization_source"])
+    member["single_point"].update(sp_result["thermal_source"])
+    assert call(**thermal)["status"] == "complete"
+    request["output_stem"] = "collision-" + stem
+    conflict = root / ("collision-" + other["artifacts"]["single_point"]["path"])
+    conflict.write_text("Existing calculation")
+    assert call(**request)["status"] == "blocked"
+    report = call(operation="load", path=study["output_path"])["document"]
+    one = report["rows"][0]["optimization"]["followup_request"]
+    single = call(**dict(one, output_stem=request["output_stem"]))
+    assert single["blockers"] == ["optimization_followup_path_conflict:" + conflict.name]
+    assert conflict.read_text() == "Existing calculation"
+    assert list(root.glob("collision-" + stem + "-*")) == [conflict]
+    request["output_stem"] = "refuse-" + stem
+    for indices in ([1, 1], [1, 3], [1, 4], [1, 0], [1, 5]):
+        choice["outputs"] = indices
+        assert call(**request)["status"] == "blocked"
+    choice["outputs"] = [2, 1]
+    files[0].write_text(files[0].read_text() + "\n")
+    assert call(**request)["blockers"] == ["optimization_source_revision_mismatch"]
+    assert not list(root.glob(request["output_stem"] + "-*"))
+    choice["expected_sha256"] = "0" * 64
+    assert call(**request)["blockers"] == ["optimization_summary_revision_mismatch"]

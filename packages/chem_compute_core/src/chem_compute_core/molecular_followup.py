@@ -83,6 +83,24 @@ def validated_followup(
     return record["optimized_candidate"], record["inputs"]
 
 
+def save_followup(
+    request: Row, row: Row, inputs: dict[str, str], save: Callable[[str, bytes], Row],
+) -> None:
+    """Label the child outputs with the new geometry, never the pre-optimization title."""
+    engine = request["engine"]
+    stem = request["output_stem"] + "-" + row["candidate_id"][:16]
+    suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
+    row["artifacts"] = {
+        role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
+    }
+    level = "SCF" if engine == "gaussian" else "FINAL"
+    row["review_sources"] = {
+        role: {"engine": engine, "candidate_id": row["candidate_id"],
+               "level": level if role == "frequency" else request["parameters"]["single_point_model"]["method"]}
+        for role in inputs
+    }
+
+
 def followup_inputs(
     request: Row, read_source: Callable[[str], tuple[bytes, str]], version: str,
     reader: Callable[..., Row], save: Callable[[str, bytes], Row],
@@ -91,11 +109,7 @@ def followup_inputs(
     engine = request["engine"]
     pin = request["parameters"]["optimization_source"]
     path, digest = pin["path"], pin["expected_sha256"]
-    stem = request["output_stem"] + "-" + row["candidate_id"][:16]
-    suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
-    row["artifacts"] = {
-        role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
-    }
+    save_followup(request, row, inputs, save)
     return {"status": "ok", "result": {
         "status": "complete", "engine": engine, "source_path": path, "source_sha256": digest,
         "optimization_source": pin, "reader": version, "candidates": [row], "scientifically_qualified": False,

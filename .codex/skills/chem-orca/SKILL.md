@@ -411,6 +411,14 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 导出 XLSX 的 **Optimization review** 按输出编号查任务、来源、预期和实际状态、拒绝原因及可复查的续算请求。完整清单里，同一引擎下同一声明分子与模型、通过复核的 Gaussian SCF 或 ORCA FINAL 各自在至少两条结果间比较；`reference_output` 是该组最低电子能的输出编号（从 1 开始），`relative_electronic_kj_mol` 为电子能差，不是自由能。分页和变动清单不作局部排序。`same_geometry_as_output` 仅指按当前顺序进入后续计算的几何标识相同，不判断等价位点、简并度或旋转后重合。
 
+一次选择几份时，先用 `output_summaries.output_path` 保存完整审查 JSON，并对同一份报告导出 XLSX。按表中 **output** 的 1 基编号填写 `outputs`（不要填零基段号或全局 `batch_index`），`expected_sha256` 用保存 JSON 的实际回执摘要，以下为占位值。一次只选同引擎的已通过项。任一所选源过期、重复选择相同几何或不合格，先更新选择，不开始写入。
+
+```json mcp=visualization_molecular_analysis case=selected_optimized_inputs
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"operation":"conformer_inputs","engine":"orca","project_root":"/path/to/project","source_path":"review.json","output_stem":"chosen","parameters":{"optimization_selection":{"outputs":[2,1],"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}}
+```
+
+取各项 `candidates[].review_sources.frequency` 和可选的 `.single_point`，每项仅补实际 `path`、段号或已分析的 `task_id`，按原候选标题用 `output_summaries` 回审。频率和单点各自取 `thermal_source`；母优化取所选项的 `optimization_source`，热表仍须给出几何匹配容差及简并度。
+
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"orca","path":"oh-opt.out","level":"FINAL"},{"engine":"orca","path":"oh-freq.out","level":"FINAL"},{"engine":"orca","path":"oh-sp.out","level":"MP2"}]}}}
 ```
