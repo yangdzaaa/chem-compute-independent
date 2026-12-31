@@ -656,6 +656,11 @@ def test_window_response_over_written_steps(invoke, metric):
     first = report["pathways"][0]
     assert first["switches_v"] == [] and not first["limit_in_window"]
     assert first["feasible_window_v"] == [0.45, 0.5]
+    cfg["potential_comparison"]["window_v"] = [0.4, 0.6]
+    edge = invoke(FREE, doc)["che_profile"]["potential_comparison"]["pathways"][0]
+    assert edge["switches_v"] == [] and edge["limit_in_window"]
+    assert edge["feasible_window_v"] == [0.4, 0.6]
+    assert edge["points"][0]["largest_steps"] == ["form", "release"]
 
 
 def test_window_response_bounds_mixed_directions_and_she(invoke):

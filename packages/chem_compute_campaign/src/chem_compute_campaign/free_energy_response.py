@@ -41,16 +41,22 @@ def _response(path: Row, anchor: float, window: list[float]) -> Row:
             s["step_id"] for s in path["steps"] if s["status"] != "balanced"
         ])
     left, right = window
+    # Use the same voltage resolution as the CHE limiting-step comparison.
+    # An endpoint tie is not evidence for an additional interior segment.
+    def in_frame(value: float) -> float:
+        nearest = min(window, key=lambda edge: abs(value - edge))
+        return nearest if math.isclose(value, nearest, rel_tol=0, abs_tol=1e-12) else value
+
     steps = path["steps"]
     result["feasible_window_v"] = None
     if path["status"] == "resolved":
         lo, hi = path["potential_interval_v"]
-        start = left if lo is None else max(left, lo)
-        end = right if hi is None else min(right, hi)
+        start = left if lo is None else max(left, in_frame(lo))
+        end = right if hi is None else min(right, in_frame(hi))
         if start <= end:
             result["feasible_window_v"] = [start, end]
     limit = path["limiting_potential_v"]
-    result["limit_in_window"] = limit is not None and left <= limit <= right
+    result["limit_in_window"] = limit is not None and left <= in_frame(limit) <= right
 
     # The upper envelope of the steps is convex. Equal slopes can only
     # tie or stay ordered. Pop a line if its winning interval has vanished.
@@ -68,7 +74,7 @@ def _response(path: Row, anchor: float, window: list[float]) -> Row:
                 break
             hull.pop()
         hull.append((slope, intercept, crossing if hull else -math.inf))
-    switches = [v for _, _, v in hull if left < v < right]
+    switches = [v for _, _, v in hull if left < in_frame(v) < right]
 
     def point(voltage: float) -> Row:
         energies = {s["step_id"]: s["delta_g_ev"] + (voltage - anchor) * s["electrons_consumed"]
