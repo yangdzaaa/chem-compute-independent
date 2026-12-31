@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import ceil, floor, log10
 from typing import Any
 
 from chem_compute_core.molecular_analysis import identity
@@ -95,17 +96,19 @@ def _level_value(y: float) -> str:
     return f"{y:+.3g}" if y and (abs(y) < .005 or abs(y) >= 10000) else f"{y:+.2f}"
 
 
+def _energy_step(span: float) -> float:
+    base = 10.0 ** floor(log10(span / 6))
+    return next((k * base for k in (1, 2, 2.5, 5) if k * base >= span / 6), 10 * base)
+
+
 def _label_levels(plot: ScientificPlot) -> ScientificPlot:
     """Label plateaus in their own columns; a six-row legend can obscure the levels."""
-    from math import floor, log10
-
     from chem_compute_core.scientific_plot import PlotAnnotation
 
     values = [d.points[0].y for d in plot.datasets if d.points[0].y is not None]
     lower, upper = min(values), max(values)
     span = max(upper - lower, .001) if upper > lower else 1.0
-    base = 10.0 ** floor(log10(span / 6))
-    plot.y_axis.major_step = next((k * base for k in (1, 2, 2.5, 5) if k * base >= span / 6), 10 * base)
+    plot.y_axis.major_step = _energy_step(span)
     plot.y_axis.bounds = (lower - .08 * span, upper + .12 * span)
     plot.style.show_legend = False
     plot.style.title_font.size_pt = 14
@@ -232,3 +235,78 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
                         major_step=1, bounds=(-.5, len(levels)-.5)),
         y_axis=PlotAxis(label="Relative Gibbs energy", unit="kJ/mol"), datasets=datasets,
     ))
+
+
+def irc_iteration_plot(engine: str, report: dict[str, Any]) -> ScientificPlot:
+    """Discrete ORCA optimizations, not a reaction coordinate or a Gibbs barrier."""
+    from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
+
+    model = report.get("electronic_model")
+    if (engine != "orca" or report["status"] != "matched" or not model
+            or report.get("energy_scope") != "molecular"):
+        raise ValueError("irc_plot_requires_matched_molecular_orca_paths_and_model")
+    datasets = []
+    energies: list[float] = []
+    last = 0
+    for direction in ("forward", "reverse"):
+        record = report["records"][direction]
+        iterations = record.get("irc_iterations")
+        if not iterations or len(iterations) != record["trajectory"]["frame_count"]:
+            raise ValueError(direction + "_confirmed_irc_iterations_required")
+        points = [PlotPoint(point_id=str(row["iteration"]), x=row["iteration"], y=row["energy_hartree"])
+                  for row in iterations]
+        energies.extend(row["energy_hartree"] for row in iterations)
+        last = max(last, iterations[-1]["iteration"])
+        source = PlotSource(
+            engine=engine, parser_contract=record["reader"], segment_index=record["segment"]["segment_index"],
+            output_identity={file["path"]: {"sha256": file["sha256"]} for file in (record, record["trajectory"])},
+            data_status="complete", analysis_id=identity([engine, model, direction, record]),
+            data_note="Printed IRC iteration energies in Eh, checked against displaced XYZ frames. No TS energy.",
+            field_parameters=dict(electronic_model=model, direction=direction, endpoint=report["assignment"][direction],
+                                  state=record["state"], atom_map=record["atom_map"], segment=record["segment"],
+                                  path=record["path"], trajectory=record["trajectory"]),
+            point_sources={str(row["iteration"]): row for row in iterations},
+        )
+        series = PlotDataset(
+            dataset_id=direction, label=direction + " to " + report["assignment"][direction],
+            y_unit="Eh", points=points, source=source,
+        )
+        forward = direction == "forward"
+        series.style.marker = "circle" if forward else "square"
+        series.style.marker_hollow = not forward
+        series.style.marker_size_pt = 7 if forward else 11
+        series.style.color = "#0072B2" if forward else "#D55E00"
+        datasets.append(series)
+    lo, hi = min(energies), max(energies)
+    width = max(hi - lo, 1e-6)
+    # Spell out the absolute Hartree ticks: an automatic axis offset could
+    # otherwise make this look like a profile relative to an unobserved TS.
+    bottom, top = lo - .1 * width, hi + .28 * width
+    step = _energy_step(top - bottom)
+    decimals = max(1, 1 - floor(log10(step)))
+    ticks = {i*step: f"{i*step:.{decimals}f}" for i in range(ceil(bottom/step), floor(top/step) + 1)}
+    pad = max(.15, last * .04)
+    plot = ScientificPlot(
+        figure_id=identity(["irc-iterations-v1", report]), kind="scatter",
+        title=f"ORCA IRC optimization · {model['method']}/{model['basis']} · {model['environment']}",
+        x_axis=PlotAxis(label="Iteration within branch (0 = first displacement)", minor_ticks=0,
+                        major_step=max(1, (last + 9) // 10), bounds=(-pad, last + pad)),
+        y_axis=PlotAxis(label="Electronic energy", unit="Eh", bounds=(bottom, top), tick_labels=ticks),
+        datasets=datasets,
+    )
+    plot.style.legend_position = "upper left"
+    plot.style.legend_font.size_pt = 12
+    plot.style.axis_font.size_pt = 16
+    plot.style.tick_font.size_pt = 13
+    return plot
+
+
+def save_irc_plot(
+    service: Any, request: dict[str, Any], engine: str, report: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        plot = irc_iteration_plot(engine, report)
+    except ValueError as error:
+        return {"status": "blocked", "reason": str(error)}
+    saved: dict[str, Any] = service._save_plot(request, plot)
+    return saved

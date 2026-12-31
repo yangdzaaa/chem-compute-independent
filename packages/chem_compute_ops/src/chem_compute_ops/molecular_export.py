@@ -91,11 +91,27 @@ def molecular_sheets(book, document):
     def path_table(runs: Iterable[dict[str, Any]]) -> None:
         from chem_compute_core.molecular_irc import irc_witnesses
 
-        records = [
-            {**witness, "id": run.get("id"), "analysis_id": run.get("analysis_id"),
-             "temperature_k": run.get("conditions", {}).get("temperature_k")}
-            for run in runs for member in run.get("conformers", []) for witness in irc_witnesses(member)
-        ]
+        records, iterations = [], []
+        for run in runs:
+            for member in run.get("conformers", []):
+                for witness in irc_witnesses(member):
+                    record = {**witness, "id": run.get("id"), "analysis_id": run.get("analysis_id"),
+                              "temperature_k": run.get("conditions", {}).get("temperature_k")}
+                    records.append(record)
+                    original = member["irc"]["records"].get(witness["role"], {})
+                    for point in original.get("irc_iterations", []):
+                        iterations.append({
+                            **record, **point, "xyz_path": original["trajectory"]["path"],
+                            "xyz_sha256": original["trajectory"]["sha256"],
+                        })
+        if iterations:
+            table(
+                "IRC iterations",
+                ["id", "species", "index", "role", "match", "status", "iteration", "energy_hartree",
+                 "xyz_energy_hartree", "xyz_frame_index", "path_frame_index", "path", "sha256", "segment_index",
+                 "segment_sha256", "xyz_path", "xyz_sha256", "ts_path", "ts_sha256", "analysis_id"],
+                iterations,
+            )
         if records:
             table(
                 "IRC",

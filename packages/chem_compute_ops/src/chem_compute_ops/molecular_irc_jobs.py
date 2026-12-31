@@ -455,6 +455,8 @@ def _next_jobs(service, request, settings, stem):
     }
     if "single_point_model" in settings or "single_points" in settings:
         result["single_points"] = {"status": "waiting_for_endpoints"}
+    if request.get("plot_path"):
+        result["plot"] = {"status": "blocked", "reason": "irc_plot_requires_matched_endpoints"}
     if set(sources) == set(ROLES):
         checked = assess_paths(handoff, lambda _, role: dict(evidence[role]))
         result["endpoint_check"] = {
@@ -482,6 +484,10 @@ def _next_jobs(service, request, settings, stem):
                 except _OUTPUT_ERRORS as exc:
                     correction["reason"] = str(exc)
                 result["source_reads"] = len(snapshots)
+            if request.get("plot_path"):
+                from .molecular_plots import save_irc_plot
+
+                result["plot"] = save_irc_plot(service, request, engine, checked)
             if write_xyz:
                 result["structures"] = _stationary_xyz(service, stem, origins, checked, origin)
         return {"status": "ok", "result": result}

@@ -179,14 +179,14 @@ def _table_frames(role, table, origin, trajectory):
     lines = iter(raw.decode("utf-8").splitlines())
     numbers, _ = origin
     frames = [origin]
-    energies = []
+    iterations: list[dict[str, float | int]] = []
     stem = Path(source["path"]).name.removesuffix("_trj.xyz")
     for line in table.splitlines():
         fields = line.split()
         if not fields or not fields[0].isdecimal():
             continue
         if (
-            len(fields) != 5 or int(fields[0]) != len(energies)
+            len(fields) != 5 or int(fields[0]) != len(iterations)
             or not all(re.fullmatch(NUMBER, token) for token in fields[1:])
         ):
             raise ValueError(role + "_irc_iteration_table_invalid")
@@ -215,10 +215,15 @@ def _table_frames(role, table, origin, trajectory):
                 raise ValueError(role + "_invalid_frame")
             coords.append(xyz)
         frames.append((numbers, coords))
-        energies.append(value)
-    if len(energies) < 2 or any(line.strip() for line in lines):
+        # XYZ frame zero is displaced. The prepended TS is not an iteration
+        # and must never receive this energy or be drawn as an observed point.
+        iterations.append(dict(
+            iteration=int(fields[0]), energy_hartree=energy, xyz_energy_hartree=value,
+            xyz_frame_index=len(iterations), path_frame_index=len(frames) - 1,
+        ))
+    if len(iterations) < 2 or any(line.strip() for line in lines):
         raise ValueError(role + "_trajectory_frame_count_or_size_mismatch")
-    return frames, {**source, "frame_count": len(energies), "unit": "angstrom"}
+    return frames, {**source, "frame_count": len(iterations), "unit": "angstrom"}, iterations
 
 
 def _printed_masses(segment, numbers):
@@ -363,7 +368,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         if steps is None:
             if len(frames) != 1:
                 raise ValueError(role + "_orca_unique_ts_frame_required")
-            record["frames"], record["trajectory"] = _table_frames(
+            record["frames"], record["trajectory"], record["irc_iterations"] = _table_frames(
                 role, segment[points:completion], frames[0], trajectory,
             )
             record["points"] = list(range(record["trajectory"]["frame_count"]))

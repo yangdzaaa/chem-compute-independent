@@ -313,6 +313,10 @@ class ProjectAnalysisService:
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
             result = assess_paths(request.get("parameters") or {}, read)
+            if request.get("plot_path"):
+                from .molecular_plots import save_irc_plot
+
+                result["plot"] = save_irc_plot(self, request, engine, result)
             return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
             from .molecular_summaries import import_task_arrays, task_segment

@@ -1851,3 +1851,86 @@ def test_irc_path_and_minima_recovered_from_analyzed_tasks(analysis, engine):
     blocked = call(**request)
     assert blocked["directions"]["forward"]["reason"] == "irc_preparation_source_revision_mismatch"
     assert not blocked["jobs"] and "reaction_request" not in blocked
+
+
+def test_irc_iteration_plot_keeps_displaced_orca_points_separate_from_the_ts(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_irc import request
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "orca")
+    comparison = request("orca")
+    comparison["parameters"]["electronic_model"] = dict(method="HF", basis="def2-SVP", environment="gas")
+    comparison["plot_path"] = "orca-iterations.plot.json"
+    trajectories = {}
+    values = {}
+    for role, letter, label, finish in (("forward", "F", "forward", 1.85), ("reverse", "B", "backward", 1.08)):
+        output = root / (role + ".out")
+        trajectory = root / f"{role}_IRC_{letter}_trj.xyz"
+        values[role] = [-112.499, -112.5] if letter == "F" else [-112.498, -112.505]
+        trajectory.write_text("".join(
+            f"3\nCoordinates from ORCA-job {role}_IRC_{letter} E {energy-.0000002:.7f}\nC 0 0 0\nO 2.8 0 0\nH {x} 0 0\n"
+            for x, energy in zip((1.5 if letter == "F" else 1.3, finish), values[role], strict=True)
+        ))
+        trajectories[role] = trajectory
+        output.write_text(
+            output.read_text().split("IRC STEP 1")[0]
+            + f"Storing {label} trajectory in .... {trajectory.name}\n"
+            + "Iteration   E(Eh) dE(kcal/mol) max(|G|) RMS(G)\n"
+            + f"0 {values[role][0]} 0 0.01 0.001\n1 {values[role][1]} -0.6 0.001 0.0003\n"
+            + "*** THE IRC HAS CONVERGED ***\n****ORCA TERMINATED NORMALLY****\n"
+        )
+    report = call(**comparison)
+    assert report["status"] == "matched", report
+    assert report["plot"]["status"] == "saved"
+    tool = "visualization_scientific_plot"
+    graph = call(tool=tool, operation="load", path=comparison["plot_path"])["document"]
+    assert graph["kind"] == "scatter" and graph["y_axis"]["unit"] == "Eh"
+    assert graph["y_axis"]["tick_labels"]
+    assert all(float(value) < -112.49 for value in graph["y_axis"]["tick_labels"].values())
+    assert len(graph["datasets"]) == 2
+    for dataset in graph["datasets"]:
+        role = dataset["dataset_id"]
+        assert [p["x"] for p in dataset["points"]] == [0, 1]
+        assert [p["y"] for p in dataset["points"]] == values[role]
+        assert report["assignment"][role] in dataset["label"]
+        source = dataset["source"]
+        row = source["point_sources"][dataset["points"][0]["point_id"]]
+        assert row["xyz_frame_index"] == 0 and row["path_frame_index"] == 1
+        assert row["xyz_energy_hartree"] == pytest.approx(values[role][0] - 2e-7, abs=1e-10)
+        assert row["energy_hartree"] == values[role][0]
+        trajectory = trajectories[role]
+        digest = hashlib.sha256(trajectory.read_bytes()).hexdigest()
+        assert source["output_identity"][trajectory.name]["sha256"] == digest
+    exported = call(tool=tool, operation="export", path=comparison["plot_path"], output_stem="irc-profile", formats=["svg"])
+    assert exported["figure_identity"] == call(tool=tool, operation="validate", document=graph)["figure_identity"]
+    prepare = _example("orca", "irc_barrier")
+    prepare.update(plot_path="orca-verified.plot.json", output_stem="orca-iteration-study")
+    checked = call(**prepare)
+    assert checked["plot"]["status"] == "saved"
+    thermal = call(**checked["reaction_request"])
+    assert thermal["status"] == "complete"
+    workbook = "irc-iterations.xlsx"
+    call(operation="export_data", document=thermal, format="xlsx", output_path=workbook)
+    book = load_workbook(root / workbook, read_only=True)
+    headings, *rows = book["IRC iterations"].values
+    assert len(rows) == 4
+    for entry in rows:
+        point = dict(zip(headings, entry, strict=True))
+        assert point["energy_hartree"] == values[point["role"]][point["iteration"]]
+        assert point["xyz_path"] == trajectories[point["role"]].name
+        assert point["path_frame_index"] == point["xyz_frame_index"] + 1
+    book.close()
+    comparison["plot_path"] = "unsupported-iterations.plot.json"
+    without_model = deepcopy(comparison)
+    del without_model["parameters"]["electronic_model"]
+    assert call(**without_model)["plot"]["status"] == "blocked"
+    raw = trajectories["reverse"].read_text()
+    trajectories["reverse"].write_text(raw.replace("-112.4980002", "-115.0000000"))
+    mismatch = call(**comparison)
+    assert mismatch["blockers"] == ["reverse_trajectory_energy_mismatch"]
+    assert mismatch["plot"]["status"] == "blocked"
+    batch(root, "orca")
+    plain = call(**comparison)
+    assert plain["status"] == "matched" and plain["plot"]["status"] == "blocked"
+    assert not (root / comparison["plot_path"]).exists()
