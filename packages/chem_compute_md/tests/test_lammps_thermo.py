@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from chem_compute_md.lammps_project import inspect_deck
-from chem_compute_md.lammps_thermo import summarize
+from chem_compute_md.lammps_thermo import shear_inputs, summarize
 from chem_compute_md.project_engine import MdProjectEngine
 from packages.chem_compute_md.tests.test_aimd_mcp import _router
 from packages.chem_compute_md.tests.test_lammps_project import DECK
@@ -17,6 +17,10 @@ from packages.chem_compute_md.tests.test_lammps_project import DECK
 
 def _pressure(step):
     return 2 + np.cos(step * 0.07) + step / 1000
+
+
+def _shear(step):
+    return np.array([np.sin(step * 0.03), np.cos(step * 0.11), np.sin(step * 0.13) * 4])
 
 
 def _project(
@@ -27,6 +31,7 @@ def _project(
     drop=None,
     mismatch=False,
     clock_error=False,
+    shear=None,
     norm=False,
     column="Press",
     first_step=None,
@@ -35,6 +40,10 @@ def _project(
     dt = 1.25 if units == "real" else 0.00125
     deck = DECK.replace("units real", f"units {units}").replace("timestep 1", f"timestep {dt}")
     deck = deck.replace("thermo 10", "thermo 10\nthermo_style custom step time press etotal")
+    if shear:
+        deck = deck.replace("press etotal", "press etotal pyz pxy vol pxz")
+    if shear == "barostat":
+        deck = deck.replace("nvt temp 300 300 100", "npt temp 300 300 100 iso 1 1 1000")
     if restart:
         deck = deck.replace("read_data input.data", "read_restart previous.restart").replace(
             "minimize 0 1e-8 100 200\nreset_timestep 0\n", ""
@@ -52,12 +61,21 @@ def _project(
     text = f"units {units}\ntimestep {dt}\n"
     for lo, hi in blocks:
         text += "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Time Press TotEng\n"
+        if shear:
+            text = text.rstrip() + " Pyz Pxy Volume Pxz\n"
         for step in range(lo, hi + 1, 10):
             if step == drop:
                 continue
             time = step * dt + (dt if clock_error and step == 310 else 0)
             press = _pressure(step) + (10 if mismatch and step == start else 0)
-            text += f"{step} {time} {press} {-step / 100}\n"
+            text += f"{step} {time} {press} {-step / 100}"
+            if shear:
+                xy, xz, yz = _shear(step)
+                if shear == "boundary" and step == start:
+                    xz += 0.2
+                volume = 7999 if shear == "volume" and step == 310 else 8000
+                text += f" {yz} {xy} {volume} {xz}"
+            text += "\n"
         text += f"Loop time of 1 on 1 procs for {hi - lo} steps with 2 atoms\n"
     (root / "log.lammps").write_text(text)
 
@@ -115,8 +133,8 @@ def test_cannot_splice_disagreeing_logs(tmp_path):
 
 def test_lammps_thermo_stdio(tmp_path):
     pymbar = pytest.importorskip("pymbar")
-    first = _project(tmp_path / "first")
-    second = _project(tmp_path / "second", restart=True)
+    first = _project(tmp_path / "first", shear=True)
+    second = _project(tmp_path / "second", restart=True, shear=True)
     args = first | dict(lammps_restarts=[second], production_start_ps=0.075)
 
     async def invoke():
@@ -177,9 +195,81 @@ def test_lammps_thermo_stdio(tmp_path):
             np.testing.assert_allclose([p["x"] for p in pts], selected * 0.00125)
             np.testing.assert_allclose([p["y"] for p in pts], _pressure(selected) * 1.01325)
             assert (root / "thermo.png").read_bytes().startswith(b"\x89PNG")
+            await _verify_transport(session, tmp_path, args, selected)
             await call(error="changed", lammps_production=first["lammps_production"] | dict(dt=2))
             with (tmp_path / "second" / "log.lammps").open("a") as f:
                 f.write("# changed\n")
             await call(error="changed")
 
     asyncio.run(invoke())
+
+
+async def _verify_transport(session, root, source, steps):
+    from scipy.constants import Boltzmann
+
+    response = await session.call_tool(
+        "chem_compute_call_tool",
+        dict(
+            server="md-analysis",
+            tool="md_analysis_transport_properties",
+            arguments=dict(
+                project_root=str(root),
+                lammps_shear=source,
+                method="green_kubo",
+                property="viscosity",
+                temperature_k=300,
+                max_lag=6,
+                execute=True,
+                gk_report=dict(destination="transport"),
+                curve_page=dict(limit=2),
+            ),
+        ),
+    )
+    data = response.structuredContent
+    assert data["status"] == "ok", str(data)[:800]
+    result = data["result"]
+    assert len(result["running_estimate"]) == 2
+    meta = result["shear_source"]
+    assert meta["selected_rows"] == len(steps) and meta["boundary_duplicates"] == 2
+    assert meta["volume_nm3"] == 8 and meta["pressure_unit"] == "atm"
+    assert meta["integrator_dt_ps"] == pytest.approx(0.00125)
+    assert meta["sample_interval_ps"] == pytest.approx(0.0125)
+    raw = _shear(steps).T * 101325
+    v = raw - raw.mean(axis=0)
+    acf = np.array([(v[k:] * v[: len(v) - k]).mean(axis=0) for k in range(7)])
+    expected = (
+        np.cumsum((acf[1:] + acf[:-1]) * 0.5 * 1.25e-14, axis=0) * 8e-27 / (300 * Boltzmann) * 1000
+    )
+    saved = json.loads((root / "transport" / "analysis.json").read_text())["result"]
+    assert saved["units"] == "mPa*s"
+    np.testing.assert_allclose(saved["lag_ps"], np.arange(7) * 0.0125)
+    np.testing.assert_allclose(saved["running_estimate"][1:], expected, rtol=1e-10)
+    with (root / "transport" / "green-kubo.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 21
+    np.testing.assert_allclose(
+        [float(r["coefficient"]) for r in rows if float(r["lag_ps"]) > 0.07], expected[-1]
+    )
+
+
+def test_shear_requires_fixed_volume_and_matching_continuations(tmp_path):
+    def load(*runs):
+        return shear_inputs(
+            [(Path(r["path"]) / "log.lammps", r["lammps_production"]) for r in runs], "Press", 0
+        )
+
+    first = _project(tmp_path / "first", shear=True)
+    for label, match in [
+        (None, "Pxy"),
+        ("boundary", "boundary"),
+        ("barostat", "fixed-cell"),
+        ("volume", "Volume"),
+    ]:
+        second = _project(tmp_path / str(label), restart=True, shear=label)
+        with pytest.raises(ValueError, match=match):
+            load(first, second)
+    with pytest.raises(ValueError, match="uniform"):
+        load(_project(tmp_path / "missing", restart=True, shear=True, drop=310))
+    measured, meta = load(_project(tmp_path / "metal", restart=True, shear=True, units="metal"))
+    assert meta["pressure_to_bar"] == 1 and meta["volume_nm3"] == 8
+    np.testing.assert_allclose(measured["observable"], _shear(np.arange(200, 441, 10)).T)

@@ -113,8 +113,13 @@ def tools() -> list[ToolSpec]:
         "stage_steps":{"type":"array","minItems":2,"items":{"type":"integer","minimum":0}},
         "per_atom":{"type":"array","minItems":1,"items":{"type":"boolean"}},
         "restart":{"type":"boolean"},
+        "fixed_cell":{"type":"boolean"},
         "deck_sha256":digest, "log_sha256":digest, "manifest_sha256":digest,
     },required=["units","dt","stage_steps","per_atom","restart","deck_sha256","log_sha256","manifest_sha256"])
+    lammps_receipt = {"path":{"type":"string"},"column":{"type":"string"},"lammps_production":lammps_production}
+    lammps_restarts = {"type":"array","minItems":1,"maxItems":15,
+        "description":"Additional ordered LAMMPS project thermo_inputs with the same column and clock. All logs combined up to 32 MiB. Requires a shared step and agreeing selected value; does not establish checkpoint lineage.",
+        "items":object_schema(lammps_receipt,required=list(lammps_receipt))}
     step_clock = object_schema({
         "dt_ps": {"type": "number", "exclusiveMinimum": 0},
         "origin_ps": {"type": "number"},
@@ -525,9 +530,7 @@ def tools() -> list[ToolSpec]:
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
                     },
                     "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press or a supported energy column."},
-                    "lammps_restarts":{"type":"array","minItems":1,"maxItems":15,
-                        "description":"Additional ordered LAMMPS project thermo_inputs with the same column and clock. All logs combined up to 32 MiB. Requires a shared step and agreeing selected value; does not establish checkpoint lineage.",
-                        "items":object_schema({"path":{"type":"string"},"column":{"type":"string"},"lammps_production":lammps_production},required=["path","column","lammps_production"])},
+                    "lammps_restarts":lammps_restarts,
                     "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM or LAMMPS project only. Inclusive absolute simulation time, not elapsed production time."},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
                     "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
@@ -749,7 +752,13 @@ def tools() -> list[ToolSpec]:
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg or lammps_shear (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                },
+                "lammps_shear":object_schema({
+                    **lammps_receipt, "lammps_restarts":lammps_restarts,
+                    "production_start_ps":{"type":"number","minimum":0},
+                },required=list(lammps_receipt)) | {
+                    "description":"Pass project thermo_inputs and optional ordered lammps_restarts. Requires checked fixed-cell stages, uniform observations of Pxy, Pxz, Pyz and constant Volume. Uses real/metal units and measured volume; supply temperature_k separately."
                 },
                 "shear_xvg":{
                     "oneOf":[pressure_file, object_schema({
@@ -809,6 +818,8 @@ def tools() -> list[ToolSpec]:
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
+                {"properties":{"property":{"const":"viscosity"},"method":{"const":"green_kubo"}},
+                 "required":["project_root","lammps_shear","max_lag"]},
                 {"properties":{"property":{"const":"viscosity"}}, "required":["project_root","shear_xvg","volume_nm3"],
                  "oneOf":[{"properties":{"method":{"const":"green_kubo"}}},
                           {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
@@ -1269,6 +1280,19 @@ print(json.dumps({"libraries": mods, "executables": engines} if engines else mod
     return md_boundary_payload(result, evidence_ceiling="developer_tool_md_import_probe_only")
 
 
+def _lammps_logs(arguments: JsonDict, project: ProjectPaths | None = None) -> list[tuple[Path, JsonDict]]:
+    logs = []
+    for source in [arguments,*arguments.get("lammps_restarts", [])]:
+        if source["column"] != arguments["column"]:
+            raise ValueError("use the same column for every LAMMPS log")
+        if project is None:
+            log = _project_paths(source["path"]).file("log.lammps")
+        else:
+            log = project.file(Path(source["path"]) / "log.lammps")
+        logs.append((log,source["lammps_production"]))
+    return logs
+
+
 def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
@@ -1296,11 +1320,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
 
             if "openmm_production" in arguments:
                 raise ValueError("choose one thermo engine")
-            logs = [(paths.file("log.lammps"), arguments["lammps_production"])]
-            for follow in arguments.get("lammps_restarts", []):
-                if follow["column"] != column:
-                    raise ValueError("use the same column for every LAMMPS log")
-                logs.append((_project_paths(follow["path"]).file("log.lammps"), follow["lammps_production"]))
+            logs = _lammps_logs(arguments)
             result = summarize_lammps(logs, column, arguments.get("production_start_ps", 0), destination)
         else:
             from chem_compute_md.openmm_thermo import summarize
@@ -1569,22 +1589,32 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     report = options.pop("gk_report", None)
     project = options.pop("project_root", None)
     spec = options.pop("shear_xvg", None)
+    lammps = options.pop("lammps_shear", None)
+    if lammps and (
+        spec or options.get("property") != "viscosity" or method != "green_kubo"
+        or not 1 <= options.get("max_lag",0) <= 1024
+        or options.get("variable_volume")
+        or {"volume_nm3","observable","time_ps","flux","replicas","gk_stream_state","gk_stream_states",
+            "current_contributors","observable_unit","flux_unit"}.intersection(options)
+    ):
+        raise ValueError("lammps_shear requires standalone fixed-volume Green-Kubo viscosity, max_lag <= 1024")
+    supplied = bool(spec or lammps)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
-    if bool(project) != bool(report or spec):
-        raise ValueError("project_root is required with shear_xvg or gk_report")
+    if bool(project) != bool(report or supplied):
+        raise ValueError("project_root is required with a shear file or gk_report")
     paths = _project_paths(project) if project else None
     destination = None
     if report and paths is not None:
-        if method!="green_kubo" or not (spec or "gk_stream_states" in options) or (
+        if method!="green_kubo" or not (supplied or "gk_stream_states" in options) or (
             spec and (not 1<=options.get("max_lag",0)<=1024 or "gk_stream_state" in options)
         ):
-            raise ValueError("gk_report requires complete gk_stream_states or standalone shear_xvg with explicit max_lag <=1024")
+            raise ValueError("gk_report requires complete gk_stream_states or standalone shear source with explicit max_lag <=1024")
         try:
             destination = paths.destination(report["destination"])
         except FileExistsError as exc:
             raise ValueError("Green-Kubo destination_already_exists") from exc
-        page = options.get("curve_page", {"limit":128} if spec else None)
+        page = options.get("curve_page", {"limit":128} if supplied else None)
         options["curve_page"] = {"limit":1025}
     if spec and paths is not None and "runs" in spec:
         from chem_compute_md.shear_xvg import review_shear_runs
@@ -1592,7 +1622,15 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
     else:
         source = None
-        if spec and paths is not None:
+        if lammps and paths is not None:
+            from chem_compute_md.lammps_thermo import shear_inputs
+
+            series, source = shear_inputs(
+                _lammps_logs(lammps, paths), lammps["column"], lammps.get("production_start_ps", 0)
+            )
+            options.update(series)
+            options.setdefault("curve_page", {"limit": 128})
+        elif spec and paths is not None:
             from chem_compute_md.shear_xvg import load_shear
 
             options, source = load_shear(paths.file(spec["path"]), spec, method, options)

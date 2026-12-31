@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 
 from .online import analysis_times
 from .sampling_diagnostics import sampling_diagnostics
@@ -42,6 +43,9 @@ def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None
         stage_steps=[native["first_step"], *(r["end_step"] for r in stages)],
         per_atom=[r["thermo_per_atom"] for r in stages],
         restart=plan["restart_input"],
+        fixed_cell=all(
+            fix["style"] not in ("npt", "nph") for stage in stages for fix in stage["integrators"]
+        ),
         deck_sha256=plan["deck_sha256"],
         log_sha256=_sha(workdir / "log.lammps"),
     )
@@ -52,12 +56,13 @@ def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None
     )
 
 
-def summarize(
+def _observations(
     sources: list[tuple[Path, JsonDict]],
     column: str,
     start_ps: float,
-    destination: Path | None,
-) -> JsonDict:
+    extra: tuple[str, ...] = (),
+) -> tuple[JsonDict, NDArray[np.float64]]:
+    """Join checked stage endpoints once for a scalar or synchronous tensor."""
     if not math.isfinite(start_ps) or start_ps < 0 or column == "Time":
         raise ValueError("require a physical thermo observable and a nonnegative start time")
     if sum(path.stat().st_size for path, _ in sources) > 32 * 1024**2:
@@ -70,7 +75,7 @@ def summarize(
     chunks = []
     stages = []
     receipts = []
-    boundary: tuple[int, float] | None = None
+    boundary: tuple[int, NDArray[np.float64]] | None = None
     for index, (path, receipt) in enumerate(sources):
         contract = dict(receipt)
         manifest = contract.pop("manifest_sha256")
@@ -98,7 +103,21 @@ def summarize(
             zip(pairwise(grid), tables[-count:], strict=True), len(tables) - count
         ):
             steps = table.Step.to_numpy(dtype=float)
-            values = table[column].to_numpy(dtype=float)
+            if any(key not in table for key in extra):
+                raise ValueError(
+                    "LAMMPS shear requires Pxy, Pxz, Pyz and Volume on every production row"
+                )
+            if extra and any(
+                name.startswith(key + ".") and name[len(key) + 1 :].isdigit()
+                for key in extra
+                for name in table.columns
+            ):
+                raise ValueError("ambiguous duplicate pressure or volume columns")
+            values = table[[column, *extra]].to_numpy(dtype=float)
+            if values.shape != (len(steps), 1 + len(extra)) or not np.isfinite(values).all():
+                raise ValueError("missing or ambiguous LAMMPS thermo measurements")
+            if "Volume" in extra and table.Volume.nunique() != 1:
+                raise ValueError("require constant positive recorded LAMMPS Volume")
             if hi > 2**53 or steps[0] != lo or steps[-1] != hi or lo >= hi:
                 raise ValueError("LAMMPS thermo steps disagree with prepared production stages")
             times = analysis_times(steps.astype(np.int64), {"dt_ps": dt_ps}, relative=True)
@@ -110,7 +129,7 @@ def summarize(
             ):
                 raise ValueError("LAMMPS recorded Time disagrees with the project clock")
             if boundary is not None and (
-                boundary[0] != lo or not np.isclose(values[0], boundary[1], rtol=1e-7, atol=1e-10)
+                boundary[0] != lo or not np.allclose(values[0], boundary[1], rtol=1e-7, atol=1e-10)
             ):
                 raise ValueError("inconsistent LAMMPS restart boundary step or value")
             offset = int(boundary is not None)
@@ -123,7 +142,7 @@ def summarize(
                     rows=len(values),
                     shared_boundary=bool(offset),
                     recorded_time_checked="Time" in table,
-                    native_first=float(values[0]),
+                    native_first=float(values[0, 0]),
                 )
             )
             chunks.append(
@@ -131,7 +150,7 @@ def summarize(
                     offset:
                 ]
             )
-            boundary = hi, float(values[-1])
+            boundary = hi, values[-1].copy()
     raw = np.concatenate(chunks)
     steps = raw[:, 0].astype(np.int64)
     times, native = raw[:, 1], raw[:, 2]
@@ -148,7 +167,7 @@ def summarize(
     values = converted[first:]
     delta = np.diff(steps[first:])
     uniform = bool(len(delta) and np.all(delta == delta[0]))
-    manifest = _digest([receipts, column, first])
+    manifest = _digest([receipts, column, first, *extra])
     result: JsonDict = dict(
         status="ok",
         column=column,
@@ -166,6 +185,23 @@ def summarize(
         uniform_steps=uniform,
         step_range=[int(steps[first]), int(steps[-1])],
         time_range_ps=[float(times[first]), float(times[-1])],
+    )
+    return result, raw
+
+
+def summarize(
+    sources: list[tuple[Path, JsonDict]],
+    column: str,
+    start_ps: float,
+    destination: Path | None,
+) -> JsonDict:
+    result, raw = _observations(sources, column, start_ps)
+    first = result["discarded_rows"]
+    steps = raw[:, 0].astype(np.int64)
+    times, native = raw[:, 1], raw[:, 2]
+    converted = native * result["factor"]
+    values = converted[first:]
+    result.update(
         min=float(values.min()),
         max=float(values.max()),
         last=float(values[-1]),
@@ -173,11 +209,11 @@ def summarize(
         sampling_diagnostics=sampling_diagnostics(
             np.column_stack((times[first:], values)),
             sample_count=len(values),
-            source_sha256=manifest,
-            metadata=dict(xaxis="Time (ps)", yaxis=unit),
+            source_sha256=result["manifest_sha256"],
+            metadata=dict(xaxis="Time (ps)", yaxis=result["unit"]),
             legends={0: column},
         )
-        if uniform
+        if result["uniform_steps"]
         else dict(status="unavailable", reason="no_uniform_step_interval"),
         scope="Equal observed row weights in dump-covered runs only. Step zero is 0 ps. "
         "A shared step and matching selected value do not prove checkpoint continuity, "
@@ -197,3 +233,52 @@ def summarize(
         trace[column] = converted
         result["report"] = publish(destination, result, [trace])
     return result
+
+
+def shear_inputs(
+    sources: list[tuple[Path, JsonDict]],
+    column: str,
+    start_ps: float,
+) -> tuple[JsonDict, JsonDict]:
+    """Convert simultaneous LAMMPS upper pressure and full box volume observations."""
+    if not all(receipt.get("fixed_cell") for _, receipt in sources):
+        raise ValueError("require fixed-cell LAMMPS production stages without a barostat")
+    components = ("Pxy", "Pxz", "Pyz")
+    data, raw = _observations(sources, column, start_ps, (*components, "Volume"))
+    if not data["uniform_steps"]:
+        raise ValueError("LAMMPS Green-Kubo requires uniform measured production steps")
+    # Columns are step, time, handoff observable, xy, xz, yz, volume, stage.
+    volumes = raw[:, 6]
+    if volumes[0] <= 0 or np.any(volumes != volumes[0]):
+        raise ValueError("require constant positive recorded LAMMPS Volume")
+    first = data["discarded_rows"]
+    style = sources[0][1]["units"]
+    scale = _conversion("Press", style)[1]
+    tensor = raw[first:, 3:6] * scale
+    volume = float(volumes[0]) / 1000
+    measured = dict(
+        time_ps=raw[first:, 1].tolist(),
+        observable=tensor.tolist(),
+        observable_unit="bar",
+        volume_nm3=volume,
+    )
+    evidence = dict(
+        lammps_runs=data["lammps_runs"],
+        stages=data["stages"],
+        source_sha256=data["manifest_sha256"],
+        selected_rows=data["row_count"],
+        row_count=len(raw),
+        first_row_index=first,
+        observed_window_ps=data["time_range_ps"],
+        observed_steps=data["step_range"],
+        boundary_duplicates=data["duplicates_removed"],
+        integrator_dt_ps=data["dt_ps"],
+        sample_interval_ps=float(raw[first + 1, 0] - raw[first, 0]) * data["dt_ps"],
+        components=list(components),
+        pressure_unit="atm" if style == "real" else "bar",
+        pressure_to_bar=scale,
+        volume_angstrom3=float(volumes[0]),
+        volume_nm3=volume,
+        limitations="Fixed-cell project stages and constant logged volume. Verify instantaneous pressure definitions, temperature, ensemble and sampling. Matching restart observations do not prove checkpoint lineage.",
+    )
+    return measured, evidence
