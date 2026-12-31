@@ -4244,3 +4244,35 @@ def test_restart_cannot_hide_failed_scf_behind_unknown_frame(tmp_path):
             assert "parser_refresh_from_segment" not in fresh
 
     asyncio.run(run())
+
+
+def test_aimd_unpaired_frame_cannot_make_a_plateau_look_independent(tmp_path):
+    async def run():
+        async with _router(tmp_path) as client:
+            xyz = tmp_path / "plateau.xyz"
+            # A lone pre-gap frame cannot contribute to any within-block pair.
+            for name, delta in (("flat", 0.0), ("alternating", 1e-11)):
+                with xyz.open("w") as out:
+                    out.write("1\ni=0, time=0, E=-2.000001\nH 0 0 0\n")
+                    for i in range(2, 48):
+                        out.write(f"1\ni={i}, time={i}, E={-2 + (i % 2) * delta}\nH 0 0 0\n")
+                store = f"{name}.db"
+                ingested = _ok(await _call(
+                    client, tmp_path, "ingest", execute=True, store_path=store,
+                    segments=[_segment(xyz, last=47)],
+                ))
+                assert ingested["discontinuities"] == 1
+                sampling = _ok(await _call(
+                    client, tmp_path, "analyze", store_path=store,
+                    options=dict(observable="potential_ev", correlation_lag_edges_fs=[1, 2, 3]),
+                ))["sampling"]
+                bins = sampling["physical_lag_correlation"]["bins"]
+                assert [b["pairs"] for b in bins] == [45, 44]
+                if delta:
+                    assert [b["pearson"] for b in bins] == pytest.approx([-1, 1])
+                else:
+                    assert sampling["effective_samples"] is None, sampling
+                    assert sampling["recommended_stride_frames"] is None
+                    assert [b["pearson"] for b in bins] == [None, None]
+
+    asyncio.run(run())

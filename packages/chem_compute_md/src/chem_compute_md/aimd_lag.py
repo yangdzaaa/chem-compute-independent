@@ -6,7 +6,7 @@ from collections import deque
 import numpy as np
 
 
-def interval_exceeds(start, end, limit):
+def interval_exceeds(start: float, end: float, limit: float) -> bool:
     """A rounded time origin should not break a block exactly at its save limit."""
     slack = min(limit / 8, 2 * max(math.ulp(start), math.ulp(end), math.ulp(limit)))
     return end - start > limit + slack
@@ -58,29 +58,35 @@ class LagCorrelation:
     def __init__(self, edges):
         self.edges = edges
         self.pairs = ObservedLagPairs(edges, 1, "correlation")
-        self.center = None
+        self.centers = np.zeros((2, len(edges) - 1))
         self.sums = np.zeros((7, len(edges) - 1))
 
     def end_block(self):
         self.pairs.clear()
 
     def add(self, time, value):
-        if self.center is None:
-            self.center = value
-        right = value - self.center
-        pairs = self.pairs.append(time, right)
+        pairs = self.pairs.append(time, value)
         if pairs is None:
             return
         bins, lags, left = pairs
         size = len(self.edges) - 1
         counts = np.bincount(bins, minlength=size)
+        # Use an actual pair per bin, not the first frame of a possibly
+        # unrelated block. A constant marginal then has exactly zero variance.
+        fresh = np.flatnonzero((counts > 0) & (self.sums[0] == 0))
+        if fresh.size:
+            # Origins are chronological, so their lag bins are descending.
+            self.centers[0, fresh] = left[np.searchsorted(-bins, -fresh)]
+            self.centers[1, fresh] = value
+        left = left - self.centers[0, bins]
+        right = value - self.centers[1]
         self.sums[0] += counts
         self.sums[1] += np.bincount(bins, weights=lags, minlength=size)
         self.sums[2] += np.bincount(bins, weights=left, minlength=size)
         self.sums[3] += counts * right
         self.sums[4] += np.bincount(bins, weights=left**2, minlength=size)
         self.sums[5] += counts * right**2
-        self.sums[6] += np.bincount(bins, weights=left * right, minlength=size)
+        self.sums[6] += np.bincount(bins, weights=left * right[bins], minlength=size)
 
     def report(self):
         result = []

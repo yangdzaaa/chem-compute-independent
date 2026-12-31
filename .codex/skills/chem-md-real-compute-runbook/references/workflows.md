@@ -1586,7 +1586,7 @@ For time-lag MSD, set `msd_lag_edges_fs` and inspect the observed lag and pair c
 
 To compare MSD with physical-time correlation, use the same edges for `options.msd_lag_edges_fs` in `displacement` and `options.correlation_lag_edges_fs` in `analyze`. Both use half-open bins and tolerate floating-point roundoff at boundaries and maximum save intervals. Mean lags are measured, not snapped. If the bins are close to the precision of the original timestamps, recover more precise times or use wider bins.
 
-In this synthetic check, two CP2K segments each save steps 0–5 at 0.1 fs, with step offsets 0 and 5 and time offsets 12345 and 12345.5 fs. Their shared frame is equivalent under periodic wrapping. Verify 11 frames and one overlap after ingestion. With a 0.01 Å translation per save, the three bins contain 10, 9 and 8 pairs and give 0.0001, 0.0004 and 0.0009 Å². These pairs share frames; they are not independent samples.
+In this synthetic check, two CP2K segments each save steps 0–5 at 0.1 fs, with step offsets 0 and 5 and time offsets 12345 and 12345.5 fs. Their shared frame is equivalent under periodic wrapping. Verify 11 frames and one overlap after ingestion. With a 0.01 Å translation per save, the three bins contain 10, 9 and 8 pairs and give 0.0001, 0.0004 and 0.0009 Å². These pairs share frames; they are not independent samples. For a constant plateau, a lone frame before a gap cannot supply variation to the post-gap lag pairs. A null Pearson coefficient or effective-sample count indicates an unresolved estimate, not independent frames or zero correlation.
 
 ```json mcp=md_analysis_aimd case=decimal-restart-lags
 {

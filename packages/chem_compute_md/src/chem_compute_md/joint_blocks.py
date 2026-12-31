@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_md.time_statistics import (
     elapsed_blocks,
@@ -152,7 +153,9 @@ def observe_segments(paths: Sequence[str | Path]) -> list[tuple[Path, _Stamp]]:
     return [(path, _stamp(path)) for path in map(Path, paths)]
 
 
-def sampled_geometry_digest(previous: str, xyz: np.ndarray, cells: np.ndarray) -> str:
+def sampled_geometry_digest(
+    previous: str, xyz: NDArray[np.float32 | np.float64], cells: NDArray[np.float32 | np.float64]
+) -> str:
     """Fingerprint ordered, sampled geometries (nm), independent of file/chunk boundaries.
 
     Chain one complete frame at a time so a density checkpoint can continue

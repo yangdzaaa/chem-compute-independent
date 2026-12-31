@@ -124,16 +124,14 @@ class _Correlation:
     def __init__(self, lags):
         self.lags = lags
         self.n = self.blocks = 0
-        self.origin = None
+        self.origins = np.empty((2, lags))
         self.tail = np.empty(0)
         self.pending = []
         self.sums = np.zeros((6, lags))
 
     def add(self, value):
-        if self.origin is None:
-            self.origin = value
         self.n += 1
-        self.pending.append(value - self.origin)
+        self.pending.append(value)
         if len(self.pending) >= 2048:
             self.flush()
 
@@ -146,6 +144,12 @@ class _Correlation:
             start = max(lag, len(self.tail))
             x = values[start - lag : len(values) - lag]
             y = values[start:]
+            # Anchor each marginal to a contributing observation. An unpaired
+            # frame across a gap must not give a constant series roundoff variance.
+            if self.sums[0, index] == 0:
+                self.origins[:, index] = x[0], y[0]
+            x = x - self.origins[0, index]
+            y = y - self.origins[1, index]
             self.sums[:, index] += (len(x), x.sum(), y.sum(), x @ x, y @ y, x @ y)
         self.tail = values[-self.lags :]
         self.pending.clear()
@@ -177,9 +181,10 @@ class _Correlation:
         for count, sx, sy, x2, y2, xy in self.sums.T:
             if count < 8:
                 break
-            denominator = (x2 - sx * sx / count) * (y2 - sy * sy / count)
-            if denominator <= 0:
+            var_x, var_y = x2 - sx * sx / count, y2 - sy * sy / count
+            if var_x <= 0 or var_y <= 0:
                 break
+            denominator = var_x * var_y
             coefficient = float(np.clip((xy - sx * sy / count) / math.sqrt(denominator), -1, 1))
             coefficients.append(coefficient)
             if len(coefficients) % 2 == 0 and sum(coefficients[-2:]) <= 0:
