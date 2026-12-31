@@ -10,6 +10,7 @@ from chem_compute_core.energy_evidence import (
     energy_evidence_issue,
     energy_source_layers,
     same_evidence_value,
+    species_metric_issue,
 )
 
 
@@ -196,15 +197,118 @@ def _endpoint_bonds(endpoint: object, name: str) -> set[tuple[int, int]]:
     return bonds
 
 
+def _mapped_graph_issue(initial: dict[str, object], final: dict[str, object], before: set[tuple[int, int]],
+                        after: set[tuple[int, int]]) -> str | None:
+    """Use the IRC convention only for complete, zero-based, explicitly ordered graphs."""
+    from ase.data import chemical_symbols
+    from chem_compute_core.molecular_irc import species_changes
+
+    mapped: list[list[int]] = []
+    for endpoint, bonds in ((initial, before), (final, after)):
+        numbers = endpoint.get("atomic_numbers")
+        if (not isinstance(numbers, list)
+                or any(type(n) is not int or not 0 < n < len(chemical_symbols) for n in numbers)
+                or any(j >= len(numbers) for _, j in bonds)):
+            return "target_atom_mapping_unverified"
+        mapped.append(numbers)
+    numbers, observed = mapped
+    if not numbers:
+        return "target_atom_mapping_unverified"
+    changes = species_changes(numbers, list(map(list, before)), observed, list(map(list, after)))
+    status = changes["status"]
+    if status == "same_connectivity":
+        return None
+    missing = changes.get("missing_atoms")
+    if isinstance(missing, dict) and missing.get("H"):
+        return "target_missing_hydrogen"
+    if status == "water_formed":
+        return "target_water_formed"
+    if status == "attachment_changed":
+        moved = {i for edge in before - after for i in edge} & {i for edge in after - before for i in edge}
+        if any(numbers[i] == 1 for i in moved):
+            return "target_hydrogen_transfer"
+    return f"target_{status}"
+
+
 def check_trajectory(health: object, name: str) -> None:
-    if (not isinstance(health, dict) or health.get("identity") != "graph_preserved"
-            or energy_evidence_issue(health) is not None
-            or health.get("retain_original_label") is not True):
+    if not isinstance(health, dict) or energy_evidence_issue(health) is not None:
+        raise ValueError(f"target_species_not_confirmed:{name}")
+    initial, final = health.get("initial"), health.get("final")
+    if not isinstance(initial, dict) or not isinstance(final, dict):
+        raise ValueError(f"target_species_not_confirmed:{name}")
+    before, after = _endpoint_bonds(initial, name), _endpoint_bonds(final, name)
+    if ("atomic_numbers" in initial or "atomic_numbers" in final) and (
+        issue := _mapped_graph_issue(initial, final, before, after)
+    ):
+        raise ValueError(f"{issue}:{name}")
+    if (health.get("identity") != "graph_preserved" or health.get("retain_original_label") is not True
+            or final.get("short")):
         raise ValueError(f"target_species_not_confirmed:{name}")
     if (health.get("endpoint_graph_matches_initial", True) is not True
             or health.get("endpoint_has_more_fragments", False) is not False
-            or _endpoint_bonds(health.get("initial"), name) != _endpoint_bonds(health.get("final"), name)):
+            or before != after):
         raise ValueError(f"target_connectivity_changed:{name}")
+    events = health.get("events", [])
+    if not isinstance(events, list):
+        raise ValueError(f"target_connectivity_unverified:{name}")
+    for event in events:
+        if (not isinstance(event, dict) or not isinstance(event.get("changes"), list)
+                or not all(isinstance(change, str) for change in event["changes"])):
+            raise ValueError(f"target_connectivity_unverified:{name}")
+        changes = event["changes"]
+        if "possible_proton_transfer" in changes:
+            raise ValueError(f"target_possible_proton_transfer:{name}")
+        if (event.get("broken") or event.get("formed")
+                or {"bond_evidence_gap", "dissociation", "connectivity_change", "recombination"}.intersection(changes)):
+            raise ValueError(f"target_connectivity_changed:{name}")
+
+
+def reaction_source_layers(row: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """Include the selected static summary, never sibling candidates or earlier attempts."""
+    layers = energy_source_layers(row)
+    for source in layers:
+        summary = source.get("summary")
+        if isinstance(summary, Mapping):
+            for child in energy_source_layers(summary):
+                if not any(child is item for item in layers):
+                    layers.append(child)
+    return layers
+
+
+def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
+    """A reusable energy must still describe its selected species and declared site."""
+    name = str(row.get("state_id") or row.get("label") or "source")
+    surface_bound = bool(row.get("sites") or row.get("site"))
+    for source in reaction_source_layers(row):
+        summary = source.get("summary")
+        if isinstance(summary, Mapping) and (issue := species_metric_issue(summary)):
+            return issue
+        if (source.get("acceptance_withdrawn", False) is not False
+                or str(source.get("state", "")).strip().lower() in {"withdrawn", "retracted", "revoked"}):
+            return "reference_acceptance_withdrawn"
+        if source.get("accepted", True) is not True:
+            return "reference_not_accepted"
+        if source.get("identity_retained", True) is not True and row.get("intact_target") is not False:
+            return "target_species_not_confirmed"
+        if "trajectory" in source:
+            health = source["trajectory"]
+            try:
+                check_trajectory(health, name)
+            except ValueError as exc:
+                return str(exc)
+            if isinstance(health, dict):
+                final = health["final"]
+                if surface_bound and (health.get("endpoint_contact_state") == "no_contact"
+                                      or (final.get("contacts") == [] and not final.get("incomplete"))):
+                    return "target_surface_contact_lost"
+                if "site" in row and "site" in final and not same_evidence_value(row["site"], final["site"]):
+                    return "target_site_mismatch"
+        if surface_bound and source.get("endpoint_contact_state") == "no_contact":
+            return "target_surface_contact_lost"
+        for key in ("net_formula", "charge", "sites", "site", "multiplicity"):
+            if key in row and key in source and not same_evidence_value(row[key], source[key]):
+                return f"target_identity_mismatch:{key}"
+    return None
 
 
 def check_elements(

@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 import tempfile
+from collections import Counter
 from io import StringIO
 from pathlib import Path
 
@@ -371,6 +372,13 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     }
                 )
                 initial_atoms.positions[:] = initial_frame["cartesian"]
+                if not reference.get("clean_slab"):
+                    delta: Counter[str] = Counter(structure["atom_symbols"])
+                    delta.subtract(initial_atoms.symbols)
+                    if any(delta.values()):
+                        result["reference_composition_delta"] = {
+                            symbol: count for symbol, count in delta.items() if count
+                        }
                 comparison = compare_reference(initial_atoms, atoms, policy, reference)
                 result["reference_comparison"] = comparison
                 detail = comparison["final"]
@@ -651,6 +659,40 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
     }
 
 
+def _fit_template_binding(row: JsonDict, samples: list[JsonDict]) -> JsonDict:
+    """Bind declarations to the reread template, including caller-specified row order."""
+    expanded = [
+        symbol
+        for symbol, count in zip(row["symbols"], row["counts"], strict=True)
+        for _ in range(count)
+    ]
+    binding = {
+        "source_poscar_sha256": row["source_poscar_sha256"],
+        "adsorbate_indices": row["adsorbate_indices"],
+        "adsorbate_symbols": [expanded[i] for i in row["adsorbate_indices"]],
+    }
+    mapped = row.get("mapped_adsorbate")
+    if mapped:
+        binding["record_sha256"] = mapped["record_sha256"]
+        targets = mapped["source_to_target"]
+        parent = {target: index for index, target in enumerate(targets)}
+        binding["source_atom_indices"] = [parent[i] for i in row["adsorbate_indices"]]
+    counts = dict.fromkeys(binding, 0)
+    for sample in samples:
+        for key in ("source_poscar_sha256", "adsorbate_indices", "adsorbate_symbols",
+                    "record_sha256", "source_atom_indices"):
+            if key not in sample:
+                continue
+            value = sample[key]
+            if key not in binding or value != binding[key] or (
+                key in {"source_atom_indices", "adsorbate_indices"}
+                and any(type(i) is not int for i in value)
+            ):
+                raise ValueError(f"fit_template_mismatch:{key}")
+            counts[key] += 1
+    return {**binding, "checked_declaration_counts": counts}
+
+
 def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
     results = []
     extra = {}
@@ -681,6 +723,9 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
         value = policy[key]
         if type(value) not in (int, float) or not 0 < value < math.inf:
             extra.setdefault("problems", []).append(f"positive_{key}_required")
+    for key in ("preserve_adsorbate_order", "proper_rotations_only"):
+        if key in policy and type(policy[key]) is not bool:
+            extra.setdefault("problems", []).append(f"boolean_{key}_required")
     if "fit_recheck" in arguments and not extra.get("problems"):
         from chem_compute_ml.adsorption import fit_recheck
 
@@ -691,17 +736,9 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
                 or results[0]["status"] == "invalid"
             ):
                 raise ValueError("fit_recheck_requires_one_parsed_adsorption_template")
-            ids = [sample.get("candidate_id") for sample in arguments["fit_recheck"]]
-            if any(
-                not (
-                    (type(key) is int and key >= 0)
-                    or (isinstance(key, str) and key and key.strip() == key)
-                )
-                for key in ids
-            ) or len(set(map(str, ids))) != len(ids):
-                raise ValueError("fit_recheck_requires_unique_candidates")
             if "symprec_A" not in policy:
                 raise ValueError("fit_recheck_requires_symprec_A")
+            binding = _fit_template_binding(results[0], arguments["fit_recheck"])
             # np.asarray(dtype=float) accepts boolean flags and numeric strings.
             # They must not turn into coordinates and change the duplicate groups.
             for sample in arguments["fit_recheck"]:
@@ -718,7 +755,7 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
                 {**policy, "adsorbate_indices": results[0]["adsorbate_indices"]},
                 arguments["fit_recheck"],
             )
-            extra["fit_recheck"]["adsorbate_indices"] = results[0]["adsorbate_indices"]
+            extra["fit_recheck"].update(binding)
         except (ValueError, KeyError, TypeError, OSError, IndexError, RuntimeError, OverflowError) as exc:
             extra["problems"] = [str(exc)]
     if "symprec_A" in policy and not extra.get("problems"):

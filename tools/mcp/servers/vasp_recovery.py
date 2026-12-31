@@ -788,6 +788,8 @@ def inspect_checkpoints(
 
 
 def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None = None) -> JsonDict:
+    from chem_compute_vasp.relaxation_progress import recovery_assessment
+
     from servers.vasp_convergence import vasp_diagnose_convergence
 
     diagnosis = vasp_diagnose_convergence({"workdir": str(workdir), "capture_restart_frame": True})
@@ -840,6 +842,14 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
     restart_blocking_markers = stderr_markers - {"walltime_stop", "slurm_cancelled"}
     geometry_valid = "CONTCAR" in files and valid_contcar(workdir)
     health = diagnosis.get("trajectory_health") or {}
+    trajectory = recovery_assessment(diagnosis)
+    if health:
+        health["trajectory_advice"] = trajectory
+    if trajectory["action"] == "review_optimizer":
+        recommendations.append(
+            "Review SCF, IBRION, POTIM and structural reversals in the current parameter segment "
+            "before changing the optimization. Force oscillations alone do not justify stopping."
+        )
     restart_eligible = (
         geometry_valid and not restart_blocking_markers and "disk_full" not in markers
     )
@@ -896,6 +906,7 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
         "markers": sorted(markers),
         "restart_eligible": restart_eligible,
         "recovery_evidence": recovery_evidence,
+        "trajectory_advice": trajectory,
         "restart_mode": restart_mode,
         "restart_artifacts": existing_names(files, ["CONTCAR", "WAVECAR", "CHGCAR", "STOPCAR"]),
         "missing_restart_artifacts": missing_restart_artifacts,

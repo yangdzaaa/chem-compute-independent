@@ -1,0 +1,165 @@
+"""Measured NEB timing is meaningful only across matched image steps."""
+
+import pytest
+from chem_compute_vasp.neb_band import diagnose_band
+from chem_compute_vasp.neb_band_reader import read_band
+from chem_compute_vasp.neb_progress import advancement, image_progress, summarize_band
+from chem_compute_vasp.neb_runtime import job_log_progress, measured_layout
+
+from .test_neb_band import band as band
+
+HEADER = " vasp.6.2.1\n executed on Linux\n"
+END = " General timing and accounting informations\n Voluntary context switches: 5\n"
+
+
+def _log(step, seconds):
+    return (
+        f" Iteration {step}( 1)\n POSITION TOTAL-FORCE\n ---\n 2 0 0 0.3 0 0\n 8 8 8 0 0 0\n ---\n"
+        f" total drift: 0 0 0\n free energy TOTEN = -{step} eV\n NEB: Tangent\n"
+        f" FORCES: max atom, RMS 0.3 0.01\n LOOP+: cpu time 8: real time {seconds}\n"
+    )
+
+
+def _setup(band):
+    for name, values in (("01", [8, 2]), ("02", [1, 6])):
+        (band / name / "OUTCAR").write_text(HEADER + _log(1, values[0]) + _log(2, values[1]) + END)
+
+
+@pytest.mark.parametrize("fault", ["truncated", "restarted", "duplicate", "invalid", "missing", "newer"])
+def test_compare_only_synchronized_steps(band, fault):
+    _setup(band)
+    initial = diagnose_band(read_band(band))
+    assert initial["timing"]["mean_step_max_seconds"] == 7
+    assert initial["timing"]["last_step"] == 2
+    assert initial["timing"]["slowest_counts"] == {"01": 1, "02": 1}
+    old, latest = initial["band_history"]
+    assert old["slowest_images"] == ["01"] and latest["slowest_images"] == ["02"]
+    assert old["fastest_images"] == ["02"] and latest["fastest_images"] == ["01"]
+    assert latest["step_max_seconds"] == 6
+    path = band / "02/OUTCAR"
+    text = path.read_text()
+    if fault == "truncated":
+        text = text[:-4]
+    elif fault == "restarted":
+        text = text + text
+    elif fault == "newer":
+        text += " Iteration 3( 1)\n"
+    elif fault == "duplicate":
+        text = text.replace(END, " LOOP+: cpu time 1: real time 1\n" + END)
+    elif fault == "invalid":
+        text = text.replace("real time 6", "real time 6x")
+    else:
+        text = text.replace("LOOP+: cpu time 8: real time 6", "LOOP: cpu time 8: real time 6")
+    path.write_text(text)
+    result = diagnose_band(read_band(band))
+    assert result["images"][1]["energy_ev"] == -2
+    if fault in {"truncated", "restarted", "newer"}:
+        assert result["timing"]["all_logs_closed"] is False
+        if fault == "restarted":
+            assert result["images"][1]["outcar_run"] == "multiple_runs"
+            with pytest.raises(ValueError, match="multiple_runs"):
+                read_band(band, restart=True)
+    else:
+        assert result["timing"]["mean_step_max_seconds"] is None
+        assert "slowest_images" not in result["band_history"][-1]
+        assert result["band_history"][0]["step_max_seconds"] == 8
+
+
+@pytest.mark.parametrize("source", ["OUTCAR", "OSZICAR"])
+def test_same_nominal_step_cannot_hide_a_restart(band, source):
+    _setup(band)
+    path = band / "01" / source
+    text = path.read_text()
+    path.write_text(text + text)
+    assert diagnose_band(read_band(band))["force_ratio"] is None
+    with pytest.raises(ValueError, match="multiple_runs"):
+        read_band(band, restart=True)
+
+
+def sample(scf, *, stamp=1):
+    rows = [
+        image_progress(f"{i:02d}", {"OSZICAR": f"DAV: {step} -3\n", "OUTCAR": f" LOOP: cpu time 1: real time {i}\n"},
+                       False)
+        for i, step in enumerate(scf, 1)
+    ]
+    return dict(**summarize_band(rows), allocation_epoch="abc", observed_at_ns=stamp,
+                job_id="10", image_sequence_verified=True)
+
+
+def test_consecutive_snapshots_do_not_compare_different_iterations_or_jobs():
+    before = sample([2]*8)
+    after = sample([3, 4]*4, stamp=2)
+    assert "slowest_last_loop_images" not in after
+    measured = advancement(before, after)
+    assert measured["all_advanced"] and measured["least_scf_advance_images"] == ["01", "03", "05", "07"]
+    assert measured["most_scf_advance_images"] == ["02", "04", "06", "08"]
+    for item in before, after:
+        item["images"][0]["job_id"] = "11"
+    assert not advancement(before, after)["all_advanced"]
+
+
+def test_torn_scf_cannot_prove_zero_completed_or_advancement():
+    before = sample([1])
+    for text in ("DAV: 2 -3", "DAV: 2 -3e+\n", "DAV: 1 -3\nDAV: 2 ****\n"):
+        row = image_progress("01", {"OSZICAR": text}, False)
+        assert row["completed_ionic_steps"] is None
+        assert row["errors"]
+        assert not advancement(before, {**sample([2], stamp=2), "images": [row]})["all_advanced"]
+
+
+@pytest.mark.parametrize("logs", [
+    {"OSZICAR": "DAV: 1 -1\nDAV: 5 -2\nDAV: 1 -3\nDAV: 3 -4\n"},
+    {"OSZICAR": "DAV: 1 -1\nRMM: 3 -2\n", "OUTCAR": "Iteration 1(4)\nIteration 1(1)\n"},
+    {"OSZICAR": "DAV: 3 -2\n", "OUTCAR": "Iteration 1(2)\n vasp.6.1\n"},
+    {"OSZICAR": "DAV: 3 -2\n", "OUTCAR": "Iteration 2(1)\n"},
+])
+def test_advancement_excludes_reset_or_ambiguous_early_cycle(logs):
+    after = sample([3], stamp=2)
+    row = image_progress("01", logs, False)
+    assert row["errors"]
+    assert not advancement(sample([1]), {**after, "images": [row]})["all_advanced"]
+
+
+def test_previous_electronic_timing_is_not_the_latest_iteration():
+    rows = [image_progress(name, {"OSZICAR": "DAV: 2 -2\n", "OUTCAR":
+        "Iteration 1(1)\n LOOP: cpu time 1: real time 3\n Iteration 1(2)\n"}, False)
+            for name in ("01", "02")]
+    assert "slowest_last_loop_images" not in summarize_band(rows)
+
+
+def test_snapshot_iteration_tags_must_match_for_speed():
+    rows = [image_progress(f"{i:02d}", {"OSZICAR": "1 F= -2 E0= -2\n", "OUTCAR":
+        f"Iteration 1({i})\n LOOP: cpu time 1: real time 3\n"}, False) for i in (1, 2)]
+    assert "slowest_last_loop_images" not in summarize_band(rows)
+
+
+def test_native_envelope_after_a_previous_tail_cannot_prove_closure(band):
+    _setup(band)
+    path = band / "01/OUTCAR"
+    path.write_text(_log(1, 7) + END + path.read_text())
+    result = diagnose_band(read_band(band))
+    assert not result["timing"]["all_logs_closed"]
+    assert result["images"][0]["outcar_run"] == "multiple_runs"
+    assert result["force_ratio"] is None
+    with pytest.raises(ValueError, match="multiple_runs"):
+        read_band(band, restart=True)
+
+
+@pytest.mark.parametrize("seconds", [True, 0, -1, float("inf"), "5"])
+def test_unverified_timing_is_not_a_rank_advice(seconds):
+    recommendation = measured_layout([dict(same_inputs=True, ntasks=8, seconds_per_ionic_step=seconds)], 8, 16)
+    assert recommendation["status"] == "no_comparable_timing"
+
+
+def test_log_must_identify_one_actual_scalapack_message():
+    head = "CHEM_FP LSCALAPACK=.FALSE.\nCHEM_FP library=libscalapack\nvasp.6.1\n"
+    enabled = head + "scalapack will be used\nDAV: 4 -1\n"
+    disabled = head + "ScaLAPACK will not be used.\n"
+    assert job_log_progress(head, truncated=False)["scalapack_log"] == "unknown"
+    assert job_log_progress(enabled, truncated=False)["scalapack_log"] == "enabled"
+    assert job_log_progress(disabled, truncated=False)["scalapack_log"] == "disabled"
+    assert job_log_progress(disabled, truncated=True)["scalapack_log"] == "unknown"
+    assert job_log_progress(disabled.rstrip(), truncated=False)["scalapack_log"] == "unknown"
+    repeated = job_log_progress(enabled + disabled, truncated=False)
+    assert repeated["multiple_launches"] and repeated["scalapack_log"] == "unknown"
+    assert repeated["job_log_scf_max"] == 4

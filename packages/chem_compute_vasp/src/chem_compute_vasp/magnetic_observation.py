@@ -8,6 +8,8 @@ from collections.abc import Callable, Sequence
 
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_vasp.execution_settings import OutcarSettings
+
 
 def review_spinor_axis(moment: JsonDict, axis: Sequence[float], policy: JsonDict, label: str) -> JsonDict:
     """VASP SAXIS convention: M_cartesian = R_z(alpha) R_y(beta) M_spinor."""
@@ -50,7 +52,7 @@ def soc_energy_resolution(energies: dict[str, float], resolutions: dict[str, flo
 
 
 def magnetization_collector(
-    *, collinear: bool = False,
+    *, collinear: bool = False, static_comparison: bool = False,
 ) -> tuple[Callable[[str], None], Callable[[JsonDict], JsonDict]]:
     """Attach table parsing to the caller's OUTCAR scan, retaining only the final iteration."""
     totals: dict[str, tuple[int, float, float]] = {}
@@ -64,9 +66,27 @@ def magnetization_collector(
     rows = 0
     summed = 0.0
     valid = False
+    force_headers = 0
+    first_table: tuple[int | None, tuple[float, ...], float | None] | None = None
+    # Static comparisons already match the settings against both OUTCAR and XML.
+    log = OutcarSettings() if collinear and not static_comparison else None
+
+    def complete_table() -> bool:
+        total = totals.get("x")
+        return (
+            valid and rows == len(moments) and rows > 0 and math.isfinite(summed)
+            and (rows == 1 or total is not None or (static_comparison and columns == 2))
+            and (total is None or abs(total[1] - summed) <= 0.00051 * (rows + 1))
+        )
+
+    def snapshot() -> tuple[int | None, tuple[float, ...], float | None]:
+        return columns, tuple(moments), totals["x"][1] if "x" in totals else None
 
     def consume(text: str) -> None:
+        nonlocal force_headers, first_table
         nonlocal axis, rows, summed, valid, spin_conflict, columns
+        if log is not None and ("MAGMOM" in text or "vasp." in text):
+            log.consume(text)
         for line in text.splitlines():
             header = re.match(r"\s*vasp\.\d", line)
             if header:
@@ -78,18 +98,34 @@ def magnetization_collector(
             if collinear and "ions per type" in line:
                 values = line.partition("=")[2].split()
                 ion_counts[:] = [int(x) if x.isdecimal() and len(x) < 12 else -1 for x in values] or [-1]
-            if header or re.search(r"\bIteration\s+\d+\(\s*\d+\)", line):
+            if header or ("Iteration" in line and re.search(r"\bIteration\s+\d+\(\s*\d+\)", line)):
                 totals.clear()
                 counts.clear()
                 moments.clear()
+                axis = None
+                force_headers = 0
+                first_table = None
+            if collinear and "TOTAL-FORCE" in line:
+                force_headers += 1
+                # VASP can reprint the final projection after the energy summary.
+                # Only a complete pre-force table can authenticate that repeat.
+                if counts == {"x": 1} and complete_table():
+                    first_table = snapshot()
                 axis = None
             if collinear and "=" in line and re.search(
                 r"\b(?:ISPIN\s*=\s*1\b|(?:LSORBIT|LNONCOLLINEAR)\s*=\s*\.?T)", line, re.I
             ):
                 spin_conflict = True
-            if match := re.fullmatch(r"\s*magnetization\s+\(([xyz])\)\s*", line, re.I):
+            if line.lstrip().lower().startswith("magnetization"):
+                match = re.fullmatch(r"\s*magnetization\s+\(([xyz])\)\s*", line, re.I)
+                if not match:
+                    if collinear and re.match(r"\s*magnetization\s*\(", line, re.I):
+                        counts["invalid"] = 1
+                    continue
                 axis = match[1].lower()
                 counts[axis] = counts.get(axis, 0) + 1
+                if collinear:
+                    moments.clear()
                 totals.pop(axis, None)
                 rows, summed, valid = 0, 0.0, True
                 columns = None
@@ -98,6 +134,7 @@ def magnetization_collector(
                 continue
             fields = line.split()
             if collinear and fields[:3] == ["#", "of", "ion"]:
+                valid &= not rows and columns is None
                 columns = len(fields) - 2
                 valid &= columns >= 3 and fields[-1] == "tot"
                 continue
@@ -108,6 +145,10 @@ def magnetization_collector(
             if not fields or (not fields[0].isdigit() and fields[0] != "tot"):
                 continue
             try:
+                # Some archived comparison records retain only index and tot.
+                # Never reinterpret a short row under a full orbital header.
+                if static_comparison and columns is None and not rows and len(fields) == 2:
+                    columns = 2
                 width_ok = len(fields) == columns if collinear else len(fields) >= 5
                 if not width_ok or not all(math.isfinite(float(token)) for token in fields[1:]):
                     raise ValueError
@@ -122,7 +163,7 @@ def magnetization_collector(
                 axis = None
             else:
                 rows += 1
-                valid = valid and int(fields[0]) == rows
+                valid = valid and fields[0] == str(rows)
                 summed += value
                 if collinear:
                     moments.append(value)
@@ -134,18 +175,32 @@ def magnetization_collector(
         if collinear:
             if not summary["completed"] or summary["error_markers"] or not summary["electronic_cycles"]["last_cycle_converged"]:
                 raise ValueError("completed_scf_required_for_site_magnetization")
-            if spin_conflict or counts != {"x": 1}:
+            if static_comparison and summary["nions"] is None:
+                ions = summary["force_row_count"]
+            repeated = (
+                counts == {"x": 2} and force_headers == 1 and first_table == snapshot()
+                and (summary.get("final_ionic_step") or {}).get("force_table_is_final")
+            )
+            if spin_conflict or (counts != {"x": 1} and not repeated):
                 raise ValueError("final_collinear_magnetization_table_required")
             # VASP omits the 'tot' row for a single ion.
-            if (not valid or not ions or len(moments) != ions or ("x" not in totals and ions != 1)
-                    or ("x" in totals and abs(totals["x"][1] - summed) > 0.00051 * (ions + 1))):
+            if len(moments) != ions or not complete_table():
                 raise ValueError("complete_site_magnetization_table_required")
             if ion_counts and (min(ion_counts) < 0 or sum(ion_counts) != ions):
                 raise ValueError("magnetic_source_species_count_mismatch")
             if elements and ion_counts and len(elements) != len(ion_counts):
                 raise ValueError("magnetic_source_species_table_incomplete")
+            reported_seeds = []
+            if log is not None:
+                for current, prior in ((log.echo, log.prior_echo), (log.parameters, log.prior_parameters)):
+                    if "MAGMOM" in current:
+                        reported_seeds.append(current["MAGMOM"])
+                    reported_seeds.extend(prior.get("MAGMOM", []))
             return {
                 "moments_mu_b": moments,
+                "projection_table_format": "site_totals_only" if columns == 2 else "orbital_resolved",
+                "reported_seeds": reported_seeds,
+                "table_count_final_iteration": counts["x"],
                 "outcar_species": (
                     [el for el, count in zip(elements, ion_counts, strict=True) for _ in range(count)]
                     if elements and ion_counts else None

@@ -462,6 +462,13 @@ def _derive_bridge(request: MlActiveLearningBridgeRequest) -> MlActiveLearningBr
         uncertainty_sources=(schema, request.benchmark_payload),
     )
     if request.round_budget:
+        # Restored snapshots can bypass the fresh ranking endpoint. Do not
+        # compare one score while advertising another on the recovered bridge.
+        if baseline := request.round_budget.baseline:
+            metrics = request.benchmark_payload.get("metrics")
+            score = metrics.get(baseline.metric) if isinstance(metrics, dict) else None
+            if not finite_number(score) or score != preview.metric_results.get(baseline.metric):
+                raise ValueError("baseline metric must match the evaluation preview")
         # Reduced price lists can omit held-out rows. Keep the actual family
         # binding even when it appears only on a withheld prediction.
         held_parents = {}

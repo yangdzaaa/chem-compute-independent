@@ -33,8 +33,8 @@ class _CandidateCost(_Model):
 
 
 class _Baseline(_Model):
-    """Reported benchmark on the same target, unit and split as the ranking."""
-    metric: Ref
+    """Same target, unit and split. The evaluation must declare the metric direction."""
+    metric: Identifier
     direction: Literal["minimize", "maximize"]
     value: float
     evidence_ref: Identifier
@@ -220,10 +220,12 @@ def select_round(
     if budget.baseline:
         baseline = budget.baseline
         expected = "lower_is_better" if baseline.direction == "minimize" else "higher_is_better"
-        if metric_directions.get(baseline.metric, expected) != expected:
+        if baseline.metric not in metric_directions:
+            raise ValueError("baseline requires an explicit evaluation metric direction")
+        if metric_directions[baseline.metric] != expected:
             raise ValueError("baseline direction contradicts the evaluation")
         score = metrics.get(baseline.metric)
-        if score is None or not math.isfinite(score):
+        if not finite_number(score):
             raise ValueError("baseline metric must be present in the evaluation")
         if not (score < baseline.value if baseline.direction == "minimize" else score > baseline.value):
             reason = "baseline_not_improved"

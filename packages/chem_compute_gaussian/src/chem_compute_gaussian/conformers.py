@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +15,7 @@ from chem_compute_core.local_installation import read_local_installation
 from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_core.runtime_support import ToolSpec, object_schema
 
+from chem_compute_gaussian.species_review import REFERENCE_SCHEMA, SpeciesReference, connectivity
 from chem_compute_gaussian.state_values import explicit_state, state_integer
 from chem_compute_gaussian.toolkit import candidate_length_factor, render_gaussian_input
 
@@ -26,6 +28,15 @@ def tools() -> Any:
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
+                    "input_sha256": {
+                        "type": "string", "pattern": "^[a-fA-F0-9]{64}$",
+                        "description": "Optional pin of the input file or extracted XYZ frame from a previous review.",
+                    },
+                    "identity_reference": REFERENCE_SCHEMA,
+                    "review_only": {
+                        "type": "boolean", "default": False,
+                        "description": "Read up to 128 XYZ frames against identity_reference. Requires dry_run. No native process or output.",
+                    },
                     "project_root": {"type": "string"},
                     "workdir": {"type": "string"},
                     "charge": {"type": "integer"},
@@ -96,20 +107,25 @@ def _xtb_state(log: str, charge: int, multiplicity: int) -> dict[str, int | None
 
 
 def prepare_conformers(arguments: Any) -> Any:
-    receipt = {}
+    receipt: dict[str, Any] = {}
     try:
         return _prepare_conformers(arguments, receipt)
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, KeyError, OSError, OverflowError, subprocess.TimeoutExpired) as exc:
         return {**receipt, "status": "failed", "blockers": [str(exc)], "publication_ready": False}
 
 
-def _prepare_conformers(arguments: Any, result: dict) -> Any:
+def _prepare_conformers(arguments: Any, result: dict[str, Any]) -> Any:
     import numpy as np
     from ase import Atoms
     from ase.build import minimize_rotation_and_translation
     from ase.io import iread, read, write
-    from chem_compute_core.molecular_irc import molecular_bonds, species_changes
-    from chem_compute_core.project_structure_io import declared_state, read_xyz_record
+    from chem_compute_core.molecular_irc import molecular_bonds
+    from chem_compute_core.project_structure_declarations import xyz_header
+    from chem_compute_core.project_structure_io import (
+        declared_state,
+        particle_columns,
+        read_xyz_record,
+    )
 
     root = Path(arguments["project_root"]).expanduser().resolve(strict=True)
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
@@ -118,23 +134,59 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         raise ValueError("conformer_paths_must_be_within_project")
     if workdir.exists() or not workdir.parent.is_dir():
         raise ValueError("conformer_workdir_must_be_new_with_existing_parent")
-    revision = _revision(source)
-    if source.suffix.lower() in {".xyz", ".extxyz"}:
-        # ASE alone selects the last frame and collapses repeated metadata.
-        content = source.read_bytes()
-        molecule, _ = read_xyz_record(content, None)
-        input_sha256 = hashlib.sha256(content).hexdigest()
-    else:
-        molecule = cast(Atoms, read(source))
-        input_sha256 = _digest(source)
-    if _revision(source) != revision:
-        raise ValueError("conformer_source_changed_during_read")
-    if molecule.constraints:
-        raise ValueError("conformer_constraints_not_supported")
     try:
         charge, multiplicity = explicit_state(arguments)
     except ValueError as exc:
         raise ValueError("invalid_charge_or_multiplicity") from exc
+    scale = arguments.get("bond_scale", 1.2)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("invalid_conformer_bond_scale")
+    review = arguments.get("review_only", False)
+    if review and ("identity_reference" not in arguments or arguments.get("dry_run", True) is not True):
+        raise ValueError("identity_review_requires_dry_run_and_reference")
+    reference = None
+    if "identity_reference" in arguments:
+        reference = SpeciesReference(root, arguments["identity_reference"], (charge, multiplicity), scale)
+        if source.suffix.lower() not in {".xyz", ".extxyz"} or source.stat().st_size > 16 << 20:
+            raise ValueError("identity_review_requires_bounded_xyz")
+    revision = _revision(source)
+    if source.suffix.lower() in {".xyz", ".extxyz"}:
+        # ASE alone selects the last frame and collapses repeated metadata.
+        content = source.read_bytes()
+        input_sha256 = hashlib.sha256(content).hexdigest()
+        if "input_sha256" in arguments and input_sha256 != arguments["input_sha256"].lower():
+            raise ValueError("conformer_input_sha256_mismatch")
+        if review and reference:
+            report = reference.review(content)
+            if _revision(source) != revision:
+                raise ValueError("conformer_source_changed_during_read")
+            return dict(status="review", input_sha256=input_sha256, identity_review=report,
+                        execution_performed=False, files_written=False, publication_ready=False)
+        try:
+            molecule, _ = read_xyz_record(content, None)
+        except ValueError as exc:
+            if reference and str(exc) == "invalid_electronic_state":
+                result.update(input_sha256=input_sha256, execution_performed=False,
+                              identity_review=reference.review(content))
+            raise
+    else:
+        molecule = cast(Atoms, read(source))
+        input_sha256 = _digest(source)
+        if "input_sha256" in arguments and input_sha256 != arguments["input_sha256"].lower():
+            raise ValueError("conformer_input_sha256_mismatch")
+    if _revision(source) != revision:
+        raise ValueError("conformer_source_changed_during_read")
+    if molecule.constraints:
+        raise ValueError("conformer_constraints_not_supported")
+    if reference:
+        entry = reference.compare(molecule)
+        result.update(input_sha256=input_sha256, execution_performed=False, identity_review={
+            **reference.summary, "frames": [dict(**entry, frame_index=0, frame_sha256=input_sha256,
+                                                 target_graph_eligible=False)],
+            "excluded_count": int(entry["excluded_from_target"]), "native_frames": [],
+        })
+        if entry["excluded_from_target"]:
+            raise ValueError("conformer_identity_reference_mismatch")
     requested = {"charge": charge, "multiplicity": multiplicity}
     for key, value in declared_state(molecule).items():
         if value != requested[key]:
@@ -143,9 +195,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         raise ValueError("conformer_preparation_requires_nonperiodic_1_to_128_atoms")
     if not np.isfinite(molecule.positions).all():
         raise ValueError("conformer_nonfinite_input_geometry")
-    scale = arguments.get("bond_scale", 1.2)
-    if isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0:
-        raise ValueError("invalid_conformer_bond_scale")
+    identifiers = particle_columns(molecule)
     numbers = molecule.numbers.tolist()
     if any(n < 1 for n in numbers):
         raise ValueError("invalid_conformer_element")
@@ -216,7 +266,9 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         "status": "preview",
         "protocol_version": "chem.conformer-preparation.v1",
         "species_screen": {"version": "ase.covalent_radii.v1", "bond_scale": scale,
-                           "reference_bonds": expected, "index_base": 0, "bond_order_assessed": False},
+                           "reference_bonds": expected, "index_base": 0, "bond_order_assessed": False,
+                           "scope": "pinned_reference" if reference else "input_only",
+                           "reaction_balance": "not_assessed", "target_graph_eligible": False},
         "excluded_species_count": 0,
         "excluded_species": [],
         "input_sha256": input_sha256,
@@ -256,7 +308,10 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             raise ValueError(f"{name}_failed:{completed.stderr[-1000:]}")
         return completed.stdout
 
-    def record(name, directory, exit_code, stdout, stderr, *, timed_out=False):
+    def record(
+        name: str, directory: Path, exit_code: int | None, stdout: str | bytes | None,
+        stderr: str | bytes | None, *, timed_out: bool = False,
+    ) -> None:
         result.update(execution_performed=True, process_started=True)
         log = directory / f"{name}.log"
         output = [part.decode(errors="replace") if isinstance(part, bytes) else part or ""
@@ -280,25 +335,39 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         if not np.isfinite(frame.positions).all():
             raise ValueError("native_conformer_nonfinite_geometry")
         observed = frame.numbers.tolist()
-        edges = molecular_bonds(numbers, frame.positions, scale) if observed == numbers else []
-        change = species_changes(numbers, expected, observed, edges)
-        if change["status"] == "same_connectivity":
+        change = (reference.compare(frame, native=True) if reference
+                  else connectivity(numbers, expected, frame, scale))
+        if not declared_state(frame).items() <= requested.items():
+            change.update(status="frame_state_mismatch", excluded_from_target=True)
+        frame_ids = particle_columns(frame)
+        if frame_ids and any(frame_ids.get(k) != v for k, v in identifiers.items()):
+            change.update(status="mapping_unverified", excluded_from_target=True)
+        if reference:
+            native_frames = result["identity_review"]["native_frames"]
+            if len(native_frames) < 32:
+                native_frames.append(dict(**change, native_frame_index=index, path=str(path), sha256=digest,
+                                          target_graph_eligible=False))
+            else:
+                result["identity_review"]["native_preview_truncated"] = True
+        if change["status"] == "same_connectivity" and not change.get("excluded_from_target"):
             return True
         result["excluded_species_count"] += 1
         if len(result["excluded_species"]) < 32:
             result["excluded_species"].append({
-                **change, "excluded_from_target": True, "path": str(path),
+                **change, "excluded_from_target": True, "target_graph_eligible": False, "path": str(path),
                 "sha256": digest, "native_frame_index": index,
             })
         if numbers != observed:
             raise ValueError("native_conformer_changed_atom_order_or_composition")
         return False
 
-    def distinct_from(frame, previous):
-        aligned = frame.copy()
-        minimize_rotation_and_translation(previous, aligned)
+    align: Callable[[Atoms, Atoms], None] = minimize_rotation_and_translation
+
+    def distinct_from(frame: Atoms, previous: Atoms) -> bool:
+        aligned = Atoms(numbers=frame.numbers, positions=frame.positions)
+        align(previous, aligned)
         rmsd = np.linalg.norm(aligned.positions - previous.positions) / math.sqrt(len(frame))
-        return rmsd >= threshold
+        return bool(rmsd >= threshold)
 
     xtb_stdout = execute("xtb", xtb_command, xtb_dir)
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():
@@ -306,7 +375,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     result["xtb_state"] = _xtb_state(xtb_stdout, charge, multiplicity)
     best = xtb_dir / "xtbopt.xyz"
     optimized_revision = _revision(best)
-    optimized = cast(Atoms, read(best))
+    optimized, _ = read_xyz_record(best.read_bytes(), None)
     if not same_species(optimized, best, _digest(best), 0):
         raise ValueError("xtb_target_connectivity_changed")
     if arguments.get("export_molden"):
@@ -364,11 +433,11 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         if "CREST TERMINATED NORMALLY" not in crest_stdout.upper():
             raise ValueError("crest_normal_termination_not_found")
         ensemble = crest_dir / "crest_conformers.xyz"
-        frames = iread(ensemble, index=":")
+        frames = iread(ensemble, index=":", format="extxyz", properties_parser=xyz_header)
     ensemble_revision = _revision(ensemble) if search else optimized_revision
     ensemble_sha256 = _digest(ensemble)
     retained: list[Atoms] = []
-    clusters = []
+    clusters: list[dict[str, int]] = []
     unassigned = 0
     count = 0
     for index, frame in enumerate(frames):
@@ -386,12 +455,18 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             # xTB comments are not typed ExtXYZ fields. Keep them in the native
             # ensemble instead of exporting fragments such as "(conda-forge)=T".
             frame = Atoms(numbers=frame.numbers, positions=frame.positions)
+            for field in identifiers:
+                frame.arrays[field] = molecule.arrays[field].copy()
             frame.info.update(charge=charge, spin=multiplicity, multiplicity=multiplicity,
                               native_ensemble_sha256=f"sha256:{ensemble_sha256}", native_frame_index=index)
             retained.append(frame)
             clusters.append({"candidate_index": len(retained) - 1, "native_frame_index": index, "observed_members": 1})
     if _revision(ensemble) != ensemble_revision:
         raise ValueError("native_conformer_source_changed_during_read")
+    if _revision(source) != revision:
+        raise ValueError("conformer_source_changed_during_read")
+    if reference and _digest(reference.summary["reference_path"]) != reference.summary["reference_sha256"]:
+        raise ValueError("identity_reference_sha256_mismatch")
     if not retained:
         if result["excluded_species_count"]:
             raise ValueError("no_conformers_with_target_connectivity")

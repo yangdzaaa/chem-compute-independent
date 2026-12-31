@@ -331,6 +331,27 @@ def enumerate_adsorbate_candidates(
         [str(site.specie) for site in adsorbate_structure.sites],
         adsorbate_structure.cart_coords,
     )
+    rotations = {
+        angle: _rotate_adsorbate(
+            adsorbate, angle_deg=angle, anchor_index=request.orientation_anchor_index
+        )
+        for angle in request.azimuth_angles_deg
+    }
+    # A molecule along the rotation axis can visit several azimuths without
+    # visiting a new pose. Preserve requested seeds for independent fitting.
+    first_angle: dict[float, float] = {}
+    for angle, molecule in rotations.items():
+        first_angle[angle] = next(
+            (
+                other
+                for other, representative in first_angle.items()
+                if other == representative
+                and np.allclose(
+                    molecule.cart_coords, rotations[other].cart_coords, atol=1e-8, rtol=0
+                )
+            ),
+            angle,
+        )
     candidates: list[LocalModelCandidate] = []
     possible = 0
     remaining_minimum = sum(angles_per_target)
@@ -353,11 +374,7 @@ def enumerate_adsorbate_candidates(
             for angle in angles:
                 current = slab.copy()
                 current_snapshot = supercell_slab
-                rotated_adsorbate = _rotate_adsorbate(
-                    adsorbate,
-                    angle_deg=angle,
-                    anchor_index=request.orientation_anchor_index,
-                )
+                rotated_adsorbate = rotations[angle]
                 for site in selected_sites:
                     finder = AdsorbateSiteFinder(current)
                     base_atom_count = len(current)
@@ -414,6 +431,8 @@ def enumerate_adsorbate_candidates(
                         ),
                         metadata={
                             "coverage_fraction": coverage_fraction,
+                            "site_combination_index": configuration_index,
+                            "first_matching_azimuth_deg": first_angle[angle] if target else None,
                             "coverage_site_count": target,
                             "surface_area_angstrom2": _surface_area_angstrom2(slab),
                             "adsorbates_per_nm2": (target * 100.0 / _surface_area_angstrom2(slab)),
@@ -440,13 +459,26 @@ def enumerate_adsorbate_candidates(
         unique_structure_ids.update(snapshot.structure_id for snapshot in unique_snapshots)
     retained = [candidate for candidate in candidates if request.retain_equivalent_seeds
                 or candidate.structure.structure_id in unique_structure_ids]
-    accounting = {"site_count_after_symmetry":len(sites),"possible_site_orientations":possible,
-                  "visited":len(candidates),"unsampled":possible-len(candidates),
-                  "budget_limited":possible>len(candidates),
-                  "equivalent_seeds_omitted":len(candidates)-len(retained),
-                  "post_fit_equivalence":"not_evaluated"}
-    return tuple(candidate.model_copy(update={"metadata":{**candidate.metadata,"enumeration":accounting}})
-                 for candidate in retained)
+    repeated = sum(
+        row.metadata["coverage_site_count"] > 0
+        and row.metadata["first_matching_azimuth_deg"] != row.metadata["azimuth_angle_deg"]
+        for row in candidates
+    )
+    accounting = {
+        "site_count_after_symmetry": len(sites),
+        "possible_site_orientations": possible,
+        "visited": len(candidates),
+        "unsampled": possible - len(candidates),
+        "budget_limited": possible > len(candidates),
+        "repeated_directions_at_same_sites": repeated,
+        "ordered_direction_atol_A": 1e-8,
+        "equivalent_seeds_omitted": len(candidates) - len(retained),
+        "post_fit_equivalence": "not_evaluated",
+    }
+    return tuple(
+        candidate.model_copy(update={"metadata": {**candidate.metadata, "enumeration": accounting}})
+        for candidate in retained
+    )
 
 
 def _validate_adsorbate_collisions(

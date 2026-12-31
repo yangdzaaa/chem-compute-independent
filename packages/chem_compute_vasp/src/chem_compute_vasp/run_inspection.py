@@ -21,6 +21,7 @@ from chem_compute_vasp.diagnostic_trends import (
     summarize_output_trends,
 )
 from chem_compute_vasp.monitor_convergence import EVIDENCE_SCHEMA, assess_monitor_convergence
+from chem_compute_vasp.relaxation_progress import prefix_assessment
 from chem_compute_vasp.text_output import outcar_collector
 from chem_compute_vasp.walltime_monitor import parse_slurm_duration
 
@@ -267,6 +268,14 @@ def inspect_job(
         blockers.extend(structure["geometry_issues"])
     elif detailed and structure["status"] != "intact":
         blockers.append("structure_unverified")
+    health = metrics.get("trajectory_health") or {}
+    segment = (health.get("segments") or [{}])[-1]
+    if segment and health.get("current_segment_has_frames") is False:
+        # A changed optimizer or electronic method has yet to emit its first force.
+        segment = {}
+        progress = {}
+        metrics = dict(metrics, force_history=[], active_max_force_ev_per_ang=None,
+                       max_force_atom_1based=None, active_max_force_atom_1based=None)
     history = metrics.get("force_history") or []
     active = metrics.get("active_max_force_ev_per_ang")
     raw = (
@@ -308,8 +317,16 @@ def inspect_job(
     if detailed:
         markers.update(native.get("error_markers") or [])
         markers.update(metrics.get("error_markers") or [])
-    health = metrics.get("trajectory_health") or {}
-    segment = (health.get("segments") or [{}])[-1]
+    assessment = {}
+    if health:
+        remaining, advice = prefix_assessment(
+            segment or None, bool(health.get("latest_frame_confirmed")),
+            settings={"IBRION": ibrion, "NSW": nsw, "EDIFFG": ediffg},
+        )
+        assessment = dict(
+            trajectory_advice=advice, remaining_steps=remaining,
+            recent_progress=segment.get("progress"),
+        )
     if segment.get("bond_history"):
         structure["recent_bond_history"] = segment["bond_history"]
     recent_scf = native.get("recent_scf") if detailed else None
@@ -332,8 +349,10 @@ def inspect_job(
     # explicit EDIFF evidence. Retain the warning and any actual failures.
     if warning and not (terminal and confirmed is True and not markers):
         blockers.append("scf_warning")
-    stalled = label in {"flat", "rising"} and ibrion in {1, 2, 3} and nsw != 0
-    if label in {"flat", "rising"} and state == "running" and ibrion not in {-1, 0} and nsw != 0:
+    rebound = (segment.get("progress", {}).get("force") or {}).get("single_recent_rebound")
+    concerning = label in {"flat", "rising"} and not rebound
+    stalled = concerning and ibrion in {1, 2, 3} and nsw != 0
+    if concerning and state == "running" and ibrion not in {-1, 0} and nsw != 0:
         blockers.append("force_" + label)
     classification = state
     final = {}
@@ -390,6 +409,13 @@ def inspect_job(
         classification = "unknown"
     if classification == "completed_unverified" and structure["geometry_issues"]:
         classification = "structure_review"
+    if (
+        assessment and assessment["trajectory_advice"]["action"] == "continue_monitoring"
+        and (classification != "running" or blockers)
+    ):
+        assessment["trajectory_advice"] = dict(
+            action="observe", reason="review_job_classification_and_blockers", advisory_only=True
+        )
     inspection = (
         "unknown"
         if not matched
@@ -439,6 +465,7 @@ def inspect_job(
             error_markers=sorted(markers),
         ),
         ionic=dict(
+            **assessment,
             status=label,
             ionic_step=metrics.get("last_ionic_iteration")
             or progress.get("outcar_ionic_step")

@@ -252,12 +252,23 @@ def test_project_seeds_live_schema_and_project_readback(fixture, tmp_path):
         result = call_mcp_tool(server, "chem_compute_call_tool", request, 4)["result"]
         assert result["status"] == "compared"
         assert result["sites_in_run_order"]["1"]["final_projected_mu_b"] == [1, -1]
+        assert [r["printed_projection_group"] for r in result["runs"]] == [1, 2]
+        for row in result["runs"]:
+            assert row["state_change"] == "retained" and row["opposite_site_signs"]
+            assert row["scf_status"] == "converged" and row["seed_evidence"] == "parameters_matched"
         task = args["spin_comparison"]["project_binding"]["tasks"][0]
         task["job_id"] = "321"
         refused = call_mcp_tool(server, "chem_compute_call_tool", request, 5)["result"]
         assert refused["status"] == "not_evaluated" and not refused["runs"]
         task["potcar_sha256"] = "b" * 64
         assert not schema.is_valid(args)
+        local = skill_example("chem-vasp-real-compute-runbook", tool, case="paired_seeds")
+        local["arguments"]["workdir"] = args["workdir"]
+        local["arguments"]["spin_comparison"]["other_workdirs"] = [args["workdir"]]
+        schema.validate(local["arguments"])
+        duplicate = call_mcp_tool(server, "chem_compute_call_tool", local, 6)
+        assert duplicate["call_status"] == "ok" and duplicate["result_status"] == "blocked"
+        assert duplicate["result"]["blockers"] == ["duplicate_spin_directory"]
 
 
 

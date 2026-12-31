@@ -47,6 +47,38 @@ original SCF, counterpoise and ONIOM records separate from the thermal table. Fo
 require unique labels, comparable finite energies in hartree and no rejected gate. A 0.01 Eh
 increase gives 26.255 kJ/mol. Resolve blocked rows before exporting to a fresh path.
 
+Give barriers, solvation and controls distinct evidence labels. Reusing one label
+across those roles gives `REVIEW` and `ambiguous_evidence_roles`. A barrier
+with explicit saddle mode evidence needs exactly one imaginary mode. Check
+`invalid_barrier_modes`, `identity_issues` and `unverified_evidence` before using
+the inventory. To test shared reference withdrawal, repeat `path-evidence` with
+the completed C node and a second hypothesis named alternative using the same
+reference. Setting `acceptance_withdrawn=true` on ref must list it once as missing
+and show both affected hypotheses. Recheck the source before supplying a valid replacement.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=reference-replacement
+{
+  "tasks":[],
+  "efficiency":{"closed":true,"reuse":[
+    {"demand_id":"surface","source_system_id":"radical","result_id":"checked-frame",
+     "eligible":true,"verified":true,"replaced":true},
+    {"demand_id":"solution","source_system_id":"radical","result_id":"checked-frame",
+     "eligible":true,"verified":true,"replaced":false},
+    {"demand_id":"different-method","eligible":false}
+  ]}
+}
+```
+
+The example assumes the geometry, mapping, constraints, charge, multiplicity,
+method and thermal state were checked independently. Read
+`efficiency.verified_reuse.final_rate` (1/2). Each eligible demand counts once.
+`reuse` also includes self-reports without result IDs. These cannot confirm a
+replacement. Unresolved replacements give bounds, and zero eligible demands give
+no rate. Supply the original `source_system_id` for shared references. It defaults
+to the demand ID. Conflicting descriptions of one source appear under
+`reuse_source_conflicts`. A withdrawn result cannot serve any demand bound to
+that producer and result ID. No count here proves scientific qualification.
+
 In `path-evidence`, a second hypothesis can list the same `ref`. Read
 `reference_usage.ref.hypotheses` for the affected paths, `requirements_matched`
 for the declared comparison and `verified` for the inventory check. These do

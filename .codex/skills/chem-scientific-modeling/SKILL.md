@@ -87,6 +87,8 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 
 读取 SD 记录时分清来源文件、选取的帧和行映射，区分构象补氢与组装新增的金属。用[双锚接触与子任务分类示例](references/workflows.md)核对所需接触和意外接触。参考构型也要符合声明的结合方式。拟合后用唯一候选 ID 重新分组，保留发生分化的端点。
 
+用 `vasp_modeling_adsorbate_candidates` 记录 `site_combination_index`、位点和角度。绕竖直 CO 的分子轴旋转时，多个角可能得到相同坐标。核对 `first_matching_azimuth_deg` 和 `enumeration.repeated_directions_at_same_sites`（同位点同原子顺序，坐标分量容差 10⁻⁸ Å）。重复方向、等价省略和未采样是不同统计，不能相加。需分别拟合时设 `retain_equivalent_seeds=true`。按 [fit_split_merge 示例](references/workflows.md) 分别核实分化和合并。
+
 转换和编辑分子前核对 [XYZ 总电荷与来源帧](references/workflows.md#xyz-总电荷与来源帧)。分别确认帧头总电荷、原子局域电荷和多重度，不能把缺省电荷当零，也不能把通用 `spin` 直接填到分子多重度。
 
 ## 带冻结分量的格式转换

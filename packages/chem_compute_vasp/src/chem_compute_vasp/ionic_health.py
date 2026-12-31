@@ -11,6 +11,7 @@ from statistics import mean
 
 from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
 from chem_compute_vasp.force_metrics import ForceMetrics
+from chem_compute_vasp.relaxation_progress import prefix_assessment, segment_progress
 from chem_compute_vasp.text_output import ElectronicCycleTracker
 
 _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
@@ -20,11 +21,14 @@ _RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
 _RANKS = re.compile(r"running\s+(\d+)\s+mpi-ranks")
 _BAND = re.compile(r"distr:\s+one band on NCORE=\s*(\d+)")
 _NBANDS = re.compile(r"number of bands\s+NBANDS\s*=\s*(\d+)")
+_MORE_PARAMETERS = re.compile(
+    r"^\s*(NSW|ISMEAR|SIGMA|GGA|METAGGA|PREC|LREAL|ISYM|IVDW|LASPH|LHFCALC)\s*=\s*([^;\s]+)"
+)
 
 
 def _number(value: str | None) -> float | None:
     try:
-        n = float(value)
+        n = float(str(value).upper().replace("D", "E"))
     except (TypeError, ValueError):
         return None
     return n if math.isfinite(n) else None
@@ -162,6 +166,7 @@ def _segment(frames, parameters, bonds):
     return {
         "parameters": parameters,
         "frames": frames,
+        "progress": segment_progress(frames),
         "scf_history": _scf_history(frames),
         "discontinuities": gaps,
         **({"bond_history": list(_bond_history(frames, bonds))} if bonds else {}),
@@ -236,6 +241,9 @@ class IonicHealth:
         self.reading_kpoints = False
         self.ionic = None
         self.previous = None
+        self.previous_cell = None
+        self.previous_move = None
+        self.previous_keys: tuple[bytes, ...] = ()
         self.seen = set()
         self.last_step = 0
         self.last_converged_geometry = None
@@ -262,12 +270,17 @@ class IonicHealth:
         self.reading_moments = False
         self.vector_moments = False
 
+    def _reset_motion(self) -> None:
+        self.previous = self.previous_cell = self.previous_move = None
+        self.previous_keys = ()
+        self.seen.clear()
+
     def _finish(self):
         if self.frames:
             self.segments.append(_segment(self.frames, self.params.copy(), self.bonds))
         self.frames = []
-        self.previous = None
-        self.seen.clear()
+        self._reset_motion()
+        self.last_converged_geometry = None
         self.ionic = None
         self._reset()
 
@@ -290,11 +303,13 @@ class IonicHealth:
             self.execution["NCORE"] = int(match[1])
         if match := _NBANDS.search(line):
             self.execution["NBANDS"] = int(match[1])
-        if match := ForceMetrics.SEGMENT_PARAMETER.match(line):
-            name, value = match.groups()
-            if self.frames and self.params.get(name) != value:
-                self._finish()
-            self.params[name] = value
+        if "=" in line:
+            for part in line.split(";"):
+                if match := ForceMetrics.SEGMENT_PARAMETER.match(part) or _MORE_PARAMETERS.match(part):
+                    name, value = match.groups()
+                    if self.frames and self.params.get(name) != value:
+                        self._finish()
+                    self.params[name] = value
         if match := _GRID.search(line):
             self.mesh = list(map(int, match.groups()))
         if "k-points in reciprocal lattice and weights:" in line:
@@ -354,6 +369,9 @@ class IonicHealth:
 
     def _frame(self, forces, cell):
         self.last_step = forces.steps
+        if self.segments and not self.frames:
+            # Keep consumers of the same observed force history on this boundary too.
+            forces.history[-1]["segment_start"] = True
         row = dict(forces.history[-1])
         row.update(
             ionic_iteration=self.ionic,
@@ -370,8 +388,8 @@ class IonicHealth:
             max_displacement_ang=None,
         )
         if self.frames and not _adjacent(self.frames[-1], row):
-            self.previous = None
-            self.seen.clear()
+            self._reset_motion()
+            self.last_converged_geometry = None
         if self.bonds and any(max(b["i_1based"], b["j_1based"]) > len(forces.last) for b in self.bonds):
             raise ValueError("bond_atom_index_invalid")
         row["force_scf_status"] = (
@@ -411,6 +429,7 @@ class IonicHealth:
             row["repeated_geometry"] = key in self.seen
             self.seen.add(key)
             valid_cell = bool(cell)
+            move = None
             if cell and (self.bonds or self.previous):
                 import numpy as np
                 from ase.geometry import find_mic
@@ -422,8 +441,18 @@ class IonicHealth:
                         vectors = [xyz[b["i_1based"] - 1] - xyz[b["j_1based"] - 1] for b in self.bonds]
                         row["bond_distances_ang"] = find_mic(np.asarray(vectors), cell)[1].tolist()
                     if self.previous and len(self.previous) == len(xyz):
-                        moves = find_mic(xyz - self.previous, cell)[1]
+                        vectors, moves = find_mic(xyz - self.previous, cell)
                         row["max_displacement_ang"] = float(max(moves))
+                        if self.previous_cell is not None and np.array_equal(self.previous_cell, cell):
+                            length = float(np.linalg.norm(vectors))
+                            row["configuration_move_ang"] = length
+                            if length:
+                                move = vectors.ravel() / length
+                                if self.previous_move is not None:
+                                    row["move_cosine"] = float(np.clip(
+                                        move @ self.previous_move, -1., 1.
+                                    ))
+                                    row["two_step_return"] = key == self.previous_keys[0]
                         if self.ads:
                             for group, selected in (("adsorbate", True), ("substrate", False)):
                                 row[group + "_max_displacement_ang"] = max(
@@ -431,8 +460,11 @@ class IonicHealth:
                                     default=None,
                                 )
             self.previous = forces.last_positions if valid_cell else None
+            self.previous_cell = cell if valid_cell else None
+            self.previous_move = move
+            self.previous_keys = (*self.previous_keys[-1:], key)
         else:
-            self.previous = None
+            self._reset_motion()
         indices = set(range(1, len(forces.last) + 1))
         if not self.ads.issubset(indices):
             raise ValueError("adsorbate_index_out_of_range")
@@ -517,7 +549,14 @@ class IonicHealth:
         last = self.bound if latest else None
         threshold = _number(self.params.get("EDIFFG"))
         force = last.get("active_max_force_ev_per_ang") if last else None
+        geometry = self.last_converged_geometry
+        current = bool(self.frames)
+        last_scf_step = next(
+            (r["step"] for r in reversed(contiguous_force_window(self.frames))
+             if r["scf_converged"] is True), None
+        )
         self._finish()
+        remaining, advice = prefix_assessment(self.segments[-1] if current else None, latest)
         grid = self.verify_grid(directory / "KPOINTS")
         reference = None
         if self.reference and grid["status"] != "mismatch":
@@ -547,27 +586,18 @@ class IonicHealth:
             "kpoints": grid,
             **({"first_force_reference": reference} if self.capture_reference else {}),
             "complete_steps": forces.steps,
+            "current_segment_has_frames": current,
             "latest_frame_confirmed": latest,
             "endpoint_scf_converged": last.get("scf_converged") if last else None,
             "endpoint_force_below_negative_ediffg": force < -threshold
             if force is not None and threshold is not None and threshold < 0
             else None,
-            "last_converged_geometry": self.last_converged_geometry,
+            "last_converged_geometry": geometry,
             "segments": self.segments,
             "warning_counts": dict(self.warnings),
             "surface_normal": self.normal,
             "adsorbate_indices_1based": sorted(self.ads),
-            "remaining_steps": {
-                "status": "insufficient_evidence",
-                "reason": "no independently validated predictor",
-            },
-            "last_scf_converged_step": next(
-                (
-                    r["step"]
-                    for s in reversed(self.segments)
-                    for r in reversed(s["frames"])
-                    if r["scf_converged"] is True
-                ),
-                None,
-            ),
+            "remaining_steps": remaining,
+            "trajectory_advice": advice,
+            "last_scf_converged_step": last_scf_step,
         }

@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Iterator
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
 _FORCE = re.compile(r"^[ \t]*POSITION\s+TOTAL-FORCE\b", re.M)
@@ -83,21 +84,21 @@ def tangent_projection(text: str) -> "tuple[float, float] | None":
     return float(match[1]), float(match[2])
 
 
-def _moment_totals(block):
+def _moment_totals(block: str) -> "list[float] | None":
     """Read the last collinear projection in this iteration only."""
     headers = list(re.finditer(r"^[ \t]*magnetization\s*\(([xyz])\)[ \t]*$", block, re.M))
     if not headers or any(h[1] != "x" for h in headers):
         return None
     lines = iter(line.split() for line in block[headers[-1].end():].splitlines() if line.strip())
-    columns = next(lines, [])
+    columns: list[str] = next(lines, [])
     if columns[:3] != ["#", "of", "ion"] or columns[-1] != "tot" or set("".join(next(lines, []))) != {"-"}:
         return None
-    values = []
+    values: list[float] = []
     width = len(columns)-2
     try:
         for fields in lines:
             if set("".join(fields)) == {"-"}:
-                footer = next(lines, [])
+                footer: list[str] = next(lines, [])
                 if footer[:1] != ["tot"]:
                     return values if len(values) == 1 else None
                 if len(footer) != width:
@@ -113,11 +114,13 @@ def _moment_totals(block):
     return None
 
 
-def current_neb_run(text: str) -> str:
+def current_neb_run(text: str, *, headers: "list[int] | None" = None) -> str:
     """An appended restart may repeat an ionic step and its energy."""
     start = previous = electronic = 0
     for header in re.finditer(r"(?im)^[ \t]*vasp\.\d", text):
         start = header.start()
+        if headers is not None:
+            headers.append(start)
     for marker in _ITER.finditer(text, start):
         step, scf = int(marker[1]), int(marker[2])
         if step < previous or (step == previous and (scf == 1 or scf < electronic)):
@@ -126,12 +129,20 @@ def current_neb_run(text: str) -> str:
     return text[start:]
 
 
-def _frames(text, history, moments=None):
+def _frames(
+    text: str,
+    history: "dict[int, dict[str, float | None]]",
+    moments: "dict[str, list[float] | None] | None" = None,
+    timings: "dict[str, str] | None" = None,
+    *,
+    current_run: "str | None" = None,
+) -> "Iterator[str]":
     """Keep positions and tangents together, before the next SCF iteration."""
-    text = current_neb_run(text)
+    text = current_neb_run(text) if current_run is None else current_run
     starts = list(_FORCE.finditer(text))
     iterations = list(_ITER.finditer(text))
-    candidates = {}
+    candidates: dict[int, tuple[int, int, int] | None] = {}
+    latest = max(history, default=0)
     for index in reversed(range(len(starts))):
         start = starts[index].start()
         stop = starts[index + 1].start() if index + 1 < len(starts) else len(text)
@@ -139,8 +150,8 @@ def _frames(text, history, moments=None):
         while iterations and iterations[-1].start() >= start:
             iterations.pop()
         step = int(iterations[-1][1]) if iterations else None
-        if step not in history:
-            if step and history and step > max(history):
+        if step is None or step not in history:
+            if step and history and step > latest:
                 # An unfinished next SCF is harmless. An already evaluated
                 # newer ionic table makes the last OSZICAR footer stale.
                 newer = text[start:following.start() if following else stop]
@@ -175,12 +186,18 @@ def _frames(text, history, moments=None):
         history[step]["optimizer_max_ev_per_ang"] = value
         if moments is not None:
             moments[str(step)] = _moment_totals(text[iteration:stop])
-        if step == max(history):
+        if timings is not None:
+            lines = re.findall(r"(?im)^[ \t]*LOOP\+:[^\r\n]*(?=\r?\n)", block[end:])
+            if len(lines) == 1 and len(lines[0]) <= 256:
+                timings[str(step)] = lines[0]
+        if step == latest:
             yield block[:end]
 
 
-def ionic_history(osz, history_steps):
-    history = {}
+def ionic_history(
+    osz: str, history_steps: int, *, reject_restarts: bool = False
+) -> "dict[int, dict[str, float | None]]":
+    history: dict[int, dict[str, float | None]] = {}
     for line in osz.splitlines(keepends=True):
         item = ionic_footer(line)
         if item:
@@ -189,12 +206,14 @@ def ionic_history(osz, history_steps):
                 history.clear()
                 continue
             mag = re.search(r"\bmag=\s*("+_NUMBER+r")\s*$", line)
-            if history and step != max(history)+1:
+            if history and step != next(reversed(history))+1:
+                if reject_restarts and step <= next(reversed(history)):
+                    raise ValueError("neb_oszicar_multiple_runs")
                 history.clear()
             history[step] = dict(step=step, energy_ev=energy, energy_sigma0_ev=sigma0,
                                  magnetization_mu_b=_number(mag[1]) if mag else None)
             if len(history) > history_steps:
-                del history[min(history)]
+                del history[next(iter(history))]
     return history
 
 
@@ -228,9 +247,33 @@ def image_role(image_id: str, final_index: "int | None") -> str:
     return "final" if int(image_id) == final_index else "internal"
 
 
+def outcar_run(text: str) -> "tuple[str, str]":
+    """Classify a native terminal envelope; a small tail alone cannot prove closure."""
+    headers: list[int] = []
+    run = current_neb_run(text, headers=headers)
+    if len(headers) > 1 or (headers and len(run) != len(text) - headers[0]):
+        return "multiple_runs", run
+    if not headers:
+        return "unverified", run
+    if _ITER.search(text, 0, headers[0]):
+        # Standalone force excerpts may concatenate partial blocks. The
+        # latest block remains diagnostic, but cannot prove run closure.
+        if re.search(r"(?im)^[ \t]*(?:executed on |General timing and accounting)", text):
+            return "multiple_runs", run
+        return "unverified", run
+    tail = text.rpartition("Iteration")[2]
+    if (len(re.findall(r"(?im)^[ \t]*General timing and accounting\b", text)) == 1
+            and re.search(r"(?im)^[ \t]*General timing and accounting\b", tail)
+            and re.search(r"(?im)^[ \t]*Voluntary context switches:\s*\d+[ \t]*\r?\n\s*\Z", tail)):
+        return "closed", run
+    return "incomplete", run
+
+
 def _restart_positions(text, latest):
     """Validate an available terminal OUTCAR without requiring NEB convergence."""
-    run = current_neb_run(text)
+    state, run = outcar_run(text)
+    if state == "multiple_runs":
+        raise ValueError("neb_outcar_multiple_runs")
     iterations = list(_ITER.finditer(run))
     terminal = re.search(r"(?im)^\s*General timing and accounting", run)
     if re.search(r"(?im)^[ \t]*executed on\s+", run) and (
@@ -313,7 +356,7 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
             if image in (ids[0], ids[-1]):
                 continue
             osz = read(image+"/OSZICAR", tail=True)
-            history = ionic_history(osz, history_steps)
+            history = ionic_history(osz, history_steps, reject_restarts=True)
             if not history:
                 raise ValueError("neb_ionic_summary_missing:"+image)
             # OSZICAR remains useful for diagnosis even if the OUTCAR read fails.
@@ -330,8 +373,13 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
                     row["terminal_positions"] = _restart_positions(out, history[max(history)])
             else:
                 out = read(image+"/OUTCAR", 8*1024*1024, tail=True)
+                row["outcar_run"], run = outcar_run(out)
+                if row["outcar_run"] == "multiple_runs":
+                    row["error"] = "neb_outcar_multiple_runs"
+                    continue
                 row["moments"] = {}
-                frames = list(_frames(out, history, row["moments"]))
+                row["timings"] = {}
+                frames = list(_frames(out, history, row["moments"], row["timings"], current_run=run))
                 if len(frames) == 1 and len(frames[0]) <= 2*1024*1024:
                     row["frame"] = frames[0]
                 else:

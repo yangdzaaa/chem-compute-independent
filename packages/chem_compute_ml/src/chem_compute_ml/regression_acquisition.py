@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from itertools import groupby
 from typing import Literal
 
 from pydantic import Field, model_validator
 
-from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey, verified_identifier
+from chem_compute_ml.candidate_eligibility import (
+    ExactIdentifier,
+    GroupKey,
+    is_identifier,
+    verified_identifier,
+)
 from chem_compute_ml.grouped_regression import (
     MISSING_GROUP_LABELS,
     GroupedRegression,
@@ -402,6 +408,13 @@ def multiobjective_bayesian(selection, models, ids, vectors):
     )
 
 
+def _missing_identity(row: Mapping[str, object]) -> bool:
+    return any(
+        not is_identifier(row.get(field))
+        for field in ("task_id", "material_id", "parent_id", "rotation_group")
+    )
+
+
 def propose(request, predictions, input_links, domain, scale, center, vectors, context, *, outcomes=None):
     import numpy as np
 
@@ -457,10 +470,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             conflicting_groups.add(group)
         if replayed or protected:
             protected_groups.add(group)
-        if any(
-            missing_group_label(identity[field])
-            for field in ("task_id", "material_id", "parent_id", "rotation_group")
-        ):
+        if _missing_identity(identity):
             unavailable["missing_identity"] += 1
         elif replayed:
             unavailable["seen_identity"] += 1
@@ -557,7 +567,12 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     if outcomes is None and not pareto and not bayesian and not has_spread:
         raise ValueError("acquisition_requires_ensemble_uncertainty")
     spreads = {key: by_id[key].get("tree_std") or 0.0 for key in eligible}
-    maximum = max(spreads.values(), default=0) or 1
+    # Greedy mode retains unaffordable rows for availability reporting.
+    # They must not rescale uncertainty relative to diversity in the batch.
+    maximum = max(
+        (spread for key, spread in spreads.items() if eligible[key][1]["cost"] <= plan.budget),
+        default=0,
+    ) or 1
     bayes_report = None
     gaps = {}
     if outcomes is not None:
@@ -722,6 +737,46 @@ class AcquisitionFeedback(_Record):
     previous: AcquisitionFeedback | None = None
 
 
+def _check_feedback_budget(plan: dict[str, object]) -> None:
+    """Verify the selected charges against the plan, even on outcome-only replays."""
+    parameters = plan.get("parameters")
+    selected = plan.get("selected")
+    error = "acquisition_feedback_budget_mismatch"
+    if (
+        not isinstance(parameters, dict) or not isinstance(selected, list)
+        or not all(isinstance(row, dict) for row in selected)
+    ):
+        raise ValueError(error)
+    if any(_missing_identity(row) for row in selected):
+        raise ValueError("acquisition_feedback_missing_identity")
+    # Per-target projections carry timing only. Their shared budget belongs
+    # to the joint plan, not to each target's response.
+    if (
+        plan["method"] in MULTIOBJECTIVE_METHODS
+        and parameters.keys() == {"predicted_at"}
+        and "cost" not in plan and "cost_unit" not in plan
+    ):
+        return
+    # Reuse the strict input contract for costs, constraints and units. The
+    # full pool is not present, so this cannot verify optimality or provenance.
+    rows = [{key: row[key] for key in AcquisitionRow.model_fields if key in row} for row in selected]
+    try:
+        selection = Acquisition.model_validate({**parameters, "rows": rows})
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    cap = selection.constraints.max_cost if selection.constraints else None
+    total = sum(row.cost for row in selection.rows)
+    if (
+        len(selected) > selection.count or total > selection.budget
+        or type(plan.get("cost")) is not int or total != plan["cost"]
+        or selection.cost_unit != plan.get("cost_unit")
+        or (cap is not None and any(row.cost > cap for row in selection.rows))
+    ):
+        raise ValueError(error)
+    if len(set(components(selection.rows, missing_group_ids=MISSING_GROUP_LABELS))) != len(selected):
+        raise ValueError("acquisition_feedback_duplicate_selection")
+
+
 def bind_feedback(previous, incoming, provenance, raw):
     from chem_compute_ml.matrix_regression import digest
 
@@ -739,6 +794,7 @@ def bind_feedback(previous, incoming, provenance, raw):
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
     ):
         raise ValueError("acquisition_plan_digest_mismatch")
+    _check_feedback_budget(plan)
     model = GroupedRegression.model_validate(previous)
     if digest(model.model_dump()) != plan["parent_request_sha256"]:
         raise ValueError("acquisition_parent_request_mismatch")

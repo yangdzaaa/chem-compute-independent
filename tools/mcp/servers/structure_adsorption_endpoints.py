@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from io import StringIO
 from pathlib import Path
 
@@ -384,14 +385,23 @@ def classify_endpoint(
     events = []
     for event in comparison["events"]:
         events.extend(event["changes"])
-        for i, j in event["broken"]:
+        for i, j in (*event["broken"], *event["formed"]):
             events.append(f"chemical_bond_changed:{i + 1}:{j + 1}")
             for h, owner in ((i, j), (j, i)):
                 if structure["atom_symbols"][h] == "H" and structure["atom_symbols"][owner] != "H":
                     events.append(f"hydrogen_owner_changed:{h + 1}")
     changed = comparison["identity"] == "changed"
     known = comparison["identity"] == "graph_preserved"
+    components: JsonDict = {}
     for stage in ("initial", "final"):
+        groups = comparison[stage]["component_indices"]
+        components[stage] = None if groups is None else [
+            {
+                "target_indices": group,
+                "element_counts": dict(Counter(structure["atom_symbols"][i] for i in group)),
+            }
+            for group in groups
+        ]
         for reason in ("lost_contacts", "unexpected_contacts", "uncontacted_fragments"):
             if comparison[stage].get(reason):
                 events.append(f"{stage}_{reason}")
@@ -420,6 +430,7 @@ def classify_endpoint(
         if known
         else "not_evaluated",
         retain_original_label=retain,
+        mapped_components=components,
         events=list(dict.fromkeys(events)),
         frozen_max_displacement_ang=motion.get("frozen_max_displacement_ang"),
         geometry_blockers=motion["blockers"],

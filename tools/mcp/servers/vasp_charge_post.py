@@ -133,12 +133,18 @@ def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
     if "compare_magnetic_axes" in arguments:
         return {"status": "BLOCK", "blockers": ["magnetic_axes_require_anisotropy_directories"]}
     if comparison := arguments.get("spin_comparison"):
+        if arguments.get("include_site_moments"):
+            return {"status": "BLOCK", "blockers": ["choose_one_magnetic_operation"]}
         if "project_binding" in comparison:
             from servers.vasp_spin_binding import compare_project_spin_seeds
 
             return compare_project_spin_seeds(arguments)
+        directories = [workdir, *(Path(p).resolve() for p in comparison["other_workdirs"])]
+        if len(set(directories)) != len(directories):
+            return {"status": "not_evaluated", "blockers": ["duplicate_spin_directory"], "runs": [],
+                    "wavefunction_stability": "not_evaluated"}
         return compare_spin_seeds(
-            [workdir, *(Path(p).resolve() for p in comparison["other_workdirs"])],
+            directories,
             comparison["fragment_indices_1based"],
             comparison["near_degeneracy_ev"],
         )

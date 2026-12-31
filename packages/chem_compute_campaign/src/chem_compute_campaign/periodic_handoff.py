@@ -19,6 +19,8 @@ from chem_compute_core.energy_evidence import (
     species_metric_issue,
 )
 
+from .free_energy_checks import reaction_identity_issue, reaction_source_layers
+
 
 def periodic_plan(selected, settings, result, render):
     if not isinstance(settings, dict) or "md_source" not in selected:
@@ -1208,7 +1210,7 @@ def check_energy_flags(record: dict[str, object]) -> None:
     from .free_energy_checks import signed_energy_kind, support_composition
 
     _check_periodic_flags(record)
-    if issue := species_metric_issue(record):
+    if issue := species_metric_issue(record) or reaction_identity_issue(record):
         raise ValueError(issue)
     if record.get("energy_unit", "eV") != "eV":
         raise ValueError("free_energy_comparability_or_unit_mismatch")
@@ -1289,26 +1291,34 @@ def _electronic_point(point: dict[str, object], *, observation_only: bool = Fals
     return energy
 
 
-def _total_energy_observation(point: dict[str, object], source: dict[str, object]) -> dict[str, object]:
+def _observation_context(source: dict[str, object]) -> dict[str, object]:
     """Preserve the limits on reuse when a raw electronic point is reviewed and resubmitted."""
-    energy = _electronic_point(point, observation_only=True)
     context: dict[str, object] = {}
-    issue = energy_evidence_issue(source) or species_metric_issue(source)
-    for layer in energy_source_layers(source):
+    issue = energy_evidence_issue(source) or species_metric_issue(source) or reaction_identity_issue(source)
+    for layer in reaction_source_layers(source):
         if layer.get("dissociated"):
             context["dissociated"] = True
         for field in ("state_id", "system_ref", "support_id", "reference_state", "temperature_k",
                       "formula", "support_formula", "method_version", "geometry_hash", "frame_id",
-                      "settings", "atom_order", "constraints"):
+                      "settings", "atom_order", "constraints", "charge", "multiplicity", "site", "sites",
+                      "endpoint_contact_state", "acceptance_withdrawn", "result_id"):
             if field in layer and not same_evidence_value(context.setdefault(field, layer[field]), layer[field]):
                 issue = issue or f"periodic_energy_source_mismatch:{field}"
+        if layer.get("acceptance_withdrawn") is True:
+            context["acceptance_withdrawn"] = True
     if issue:
         context.update(original_species_metric_eligible=False, species_metric_issue=issue)
+    return context
+
+
+def _total_energy_observation(point: dict[str, object], source: dict[str, object]) -> dict[str, object]:
+    energy = _electronic_point(point, observation_only=True)
     return dict(
         kind="observation", energy_kind="total_energy", energy_unit="eV",
         energy_ev=energy, artifact_sha256=point["artifact_sha256"],
         electronic_converged=True, method_profile=point["method_profile"],
-        energy_reference=point["energy_reference"], scientific_qualification_passed=False, **context,
+        energy_reference=point["energy_reference"], scientific_qualification_passed=False,
+        **_observation_context(source),
     )
 
 
@@ -1334,13 +1344,20 @@ def check_static_sources(row: Mapping[str, object]) -> None:
     # Raw total energies remain observations. Their use as named chemical
     # components additionally requires preservation of the declared species.
     for point in points:
-        if issue := species_metric_issue(point):
+        if issue := species_metric_issue(point) or reaction_identity_issue(point):
             raise ValueError(issue)
         for layer in energy_source_layers(point):
             if "temperature_k" in layer and (
                 not _finite_number(layer["temperature_k"]) or layer["temperature_k"] != row.get("temperature_k")
             ):
                 raise ValueError("periodic_static_temperature_mismatch")
+    adsorbate = points[0]
+    for layer in reaction_source_layers(adsorbate):
+        if (row.get("sites") or row.get("site")) and layer.get("endpoint_contact_state") == "no_contact":
+            raise ValueError("target_surface_contact_lost")
+        for field in ("sites", "site", "charge", "multiplicity"):
+            if field in row and field in layer and not same_evidence_value(row[field], layer[field]):
+                raise ValueError(f"target_identity_mismatch:{field}")
     for name, point in sources["references"].items():
         if any(layer.get("state_id", name) != name for layer in energy_source_layers(point)):
             raise ValueError(f"periodic_static_reference_mismatch:{name}")
@@ -1398,7 +1415,7 @@ def review_periodic(data: object) -> dict[str, object]:
         raise ValueError("periodic_record_required")
     # Only an independently verified raw number can outlive its original species assignment.
     source = data
-    raw_only = (data.get("energy_kind") == "total_energy"
+    raw_only = ((data.get("energy_kind") in ("total_energy", "e_0_energy") or "energy_sigma0_ev" in data)
                 and not {"scientific_assessment", "neb_qualification", "rows", "delta_static_ev"}.intersection(data))
     _check_periodic_flags(data, observation_only=raw_only)
     if data.get("status") not in (None, "accepted", "ok"):
@@ -1472,6 +1489,7 @@ def review_periodic(data: object) -> dict[str, object]:
             energy_sigma0_ev=data["energy_ev"],
             artifact_sha256=data["artifact_sha256"],
             scientific_qualification_passed=False,
+            **_observation_context(source),
         )
     if "rows" in data:
         if (
@@ -1534,6 +1552,8 @@ def review_periodic(data: object) -> dict[str, object]:
         or data["electronic"]["energy_sigma0_ev"] != summary["energy_sigma0_ev"]
     ):
         raise ValueError("unverified_static_assessment")
+    context = _observation_context(source)
+    context.setdefault("method_version", data.get("method_version"))
     return dict(
         kind="observation",
         energy_sigma0_ev=summary["energy_sigma0_ev"],
@@ -1541,8 +1561,8 @@ def review_periodic(data: object) -> dict[str, object]:
         source_status=data.get("status"),
         qualification_ceiling=data.get("qualification_ceiling"),
         input_sha256=data.get("input_sha256"),
-        method_version=data.get("method_version"),
         method_profile=data.get("method_profile"),
         scientific_qualification_passed="summary" in data
-        and data.get("scientific_qualification_passed") is True,
+        and data.get("scientific_qualification_passed") is True and "species_metric_issue" not in context,
+        **context,
     )

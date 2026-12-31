@@ -214,7 +214,8 @@ def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str 
     try:
         check_energy_flags(state)
     except ValueError as exc:
-        return str(exc)
+        # The caller adds the state label when reporting the issue.
+        return str(exc).removesuffix(f":{state['state_id']}") if state.get("state_id") else str(exc)
     if pathway_reference is not None:
         if state.get("reference_state") != pathway_reference:
             return "che_reference_state_mismatch"

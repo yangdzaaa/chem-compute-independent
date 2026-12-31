@@ -10,7 +10,13 @@ from statistics import mean
 from sys import float_info
 from typing import TypedDict, TypeGuard
 
-from chem_compute_core.energy_evidence import same_evidence_value
+from chem_compute_core.energy_evidence import (
+    energy_evidence_issue,
+    same_evidence_value,
+    species_metric_issue,
+)
+
+from .free_energy_checks import reaction_identity_issue, reaction_source_layers
 
 DIMENSIONS = (
     "metal",
@@ -1331,6 +1337,11 @@ def _unresolved_record(row: Mapping[str, object]) -> bool:
 def _validate_reuse(row: Mapping[str, object]) -> None:
     _validate_outcome(row)
     _labels(row, ("verified", "eligible", "replaced"))
+    if "source_system_id" in row and not _text(row["source_system_id"]):
+        raise ValueError("invalid_record_identity:source_system_id")
+    for layer in reaction_source_layers(row)[1:]:
+        _validate_outcome(layer)
+        _labels(layer, ("verified",))
     _measurements(row, _REUSE_COSTS)
     prepared, accepted, observed = row.get("prepared_s"), row.get("accepted_s"), row.get("observed_s")
     if _number(prepared) and _number(accepted) and accepted < prepared:
@@ -1339,17 +1350,62 @@ def _validate_reuse(row: Mapping[str, object]) -> None:
         raise ValueError("workflow_observation_precedes_preparation")
 
 
+_REUSE_IDENTITY = (
+    "result_id", "geometry_hash", "atom_order", "constraints", "settings", "method",
+    "method_profile", "method_version", "charge", "multiplicity", "temperature_k",
+    "reference_state", "energy_kind", "frame_id", "artifact_sha256", "dft_settings_hash",
+)
+
+
+def _reuse_withdrawn(row: Mapping[str, object]) -> bool:
+    return any(
+        layer.get("acceptance_withdrawn") is True
+        or any(_state_label(layer.get(k)) in {"RETRACTED", "WITHDRAWN", "REVOKED"} for k in ("state", "status"))
+        for layer in reaction_source_layers(row)
+    )
+
+
 def _reuse_outcome(row: Mapping[str, object], revoked: set[tuple[str, str]]) -> bool | None:
-    if (row.get("verified") is False or row.get("accepted") is False
-            or any(_state_label(row.get(field)) in FAILED_STATES for field in ("state", "scheduler_state"))
-            or row.get("acceptance_withdrawn") is True
-            or (row.get("intact_target") is True and row.get("identity_retained") is False)
-            or (row["demand_id"], row.get("result_id")) in revoked):
+    result_id = row.get("result_id")
+    owner = row.get("source_system_id", row["demand_id"])
+    if isinstance(owner, str) and isinstance(result_id, str) and (owner, result_id) in revoked:
         return False
-    if row.get("verified") is not True or _unresolved_record(row):
+    pending = row.get("verified") is not True or row.get("replaced") is None
+    seen: dict[str, object] = {}
+    for layer in reaction_source_layers(row):
+        states = {_state_label(layer.get(field)) for field in ("state", "status", "scheduler_state")}
+        if (states.intersection(FAILED_STATES | {"RETRACTED", "WITHDRAWN", "REJECTED"})
+                or layer.get("verified") is False or layer.get("accepted") is False
+                or layer.get("acceptance_withdrawn") is True):
+            return False
+        if (states.intersection(OPEN_STATES) or _unresolved_record(layer)
+                or any(layer.get(k, True) is None for k in ("accepted", "identity_retained", "verified"))):
+            pending = True
+        for key in _REUSE_IDENTITY:
+            if key in layer and not same_evidence_value(seen.setdefault(key, layer[key]), layer[key]):
+                return False
+    accepted, observed = row.get("accepted_s"), row.get("observed_s")
+    if pending or (_number(accepted) and _number(observed) and accepted > observed):
         return None
-    replaced = row.get("replaced")
-    return replaced if type(replaced) is bool else None
+    return row.get("replaced") is True and not (
+        energy_evidence_issue(row) or species_metric_issue(row) or reaction_identity_issue(row)
+    )
+
+
+def _conflicting_reuse_sources(replacements: Mapping[str, Mapping[str, object]]) -> set[str]:
+    """Don't arbitrate two incompatible descriptions of a shared result by input order."""
+    shared: dict[tuple[str, str], dict[str, object]] = {}
+    demands: dict[tuple[str, str], list[str]] = defaultdict(list)
+    conflicts: set[tuple[str, str]] = set()
+    for demand, row in replacements.items():
+        key = (str(row.get("source_system_id", demand)), str(row["result_id"]))
+        demands[key].append(demand)
+        seen = shared.setdefault(key, {})
+        for layer in reaction_source_layers(row):
+            for field in _REUSE_IDENTITY:
+                if field in layer and not same_evidence_value(seen.setdefault(field, layer[field]), layer[field]):
+                    conflicts.add(key)
+    return {demand for key in conflicts for demand in demands[key]}
 
 
 def _workflow_cost(spec, attempts, history):
@@ -1748,6 +1804,11 @@ def evaluate_efficiency(tasks, options):
         (r["system_id"], r["result_id"]) for r in rows
         if r.get("acceptance_withdrawn") is True and r.get("result_id")
     }
+    # Withdrawal is scoped to a producer and result, not a globally unique bare string.
+    revoked.update(
+        (r.get("source_system_id", r["demand_id"]), r["result_id"]) for r in reuse
+        if r.get("result_id") and _reuse_withdrawn(r)
+    )
     outcomes = {
         r["demand_id"]: _reuse_outcome(r, revoked) for r in reuse if r.get("eligible") is True
     }
@@ -1755,6 +1816,33 @@ def evaluate_efficiency(tasks, options):
         r["demand_id"]: r
         for r in reuse
         if outcomes.get(r["demand_id"]) is True and r.get("result_id")
+    }
+    source_conflicts = _conflicting_reuse_sources(replacements)
+    for key in source_conflicts:
+        del replacements[key]
+        outcomes[key] = None
+    for key in replacements:
+        if any(row["_scientific_decision"] is True for row in queue.get(key, ())):
+            raise ValueError("ambiguous_reuse_and_accepted_execution")
+    # Legacy self-reports can omit the result ID. Keep them out of confirmed
+    # deliveries without deleting the original demand from the denominator.
+    # A retired local result does not compete with a replacement from another
+    # producer. An open execution still leaves actual substitution unresolved.
+    pending_execution = {
+        key for key in replacements for row in queue.get(key, ())
+        if row["_scientific_decision"] is None and (
+            (key, row.get("result_id")) not in revoked
+            or _state_label(row.get("state") or "unknown") in OPEN_STATES
+            or _state_label(row.get("scheduler_state")) in _OPEN_ACCOUNTING_STATES
+        )
+    }
+    reuse_rates = {
+        label: _outcomes(values, closed)
+        for label, values in (
+            ("reuse", outcomes.values()),
+            ("verified_reuse", (None if value is True and (key not in replacements or key in pending_execution)
+                                else value for key, value in outcomes.items())),
+        )
     }
     queue_totals = []
     gaps = {
@@ -1875,5 +1963,6 @@ def evaluate_efficiency(tasks, options):
         "diagnostics": _anomalies(options.get("events", []), closed),
         "repairs": _repair_summary(options.get("repairs", []), closed),
         "verified_reuse_with_result_id": len(replacements),
-        "reuse": _outcomes(outcomes.values(), closed),
+        "reuse_source_conflicts": sorted(source_conflicts),
+        **reuse_rates,
     }

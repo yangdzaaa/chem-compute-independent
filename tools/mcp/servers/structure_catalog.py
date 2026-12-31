@@ -455,6 +455,9 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 "Measure height along the c-positive surface normal after cutting at the largest "
                 "periodic vacuum gap. Lateral repeat is the shortest same-atom a/b image distance."
                 " Check declared contacts independently of observed reference contacts."
+                " With a full reference, report mapped adsorption components (zero-based target "
+                "rows, null for incomplete bond rules) or element count deltas (target minus "
+                "reference) on a composition mismatch."
             ),
             input_schema=object_schema(
                 {
@@ -492,7 +495,19 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. This does not filter candidates or transfer energies."},
-                    "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, provide each unique candidate_id (nonblank string or nonnegative integer) and numeric rigid_A and fitted_A Cartesian rows in adsorbate index order. Never infer endpoint equivalence from rigid seeds."},
+                    "fit_recheck": {
+                        "type": "array", "minItems": 1, "items": {"type": "object"},
+                        "description": (
+                            "One template, adsorption.symprec_A and unique candidate_id (trimmed "
+                            "nonempty string or nonnegative integer). Supply numeric rigid_A and "
+                            "fitted_A Cartesian rows in adsorbate order. Optional source_poscar_sha256, "
+                            "adsorbate_indices, adsorbate_symbols and, with a bound manifest, "
+                            "source_atom_indices and record_sha256 must match this template. "
+                            "Set adsorption.preserve_adsorbate_order or proper_rotations_only to true "
+                            "to forbid atom permutations or reflections. Rigid and fitted groups are "
+                            "independent geometry diagnostics, not energy or identity evidence."
+                        ),
+                    },
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
                     "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review,original_species_status,retain_original_label,reconstruction}],cases:[{task_id,parent_task_id}]}. Require explicit numerical and identity acceptance. Unconfirmed species or raw donor ratios alone cannot qualify. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
