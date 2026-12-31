@@ -834,6 +834,14 @@ def test_weighted_ir_plot_matches_thermal_table_and_export(analysis, vibrational
     assert data["sha256"] == hashlib.sha256((root / "spectral-check.xlsx").read_bytes()).hexdigest()
     book = load_workbook(root / "spectral-check.xlsx", read_only=True)
     table = list(book["Weighted curves"].values)[1:]
+    headings, *members = book["Weighted members"].values
+    evidence = [dict(zip(headings, row, strict=True)) for row in members]
+    assert [m["degeneracy"] for m in evidence] == [1, 3, 1, 3]
+    assert [m["case_id"] for m in evidence] == ["ambient", "ambient", "warm", "warm"]
+    assert evidence[-1]["thermal_path"] == "warm-second.out" and evidence[-1]["source_path"] == "second.out"
+    assert evidence[-1]["spectral_case_id"] == "ambient" and evidence[-1]["temperature_k"] == 350
+    assert evidence[-1]["g_hartree"] - evidence[-2]["g_hartree"] == pytest.approx(.001)
+    assert evidence[-1]["weight"] == pytest.approx(weights[-1])
     book.close()
     assert len(table) == 202
     for i, (group, series) in enumerate(zip(report["weighted"], plot["datasets"], strict=True)):
@@ -1014,3 +1022,30 @@ Mode   freq       eps      Int      T**2         TX        TY        TZ
     explicit = call(**request)
     group, = explicit["weighted"]
     assert (group["points"][0]["x"], group["points"][-1]["x"]) == (70, 150)
+
+
+def test_large_population_xlsx_preserves_all_binding_rows(analysis):
+    root, call = analysis
+    # Synthetic tabular fixture: the member JSON overflows one Excel cell.
+    members = [
+        dict(case=i, conformer=i, weight=.01, processing_id=f"{i:064x}",
+             source_sha256="b" * 64, segment_index=0, thermal_sha256="c" * 64, thermal_segment_index=1)
+        for i in range(100)
+    ]
+    assert len(json.dumps(members)) > 32767
+    doc = {"schema_version": "molecular.spectra.v1", "rows": [], "weighted": [
+        dict(status="available", members=members, species="A"),
+        dict(status="blocked", reason="unavailable", request=dict(species="B", members=members[:1])),
+    ]}
+    call(operation="export_data", document=doc, format="xlsx", output_path="many-populations.xlsx")
+    book = load_workbook(root / "many-populations.xlsx", read_only=True)
+    header, summary, _ = book["Weighted spectra"].values
+    assert json.loads(summary[header.index("members")]) == {
+        "sheet": "Weighted members", "ensemble": 0, "count": 100,
+    }
+    header, *records = book["Weighted members"].values
+    assert [row[header.index("processing_id")] for row in records[:-1]] == [m["processing_id"] for m in members]
+    rejected = dict(zip(header, records[-1], strict=True))
+    assert rejected["status"] == "requested_not_applied" and rejected["weight"] is None
+    assert rejected["reason"] == "unavailable" and rejected["species"] == "B"
+    book.close()

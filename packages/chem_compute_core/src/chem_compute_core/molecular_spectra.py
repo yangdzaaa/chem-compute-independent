@@ -648,7 +648,9 @@ def weighted_spectrum(request, rows, read):
                 case=member["case"], conformer=member["conformer"], weight=weight,
                 processing_id=row["processing_id"], source_sha256=row["sha256"],
                 segment_index=row["segment"], thermal_sha256=conf["sha256"],
-                thermal_segment_index=conf["segment_index"],
+                thermal_segment_index=conf["segment_index"], thermal_path=conf.get("path"),
+                thermal_candidate_id=conf.get("candidate_id"), source_candidate_id=donor.get("candidate_id"),
+                degeneracy=conf["degeneracy"], g_hartree=conf["g_hartree"],
             ))
         if not math.isclose(math.fsum(m["weight"] for m in contributions), 1, abs_tol=1e-9):
             raise ValueError("conformer_populations_must_sum_to_one")

@@ -1,6 +1,7 @@
 """Tabular views over a molecular reaction result, preserving the source quantities."""
 
 import json
+from collections.abc import Iterable
 from typing import Any
 
 from openpyxl.styles import Font, PatternFill
@@ -19,8 +20,48 @@ def is_molecular_rate_prediction(document):
     )
 
 
+def _population_tables(
+    groups: list[dict[str, Any]], sources: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep each binding readable beyond Excel's 32,767-character cell limit."""
+    spectra = {row["case"]: row for row in sources if type(row.get("case")) is int}
+    summaries, populations = [], []
+    for i, group in enumerate(groups):
+        request = group.get("request")
+        spec = request if isinstance(request, dict) else {}
+        context = {
+            "ensemble": i, "species": group.get("species", spec.get("species")),
+            "case_id": spec.get("case_id"), "spectral_case_id": spec.get("spectral_case_id"),
+            "temperature_k": group.get("temperature_k"),
+        }
+        applied = group.get("status") == "available"
+        bindings = (group if applied else spec).get("members")
+        if not isinstance(bindings, list):
+            bindings = []
+        for entry in bindings:
+            if not isinstance(entry, dict):
+                continue
+            case = entry.get("case")
+            source = spectra.get(case, {}) if type(case) is int else {}
+            populations.append({
+                **(entry if applied else {"case": case, "conformer": entry.get("conformer")}),
+                **context, "status": "used" if applied else "requested_not_applied",
+                "source_path": source.get("path"), "reason": group.get("reason"),
+            })
+        summary = {**group, **context}
+        # Preserve the original compact fields for existing small workbooks.
+        # The complete source document also remains in Scientific data.
+        pointer = {"sheet": "Weighted members", "ensemble": i, "count": len(bindings)}
+        if len(json.dumps(group.get("members"))) > 32767:
+            summary["members"] = pointer
+        if len(json.dumps(request)) > 32767:
+            summary["request"] = {**spec, "members": pointer}
+        summaries.append(summary)
+    return summaries, populations
+
+
 def molecular_sheets(book, document):
-    def table(name, columns, rows):
+    def table(name: str, columns: list[str], rows: Iterable[dict[str, Any]]) -> None:
         sheet = book.create_sheet(name)
         sheet.append(columns)
         sheet.freeze_panes = "B2"
@@ -41,7 +82,9 @@ def molecular_sheets(book, document):
                 if isinstance(value, str):
                     sheet.cell(row_index, column_index).data_type = "s"
                 elif isinstance(value, float):
-                    tiny = name in {"Conformers", "Ensembles"} and 0 < abs(value) < 1e-8
+                    tiny = name in {"Conformers", "Ensembles", "Weighted members", "Weighted curves"} and (
+                        0 < abs(value) < 1e-8
+                    )
                     sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
@@ -341,12 +384,21 @@ def molecular_sheets(book, document):
                 ),
             )
         if weighted := document.get("weighted"):
+            summaries, members = _population_tables(weighted, rows)
             table(
                 "Weighted spectra",
                 ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
                  "spectral_ensemble_analysis_id",
-                 "temperature_k", "kind", "x_unit", "y_unit", "members", "request"],
-                ({"ensemble": i, **row} for i, row in enumerate(weighted)),
+                 "temperature_k", "kind", "x_unit", "y_unit", "members", "request", "case_id", "spectral_case_id"],
+                summaries,
+            )
+            table(
+                "Weighted members",
+                ["ensemble", "species", "case_id", "spectral_case_id", "temperature_k", "status", "reason",
+                 "conformer", "thermal_candidate_id", "source_candidate_id", "degeneracy", "g_hartree", "weight",
+                 "thermal_path", "thermal_sha256",
+                 "thermal_segment_index", "case", "source_path", "source_sha256", "segment_index", "processing_id"],
+                members,
             )
             table(
                 "Weighted curves",
