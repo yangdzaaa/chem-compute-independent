@@ -501,6 +501,7 @@ def check_portable(
         "preprocessing",
         "label_context",
         "replay_inputs",
+        "electronic_scope",
         "seen",
         "training_median",
         "identity_bound",

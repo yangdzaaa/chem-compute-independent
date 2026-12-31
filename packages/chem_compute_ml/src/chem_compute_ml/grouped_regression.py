@@ -63,6 +63,9 @@ class Sample(Candidate):
     structure_sha256: str | None = Field(
         default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda value: value is None,
     )
+    electronic_observation_sha256: str | None = Field(
+        default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda value: value is None,
+    )
     material_class: str | None = None
     material_id: GroupKey
     parent_id: GroupKey
@@ -164,14 +167,18 @@ _IDENTITY_FIELDS = (
 def training_scope(batch: GroupedRegression) -> JsonDict:
     """Project exclusions from all partitions, before any train-only filtering."""
     axis = batch.leave_out_by
+    seen = {
+        field: sorted({
+            value.lower() if field == "source_sha256" else value
+            for row in batch.rows if (value := getattr(row, field))
+        })
+        for field in _IDENTITY_FIELDS
+    }
+    structures = {row.structure_sha256 for row in batch.rows if row.structure_sha256}
+    if structures:
+        seen["structure_sha256"] = sorted(structures)
     return dict(
-        seen={
-            field: sorted({
-                value.lower() if field == "source_sha256" else value
-                for row in batch.rows if (value := getattr(row, field))
-            })
-            for field in _IDENTITY_FIELDS
-        },
+        seen=seen,
         group_identity_complete=all(
             not missing_group_label(getattr(row, field))
             for row in batch.rows for field in _IDENTITY_FIELDS

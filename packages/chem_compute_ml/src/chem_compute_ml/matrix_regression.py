@@ -413,6 +413,18 @@ def candidate_metadata_matches(declared, observed):
     return True
 
 
+def electronic_identity(data: JsonDict, src: JsonDict, values: list[float]) -> dict[str, str]:
+    """Bind exact observed conditions, not equivalent chemistry or a verified task."""
+    key = src["id"]
+    structure = data["source_checks"][key]["structure"]["sha256"]
+    observation = digest([
+        structure, src["method"], src["fermi_ev"], src["resolved_sites"],
+        data["sample_metadata"][key].get("site_label"),
+        data["sample_metadata"][key].get("species"), list(map(float, values)),
+    ])
+    return dict(structure_sha256=structure, electronic_observation_sha256=observation)
+
+
 def electronic_features(matrix, data):
     features, spec = unpack(matrix)
     if data is None:
@@ -428,6 +440,8 @@ def electronic_features(matrix, data):
         or data["near_fermi_ev"] != matrix.near_fermi_ev
     ):
         raise ValueError("dataset_matrix_mismatch")
+    if set(data["sample_metadata"]) != set(matrix.samples):
+        raise ValueError("dataset_sample_metadata_mismatch")
     cols = data["feature_columns"]
     units = data["feature_units"]
     dos = matrix.ml_export["feature_columns"]
@@ -487,6 +501,14 @@ def electronic_features(matrix, data):
     ):
         key = src["id"]
         audit = data["sources"][key]
+        check = data["source_checks"][key]
+        structure = check["structure"].get("sha256")
+        if (
+            check.get("status") != "matched" or check.get("source_sha256_verified") is not True
+            or not isinstance(structure, str) or len(structure) != 64
+            or any(c not in "0123456789abcdef" for c in structure)
+        ):
+            raise ValueError("dataset_unverified_structure_or_source:" + key)
         if (
             line[:3] != [key, src["task_id"], src["source_sha256"]]
             or audit["issues"]
@@ -819,9 +841,7 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
         row = dict(**label.model_dump(), values=values)
         if request.dataset:
             # Equality links folds, not labels: distinct calculations stay distinct.
-            structure = request.dataset["source_checks"][key]["structure"].get("sha256")
-            if structure is not None:
-                row["structure_sha256"] = structure
+            row.update(electronic_identity(request.dataset, src, values))
         rows.append(row)
         provenance.append(src)
     return dict(

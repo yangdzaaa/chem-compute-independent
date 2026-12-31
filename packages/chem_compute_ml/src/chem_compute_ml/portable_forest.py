@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field
 
-from chem_compute_ml.candidate_eligibility import ExactIdentifier
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, is_identifier
 from chem_compute_ml.grouped_regression import (
     Candidate,
     Column,
@@ -25,6 +25,7 @@ from chem_compute_ml.matrix_regression import (
     candidate_metadata_matches,
     digest,
     electronic_features,
+    electronic_identity,
 )
 from chem_compute_ml.portable_boosting import (
     FORMATS,
@@ -125,6 +126,16 @@ def verify_group_scope(artifact: dict[str, object], *, require: bool) -> None:
         raise ValueError("group_scope_mismatch")
 
 
+def _input_digest(
+    source: str, values: list[float], task: str | None = None, observation: str | None = None,
+) -> str:
+    # Preserve the legacy input digest for snapshots without electronic evidence.
+    fields: list[object] = [source.lower(), values]
+    if observation is not None:
+        fields.extend([task, observation])
+    return digest(fields)
+
+
 def export(model, result, batch, spec):
     import numpy as np
 
@@ -192,7 +203,7 @@ def export(model, result, batch, spec):
         target=result["request"]["target"],
         matrix_spec=spec,
         replay_inputs={
-            r.sample_id: digest([r.source_sha256.lower(), r.values])
+            r.sample_id: _input_digest(r.source_sha256, r.values, r.task_id, r.electronic_observation_sha256)
             for r in batch.rows
             if spec and r.source_sha256
         },
@@ -216,6 +227,21 @@ def export(model, result, batch, spec):
         request_sha256=result["request_sha256"],
         **({"tuning": result["tuning"]} if result.get("tuning") else {}),
     )
+    if spec and "structure_sha256" in artifact["seen"]:
+        context = artifact["label_context"]
+        method = (artifact.get("label_provenance") or {}).get("method")
+        purpose = None
+        if context and all(is_identifier(v) for v in context.values()) and (not method or is_identifier(method)):
+            purpose = digest([artifact["target"], context, method, spec])
+        artifact["electronic_scope"] = dict(
+            purpose_sha256=purpose,
+            held_structures=sorted({
+                r.structure_sha256 for r in batch.rows if r.split in ("test", "calibration")
+            }),
+            training_observations=sorted({
+                r.electronic_observation_sha256 for r in batch.rows if r.split in (None, "train")
+            }) if purpose else [],
+        )
     verify_group_scope(artifact, require=True)
     if batch.export_bayesian_reference:
         from chem_compute_ml.regression_acquisition import bayesian_reference
@@ -550,6 +576,8 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
             reasons.append("descriptor_support_outside_or_unverified")
         if domain.get("seen_id") or key in replayed:
             reasons.append("replayed_sample")
+        if domain.get("seen_structure"):
+            reasons.append("known_structure")
         if context is None:
             reasons.append("missing_candidate_context")
         else:
@@ -612,7 +640,7 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
     verify_group_scope(
         artifact, require=bool(request.acquisition or request.screen or (forest and request.local_sample_ids)),
     )
-    provenance = []
+    provenance: list[JsonDict] = []
     candidate_context = {}
     if request.feature_matrix is not None or request.feature_matrices:
         if request.features is not None or request.candidates is not None:
@@ -634,14 +662,21 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
                 raise ValueError("preprocessing_mismatch")
             ids.extend(matrix.samples)
             values.extend(vectors)
-            provenance.extend(matrix.provenance)
-            if data is not None:
+            if data is None:
+                provenance.extend(
+                    {k: v for k, v in src.items() if k not in ("structure_sha256", "electronic_observation_sha256")}
+                    for src in matrix.provenance
+                )
+            else:
+                for src, vector in zip(matrix.provenance, vectors, strict=True):
+                    provenance.append(dict(src, **electronic_identity(data, src, vector)))
                 candidate_context.update(data["sample_metadata"])
         bindings = artifact.get("replay_inputs", {})
         for src, vector in zip(provenance, values, strict=True):
             key = src["id"]
-            if key in bindings and bindings[key] != digest(
-                [src["source_sha256"].lower(), list(map(float, vector))]
+            if key in bindings and bindings[key] != _input_digest(
+                src["source_sha256"], list(map(float, vector)), src.get("task_id"),
+                src.get("electronic_observation_sha256") if artifact.get("electronic_scope") else None,
             ):
                 raise ValueError("replay_input_drift:" + key)
         tasks = [s["task_id"] for s in provenance if s.get("task_id")]
@@ -770,6 +805,7 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
                 task_id=s.get("task_id"),
                 source_sha256=s["source_sha256"],
                 values_sha256=digest(v),
+                **{k: s[k] for k in ("structure_sha256", "electronic_observation_sha256") if k in s},
             )
             for s, v in zip(provenance, values, strict=True)
         ]
@@ -822,6 +858,10 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
             )
             for k, row in zip(ids, values, strict=True)
         ]
+        if provenance and candidate_context:
+            known = set(artifact["seen"].get("structure_sha256", []))
+            for row, src in zip(result["domain"], provenance, strict=True):
+                row["seen_structure"] = src["structure_sha256"] in known if known else None
         feature_support(artifact.get("feature_domain", {}), values, result["domain"])
         result["domain_scope"] = (
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."

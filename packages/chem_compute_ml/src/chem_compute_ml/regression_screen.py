@@ -88,7 +88,9 @@ def evaluate_screen(request, predictions, provenance, metadata=None):
     known_observations = set(artifact.get("label_observation_sha256", []))
     observed = set()
     metadata = metadata or {}
-    ids = components(plan.rows)
+    ids = components(plan.rows, structure_links={
+        key: src["structure_sha256"] for key, src in sources.items() if "structure_sha256" in src
+    })
     errors = []
     for row, group in zip(plan.rows, ids, strict=True):
         key = row.sample_id
@@ -99,7 +101,7 @@ def evaluate_screen(request, predictions, provenance, metadata=None):
         ):
             raise ValueError(f"screen_source_mismatch:{key}")
         for field, prior in seen.items():
-            value = getattr(row, field)
+            value = src.get(field) if field == "structure_sha256" else getattr(row, field)
             if (value.lower() if field == "source_sha256" else value) in prior:
                 raise ValueError(f"screen_overlap:{field}:{key}")
         declared = metadata.get(key, {})

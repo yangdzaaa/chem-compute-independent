@@ -459,8 +459,23 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         plan.continuation.check(
             plan.model_dump(exclude={"rows", "continuation"}), request.expected_sha256, pool_digest,
         )
-    groups = components(plan.rows, missing_group_ids=MISSING_GROUP_LABELS)
+    # Geometry links independent validation folds. It does not by itself
+    # establish a repeated measurement, especially across label conditions.
+    scopes = artifact.get("joint_scopes", [artifact.get("electronic_scope") or {}])
+    purposes = [scope.get("purpose_sha256") for scope in scopes]
+    held = {sha for scope in scopes for sha in scope.get("held_structures", [])}
+    observations = {}
+    observed = set()
+    if all(purposes):
+        observations = {k: link["electronic_observation_sha256"] for k, link in links.items()}
+        observed = set.intersection(*(set(scope["training_observations"]) for scope in scopes))
+    reserved = {observations[k] for k in excluded_candidates if k in observations}
+    groups = components(
+        plan.rows, missing_group_ids=MISSING_GROUP_LABELS, structure_links=observations,
+    )
     seen = {field: set(values) for field, values in artifact["seen"].items()}
+    prior_structures = seen.pop("structure_sha256", set())
+    review = {}
     held_out = set(artifact.get("held_out_categories", []))
     category = artifact.get("leave_out_by")
     if category == "element":
@@ -492,7 +507,15 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         # row is later removed by a cost or applicability-domain constraint.
         if category and not protected and group_labels.setdefault(group, label) != label:
             conflicting_groups.add(group)
-        if replayed or protected:
+        structure = identity.get("structure_sha256")
+        observation = observations.get(key)
+        if structure in prior_structures:
+            review[key] = (
+                "held_structure" if structure in held else
+                "same_observation_and_purpose" if observation in observed else
+                "different_observation" if observation else "unknown_label_conditions"
+            )
+        if replayed or protected or structure in held:
             protected_groups.add(group)
         if _missing_identity(identity):
             unavailable["missing_identity"] += 1
@@ -500,6 +523,12 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             unavailable["seen_identity"] += 1
         elif protected:
             unavailable["holdout_category_or_missing"] += 1
+        elif structure in held:
+            unavailable["held_structure"] += 1
+        elif observation in observed:
+            unavailable["same_observation_and_purpose"] += 1
+        elif observation in reserved and key not in excluded_candidates:
+            unavailable["same_observation_as_excluded"] += 1
         elif key in excluded_candidates:
             # Keep this row in the component graph for holdout protection, but
             # do not charge it or use it to score either selection strategy.
@@ -745,6 +774,13 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             bayesian=bayes_report, uncertainty_basis="Exploratory fixed GP posterior.",
             selection_scope="Deterministic budget selection with a fixed posterior across the batch.",
         )
+    if prior_structures:
+        result["electronic_review"] = dict(
+            purpose_sha256=purposes, known_structures=review,
+            same_pool_observations=len(observations) - len(set(observations.values())) if observations else None,
+            scope="Same declared model target, reference, settings and electronic observations. "
+                  "No inference of energy equivalence or actual payment.",
+        )
     return result | {"plan_sha256": digest(result)}
 
 
@@ -856,7 +892,13 @@ def _check_feedback_budget(
         raise ValueError(error)
     if (
         len({row.sample_id for row in selection.rows}) != len(selected)
-        or len(set(components(selection.rows, missing_group_ids=MISSING_GROUP_LABELS))) != len(selected)
+        or len(set(components(
+            selection.rows, missing_group_ids=MISSING_GROUP_LABELS,
+            structure_links={
+                r["sample_id"]: r["electronic_observation_sha256"] for r in selected
+                if "electronic_observation_sha256" in r
+            } if all(plan.get("electronic_review", {}).get("purpose_sha256", [None])) else None,
+        ))) != len(selected)
     ):
         raise ValueError("acquisition_feedback_duplicate_selection")
 
@@ -934,6 +976,8 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
                 row["source_sha256"].lower() != choice["source_sha256"].lower()
                 or source["id"] != key
                 or digest(row["values"]) != choice["values_sha256"]
+                or row.get("structure_sha256") != choice.get("structure_sha256")
+                or row.get("electronic_observation_sha256") != choice.get("electronic_observation_sha256")
                 or row["split"] != ("train" if model.coverage else None)
             )
         ):

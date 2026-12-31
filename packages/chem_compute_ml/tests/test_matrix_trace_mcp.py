@@ -8,12 +8,22 @@ from importlib import import_module
 from pathlib import Path
 
 import pytest
-from packages.chem_compute_ml.tests.test_acquisition_continuation import (
-    Invoke,
-)
+from chem_compute_core.runtime_support import JsonDict
 from packages.chem_compute_ml.tests.test_acquisition_continuation import (
     workflow as workflow,
 )
+from packages.chem_compute_ml.tests.test_acquisition_round_budget import Invoke
+
+
+def _training(inputs: JsonDict) -> JsonDict:
+    labels = [
+        dict(sample_id=s["id"], source_sha256=s["source_sha256"], task_id=s["task_id"],
+             material_id=s["id"], parent_id=inputs["dataset"]["sample_metadata"][s["id"]]["parent_id"],
+             rotation_group=s["id"], label=3.0 * int(s["id"]))
+        for s in inputs["feature_matrix"]["provenance"]
+    ]
+    return dict(operation="matrix_regression_v1", export_model=True, seed=9, trees=8, folds=3,
+                 labels=labels, target=dict(name="gap", unit="eV", source="synthetic"), **inputs)
 
 
 def test_structure_aliases_cannot_define_independent_groups(
@@ -32,14 +42,8 @@ def test_structure_aliases_cannot_define_independent_groups(
     source.write_text(synthetic.xml(["Fe", "H"], -16, 4))
     args["dos_batch"]["samples"][-1]["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
     inputs = render(args)
-    labels = [
-        dict(sample_id=s["id"], source_sha256=s["source_sha256"], task_id=s["task_id"],
-             material_id=s["id"], parent_id=inputs["dataset"]["sample_metadata"][s["id"]]["parent_id"],
-             rotation_group=s["id"], label=3.0 * int(s["id"]))
-        for s in inputs["feature_matrix"]["provenance"]
-    ]
-    train = dict(operation="matrix_regression_v1", export_model=True, seed=9, trees=8, folds=3,
-                 labels=labels, target=dict(name="gap", unit="eV", source="synthetic"), **inputs)
+    train = _training(inputs)
+    labels = train["labels"]
     response = ml(train)
     fit = response["receipt"]
     rows = fit["request"]["rows"]
@@ -66,3 +70,76 @@ def test_structure_aliases_cannot_define_independent_groups(
     for row, split in zip(labels, ["train", "train", "calibration", "test"], strict=True):
         row.update(split=split, element="Fe", species="H")
     assert "leakage" in ml(dict(train, coverage=0.8))["message"]
+
+
+def test_reopen_and_distinguish_observation_replay_from_geometry_overlap(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, render, _ = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    args = synthetic.inputs(root)
+    files = args["dataset"]["files"]
+    del args["dataset"]["study"]
+    for spec in files.values():
+        del spec["energy"]
+    inputs = render(args)
+    train = _training(inputs)
+    labels = train["labels"]
+    fit = ml(train)["receipt"]
+    path = root / "ref.json"
+    path.write_text(json.dumps(fit))
+    saved = dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    query = dict(operation="predict_grouped_v1", artifact=saved, expected_sha256=fit["artifact_sha256"])
+    assert ml(dict(query, **inputs))["receipt"]["predictions"] == fit["export_check"]
+    samples = args["dos_batch"]["samples"]
+    samples[0]["task_id"] = "different"
+    changed = ml(dict(query, **render(args)))
+    # Fe re-exports the same XML with a trailing newline; Ag has different
+    # electronic records for the same structure. Do not merge their labels.
+    candidates = []
+    for sample, metal in zip(samples, ["Fe", "Ag", "Ag", "Au"], strict=True):
+        old = sample["id"]
+        spec = files.pop(old)
+        key = "new" + old
+        files[key] = spec
+        pos = root / sample["evidence"]["structure"]["path"]
+        pos.write_text(pos.read_text().replace(spec["adsorption"]["parent_id"], metal))
+        spec["adsorption"].update(parent_id=key, substrate_id=key)
+        source = root / (key + ".xml")
+        if old == "1":
+            source.write_bytes((root / "1.xml").read_bytes() + b"\n")
+        else:
+            source.write_text(synthetic.xml([metal, "H"], -20 - int(old), 5 + int(old)))
+        sample.update(id=key, task_id="task-" + key, path=source.name,
+                      source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        candidates.append(dict(sample_id=key, parent_id=key, material_id=key, rotation_group=key,
+                               species="H", cost=1))
+    pool = render(args)
+    acquire = dict(rows=candidates, count=4, diversity_weight=0.5, budget=4, cost_unit="job", outside="explore")
+    result = ml(dict(query, **pool, acquisition=acquire))["receipt"]
+    selected = {r["sample_id"] for r in result["acquisition"]["selected"]}
+    assert len(selected) == 4  # No reference or settings: overlap is not proof of a repeated job.
+    review = result["acquisition"]["electronic_review"]
+    assert review["known_structures"] == {"new1": "unknown_label_conditions"}
+    assert "replay_input_drift" in changed["message"]
+    links = {r["sample_id"]: r["structure_sha256"] for r in result["input_links"]}
+    assert links["new2"] == links["new3"]
+    assert [r["seen_structure"] for r in result["domain"]] == [True, False, False, False]
+    assert all(r["structure_sha256"] == links[r["sample_id"]] for r in result["acquisition"]["selected"])
+    assert not result["reopened_training"]["refitted"]
+    for label in labels:
+        label.update(reference="gap-v1", settings_hash="synthetic-state-A")
+    explicit = ml(train)["receipt"]
+    query.update(artifact=explicit["artifact"], expected_sha256=explicit["artifact_sha256"])
+    verified = ml(dict(query, **pool, acquisition=acquire))["receipt"]
+    plan = verified["acquisition"]
+    assert plan["electronic_review"]["known_structures"] == {"new1": "same_observation_and_purpose"}
+    assert {row["sample_id"] for row in plan["selected"]} == {"new2", "new3", "new4"}
+    assert len(verified["predictions"]) == 4 and plan["cost"] == 3
+    source = root / "new1.xml"
+    source.write_text(synthetic.xml(["Fe", "H"], -20, 5))
+    samples[0]["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    revised = ml(dict(query, **render(args), acquisition=acquire))["receipt"]["acquisition"]
+    assert revised["cost"] == 4
+    assert revised["electronic_review"]["known_structures"] == {"new1": "different_observation"}

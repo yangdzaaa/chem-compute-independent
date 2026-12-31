@@ -50,7 +50,8 @@ class _SplitRow(Protocol):
 
 
 def components(
-    rows: Sequence[_SplitRow], *, missing_group_ids: frozenset[str] = frozenset()
+    rows: Sequence[_SplitRow], *, missing_group_ids: frozenset[str] = frozenset(),
+    structure_links: dict[str, str] | None = None,
 ) -> list[int]:
     from scipy.cluster.hierarchy import DisjointSet
 
@@ -62,6 +63,8 @@ def components(
             "dft_observation_key", "structure_sha256",
         ):
             value = getattr(row, field, None)
+            if field == "structure_sha256" and structure_links:
+                value = structure_links.get(getattr(row, "sample_id", ""), value)
             if value is not None:
                 if (
                     missing_group_ids

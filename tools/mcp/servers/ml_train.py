@@ -326,6 +326,8 @@ def tools() -> list[ToolSpec]:
                 " Reuse the artifact with feature_matrices and screen.rows matching each new candidate."
                 " Lower eV is better within each comparison_group. Optional screen.draw samples rejects."
                 " Optional acquisition selects a diverse subset under an explicit budget using tree spread. selection_mode=pareto accepts explicit minimize/maximize objectives over prediction, supported tree_std and cost and returns deterministic non-dominated fronts."
+                " For electronic models inspect domain.seen_structure and acquisition.electronic_review."
+                " Protect holdout structures; only assess observation repeats under declared label reference and settings."
                 " For acquisition.selection_mode=bayesian set acquisition.bayesian.direction. The artifact must opt in via export_bayesian_reference, which includes train-only descriptors and labels for representative groups."
                 " On reentry set acquisition.exclude_candidates or multiobjective selection.exclude_candidates"
                 " to current pool sample IDs still pending, disputed or awaiting failure review."
