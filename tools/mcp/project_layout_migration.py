@@ -396,6 +396,37 @@ def _rebind_site_layout(payload, mappings, target):
     return updated
 
 
+# A relative directory such as "relax" is also a common task ID, family
+# or label. Only project-relative path slots can use relative mappings.
+_LOCAL_PATH_FIELDS = {
+    "workdir", "local_bundle_dir", "source_directory", "input_path", "input_paths",
+    "manifest_path", "project_lease_path", "tpr_path",
+}
+
+
+def _rebind_task_paths(record, mappings, relative):
+    for key in ("context", "preparation_plan", "input_identity", "output_identity",
+                "analysis_input_identity", "retained_vasp_collection", "prepared_local_bundle_dir"):
+        if key in record:
+            record[key] = mapped_document(record[key], mappings)
+    if not relative:
+        return
+    for section in ("context", "preparation_plan"):
+        values = record.get(section) or {}
+        for field in _LOCAL_PATH_FIELDS.intersection(values):
+            values[field] = mapped_document(values[field], relative)
+        # A bare input_file names a member of the sealed bundle, not a
+        # relative source at the project root.
+        if "/" in str(values.get("input_file") or ""):
+            values["input_file"] = mapped_path(values["input_file"], relative)
+    retained = record.get("retained_vasp_collection") or {}
+    if "directory_relative" in retained:
+        retained["directory_relative"] = mapped_path(retained["directory_relative"], relative)
+    for item in retained.get("artifacts") or []:
+        if "relative_path" in item:
+            item["relative_path"] = mapped_path(item["relative_path"], relative)
+
+
 def rebind_records(arguments, mappings, *, remote_target=None):
     from chem_compute_ops._file_lock import project_file_lock
     from project_tasks import (
@@ -423,9 +454,7 @@ def rebind_records(arguments, mappings, *, remote_target=None):
             if remote_target and not _at_site(old, remote_target):
                 continue
             record = deepcopy(old)
-            for key in ("context", "preparation_plan", "input_identity", "output_identity", "analysis_input_identity", "retained_vasp_collection"):
-                if key in record:
-                    record[key] = mapped_document(record[key], {**mappings, **relative})
+            _rebind_task_paths(record, mappings, relative)
             if record == old:
                 continue
             record.setdefault("calculation_origin", {
@@ -434,7 +463,7 @@ def rebind_records(arguments, mappings, *, remote_target=None):
             })
             origin = record["calculation_origin"].setdefault("context_paths", {})
             for field, value in old.get("context", {}).items():
-                if mapped_document(value, mappings) != value:
+                if record["context"].get(field) != value:
                     origin.setdefault(field, deepcopy(value))
             record.update(event_id=uuid.uuid4().hex, recorded_at_ns=max(time.time_ns(), old["recorded_at_ns"] + 1), action="path_migration")
             record["path_migrations"] = [*old.get("path_migrations", []), mappings]
