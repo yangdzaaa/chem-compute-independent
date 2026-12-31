@@ -8,6 +8,7 @@ from typing import Any
 
 from chem_compute_core.molecular_irc import _rmsd, continuation_seed, printed_path_frames
 
+from .electronic_summary import _TOTAL_ASSIGNMENT
 from .family_evidence import (
     IRC_COMPLETION,
     IRC_DIRECTIONS,
@@ -384,8 +385,14 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         ):
             raise ValueError("independent_gaussian_frequency_required")
     if role == "single_point":
+        # Some correlated jobs print no SCF Done line. Even there the
+        # geometry must precede the first electronic result, not follow it.
+        before = segment[:headers[0].start()] if headers else ""
         if (
             not frames
+            or re.search(r"(?m)^[ \t]*SCF Done:", before)
+            or any(_TOTAL_ASSIGNMENT.match(line) for line in before.splitlines())
+            or re.search(r"(?i)\b(?:opt|freq|irc|scan)\b", route)
             or evidence.get("counterpoise_detected")
             or "oniom_gridpoints" in evidence
             or re.search(r"ONIOM|Optimization completed", segment, re.I)

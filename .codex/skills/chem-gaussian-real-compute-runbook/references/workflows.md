@@ -252,6 +252,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 交接对象将 `segment_index`、整文件 `expected_sha256`、所选段 `expected_segment_sha256` 和能识别的候选回显一起交给下游。它们标识输入，不代表驻点或方法合格。遇到 `*_revision_mismatch` 时重新核对改动的文件和计算段，不能只替换摘要。设有 `spin_tolerance` 时，独立优化也要有符合要求的末步自旋证据。若 `single_point_geometry_mismatch`，检查单点作业中每张定核坐标表的原子顺序与几何，不能用后来追加的末帧替代求能结构。
 
+多段日志默认读取最后一段；若重启尚未完成，只有显式选择早先的完整段才能回看旧结果。单点几何必须在求能前打印。终止后的自旋数值不能补证或覆盖段内的值；明确的 SCF 失败、Gaussian 最终波函数不稳定、同一路由冲突的溶剂名均不能用于热校正。
+
 只对通过的构象核查 `electronic_shift_hartree`（单点能减频率参考电子能）和 `g_hartree`，不能重复加热修正。将完整 `molecular.reaction.v1` 文档传给 `export_data` 的 `document`，选择 `format="xlsx"` 和项目相对 `output_path`，在 Conformers 页核对修正值及各段来源。自参照的 ΔG = 0 不能证明方法准确。[ORCA 6.1 热化学与电子能修正](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)
 
 设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。

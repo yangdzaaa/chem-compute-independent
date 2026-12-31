@@ -299,7 +299,13 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         return record
     route = electronic_route(segment)
     if role == "single_point":
-        if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
+        before = segment[:headers[0].start()] if headers else ""
+        if (
+            not frames or "THE OPTIMIZATION HAS CONVERGED" in segment
+            or next(final_energy_records(before), None)
+            or re.search(r"(?im)^[ \t*]*SCF CONVERGED AFTER\b", before)
+            or re.search(r"(?i)\b(?:(?:tight|loose|verytight)?opt(?:ts)?|(?:num|an)?freq|irc|scan)\b", route)
+        ):
             raise ValueError("independent_molecular_single_point_required")
         return {**record, "route": route}
     if role in ("optimization", "frequency"):

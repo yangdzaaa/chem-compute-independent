@@ -196,3 +196,57 @@ def test_thermal_pins_and_spin_are_checked_per_case_even_on_cache_hits(analysis,
     assert call(**request)["conformers"][0]["reason"] == "stationary_point_modes_invalid"
     freq.write_text(raw[1])
     assert call(**request)["status"] == "complete"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_thermal_evidence_belongs_to_selected_job(analysis, engine):
+    root, call = analysis
+    (opt, freq, sp), geometry, end = _outputs(engine, "2" * 64)
+    gaussian = engine == "gaussian"
+    spin = (" S**2 before annihilation 0.7540, after 0.7500\n" if gaussian
+            else " Expectation value of <S**2> : 0.7500\n")
+    failed = (" Convergence criterion not met.\n SCF Done:" if gaussian
+              else "*** SCF FAILED TO CONVERGE")
+    marker = " SCF Done:" if gaussian else "*** SCF CONVERGED"
+    water = " SCRF=(CPCM,Solvent=Water)" if gaussian else " CPCM(Water)"
+    cases = []
+
+    def add(case, samples, *, solvent=False, segment=None):
+        params = _example(engine, "thermal_correction")["parameters"]
+        member = params["species"]["OH"]["conformers"][0]
+        if solvent:
+            for settings in (params, params["single_point_model"]):
+                settings.update(environment="Water", solvation_model="CPCM")
+        if segment is not None:
+            member["single_point"]["segment_index"] = segment
+        for source, text in zip((member["optimization"], member, member["single_point"]), samples, strict=True):
+            source["path"] = case + "-" + source["path"]
+            (root / source["path"]).write_text(text)
+        cases.append(dict(id=case, engine=engine, parameters=params))
+
+    separator = "--Link1--\n" if gaussian else "INPUT FILE\n"
+    restart = sp + separator + sp.replace(end, "")
+    add("historical", (opt, freq, restart), segment=0)
+    add("truncated", (opt, freq, restart))
+    add("trailing_spin", (opt, freq, sp.replace(spin, "") + spin))
+    add("spoofed_spin", (opt, freq, sp.replace("0.7500", "1.7500") + spin))
+    add("late_geometry", (opt, freq, sp.replace(geometry, "").replace(end, geometry + end)))
+    add("opt_spin", (opt.replace(spin, "") + spin, freq, sp))
+    add("freq_spin", (opt, freq.replace(spin, "") + spin, sp))
+    add("freq_failed", (opt, freq.replace(marker, failed), sp))
+    add("opt_failed", (opt.replace(marker, failed), freq, sp))
+    add("wrong_role", (opt, freq, sp.replace(" SP\n", " Freq\n")))
+    if gaussian:
+        add("unstable", (opt.replace(end, " The wavefunction has an internal instability.\n" + end), freq, sp))
+    hydrated = (opt.replace("SVP", "SVP" + water), freq.replace("SVP", "SVP" + water),
+                sp.replace("TZVP", "TZVP" + water))
+    add("hydrated", hydrated, solvent=True)
+    add("conflicting_solvent", (*hydrated[:2], hydrated[2].replace(water, water + water.replace("Water", "Methanol"))),
+        solvent=True)
+    panel = call(operation="reaction_free_energies", parameters=dict(cases=cases, workers=2))
+    accepted = [case["id"] for case, run in zip(cases, panel["runs"], strict=True) if run["status"] == "complete"]
+    assert accepted == ["historical", "hydrated"], accepted
+    for run in panel["runs"]:
+        if run["status"] != "complete":
+            assert run["conformers"][0]["reason"]
+            assert "delta_g_kj_mol" not in run["reactions"][0]

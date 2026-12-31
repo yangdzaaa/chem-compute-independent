@@ -249,6 +249,12 @@ def check_model(route, model):
             raise ValueError("unexpected_solvation")
     elif not has(model["environment"]):
         raise ValueError("solvation_keywords_not_confirmed")
+    else:
+        solvents = re.findall(
+            r'(?i)\b(?:Solvent\s*=\s*|(?:SMD|CPCM|COSMO)\s*\(\s*)["\']?([^"\',()\s]+)', route,
+        )
+        if len({value.casefold() for value in solvents}) > 1:
+            raise ValueError("conflicting_solvation_keywords")
     if "solvation_model" in model:
         solvation = model["solvation_model"]
         if (model["environment"] == "gas" or not isinstance(solvation, str)

@@ -20,13 +20,14 @@ from chem_compute_gaussian.toolkit import (
     contains_orca_output,
     parse_gaussian_text,
     parse_spin_diagnostics,
+    parse_wavefunction_stability,
     thermal_reference_issue,
 )
 
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v40"
+VERSION = "gaussian.scientific-reader.v41"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -37,6 +38,17 @@ def _spin_values(diagnostics: dict[str, Any]) -> dict[str, float | None]:
     if not diagnostics.get("available"):
         return {"s2": None}
     return {"s2": diagnostics["s2_after"], "s2_before": diagnostics["s2_before"]}
+
+
+def _thermal_spin(segment: str) -> dict[str, float | None]:
+    ending = _NORMAL_END.search(segment)
+    body = segment[:ending.start()] if ending else segment
+    if re.search(r"(?im)^[ \t]*(?:Convergence criterion not met\.|SCF has not converged\b)", body):
+        raise ValueError("gaussian_scf_not_converged")
+    tail = body.rpartition("SCF Done:")[2]
+    if parse_wavefunction_stability(tail.lower())["stable"] is False:
+        raise ValueError("gaussian_unstable_wavefunction")
+    return _spin_values(parse_spin_diagnostics(tail, single_scf=True))
 
 
 def _summary_thermochemistry(parsed: dict[str, Any]) -> dict[str, Any]:
@@ -319,7 +331,7 @@ def read_scientific(
                 "energy_selection": {**_energy_selection(parsed, summary_level),
                                      "level": summary_level, "segment_index": selected},
                 "echoed_candidate_id": _candidate_title(segment),
-                **_spin_values(parse_spin_diagnostics(stage)),
+                **_thermal_spin(stage),
             }
         return _summary(parsed, energy, summary_level, _candidate_title(segment), segment, source, summary_evidence)
     if fragment_energy:
@@ -349,7 +361,8 @@ def read_scientific(
         )
         return {**record, "segment": source,
                 "echoed_candidate_id": _candidate_title(segment),
-                **_spin_values(parsed.get("spin_diagnostics") or {})}
+                **(_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency"}
+                   else _spin_values(parsed.get("spin_diagnostics") or {}))}
     if parser is Gaussian and parsed.get("results_after_termination"):
         raise ValueError("ambiguous_restart_after_termination")
     if parser is Gaussian and "MaxMem=" in segment:
