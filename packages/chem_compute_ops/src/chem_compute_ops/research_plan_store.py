@@ -818,7 +818,10 @@ def research_binding(record: Mapping[str, Any]) -> dict[str, Any]:
     return {**refs, "objective_binding": "bound" if refs.get("objective_ref") else "legacy_unbound"}
 
 
-def objective_card(objective: Mapping[str, Any]) -> dict[str, Any]:
+def objective_card(
+    objective: Mapping[str, Any], *, project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Direct reads to the opened store without rebinding historical records."""
     states = objective["branch_states"]
     answered = sum(s["status"] == "answered" for s in states.values())
     return {
@@ -835,7 +838,7 @@ def objective_card(objective: Mapping[str, Any]) -> dict[str, Any]:
         },
         "details": {
             "tool": "chem_compute_research_list_plans",
-            "project_root": str(objective.get("project_root", "")),
+            "project_root": str(project_root if project_root is not None else objective.get("project_root", "")),
             "objective_ref": objective["objective_ref"],
         },
         "next_action": "observe_existing_jobs; 读取完整目标、分支和证据缺口后继续, 先 reconcile 不确定提交。",

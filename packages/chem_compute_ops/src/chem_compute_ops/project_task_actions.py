@@ -664,6 +664,9 @@ class _ProjectTaskActions:
                 if entry["payload"].get("codex_thread_id") == session_id
             ]
             bound.sort(key=lambda record: record["event_recorded_at_ns"], reverse=True)
+            from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card
+
+            store = ResearchPlanStore(arguments["project_root"])
             cards = []
             for entry in bound[:4]:
                 record = latest_task({**arguments, "task_id": entry["task_id"]})
@@ -690,22 +693,15 @@ class _ProjectTaskActions:
                     if key in card
                 })
                 if card.get("objective_ref"):
-                    from chem_compute_ops.research_plan_store import (
-                        ResearchPlanStore,
-                        objective_card,
-                    )
-
-                    objective = ResearchPlanStore(arguments["project_root"]).read_objective(card["objective_ref"])
+                    objective = store.read_objective(card["objective_ref"])
                     if objective:
-                        cards[-1]["objective_context"] = objective_card(objective)
+                        cards[-1]["objective_context"] = objective_card(objective, project_root=store.project_root)
                 cards[-1]["unexpanded_task_count"] = max(0, page["total"] - 4)
-            from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card
-
             represented = {card.get("objective_ref") for card in cards}
-            for objective in ResearchPlanStore(arguments["project_root"]).list_objectives():
+            for objective in store.list_objectives():
                 if objective["objective_ref"] not in represented and session_id in objective.get("codex_thread_ids", []):
                     cards.append({"objective_ref": objective["objective_ref"],
-                                  "objective_context": objective_card(objective),
+                                  "objective_context": objective_card(objective, project_root=store.project_root),
                                   "stage": "no_current_task", "next_action": "observe_existing_jobs"})
         if not cards:
             return {}

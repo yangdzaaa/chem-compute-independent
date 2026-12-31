@@ -57,7 +57,7 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
             refreshed = store.read_objective(objective["objective_ref"])
             if refreshed is None:
                 raise ValueError("research_objective_missing")
-            result["objective_context"] = objective_card(refreshed)
+            result["objective_context"] = objective_card(refreshed, project_root=store.project_root)
         except (ValueError, OSError, TypeError, KeyError):
             result.setdefault("warnings", []).append("research_objective_refresh_failed")
             return result
@@ -460,15 +460,7 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         objective_ref = arguments.get("objective_ref")
         objectives = [result["objective"]] if objective_ref else store.list_objectives()
         result["objectives"] = [
-            {
-                **objective_card(item),
-                "details": {
-                    "tool": "chem_compute_research_list_plans",
-                    "project_root": str(store.project_root),
-                    "objective_ref": item["objective_ref"],
-                },
-            }
-            for item in objectives
+            objective_card(item, project_root=store.project_root) for item in objectives
         ]
         if objective_ref:
             from chem_compute_ops.project_task_store import (
