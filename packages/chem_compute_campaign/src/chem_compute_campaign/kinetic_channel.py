@@ -159,9 +159,7 @@ def recorded_channel(
 
     steps = []
     linked = []
-    required = ["task_id", "source_gate", "pools", "initial", "time_s", "residual_tolerance_s_inv",
-                "remaining_species_and_reservoir_activities", "reservoir_exchange_steps"]
-    for i, hop in enumerate(hops):
+    for hop in hops:
         parent = _receipt(records[hop.task_id])
         if "neb_qualification" not in parent or parent.get("system_ref") != system:
             raise ValueError("kinetic_channel_system_mismatch")
@@ -179,8 +177,6 @@ def recorded_channel(
         )
         if "modes" in observed_report["harmonic_barriers"]["states"]["transition"]:
             step["imaginary_modes"] = 1  # bind_neb checks every listed mode before releasing the patch.
-        else:
-            required.append(f"steps[{i}].imaginary_modes")
         steps.append(step)
         linked.append(dict(step, neb=dict(neb, report=observed_report, method_version=profile["profile_version"])))
 
@@ -200,6 +196,25 @@ def recorded_channel(
             reaction_free_energy_ev=delta, forward_barrier_ev=forward, reverse_barrier_ev=forward - delta,
             reverse_barrier_adjustment_ev=channel["reverse_barrier_adjustment_ev"],
         )
+
+    def fragment(selected_steps: list[dict[str, Any]], state_binding: dict[str, Any]) -> dict[str, Any]:
+        links = {hop.ts: hop.task_id for hop in hops}
+        parents = {step["ts"]: links[step["ts"]] for step in selected_steps}
+        required = ["task_id", "gate_status", "pools", "initial", "time_s", "residual_tolerance_s_inv",
+                    "remaining_species_and_reservoir_activities", "reservoir_exchange_steps"]
+        required.extend(f"steps[{i}].imaginary_modes" for i, step in enumerate(selected_steps)
+                        if "imaginary_modes" not in step)
+        return dict(
+            status="fragment", required=required,
+            assumptions=dict(rate_model="Eyring", prefactor="k_B*T/h", transmission_coefficient=1.0,
+                             endpoint_mapping="caller_supplied", geometry_equivalence_verified=False),
+            item_patch=dict(
+                task_family="microkinetics", system_ref=system, depends_on=[source, *parents.values()],
+                reference_from_task_id=source, neb_from_task_ids=parents,
+                handoff=dict(model="open", periodic_state=state_binding, steps=selected_steps),
+            ),
+        )
+
     if selection.pathways:
         transitions = {}
         for hop in hops:
@@ -217,16 +232,22 @@ def recorded_channel(
                     )},
                 ),
             )
-        return path_report(selection.pathways, selection.zero_state, table, source, transitions)
+        result = path_report(selection.pathways, selection.zero_state, table, source, transitions)
+        indexed = {step["ts"]: step for step in steps}
+        for route in result["pathways"]:
+            if route["status"] != "mapped":
+                continue
+            # An already reversible step is included once even for a return
+            # traversal. Retain its declared binding direction and closure.
+            levels = route["levels"]
+            names = list(dict.fromkeys(row["name"] for row in levels[::2]))
+            channels = dict.fromkeys(row["name"] for row in levels[1::2])
+            route["kinetic_fragment"] = fragment(
+                [indexed[key] for key in channels], dict(system_ref=system, selected_species=names),
+            )
+        return result
     return dict(
-        status="fragment", observation=observed, required=required,
-        assumptions=dict(rate_model="Eyring", prefactor="k_B*T/h", transmission_coefficient=1.0,
-                         endpoint_mapping="caller_supplied", geometry_equivalence_verified=False),
+        **fragment(steps, binding), observation=observed,
         reference=dict(state_g_ev={name: species[name]["g_ev"] for name in names},
                        **(audit[first.ts] if len(hops) == 1 else {"channels": audit})),
-        item_patch=dict(
-            task_family="microkinetics", system_ref=system, depends_on=sources,
-            reference_from_task_id=source, neb_from_task_ids={hop.ts: hop.task_id for hop in hops},
-            handoff=dict(model="open", periodic_state=binding, steps=steps),
-        ),
     )

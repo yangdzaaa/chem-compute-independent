@@ -1966,6 +1966,28 @@ minimum, sum `coefficient × energy_ev` in `static_components` to audit the
 electronic term. Check frame IDs as well as hashes: equal support energies
 need not come from the same recorded frame.
 
+**From selected paths to rate and coverage models · 同一批次比较两条路径的瞬态覆盖度**
+
+A fully mapped path has a `kinetic_fragment`, not a solved network. Use
+its `item_patch` in a new batch change with a **fresh** task ID, not the
+path name if that would overwrite a source. Supply your gate status and
+review `required`. Preserve `depends_on`, `reference_from_task_id`,
+`neb_from_task_ids`, the supplied channel steps and `periodic_state`.
+`selected_species` explicitly selects the listed minima from the parent;
+the older `species` binding still requires the whole table. Do not add
+another copy of an omitted minimum by hand.
+
+For the synthetic example, use the `signed-surface-pair` template's pools,
+species, CHE conditions, 1 s horizon, tolerance and **first** adsorption
+step only. Append the selected fragment's reversible steps. Set initial
+`*` to 1 and each selected adsorbate to 0. Submit the two changes together
+against the same `since_token` with both new IDs in `detail_ids`.
+At 300 K the synthetic direct (.63/.55 eV) and via (two .83/.79 eV)
+models give H_hollow* coverages of 0.017992 and 0.000787 respectively.
+These are separate transient model predictions with an assumed adsorption
+step and Eyring prefactor, not measured selectivities. A reverse traversal
+reuses the same reversible channels; it is not an extra parallel reaction.
+
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
 Start with the complete, reviewed open-network item from

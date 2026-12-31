@@ -5,9 +5,12 @@ import json
 from copy import deepcopy
 from itertools import count
 
+import numpy as np
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
-from test_che_candidate_replay import two_positions
+from scipy.constants import Boltzmann, Planck, electron_volt
+from scipy.linalg import expm
+from test_che_candidate_replay import two_position_network, two_positions
 from test_kinetic_channel import saddle
 from test_mcp_skill_discovery import guide
 
@@ -121,6 +124,8 @@ def test_compare_and_export_named_neb_routes(tmp_path):
         task["since_token"] = "0"*64
         assert plot(operation="save", path="bad.csv", format="csv", task=task)["status"] == "blocked"
         assert not (project / "bad.csv").exists()
+        assert "kinetic_fragment" not in missing
+        compare_rates(call, scope, [via, direct, back])
 
 
 def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
@@ -188,3 +193,71 @@ def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
         mapping.pop("reference_state")
         mapping["ts"] = "unbound"
         assert "requires_NEB_parent" in str(call(TOOL, dict(task=task)).get("caveats"))
+
+
+def compare_rates(call, scope, routes):
+    jobs = []
+    for route in routes:
+        fragment = route["kinetic_fragment"]
+        patch = deepcopy(fragment["item_patch"])
+        link = patch.pop("handoff")
+        assert "free_energy" not in link["periodic_state"]
+        assert all("forward_barrier_ev" not in step and "report" not in step["neb"] for step in link["steps"])
+        # Explicit site inventory, initial state, adsorption and CHE conditions.
+        model = two_position_network({})
+        model["initial"] = {"*": 1, "H*": 0, "H_hollow*": 0}
+        if route["path_id"] != "direct":
+            model["initial"]["H_bridge*"] = 0
+        model["steps"] = model["steps"][:1] + link.pop("steps")
+        jobs.append(dict(patch, task_id="predict-" + route["path_id"], gate_status="PASS", handoff=model | link))
+    result = call(TOOL, dict(task=dict(scope, changes=jobs, detail_ids=[j["task_id"] for j in jobs])))
+    assert result["status"] == "ok" and not result["failed"], {k: x.get("caveats") for k, x in result["details"].items()}
+    assert result["reused"] == 4
+    kt = Boltzmann * 300 / electron_volt
+
+    def rate(barrier):
+        return Boltzmann * 300 / Planck * np.exp(-barrier / kt)
+
+    for job in jobs:
+        name = job["task_id"]
+        prediction, = result["details"][name]["required_followups"]
+        direct = name == "predict-direct"
+        assert ("H_bridge*" not in prediction["species"]) == direct
+        assert len(prediction["periodic_state"]["free_energy"]["rows"]) == 3
+        # Independent solution at 1 s, not an equilibrium or steady-state assertion.
+        barriers = [(.66, .65)] + ([(.63, .55)] if direct else [(.83, .79), (.83, .79)])
+        size = len(barriers) + 1
+        matrix = np.zeros((size, size))
+        for i, (fwd, rev) in enumerate(barriers):
+            matrix[i:i+2, i:i+2] += [[-rate(fwd), rate(rev)], [rate(fwd), -rate(rev)]]
+        expected = expm(matrix)[:, 0]
+        names = ["*", "H*"] + ([] if direct else ["H_bridge*"]) + ["H_hollow*"]
+        assert prediction["coverage"] == pytest.approx(dict(zip(names, expected, strict=True)), abs=1e-8)
+        for step in prediction["rates"]:
+            assert step["forward_s_inv"] == pytest.approx(rate(step["forward_barrier_ev"]))
+            assert step["reverse_s_inv"] == pytest.approx(rate(step["reverse_barrier_ev"]))
+
+    # Selecting a subset cannot hide a hand-entered replacement or another basis.
+    errors = {
+        "omitted": "unselected_periodic_species_in_network",
+        "invented": "periodic_state_set_mismatch",
+        "duplicate": "provide_one_periodic_energy_source",
+        "basis": "periodic_che_reference_mismatch",
+    }
+    rejects = []
+    for key in errors:
+        job = deepcopy(next(j for j in jobs if j["task_id"] == "predict-direct"))
+        model = job["handoff"]
+        link = model["periodic_state"]
+        if key == "omitted":
+            model["species"]["H_bridge*"] = {"g_ev": 0}
+        elif key == "invented":
+            link["selected_species"].append("unseen")
+        elif key == "duplicate":
+            link["species"] = link["selected_species"]
+        else:
+            model["che"]["ph_reference"] = 2
+        rejects.append(dict(job, task_id=key))
+    failures = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], changes=rejects, detail_ids=list(errors))))
+    for key, issue in errors.items():
+        assert issue in str(failures["details"][key]["caveats"])

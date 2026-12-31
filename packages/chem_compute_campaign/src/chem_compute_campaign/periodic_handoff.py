@@ -337,23 +337,33 @@ def _bind_signed_state(
     """Reuse corrected adsorption states without applying their references twice."""
     from .free_energy_checks import check_energy_context, signed_energy_kind
 
-    if set(binding) != {"species", "system_ref", "free_energy"}:
+    subset = "selected_species" in binding
+    selector = "selected_species" if subset else "species"
+    if set(binding) != {selector, "system_ref", "free_energy"}:
         raise ValueError("provide_one_periodic_energy_source")
     receipt = binding["free_energy"]
-    selected = binding["species"]
+    selected = binding[selector]
+    if subset and not isinstance(selected, list):
+        raise ValueError("periodic_selection_requires_list")
     names = [selected] if isinstance(selected, str) else selected
     if (not isinstance(receipt, dict) or not isinstance(names, list) or not names
             or not all(isinstance(name, str) and name.strip() == name and name for name in names)
             or len(set(names)) != len(names)):
         raise ValueError("periodic_free_energy_receipt_required")
     states = review_periodic(receipt).get("states")
-    if not isinstance(states, dict) or set(states) != set(names):
+    if not isinstance(states, dict) or not set(names) <= states.keys() or (not subset and set(states) != set(names)):
         if isinstance(selected, str):
             raise ValueError("single_matching_periodic_state_required")
         raise ValueError("periodic_state_set_mismatch")
     network = request["species"]
     if not isinstance(network, dict):
         raise ValueError("periodic_species_or_reference_mismatch")
+    if subset:
+        # Keep the original signed receipt intact. Omitted alternatives may
+        # not re-enter this network as hand-entered species of the same name.
+        if (states.keys() - set(names)) & network.keys():
+            raise ValueError("unselected_periodic_species_in_network")
+        states = {name: states[name] for name in names}
     sweep = request.get("condition_sweep", {})
     if "potential_response" in request or not isinstance(sweep, dict) or sweep.get("temperatures"):
         raise ValueError("periodic_free_energy_override")

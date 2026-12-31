@@ -84,7 +84,7 @@ def _signed_table_link(item: dict[str, Any], results: dict[str, Any]) -> bool:
     if (
         item.get("task_family") != "microkinetics" or document.get("model") != "open"
         or not isinstance(source, str) or source not in item.get("depends_on", [])
-        or not isinstance(binding, dict) or set(binding) != {"species", "system_ref"}
+        or not isinstance(binding, dict) or set(binding) not in ({"species", "system_ref"}, {"selected_species", "system_ref"})
     ):
         return False
     result = results.get(source, {})
@@ -243,7 +243,7 @@ def _with_energy_parents(
         if "rows" in receipt and isinstance(evidence.get("states"), dict):
             # The parent reviewed the signed rows, but the network still needs
             # the original receipt (including its CHE origin and state checks).
-            if set(binding) != {"species", "system_ref"}:
+            if set(binding) not in ({"species", "system_ref"}, {"selected_species", "system_ref"}):
                 raise ValueError("provide_one_periodic_energy_source")
             system = binding["system_ref"]
             if not system or any(
