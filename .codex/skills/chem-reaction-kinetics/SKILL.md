@@ -1031,6 +1031,32 @@ neither the modeled flux nor the reservoir reference. Do not merge distinct
 grid hashes by relabeling their voltage axes. Keep the snapshot token with
 the output so each point can be looked up in its source task.
 
+### Save the editable figure and spreadsheet without copying data
+
+On the same project, reuse the exact `task` object from `recorded-sweep`
+above (including `since_token`, **not** the returned points). Discover
+`visualization_scientific_plot` on `visualization` and call it through
+`chem_compute_call_tool` with these arguments:
+
+1. `operation:"from_kinetic_sweep"`, the active `project_root`, that `task`,
+   and `path:"coverage.plot.json"`. This saves the normal editable plot;
+   no `include_plot` or `document` is needed. Use the same path with the
+   original `load`, `preview` or `export` operations, e.g. `operation:"export"`
+   with `output_stem:"coverage"` and `formats:["svg"]`.
+2. Reuse step 1 with `format:"csv"` and `path:"coverage.csv"`. Read
+   `index`, `temperature_k`, `potential_v`, `potential_scale`, `ph`, `value`
+   and `value_unit` in a spreadsheet. When converting voltage labels the
+   native columns preserve the original reading. A selectivity export also
+   separates the selected product's net and gross rates, the denominator
+   and its units, numerical leader status and the full split as JSON.
+
+Check both file hashes and `kinetic_sweep.status` in the save receipts.
+`partial` means a subset: absent indices are not interpolated, failed rows
+have empty values and reasons, and excluded sources are listed in the
+receipt. Keep the receipt with the files. No solver is invoked. A missing
+snapshot or an entirely unavailable selection does not replace an artifact.
+Use new paths unless deliberately revising with `base_sha256`.
+
 ### Which product leads at each sampled condition?
 
 Use the signed H* table and `adsorption-che-grid` network above. At 300 K,

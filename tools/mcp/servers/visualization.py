@@ -26,9 +26,11 @@ def tools() -> list[ToolSpec]:
     document_schema = ScientificPlot.model_json_schema()
     definitions = document_schema.pop("$defs", {})
     plot_schema = object_schema({
-        "operation": {"type": "string", "enum": ["validate", "from_result", "from_figure", "load", "save", "process", "preview", "export"]},
+        "operation": {"type": "string", "enum": ["validate", "from_result", "from_figure", "from_kinetic_sweep", "load", "save", "process", "preview", "export"]},
         "project_root": {"type": "string"}, "path": {"type": "string"},
         "task_id": {"type": "string"}, "figure_id": {"type": "string"},
+        "task": {"type": "object", "description": "Same read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep."},
+        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep only: editable plot (default) or CSV table at path."},
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
@@ -73,6 +75,7 @@ def tools() -> list[ToolSpec]:
             description=("Create, edit, overlay, reopen and export a portable scientific figure document. "
                 "from_result reuses an existing Gaussian/ORCA IR analysis. "
                 "from_figure requires one available figure with data in this project's workbench. "
+                "from_kinetic_sweep uses a recorded bridge_batch inspection task without rerunning solvers; pass path to save JSON or CSV. "
                 "Preview and export require at least one visible curve or stick with data. "
                 "save uses base_sha256 for existing files; process uses the existing IR kernel. "
                 "preview exports a PNG; export writes 600 DPI PNG and vector PDF with physical styles and source references."),
@@ -179,7 +182,24 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
             durable_store=application.durable_store, protection_snapshot=application.protection_snapshot)
         plots = ProjectPlotService(files)
         path = arguments.get("path")
-        if operation == "from_result":
+        evidence: JsonDict = {}
+        if operation == "from_kinetic_sweep":
+            from chem_compute_campaign.kinetic_sweep_artifact import sweep_artifact, sweep_csv
+
+            task = arguments.get("task")
+            if not isinstance(task, dict) or "document" in arguments:
+                raise ValueError("expected_recorded_kinetic_sweep_inspection")
+            table = arguments.get("format") == "csv"
+            if table != bool(path and Path(path).suffix.lower() == ".csv"):
+                raise ValueError("kinetic_sweep_csv_requires_csv_format_and_path")
+            report, receipt = sweep_artifact(task, application.project_root, table=table)
+            evidence["kinetic_sweep"] = receipt
+            if table:
+                result = files.save(path, {"type": "file", "format": "text",
+                    "content": sweep_csv(report, receipt["snapshot_token"]), "base_sha256": arguments.get("base_sha256")})
+                return {"status": "saved", "path": path, "sha256": result["hash"], **evidence}
+            document = ScientificPlot.model_validate(report["plot"]["document"])
+        elif operation == "from_result":
             record = application.task(arguments["task_id"]) or {}
             result = (record.get("operation_results") or {}).get("analyze") or {}
             document = plots.from_result({**result, "analysis_id": record.get("analysis_id"),
@@ -214,8 +234,8 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
         else:
             raise ValueError("unknown_scientific_plot_operation")
         if path:
-            return {"status": "saved", **plots.save(path, document, base_sha256=arguments.get("base_sha256"))}
-        return {"status": "ok", "document": document.model_dump(mode="json"), "figure_identity": document.identity()}
+            return {"status": "saved", **evidence, **plots.save(path, document, base_sha256=arguments.get("base_sha256"))}
+        return {"status": "ok", **evidence, "document": document.model_dump(mode="json"), "figure_identity": document.identity()}
     except (ValueError, OSError, KeyError, TypeError) as exc:
         return {"status": "blocked", "blockers": [str(exc)]}
 

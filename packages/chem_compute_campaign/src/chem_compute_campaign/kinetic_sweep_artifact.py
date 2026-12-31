@@ -1,0 +1,107 @@
+"""Read a saved sweep projection for the project's plot and table writers."""
+
+import csv
+import io
+import json
+import os
+from pathlib import Path
+from typing import Any, Protocol
+
+
+class _ReadOnlySnapshot(Protocol):
+    def page(
+        self, token: str, page: dict[str, Any], detail_ids: list[str],
+    ) -> dict[str, Any]: ...
+
+
+class _OpenSnapshot(Protocol):
+    def __call__(self, task: dict[str, Any], *, index_only: bool) -> _ReadOnlySnapshot: ...
+
+
+def sweep_artifact(
+    task: dict[str, Any], project: Path, *, table: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use the same read-only projection as bridge_batch, never the replay entry."""
+    from .bridge_snapshot import Snapshot
+
+    if project.resolve() != Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve():
+        raise ValueError("kinetic_sweep_project_mismatch")
+    page = task.get("snapshot_page")
+    if (
+        task.get("task_family") != "bridge_batch"
+        or task.get("changes_only") is not True
+        or not task.get("since_token")
+        or task.keys() - {
+            "task_family", "changes_only", "project_id", "source_ref", "batch_ref", "system_ref",
+            "since_token", "snapshot_page",
+        }
+        or not isinstance(page, dict) or set(page) != {"inspect"}
+        or not isinstance(inspect := page["inspect"], dict)
+        or set(inspect) != {"task_id", "kinetic_sweep"}
+        or not isinstance(inspect["kinetic_sweep"], dict)
+    ):
+        raise ValueError("expected_recorded_kinetic_sweep_inspection")
+    options = dict(inspect["kinetic_sweep"], include_plot=not table, include_table=table)
+    request = {"inspect": dict(inspect, kinetic_sweep=options)}
+    open_snapshot: _OpenSnapshot = Snapshot
+    reply = open_snapshot(task, index_only=True).page(task["since_token"], request, [])
+    report = reply.get("kinetic_sweep")
+    if not report or not report["usable_conditions"]:
+        raise ValueError("no_recorded_kinetic_sweep_points_for_selection")
+    receipt = {
+        key: report[key] for key in (
+            "status", "grid_sha256", "usable_conditions", "total_conditions", "missing_ranges",
+            "failed_indices", "conflict_indices", "excluded_pages", "omitted_reasons",
+        ) if key in report
+    }
+    receipt.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"])
+    if "kinetic_evidence" in reply:
+        receipt["kinetic_evidence"] = reply["kinetic_evidence"]
+    return report, receipt
+
+
+def _cell(value: Any) -> Any:
+    # Keep numbers numeric. Encode nested metadata and formula-like free text
+    # as JSON literals rather than executable spreadsheet expressions.
+    if isinstance(value, (list, dict)) or (
+        isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return value
+
+
+def sweep_csv(report: dict[str, Any], token: str) -> str:
+    """Retain original grid indices and failed rows; never fill holes with zeros."""
+    fields = [
+        "index", "status", "reason", "temperature_k", "potential_v", "potential_scale", "ph",
+        "native_potential_v", "native_potential_scale", "reservoir", "value", "steady_window",
+    ]
+    shared = {k: report[k] for k in (
+        "species", "metric", "value_unit", "basis", "products", "electron_equivalents", "denominator_unit",
+    ) if k in report}
+    if "basis" in shared:
+        fields.extend([
+            "leader", "lead_status", "sampled_endpoints_support", "net_per_site_s",
+            "gross_formation_per_site_s", "denominator_per_site_s", "selectivity_sigma", "split",
+        ])
+    context = report["condition_context"]
+    shared.update({k: context[k] for k in (
+        "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
+    ) if k in context})
+    shared.update(
+        time_s=context["time_s"], grid_sha256=report["grid_sha256"], snapshot_token=token,
+        total_conditions=report["total_conditions"], report_status=report["status"],
+        source_sha256=context["source_sha256"],
+    )
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow([*fields, *shared])
+    for row in report["table"]:
+        split = row.get("split", {})
+        selected = {
+            key: split.get(key, {}).get(report["species"])
+            for key in ("net_per_site_s", "gross_formation_per_site_s", "selectivity_sigma")
+        }
+        values = {**split, **row, **selected}
+        writer.writerow([*(_cell(values.get(k)) for k in fields), *map(_cell, shared.values())])
+    return buf.getvalue()

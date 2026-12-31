@@ -1,5 +1,9 @@
 """Recover an editable multi-series report from persisted condition pages, not solver inputs."""
 
+import csv
+import io
+import json
+from hashlib import sha256
 from itertools import count
 
 import pytest
@@ -27,6 +31,13 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
     numbers = count(5)
     with start_mcp_server("compute", env_overrides=env) as server:
         initialize_mcp(server)
+        servers = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "visualization" in servers["servers"]
+        catalog = call_mcp_tool(server, "chem_compute_list_tools", dict(
+            server="visualization", tool="visualization_scientific_plot", detail="full",
+        ), 3)
+        schema = catalog["tools"][0]["inputSchema"]["properties"]
+        assert "from_kinetic_sweep" in schema["operation"]["enum"] and "task" in schema
 
         def call(**fields):
             return call_mcp_tool(server, TOOL, dict(task=scope | fields), next(numbers))
@@ -98,8 +109,8 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
         assert curve["status"] == "ok" and curve["usable_conditions"] == 6
         assert all(g["count"] == 3 for g in curve["series"])
 
-        def visualize(operation, **kwargs):
-            args = dict(operation=operation, project_root=str(project), path="series.plot.json", **kwargs)
+        def visualize(operation, path="series.plot.json", **kwargs):
+            args = dict(operation=operation, project_root=str(project), path=path, **kwargs)
             spec = dict(server="visualization", tool="visualization_scientific_plot", arguments=args)
             return call_mcp_tool(server, "chem_compute_call_tool", spec, next(numbers))["result"]
 
@@ -110,6 +121,44 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
         assert exported["figure_identity"] == figure["figure_identity"]
         artifact, = exported["artifacts"]
         assert b"<svg" in (project / artifact["path"]).read_bytes()
+
+        source = example["task"]
+        operation = "from_kinetic_sweep"
+        path = "partial.plot.json"
+        missing = dict(source, since_token="0" * 64)
+        blocked = visualize(operation, path, task=dict(source, project_id="other"))
+        assert blocked["status"] == "blocked" and not (project / path).exists()
+        blocked = visualize(operation, path, task=missing)
+        assert blocked["status"] == "blocked" and not (project / path).exists()
+        blocked = visualize(operation, path, task=dict(source, changes=[]))
+        assert blocked["status"] == "blocked" and not (project / path).exists()
+        saved = visualize(operation, path, task=source)
+        assert saved["status"] == "saved" and "document" not in saved, saved
+        assert saved["figure_identity"] == split["plot"]["figure_identity"]
+        assert saved["kinetic_sweep"]["status"] == "partial"
+        assert saved["kinetic_sweep"]["failed_indices"] == [4, 5]
+        assert saved["kinetic_sweep"]["solver_invocations"] == 0
+        assert visualize("load", path)["document"] == split["plot"]["document"]
+        exported = visualize("export", path, output_stem="partial", formats=["svg"])
+        assert exported["figure_identity"] == saved["figure_identity"]
+        selection = source["snapshot_page"]["inspect"]["kinetic_sweep"]
+        selection["potential_scale"] = "RHE"
+        table = visualize(operation, "series.csv", task=source, format="csv")
+        data = project / "series.csv"
+        assert table["status"] == "saved" and sha256(data.read_bytes()).hexdigest() == table["sha256"]
+        with data.open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert [int(row["index"]) for row in rows] == list(range(6))
+        assert rows[3]["native_potential_scale"] == "SHE" and rows[3]["potential_scale"] == "RHE"
+        assert float(rows[3]["potential_v"]) == pytest.approx(displacement)
+        assert float(rows[3]["value"]) == rhe["table"][3]["value"]
+        assert rows[3]["snapshot_token"] == token and rows[3]["value_unit"] == "1/reference site"
+        assert rows[4]["value"] == "" and rows[4]["reason"] == rhe["table"][4]["reason"]
+        assert visualize(operation, "series.csv", task=source, format="csv")["status"] == "blocked"
+        selection["species"] = "absent"
+        unavailable = visualize(operation, "series.csv", task=source, format="csv", base_sha256=table["sha256"])
+        assert unavailable["status"] == "blocked"
+        assert sha256(data.read_bytes()).hexdigest() == table["sha256"]
 
 
 def test_snapshot_conflicts_and_receipts_stay_local_even_on_sparse_grid():
@@ -140,3 +189,36 @@ def test_snapshot_conflicts_and_receipts_stay_local_even_on_sparse_grid():
     assert projected["series"][0]["minimum"] == projected["series"][0]["maximum"] == dict(
         index=4, axis_value=0.04, value=0.3, steady_window="within_tolerance",
     )
+
+
+def test_csv_keeps_net_and_gross_separate_with_the_declared_selectivity_basis():
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, recorded_sweep
+
+    options = RecordedSweep(
+        axis="temperature_k", species="A", metric="net_product_selectivity",
+        electron_equivalents={"A": 2.0, "B": 6.0}, include_table=True,
+    )
+    point = dict(
+        index=0, temperature_k=300, potential_v=None, potential_scale=None, ph=None,
+        status="evaluated", prediction=dict(
+            reservoir_production_per_site_s={"A": 2.0, "B": 1.0},
+            reservoir_formation_per_site_s={"A": 5.0, "B": 7.0},
+            flux_resolution_per_site_s={"A": 1e-10, "B": 1e-10},
+            steady_window="within_tolerance",
+        ),
+    )
+    page = dict(
+        type="open_condition_sweep", condition_context=dict(time_s=1), conditions=[point],
+        grid_sha256="c" * 64, total_conditions=1, normalization="per_reference_site",
+        offset=0, attempted_conditions=1,
+    )
+    record = dict(parents={}, result=dict(status="ok", required_followups=[page]))
+    report = recorded_sweep(options, "source", {"source"}, {"source": record})
+    row, = csv.DictReader(io.StringIO(sweep_csv(report, "a" * 64)))
+    assert float(row["value"]) == 0.4 and row["leader"] == "B"
+    assert float(row["net_per_site_s"]) == 2 and float(row["gross_formation_per_site_s"]) == 5
+    assert float(row["denominator_per_site_s"]) == 10
+    assert row["denominator_unit"] == "electron equivalents/(reference site s)"
+    assert json.loads(row["electron_equivalents"]) == {"A": 2.0, "B": 6.0}
+    assert row["sampled_endpoints_support"] == "False"
