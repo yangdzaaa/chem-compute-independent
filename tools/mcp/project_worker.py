@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -37,21 +38,36 @@ def atomic_json(path: Path, value: object) -> None:
     os.replace(temporary, path)
 
 
+class _WorkerBusy(BlockingIOError):
+    """The lock attempt, not opening the file, reported contention."""
+
+
 @contextlib.contextmanager
-def worker_lock(directory):
-    with (directory / "worker.lock").open("a+b") as stream:
+def worker_lock(directory, *, probe=False):
+    mode = ("r+b" if os.name == "nt" else "rb") if probe else "a+b"
+    with (directory / "worker.lock").open(mode) as stream:
         if os.name == "nt":
             import msvcrt
 
+            if not probe and not os.fstat(stream.fileno()).st_size:
+                stream.write(b"0")
+                stream.flush()
             stream.seek(0)
-            stream.write(b"0")
-            stream.flush()
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise _WorkerBusy("worker lock held") from exc
+                raise
         else:
             import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise _WorkerBusy("worker lock held") from exc
+                raise
         yield
 
 
@@ -288,10 +304,14 @@ def workflow_control(arguments):
         heartbeat_path = directory / "heartbeat.json"
         heartbeat = json.loads(heartbeat_path.read_text()) if heartbeat_path.exists() else None
         try:
-            with worker_lock(directory):
+            with worker_lock(directory, probe=True):
                 alive = False
-        except (BlockingIOError, OSError):
+        except FileNotFoundError:
+            alive = False
+        except _WorkerBusy:
             alive = True
+        except OSError:
+            alive = None
         recovery_path = directory / "recovery.json"
         recovery = json.loads(recovery_path.read_text()) if recovery_path.is_file() else None
         completion_path = directory / "completion.json"
@@ -322,11 +342,13 @@ def workflow_control(arguments):
             "submissions_paused": (directory / "pause-submissions").exists(),
             "local_operations_paused": (directory / "pause-local").exists(),
             "worker_running": alive, "service_heartbeat": heartbeat,
+            **({"blockers": ["workflow_worker_lock_unavailable"]} if alive is None else {}),
             "computation_processes": heartbeat.get("computation_processes") if heartbeat else {"status": "unknown", "processes": []},
             "last_progress_at": state.get("last_progress_at"),
             "recovery": recovery,
             "completion": completion,
             "progression_status": (
+                "worker_status_unknown" if alive is None else
                 "recovery_blocked" if not alive and recovery and recovery["status"] == "blocked"
                 and state["status"] in {"running", "ready"} else
                 "worker_exited" if not alive and (
@@ -380,8 +402,10 @@ def _start_workflow(directory, *, repeat_create=False):
     try:
         with worker_lock(directory):
             pass
-    except (BlockingIOError, OSError):
+    except _WorkerBusy:
         return {**response, "status": "already_running"}
+    except OSError:
+        return {**response, "status": "blocked", "blockers": ["workflow_worker_lock_unavailable"]}
     # An interrupted installation can leave a readable checkpoint. Return its
     # identity before spawning a worker from a different version.
     current_source = source_fingerprint()
