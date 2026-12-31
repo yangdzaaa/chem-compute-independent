@@ -4031,7 +4031,16 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
     )
     manual = dict(spec, reference_method="HF", reference_basis="def2-SVP", reference_ppm=31.2)
     reference = dict(tasks[base + "-std"], isotope="1H", atom_index=1)
-    binding = dict(spec, reference_source=reference)
+    measured = dict(
+        atom_index=1,
+        isotope="1H",
+        element="H",
+        reference_name="synthetic",
+        value=5.75,
+        unit="ppm",
+        source="synthetic assignment",
+    )
+    binding = dict(spec, reference_source=reference, experimental=[measured])
 
     def pinned(log):
         return dict(
@@ -4064,6 +4073,8 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
     assert result["parsed_segments"] == 2
     dataset = json.loads((root / plot).read_bytes())["datasets"][0]
     parameters = dataset["source"]["spectrum_parameters"]
+    assert parameters["raw_sticks"][0]["experimental"] == measured
+    assert parameters["raw_sticks"][0]["residual"] == pytest.approx(0.25)
     assert parameters["nmr_reference"] == reference_record
     assert parameters["raw_sticks"][0]["shielding_ppm"] == 25.2
     assert dataset["source"]["task_id"] == base
@@ -4075,6 +4086,8 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
     assert ref_row[header.index("shielding_ppm")] == 31.2
     assert ref_row[header.index("task_id")] == base + "-std"
     assert ref_row[header.index("declared_isotope")] == "1H"
+    cols, assigned, *_ = book["Sticks"].values
+    assert assigned[cols.index("residual")] == pytest.approx(0.25)
     book.close()
 
     alternate = root / (base + "-other.out")
@@ -4088,6 +4101,8 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
         dict(spec, reference_source=dict(reference, analysis_id="old")),
         dict(spec, reference_source=pinned(alternate)),
         dict(spec, reference_source=pinned(other)),
+        dict(binding, experimental=[dict(measured, isotope="2H")]),
+        dict(binding, experimental=[dict(measured, atom_index=True)]),
     )
     assert [r["reason"] for r in conflicts["rows"]] == [
         "choose_manual_or_calculated_nmr_reference",
@@ -4096,6 +4111,8 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
         "task_analysis_identity_mismatch",
         "solvation_keywords_not_confirmed",
         "method_or_basis_not_confirmed",
+        "experimental_nmr_isotope_mismatch",
+        "experimental_assignment_mismatch",
     ]
     standard.write_text(standard.read_text().replace("31.2", "31.3"))
     stale = run(binding)["rows"][0]

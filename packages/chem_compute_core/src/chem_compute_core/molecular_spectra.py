@@ -193,6 +193,10 @@ def compare_magnetic(lines, s):
         ):
             raise ValueError("invalid_experimental_reference")
         if nmr:
+            if type(ref.get("atom_index")) is not int or ref["atom_index"] < 0:
+                raise ValueError("experimental_assignment_mismatch")
+            if ref.get("isotope") != s.get("isotope"):
+                raise ValueError("experimental_nmr_isotope_mismatch")
             matches = [
                 v
                 for v in lines
