@@ -154,6 +154,19 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 
 ## 缺陷与收敛序列
 
+已有 `vasp_modeling_defect_candidates` 的中性空位或替位候选时，将选中的完整
+`candidates[i]` 原样交给 `vasp_recommend_task_settings.modeling_candidate`，
+指定本地 `workdir`、`task_family="relax"` 或 `"static"`。用
+`modeling_source.defect.site_index` 对照母结构的行号，用
+`modeling_source.source_indices` 核对每行 POSCAR 的来源编号，均从 0 开始。
+空位移除后原行号不能直接用于新结构。母位点是生成器声明，不代替核对原始结构。
+
+将 `application_plan.preview_parameters` 与新目录的 `workdir` 一起传给
+`vasp_input_bundle_compile`。不重排原子，不重选冻结层。替位后同一元素可能
+分成多个块，例如 Cu、Ni、Cu，按实际分块核对 POTCAR 顺序、磁矩和各类元素参数。
+带电候选不走中性预览；电荷、电子数和修正方案须单独核对。
+仅生成输入不能证明缺陷形成能、位点占据或催化活性。
+
 Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
 In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
 

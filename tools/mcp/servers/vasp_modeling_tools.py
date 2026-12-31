@@ -1239,7 +1239,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_defect_candidates",
-            "Enumerate vacancy or substitution candidates.",
+            "缺陷建模: 空位和替位候选。Enumerate vacancy or substitution candidates. Pass one neutral candidate to vasp_recommend_task_settings as modeling_candidate.",
             DefectModelingRequest,
             vasp_modeling_defect_candidates,
         ),

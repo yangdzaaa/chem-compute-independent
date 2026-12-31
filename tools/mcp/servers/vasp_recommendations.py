@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from chem_compute_vasp.force_metrics import displacement_review
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
@@ -26,6 +28,40 @@ from servers.vasp_incar_profiles import (
     METHOD_DEFAULT_VERSIONS,
     VASP_TASK_FAMILY_MATRIX,
 )
+
+if TYPE_CHECKING:
+    from chem_compute_vasp.modeling.common import LocalModelCandidate
+
+
+_DEFECT_OPERATIONS = {"vacancy_enumeration", "substitution_enumeration"}
+
+
+def _neutral_defect_identity(candidate: LocalModelCandidate) -> JsonDict:
+    """Retain the declared host site; only the output snapshot is digest-bound."""
+    snapshot, meta = candidate.structure, candidate.metadata
+    kind = candidate.operation.removesuffix("_enumeration")
+    charge = meta.get("charge_state")
+    # The generator binds .q±n to the structure ID for charged geometries.
+    # Metadata alone cannot convert one into a neutral calculation.
+    if (type(charge) is not int or charge != 0 or meta.get("charge_state_policy") != "explicit_enumeration_only"
+            or not re.search(rf"\.{kind}-[0-9]+$", snapshot.structure_id)
+            or candidate.candidate_id != snapshot.structure_id + ".candidate"):
+        raise ValueError("defect_preview_requires_unmodified_neutral_candidate")
+    site, parent_id = meta.get("site_index"), meta.get("source_index")
+    target = meta.get("target_species")
+    vacancy = kind == "vacancy"
+    if (type(site) is not int or type(parent_id) is not int or parent_id < 0
+            or not isinstance(target, str) or not target
+            or not 0 <= site < len(snapshot.species) + int(vacancy)
+            or (vacancy and any(atom.source_index == parent_id for atom in snapshot.atom_identity))
+            or (not vacancy and (snapshot.atom_identity[site].source_index != parent_id
+                                 or snapshot.species[site] == target))):
+        raise ValueError("defect_candidate_host_site_inconsistent")
+    return {
+        "kind": kind, "charge_state": charge, "site_index": site, "source_index": parent_id,
+        "target_species": target, "substitute_species": None if vacancy else snapshot.species[site],
+        "host_site_basis": "declared_zero_based_host_row_not_independently_verified",
+    }
 
 
 def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
@@ -65,12 +101,15 @@ def _modeling_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]
     if snapshot.content_sha256 != candidate.output_sha256:
         raise ValueError("modeling_candidate_output_sha256_mismatch")
     family = normalize_task_family(str(arguments.get("task_family") or "relax"))
-    if candidate.operation == "supercell_transform":
+    defect = candidate.operation in _DEFECT_OPERATIONS
+    if candidate.operation == "supercell_transform" or defect:
+        if defect and (family not in {"relax", "static"} or "fixed_layer_count" in arguments):
+            raise ValueError("defect_requires_relax_or_static_without_layer_override")
         if family not in {"relax", "static", "phonon"} or "fixed_layer_count" in arguments:
             raise ValueError("supercell_requires_relax_static_or_phonon_without_layer_override")
         physical = list(snapshot.pbc)
         if periodic_flags(arguments.get("periodic_boundary_flags")) not in (None, physical):
-            raise ValueError("supercell_periodic_boundary_flags_conflict")
+            raise ValueError("defect_periodic_boundary_flags_conflict" if defect else "supercell_periodic_boundary_flags_conflict")
         fixed = {i for group in snapshot.constraints for i in group}
         if family != "static" and len(fixed) == len(snapshot.species):
             raise ValueError("modeling_relaxation_requires_mobile_atoms")
@@ -81,6 +120,9 @@ def _modeling_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]
             "source_indices": [atom.source_index for atom in snapshot.atom_identity],
             "parent_source_indices": [atom.parent_source_index for atom in snapshot.atom_identity],
         }
+        if defect:
+            details["defect"] = _neutral_defect_identity(candidate)
+            details["candidate_warnings"] = list(candidate.warnings)
         settings: JsonDict = {"periodic_boundary_flags": physical}
     else:
         if (candidate.operation, family) not in {
@@ -432,7 +474,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
         preserve_unconstrained=(
-            "candidate_manifest_path" in arguments or (candidate_identity or {}).get("operation") == "supercell_transform"
+            "candidate_manifest_path" in arguments
+            or (candidate_identity or {}).get("operation") in {"supercell_transform", *_DEFECT_OPERATIONS}
         ),
         boundary=boundary,
         legacy_flags=flags if legacy_axis else None,
@@ -529,7 +572,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             **preview, "selective_dynamics_policy": local_modes["selective_dynamics_policy"],
         }
     electronic_next = None
-    if (preview and intent in {"static", "dos"} and arguments.get("periodic_boundary_flags") is not None
+    if (preview and candidate_content is None and intent in {"static", "dos"}
+            and arguments.get("periodic_boundary_flags") is not None
             and not preview.get("incar_overrides") and not preview.get("selective_dynamics_policy")
             and "magnetic_order" not in recommendation and "MAGMOM" not in recommendation["incar"]
             and not (workdir / ".chem_remote_snapshot_manifest.json").exists()

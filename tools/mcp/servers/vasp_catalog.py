@@ -107,6 +107,8 @@ def vasp_structure_selection_properties() -> JsonDict:
         "modeling_candidate": {
             "type": "object",
             "description": (
+                "Neutral vacancy or substitution: pass an unchanged candidate from vasp_modeling_defect_candidates "
+                "for relax or static. Host site_index is zero-based; a vacancy no longer occupies a POSCAR row. "
                 "Local supercell: pass candidates[0] from vasp_modeling_supercell for relax, static or phonon; "
                 "the resulting lattice periodicity is already mapped. "
                 "Local slab or adsorption: pass one unchanged candidates[i] from "
@@ -2071,7 +2073,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recommend_task_settings",
-            description="推荐 VASP 输入参数。支持 POSCAR 扩胞与超胞候选复用。保留周期方向与冻结原子。Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
+            description="推荐 VASP 输入参数。支持 POSCAR 扩胞与超胞候选复用、中性缺陷空位和替位候选。保留周期方向与冻结原子。Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
