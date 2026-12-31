@@ -195,3 +195,22 @@ def test_missing_incar_does_not_hide_oszicar_restart_or_failed_active_force(tmp_
     assert energy["evidence"]["energy_threshold_ev"] == .001
     assert energy["evidence"]["absolute_energy_change_ev"] == 0.
     assert energy["evidence"]["active_max_force_ev_per_ang"] == .28
+
+
+def test_recovered_threshold_requires_agreement_and_active_force_evidence(tmp_path):
+    folder = tmp_path / "collection"
+    _run(folder, [0., .12, .21], [.50, .31, .01])
+    (folder / "INCAR").unlink()
+    path = folder / "OUTCAR"
+    original = path.read_text()
+    path.write_text(original.replace("NELM = 2", "INCAR:\n EDIFFG = -0.005\n\nNELM = 2"))
+    report = _call(workdir=str(folder), compact=True)
+    assert report["failure_class"] == "output_alignment_unverified"
+    assert "effective_setting_mismatch:EDIFFG" in report["diagnosis"]["convergence"]["evidence"]["blockers"]
+    assert "submitted INCAR" in report["diagnosis"]["suggested_next_action"]
+
+    path.write_text(original)
+    (folder / "POSCAR").unlink()
+    unknown = _call(workdir=str(folder), compact=True)
+    assert unknown["failure_class"] == "convergence_unknown"
+    assert "active_force_unavailable" in unknown["diagnosis"]["convergence"]["evidence"]["blockers"]

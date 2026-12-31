@@ -509,8 +509,13 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     check = check_executed_method(
         incar or None, log, (outcar or {}).get("ionic_settings") or {}, duplicate_keys=duplicate_keys,
     )
-    if check["conflicts"] and incar and incar.get("IBRION") != "0":
-        reasons = sorted({"effective_setting_mismatch:" + item["tag"] for item in check["conflicts"]})
+    conflicts = check["conflicts"] if incar else []
+    if not incar and not frequency_task and log.parameters.get("IBRION") in {"1", "2", "3"}:
+        # Even without a submitted file, the INCAR echo may contradict the
+        # very settings used to check the collected relaxation.
+        conflicts = [item for item in check["conflicts"] if item["tag"] in {"IBRION", "NSW", "EDIFFG"}]
+    if conflicts and incar.get("IBRION") != "0":
+        reasons = sorted({"effective_setting_mismatch:" + item["tag"] for item in conflicts})
         if convergence["mode"] == "output_alignment":
             convergence["evidence"]["blockers"].extend(reasons)
         else:
