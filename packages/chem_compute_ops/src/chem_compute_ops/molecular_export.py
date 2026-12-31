@@ -167,7 +167,8 @@ def molecular_sheets(book, document):
             "Ensembles",
             ["id", "temperature_k", "species", "status", "used", "requested", "g_hartree",
              "h_hartree", "s_j_mol_k", "enthalpy_status", "missing_weight_upper", "minimum_hartree",
-             "relative_partition", "free_energy_bias_upper_kj_mol", "analysis_id"],
+             "relative_partition", "free_energy_bias_upper_kj_mol", "analysis_id",
+             "minimum_conformer_index", "weight_scope"],
             ({**row, **context(run), "species": name}
              for run in runs for name, row in run.get("ensembles", {}).items()),
         )
@@ -184,7 +185,9 @@ def molecular_sheets(book, document):
              "external_rotor", "integrated_rotor", "lower_bound_kj_mol", "imaginary_cm1", "expected_mode_count",
              "spin_check", "state", "route", "optimization", "single_point", "single_point_rmsd_angstrom",
              "energy_scope", "layer_model", "segment", "analysis_id", "stationary_identity",
-             "irc_mode_source", "irc_mode_alignment", "vibration_request"],
+             "irc_mode_source", "irc_mode_alignment", "vibration_request",
+             "reference_conformer_index", "relative_g_kj_mol",
+             "duplicate_of_conformer_index", "duplicate_rmsd_angstrom", "duplicate_atom_map"],
             ({**row, **context(run)} for run in runs for row in run.get("conformers", [])),
         )
         table(
@@ -230,6 +233,8 @@ def molecular_sheets(book, document):
         )
         path_table(runs)
         book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]
+        if runs and all(run.get("conditions", {}).get("ensemble_only") for run in runs):
+            book.active = book["Conformers"]
         return
     if document.get("schema_version") == "molecular.crosscheck.v1":
         rows = document["rows"]
@@ -795,6 +800,8 @@ def molecular_sheets(book, document):
             "relative_partition",
             "missing_weight_upper",
             "free_energy_bias_upper_kj_mol",
+            "minimum_conformer_index",
+            "weight_scope",
         ],
         ({"species": key, **row} for key, row in document["ensembles"].items()),
     )
@@ -855,8 +862,14 @@ def molecular_sheets(book, document):
             "echoed_candidate_id",
             "stationary_identity",
             "irc_mode_source",
+            "reference_conformer_index",
+            "relative_g_kj_mol",
+            "duplicate_of_conformer_index",
+            "duplicate_rmsd_angstrom",
+            "duplicate_atom_map",
+            "temperature_k",
         ],
-        rows,
+        ({**row, "temperature_k": document["conditions"].get("temperature_k")} for row in rows),
     )
     table(
         "Conditions",
@@ -899,4 +912,4 @@ def molecular_sheets(book, document):
             ["species", "index", "quantity", "hartree", "kj_mol", "kcal_mol", "eV"],
             fragments,
         )
-    book.active = book["Reactions"]
+    book.active = book["Conformers"] if document["conditions"].get("ensemble_only") else book["Reactions"]

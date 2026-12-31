@@ -7,6 +7,7 @@ import io
 import json
 import math
 from collections import Counter
+from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
@@ -465,11 +466,52 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         row["enthalpy_reason"] = record.get("enthalpy_reason", "printed_enthalpy_unavailable")
 
 
+def _symmetry_alignment(
+    smiles: str, masses: list[float] | None,
+) -> Callable[[list[list[float]], list[list[float]]], tuple[float, list[int]]]:
+    """Compare validated conformers under proper rotations and graph automorphisms."""
+    from rdkit import Chem
+    from rdkit.Chem.rdMolAlign import GetBestAlignmentTransform
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    # A capped permutation search can overcount an unexamined equivalent.
+    # Never present its truncated result as a distinct conformation.
+    limit = 4096
+    matches = molecule.GetSubstructMatches(molecule, useChirality=True, uniquify=False, maxMatches=limit + 1)
+    if len(matches) > limit:
+        raise ValueError("conformer_symmetry_search_limit_exceeded")
+    maps = [
+        list(enumerate(match)) for match in matches
+        if masses is None or all(masses[i] == masses[j] for i, j in enumerate(match))
+    ]
+    if not maps:
+        raise ValueError("conformer_symmetry_maps_unavailable")
+
+    def compare(candidate: list[list[float]], previous: list[list[float]]) -> tuple[float, list[int]]:
+        molecule.RemoveAllConformers()
+        for coordinates in (candidate, previous):
+            frame = Chem.Conformer(len(coordinates))
+            frame.SetPositions(np.asarray(coordinates, dtype=float))
+            molecule.AddConformer(frame, assignId=True)
+        try:
+            rmsd, _, pairs = GetBestAlignmentTransform(
+                molecule, molecule, prbCid=0, refCid=1, map=maps, reflect=False,
+            )
+        except RuntimeError as exc:
+            raise ValueError("conformer_symmetry_alignment_failed") from exc
+        if not math.isfinite(rmsd):
+            raise ValueError("conformer_symmetry_alignment_failed")
+        return float(rmsd), [j for _, j in sorted(pairs)]
+
+    return compare
+
+
 def _ensemble(rows, rt, temperature):
     valid = [r for r in rows if r["status"] == "used"]
     if not valid:
         return {"status": "blocked", "used": 0, "requested": len(rows)}
-    minimum = min(r["g_hartree"] for r in valid)
+    reference = min(valid, key=lambda row: row["g_hartree"])
+    minimum = reference["g_hartree"]
     weights = np.array([math.log(r["degeneracy"]) - (r["g_hartree"] - minimum) / rt for r in valid])
     logz = float(logsumexp(weights))
     missing = [r for r in rows if r["status"] != "used"]
@@ -488,6 +530,8 @@ def _ensemble(rows, rt, temperature):
         population = -math.expm1(logz - upper)
     for row, w in zip(valid, weights, strict=True):
         row["weight"] = math.exp(float(w) - logz)
+        row["reference_conformer_index"] = reference["index"]
+        row["relative_g_kj_mol"] = (row["g_hartree"] - minimum) * KJ
     free_energy = minimum - rt * logz
     enthalpy = None
     entropy = None
@@ -504,6 +548,8 @@ def _ensemble(rows, rt, temperature):
         "enthalpy_status": "unavailable" if enthalpy is None else "complete" if not missing else "partial",
         "relative_partition": math.exp(logz),
         "minimum_hartree": minimum,
+        "minimum_conformer_index": reference["index"],
+        "weight_scope": "accepted_only" if missing else "all_requested",
         "missing_weight_upper": population,
         "free_energy_bias_upper_kj_mol": bias,
     }
@@ -826,6 +872,15 @@ def _vibration_request(
 
 
 def reaction_batch(engine, version, p, source, reader):
+    only = p.get("ensemble_only", False)
+    if type(only) is not bool or (only and p.get("reactions", []) != []):
+        raise ValueError("ensemble_only_excludes_reaction_definitions")
+    if only and (not p.get("species") or any(
+        spec.get("role") != "minimum" or not spec.get("smiles")
+        or not finite(spec.get("rmsd_angstrom")) or spec["rmsd_angstrom"] <= 0
+        for spec in p["species"].values()
+    )):
+        raise ValueError("ensemble_only_requires_minima_smiles_and_rmsd")
     temperature = p["temperature_k"]
     if (
         not finite(temperature)
@@ -936,6 +991,7 @@ def reaction_batch(engine, version, p, source, reader):
     for name, spec in species.items():
         rows = []
         geometries = []
+        align = None
         for i, conf in enumerate(spec["conformers"]):
             row = dict(
                 species=name,
@@ -1020,11 +1076,18 @@ def reaction_batch(engine, version, p, source, reader):
                     )
                     ordered = [positions[j] for j in checked["atom_map"]]
                     record["frames"][-1] = (checked["atomnos"], ordered)
-                    if any(
-                        _rmsd(checked["atomnos"], other, ordered) < spec["rmsd_angstrom"]
-                        for other in geometries
-                    ):
-                        raise ValueError("duplicate_optimized_geometry")
+                    for previous, other in geometries:
+                        if only:
+                            if align is None:
+                                align = _symmetry_alignment(spec["smiles"], expected_masses)
+                            distance, permutation = align(ordered, other)
+                        else:
+                            distance = _rmsd(checked["atomnos"], other, ordered)
+                            permutation = list(range(len(ordered)))
+                        if distance < spec["rmsd_angstrom"]:
+                            row.update(duplicate_of_conformer_index=previous, duplicate_rmsd_angstrom=distance,
+                                       duplicate_atom_map=permutation)
+                            raise ValueError("duplicate_optimized_geometry")
                 elif "atom_map" in conf:
                     numbers, positions = record["frames"][-1]
                     mapping = conf["atom_map"]
@@ -1215,7 +1278,7 @@ def reaction_batch(engine, version, p, source, reader):
                         project_irc_mode(engine, row, record, conf, overlap_limit, reader, snapshot)
                 seen.add(key)
                 if "smiles" in spec:
-                    geometries.append(ordered)
+                    geometries.append((i, ordered))
                 row["status"] = "used"
             except ERRORS as exc:
                 row["reason"] = str(exc)
@@ -1228,7 +1291,7 @@ def reaction_batch(engine, version, p, source, reader):
         ensembles[name] = _ensemble(rows, rt, temperature)
         conformers.extend(rows)
     reactions = []
-    for reaction in p["reactions"]:
+    for reaction in p.get("reactions", []):
         row = {"label": reaction["label"], "status": "blocked"}
         try:
             if "exchange" in reaction:
@@ -1238,11 +1301,11 @@ def reaction_batch(engine, version, p, source, reader):
         except ERRORS as exc:
             row["reason"] = str(exc)
         reactions.append(row)
-    if not reactions:
+    if not reactions and not only:
         raise ValueError("reactions_required")
     status = (
         "blocked"
-        if all(r["status"] == "blocked" for r in reactions)
+        if all(r["status"] == "blocked" for r in (ensembles.values() if only else reactions))
         else "partial"
         if any(r["status"] != "complete" for r in [*reactions, *ensembles.values()])
         else "complete"

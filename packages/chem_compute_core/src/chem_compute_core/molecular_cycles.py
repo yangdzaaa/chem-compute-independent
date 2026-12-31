@@ -206,7 +206,7 @@ def evaluate(p, source, readers, *, cached_parse=None):
             row["closures"] = []
             labels = {}
             sigma = case.get("independent_sigma_kj_mol")
-            for definition, r in zip(model["reactions"], row["reactions"], strict=True):
+            for definition, r in zip(model.get("reactions", []), row["reactions"], strict=True):
                 if r["label"] in labels:
                     raise ValueError("duplicate_reaction_label")
                 labels[r["label"]] = r
@@ -273,6 +273,8 @@ def evaluate(p, source, readers, *, cached_parse=None):
             if a["status"] != "complete" or b["status"] != "complete" or context(x) != context(y):
                 raise ValueError("incompatible_conditions_or_incomplete")
 
+            if not a["reactions"] or not b["reactions"]:
+                raise ValueError("reaction_comparison_requires_reactions")
             if _ensemble_models(a) != _ensemble_models(b):
                 raise ValueError("incompatible_ensemble_models")
             item.update(

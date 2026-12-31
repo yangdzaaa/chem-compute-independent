@@ -2441,3 +2441,266 @@ def test_optimization_three_cycle_maps_child_rows_to_printed_parent_indices(anal
         assert artifact["reused"]
         text = (root / artifact["path"]).read_text()
         assert text.index("O 0.000000") < text.index("F 1.430000") < text.index("H -0.260000")
+
+
+def _only_ensemble(root, engine, temperature=298.15):
+    params = _example(engine, "thermal_correction")["parameters"]
+    del params["reactions"], params["single_point_model"]
+    params.update(ensemble_only=True, temperature_k=temperature)
+    species = params["species"]["OH"]
+    species.update(smiles="[OH]", rmsd_angstrom=0.001, conformers=[])
+    for index, distance in enumerate(("0.97", "1.00")):
+        tag = str(index + 1) * 64
+        (opt, freq, _), _, _ = _outputs(engine, tag)
+        base = f"{engine}-{temperature}-{index}"
+        (root / f"{base}-opt.out").write_text(opt.replace("0.97", distance))
+        freq = freq.replace("0.97", distance).replace("298.15", str(temperature))
+        (root / f"{base}-freq.out").write_text(
+            freq.replace("-74.99", "-74.989" if not index else "-74.99")
+        )
+        species["conformers"].append(
+            dict(
+                path=f"{base}-freq.out",
+                degeneracy=3 if index == 0 else 1,
+                candidate_id=tag,
+                optimization=dict(
+                    path=f"{base}-opt.out", max_rmsd_angstrom=0.0001, candidate_id=tag
+                ),
+            )
+        )
+    return params
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_ensemble_only_gibbs_reference_populations_and_source_export(analysis, engine):
+    from scipy.constants import R, physical_constants
+
+    root, call = analysis
+    params = _only_ensemble(root, engine)
+    request = dict(operation="reaction_free_energies", engine=engine, parameters=params)
+    result = call(**request)
+    assert result["status"] == "complete" and result["reactions"] == [], result
+    group = result["ensembles"]["OH"]
+    assert group["minimum_conformer_index"] == 1 and group["minimum_hartree"] == pytest.approx(
+        -74.99
+    )
+    first, second = result["conformers"]
+    delta = (
+        0.001
+        * physical_constants["Hartree energy"][0]
+        * physical_constants["Avogadro constant"][0]
+        / 1000
+    )
+    ratio = 3 * math.exp(-delta * 1000 / (R * 298.15))
+    assert first["relative_g_kj_mol"] == pytest.approx(delta)
+    assert second["relative_g_kj_mol"] == 0
+    assert first["weight"] == pytest.approx(ratio / (1 + ratio))
+    assert first["weight"] + second["weight"] == pytest.approx(1)
+    assert group["g_hartree"] < group["minimum_hartree"]
+    saved = f"{engine}-only.json"
+    receipt = call(**request, output_path=saved)
+    assert receipt["sha256"] == hashlib.sha256((root / saved).read_bytes()).hexdigest()
+    report = call(operation="load", path=saved)["document"]
+    assert report == result
+    xlsx = f"{engine}-only.xlsx"
+    call(operation="export_data", path=saved, output_path=xlsx, format="xlsx")
+    book = load_workbook(root / xlsx, read_only=True)
+    assert book.active.title == "Conformers"
+    headers, *rows = book.active.values
+    for raw, member in zip(rows, result["conformers"], strict=True):
+        row = dict(zip(headers, raw, strict=True))
+        assert row["relative_g_kj_mol"] == pytest.approx(member["relative_g_kj_mol"])
+        assert row["reference_conformer_index"] == 1 and row["temperature_k"] == 298.15
+        assert row["weight"] == pytest.approx(member["weight"])
+        assert row["sha256"] == hashlib.sha256((root / row["path"]).read_bytes()).hexdigest()
+        assert json.loads(row["optimization"])["sha256"] == member["optimization"]["sha256"]
+    book.close()
+    members = params["species"]["OH"]["conformers"]
+    del members[1]["degeneracy"]
+    partial = call(**request)
+    assert (
+        partial["status"] == "partial"
+        and partial["ensembles"]["OH"]["weight_scope"] == "accepted_only"
+    )
+    assert partial["conformers"][1]["reason"] == "positive_integer_degeneracy_required"
+    assert "weight" not in partial["conformers"][1]
+    members[1]["degeneracy"] = 1
+    params["temperature_k"] = 333
+    assert call(**request)["status"] == "blocked"
+    params["temperature_k"] = 298.15
+    params["reactions"] = [{"label": "real", "reactants": {"OH": 1}, "products": {"OH": 1}}]
+    assert call(**request)["status"] == "blocked"
+
+
+def test_ensemble_only_cycle_export_uses_each_declared_temperature(analysis):
+    root, call = analysis
+    cases = [
+        dict(id=f"T{temp}", engine="gaussian", parameters=_only_ensemble(root, "gaussian", temp))
+        for temp in (298.15, 400.0)
+    ]
+    request = dict(operation="reaction_free_energies", parameters=dict(cases=cases, workers=2))
+    result = call(**request)
+    assert [run["status"] for run in result["runs"]] == ["complete", "complete"]
+    assert (
+        result["runs"][1]["conformers"][0]["weight"] > result["runs"][0]["conformers"][0]["weight"]
+    )
+    call(
+        operation="export_data",
+        document=result,
+        output_path="temperatures-only.xlsx",
+        format="xlsx",
+    )
+    book = load_workbook(root / "temperatures-only.xlsx", read_only=True)
+    assert book.active.title == "Conformers"
+    columns, *values = book.active.values
+    assert len(values) == 4
+    for i, items in enumerate(values):
+        observed = dict(zip(columns, items, strict=True))
+        run = result["runs"][i // 2]
+        assert observed["temperature_k"] == run["conditions"]["temperature_k"]
+        assert observed["relative_g_kj_mol"] == pytest.approx(
+            run["conformers"][i % 2]["relative_g_kj_mol"]
+        )
+        assert observed["weight"] == pytest.approx(run["conformers"][i % 2]["weight"])
+    book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_ensemble_only_equivalent_hydrogen_permutation_is_not_population(analysis, engine):
+    root, call = analysis
+    params = _only_ensemble(root, engine)
+    params["species"] = {
+        "water": dict(
+            smiles="O",
+            atomnos=[8, 1, 1],
+            charge=0,
+            multiplicity=1,
+            rmsd_angstrom=0.001,
+            role="minimum",
+            conformers=[],
+        )
+    }
+    members = params["species"]["water"]["conformers"]
+    for i, (x, y, reversed_order) in enumerate(
+        ((-0.24, 0.99, False), (-0.24, 0.99, True), (-0.30, 0.99, True))
+    ):
+        tag = str(i + 1) * 64
+        (opt, freq, _), geometry, _ = _outputs(engine, tag)
+        coords = ["0.96 0 0", f"{x} {y} 0"]
+        if reversed_order:
+            coords.reverse()
+        if engine == "gaussian":
+            block = geometry.replace(" 2 1 0 0.97 0 0", f" 2 1 0 {coords[0]}\n 3 1 0 {coords[1]}")
+            freq = freq.replace("3500.00", "1600.00 3500.00 3600.00")
+        else:
+            block = geometry.replace(" H 0.97 0 0", f" H {coords[0]}\n H {coords[1]}")
+            freq = freq.replace(
+                "5: 3500.00 cm**-1",
+                "5: 0.00 cm**-1\n6: 1600.00 cm**-1\n7: 3500.00 cm**-1\n8: 3600.00 cm**-1",
+            )
+        name = f"relabel-{engine}-{i}"
+        for kind, text in (("opt", opt), ("freq", freq)):
+            text = text.replace(geometry, block).replace("Multiplicity = 2", "Multiplicity = 1")
+            text = (
+                text.replace("Mult .... 2", "Mult .... 1")
+                .replace("0.7540", "0.0000")
+                .replace("0.7500", "0.0000")
+            )
+            (root / f"{name}-{kind}.out").write_text(text)
+        members.append(
+            dict(
+                path=f"{name}-freq.out",
+                candidate_id=tag,
+                degeneracy=[1, 8, 3][i],
+                optimization=dict(path=f"{name}-opt.out", max_rmsd_angstrom=1e-4),
+            )
+        )
+    response = call(operation="reaction_free_energies", engine=engine, parameters=params)
+    first, duplicate, other = response["conformers"]
+    assert first["status"] == other["status"] == "used", response
+    assert (
+        duplicate["status"] == "blocked" and duplicate["reason"] == "duplicate_optimized_geometry"
+    )
+    assert duplicate["duplicate_of_conformer_index"] == 0
+    assert duplicate["duplicate_rmsd_angstrom"] < 0.001
+    assert "weight" not in duplicate
+    assert response["status"] == "partial" and response["ensembles"]["water"]["used"] == 2
+    assert [first["weight"], other["weight"]] == pytest.approx([0.25, 0.75])
+    assert duplicate["duplicate_atom_map"] == [0, 2, 1]
+
+
+def test_ensemble_symmetry_preserves_isotope_sites_and_never_reflects():
+    from chem_compute_core.molecular_reactions import _symmetry_alignment
+
+    a = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.99, 0.0]]
+    b = [a[0], a[2], a[1]]
+    distance, order = _symmetry_alignment("O", [15.99, 1.0, 2.0])(a, b)
+    assert distance > 0.01 and order == [0, 1, 2]
+    # Four different ligands at carbon, no reflection even for an exact mirror.
+    tet = [
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+    ]
+    reflected = [[-x, y, z] for x, y, z in tet]
+    distance, _ = _symmetry_alignment("F[C@](Cl)(Br)I", None)(tet, reflected)
+    assert distance > 0.1
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_population_skill_compares_synthetic_anti_and_gauche_without_reaction(analysis, engine):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdMolTransforms
+
+    root, call = analysis
+    request = _example(engine, "conformer_populations")
+    request["output_path"] = f"{engine}-butane.json"
+    inventory = request["parameters"]["species"]["butane"]
+    model = Chem.AddHs(Chem.MolFromSmiles(inventory["smiles"]))
+    assert AllChem.EmbedMolecule(model, randomSeed=572) == 0
+    for i, member in enumerate(inventory["conformers"]):
+        rdMolTransforms.SetDihedralDeg(model.GetConformer(), 0, 1, 2, 3, 180.0 if i == 0 else 60.0)
+        coordinates = model.GetConformer().GetPositions()
+        gibbs = (-157.1, -157.099)[i]
+        if engine == "gaussian":
+            xyz = "".join(
+                f" {j} {z} 0 {x:.8f} {y:.8f} {v:.8f}\n"
+                for j, (z, (x, y, v)) in enumerate(
+                    zip(inventory["atomnos"], coordinates, strict=True), 1
+                )
+            )
+            raw = (
+                "#p B3LYP/def2-SVP Opt Freq\nCharge = 0 Multiplicity = 1\n"
+                " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+                " Number Number Type X Y Z\n -----\n" + xyz + " -----\n"
+                " SCF Done: E(RB3LYP) = -157.2\nOptimization completed.\nStationary point found.\n"
+                + " Frequencies -- 100.00 200.00 300.00\n" * 12
+                + "Temperature 298.15 Kelvin. Pressure 1.00 Atm.\n"
+                + f"Sum of electronic and thermal Free Energies= {gibbs}\n Normal termination of Gaussian 16\n"
+            )
+        else:
+            xyz = "".join(
+                f" {a.GetSymbol()} {x:.8f} {y:.8f} {v:.8f}\n"
+                for a, (x, y, v) in zip(model.GetAtoms(), coordinates, strict=True)
+            )
+            raw = (
+                "! B3LYP def2-SVP Opt Freq\nTotal Charge Charge .... 0\nMultiplicity Mult .... 1\n"
+                "CARTESIAN COORDINATES (ANGSTROEM)\n----\n" + xyz + "\n"
+                "THE OPTIMIZATION HAS CONVERGED\nVIBRATIONAL FREQUENCIES\n"
+                + "".join(
+                    f"{j}: {v}.00 cm**-1\n" for j, v in enumerate([0] * 6 + [100, 200, 300] * 12)
+                )
+                + "NORMAL MODES\nTemperature ... 298.15 K\nPressure ... 1.00 atm\n"
+                + f"Final Gibbs free energy ... {gibbs} Eh\nFINAL SINGLE POINT ENERGY -157.2\n"
+                + "****ORCA TERMINATED NORMALLY****\n"
+            )
+        (root / member["path"]).write_text(raw)
+    saved = call(**request)
+    assert saved["status"] == "saved", saved
+    report = call(operation="load", path=request["output_path"])["document"]
+    assert report["status"] == "complete", report["conformers"]
+    anti, gauche = report["conformers"]
+    assert anti["weight"] > gauche["weight"] > 0
+    assert gauche["relative_g_kj_mol"] == pytest.approx(2.6255, abs=0.0001)
