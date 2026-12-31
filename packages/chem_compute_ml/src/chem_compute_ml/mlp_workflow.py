@@ -90,6 +90,7 @@ from chem_compute_ml.mlp_registered import (
 from chem_compute_ml.mlp_relaxation_seed import (
     GeometryLimits,
     SeedPreview,
+    holdout_preview,
     relaxation_seed,
     review_endpoint,
 )
@@ -434,8 +435,12 @@ class InspectOperation(MlpInput):
             or self.dataset_split is None or len(set(self.frame_ids)) != len(self.frame_ids)
         ):
             raise ValueError("frame_ids requires unique IDs for a single-split export or prediction page")
-        if (self.seed_preview is not None or self.include_force_review) and self.section != "relaxation_seed":
-            raise ValueError("seed_preview and include_force_review require relaxation_seed")
+        if self.include_force_review and self.section != "relaxation_seed":
+            raise ValueError("include_force_review requires relaxation_seed")
+        if self.seed_preview is not None and self.section != "relaxation_seed" and (
+            self.section != "dataset_prediction_extxyz" or not self.frame_ids or self.seed_preview.task_family != "static"
+        ):
+            raise ValueError("holdout previews require dataset_prediction_extxyz, frame_ids and static")
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
         score = self.section in {"dataset_prediction_errors", "dataset_prediction_summary"}
@@ -1455,6 +1460,10 @@ def _dataset_page(request, revision, directory):
         if blind:
             result.pop("missing_stress_frames")
             result["labels_included"] = False
+            if request.seed_preview:
+                request.seed_preview.check_axes()
+                for item in result["items"]:
+                    item["structure_review"] = holdout_preview(entries[item["frame_id"]]["frame"], request.seed_preview)
     return result
 
 

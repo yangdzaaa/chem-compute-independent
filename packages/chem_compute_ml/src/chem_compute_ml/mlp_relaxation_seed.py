@@ -1,4 +1,4 @@
-"""Project a single accepted FIRE snapshot as an unlabeled periodic starting structure."""
+"""Project a FIRE endpoint or selected holdout geometry as an unlabeled periodic structure."""
 
 from collections.abc import Callable
 from hashlib import sha256
@@ -96,14 +96,10 @@ def _endpoint_force_max(result: JsonDict, fixed: list[int], count: int) -> float
     return fmax
 
 
-def relaxation_seed(
-    result: JsonDict, preview: SeedPreview | None, *, include_force_review: bool = False,
-) -> JsonDict:
+def _ordered_poscar(atoms: Any, fixed: list[int]) -> tuple[str, str, JsonDict, list[int]]:
     from ase.constraints import FixAtoms
     from ase.io.vasp import write_vasp
 
-    atoms, fixed, state, start = _endpoint(result)
-    frame = result["frames"][0]
     if fixed:
         constrain: Callable[..., Any] = atoms.set_constraint
         freeze: Callable[..., Any] = FixAtoms
@@ -117,6 +113,51 @@ def relaxation_seed(
     serialize(stream, ordered, direct=True, sort=False, vasp5=True)
     content = stream.getvalue()
     structure_sha = sha256(content.encode()).hexdigest()
+    return content, structure_sha, mapping, output_fixed
+
+
+def _preview(preview: SeedPreview, content: str, structure_sha: str) -> JsonDict:
+    return dict(preview_parameters=dict(
+        **preview.model_dump(mode="json"), poscar_content=content,
+        expected_structure_sha256=structure_sha, write=False, defer_potcar=True, prefer_vaspkit=False,
+    ))
+
+
+def holdout_preview(frame: JsonDict, preview: SeedPreview) -> JsonDict:
+    """Review only this frame's geometry. Neither labels nor constraints are inferred."""
+    geometry = MlpGeometry.model_validate(frame["geometry"])
+    source = frame["source"]
+    state = source.get("electronic_state")
+    content, structure_sha, mapping, _ = _ordered_poscar(geometry.to_ase(), [])
+    order = frame.get("label_to_geometry") or list(range(len(geometry.species)))
+    mapping["output_to_stored_force"] = [order.index(i) for i in mapping["output_to_source"]]
+    upstream = source.get("upstream_source_to_label_atom_index")
+    if upstream is not None:
+        if sorted(upstream) != list(range(len(geometry.species))):
+            raise MlpError("invalid_upstream_atom_mapping", frame["frame_id"])
+        mapping["output_to_upstream_label"] = [upstream[i] for i in mapping["output_to_source"]]
+    result: JsonDict = dict(
+        origin={k: source[k] for k in ("source_ref", "source_frame_index", "source_sha256")},
+        role="holdout_geometry_review_only", preview_only=True, submission_requested=False,
+        atom_index_base=0, atom_mapping=mapping, structure_sha256=structure_sha,
+        ordered_geometry_sha256=digest(frame["geometry"]), electronic_state=state,
+        constraints_available=False, labels_included=False,
+        review="No original constraints, potentials or method settings transferred. "
+               "Inspect the geometry, electronic state and sampling; not a new blind test or training input.",
+    )
+    if not state or state["charge"] != 0 or state["multiplicity"] != 1:
+        result.update(preview_blockers=["review_charge_and_spin_before_vasp"], poscar_content=content)
+    else:
+        result["application_plan"] = _preview(preview, content, structure_sha)
+    return result
+
+
+def relaxation_seed(
+    result: JsonDict, preview: SeedPreview | None, *, include_force_review: bool = False,
+) -> JsonDict:
+    atoms, fixed, state, start = _endpoint(result)
+    frame = result["frames"][0]
+    content, structure_sha, mapping, output_fixed = _ordered_poscar(atoms, fixed)
     handoff: JsonDict = dict(
         role="preoptimization_seed_only", scientific_qualification="not_assessed",
         model_sha256=TypeAdapter(SHA256).validate_python(result["model_sha256"]),
@@ -157,10 +198,7 @@ def relaxation_seed(
         if state and (state.charge != 0 or state.multiplicity != 1):
             handoff["preview_blockers"] = ["review_charge_and_spin_before_vasp"]
         else:
-            handoff["application_plan"] = dict(preview_parameters=dict(
-                **preview.model_dump(mode="json"), poscar_content=content,
-                expected_structure_sha256=structure_sha, write=False, defer_potcar=True, prefer_vaspkit=False,
-            ))
+            handoff["application_plan"] = _preview(preview, content, structure_sha)
     return handoff
 
 

@@ -240,6 +240,8 @@ def tools() -> list[ToolSpec]:
                 "Export dataset_prediction_extxyz for label-free validation or test structures. "
                 "Reuse geometry_request.frame_ids for a diagnostic subset with the same ordered IDs "
                 "in dataset_prediction_extxyz and dataset_prediction_errors, never in a split summary. "
+                "With explicit holdout frame_ids, dataset_prediction_extxyz also accepts static seed_preview "
+                "for per-item structure_review, POSCAR atom mapping and a read-only VASP preview. "
                 "Check reference_context for energy convention, method and electronic state. "
                 "Use dataset_prediction_errors with the same split/offset/limit and pinned predictions "
                 "(optional baseline) in ASE or MACE columns preserving label_digest and atom order. "

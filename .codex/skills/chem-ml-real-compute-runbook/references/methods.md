@@ -540,6 +540,21 @@ split row, while `prediction_file_frame_index` locates the file row, both
 zero-based. A subset chosen after inspecting errors is not a new blind test.
 Do not tune on it or pass the selection as `dataset_prediction_summary`.
 
+For **static geometry review** of that same selection, set `seed_preview`
+on the `dataset_prediction_extxyz` request, for example
+`{"task_family":"static","periodic_boundary_flags":[true,true,true],"kpoints":[1,1,1]}`
+for a synthetic periodic cell. Supply the actual sampling axes and mesh.
+Match the returned item by frame ID and label digest. In its `structure_review`,
+`atom_mapping.source_to_output[geometry_atom_index]` gives the zero-based
+POSCAR row. Use `output_to_source`, `output_to_stored_force` and, when recorded,
+`output_to_upstream_label` to trace the row back. Verify `origin` against the
+source file digest and frame index. Add a fresh project `workdir` to
+`application_plan.preview_parameters` and pass to `vasp_input_bundle_compile`
+unchanged for a read-only input preview. Unknown charge/spin, charged or
+non-singlet states return POSCAR text and blockers instead. Original constraints,
+potentials and electronic settings are not transferred. Do not use this review
+as a new independent validation, a training label or permission to submit.
+
 Set `export_format="csv"` on either error request for `value.export.content`;
 verify its UTF-8 SHA-256. Each model role has **one row per frame**, with the
 peak atom, not one row per atom. Do not estimate component RMSE by averaging

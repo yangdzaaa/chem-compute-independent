@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.lj import LennardJones
-from ase.io import read
+from ase.io import read, write
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.mlp_dynamics import RelaxationSettings
 from chem_compute_ml.mlp_fitting_data import digest
@@ -333,3 +333,65 @@ def test_fire_force_review_matches_only_its_own_poscar(workflow: tuple[Path, Inv
     row.update(**seeds[0]["force_review"])
     wrong, = route(example)["aligned"]["frames"]
     assert wrong["reason"] == "geometry_mismatch" and "groups" not in wrong
+
+
+def test_holdout_peak_to_static_preview(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    from packages.chem_compute_ml.tests.test_mlp_prediction_report_mcp import _labels, _score
+
+    project, _, _, route = workflow
+
+    def ml(request: JsonDict) -> JsonDict:
+        args = dict(project_root=str(project), request=request)
+        if request["operation"] != "inspect":
+            args["output_dir"] = str(project)
+        return route(dict(server="ml-train", tool="ml_train_mlp" if "output_dir" in args else "mlp_read_receipt",
+                          arguments=args))
+
+    labels = _labels()
+    frame = labels[-1]
+    # The synthetic LJ interaction here is species-independent. Exercise both
+    # a noncontiguous species block and a separate ordering of force rows.
+    frame["geometry"]["species"] = ["Ar", "Ne", "Ar"]
+    frame.update(label_to_geometry=[2, 0, 1], force_species=["Ar", "Ar", "Ne"],
+                 forces=np.array(frame["forces"])[[2, 0, 1]].tolist())
+    dataset = ml(dict(operation="revise_dataset", frames=dict(inline=labels)))
+    assert "receipt" in dataset, str(dataset)[:400]
+    base = dict(operation="inspect", receipt=dataset["receipt"], dataset_split="test")
+    blind = ml(dict(base, section="dataset_prediction_extxyz"))["value"]
+    path = project / "lj-review.extxyz"
+    pin = _score(path, blind["extxyz"], .1, "MACE")
+    images = read(path, index=":")
+    assert isinstance(images, list)
+    next(image for image in images if len(image) == 3).arrays["MACE_forces"][1, 2] += 3.
+    write(path, images, format="extxyz")
+    pin["sha256"] = sha256(path.read_bytes()).hexdigest()
+    summary = ml(dict(base, section="dataset_prediction_summary", predictions=[pin]))["value"]
+    report = summary["reports"]["predictions"]
+    peak = report["largest_absolute_errors"]["max_force_vector_error_ev_per_angstrom"]
+    assert peak["frame_id"] == frame["frame_id"]
+    preview = dict(task_family="static", periodic_boundary_flags=[True]*3, kpoints=[1]*3)
+    query = dict(report["geometry_request"], section="dataset_prediction_extxyz", seed_preview=preview)
+    response = ml(query)
+    assert "value" in response, str(response)[:400]
+    page = response["value"]
+    assert not page["labels_included"] and "REF_" not in page["extxyz"]
+    row = next(r for r in page["items"] if r["label_sha256"] == peak["label_sha256"])
+    seed = row["structure_review"]
+    assert row["split"] == "test" and not seed["submission_requested"] and not seed["constraints_available"]
+    assert seed["origin"]["source_sha256"] == frame["source"]["source_sha256"]
+    atom = peak["peak_atom"]
+    mapping = seed["atom_mapping"]
+    index = mapping["source_to_output"][atom["geometry_atom_index"]]
+    assert index == 2 and mapping["output_to_stored_force"][index] == atom["stored_force_index"]
+    opts = seed["application_plan"]["preview_parameters"]
+
+    ordered = read(StringIO(opts["poscar_content"]), format="vasp")
+    assert isinstance(ordered, Atoms) and ordered[index].symbol == atom["element"]
+    np.testing.assert_allclose(ordered.positions[index], atom["position_angstrom"], atol=1e-10)
+    destination = project / "holdout-preview"
+    compiled = route(dict(server="vasp", tool="vasp_input_bundle_compile",
+                          arguments=dict(workdir=str(destination), **opts)))
+    assert compiled["status"] == "preview" and not destination.exists(), str(compiled)[:400]
+    assert compiled["structure_identity"]["planned_sha256"] == seed["structure_sha256"]
+    assert ml(dict(query, dataset_split="validation"))["status"] == "blocked"
+    assert ml(dict(query, seed_preview=dict(preview, task_family="relax")))["status"] == "blocked"
