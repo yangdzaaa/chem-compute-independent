@@ -91,6 +91,7 @@ from servers.ml_reopen import (
     read_table,
     reopen_electronic,
     reopen_regression,
+    reopen_status_model,
     saved_table,
 )
 from servers.ml_round_evaluation import tools as round_evaluation_tools
@@ -324,6 +325,8 @@ def tools() -> list[ToolSpec]:
                 " For matrix_regression_v1 feedback.plan and previous plans use the original plan or"
                 " {receipt_path, expected_file_sha256} of a successful predict_grouped_v1 project result."
                 " Keep each expected_plan_sha256 separately. No predictions become labels."
+                " With feedback.new_batches=0, optional request.status_model={receipt_path, expected_file_sha256}"
+                " checks the same saved matrix forest and returns statuses and next_round without refitting."
                 " A study with known labels is replay-only at prediction, not an acquisition pool."
                 " For ordinary descriptor CSV and static XML without DOS, adsorption_table_v1 checks one "
                 "explicit isolated reference, clean slab and adsorbed run per sample. Use frozen_slab "
@@ -623,6 +626,8 @@ def _evaluation_schema() -> JsonDict:
             regression["$defs"].update(table["$defs"])
             grouped_props[key] = {"oneOf": [grouped_props[key], table["properties"]["request"]]}
         body = regression["properties"]["request"]
+        if model in (MatrixRegression, StudyRegression):
+            body["properties"]["status_model"] = SavedRegression.model_json_schema()
         if model is StudyRegression:
             # One pinned source replaces every inline electronic attachment. When
             # there is no study the ordinary converter still requires labels and target.
@@ -974,10 +979,20 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if operation == "multiobjective_matrix_v1":
                     receipt = fit_multiobjective(raw)
                 elif operation == "matrix_regression_v1":
+                    status_source = None
+                    if "status_model" in raw:
+                        raw = raw.copy()
+                        status_source = SavedRegression.model_validate(raw.pop("status_model"))
+                        if not isinstance(raw.get("feedback"), dict) or raw["feedback"].get("new_batches") != 0:
+                            raise ValueError("status_model_requires_zero_new_batches")
+                    # Keep the same checks on all label and status transitions, even without a fit.
                     batch, matrix = convert(raw)
-                    receipt = dict(
-                        grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix
-                    )
+                    if status_source:
+                        receipt = reopen_status_model(project, status_source, raw["feedback"]["plan"], matrix)
+                    else:
+                        receipt = dict(
+                            grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix
+                        )
                     if electronic is not None:
                         receipt = dict(receipt, reopened_electronic=electronic)
                     if (raw.get("feedback") or {}).get("next_round") is not None:
@@ -985,6 +1000,11 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             AcquisitionFeedback.model_validate(raw["feedback"]), receipt.get("artifact_sha256"),
                             [receipt["dataset_version"]["training_and_calibration_latest"]],
                             {batch["target"]["name"]: set(matrix["trainable_samples"])},
+                        )
+                    if status_source:
+                        return _preview_result(
+                            operation, mode, receipt=receipt, prediction_executed=False,
+                            independent_validation=False, metric_origin="not_evaluated",
                         )
                 else:
                     audit = None

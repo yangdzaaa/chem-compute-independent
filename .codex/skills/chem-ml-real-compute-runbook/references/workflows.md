@@ -44,6 +44,12 @@
 
 - **单目标免抄计划**：把成功的 `predict_grouped_v1` 工具结果（包含 `operation` 与 `receipt.acquisition`，不是单独预测行或选样草表）完整保存为项目内 JSON。按上例在 `feedback.plan` 指定文件绝对路径和保存时核对的字节摘要。另用原先独立保留的 `receipt.acquisition.plan_sha256` 填 `expected_plan_sha256`，不能用文件摘要替代。每份文件最多 32 MiB，同次请求的计划文件合计最多 64 MiB。每一层 `previous` 也可沿用该层原引用，或继续用原内联计划。
 - 引用只取选样计划，不把预测当标签，不读取文件里的其他路径。补回一批实算标签时，改为 `new_batches:1`，按原口径提供 `additional_batches`，只把经核实的样本列为 `completed`。保留集固定时可用 `grouped_parity_v1` 的 `feedback_round:true` 对比更新前后同一批测试样本；不是新的盲测。
+- **只核对状态、不重训**：上例 `feedback.new_batches=0` 时，在 `request` 中另加
+  `"status_model":{"receipt_path":"<absolute project path>/trained.json","expected_file_sha256":"<model file SHA-256>"}`。
+  这是本轮预测所用、已导出随机森林的**原训练结果**，不是预测文件。沿用原矩阵、标签和历史批次。
+  仍核对每轮计划、身份和费用。成功时 `receipt.status_only=true`，只读 `matrix.feedback`、模型核对信息和
+  可选 `next_round`。不会重新拟合、评分或返回模型副本。下一步预测的 `artifact` 仍用该训练文件引用，
+  `expected_sha256` 仍用原模型摘要。若有新标签则去掉 `status_model`，正常追加批次和更新模型。
 - 例中当前余额为 2，含在途任务的预留已在账内，不再扣上轮费用。只写 `next_round={}` 时，余额仅为上轮预算减去上轮计划费用（`unallocated_previous_plan`），每个入选主体只扣一次，不推定失败免费。这不是实耗或预留证明。成本未知时先对账，不凭建议提交。单位须与原计划一致。若上一轮有 `predicted_at`，续选要传新的含时区时间，不得早于更新后的训练和校准标签。
 - 仅在 `receipt.next_round.status=ready` 时继续。预算用尽或信息不符时 `parameters` 为空，保留回填训练结果，查 `status` 和 `reason`。修正账目后重放同一回填，不额外追加批次。已完成、在途、未报告、争议、失败和既有排除项默认不重选。只有每次尝试在所有目标上都明确失败时，才可在核实失败原因后传 `next_round.retry_failed=["s12"]` 解除该条限制，不豁免保留集、关联分组和成本检查。
 - 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。

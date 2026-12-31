@@ -900,7 +900,18 @@ def test_reopen_each_acquisition_without_using_predictions_as_labels(workflow: t
         outcomes=[dict(sample_id=plan2["selected"][0]["sample_id"], status="running")], next_round={},
     )
     status = dict(request, feedback=next_feedback)
-    assert ml(status)["receipt"]["artifact_sha256"] == current["artifact_sha256"]
+    refitted = ml(status)["receipt"]
+    assert refitted["artifact_sha256"] == current["artifact_sha256"]
+    reused = ml(dict(status, status_model=after))
+    assert reused["status"] == "ok", str(reused.get("message"))
+    assert not reused["training_executed"] and not reused["evaluation_executed"] and not reused["prediction_executed"]
+    short = reused["receipt"]
+    assert short["status_only"] and "artifact" not in short and "test_metrics" not in short
+    assert short["matrix"]["feedback"] == refitted["matrix"]["feedback"]
+    assert short["next_round"] == refitted["next_round"] and short["artifact_sha256"] == current["artifact_sha256"]
+    assert "artifact_digest_mismatch" in ml(dict(status, status_model=before))["message"]
+    assert "requires_zero_new_batches" in ml(dict(request, status_model=before))["message"]
+    status["status_model"] = after
     old = feedback["plan"]
     feedback["plan"] = next_feedback["plan"]
     assert "saved_prediction_plan_mismatch" in ml(status)["message"]

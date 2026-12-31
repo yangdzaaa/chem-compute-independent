@@ -338,3 +338,21 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
         training_rows_checked=sum(row.split in (None, "train") for row in batch.rows),
         refitted=False, original_label_sources_reread=False,
     )
+
+
+def reopen_status_model(project: Path, source: SavedRegression, plan: JsonDict, matrix: JsonDict) -> JsonDict:
+    """Reuse the exact model behind the validated zero-batch plan, not its old validation metrics."""
+    feedback = matrix["feedback"]
+    pin = feedback["previous_artifact_sha256"]
+    restored, evidence = reopen_regression(project, dict(artifact=source.model_dump(), expected_sha256=pin))
+    model = restored["artifact"]
+    if (
+        not model["identity_bound"] or model["matrix_spec"] != matrix["spec"]
+        or model["request_sha256"] != plan["parent_request_sha256"]
+        or model["dataset_version"]["sha256"] != feedback["previous_dataset_sha256"]
+    ):
+        raise ValueError("status_model_parent_mismatch")
+    return dict(
+        status_only=True, artifact_sha256=pin, reopened_training=evidence,
+        dataset_version=model["dataset_version"], matrix=dict(feedback=feedback),
+    )
