@@ -671,6 +671,26 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 
 同一中心和力常数的 COLVAR 窗若选中完全相同的有序 CV，重新分段、切换时间单位或按周期绕回也不能形成独立副本。出现 `reused COLVAR sample sequence` 时检查各段来源和分辨率。低分辨率下若序列碰巧相同，需补充原始精度或延长采样。直接给出的 `windows[].samples` 可用于计数算例，无法据此核实轨迹来源。
 
+### 一维 PMF 结果包
+
+已有一维 WHAM、MBAR 或 rbias 请求可直接加上 `project_root`、`execute=true` 和 `report`，不用再抄求解结果或单位。默认不写文件。导出要求 CV 单位明确，所有输入位于项目内，目标为父目录已存在的新目录。不能与二维 `surface` 或 `overlap_only=true` 合用。下面演示两窗、首窗分段，替换成实际文件、网格、约束和共同平衡时段。k 的单位是 kJ/mol/nm²，文件时钟为 fs，筛选区间用 ps。
+
+```json mcp=md_analysis_bias case=pmf_report
+{
+  "project_root": "/absolute/project", "execute": true,
+  "report": {"destination": "pmf-report", "compact": true},
+  "estimator": "mbar", "temperature_k": 300, "cv_unit": "nm",
+  "edges": [0, 0.2, 0.4, 0.6, 0.8, 1.0],
+  "time_range_ps": [0, 127], "blocks": 2, "reference_bin": 0,
+  "colvar_windows": [
+    {"path": "left.colvar", "continuations": ["left-next.colvar"], "center": 0.3, "k": 20, "cv": "z", "time_unit": "fs"},
+    {"path": "right.colvar", "center": 0.7, "k": 20, "cv": "z", "time_unit": "fs"}
+  ]
+}
+```
+
+核对 `report.manifest_sha256` 与清单里的文件摘要。打开 `pmf.png`，编辑用 `pmf.plot.json`，逐箱复查用 `pmf.csv`。图示为密度 PMF，最低值为零；空箱断线，CSV 留空。参考箱只用于相对差；区间针对等长块或副本差值的均值，不能直接当作图中曲线的误差条。`analysis.json` 的 `inputs` 保留求解输入，`result` 包含完整诊断。按输入顺序核对各窗 `sources` 中的哈希、去重、时间范围及可用的有效样本估计。重要性权重 ESS 不代表时间独立。短块示例不证明收敛。`compact=true` 只缩短回复；显式请求的续算状态仍随回复返回，不写入结果包。
+
 ```json mcp=md_analysis_bias case=periodic_colvar_cache
 {
   "edges": [-180, 0, 180],

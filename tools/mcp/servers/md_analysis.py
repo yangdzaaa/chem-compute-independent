@@ -24,6 +24,7 @@ from chem_mcp_shared import (
 )
 
 if TYPE_CHECKING:
+    from chem_compute_md.aimd_mcp import ProjectPaths
     from chem_compute_md.msd_fit import MsdFitParameters
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
@@ -143,6 +144,12 @@ def tools() -> list[ToolSpec]:
             description="1D PMF or two-CV free-energy surface from equilibrated samples. Use harmonic umbrella windows (k in kJ/mol/CV²) or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":temperature,
+                "project_root": {"type": "string", "minLength": 1},
+                "execute": {"type": "boolean", "default": False},
+                "report": object_schema({
+                    "destination": {"type": "string", "minLength": 1},
+                    "compact": {"type": "boolean", "default": False},
+                }, required=["destination"]) | {"description": "Optional 1D PMF bundle (PNG, editable ScientificPlot, CSV and analysis JSON) in a new project directory. Requires project_root, execute=true and CV units. Compact returns summary plus any requested restart state."},
                 "surface": surface | {"description": "Two-axis histogram with separable harmonic MBAR windows or corrected bias per observed CV pair. Optional blocks use a common reference_cell."},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
                 "cv_unit":{"type":"string","minLength":1},
@@ -213,6 +220,7 @@ def tools() -> list[ToolSpec]:
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
             },required=["temperature_k"]) | {"oneOf": [{"required": ["edges"]}, {"required": ["surface"]}]},
             handler=md_analysis_bias,
+            annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         ),
         ToolSpec(
             name="md_analysis_interface",
@@ -746,9 +754,9 @@ def _aimd_tool() -> ToolSpec:
     )
 
 
-def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
+def _project_paths(project_root: str) -> ProjectPaths:
     from chem_compute_core.project_engine import project_source
-    from chem_compute_md.aimd_mcp import ProjectPaths, aimd_request
+    from chem_compute_md.aimd_mcp import ProjectPaths
 
     from servers.authorization import (
         AuthorizationTicketRootPolicyError,
@@ -757,11 +765,11 @@ def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
     )
 
     try:
-        root = resolve_project_root(arguments["project_root"])
-        lexical_root = Path(arguments["project_root"])
+        root = resolve_project_root(project_root)
+        lexical_root = Path(project_root)
         assert_no_reparse_path(root, lexical_root)
     except (AuthorizationTicketRootPolicyError, OSError, ValueError) as exc:
-        return {"status": "blocked", "blockers": ["aimd_project_scope_invalid"], "message": str(exc)}
+        raise ValueError(str(exc)) from exc
 
     def scoped(path: Path) -> Path:
         if any(ord(char) < 32 or ord(char) == 127 for char in str(path)):
@@ -776,7 +784,33 @@ def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
             raise ValueError("aimd_path_must_be_a_project_child")
         return resolved
 
-    return aimd_request(arguments, ProjectPaths(root, scoped))
+    return ProjectPaths(root, scoped)
+
+
+def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.aimd_mcp import aimd_request
+
+    try:
+        paths = _project_paths(arguments["project_root"])
+    except ValueError as exc:
+        return {"status": "blocked", "blockers": ["aimd_project_scope_invalid"], "message": str(exc)}
+    return aimd_request(arguments, paths)
+
+
+def _scope_bias_inputs(options: JsonDict, paths: ProjectPaths) -> None:
+    def scoped(row: JsonDict) -> JsonDict:
+        result = {**row, "path": str(paths.file(row["path"]))}
+        if "continuations" in row:
+            result["continuations"] = [str(paths.file(path)) for path in row["continuations"]]
+        return result
+
+    if "topology" in options:
+        options["topology"] = str(paths.file(options["topology"]))
+    if "colvar" in options:
+        options["colvar"] = scoped(options["colvar"])
+    for name in ("colvar_windows", "trajectory_windows"):
+        if name in options:
+            options[name] = [scoped(row) for row in options[name]]
 
 
 def md_analysis_bias(arguments: JsonDict) -> JsonDict:
@@ -784,6 +818,22 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
     options = {k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    report = options.pop("report", None)
+    execute = options.pop("execute", False)
+    project_root = options.pop("project_root", None)
+    if report is not None:
+        if execute is not True or not project_root:
+            raise ValueError("PMF report requires project_root and execute=true")
+        if "surface" in options or options.get("overlap_only"):
+            raise ValueError("PMF report requires a solved one-dimensional profile")
+        paths = _project_paths(project_root)
+        try:
+            destination = paths.destination(report["destination"])
+        except FileExistsError as exc:
+            raise ValueError("PMF destination_already_exists") from exc
+        _scope_bias_inputs(options, paths)
+    elif execute or project_root is not None:
+        raise ValueError("project_root and execution are only for PMF report export")
     encoding = options.pop("colvar_state_encoding", "json")
     state = options.get("colvar_segment_state")
     if encoding != "json" or (state and "encoding" in state):
@@ -805,6 +855,10 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
         result = profile(**options)
     if encoding != "json" and "colvar_segment_state" in result:
         result["colvar_segment_state"] = pack_state(result["colvar_segment_state"])
+    if report is not None and destination is not None:
+        from chem_compute_md.bias_report import write_profile_report
+
+        result = write_profile_report(destination, options, result, readiness, report.get("compact", False))
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 

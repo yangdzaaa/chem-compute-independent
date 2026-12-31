@@ -742,7 +742,9 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
             path = destination / filename
             with path.open("x") as handle:
                 created.append(path)
-                if isinstance(payload, str):
+                if isinstance(payload, bytes):
+                    handle.buffer.write(payload)
+                elif isinstance(payload, str):
                     handle.write(payload)
                 elif filename.endswith(".vasp"):
                     write(handle, payload, format="vasp", sort=False)
