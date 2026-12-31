@@ -50,7 +50,7 @@ from chem_compute_ops.project_task_store import (
     task_recovery_card,
 )
 from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
-from chem_compute_ops.remote_observation import matches_submission_window
+from chem_compute_ops.remote_observation import annotate_slurm_exits, matches_submission_window
 from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 from chem_compute_ops.task_record_storage import (
     IMPORTED_EVENT_SCOPE,
@@ -1049,8 +1049,23 @@ class _ProjectTaskActions:
         queue_unavailable = "QUEUE_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         accounting_unavailable = "ACCOUNTING_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         active_jobs = set(matches)
+        # Match the status monitor: a COMPLETED allocation with an
+        # inconsistent exit is not proof for collection or continuation.
+        exit_conflicts = {}
+        for job, row in accounting.items():
+            if (queue_unavailable or job in active_jobs or confirmed_slurm_state(row) != "COMPLETED"
+                    or row["exit_code"] == "0:0"):
+                continue
+            code = row["exit_code"]
+            source: dict[str, Any] = {"JobId": job, "JobState": "COMPLETED", "ExitCode": code}
+            if re.fullmatch(r"[0-9]+:[0-9]+", code) and re.search("[1-9]", code):
+                annotate_slurm_exits(None, source)
+                reason = source["exit_conflicts"][0]["reason"]
+            else:
+                reason = "completed_exit_unverified"
+            exit_conflicts[job] = {"reason": reason, "exit_code": code}
         terminal_jobs = {
-            job for job, row in accounting.items() if not queue_unavailable
+            job for job, row in accounting.items() if not queue_unavailable and job not in exit_conflicts
             and job not in active_jobs and confirmed_slurm_state(row) in SLURM_TERMINAL_STATES
         }
         if not indexed_jobs and len(set(matches)) > 1:
@@ -1093,6 +1108,8 @@ class _ProjectTaskActions:
                 record.get("job_ids") and not record.get("submission_uncertain")
             )),
         }
+        if exit_conflicts:
+            result.update(scheduler_exit_conflicts=exit_conflicts, next_action="reconcile")
         if matches or accounting:
             identity = record.get("scheduler_identity") or historical_job
             identity_job = str(identity.get("job_id"))

@@ -466,6 +466,20 @@ def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, a
         # already confirmed terminal observation. A new submission changes
         # the calculation identity through its job id and may start fresh.
         record["scheduler_terminal_confirmed"] = True
+    # A later status-only receipt cannot settle conflicting allocation exits.
+    # Keep the conflict through failed observations until a complete matching
+    # scheduler reconciliation or a verified new attempt replaces it.
+    conflicts = previous.get("scheduler_exit_conflicts") if same_attempt else None
+    if action == "reconcile" and result.get("status") == "observed":
+        if result.get("scheduler_exit_conflicts"):
+            conflicts = result["scheduler_exit_conflicts"]
+        elif (result.get("scheduler_terminal_confirmed") is True
+              and (result.get("execution") or {}).get("status") == "completed"
+              and result.get("accounting")):
+            conflicts = None
+    if conflicts:
+        record["scheduler_exit_conflicts"] = deepcopy(conflicts)
+        record["scheduler_terminal_confirmed"] = False
     if action == "record_ssh_fallback":
         record["ssh_fallback_execution"] = deepcopy(result["ssh_fallback_execution"])
     elif same_calculation and previous.get("ssh_fallback_execution"):
@@ -608,7 +622,10 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
         stage in {"planned", "submitted", "running", "collected"}
     ):
         stage = previous_stage
-    record["lifecycle_stage"] = tasks.collection_stage(record, stage, pending=pending)
+    record["lifecycle_stage"] = (
+        "submitted" if record.get("scheduler_exit_conflicts")
+        else tasks.collection_stage(record, stage, pending=pending)
+    )
 
 
 def _history_values(record: Any, previous: Any, arguments: dict[str, Any], result: dict[str, Any], *, action: Any, thread_id: Any) -> Any:

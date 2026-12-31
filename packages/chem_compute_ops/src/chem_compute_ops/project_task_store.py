@@ -988,7 +988,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
             next_action = "prepare"
     if stage == "prepared" and isinstance(native_check, dict) and native_check.get("can_submit") is not True:
         next_action = "configure"
-    if record.get("submission_uncertain"):
+    conflicts = record.get("scheduler_exit_conflicts") or {}
+    if record.get("submission_uncertain") or conflicts:
         next_action = "reconcile"
     diagnosis = record.get("failure_diagnosis") or {}
     observations = diagnosis.get("observations") if isinstance(diagnosis, dict) else []
@@ -1001,6 +1002,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
             and isinstance(item.get("code"), str)
         }
     )
+    if conflicts:
+        failure_codes = sorted(set(failure_codes) | {row["reason"] for row in conflicts.values()})
     scope = {
         key: context[key]
         for key in ("engine", "target", "remote_root", "lease_id")
@@ -1049,6 +1052,7 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
             else {}
         ),
         **({"failure_codes": failure_codes} if failure_codes else {}),
+        **({"scheduler_exit_conflicts": conflicts} if conflicts else {}),
         **intent,
         "authorization_scope": scope,
         "history_is_authorization": False,

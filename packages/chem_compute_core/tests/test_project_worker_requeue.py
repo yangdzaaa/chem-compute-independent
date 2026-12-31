@@ -13,7 +13,7 @@ pytest_plugins = ["test_project_execution_flow", "test_project_vasp_science_sour
 
 
 @pytest.mark.parametrize("science_source_case", [("assist", "full")], indirect=True)
-@pytest.mark.parametrize("case", ["retained", "missing", "failed", "replacement"])
+@pytest.mark.parametrize("case", ["retained", "missing", "failed", "replacement", "conflict"])
 def test_workflow_checkpoint_uses_only_current_allocation_collection(
     science_source_case, tmp_path, monkeypatch, case,
 ):
@@ -39,7 +39,7 @@ def test_workflow_checkpoint_uses_only_current_allocation_collection(
     branch.update(active_calculation_id=latest_task(args)["calculation_id"], source_dir=str(old))
     checkpoint = tmp_path / "state.json"
     checkpoint.write_text(json.dumps(state))
-    status = "FAILED|1:0" if case == "failed" else "COMPLETED|0:0"
+    status = {"failed": "FAILED|1:0", "conflict": "COMPLETED|0:9"}.get(case, "COMPLETED|0:0")
     output = (
         f"WORKDIR={path}\nACCOUNT_USER=fixture\n"
         "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
@@ -75,7 +75,15 @@ def test_workflow_checkpoint_uses_only_current_allocation_collection(
                  {"reconcile": reconcile, "vasp_assess": assess})
     branch = state["branches"][0]
     assert (old / "OUTCAR").read_bytes() == historical
-    if case == "retained":
+    if case == "conflict":
+        assert state["status"] == "running" and branch["status"] == "waiting"
+        assert not calls and "source_dir" not in branch
+        assert task_recovery_card(latest_task(args))["next_action"] == "reconcile"
+        output = output.replace("COMPLETED|0:9", "COMPLETED|0:0")
+        tick(tmp_path, state, {"collect": collect}, {"reconcile": reconcile, "vasp_assess": assess})
+        assert calls == ["collect"] and branch["error"] == "stage_collection_failed"
+        assert task_recovery_card(latest_task(args))["next_action"] == "collect"
+    elif case == "retained":
         assert calls == ["assess"] and branch["status"] == "completed", branch.get("error")
         assert branch["result"]["scientific_qualification_passed"]
         assert branch["source_attempt"] != branch["active_calculation_id"]
