@@ -29,6 +29,7 @@ from chem_compute_vasp.neb_band_reader import (
     tangent_projection,
 )
 from chem_compute_vasp.neb_progress import ElectronicStop, electronic_stop
+from chem_compute_vasp.neb_review import ContcarForceFrame, compare_force_positions
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 34
@@ -355,6 +356,7 @@ class VaspNebImageObservation(BaseModel):
     )
     required_accuracy: Literal["reached", "not_reached", "unknown"]
     electronic_stop: ElectronicStop | None = Field(default=None, exclude_if=lambda value: value is None)
+    contcar_force_frame: ContcarForceFrame | None = Field(default=None, exclude_if=lambda value: value is None)
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
     structure: VaspStructureFingerprint | None = None
@@ -525,10 +527,25 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
     if not boundaries and not iterations and not force_heading and "TOTEN" not in tail:
         final_energy = oszicar_energy
     structure = _select_structure(files)
+    positions: list[tuple[float, ...]] = []
     max_force = _parse_last_complete_force(
         final_cycle,
         expected_atom_count=structure.atom_count if structure is not None else None,
+        positions=positions,
     )
+    comparison = None
+    if (image.role == "internal" and structure is not None and structure.source_file == "CONTCAR"
+            and max_force is not None and iterations):
+        # A CONTCAR can already be the next trial. Preserve the evaluated OUTCAR
+        # readings independently; do not bind a different trial to the peak.
+        try:
+            from chem_compute_vasp.calculation_analysis import _read_endpoint
+
+            atoms = _read_endpoint(files["CONTCAR"].text)
+            if atoms is not None and len(atoms) == len(positions):
+                comparison = compare_force_positions(atoms, positions)
+        except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError, IndexError):
+            pass  # Optional geometry dependencies must not hide independent energy records.
     if scan:
         fatal_markers = scan.fatal_markers
         fatal_status = "observed" if fatal_markers else "none_observed" if scan.complete else "unknown"
@@ -628,6 +645,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         tangent_force_ev_per_ang=tangent,
         required_accuracy=required_accuracy,
         electronic_stop=stop,
+        contcar_force_frame=comparison,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,
         structure=structure,
@@ -659,6 +677,7 @@ def _parse_last_complete_force(
     text: str,
     *,
     expected_atom_count: int | None,
+    positions: list[tuple[float, ...]],
 ) -> float | None:
     if expected_atom_count is None:
         return None
@@ -668,6 +687,7 @@ def _parse_last_complete_force(
         line = raw_line.strip()
         if "TOTAL-FORCE" in line.upper():
             last_block = None
+            positions.clear()
             current = []
             continue
         if current is None:
@@ -689,6 +709,7 @@ def _parse_last_complete_force(
             current = None
             continue
         current.append(norm)
+        positions.append(tuple(values[:3]))
     if last_block:
         return max(last_block)
     return None

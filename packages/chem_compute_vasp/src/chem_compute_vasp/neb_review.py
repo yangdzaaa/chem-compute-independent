@@ -7,7 +7,9 @@ from collections import deque
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_vasp.neb_band_reader import _ITER, optimizer_summary
 from chem_compute_vasp.neb_progress import _perpendicular
@@ -98,15 +100,45 @@ class BandTrace:
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 
+class ContcarForceFrame(BaseModel):
+    """Readback of the geometry evaluated in the image OUTCAR, not a saddle test."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["matching_positions", "different_positions"]
+    atom_1based: int = Field(ge=1)
+    maximum_position_difference_angstrom: float = Field(ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_difference(self) -> Self:
+        if (self.maximum_position_difference_angstrom > 9e-6) != (self.status == "different_positions"):
+            raise ValueError("inconsistent_contcar_force_frame")
+        return self
+
+
+def compare_force_positions(atoms: Any, positions: list[tuple[float, ...]]) -> ContcarForceFrame:
+    import numpy as np
+
+    from chem_compute_vasp.endpoint_identity import image_distances
+
+    # Half a unit in each printed five-place Cartesian component.
+    distances = image_distances(np.asarray(positions) - atoms.positions, atoms.cell)
+    index = int(np.argmax(distances))
+    distance = float(distances[index])
+    return ContcarForceFrame(
+        status="different_positions" if distance > 9e-6 else "matching_positions",
+        atom_1based=index+1, maximum_position_difference_angstrom=distance,
+    )
+
+
 def _candidate_review(
     source: Path, raw: bytes, atoms: Any, positions: list[tuple[float, ...]] | None,
 ) -> dict[str, object]:
     """Compare available frames, never assume that neb.dat describes the current CONTCAR."""
     import numpy as np
-    from ase.geometry import find_mic
 
+    from chem_compute_vasp.calculation_analysis import _read_endpoint
     from chem_compute_vasp.force_metrics import poscar_mask_text
-    from chem_compute_vasp.neb_band import _structure
 
     blockers: list[str] = []
     review: dict[str, object] = dict(
@@ -122,16 +154,13 @@ def _candidate_review(
             review["force_frame"] = "atom_count_mismatch"
             blockers.append("candidate_force_frame_atom_count_mismatch")
         else:
-            # OUTCAR Cartesian positions can be rounded to five decimals.
-            distances = find_mic(observed - atoms.positions, atoms.cell)[1]
-            index = int(np.argmax(distances))
-            distance = float(distances[index])
-            review.update(maximum_position_difference_angstrom=distance, atom_1based=index+1)
-            if distance > 9e-6:
-                review["force_frame"] = "different_positions"
+            frame = compare_force_positions(atoms, positions)
+            review.update(
+                force_frame=frame.status, atom_1based=frame.atom_1based,
+                maximum_position_difference_angstrom=frame.maximum_position_difference_angstrom,
+            )
+            if frame.status == "different_positions":
                 blockers.append("candidate_force_frame_mismatch")
-            else:
-                review["force_frame"] = "matching_positions"
 
     initial = source.with_name("POSCAR")
     if initial.is_symlink() or initial.exists():
@@ -139,7 +168,11 @@ def _candidate_review(
         try:
             if initial.is_symlink() or not initial.is_file():
                 raise ValueError("invalid_candidate_source")
-            start, mask = _structure(initial.read_text(encoding="utf-8"))
+            text = initial.read_text(encoding="utf-8")
+            start = _read_endpoint(text)
+            if start is None or not np.isfinite(start.positions).all():
+                raise ValueError("invalid_candidate_structure")
+            mask = poscar_mask_text(text, project_lattice=True)
             final_mask = poscar_mask_text(raw.decode("utf-8"), project_lattice=True)
             if (start.get_chemical_symbols() != atoms.get_chemical_symbols()
                     or not np.allclose(start.cell, atoms.cell, atol=1e-6, rtol=0)):

@@ -626,6 +626,9 @@ def qualify_vasp_neb_barrier(
         transition_index = max(range(len(energy_tuple)), key=energy_tuple.__getitem__)
         transition_image_id = observation_ids[transition_index]
         peak_energy = energy_tuple[transition_index]
+        peak_frame = observation.images[transition_index].contcar_force_frame
+        if peak_frame is not None and peak_frame.status == "different_positions":
+            _append(blockers, f"image:{transition_image_id}:contcar_force_frame_mismatch")
         forward_barrier = peak_energy - energy_tuple[0]
         reverse_barrier = peak_energy - energy_tuple[-1]
         reaction_energy = energy_tuple[-1] - energy_tuple[0]

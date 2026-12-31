@@ -1095,12 +1095,7 @@ def test_tied_peak_cannot_select_a_transition_hessian_by_path_direction(tmp_path
             assert not (tmp_path / "fd").exists()
 
 
-def test_checked_band_explicit_terminal_scf_failure_blocks_barrier(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = Path(__file__).resolve().parents[3]
-    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
-    api = importlib.import_module("servers.vasp_neb_observation")
+def _write_checked_band(tmp_path: Path) -> None:
     (tmp_path / "INCAR").write_text("IMAGES=1\n")
     for index, energy in enumerate((-10, -9.2, -9.8)):
         folder = tmp_path / f"{index:02d}"
@@ -1124,6 +1119,15 @@ def test_checked_band_explicit_terminal_scf_failure_blocks_barrier(
             output + " reached required accuracy - stopping structural energy minimisation\n"
             " General timing and accounting informations\n Voluntary context switches: 5\n"
         )
+
+
+def test_checked_band_explicit_terminal_scf_failure_blocks_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
+    api = importlib.import_module("servers.vasp_neb_observation")
+    _write_checked_band(tmp_path)
 
     def evaluate() -> tuple[VaspNebObservation, VaspNebBarrierQualification]:
         obs = VaspNebObservation.model_validate(api.vasp_neb_check({"workdir": str(tmp_path)}))
@@ -1160,3 +1164,46 @@ def test_checked_band_explicit_terminal_scf_failure_blocks_barrier(
         unknown, result = evaluate()
         assert unknown.images[index].electronic_stop == "unconfirmed"
         assert result.forward_barrier_ev == pytest.approx(0.8) and not result.scientific_success
+
+
+def test_checked_peak_with_post_update_contcar_cannot_seed_frequency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
+    api = importlib.import_module("servers.vasp_neb_observation")
+    _write_checked_band(tmp_path)
+    (tmp_path / "KPOINTS").write_text("mesh\n0\nGamma\n1 1 1\n")
+    (tmp_path / "POTCAR").write_text("TITEL = PAW_PBE H 2005\nVRHFIN = H: s1\nEnd of Dataset\n")
+    incar = tmp_path / "INCAR"
+    incar.write_text("IMAGES=1\nISIF=2\nLCLIMB=.TRUE.\nENCUT=500\nSPRING=-5\nPOTIM=0\nIBRION=3\n")
+    inp = _input_evidence()
+    values = inp.model_dump(exclude={"evidence_id", "content_sha256", "incar_sha256"})
+    evidence = inp.issue(incar_sha256=hashlib.sha256(incar.read_bytes()).hexdigest(), **values)
+    source = tmp_path / "01/CONTCAR"
+    original = source.read_text()
+    for name, x in (("post-update", 4.5), ("periodic", 11.5), ("matched", 1.5)):
+        source.write_text(original.replace("1.5 0 0", f"{x} 0 0"))
+        obs = VaspNebObservation.model_validate(api.vasp_neb_check({"workdir": str(tmp_path)}))
+        assert obs.status == VaspNebObservationStatus.COMPLETED
+        frame = obs.images[1].contcar_force_frame
+        assert frame is not None and frame.atom_1based == 1
+        result = api.vasp_neb_qualify_barrier({
+            "request": _request(observation=obs, input_evidence=evidence).model_dump(mode="json"),
+            "prepare_ts_frequency": {
+                "neb_workdir": str(tmp_path), "output_directory": name, "potim_angstrom": 0.015,
+            },
+        })
+        assert result["relative_energies_ev"] == pytest.approx([0, 0.8, 0.2])
+        stage = result["ts_frequency_input"]
+        if name == "post-update":
+            assert frame.maximum_position_difference_angstrom == pytest.approx(3)
+            assert result["forward_barrier_ev"] is result["transition_image_id"] is None
+            assert stage["reason"] == "image:01:contcar_force_frame_mismatch"
+            assert not (tmp_path / name).exists()
+        else:
+            assert frame.status == "matching_positions"
+            assert stage["status"] == "inputs_prepared" and not stage["submission_performed"]
+            assert (tmp_path / name / "POSCAR").read_bytes() == source.read_bytes()
