@@ -88,6 +88,7 @@ def compare(
         raise ValueError("require distinct thermo labels")
     conditions = []
     series: list[JsonDict] = []
+    evidence: dict[str, set[tuple[str, str]]] = {}
     for spec, receipt in zip(saved, saved_results(saved, resolve, kind="thermo"), strict=True):
         source = receipt
         if window is not None:
@@ -121,6 +122,17 @@ def compare(
             runs = source.get("replicas", [source])
             if not 1 <= len(runs) <= 8:
                 raise ValueError("require 1-8 saved runs per report")
+            # A GROMACS or LAMMPS analysis manifest includes the selected
+            # start row. The raw EDR, XVG or log may be common to other cuts.
+            keys = {("manifest", run["manifest_sha256"]) for run in runs}
+            for segment in source.get("gromacs_energy", []):
+                for key in ("source_sha256", "source_edr_sha256"):
+                    if digest := segment.get(key):
+                        keys.add((key, digest))
+            for segment in source.get("lammps_runs", []):
+                if digest := segment.get("log_sha256"):
+                    keys.add(("log_sha256", digest))
+            evidence[spec["label"]] = keys
             mean = source["mean"]
             sem = source.get("replica_sem") if engine == "openmm" else None
             if window is not None:
@@ -161,15 +173,15 @@ def compare(
             thermo_window_ps=window,
             scope="Closed absolute ps interval within each retained production window. Equal native observation weights; actual first/last times may differ. No interpolation or paired-time assumption. Within-run SEM assumes stationarity. OpenMM replica SEM assumes independent seeds within a report. No pooling across reports.",
         )
-        for condition in conditions:
-            ids = {s["source_manifest_sha256"] for s in series if s["label"] == condition["label"]}
-            condition["shared_source_with"] = sorted(
-                {
-                    s["label"]
-                    for s in series
-                    if s["label"] != condition["label"] and s["source_manifest_sha256"] in ids
-                }
-            )
+    for condition in conditions:
+        name = condition["label"]
+        condition["shared_source_with"] = sorted(
+            other for other, keys in evidence.items() if other != name and keys & evidence[name]
+        )
+    result["scope"] += (
+        " Shared sources mark common recorded inputs, not necessarily overlapping samples. "
+        "No match does not establish independence."
+    )
     encoded = json.dumps(result, allow_nan=False, sort_keys=True).encode()
     if destination:
         result["report"] = _publish(result, encoded, destination)

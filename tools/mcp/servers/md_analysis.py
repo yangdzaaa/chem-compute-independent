@@ -628,7 +628,7 @@ def tools() -> list[ToolSpec]:
                             "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,11}$"},
                             "path":{"type":"string","minLength":1},"sha256":digest,
                         },required=["label","path","sha256"]),
-                        "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. Optional thermo_report saves summary CSV and editable scatter."},
+                        "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. shared_source_with flags common recorded inputs, not sample overlap. Optional thermo_report saves summary CSV and editable scatter."},
                     "openmm_production": openmm_receipt | {
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar, volume_nm3 or density_kg_m3 (requires total_mass_da)."
                     },

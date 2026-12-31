@@ -1,12 +1,14 @@
 """Reuse engine-native selected means, without aligning clocks or pooling samples."""
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 from chem_compute_md.gromacs_thermo import summarize
+from chem_compute_md.lammps_thermo import summarize as summarize_log
 from packages.chem_compute_md.tests.test_lammps_thermo import _pressure, _project, _read
 
 
@@ -19,6 +21,12 @@ def test_pressure_across_archived_engines(tmp_path, monkeypatch):
 
     log = _project(tmp_path / "real")
     first = _read(log, destination=tmp_path / "a")
+    subset = summarize_log(
+        [(tmp_path / "real" / "log.lammps", log["lammps_production"])],
+        log["column"],
+        0.1,
+        tmp_path / "d",
+    )
     values = np.random.default_rng(23).normal(size=128) + 3
     raw = tmp_path / "pressure.xvg"
     np.savetxt(
@@ -28,7 +36,9 @@ def test_pressure_across_archived_engines(tmp_path, monkeypatch):
         comments="",
     )
     second = summarize(tmp_path.joinpath, [dict(path=raw.name)], "Pressure", 1.0, tmp_path / "b")
-    raw.unlink()
+    alias = raw.rename(tmp_path / "alias.xvg")
+    trimmed = summarize(tmp_path.joinpath, [dict(path=alias.name)], "Pressure", 2.0, tmp_path / "c")
+    alias.unlink()
     (tmp_path / "real" / "log.lammps").unlink()
     for item in tmp_path.glob("*/dynamics.csv"):
         item.unlink()
@@ -47,6 +57,24 @@ def test_pressure_across_archived_engines(tmp_path, monkeypatch):
             dict(server="md-analysis", tool="md_analysis_energy_table", arguments=args)
         )
 
+    labeled = call(
+        thermo_saved=[
+            *saved,
+            dict(
+                label="c",
+                path="c/analysis.json",
+                sha256=trimmed["report"]["file_sha256"]["analysis.json"],
+            ),
+            dict(
+                label="d",
+                path="d/analysis.json",
+                sha256=subset["report"]["file_sha256"]["analysis.json"],
+            ),
+        ]
+    )
+    native = labeled["result"]["conditions"]
+    assert [c["shared_source_with"] for c in native] == [["d"], ["c"], ["b"], ["a"]]
+    assert native[2]["mean"] == pytest.approx(values[8:].mean())
     assert call(column="temperature_k")["status"] == "error"
     assert call(production_start_ps=0)["status"] == "error"
     assert call(thermo_saved=[saved[0], saved[1] | dict(sha256="1" * 64)])["status"] == "error"
@@ -98,7 +126,17 @@ def test_common_thermo_window_from_three_native_grids(tmp_path, monkeypatch):
             comments="",
         )
         reports[key] = summarize(
-            tmp_path.joinpath, [dict(path=raw.name)], "Pressure", 0.05, tmp_path / key
+            tmp_path.joinpath,
+            [
+                dict(
+                    path=raw.name,
+                    expected_sha256=hashlib.sha256(raw.read_bytes()).hexdigest(),
+                    source_edr_sha256="b" * 64,
+                )
+            ],
+            "Pressure",
+            0.05,
+            tmp_path / key,
         )
         raw.unlink()
     saved = [
@@ -126,6 +164,7 @@ def test_common_thermo_window_from_three_native_grids(tmp_path, monkeypatch):
     assert reply["status"] == "ok", str(reply)[:900]
     data = reply["result"]
     a, b, c = data["series"]
+    assert [r["shared_source_with"] for r in data["conditions"]] == [[], ["gap"], ["regular"]]
     assert a["row_count"] == 12 and a["start_ps"] == 0.0625
     assert a["mean"] == pytest.approx(_pressure(np.arange(50, 161, 10)).mean() * 1.01325)
     assert a["correlated_sem"] is None
