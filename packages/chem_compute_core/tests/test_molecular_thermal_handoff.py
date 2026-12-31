@@ -3513,3 +3513,106 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
     assert refuses() == "optimization_source_revision_mismatch"
     assert call(**thermal)["status"] != "complete"
     assert call(**request)["status"] != "complete"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_pair_followup_outputs_from_analyzed_tasks_keep_original_parent_binding(analysis, engine):
+    root, call = analysis
+    stem = "followup-task-" + engine
+
+    def analyze(files):
+        result = call(
+            tool="chem_compute_project_analyze",
+            engine=engine,
+            backend="local",
+            local_outputs=files,
+            execute=True,
+            analysis_kind="log",
+        )
+        assert result["status"] == "ok", result.get("blockers")
+        listing = call(tool="chem_compute_project_tasks", view="results", task_ids=list(files))
+        return {r["task_id"]: r["analysis_id"] for r in listing["tasks"]}
+
+    opt = stem + "-parent"
+    (root / (opt + ".out")).write_text(_outputs(engine, "7" * 64)[0][0])
+    observed = analyze({opt: opt + ".out"})
+    params = _example(engine, "optimized_inputs")["parameters"]
+    del params["optimization_source"]
+    params.update(charge=0, multiplicity=2)
+    summary = call(
+        operation="output_summaries",
+        output_stem=stem,
+        output_path=stem + ".json",
+        parameters=dict(
+            optimization_review={engine: params},
+            sources=[
+                dict(
+                    task_id=opt,
+                    analysis_id=observed[opt],
+                    level="SCF" if engine == "gaussian" else "FINAL",
+                )
+            ],
+        ),
+    )
+    (candidate,) = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=summary["path"],
+        output_stem=stem,
+        parameters=dict(
+            optimization_selection=dict(outputs=[1], expected_sha256=summary["sha256"])
+        ),
+    )["candidates"]
+    assert candidate["optimization_task_id"] == opt
+    assert candidate.get("optimization_task_analysis_id") == observed[opt]
+    key = candidate["candidate_id"]
+    ids = {"single_point": stem + "-sp", "frequency": stem + "-freq"}
+    for task, text in zip(reversed(ids.values()), _outputs(engine, key)[0][1:], strict=True):
+        (root / (task + ".out")).write_text(text)
+    confirmed = analyze({task: task + ".out" for task in ids.values()})
+    sources = [
+        dict(
+            task_id=name,
+            analysis_id=confirmed[name],
+            level=candidate["review_sources"][role]["level"],
+        )
+        for role, name in ids.items()
+    ]
+
+    def collect(parent, **extras):
+        return call(
+            operation="output_summaries",
+            parameters=dict(
+                sources=sources,
+                include_thermal_sources=True,
+                detail="compact",
+                followup_review=dict(
+                    candidates=[parent], degeneracies={key: 1}, max_rmsd_angstrom=0.001
+                ),
+            ),
+            **extras,
+        )
+
+    for field in ("optimization_task_analysis_id", "optimization_calculation_id"):
+        stale = collect({**candidate, field: "different"})
+        assert stale["followup_review"] == {
+            "status": "blocked",
+            "reason": "task_analysis_identity_mismatch",
+        }
+    saved = collect(candidate, output_path=stem + "-linked.json")
+    assert saved["followup_status"] == "linked", saved
+    corrected = saved["ensemble_templates"]["corrected"]
+    settings = corrected["parameters"]
+    settings.update(temperature_k=298.15, reference="1atm", target="1atm")
+    settings["species"]["molecule"]["rmsd_angstrom"] = 0.01
+    settings["single_point_model"]["max_rmsd_angstrom"] = 0.0001
+    ensemble = call(operation="reaction_free_energies", **corrected)
+    assert ensemble["status"] == "complete", ensemble
+    (row,) = ensemble["conformers"]
+    for task, entry in (
+        (opt, row["optimization"]),
+        (ids["frequency"], row),
+        (ids["single_point"], row["single_point"]),
+    ):
+        assert entry["task_id"] == task
+        assert entry["task_analysis_id"] == {**observed, **confirmed}[task]

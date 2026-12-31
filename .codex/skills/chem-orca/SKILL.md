@@ -437,7 +437,7 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 读回 `candidates[0].artifacts.frequency` 和可选的 `single_point`，核对相对路径、摘要与输入文件。复杂约束、自定义同位素、无法确认的附加选项或无显式资源时不要删掉参数强行生成。两个新任务完成后，再分别汇总真实输出，并用各自的候选标识与摘要进入能量表。
 
-**子结果乱序返回时**：保留从优化结果生成独立输入时返回的 `candidates`（须含 `followup_parameters`）。把每个 `review_sources` 的值补上实际项目相对路径和所选段号，任意顺序放入 `output_summaries.parameters.sources`。如果只知道每个文件的计算层级、不知道对应哪个构象，可以只给 `engine`、`level` 和路径/段号（或已分析任务的 `task_id` 和 `analysis_id`），不填 `candidate_id`。此时必须从日志读到与生成候选完全吻合的标题；显式给出的标题仍须核对。给 `include_thermal_sources:true` 和 `followup_review:{"candidates":[...],"degeneracies":{"<候选完整 ID>":1,"<另一 ID>":3},"max_rmsd_angstrom":0.001}`（简并度、优化到频率的几何容差仅为示例）。不分页，勿与优化筛选混用。按实际等价性逐个给简并度，不按文件数推断。
+**子结果乱序返回时**：保留从优化结果生成独立输入时返回的 `candidates`（须含 `followup_parameters`）。把每个 `review_sources` 的值补上实际项目相对路径和所选段号，任意顺序放入 `output_summaries.parameters.sources`。如果只知道每个文件的计算层级、不知道对应哪个构象，可以只给 `engine`、`level` 和路径/段号（或已分析任务的 `task_id` 和 `analysis_id`），不填 `candidate_id`。此时必须从日志读到与生成候选完全吻合的标题；显式给出的标题仍须核对。给 `include_thermal_sources:true` 和 `followup_review:{"candidates":[...],"degeneracies":{"<候选完整 ID>":1,"<另一 ID>":3},"max_rmsd_angstrom":0.001}`（简并度、优化到频率的几何容差仅为示例）。若母优化通过任务清单和已保存筛选生成，请完整保留候选的任务、分析与计算标识；同任务重新分析后，需按新记录复查再配对。不分页，勿与优化筛选混用。按实际等价性逐个给简并度，不按文件数推断。
 
 `followup_review.status="linked"` 仅表示母优化复查、输入重建摘要和子结果标识配对成功，**不证明真实作业使用过该输入或已达到热力学要求**。核对 `matches[].outputs` 中从 1 开始的本次清单行号。把 `followup_review.conformers` 原样给同物种的 `reaction_free_energies` 构象清单，再按实际模型、温度、参考态和单点比较容差核验。缺漏、重复、摘要变动或仅有 SCF 没有频率时检查拒绝原因；旧版无生成参数的记录仍可按下方逐项核对，不要手补来源。
 

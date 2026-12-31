@@ -425,7 +425,9 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
         seen.add(candidate["candidate_id"])
         candidate.update(output=output, optimization_source=pin)
         if "task_id" in entry:
-            candidate["optimization_task_id"] = entry["task_id"]
+            for field in ("task_id", "task_analysis_id", "calculation_id"):
+                if entry.get(field):
+                    candidate["optimization_" + field] = entry[field]
         staged.append((job, candidate, inputs))
     for job, candidate, inputs in staged:
         save_followup(job, candidate, inputs, reserve)
@@ -514,8 +516,14 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             paired[role] = {**row["thermal_source"], **task}
             indices[role] = index
         parent = settings["optimization_source"]
-        if "optimization_task_id" in item:
-            parent = _summary_task_source(service, {**parent, "engine": engine, "task_id": item["optimization_task_id"]})
+        binding = {
+            key: item["optimization_" + key]
+            for key in ("task_id", "task_analysis_id", "calculation_id") if "optimization_" + key in item
+        }
+        if binding:
+            if "task_id" not in binding:
+                raise ValueError("task_analysis_identity_mismatch")
+            parent = _summary_task_source(service, {**parent, "engine": engine, **binding})
         member = {
             **paired["frequency"], "degeneracy": weights[title],
             "optimization": {**parent, "max_rmsd_angstrom": limit},
