@@ -327,6 +327,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 将已有 Multiwfn 结果作为谱线归属的附加证据时，在 `spectra_batch` 单项给 `wavefunction_path`、`wavefunction_sha256` 和 `assignment_evidence`，在 `native_assignments` 各项给 `result_path`、`result_sha256` 和谱线 `index`。文件替换导致摘要不符时，先复核波函数与报告的来源，再更新归属项。
 
+多帧 xTB/CREST 文件可先按[候选复查](../chem-gaussian-real-compute-runbook/references/workflows.md)的 `crest_selection` 示例，改为 `engine="orca"`。只写选定代表帧时在原参数里用返回的 `selection` 代替 `review_only`，补齐 `keywords`、`nprocs`、`maxcore_mb` 和顶层 `output_stem`。不要把重复次数用作简并度。
+
 下面用 OH 双重态的优化、独立频率和 MP2 单点作自参照。先核对三行输出，把 `thermal_source` 按顺序合并进下方 `thermal_correction` 的 `optimization`、构象本身和 `single_point`。保留简并度与各项显式容差。若优化的 FINAL 能量尚未核实，先检查收敛后的最终求能和终止标志。摘要变动、自旋和能量表核查见[分子交接](../chem-gaussian-real-compute-runbook/references/workflows.md#复用已核对的优化频率和单点输出)。
 
 ```json mcp=visualization_molecular_analysis case=thermal_sources

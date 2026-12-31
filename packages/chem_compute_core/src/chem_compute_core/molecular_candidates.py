@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -209,3 +211,81 @@ def candidates(
         raise ValueError("no_candidates")
     if any(v is not None and len(v) != count for v in (maps, degeneracies)):
         raise ValueError("per_frame_metadata_count_mismatch")
+
+
+# Unlabelled native search energies have no safe default unit. Only the user
+# can say which convention produced a supplied XYZ file. No Boltzmann weights
+# or statistical degeneracies are inferred here.
+_ENERGY_LINE = re.compile(
+    r"(?:energy:\s*)?(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?)"
+    r"(?:\s+(?P<unit>Eh|hartree|eV|kcal/mol|kJ/mol))?"
+    r"(?:\s+(?:gnorm|xtb):\s*[^\r\n]+)?",
+    re.I,
+)
+
+
+def _screening_energy(comment: str, unit: str) -> dict[str, Any]:
+    match = _ENERGY_LINE.fullmatch(comment.strip())
+    if not match or len(re.findall(r"(?i)\benergy:", comment)) > 1:
+        raise ValueError("unrecognized_native_screening_energy")
+    token = match["value"]
+    value = float(re.sub(r"[dD]", "E", token))
+    if not math.isfinite(value):
+        raise ValueError("invalid_native_screening_energy")
+    printed = match["unit"]
+    if printed and {"eh": "hartree"}.get(printed.casefold(), printed.casefold()) != unit.casefold():
+        raise ValueError("native_screening_energy_unit_mismatch")
+    return {"value": value, "printed": token, "unit": unit, "unit_source": "printed" if printed else "caller"}
+
+
+def reviewed_candidates(
+    raw: bytes, digest: str, parameters: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Pin selection to the physical frames and the exact reviewed candidate inventory."""
+    from .project_structure_io import xyz_frame_offsets
+
+    preview = parameters.get("review_only", False)
+    if type(preview) is not bool or (preview and "selection" in parameters):
+        raise ValueError("review_only_boolean_or_selection_required")
+    if not preview and "selection" not in parameters:
+        raise ValueError("review_candidates_before_selection")
+    unit = parameters.get("screening_energy_unit")
+    if "screening_energy_unit" in parameters and unit not in ("hartree", "eV", "kJ/mol", "kcal/mol"):
+        raise ValueError("explicit_native_screening_energy_unit_required")
+    rows = list(candidates(raw, parameters))
+    unique: dict[int, dict[str, Any]] = {}
+    native: set[tuple[str, int]] = set()
+    for row, (start, end) in zip(rows, xyz_frame_offsets(raw), strict=True):
+        frame = raw[start:end]
+        row["frame_sha256"] = hashlib.sha256(frame).hexdigest()
+        if row.get("status") == "blocked":
+            continue
+        if unit is not None:
+            row["screening_energy"] = _screening_energy(frame.split(b"\n", 2)[1].decode(), unit)
+        if origin := row.get("declared_native_frame"):
+            key = (origin["ensemble_sha256"], origin["frame_index"])
+            if key in native:
+                raise ValueError("duplicate_declared_native_frame")
+            native.add(key)
+        if "duplicate_of" not in row:
+            unique[row["frame_index"]] = row
+    revision = identity([digest, parameters["rmsd_angstrom"], rows])
+    selection = {"review_sha256": revision, "frame_indices": list(unique)}
+    metadata = {"selection": selection, "frame_count": len(rows), "review_only": preview}
+    if preview:
+        for row in rows:
+            row.pop("coordinates", None)
+        return rows, metadata
+
+    request = parameters["selection"]
+    if not isinstance(request, dict) or request.get("review_sha256") != revision:
+        raise ValueError("candidate_review_revision_mismatch")
+    indices = request.get("frame_indices")
+    if (
+        not isinstance(indices, list) or not indices
+        or any(type(i) is not int or i not in unique for i in indices)
+        or len(set(indices)) != len(indices)
+    ):
+        raise ValueError("distinct_reviewed_representatives_required")
+    selection["frame_indices"] = indices
+    return [unique[i] for i in indices], metadata

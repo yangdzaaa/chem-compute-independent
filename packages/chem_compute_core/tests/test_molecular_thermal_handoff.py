@@ -499,3 +499,88 @@ def test_saved_multiple_temperature_ensembles_round_trip_as_reviewable_tables(an
     assert all(r["weight"] is None and r["g_hartree"] is None for r in current[2:])
     assert rows("Comparisons")[0]["status"] == "blocked"
     book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_selected_crest_frames_to_optimization_and_ensemble(analysis, engine):
+    root, call = analysis
+    request = _example("gaussian", "crest_selection")
+    request["engine"] = engine
+    path = root / request["source_path"]
+    frames = [
+        f"2\n {-4.20 + i * 0.001:.6f}\n O 0 0 0\n H {distance} 0 0\n"
+        for i, distance in enumerate((0.97, 0.97, 1.00, 1.04))
+    ]
+    path.write_text("".join(frames))
+    params = request["parameters"]
+    preview = call(**request)
+    assert preview["review_only"] and preview["frame_count"] == 4
+    assert preview["selection"]["frame_indices"] == [0, 2, 3]
+    assert all("artifact" not in row and row["degeneracy"] is None for row in preview["candidates"])
+    assert preview["candidates"][1]["duplicate_of_frame_index"] == 0
+    assert preview["candidates"][3]["screening_energy"] == {
+        "value": -4.197, "printed": "-4.197000", "unit": "hartree", "unit_source": "caller",
+    }
+    assert preview["candidates"][2]["frame_sha256"] == hashlib.sha256(frames[2].encode()).hexdigest()
+    gaussian = engine == "gaussian"
+    resources = dict(nprocshared=1, memory="512MB") if gaussian else dict(nprocs=1, maxcore_mb=512)
+    params.update(resources, **(dict(route="# HF/def2-SVP Opt") if gaussian else dict(keywords="HF def2-SVP Opt")))
+    request["output_stem"] = "crest-" + engine
+    assert call(**request)["review_only"] and not list(root.glob("crest-" + engine + "-*"))
+    del params["review_only"]
+    params["selection"] = preview["selection"]
+    for indices in ([1], [2, 2], [3, 999], [False]):
+        params["selection"]["frame_indices"] = indices
+        assert call(**request)["blockers"] == ["distinct_reviewed_representatives_required"]
+    params["selection"]["frame_indices"] = [3, 2]
+    path.write_text("".join(reversed(frames)))
+    assert call(**request)["blockers"] == ["candidate_review_revision_mismatch"]
+    assert not list(root.glob("crest-" + engine + "-*"))
+    path.write_text("".join(frames))
+    chosen = call(**request)["candidates"]
+    assert [row["frame_index"] for row in chosen] == [3, 2]
+    assert len(list(root.glob("crest-" + engine + "-*"))) == 2
+
+    therm = _example(engine, "thermal_correction")
+    model = therm["parameters"]
+    del model["single_point_model"]
+    spec = model["species"]["OH"]
+    spec.update(charge=1, multiplicity=3, conformers=[], smiles="[OH+]", rmsd_angstrom=0.005)
+    for candidate, distance, degeneracy in zip(chosen, ("1.04", "1.00"), (1, 3), strict=True):
+        key = candidate["candidate_id"]
+        assert key == preview["candidates"][candidate["frame_index"]]["candidate_id"]
+        text = (root / candidate["artifact"]["path"]).read_text()
+        assert key in text and distance + "000" in text and "1 3\n" in text
+
+        def write_output(role, identifier, *, distance=distance):
+            sample = _outputs(engine, identifier)[0][role]
+            sample = sample.replace("0.97", distance).replace("0.7540", "2.0040").replace("0.7500", "2.0000")
+            sample = sample.replace("Charge = 0 Multiplicity = 2", "Charge = 1 Multiplicity = 3")
+            sample = sample.replace("Charge .... 0", "Charge .... 1").replace("Mult .... 2", "Mult .... 3")
+            file = root / (identifier + f"-{role}.out")
+            file.write_text(sample)
+            return {"path": file.name, "candidate_id": identifier, "engine": engine,
+                    "level": "SCF" if engine == "gaussian" else "FINAL"}
+
+        def review(item):
+            return call(operation="output_summaries", parameters=dict(
+                sources=[item], include_thermal_sources=True,
+            ))["rows"][0]["thermal_source"]
+
+        opt = review(write_output(0, key))
+        freq_request = _example(engine, "optimized_inputs")
+        settings = freq_request["parameters"]
+        del settings["single_point_model"]
+        settings.update(smiles=params["smiles"], optimization_source=opt)
+        follow, = call(**freq_request)["candidates"]
+        freq, = follow["artifacts"].values()
+        assert "1 3\n" in (root / freq["path"]).read_text()
+        thermal = review(write_output(1, follow["candidate_id"]))
+        spec["conformers"].append(dict(thermal, degeneracy=degeneracy,
+                                      optimization=dict(opt, max_rmsd_angstrom=0.001)))
+    result = call(**therm)
+    assert result["status"] == "complete", result["conformers"]
+    assert [row["weight"] for row in result["conformers"]] == pytest.approx([0.25, 0.75])
+    assert [row["optimization"]["candidate_id"] for row in result["conformers"]] == [
+        candidate["candidate_id"] for candidate in chosen
+    ]

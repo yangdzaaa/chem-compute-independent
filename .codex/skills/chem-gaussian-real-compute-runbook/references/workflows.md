@@ -364,6 +364,14 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。将返回的 `output` 作为项目相对 `source_path` 交给 `conformer_inputs`，指定 `output_stem`。Gaussian 的 `parameters` 给出 `route`、`nprocshared` 和 `memory`，ORCA 给出 `keywords`、`nprocs` 和每核 `maxcore_mb`。返回的 `declared_native_frame` 随候选保留。帧数反映搜索采样。集合热化学的 `degeneracy` 用独立确认的等价势阱数，分子转动对称数核对频率输出中纳入的 RRHO 约定，避免重复计入。Boltzmann 权重使用精修自由能。 [CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
 
+已有 xTB 或 CREST 的 XYZ 时，可以在 `conformer_inputs` 先只读复查，再选代表帧，不必拆文件。下面是带电三重态的合成示例，不能据此推断实际物种的自旋。坐标必须是 Å；仅在确认能量单位后填写 `screening_energy_unit`（`hartree`、`eV`、`kJ/mol`、`kcal/mol`）。支持原生注释中的单个数值或 `energy: 数值`。没有可靠能量注释（例如已筛出的 `candidates.extxyz`）就省略。筛选值保留原数值，不是自由能，不用它计算权重。
+
+```json mcp=visualization_molecular_analysis case=crest_selection
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"gaussian","source_path":"ensemble.xyz","parameters":{"smiles":"[OH+]","charge":1,"multiplicity":3,"rmsd_angstrom":0.005,"review_only":true,"screening_energy_unit":"hartree"}}}
+```
+
+保留 `selection.review_sha256`，只从返回的 `selection.frame_indices` 留下所选零基行号，按希望的输出次序排列。这里的序号指本次文件的完整帧，不是经过筛选后的列表位置，也不是上游 `declared_native_frame.frame_index`。每组保留最先出现的合格帧，重复帧有 `duplicate_of_frame_index`。将所选 `selection` 放回 `parameters`，移除 `review_only`，补齐引擎路线、资源与顶层 `output_stem`。原文件、去重阈值或候选清单变化后须重看。用每份输入的 `candidate_id` 在 `output_summaries` 匹配优化输出，再按上面的热化学流程继续。
+
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 
 对直接提供的笛卡尔坐标，数值遵循路线长度单位。候选结构坐标以 Å 传入，`Units=(AU,Deg)` 会转换为 bohr。若长度单位未知或冲突，先核对原坐标，角度单位不能替代长度单位。`!` 注释只到行尾，续行中的单位和检查点选项仍生效。自动重试时确认新增 SCF 选项位于注释之前，`GenECP` 和 `NBORead` 等关键词写在有效路线中。

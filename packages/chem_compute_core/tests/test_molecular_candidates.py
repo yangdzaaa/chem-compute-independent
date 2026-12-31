@@ -89,3 +89,52 @@ def test_followup_checks_exactly_one_geometry_without_a_deduplication_threshold(
     assert only == original
     with pytest.raises(ValueError, match="one_optimized_geometry_required"):
         list(candidates(frame + frame, params, single_frame=True))
+
+
+def test_reviewed_native_frame_numbers_and_charge_survive_a_filtered_ensemble():
+    import hashlib
+
+    from chem_compute_core.molecular_candidates import reviewed_candidates
+
+    def frame(i, d, *, charge=1, units="angstrom"):
+        return (
+            f'2\nnative_ensemble_sha256="sha256:{"7" * 64}" native_frame_index={i} '
+            f'charge={charge} spin=3 units={units}\nO 0 0 0\nH {d} 0 0\n'
+        ).encode()
+
+    params = dict(smiles="[OH+]", charge=1, multiplicity=3, rmsd_angstrom=0.005, skip_invalid_frames=True)
+    raw = frame(9, 0.97) + frame(12, 1.0, charge=-1) + frame(15, 1.01, units="bohr") + frame(31, 1.03)
+    digest = hashlib.sha256(raw).hexdigest()
+    rows, meta = reviewed_candidates(raw, digest, dict(params, review_only=True))
+    assert meta["selection"]["frame_indices"] == [0, 3]
+    assert rows[1]["reason"] == "candidate_electronic_state_mismatch" and rows[2]["status"] == "blocked"
+    meta["selection"]["frame_indices"] = [3]
+    selected, _ = reviewed_candidates(raw, digest, dict(params, selection=meta["selection"]))
+    assert selected[0]["frame_index"] == 3
+    assert selected[0]["declared_native_frame"] == {"ensemble_sha256": "7" * 64, "frame_index": 31}
+    assert "screening_energy" not in selected[0] and selected[0]["degeneracy"] is None
+    with pytest.raises(ValueError, match="candidate_review_revision_mismatch"):
+        reviewed_candidates(raw, digest, dict(params, selection=meta["selection"], rmsd_angstrom=0.01))
+    ambiguous = raw + frame(31, 1.04)
+    with pytest.raises(ValueError, match="duplicate_declared_native_frame"):
+        reviewed_candidates(ambiguous, hashlib.sha256(ambiguous).hexdigest(), dict(params, review_only=True))
+
+
+def test_xtb_review_preserves_printed_energy_without_using_it_as_thermal_evidence():
+    import hashlib
+
+    from chem_compute_core.molecular_candidates import reviewed_candidates
+
+    def read(comment, unit):
+        raw = f"2\n{comment}\nO 0 0 0\nH 0.97 0 0\n".encode()
+        params = dict(smiles="[OH]", charge=0, multiplicity=2, rmsd_angstrom=0.01,
+                      review_only=True, screening_energy_unit=unit)
+        return reviewed_candidates(raw, hashlib.sha256(raw).hexdigest(), params)[0][0]
+
+    row = read("energy: -4.152D+00 Eh gnorm: 0.003 xtb: synthetic", "hartree")
+    assert row["screening_energy"] == {"printed": "-4.152D+00", "unit": "hartree",
+                                       "value": -4.152, "unit_source": "printed"}
+    assert "g_hartree" not in row and "weight" not in row
+    for comment, unit in (("-4.0 eV", "hartree"), ("frame 12", "eV"), ("-1e999", "hartree"), ("-4.0", "Bohr")):
+        with pytest.raises(ValueError, match="native_screening_energy"):
+            read(comment, unit)

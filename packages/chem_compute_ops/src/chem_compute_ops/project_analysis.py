@@ -49,18 +49,24 @@ class ProjectAnalysisService:
             return followup_inputs(request, self._source, version, reader, self._binary)
         raw,digest=self._source(request["source_path"])
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
-        rows=list(candidates(raw,params))
+        metadata: dict[str, Any] = {}
+        if params.get("review_only", False) is not False or "selection" in params or "screening_energy_unit" in params:
+            from chem_compute_core.molecular_candidates import reviewed_candidates
+
+            rows, metadata = reviewed_candidates(raw, digest, params)
+        else:
+            rows = list(candidates(raw, params))
         rejected = 0
         for row in rows:
             if row.get("status") == "blocked":
                 rejected += 1
-            elif "duplicate_of" not in row:
+            elif not metadata.get("review_only") and "duplicate_of" not in row:
                 text=writers[engine](row,params)
                 stem=request["output_stem"]+"-"+row["candidate_id"][:16]
                 row["artifact"]=self._binary(stem+"."+suffix,text.encode())
                 del row["coordinates"]
         status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"
-        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,"status":status,
+        return {"status":"ok","result":{**metadata,"engine":engine,"source_sha256":digest,"status":status,
                 "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
 
     def _load(self, path):
