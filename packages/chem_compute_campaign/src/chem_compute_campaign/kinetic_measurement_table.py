@@ -94,16 +94,43 @@ def _parse(table: ObservationTable, sheet: Row, conditions: list[Row]) -> list[R
     return [dict(c, observations=by_id[c["id"]]) for c in conditions]
 
 
+def _recorded_channels(conditions: list[Row]) -> Row:
+    channels = {}
+    for condition in conditions:
+        for row in condition.get("observations", []):
+            if origin := row.get("csv_record"):
+                channels[origin["channel"]] = dict(
+                    observable=row["observable"], mode=row["time"]["mode"],
+                    noise_model=row["noise"]["model"], conversion=row.get("conversion"),
+                )
+    return channels
+
+
 def bind_table(handoff: Row, read: Reader) -> Row:
-    if "observation_table" not in handoff:
-        return handoff
     values = dict(handoff)
-    table = ObservationTable.model_validate(values.pop("observation_table"))
     document = values["document"]
+    conditions = document.get("conditions", [])
+    copied = "observation_table" not in handoff
+    if copied:
+        # An inspect(input=true) copy is editable. A source hash identifies
+        # bytes, not the values now in this caller's expanded observations.
+        channels = _recorded_channels(conditions)
+        if not channels:
+            return handoff
+        receipt = table_receipt(document)
+        if not receipt:
+            raise ValueError("missing_measurement_sheet_records")
+        receipt.pop("records")
+        table = ObservationTable.model_validate(dict(receipt, channels=channels))
+        conditions = [{k: v for k, v in c.items() if k != "observations"} for c in conditions]
+    else:
+        table = ObservationTable.model_validate(values.pop("observation_table"))
     try:
-        rows = _parse(table, read(table.path), document["conditions"])
+        rows = _parse(table, read(table.path), conditions)
     except csv.Error as exc:
         raise ValueError("invalid_measurement_csv") from exc
+    if copied and rows != document["conditions"]:
+        raise ValueError("measurement_records_do_not_match_csv")
     return dict(values, document=dict(document, conditions=rows))
 
 

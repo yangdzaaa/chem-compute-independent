@@ -1512,7 +1512,10 @@ compares current bytes with the archived hash (`matched`, `changed` or
 `unavailable`). A match is **not** experimental verification. Changed
 files do not silently replace old observations. Submit the new table as an
 explicit change to refit. Each observation's `csv_record.record` counts
-data records from one after the header.
+data records from one after the header. Re-submitting expanded fit inputs
+with those bindings compares each observation to its source record. For
+a new measurement revision update the sheet and submit its mapping, not
+edited values with the old source metadata.
 
 ### Reopen the residuals · 检查拟合残差、整组留出与独立保留集
 

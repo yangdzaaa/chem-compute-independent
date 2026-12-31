@@ -86,6 +86,15 @@ def test_project_sheet_and_archived_replay(problem, tmp_path):
         exact = analytic(network(.4, 310.), values=fit["parameter_values_ev"])
         assert output["coverage"]["X*"] == pytest.approx(exact[0](1.), abs=1e-7)
         assert output["reservoir_production_per_site_s"]["B"] == pytest.approx(exact[2](exact[0](1.))["B"])
+        # A copied input may be edited, but can no longer represent the
+        # original spreadsheet while retaining its old record numbers.
+        copied = call(dict(scope, snapshot_page=dict(inspect=dict(task_id="fit", input=True))))["input"]
+        copied["task_id"] = "changed"
+        copied["handoff"]["document"]["conditions"][-1]["observations"][0]["value"] += .005
+        revised = call(dict(scope, changes=[copied], detail_ids=["changed"]))
+        assert revised["details"]["changed"]["status"] == "BLOCK"
+        assert "measurement_records_do_not_match_csv" in str(revised["details"]["changed"]["caveats"])
+        assert "measurement_records_do_not_match_csv" in str(call(copied).get("caveats"))
         path.write_text(path.read_text().replace("B-flux,B-flux", "other,B-flux"))
         changed = inspect()
         assert changed["observation_table"]["current_source"] == "changed"
