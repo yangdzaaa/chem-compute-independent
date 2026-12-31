@@ -335,6 +335,20 @@ def compare_closed(call, scope, routes):
         assert prediction["temperature_k"] == 300
         assert prediction["periodic_state"]["system_ref"] == "fixture-h"
 
+    pair = dict(compare_task_id="closed-direct", surface=["H_hollow*", "H_bridge*"], channels=["next", "skip"])
+    inspect = dict(task_id="closed-via", kinetic_channel=dict(prediction=pair))
+    replay = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], snapshot_page=dict(inspect=inspect))))
+    assert replay["status"] == "ok", replay.get("caveats")
+    assert replay["solver_invocations"] == replay["snapshot_io"]["written_bytes"] == 0
+    contrast = replay["kinetic_channel"]
+    assert contrast["status"] == "matched_conditions"
+    assert contrast["surface_basis"] == "fraction_of_closed_single_site_population"
+    assert contrast["surface"]["H_hollow*"]["candidate_minus_baseline"] == pytest.approx(expected - closed[-1])
+    assert contrast["surface"]["H_bridge*"]["candidate"] is None
+    assert "reservoir_activities" not in contrast["conditions"]
+    assert contrast["channels"]["next"]["baseline"]["reactant"] == "H_hollow*"
+    assert contrast["channels"]["skip"]["candidate"]["net_flux_per_site_s"] == pytest.approx(k1*(1-expected)-k2*expected)
+
     errors = {
         "initial": "invalid_initial_site_balance",
         "missing": "closed_hops_require_signed_parent_and_every_neb_link",

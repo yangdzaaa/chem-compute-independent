@@ -219,20 +219,30 @@ def _signed_prediction(record: Row) -> tuple[Row, Row]:
     source = record["item"].get("reference_from_task_id")
     output = result["required_followups"][0] if result["required_followups"] else {}
     periodic = output.get("periodic_state", {})
-    if (result["status"] != "ok" or output.get("type") != "open_mass_action"
+    if (result["status"] != "ok" or output.get("type") not in {"open_mass_action", "closed_single_site_transient"}
             or not source or source not in record["parents"] or not periodic.get("free_energy")):
-        raise ValueError("prediction_pair_requires_completed_open_models_linked_to_signed_minima")
-    che = output.get("che", {})
-    rate = output["rates"][0]
+        raise ValueError("prediction_pair_requires_completed_models_linked_to_signed_minima")
     conditions = dict(
         reference_task_id=source, reference_digest=record["parents"][source],
-        system_ref=periodic["system_ref"], method_profile=rate["method_profile"],
-        temperature_k=rate["temperature_k"], reference_state=rate["reference_state"], unit=rate["unit"],
-        potential_v=che.get("potential_v"), potential_scale=che.get("convention", {}).get("potential_scale"),
-        ph=che.get("ph"), time_s=output["time_s"], normalization=output["normalization"], pools=output["pools"],
-        reservoir_activities=output["reservoir_activities"],
+        system_ref=periodic["system_ref"], time_s=output["time_s"],
         initial_nonzero={k: v for k, v in output["initial"].items() if v != 0},
     )
+    if output["type"] == "closed_single_site_transient":
+        conditions.update(
+            temperature_k=output["temperature_k"], method_profile=output["method_profile"],
+            reference_state=output["reference"]["reference_state"], unit=periodic["free_energy"]["unit"],
+            site=output["reference"]["site"], normalization="conserved_single_site_population",
+        )
+    else:
+        che = output.get("che", {})
+        rate = output["rates"][0]
+        conditions.update(
+            method_profile=rate["method_profile"], temperature_k=rate["temperature_k"],
+            reference_state=rate["reference_state"], unit=rate["unit"],
+            potential_v=che.get("potential_v"), potential_scale=che.get("convention", {}).get("potential_scale"),
+            ph=che.get("ph"), normalization=output["normalization"], pools=output["pools"],
+            reservoir_activities=output["reservoir_activities"],
+        )
     return output, conditions
 
 
@@ -244,8 +254,11 @@ def recorded_pair(
         raise ValueError("select_two_predictions_and_surface_or_channels")
     first, base = _signed_prediction(records[anchor])
     second, candidate = _signed_prediction(records[other])
+    if first["type"] != second["type"]:
+        raise ValueError("cannot_compare_closed_populations_to_open_amounts")
+    closed = first["type"] == "closed_single_site_transient"
     mismatches = [k for k in base if not same_input(base[k], candidate[k])]
-    shared = first["species"].keys() & second["species"].keys()
+    shared = first.get("species", {}).keys() & second.get("species", {}).keys()
     if any(not same_input(first["species"][name], second["species"][name]) for name in shared):
         mismatches.append("shared_species_or_standard_state")
     if not same_input(records[anchor]["item"]["handoff"].get("film_boundary"),
@@ -259,7 +272,7 @@ def recorded_pair(
             candidate_minus_baseline=b-a if not mismatches and a is not None and b is not None else None,
         )
     fields = (
-        "reactants", "products", "connectivity_evidence", "forward_s_inv", "reverse_s_inv",
+        "reactants", "products", "reactant", "product", "connectivity_evidence", "forward_s_inv", "reverse_s_inv",
         "forward_barrier_ev", "reverse_barrier_ev", "reaction_ev", "instantaneous_forward_s_inv",
         "instantaneous_reverse_s_inv", "instantaneous_forward_barrier_ev", "instantaneous_reverse_barrier_ev",
         "instantaneous_reaction_ev", "forward_flux_per_site_s", "reverse_flux_per_site_s", "net_flux_per_site_s",
@@ -280,7 +293,10 @@ def recorded_pair(
         steady_window=dict(baseline=first.get("steady_window"), candidate=second.get("steady_window")),
         residual_within_tolerance=dict(baseline=first.get("residual_within_tolerance"),
                                        candidate=second.get("residual_within_tolerance")),
-        surface=amounts, surface_basis="endpoint_amount_per_reference_site",
+        residual_s_inv=dict(baseline=first.get("residual_s_inv"), candidate=second.get("residual_s_inv")),
+        surface=amounts, surface_basis=(
+            "fraction_of_closed_single_site_population" if closed else "endpoint_amount_per_reference_site"
+        ),
         channels={name: dict(baseline=left.get(name), candidate=right.get(name)) for name in channels},
         scope="recorded_model_endpoints_not_steady_state_rankings", missing_value="not_recorded_in_model",
     )

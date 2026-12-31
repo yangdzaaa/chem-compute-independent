@@ -2003,7 +2003,7 @@ one, not a lattice diffusion coefficient, steady-state turnover or yield.
 
 ### Reopen two model endpoints · 对比已保存的动力学单点速率与覆盖度
 
-**Recorded:** 替换快照、两条已求解任务、态名和通道名。读取同一签名表关联的开放网络，不重复求解。
+**Recorded:** 替换快照、两条已求解任务、态名和通道名。读取同一签名表关联的两条开放或两条封闭网络，不重复求解。
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-path-predictions
 {"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"routes",
@@ -2015,8 +2015,10 @@ one, not a lattice diffusion coefficient, steady-state turnover or yield.
 
 Use the **post-solve** token. Review `kinetic_channel.conditions`, the candidate
 overrides and `mismatches`. Only matched amounts receive a candidate-minus-baseline
-difference. An absent species or step is null, not zero. Surface quantities are
-amounts per reference site, not occupied site fractions for multidentate species.
+difference. An absent species or step is null, not zero. For two closed single-site tasks,
+`surface_basis` denotes fractions of the conserved population; no gas activity
+is implied. Open-network amounts per reference site are not occupied site
+fractions for multidentate species. Do not mix these bases.
 Check reactants and products for each rate; step names alone do not establish
 direction or identity. Keep rate constants separate from directional and net
 fluxes. If present, instantaneous constants include the terminal coverage effect.

@@ -26,7 +26,7 @@ class SurfaceHop(Input):
 
 
 class PredictionPair(Input):
-    """Two recorded open models from a common signed table. Select endpoint amounts and/or TS rates."""
+    """Two recorded open or two closed models from a common signed table. Select endpoint amounts and/or TS rates."""
 
     compare_task_id: Name
     surface: list[Name] = Field(default_factory=list)
