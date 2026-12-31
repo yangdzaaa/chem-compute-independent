@@ -80,6 +80,8 @@ def inspect_deck(deck, input_names, first_step=0):
     state_outputs = {}
     trajectory = None
     dump_id = None
+    dump_symbols = None
+    columns = set()
     records_current = False
     stride = None
     timestep = None
@@ -134,6 +136,22 @@ def inspect_deck(deck, input_names, first_step=0):
         elif key == "dump_modify" and len(args) == 3 and args[1:] == ["sort", "id"]:
             if args[0] != dump_id or dump_closed:
                 raise ValueError("dump_modify must name the active trajectory dump")
+        elif key == "dump_modify" and len(args) >= 3 and args[1] == "element":
+            from ase.data import atomic_numbers
+
+            if (
+                args[0] != dump_id
+                or dump_closed
+                or dump_symbols is not None
+                or first_step + steps != dump_start
+                or restart_source
+                or "element" not in columns
+                or any(not atomic_numbers.get(symbol) for symbol in args[2:])
+            ):
+                raise ValueError(
+                    "declare dump_modify element once before sampling an element dump from read_data, using physical element symbols"
+                )
+            dump_symbols = args[2:]
         elif key == "pair_style" and args and args[0] in _PAIR_STYLES:
             pair_style = args[0]
             declared_styles.add(key)
@@ -277,6 +295,7 @@ def inspect_deck(deck, input_names, first_step=0):
         "initial_step": first_step,
         "trajectory": trajectory,
         "records_current": records_current,
+        **({"dump_type_symbols": dump_symbols} if dump_symbols else {}),
         "dynamics_stages": stages,
         "state_outputs": state_outputs,
         "outputs": ["log.lammps", *sorted(outputs), "stdout", "stderr"],
@@ -298,6 +317,8 @@ def inspect_lammps_data(content, protocol):
     if protocol["restart_input"]:
         raise ValueError("LAMMPS read_restart requires binary restart evidence, not data text")
     if style not in _ASE_DATA_STYLES:
+        if protocol.get("dump_type_symbols"):
+            raise ValueError("dump_modify element requires a checked data atom style")
         return dict(status="unassessed", reason="atom_style outside the local data reader")
     text = content.decode()
     body = text.partition("\n")[2]
@@ -305,6 +326,8 @@ def inspect_lammps_data(content, protocol):
     declared = re.search(r"^\s*(\d+)\s+atom types\s*(?:#.*)?$", body, re.M)
     if not required or not declared or not 1 <= int(required[1]) <= body.count("\n") + 1:
         raise ValueError("LAMMPS data atom count or declared types missing or truncated")
+    if protocol.get("dump_type_symbols") and len(protocol["dump_type_symbols"]) != int(declared[1]):
+        raise ValueError("dump_modify element requires one symbol per declared atom type")
     for section, style_command in (
         ("Pair(?:IJ)?", "pair_style"),
         ("Bond", "bond_style"),
@@ -333,6 +356,8 @@ def inspect_lammps_data(content, protocol):
     ids, types = atoms.arrays["id"], atoms.arrays["type"]
     if len(ids) != int(required[1]) or np.any(ids <= 0) or len(np.unique(ids)) != len(ids):
         raise ValueError("LAMMPS data has invalid or duplicate atom IDs")
+    if protocol.get("dump_type_symbols") and np.any(types <= 0):
+        raise ValueError("dump_modify element requires positive data atom types")
     if np.any(types < 0) or types.max(initial=0) > int(declared[1]):
         raise ValueError("LAMMPS data references an undeclared atom type")
     if (
@@ -348,8 +373,14 @@ def inspect_lammps_data(content, protocol):
         not np.isfinite(atoms.arrays["masses"]).all() or np.any(atoms.arrays["masses"] <= 0)
     ):
         raise ValueError("LAMMPS data contains invalid masses")
+    from chem_compute_md.trajectory_sources import lammps_id_type_sha256
+
+    order = np.argsort(ids)
     return dict(
         status="parsed",
+        id_type_sha256=lammps_id_type_sha256(ids[order].tolist(), types[order].tolist())
+        if np.all(types > 0)
+        else None,
         sha256=hashlib.sha256(content).hexdigest(),
         atoms=len(ids),
         distinct_types=len(np.unique(types)) if np.all(types > 0) else None,
@@ -493,19 +524,33 @@ class LammpsProjectEngine(NativeProjectEngine):
         # Only suggest a current read, not a conductivity result. The transport
         # entry point checks the actual charges, IDs, box and clock before use.
         data = observation.get("input_data", {})
-        current = {}
-        if (
-            observation.get("records_current")
-            and observation.get("native_trajectory_compatible")
+        analysis_inputs = {}
+        available = (
+            observation.get("native_trajectory_compatible")
             and data.get("status") == "parsed"
+            and trajectory.is_file()
+            and not trajectory.is_symlink()
+        )
+        if available and observation.get("dump_type_symbols") and data.get("id_type_sha256"):
+            analysis_inputs["interface_inputs"] = dict(
+                paths=[str(trajectory)],
+                native=dict(
+                    **trace["native"],
+                    order_from_dump=True,
+                    type_symbols=observation["dump_type_symbols"],
+                    expected_id_type_sha256=data["id_type_sha256"],
+                ),
+                expected_last_step=trace["expected_last_step"],
+            )
+        if (
+            available
+            and observation.get("records_current")
             and data.get("net_charge_e") is not None
             and abs(data["net_charge_e"]) <= 1e-6
             and handoff
             and handoff["lammps_production"]["fixed_cell"]
-            and trajectory.is_file()
-            and not trajectory.is_symlink()
         ):
-            current["lammps_current"] = dict(**trace, particles=data["atoms"])
+            analysis_inputs["lammps_current"] = dict(**trace, particles=data["atoms"])
         return {
             "status": "ok",
             "output_parsed": True,
@@ -515,7 +560,7 @@ class LammpsProjectEngine(NativeProjectEngine):
             "runs": runs,
             **({"thermo_inputs": handoff} if handoff else {}),
             **trace,
-            **current,
+            **analysis_inputs,
         }
 
     def progress(self, logs, arguments):

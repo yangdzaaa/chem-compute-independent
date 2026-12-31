@@ -698,6 +698,8 @@ def native_frames(
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     engine = spec["engine"]
+    if "expected_id_type_sha256" in spec and engine not in ("lammps_real", "lammps_metal"):
+        raise ValueError("expected_id_type_sha256 requires LAMMPS")
     if topology is None:
         if engine not in ("lammps_real", "lammps_metal") or spec.get("order_from_dump") is not True:
             raise ValueError("require an external topology or explicit LAMMPS order_from_dump")
@@ -885,6 +887,11 @@ def _same_lammps_image(
     return True
 
 
+def lammps_id_type_sha256(ids: list[int], types: list[int]) -> str:
+    """Bind types to ascending particle IDs, independently of input row order."""
+    return hashlib.sha256(json.dumps([ids, types], separators=(",", ":")).encode()).hexdigest()
+
+
 def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q=None):
     from ase.io.lammpsrun import iread_lammps_dump_text
 
@@ -1040,12 +1047,18 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
         if typed_frames == all_frames and type_identity is not None:
             evidence["ordered_types"] = type_identity
     if type_identity is not None:
+        assert identity is not None  # all typed records have IDs
         evidence["ordered_types_sha256"] = hashlib.sha256(
             json.dumps(type_identity, separators=(",", ":")).encode()
         ).hexdigest()
-        evidence["id_type_sha256"] = hashlib.sha256(
-            json.dumps([identity, type_identity], separators=(",", ":")).encode()
-        ).hexdigest()
+        evidence["id_type_sha256"] = lammps_id_type_sha256(identity, type_identity)
+    if "expected_id_type_sha256" in spec:
+        if (
+            typed_frames != all_frames
+            or evidence.get("id_type_sha256") != spec["expected_id_type_sha256"]
+        ):
+            raise ValueError("LAMMPS dump must match prepared data IDs and types on every frame")
+        evidence["prepared_id_types_matched"] = True
     image_path = (encoding, lab, origins) if encoding else None
     return x, cells, identity, locations, removed, evidence, image_path, expected
 

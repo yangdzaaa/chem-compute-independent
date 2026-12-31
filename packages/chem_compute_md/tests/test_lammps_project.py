@@ -302,3 +302,88 @@ def test_dedicated_lammps_binds_hash_and_renders_script(tmp_path):
     assert "PIPELINE_INPUT_CHANGED" in command
     args["deck"] += "# source changed\n"
     assert "lammps_invalid_staged_deck" in lammps_run_plan(args, run_id="test")[1]
+
+
+def test_lammps_typed_project_to_rdf(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from chem_compute_md.lammps_project import LammpsProjectEngine
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    data = (
+        DATA.replace("1 atom types", "2 atom types")
+        .replace("1 39.95", "1 39.95\n2 39.95")
+        .replace("1 1 1 1 1\n2 1 6 6 6", "2 2 6 6 6\n1 1 1 1 1")
+    )
+    deck = DECK.replace(
+        "type x y z", "type element x y z\ndump_modify frames element Ar Ar"
+    ).replace("pair_coeff 1 1", "pair_coeff * *")
+
+    def preview(text):
+        return chem_compute_call_tool(
+            dict(
+                server="md-engine",
+                tool="md_engine_lammps_protocol_preview",
+                arguments=dict(deck=text, input_names=["input.data"], data_text=data),
+            )
+        )["result"]
+
+    for wrong in ("Ar", "Ar X", "Ar Ar Ar"):
+        assert preview(deck.replace("Ar Ar", wrong))["status"] == "BLOCK"
+    assert (
+        preview(
+            deck.replace(
+                "dump_modify frames element Ar Ar", "run 10\ndump_modify frames element Ar Ar"
+            )
+        )["status"]
+        == "BLOCK"
+    )
+    protocol = preview(deck)["protocol"]
+    adapter = LammpsProjectEngine(None)
+    args = dict(parameters=dict(lammps_protocol={}), input_file="input.in", resources={})
+    prepared = adapter.check({"input.in": deck.encode(), "input.data": data.encode()}, args)
+    assert prepared["lammps_observations"] == protocol
+    args["_project_preparation_plan"] = {"check": prepared}
+    (tmp_path / "log.lammps").write_text(
+        "units real\nPer MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\n"
+        "Step Temp\n0 298\n100 302\nLoop time of 1 on 1 procs for 100 steps with 2 atoms\n"
+    )
+    assert "interface_inputs" not in adapter.parse(tmp_path, args)
+    path = tmp_path / protocol["trajectory"]
+    raw = "".join(
+        f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id type element x y z\n2 2 Ar 6 6 6\n1 1 Ar 1 1 1\n"
+        for step in range(0, 101, 10)
+    )
+    path.write_text(raw)
+    handoff = adapter.parse(tmp_path, args)["interface_inputs"]
+
+    def rdf():
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=dict(
+                    **handoff,
+                    detail="rdf",
+                    discard_ps=0,
+                    stride=1,
+                    rdf_sites=dict(reference=[0], neighbors=[1]),
+                    rdf_edges_nm=[0, 0.8, 0.95],
+                ),
+            )
+        )
+
+    reply = rdf()
+    assert reply["status"] == "ok", str(reply)[:500]
+    assert reply["result"]["lammps_type_evidence"]["prepared_id_types_matched"]
+    assert reply["result"]["rdf"]["pair_counts"] == [0, 11]
+    for wrong in (
+        raw.replace("2 2 Ar", "2 1 Ar").replace("1 1 Ar", "1 2 Ar"),
+        raw.replace("2 2 Ar", "3 2 Ar"),
+    ):
+        path.write_text(wrong)
+        rejected = rdf()
+        assert rejected["status"] == "error" and "prepared data IDs and types" in str(rejected)
