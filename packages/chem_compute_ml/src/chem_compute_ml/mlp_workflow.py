@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from functools import lru_cache
@@ -17,6 +18,7 @@ from typing import Annotated, Literal
 
 from chem_compute_core.engine_worker import worker_artifact_read_root, worker_local_input
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, field_validator, model_validator
 
 from chem_compute_ml import mlp_sevennet
@@ -36,6 +38,7 @@ from chem_compute_ml.mlp_dataset import (
     MAX_DATASET_BYTES,
     dataset_bucket,
     dataset_publication_missing,
+    dataset_quality,
     read_dataset_identities,
     read_dataset_shards,
     relabel_dataset_identity,
@@ -378,6 +381,7 @@ class InspectOperation(MlpInput):
         "generation_trajectories",
         "label_audit",
         "dataset_labels",
+        "dataset_quality",
         "dataset_diff",
         "dataset_export",
         "dataset_mace_extxyz",
@@ -410,6 +414,8 @@ class InspectOperation(MlpInput):
 
     @model_validator(mode="after")
     def _dataset_options(self):
+        if self.section == "dataset_quality" and self.offset:
+            raise ValueError("dataset_quality scans all active frames; limit controls training peaks only")
         if self.frame_ids is not None and (
             self.section not in {"dataset_export", "dataset_mace_extxyz"}
             or self.dataset_split is None or len(set(self.frame_ids)) != len(self.frame_ids)
@@ -1270,12 +1276,14 @@ def _read_dataset(project, scope, ref, index, frame_ids, *, identities_only=Fals
         return read_dataset_shards(index, directory, _decode, frame_ids=frame_ids, buckets=buckets)
 
 
-def _dataset_count(ref, split):
+def _dataset_count(ref: JsonDict, split: str | None) -> int:
     if split is None:
-        return ref["active"]
+        active: int = ref["active"]
+        return active
     if "splits" not in ref:
         raise MlpError("mlp_dataset_split_requires_indexed_revision")
-    return ref["splits"].get(split, 0)
+    count: int = ref["splits"].get(split, 0)
+    return count
 
 
 def _dataset_item(frame_id, entry):
@@ -1287,7 +1295,7 @@ def _dataset_item(frame_id, entry):
     }
 
 
-def _dataset_rows(entries, split):
+def _dataset_rows(entries: JsonDict, split: str | None) -> JsonDict:
     if split is None:
         return entries
     return {key: entry for key, entry in entries.items() if entry["frame"]["split"] == split}
@@ -1301,17 +1309,21 @@ def _reference_context(frame):
     )}
 
 
-def _dataset_slice(request, revision, directory, page_end):
+def _dataset_slice(
+    request: InspectOperation, revision: JsonDict, directory: PinnedOutputDirectory, page_end: int,
+) -> tuple[JsonDict, list[str], int, int]:
+    read: Callable[..., tuple[JsonDict, int]] = read_dataset_shards
     if request.frame_ids is not None:
         # Validate the *whole* pinned selection before emitting even its first page.
         ids = request.frame_ids
         selected = ids[request.offset:page_end]
-        by_bucket = {}
+        by_bucket: dict[str, list[str]] = {}
         for frame_id in ids:
             by_bucket.setdefault(dataset_bucket(frame_id), []).append(frame_id)
-        entries, size = {}, 0
+        entries: JsonDict = {}
+        size = 0
         for bucket, keys in by_bucket.items():
-            document, count = read_dataset_shards(revision, directory, _decode, buckets=[bucket])
+            document, count = read(revision, directory, _decode, buckets=[bucket])
             size += count
             if size > MAX_DATASET_BYTES:
                 raise MlpError("mlp_dataset_capacity_exceeded")
@@ -1324,17 +1336,18 @@ def _dataset_slice(request, revision, directory, page_end):
                 if frame_id in selected:
                     entries[frame_id] = entry
             del document
-        return entries, selected, len(ids), size
-    preceding, slices = 0, {}
+        return entries, list(selected), len(ids), size
+    preceding = 0
+    slices: dict[str, slice] = {}
     for bucket, ref in sorted(revision["shards"].items()):
         count = _dataset_count(ref, request.dataset_split)
         end = preceding + count
         if count and request.offset < end and page_end > preceding:
             slices[bucket] = slice(max(0, request.offset - preceding), page_end - preceding)
         preceding = end
-    document, size = read_dataset_shards(revision, directory, _decode, buckets=slices)
+    document, size = read(revision, directory, _decode, buckets=slices)
     entries = _dataset_rows(document["entries"], request.dataset_split)
-    grouped = {}
+    grouped: dict[str, list[str]] = {}
     for frame_id in sorted(entries):
         grouped.setdefault(dataset_bucket(frame_id), []).append(frame_id)
     frame_ids = [
@@ -1343,13 +1356,13 @@ def _dataset_slice(request, revision, directory, page_end):
     return entries, frame_ids, preceding, size
 
 
-def _selection(request, ids):
-    receipt = request.receipt.model_dump(mode="json")
+def _selection(ref: FileRef, split: str, ids: list[str]) -> JsonDict:
+    receipt = ref.model_dump(mode="json")
     return {
         "frames": {"dataset": receipt, "frame_ids": ids},
         "export_request": {
             "operation": "inspect", "section": "dataset_export", "receipt": receipt,
-            "dataset_split": request.dataset_split, "frame_ids": ids,
+            "dataset_split": split, "frame_ids": ids,
         },
     }
 
@@ -1383,7 +1396,7 @@ def _dataset_page(request, revision, directory):
                 source_sha256=source["source_sha256"], source_frame_index=source["source_frame_index"],
             )
         if request.dataset_split and frame_ids:
-            result["selection"] = _selection(request, frame_ids)
+            result["selection"] = _selection(request.receipt, request.dataset_split, frame_ids)
     if mace_export:
         blind = request.section == "dataset_prediction_extxyz"
         extxyz, missing_stress = mace_label_extxyz(
@@ -1448,7 +1461,7 @@ def _dataset_diff(request, before, after, old_directory, new_directory):
         for change in ("added", "changed"):
             ids = [row["frame_id"] for row in items if row["change"] == change]
             if ids:
-                selections[change] = _selection(request, ids)
+                selections[change] = _selection(request.receipt, request.dataset_split, ids)
     return {
         "total": total,
         "offset": request.offset,
@@ -1486,6 +1499,12 @@ def _prediction_split(request, revision, directory):
 def _dataset_detail(project, scope, request, revision):
     path = worker_local_input(request.receipt.path, project_root=project, artifact_read_root=scope)
     with PinnedOutputDirectory(path.parent) as directory:
+        if request.section == "dataset_quality":
+            report = dataset_quality(revision, directory, _decode, min(16, request.limit))
+            ids = [peak["frame_id"] for peak in report["training_force_peaks"]]
+            if ids:
+                report["peak_export_request"] = _selection(request.receipt, "train", ids)["export_request"]
+            return report
         if request.compare_dataset is None:
             summary = request.section == "dataset_prediction_summary"
             page = (_prediction_split if summary else _dataset_page)(request, revision, directory)
@@ -2182,7 +2201,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
             elif section in {
-                "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz",
+                "dataset_labels", "dataset_quality", "dataset_diff", "dataset_export", "dataset_mace_extxyz",
                 "dataset_prediction_extxyz", "dataset_prediction_errors", "dataset_prediction_summary",
             } and "shards" in result:
                 value = _dataset_detail(project, scope, request, result)

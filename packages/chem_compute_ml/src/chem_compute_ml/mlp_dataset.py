@@ -1,12 +1,13 @@
 """Immutable revisions of AIMD-derived labels, before bounded local fitting."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
+from typing import Any
 
-from chem_compute_core.file_output import publish_new_bytes
+from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ml.mlp_fitting_data import (
@@ -30,7 +31,7 @@ MAX_SHARD_BYTES = 4_000_000
 MAX_DATASET_BYTES = 384_000_000
 
 
-def dataset_bucket(frame_id):
+def dataset_bucket(frame_id: str) -> str:
     return digest(frame_id)[:2]
 
 
@@ -101,6 +102,88 @@ def read_dataset_shards(revision, directory, decode, *, frame_ids=None, buckets=
         entries.update(shard["entries"])
         retired.update(shard["retired"])
     return {**revision, "entries": entries, "retired": retired}, MAX_DATASET_BYTES - remaining
+
+
+def dataset_quality(
+    revision: JsonDict, directory: PinnedOutputDirectory, decode: Callable[[bytes], JsonDict], limit: int,
+) -> JsonDict:
+    """Scan one verified label shard at a time. Holdout labels stay blind."""
+    from bisect import insort
+    from math import hypot, isfinite
+    from operator import itemgetter
+
+    splits = ("train", "validation", "test")
+    read: Callable[..., tuple[JsonDict, int]] = read_dataset_shards
+    labels: Callable[..., tuple[Any, float, Any, Any]] = canonical_labels
+    parents: dict[str, set[str]] = defaultdict(set)
+    trajectories: dict[str, set[str]] = defaultdict(set)
+    element_frames: dict[str, Counter[str]] = defaultdict(Counter)
+    element_atoms: dict[str, Counter[str]] = defaultdict(Counter)
+    element_parents: dict[tuple[str, str], set[str]] = defaultdict(set)
+    classes: dict[str, Counter[str]] = defaultdict(Counter)
+    unclassified: Counter[str] = Counter()
+    peak_forces: list[JsonDict] = []
+    size = 0
+    for bucket in sorted(revision["shards"]):
+        data, count = read(revision, directory, decode, buckets=[bucket])
+        size += count
+        if size > MAX_DATASET_BYTES:
+            raise MlpError("mlp_dataset_capacity_exceeded")
+        for frame_id, entry in data["entries"].items():
+            row = entry["frame"]
+            split = row["split"]
+            parents[split].add(row["parent_id"])
+            trajectories[split].add(row["trajectory_id"])
+            species = row["geometry"]["species"]
+            if row.get("structure_class") is None:
+                unclassified[split] += 1
+            else:
+                classes[split][row["structure_class"]] += 1
+            element_atoms[split].update(species)
+            for element in set(species):
+                element_frames[split][element] += 1
+                element_parents[split, element].add(row["parent_id"])
+            if split != "train":
+                continue
+            frame = MlpLabeledFrame.model_validate(row)
+            _, _, forces, _ = labels(frame)
+            index, norm = max(enumerate(hypot(*vector) for vector in forces), key=itemgetter(1))
+            if not isfinite(norm):
+                raise MlpError("nonfinite_force_norm", frame_id)
+            item = dict(
+                frame_id=frame_id, label_sha256=entry["label_sha256"], parent_id=frame.parent_id,
+                source_ref=frame.source.source_ref, source_frame_index=frame.source.source_frame_index,
+                geometry_atom_index=index, element=species[index], norm_ev_per_angstrom=norm,
+            )
+            insort(peak_forces, item, key=lambda record: (-record["norm_ev_per_angstrom"], record["frame_id"]))
+            del peak_forces[limit:]
+        del data
+    summary = {}
+    for split in splits:
+        counts = classes[split]
+        unknown = unclassified[split]
+        total = sum(counts.values()) + unknown
+        missing = counts.keys() - classes["train"].keys()
+        names = sorted(counts, key=lambda key: (key not in missing, -counts[key], key))
+        summary[split] = dict(
+            frames=total, parents=len(parents[split]), trajectories=len(trajectories[split]),
+            elements={
+                element: dict(frames=frames, atoms=element_atoms[split][element],
+                              parents=len(element_parents[split, element]))
+                for element, frames in sorted(element_frames[split].items())
+            },
+            elements_absent_from_train=sorted(element_frames[split].keys() - element_frames["train"].keys()),
+            unclassified_frames=unknown,
+            structure_classes=[dict(name=name, frames=counts[name], absent_from_train=name in missing)
+                               for name in names[:32]],
+            omitted_classes=max(0, len(names) - 32), classes_absent_from_train=len(missing),
+        )
+    return dict(
+        splits=summary, training_force_peaks=peak_forces, dataset_sha256=revision["dataset_sha256"],
+        shard_bytes_read=size, model_executed=False,
+        scope="All active frames; declared classes and parent IDs, not independent support. "
+              "Unweighted training frame maxima in geometry order (zero-based). Neither rejection nor validation.",
+    )
 
 
 def dataset_publication_missing(revision, directory):

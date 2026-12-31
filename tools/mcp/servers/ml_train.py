@@ -226,6 +226,8 @@ def tools() -> list[ToolSpec]:
                 "including both atom permutations, fixed indices and separate electronic state. "
                 "Optional seed_preview supplies task_family, periodic_boundary_flags and kpoints "
                 "for a read-only VASP input preview; no DFT result or submission. "
+                "Use dataset_quality before fitting for element and class counts across active splits "
+                "and training-only force peaks with a review export. Neither rejection nor validation. "
                 "Use dataset_labels or dataset_export to page selected splits, and dataset_diff "
                 "with a pinned compare_dataset for added, changed and withdrawn labels. "
                 "For a named split, reuse dataset_labels.selection or a direct update's dataset_diff.page_selections "

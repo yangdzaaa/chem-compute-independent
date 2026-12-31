@@ -826,6 +826,28 @@ does not imply neutrality. Charged or nonsinglet states require a separate
 review; there are no automatic VASP parameters for them. Neither endpoint
 transfer nor an input preview establishes DFT convergence or submits a job.
 
+Before fitting, inspect `dataset_quality` without a split or offset. It scans
+all active shards. Compare declared parent and trajectory counts with frame
+counts. An element or declared structure class absent in training is a gap;
+presence is not validated support. Classes without annotations count separately.
+At most 32 classes per split are listed, unseen classes first. Only training
+forces are summarized. `limit` keeps up to 16 largest per-frame raw atomic
+force norms (eV/Å) with zero-based geometry indices. Review these examples via
+`value.peak_export_request`, not as automatic exclusions.
+
+```json mcp=mlp_read_receipt case=dataset_quality
+{
+  "project_root": "<project root>",
+  "artifact_read_root": "<evidence directory>",
+  "request": {
+    "operation": "inspect",
+    "section": "dataset_quality",
+    "receipt": {"path": "<revision>", "sha256": "<receipt SHA-256>"},
+    "limit": 5
+  }
+}
+```
+
 ```json mcp=mlp_read_receipt case=dataset_diff
 {
   "project_root": "<project root>",
