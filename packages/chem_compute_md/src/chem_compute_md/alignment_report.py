@@ -12,14 +12,9 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_core.scientific_plot import ScientificPlot
 from chem_compute_core.scientific_plot_render import render_plot
 
+from .alignment_stream import SCOPE
 from .bias_report import _style
 from .openmm_thermo_report import _display
-
-SCOPE = (
-    "Equal atom weights. Each trajectory uses its own first retained frame for the fit. "
-    "RMSF is about the fitted frame mean, not time-weighted. No pooled errors. "
-    "Verify atom identity across topologies. First-atom minimum images can fold long chains."
-)
 
 
 def capture(run: JsonDict) -> JsonDict:

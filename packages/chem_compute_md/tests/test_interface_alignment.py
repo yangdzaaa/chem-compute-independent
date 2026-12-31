@@ -230,3 +230,160 @@ def test_alignment_plots_preserve_native_time_of_short_transient():
     assert data["source"]["data_status"] == "sampled"
     assert len(data["points"]) <= 1024
     assert [(p["x"], p["y"]) for p in data["points"] if p["y"]] == [(times[2053], 0.17)]
+
+
+def _stream(args):
+    return dict(
+        detail="alignment",
+        chunk_frames=1,
+        step_interval=1,
+        **{
+            key: args[key]
+            for key in (
+                "topology",
+                "paths",
+                "discard_ps",
+                "stride",
+                "seed",
+                "alignment",
+                "molecules",
+            )
+        },
+    )
+
+
+def test_alignment_resumes_both_replicas_from_trr_report(tmp_path, trr):
+    args, invoke = trr
+    md = pytest.importorskip("mdtraj")
+    other = []
+    for i, path in enumerate(args["paths"]):
+        with md.open(path) as reader:
+            xyz, times, steps, cells, _ = reader.read()
+        xyz[:, 9, 2] += times * 0.02
+        other.append(str(tmp_path / f"other{i}.trr"))
+        with md.open(other[-1], "w") as writer:
+            writer.write(xyz, time=times, step=steps, box=cells)
+    replica = dict(seed=43, paths=other)
+    full = invoke(dict(args, replicas=[replica]))["replicas"]
+    stream = dict(_stream(args), replicas=[replica])
+    options = dict(project_root=str(tmp_path), execute=True)
+    prefix = invoke(
+        dict(
+            stream,
+            **options,
+            paths=args["paths"][:1],
+            replicas=[dict(replica, paths=other[:1])],
+            profile_report=dict(destination="prefix", label="paired", save_resume_state=True),
+            response_detail="compact",
+        )
+    )
+    assert "resume_state" not in prefix
+    ref = prefix["profile_report"]["resume_file"]
+    result = invoke(
+        dict(
+            stream,
+            **options,
+            resume_file=ref,
+            profile_report=dict(destination="continued", label="paired", save_resume_state=True),
+            extract=[3],
+        )
+    )
+    assert "aligned" not in result
+    assert "ensemble" not in result
+    assert "resume_state" not in result
+    base = tmp_path / "continued"
+    assert not (base / "density.csv").exists()
+    assert (base / "rmsf.csv").is_file()
+    cold = invoke(dict(stream, chunk_frames=8))
+    for a, b, c in zip(full, result["replicas"], cold["replicas"], strict=True):
+        assert b["recovery"]["reused_selected_frames"] == 3
+        assert b["new_frames"] == b["duplicates_removed"] == 1
+        assert b["time_ps"] == a["time_ps"] == c["time_ps"]
+        assert b["sampled_geometry_sha256"] == a["sampled_geometry_sha256"]
+        assert b["indexed_snapshots"][0]["source_frame"] == 1
+        for key in ["rmsd_nm", "rmsf_nm"]:
+            assert b["aligned"][key] == pytest.approx(a["aligned"][key], abs=1e-12)
+            assert c["aligned"][key] == pytest.approx(a["aligned"][key], abs=1e-12)
+    receipt = result["profile_report"]["conditions"][0]
+    saved = dict(path="continued/profile-0.json", label="paired", sha256=receipt["profile_sha256"])
+    replay = invoke(dict(project_root=str(tmp_path), saved_profiles=[saved]))
+    summaries = replay["profile_report"]["conditions"][0]["runs"]
+    assert summaries[0]["alignment"]["max_rmsd_nm"] < 1e-6
+    assert summaries[1]["alignment"]["max_rmsd_nm"] > 1e-3
+    extract = [summaries[1]["alignment"]["max_rmsd_frame"]]
+    reopened = invoke(
+        dict(
+            stream,
+            project_root=str(tmp_path),
+            resume_file=result["profile_report"]["resume_file"],
+            replicas=[dict(replica, extract=extract)],
+        )
+    )
+    assert reopened["checkpoint_status"] == "unchanged"
+    assert "resume_state" not in reopened
+    a, b = reopened["replicas"]
+    assert not a["new_frames"] and not b["new_frames"]
+    assert not b["recovery"]["decoded_frames"]
+    assert b["recovery"]["indexed_frames_decoded"] == 1
+    assert b["indexed_snapshots"][0]["source_path"] == other[-1]
+    assert b["indexed_snapshots"][0]["source_frame"] == 1
+    assert b["indexed_snapshots"][0]["time_ps"] == summaries[1]["alignment"]["max_rmsd_time_ps"]
+
+
+def test_alignment_rejects_gap_and_reuses_unchanged_prefix(tmp_path, trr):
+    from chem_compute_md.interface import analyze_segments
+
+    args, _ = trr
+    stream = _stream(args)
+    first, second = args["paths"]
+    prefix = analyze_segments(**(stream | dict(paths=[first])))["resume_state"]
+    md = pytest.importorskip("mdtraj")
+    with md.open(second) as reader:
+        xyz, times, steps, cells, _ = reader.read()
+    gap = str(tmp_path / "gap.trr")
+    with md.open(gap, "w") as writer:
+        writer.write(xyz[1:], time=times[1:] + 1, step=steps[1:] + 1, box=cells[1:])
+    with pytest.raises(ValueError, match="missing saved frame"):
+        analyze_segments(**(stream | dict(paths=[first, gap], resume_state=prefix)))
+    with pytest.raises(ValueError, match="analysis settings"):
+        analyze_segments(**(stream | dict(alignment=[1, 2, 3], resume_state=prefix)))
+    result = analyze_segments(**stream, resume_state=prefix)
+    assert result["recovery"]["reused_selected_frames"] == 3
+    assert result["time_ps"] == [0, 1, 2, 3]
+    assert result["aligned"]["image_policy"] == "bond_graph"
+    pure = dict(stream, discard_ps=1, stride=2)
+    pure.pop("molecules")
+    bare = analyze_segments(**pure)
+    assert bare["time_ps"] == [1, 3]
+    assert bare["aligned"]["image_policy"] == "first_atom_minimum_image"
+    assert bare["aligned"]["rmsd_nm"][-1] > 0.01
+
+
+def test_alignment_skill_stdio(tmp_path, trr):
+    import asyncio
+
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+    from packages.chem_compute_md.tests.test_aimd_mcp import _router
+
+    tool = "md_analysis_interface"
+    args = skill_example("chem-md-real-compute-runbook", tool, case="stream_alignment")
+    args.update(project_root=str(tmp_path), chunk_frames=2)
+
+    async def run():
+        async with _router(tmp_path) as session:
+            target = dict(server="md-analysis", tool=tool)
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+            schema = await session.call_tool("chem_compute_list_tools", dict(target, detail="full"))
+            props = schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            assert "alignment" in props["detail"]["enum"]
+            reply = await session.call_tool("chem_compute_call_tool", dict(target, arguments=args))
+            payload = reply.structuredContent
+            assert payload["status"] == "ok", str(payload)[:900]
+            result = payload["result"]
+            assert "resume_state" not in result and result["checkpoint_status"] == "saved"
+            assert result["aligned"] == dict(image_policy="bond_graph", atoms_in_report=4)
+            fit = result["profile_report"]["conditions"][0]["runs"][0]["alignment"]
+            assert fit["max_rmsd_nm"] < 1e-6
+            assert fit["max_rmsf_nm"] < 1e-6
+
+    asyncio.run(run())

@@ -43,10 +43,10 @@ class MolecularCenters:
         self.weights = np.asarray(weights)[None, :, None]
         self.offsets = offsets
 
-    def sample(
+    def whole(
         self, selected: Array, cell: Array, vectors: Callable[[Array, Array], Array]
     ) -> Array:
-        """Input and output end with any unmodified atomic drift references."""
+        """Reconstruct the declared molecules, excluding any drift references."""
         sites = selected[:, : len(self.indices)]
         whole = sites.copy()
         for parents, children in self.levels:
@@ -58,6 +58,13 @@ class MolecularCenters:
                 whole[:, b] - whole[:, a], vectors(sites[:, b] - sites[:, a], cell), atol=1e-6
             ):
                 raise ValueError("inconsistent periodic bond cycle")
+        return whole
+
+    def sample(
+        self, selected: Array, cell: Array, vectors: Callable[[Array, Array], Array]
+    ) -> Array:
+        """Input and output end with any unmodified atomic drift references."""
+        whole = self.whole(selected, cell, vectors)
         centers = np.add.reduceat(whole * self.weights, self.offsets, axis=1)
         return np.concatenate((centers, selected[:, len(self.indices) :]), axis=1)
 

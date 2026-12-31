@@ -366,7 +366,7 @@ def tools() -> list[ToolSpec]:
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Retain signed slopes rather than pooling positive candidates alone. Uses saved frames before stride."},
-                    "detail":{"type":"string","enum":["full","density","msd","rdf","hydrogen"],"description":"For hydrogen-bond residence without a surface choose hydrogen with hbonds and stride 1. Supply a time grid for XTC/TRR only. Native and AIMD use their declared frame spacing. Bulk RDF with rdf_sites and rdf_edges_nm requires no surface. XTC/TRR streams; native DCD, LAMMPS and AIMD inputs use bounded full reads up to five million atom positions before cropping. For bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Native and AIMD accept full, rdf, msd or hydrogen. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
+                    "detail":{"type":"string","enum":["full","density","msd","rdf","hydrogen","alignment"],"description":"For standalone chunked alignment use XTC/TRR with alignment and optional molecules, no surface groups. For hydrogen-bond residence without a surface choose hydrogen with hbonds and stride 1. Supply a time grid for XTC/TRR only. Native and AIMD use their declared frame spacing. Bulk RDF with rdf_sites and rdf_edges_nm requires no surface. XTC/TRR streams; native DCD, LAMMPS and AIMD inputs use bounded full reads up to five million atom positions before cropping. For bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Native and AIMD accept full, rdf, msd or hydrogen. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
                     "resume_file":object_schema({"path":{"type":"string","minLength":1},"sha256":digest},required=["path","sha256"]) | {
                         "description":"Use the prior profile_report.resume_file with project_root, the full ordered XTC/TRR paths and matching settings. No inline checkpoint in this mode. To commit progress set profile_report.save_resume_state=true in a new report and execute=true."},
                     "resume_state":{"type":"object","description":"Streaming XTC/TRR only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
@@ -414,7 +414,7 @@ def tools() -> list[ToolSpec]:
                     "nitrogen": indices,
                     "alignment": {
                         **indices,
-                        "description": "Full analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
+                        "description": "Full or alignment analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
                     },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
                     "site_tracking": {
@@ -541,6 +541,8 @@ def tools() -> list[ToolSpec]:
                 },
             ) | {"anyOf": [
                 {"required": ["saved_profiles", "project_root"]},
+                {"required":["detail","paths","topology","discard_ps","stride","alignment"],
+                 "properties":{"detail":{"const":"alignment"}}},
                 {"required":["detail","paths","topology","discard_ps","stride","hbonds","sampling_tick_ps","max_interval_ps"],
                  "properties":{"detail":{"const":"hydrogen"},"stride":{"const":1}}},
                 {"required":["detail","paths","discard_ps","stride","hbonds"],
@@ -1195,7 +1197,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     # Resumable moments must not acquire different source declarations.
     options = {
         k: v for k, v in arguments.items()
-        if arguments.get("detail") in ("density","msd","rdf","hydrogen") or not k.endswith("_ref")
+        if arguments.get("detail") in ("density","msd","rdf","hydrogen","alignment") or not k.endswith("_ref")
     }
     motion = options.pop("msd_comparison", None)
     if options.get("detail")=="msd" and not motion:
@@ -1209,7 +1211,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     checkpoint = options.pop("resume_file", None)
     save_state = (report or {}).get("save_resume_state", False)
     if (checkpoint or save_state) and (
-        saved or options.get("detail") not in {"density", "rdf", "msd", "hydrogen"}
+        saved or options.get("detail") not in {"density", "rdf", "msd", "hydrogen", "alignment"}
         or {"native", "aimd", "resume_encoding", "resume_response"}.intersection(options)
         or (checkpoint and "resume_state" in options)
     ):
@@ -1220,6 +1222,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple", "profile_alignment")
         if k in options
     }
+    if options.get("detail") == "alignment" and motion:
+        raise ValueError("alignment detail returns rigid fits, not MSD profiles")
     if options.get("detail") == "hydrogen" and motion:
         raise ValueError("hydrogen detail returns residence results, not density or MSD profiles")
     if options.get("detail") == "rdf" and motion:
@@ -1302,12 +1306,12 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             ),
             "scientific_qualification_passed": False,
         })
-    if resume_response == "delta" and options.get("detail") not in ("density","msd","rdf","hydrogen"):
+    if resume_response == "delta" and options.get("detail") not in ("density","msd","rdf","hydrogen","alignment"):
         raise ValueError("resume_response=delta requires a streaming trajectory detail")
     if encoding != "json" or "encoding" in state:
         from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
 
-        if options.get("detail") not in ("density","msd","rdf","hydrogen") or encoding not in ("json", ENCODING):
+        if options.get("detail") not in ("density","msd","rdf","hydrogen","alignment") or encoding not in ("json", ENCODING):
             raise ValueError("packed resume_state requires a streaming trajectory detail")
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
@@ -1394,7 +1398,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         for key in ("time_ps","area_nm2","normals","height_nm","bin_volumes_nm3","lag_ps",
                     "mobile_msd_nm2","lab_msd_nm2","nonaffine_msd_nm2"):
             run.pop(key,None)
-        for label in ("C","N"):
+        for label in (() if run.get("detail") == "alignment" else ("C","N")):
             for key in ("continuous_survival","block_means_mol_L"):
                 run[label].pop(key,None)
         for molecule in run.get("molecules",[]):
@@ -1403,7 +1407,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         for species in run.get("species",[]):
             for key in ("continuous_survival","block_means_mol_L"):
                 species["profile"].pop(key,None)
-        if comparison.get("profile_alignment") and "profile_report" in result and "aligned" in run:
+        if (
+            (comparison.get("profile_alignment") or run.get("detail") == "alignment")
+            and "profile_report" in result and "aligned" in run
+        ):
             run["aligned"]["atoms_in_report"] = len(run["aligned"].pop("indices"))
             run["aligned"].pop("rmsf_nm")
         for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),

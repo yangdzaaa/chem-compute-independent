@@ -867,6 +867,7 @@ def density(
     centers=None,
     rdf_only=False,
     hbond_only=False,
+    fit=None,
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -926,6 +927,7 @@ def density(
         "msd_directional",
         *({"molecules", "molecule_blocks"} if centers is not None else set()),
         *({"rdf_sites"} if rdf_only else set()),
+        *({"alignment", "molecules"} if fit is not None else set()),
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -1063,7 +1065,7 @@ def density(
         or stride != 1
     ):
         raise ValueError("irregular density requires a positive tick and gap bound and stride=1")
-    standalone = msd_only or rdf_only or hbond_only
+    standalone = msd_only or rdf_only or hbond_only or fit is not None
     if rdf_only:
         from chem_compute_md.bulk_rdf import groups, summarize
 
@@ -1073,7 +1075,7 @@ def density(
         ids = surface + c + n
         if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
             raise ValueError("invalid density selections")
-    width = 1 if rdf_only or hbond_only else options["block_frames"]
+    width = 1 if rdf_only or hbond_only or fit is not None else options["block_frames"]
     edges = [] if standalone else options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
@@ -1109,7 +1111,7 @@ def density(
     # Old checkpoints can contain minimum images from an unreduced
     # triclinic basis. Pure density profiles do not depend on that choice.
     image_dependent = (
-        lag is not None or solvent or contact_cutoff is not None
+        lag is not None or solvent or contact_cutoff is not None or fit is not None
         or options.get("orientation") or "rdf_edges_nm" in options
     )
     config = (
@@ -1512,7 +1514,9 @@ def density(
             if elapsed["first_time"] is None:
                 elapsed["first_time"] = float(t[take][0])
             elapsed["last_time"] = float(t[take][-1])
-        if rdf_only or msd_only:
+        if fit is not None:
+            fit.observe(stats, coords, cell, t[take], vectors)
+        if rdf_only or msd_only or fit is not None:
             selected += len(coords)
             continue
         if charge_spec is None and not solvent:
@@ -1621,6 +1625,8 @@ def density(
         raise ValueError("segments changed during read")
     count = selected // width
     if not count:
+        if fit is not None:
+            raise ValueError("at least one alignment frame required")
         if hbond_only:
             raise ValueError("at least one hydrogen-bond frame required")
         if rdf_only:
@@ -1662,7 +1668,9 @@ def density(
     encoded_state = json.dumps(summary, sort_keys=True).encode()
     summary["state_sha256"] = hashlib.sha256(encoded_state).hexdigest()
     profile = dict(blocks=count, pending_frames=selected % width)
-    if hbond_only:
+    if fit is not None:
+        profile = dict(detail="alignment")
+    elif hbond_only:
         profile = dict(detail="hydrogen")
     elif rdf_only:
         profile = dict(detail="rdf")
@@ -1716,6 +1724,9 @@ def density(
     if snapshots is not None:
         result["indexed_snapshots"] = snapshots
         result["recovery"].update(index_counters)
+    if fit is not None:
+        result.update(fit.finish(stats, selected))
+        return result
     if rdf_only:
         duration = None
         if tick:

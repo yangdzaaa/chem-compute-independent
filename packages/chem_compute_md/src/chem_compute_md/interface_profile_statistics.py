@@ -35,9 +35,12 @@ def capture_profile(
     if source.get("schema_version", SCHEMA) != SCHEMA:
         raise ValueError("unknown interface profile schema")
     radial = source.get("detail") == "rdf"
-    standalone = {"msd": "block_msd", "rdf": "rdf", "hydrogen": "hydrogen_residence"}.get(
-        source.get("detail", "")
-    )
+    standalone = {
+        "msd": "block_msd",
+        "rdf": "rdf",
+        "hydrogen": "hydrogen_residence",
+        "alignment": "aligned",
+    }.get(source.get("detail", ""))
     if not standalone and "edges_nm" not in source:
         raise ValueError("missing interface profile edges_nm")
     edges = None if standalone else _grid(source["edges_nm"])
@@ -78,10 +81,10 @@ def capture_profile(
             row["transport"] = region_archive(run["transport"], edges.tolist())
         if run.get("time_ps"):
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
-        if profile_alignment:
+        if profile_alignment or standalone == "aligned":
             from .alignment_report import capture
 
-            if standalone:
+            if standalone and standalone != "aligned":
                 raise ValueError("profile_alignment requires full interface analysis")
             row.update(capture(run))
         if standalone == "hydrogen_residence":
@@ -96,7 +99,7 @@ def capture_profile(
                 if key in run:
                     row[key] = run[key]
         if not row.get("frames") or (
-            standalone not in ("rdf", "hydrogen_residence") and not row.get("blocks")
+            standalone not in ("rdf", "hydrogen_residence", "aligned") and not row.get("blocks")
         ):
             raise ValueError("missing frame or complete block counts")
         for key in () if standalone else ("C", "N"):
@@ -387,10 +390,10 @@ def summarize(
         if sem != "block":
             raise ValueError("RDF reports support between-replica SEM only")
         return dict(summary, **_radial(runs, weighting, target_edges))
-    if profile.get("detail") == "msd":
+    if profile.get("detail") in ("msd", "alignment"):
         if target_edges is not None or weighting != "frame" or sem != "block":
-            raise ValueError("standalone MSD has no density bins or density weighting")
-        return dict(summary, detail="msd")
+            raise ValueError("standalone MSD or alignment has no density bins or density weighting")
+        return dict(summary, detail=profile["detail"])
     edges = _grid(profile["edges_nm"])
     target = edges if target_edges is None else _grid(target_edges)
     summary.update(edges_nm=target.tolist(), native_edges_nm=edges.tolist(), weighting=weighting)

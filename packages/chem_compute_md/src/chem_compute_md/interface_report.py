@@ -475,6 +475,12 @@ def compare_profiles(
         raise ValueError("need distinct nonempty condition labels")
     if not raw or len(raw) != len(sources):
         raise ValueError("need one measured result per condition")
+    alignment_only = raw[0].get("detail") == "alignment"
+    if any((item.get("detail") == "alignment") != alignment_only for item in raw) or (
+        alignment_only and msd_comparison
+    ):
+        raise ValueError("compare standalone alignment separately from other profiles")
+    profile_alignment = profile_alignment or alignment_only
     hydrogen = raw[0].get("detail") == "hydrogen"
     if any((item.get("detail") == "hydrogen") != hydrogen for item in raw) or (
         hydrogen and (msd_comparison or export_snapshots)
@@ -505,7 +511,8 @@ def compare_profiles(
                 profile_hydrogen_triple,
             )
             if profile_alignment:
-                from .alignment_report import SCOPE, describe
+                from .alignment_report import describe
+                from .alignment_stream import SCOPE
 
                 row["alignment_scope"] = SCOPE
                 for meta, run in zip(row["runs"], profile["replicas"], strict=True):
@@ -545,7 +552,7 @@ def compare_profiles(
             if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
                 row["shared_geometry"].append(prior["label"])
                 prior["shared_geometry"].append(label)
-        if rows and not motion_only and not radial and not hydrogen:
+        if rows and not (alignment_only or motion_only or radial or hydrogen):
             baseline = rows[0]
             same_grid = baseline["edges_nm"] == row["edges_nm"]
             same_range = all(baseline["edges_nm"][j] == row["edges_nm"][j] for j in (0, -1))
@@ -597,6 +604,8 @@ def compare_profiles(
             "Elapsed uses left-held exposure. Equal replica means; SEM requires independent seeds. "
             "Check group identity and conditions; no automated peak or shell assignment.",
         )
+    if alignment_only:
+        summary.update(detail="alignment", interpretation=rows[0]["alignment_scope"])
     if motion_only:
         summary.update(
             detail="msd",
@@ -628,7 +637,7 @@ def compare_profiles(
             from .hydrogen_profile import hydrogen_files
 
             files.extend(hydrogen_files(rows))
-        elif not motion_only:
+        elif not (motion_only or alignment_only):
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
         if radial:
             files.extend(_population_files(rows))
@@ -637,7 +646,7 @@ def compare_profiles(
 
                 files.extend(artifacts(rows))
         names = ("g_r", "coordination") if radial else ("C", "N")
-        for key in () if motion_only or hydrogen else names:
+        for key in () if motion_only or alignment_only or hydrogen else names:
             plot = _plot(rows, key)
             files.extend(
                 [

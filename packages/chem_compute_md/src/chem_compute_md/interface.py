@@ -598,7 +598,7 @@ def analyze_frames(
             normalization="all pairs, full cell ideal gas, no slab/exclusion correction",
         )
     if alignment:
-        from scipy.spatial.transform import Rotation
+        from .alignment_stream import fit_batch
 
         ids = indices(alignment)
         one_graph = ids[0] in owners and all(owners.get(i) == owners[ids[0]] for i in ids)
@@ -610,12 +610,7 @@ def analyze_frames(
                 "Alignment spans undeclared or distinct molecules. Check that all fit atoms "
                 "are nearest images of the first fit atom; long objects may fold."
             )
-        centered = whole - whole.mean(axis=1, keepdims=True)
-        if np.any(np.linalg.matrix_rank(centered) < 2):
-            raise ValueError("alignment needs noncollinear atoms")
-        fitted = np.array(
-            [Rotation.align_vectors(centered[0], row)[0].apply(row) for row in centered]
-        )
+        _, fitted = fit_batch(whole)
         result["aligned"] = dict(
             indices=ids,
             image_policy="bond_graph" if one_graph else "first_atom_minimum_image",
@@ -765,7 +760,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     msd_only = options.get("detail") == "msd"
     rdf_only = options.get("detail") == "rdf"
     hbond_only = options.get("detail") == "hydrogen"
-    standalone = msd_only or rdf_only or hbond_only
+    align_only = options.get("detail") == "alignment"
+    if align_only and ("native" in options or "aimd" in options):
+        raise ValueError("streaming alignment requires XTC or TRR")
+    standalone = msd_only or rdf_only or hbond_only or align_only
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
     if standalone:
@@ -784,7 +782,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "resume_state",
             *ANALYSIS_REFS,
         }
-        if msd_only:
+        if align_only:
+            allowed.update({"alignment", "molecules"})
+            if not options.get("alignment"):
+                raise ValueError("alignment detail requires fit atom indices")
+        elif msd_only:
             allowed.update(
                 {
                     "msd_block_max_lag_frames",
@@ -885,7 +887,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and not standalone and options.get("detail") != "density"):
-        raise ValueError("replica_workers must be 1-4; parallel reads require density, msd, rdf or hydrogen detail")
+        raise ValueError("replica_workers must be 1-4; parallel reads require density, msd, rdf, alignment or hydrogen detail")
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources: tuple[str | Path, ...] = ()
@@ -1208,7 +1210,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             replicas=runs,
             replica_workers=active_workers,
             **(dict(detail=options["detail"]) if standalone else dict(ensemble=ensemble, edges_nm=runs[0]["edges_nm"])),
-            weighting="equal per replica; independent seeds declared, independence not verified",
+            weighting=(
+                "separate fits per replica, not pooled" if align_only
+                else "equal per replica; independent seeds declared, independence not verified"
+            ),
             scientific_qualification_passed=False,
         )
     if not paths or stride < 1:
@@ -1342,7 +1347,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
-    if detail in ("density", "msd", "rdf", "hydrogen"):
+    if detail in ("density", "msd", "rdf", "hydrogen", "alignment"):
         # A seed map is a valid receipt, not a corrupt single state. A
         # silent cold replay would discard its per-replica source bindings.
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
@@ -1362,6 +1367,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 options["molecule_blocks"], top.n_atoms
             )
             centers = MolecularCenters(_molecule_graphs(mobile_groups, top.n_atoms))
+        fit = None
+        if align_only:
+            from .alignment_stream import StreamFit
+
+            fit = StreamFit(
+                options["alignment"], top.n_atoms,
+                _molecule_graphs(options.get("molecules", []), top.n_atoms),
+            )
         if rdf_only or "msd_directional" in options:
             from chem_compute_md.trajectory_sites import resolve_groups
 
@@ -1381,6 +1394,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             centers=centers,
             rdf_only=rdf_only,
             hbond_only=hbond_only,
+            fit=fit,
         )
 
         if rdf_only:
