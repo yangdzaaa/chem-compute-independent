@@ -1253,21 +1253,21 @@ export class TasksPane {
     const node = document.createElement("section"), toolbar = document.createElement("div");
     const note = document.createElement("p"), preview = document.createElement("pre");
     preview.className = "wb-collected-preview";
-    note.textContent = "结果文件 · 点击后按回执核验，仅预览文本末尾。";
+    note.textContent = "结果文件 · 按回执核验。查看仅显示文本末尾，下载为完整文件。";
     toolbar.className = "wb-toolbar";
     let selection = 0;
     for (const [name, fact] of entries) {
       if (!fact || !/^[a-f0-9]{64}$/i.test(fact.sha256) || !Number.isSafeInteger(fact.bytes)) continue;
       const button = document.createElement("button");
+      const url = () => this.api.url("tasks", this.id(task) + "/outputs/" + name) +
+        "?sha256=" + fact.sha256 + "&calculation_id=" + encodeURIComponent(task.calculation_id || "");
       button.textContent = "查看 " + name;
       button.title = fact.bytes + " B · " + fact.sha256;
       button.onclick = async () => {
         const current = ++selection;
         preview.textContent = "正在核验 " + name + "…";
         try {
-          const url = this.api.url("tasks", this.id(task) + "/outputs/" + name) +
-            "?sha256=" + fact.sha256 + "&calculation_id=" + encodeURIComponent(task.calculation_id || "");
-          const result = await this.api.request<Task>(url);
+          const result = await this.api.request<Task>(url());
           if (this.closed || this.outputView?.node !== node || selection !== current) return;
           if (result.sha256 !== fact.sha256 || result.bytes !== fact.bytes || typeof result.text !== "string")
             throw new Error("产物身份不一致");
@@ -1280,7 +1280,28 @@ export class TasksPane {
             code === 413 ? "文件过大，无法预览。" : "无法读取或不是可预览的文本。请检查本地产物与回执。");
         }
       };
-      toolbar.append(button);
+      const save = document.createElement("button");
+      save.textContent = "下载 " + name;
+      save.title = button.title;
+      save.onclick = async () => {
+        if (save.disabled || this.closed || this.outputView?.node !== node) return;
+        const revision = this.selectionRevision, target = url();
+        const stale = () => this.closed || revision !== this.selectionRevision ||
+          this.outputView?.node !== node || target !== url();
+        save.disabled = true;
+        try {
+          const file = await this.api.outputDownload(target);
+          if (stale()) return;
+          if (file.size !== fact.bytes) throw new Error("产物大小不符");
+          download(file, name.split("/").pop()!);
+        } catch (error) {
+          if (stale()) return;
+          const code = (error as {status?: number})?.status;
+          this.notify(name + " · " + (code === 409 ? "任务或文件已变化，请刷新后核对。" :
+            code === 413 ? "文件超过下载上限，请在项目目录中打开。" : "下载未完成，请检查本地产物与回执。"), true);
+        } finally { save.disabled = false; }
+      };
+      toolbar.append(button, save);
     }
     if (!toolbar.childElementCount) { this.outputView = undefined; return; }
     node.append(note, toolbar, preview);

@@ -764,3 +764,36 @@ def test_loaded_document_views_use_only_the_version_opened_in_this_project(setup
         assert client.post(url, json={**body, "document_binding": binding}).status_code == 200
         assert project.analysis.execute({"operation": "load", "path": "copy.json"})["document"] == {"sample": "B"}
         assert client.post(url, json={**body, "output_path": "classic.json"}).status_code == 200
+
+
+def test_task_download_checks_whole_file_membership_and_limits(setup):
+    service, project, application = setup
+    data = b"header\x00" + b"-" * 20000 + b"end"
+    file = project.root / "01" / "OUTCAR"
+    file.parent.mkdir()
+    file.write_bytes(data)
+    fact = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    record = {"task_id": "one", "project_root": str(project.root), "calculation_id": "current",
+              "context": {"workdir": str(project.root)}, "output_origin": "local_import",
+              "output_identity": {"01/OUTCAR": fact, "POTCAR": fact}}
+    application.task = lambda task: record if task == "one" else None
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/one/outputs/01/OUTCAR"
+        params = {"sha256": fact["sha256"], "calculation_id": "current", "download": "1"}
+        response = client.get(url, params=params)
+        assert response.content == data
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["content-disposition"].endswith("OUTCAR")
+        assert client.get(url, params={**params, "download": "0"}).status_code == 400
+        assert client.get(url.replace("01/OUTCAR", "POTCAR"), params=params).status_code == 403
+        assert client.get(url, params={**params, "calculation_id": "old"}).status_code == 409
+        file.write_bytes(b"drift!" + data[6:])
+        changed = client.get(url, params=params)
+        assert changed.status_code == 409 and b"drift!" not in changed.content
+        file.write_bytes(data)
+        project.files.max_file_bytes = len(data) - 1
+        assert client.get(url, params=params).status_code == 413
+        project.files.max_file_bytes = len(data)
+        calls = iter((record, {**record, "calculation_id": "next"}))
+        application.task = lambda task: next(calls)
+        assert client.get(url, params=params).status_code == 409

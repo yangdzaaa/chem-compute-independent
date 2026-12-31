@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -35,9 +35,9 @@ _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
 
 
-def _output_preview(project: WorkbenchProject, task_id: str, name: str,
-                    expected: str, calculation_id: str) -> dict[str, Any]:
-    """Read a bounded text tail only after checking the full, task-bound output."""
+def _task_output(project: WorkbenchProject, task_id: str, name: str,
+                 expected: str, calculation_id: str, *, download: bool = False) -> dict[str, Any] | bytes:
+    """Verify the complete task-bound output before returning a preview or a file."""
     from .output_identity import safe_file_identity
     from .project_file_store import ProjectFileError
 
@@ -58,6 +58,12 @@ def _output_preview(project: WorkbenchProject, task_id: str, name: str,
         return (relative / name).as_posix(), fact["bytes"]
 
     path, size = binding()
+    if download:
+        data: bytes
+        data, _, _ = project.files.download(path)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != expected or binding() != (path, size):
+            raise ProjectFileError("task_output_changed", status_code=409)
+        return data
     if size > 128 * 1024 * 1024:
         raise ProjectFileError("preview_size_limit_exceeded", status_code=413)
     digest = hashlib.sha256()
@@ -258,7 +264,6 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         if request.method == "GET":
             if request.query_params.get("download") == "1":
                 data, media_type, filename = await run_in_threadpool(store.download, path)
-                from urllib.parse import quote
 
                 return Response(
                     data,
@@ -509,11 +514,16 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
 
     async def task_output(request: Request) -> Response:
         params = request.path_params
-        preview = await run_in_threadpool(
-            _output_preview, service.project(params["project_id"]), params["task_id"], params["name"],
+        output = await run_in_threadpool(
+            _task_output, service.project(params["project_id"]), params["task_id"], params["name"],
             request.query_params.get("sha256", ""), request.query_params.get("calculation_id", ""),
+            download=request.query_params.get("download") == "1",
         )
-        return JSONResponse(preview, headers={"Cache-Control": "no-store"})
+        headers = {"Cache-Control": "no-store"}
+        if isinstance(output, bytes):
+            headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(Path(params["name"]).name)
+            return Response(output, media_type="application/octet-stream", headers=headers)
+        return JSONResponse(output, headers=headers)
 
     async def task_action(request: Request) -> Response:
         project = service.project(request.path_params["project_id"])

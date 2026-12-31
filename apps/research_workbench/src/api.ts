@@ -88,6 +88,12 @@ export class WorkbenchApi {
     return `/api/projects/${encodeURIComponent(this.project.id)}/${resource}${suffix}`;
   }
 
+  async outputDownload(url: string): Promise<Blob> {
+    const response = await fetch(url + "&download=1", {cache: "no-store", credentials: "same-origin"});
+    if (!response.ok) return responseJson<Blob>(response);
+    return response.blob();
+  }
+
   async request<T>(url: string, method = "GET", body?: unknown): Promise<T> {
     return requestJson<T>(url, method, body);
   }

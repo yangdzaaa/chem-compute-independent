@@ -1590,3 +1590,35 @@ test("hub locates the actual pending step across namesakes and keeps its filter 
   assert.equal(pane.taskId,null);
   assert.match(alerts.pop(),/变化/);
 });
+
+test("full task output downloads are explicit, bound and discarded after switching views", async () => {
+  const task = {task_id:"band",engine:"vasp",calculation_id:"calc A",output_origin:"collected",
+    output_identity:{"01/OUTCAR":{sha256:"a".repeat(64),bytes:4}}};
+  const requests = [];
+  const api = {project:{id:"one",root:"/one"},get:async()=>({tasks:[task]}),
+    url:(key,path)=>"/"+key+"/"+path, outputDownload:async url=>{requests.push(url);return new Blob(["full"]);}};
+  let notice;
+  const pane = new TasksPane(new Element("section"),api,message=>{notice=message;},()=>false,()=>{});
+  await pane.selectTask("band");
+  assert.equal(requests.length,0);
+  const button = all(pane.detail).find(n=>n.tagName==="button" && n.textContent==="下载 01/OUTCAR");
+  assert.ok(button);
+  await button.onclick();
+  assert.match(requests[0],/tasks\/band\/outputs\/01\/OUTCAR\?sha256=a{64}&calculation_id=calc%20A/);
+  const file = downloads.pop();
+  assert.equal(await file.blob.text(),"full");
+  assert.equal(file.name,"OUTCAR");
+  api.outputDownload = async()=>new Blob(["cut"]);
+  await button.onclick();
+  assert.equal(downloads.length,0);
+  api.outputDownload = async()=>{throw {status:409};};
+  await button.onclick();
+  assert.match(notice,/已变化/);
+  assert.equal(downloads.length,0);
+  let resume;
+  api.outputDownload = ()=>new Promise(resolve=>{resume=resolve;});
+  const saving=button.onclick();
+  pane.leaveView();
+  resume(new Blob(["full"]));await saving;
+  assert.equal(downloads.length,0);
+});
