@@ -70,6 +70,7 @@ from servers.ml_feedback import tools as feedback_tools
 from servers.ml_materialized_state_collection import tools as materialized_state_collection_tools
 from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
+from servers.ml_reopen import SavedRegression, reopen_regression
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
@@ -256,6 +257,9 @@ def tools() -> list[ToolSpec]:
                 " Optional model_family=xgboost, lightgbm or catboost fits installed CPU backends with the same split and grouped calibration. Their version-pinned native model data support reload and explicit local_sample_ids for native Tree SHAP."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
+                " For predict_grouped_v1 artifact may instead be {receipt_path, expected_file_sha256}:"
+                " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
+                " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
                 " For exported grouped random forests, predict_grouped_v1 local_sample_ids returns"
                 " additive tree_path contributions, model and label context, and descriptor support without refitting."
                 " These describe the prediction, not SHAP, chemical causality or independent validation."
@@ -473,6 +477,11 @@ def _evaluation_schema() -> JsonDict:
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
+        if model is PredictGrouped:
+            artifact = regression["properties"]["request"]["properties"]["artifact"]
+            artifact["oneOf"] = [
+                {"not": {"required": ["receipt_path"]}}, SavedRegression.model_json_schema(),
+            ]
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     props["request"] = {"oneOf": variants}
@@ -685,7 +694,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if operation in ("predict_grouped_v1", "predict_multiobjective_v1"):
                     grouped = operation == "predict_grouped_v1"
                     predictor: Callable[[JsonDict], JsonDict] = predict if grouped else predict_multiobjective
+                    restored = None
+                    if grouped and isinstance(raw.get("artifact"), dict) and "receipt_path" in raw["artifact"]:
+                        raw, restored = reopen_regression(project, raw)
                     receipt = predictor(raw)
+                    if restored is not None:
+                        receipt = dict(receipt, reopened_training=restored)
                     if "selection_structures" in arguments:
                         plan = receipt.get("acquisition" if grouped else "plan")
                         if not plan:

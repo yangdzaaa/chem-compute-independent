@@ -1,15 +1,68 @@
 """Reopen actual fitted tree receipts through the public prediction route."""
 
+import hashlib
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
+from itertools import count
 from pathlib import Path
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.matrix_regression import digest
-from packages.chem_compute_ml.tests.test_acquisition_continuation import workflow as workflow
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
+from packages.chem_compute_ml.tests.test_acquisition_continuation import _same_pool
 from packages.chem_compute_ml.tests.test_acquisition_round_budget import Invoke, training
 
-Workflow = tuple[Path, Invoke, Invoke, Invoke]
+Reopened = tuple[Path, Invoke, JsonDict]
+
+
+@contextmanager
+def _server(project: Path) -> Iterator[Invoke]:
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(project / "evidence"),
+    })
+    seq = count(2)
+    name = "ml_train_evaluate_predictions"
+
+    def invoke(request: JsonDict) -> JsonDict:
+        result = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": name, "execution_mode": "assist",
+            "arguments": {"project_root": str(project), "request": request},
+        }, next(seq))["result"]
+        assert isinstance(result, dict)
+        assert not result["runner_dispatch_permitted"] and not result["side_effects_executed"]
+        return result
+
+    try:
+        initialize_mcp(process)
+        assert "ml-train" in call_mcp_tool(process, "chem_compute_list_servers", {
+            "compact": True,
+        }, next(seq))["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": name, "detail": "full",
+        }, next(seq))["tools"][0]["inputSchema"]
+        assert "receipt_path" in str(schema) and "expected_file_sha256" in str(schema)
+        yield invoke
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def reopened(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Reopened]:
+    project = tmp_path_factory.mktemp("forest")
+    with _server(project) as train:
+        fit = train(_training())
+        assert "receipt" in fit, str(fit)[:500]
+    with _server(project) as replay:
+        yield project, replay, fit["receipt"]
 
 
 def _training() -> JsonDict:
@@ -40,12 +93,9 @@ def _query(receipt: JsonDict) -> JsonDict:
     )
 
 
-def test_forest_local_replay_matches_independent_paths(workflow: Workflow) -> None:
-    _, ml, _, _ = workflow
+def test_forest_local_replay_matches_independent_paths(reopened: Reopened) -> None:
+    _, ml, receipt = reopened
     request = _training()
-    fit = ml(request)
-    assert "receipt" in fit, str(fit)[:500]
-    receipt = fit["receipt"]
     query = _query(receipt)
     result = ml(query)
     assert "receipt" in result, str(result)[:850]
@@ -101,3 +151,77 @@ def _check_paths(request: JsonDict, query: JsonDict, report: JsonDict, selected:
         assert item["contributions"] == pytest.approx(expected)
         assert item["reconstructed"] == pytest.approx(ref.predict(x)[0])
         assert abs(item["additivity_residual"]) <= item["additivity_tolerance"]
+
+
+def test_project_receipt_after_restart_rechecks_file_rows_and_model(reopened: Reopened) -> None:
+    project, ml, fit = reopened
+    original = _query(fit)
+    direct = ml(original)["receipt"]
+    query = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="reopen-forest",
+    )["request"]
+    path = project / "forest.json"
+    path.write_text(json.dumps(fit))
+    content = path.read_bytes()
+    saved = query["artifact"]
+    saved.update(receipt_path=str(path), expected_file_sha256=hashlib.sha256(content).hexdigest())
+    query.update(expected_sha256=fit["artifact_sha256"], expected_dataset_sha256=fit["dataset_version"]["sha256"])
+    assert len(json.dumps(query)) < len(json.dumps(original))
+    result = ml(query)
+    assert "receipt" in result, str(result)[:500]
+    assert not result["training_executed"] and result["prediction_executed"]
+    loaded = result["receipt"]
+    evidence = loaded.pop("reopened_training")
+    assert evidence["labelled_rows_checked"] == len(fit["request"]["rows"])
+    assert evidence["training_rows_checked"] == 4
+    assert evidence["partitions"] == fit["dataset_version"]["partitions"]
+    assert not evidence["refitted"] and not evidence["original_label_sources_reread"]
+    assert loaded == direct and path.read_bytes() == content
+    wrong = deepcopy(query)
+    wrong["features"][0]["unit"] = "eV"
+    assert "preprocessing_mismatch" in ml(wrong)["message"]
+    assert "artifact_digest_mismatch" in ml(dict(query, expected_sha256="0" * 64))["message"]
+    assert "prediction_dataset_version_mismatch" in ml(dict(query, expected_dataset_sha256="0" * 64))["message"]
+    link = project / "link.json"
+    link.symlink_to(path)
+    blocked = ml(dict(query, artifact=dict(saved, receipt_path=str(link))))
+    assert blocked["status"] == "BLOCK" and not blocked.get("prediction_executed")
+    query["cache_policy"] = "use"
+    assert ml(query)["receipt"]["predictions"] == direct["predictions"]
+    changed = deepcopy(fit)
+    changed["request"]["rows"][0]["label"] += 1
+    path.write_text(json.dumps(changed))
+    assert "saved_regression_file_digest_mismatch" in ml(query)["message"]
+    saved["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert "saved_regression_training_request_mismatch" in ml(query)["message"]
+    path.write_bytes(content[:-1] + b', "request": {}}')
+    saved["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert "invalid_saved_regression_json" in ml(query)["message"]
+
+
+def test_reopen_after_partial_matrix_feedback_preserves_selected_and_held_out(reopened: Reopened) -> None:
+    project, ml, _ = reopened
+    training_input, query, previous = _same_pool(ml)
+    result = ml(training_input)
+    updated = result["receipt"]
+    options = dict(updated["next_round"]["parameters"], rows=query["acquisition"]["rows"])
+    request = dict(query, artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"],
+                   acquisition=options, local_sample_ids=["s17", "s18"])
+    baseline = ml(request)["receipt"]
+    path = project / "after-feedback.json"
+    path.write_text(json.dumps(result))
+    request["artifact"] = dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    replay = ml(request)["receipt"]
+    meta = replay.pop("reopened_training")
+    assert meta["partitions"]["train"]["count"] == 5
+    assert replay == baseline
+    local = {row["sample_id"]: row for row in replay["local_attribution"]}
+    assert local["s18"]["held_out_category"] == "Cu"
+    assert "held_out_category" not in local["s17"]
+    assert replay["acquisition"]["excluded"]["linked_to_seen_or_holdout_family"] == 1
+    selected = {row["sample_id"] for row in replay["acquisition"]["selected"]}
+    assert selected and selected.isdisjoint(row["sample_id"] for row in previous["selected"])
+    updated["dataset_version"]["partitions"]["train"]["count"] += 1
+    path.write_text(json.dumps(result))
+    request["artifact"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert "saved_regression_dataset_version_mismatch" in ml(request)["message"]

@@ -147,3 +147,35 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `local_model_context` 给出原训练请求和数据版本摘要、各分区数量和摘要、模型选用的特征以及参考和设置。只有声明了标签来源才有 `training_label_provenance`；摘要不证明原始计算有效。
 - `baseline` 是各树根节点值的平均值。按 [scikit-learn 的决策路径](https://scikit-learn.org/stable/auto_examples/tree/plot_unveil_tree_structure.html) 逐边取子节点值与父节点值之差，按分裂特征合计再对树取平均。加回基线应在 `additivity_tolerance` 内还原预测，数值单位同目标。未选特征贡献为零。它不是 SHAP，也不是化学因果效应。
 - `domain` 只衡量数值特征。即使在范围内，所声明元素仍可能属于留出组，见 `held_out_category`。使用 `interval_policy="supported_only"` 和候选 `interval_contexts` 后检查 `interval_evidence`。区间被扣留或超出适用域时，只将分解用于模型诊断。若未提供化学类别，不能根据没有留出提示推断类别已验证。
+
+### 从项目内训练回执重开
+
+将 `export_model=true` 的单目标随机森林训练 **完整 receipt** 保存为项目内 UTF-8 JSON（至多 32 MiB）。也可保存成功的 `grouped_regression_v1` 或 `matrix_regression_v1` 工具结果。不要保存成 pickle，或只存下指标。以下示例中的特征取自合成样本，实际使用应换为原 `receipt.request.features` 和本轮候选：
+
+```json mcp=ml_train_evaluate_predictions case=reopen-forest
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"predict_grouped_v1",
+    "artifact":{"receipt_path":"<absolute project path>/forest.json","expected_file_sha256":"<file SHA-256>"},
+    "expected_sha256":"<retained artifact SHA-256>",
+    "expected_dataset_sha256":"<retained dataset version SHA-256>",
+    "features":[
+      {"name":"constant","unit":"1","source":"synthetic"},
+      {"name":"index","unit":"1","source":"synthetic"},
+      {"name":"odd","unit":"1","source":"synthetic"}
+    ],
+    "candidates":[{"sample_id":"near","values":[1,1.50000001,1]},{"sample_id":"far","values":[1,32,0]}],
+    "local_sample_ids":["far","near"],
+    "interval_policy":"supported_only",
+    "interval_contexts":{
+      "near":{"element":"Cu","species":"O","settings_hash":"pbe-450","reference":"clean+O"},
+      "far":{"element":"Cu","species":"O","settings_hash":"pbe-450","reference":"clean+O"}
+    }
+  }
+}
+```
+
+- `expected_file_sha256` 是保存时核对的原文件字节摘要（例如用 `shasum -a 256`），`expected_sha256` 和 `expected_dataset_sha256` 分别使用独立保留的 `receipt.artifact_sha256` 和 `receipt.dataset_version.sha256`。三者不可互换。不要临时用待核验文件中的字段覆盖原记录。
+- 比较 `receipt.reopened_training` 中的训练请求摘要、各分区计数与摘要及标签来源。重新核验的是保存的记录，不是重读原始 DFT 文件或重新训练。修改文件后必须先核对原件；不能靠换掉文件摘要绕过训练行或标签不一致。
+- 只读项目内非符号链接文件。路径始终取客户端明确给出的绝对路径，不沿着回执中的引用另读文件。无需保存文件时仍可把原始模型对象直接放在 `artifact` 中。

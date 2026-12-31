@@ -1,0 +1,89 @@
+"""Read one pinned project-local grouped forest receipt, never a serialized Python model."""
+
+from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
+
+from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
+from chem_compute_ml.json_records import parse_json_record
+from chem_compute_ml.matrix_regression import digest
+from pydantic import BaseModel, ConfigDict, Field
+
+from servers.ml_data import _check_dataset_paths
+
+_MAX_BYTES = 32 * 1024 * 1024
+
+
+class SavedRegression(BaseModel):
+    """Reference to the saved receipt or successful evaluation result of an exported forest."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    receipt_path: str = Field(min_length=1)
+    expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+def _read(project: Path, source: SavedRegression) -> JsonDict:
+    path = Path(source.receipt_path)
+    if path.suffix.lower() != ".json":
+        raise ValueError("saved_regression_requires_project_json")
+    _check_dataset_paths(project, {source.receipt_path})
+    with path.open("rb") as stream:
+        content = stream.read(_MAX_BYTES + 1)
+    if len(content) > _MAX_BYTES:
+        raise ValueError("saved_regression_exceeds_32_mib")
+    if sha256(content).hexdigest() != source.expected_file_sha256:
+        raise ValueError("saved_regression_file_digest_mismatch")
+    try:
+        data = parse_json_record(content.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_saved_regression_json") from exc
+    if "result" in data and isinstance(data["result"], dict):
+        data = data["result"]
+    if "receipt" in data:
+        if (
+            data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
+            or data.get("status") != "ok"
+            or data.get("operation") not in ("matrix_regression_v1", "grouped_regression_v1")
+            or not isinstance(data["receipt"], dict)
+        ):
+            raise ValueError("invalid_saved_regression_envelope")
+        data = data["receipt"]
+    return data
+
+
+def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Recheck stored row/partition bindings without constructing or fitting an estimator."""
+    source = SavedRegression.model_validate(request["artifact"])
+    receipt = _read(project, source)
+    artifact = receipt.get("artifact")
+    if not isinstance(artifact, dict) or artifact.get("format") != "grouped_rf_json_v1":
+        raise ValueError("saved_regression_requires_exported_grouped_forest_receipt")
+    if receipt.get("artifact_sha256") != request["expected_sha256"] or digest(artifact) != request["expected_sha256"]:
+        raise ValueError("artifact_digest_mismatch")
+    raw = receipt.get("request")
+    if (
+        not isinstance(raw, dict) or digest(raw) != artifact.get("request_sha256")
+        or receipt.get("request_sha256") != artifact.get("request_sha256")
+    ):
+        raise ValueError("saved_regression_training_request_mismatch")
+    batch = GroupedRegression.model_validate(raw)
+    version_of: Callable[[GroupedRegression], JsonDict] = _dataset_version
+    provenance_of: Callable[[GroupedRegression], JsonDict | None] = label_provenance
+    version, labels = version_of(batch), provenance_of(batch)
+    if version != receipt.get("dataset_version") or version != artifact.get("dataset_version"):
+        raise ValueError("saved_regression_dataset_version_mismatch")
+    if (
+        labels != artifact.get("label_provenance") or labels != receipt.get("label_provenance")
+        or artifact.get("features") != raw["features"] or artifact.get("target") != raw["target"]
+        or any(receipt.get(k) != artifact.get(k) for k in ("selected_features", "label_context", "training_bounds"))
+    ):
+        raise ValueError("saved_regression_training_evidence_mismatch")
+    return dict(request, artifact=artifact), dict(
+        file_sha256=source.expected_file_sha256, training_request_sha256=artifact["request_sha256"],
+        dataset_sha256=version["sha256"], partitions=version["partitions"],
+        label_context=artifact.get("label_context"), label_provenance=labels,
+        labelled_rows_checked=len(batch.rows),
+        training_rows_checked=sum(row.split in (None, "train") for row in batch.rows),
+        refitted=False, original_label_sources_reread=False,
+    )
