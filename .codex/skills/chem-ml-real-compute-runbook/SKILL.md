@@ -744,6 +744,47 @@ Variable-cell relaxation is available only when the fitted artifact was trained 
 }
 ```
 
+To review a **batch** of completed relax requests, use the original receipt
+pins and one row per job (at most 64; 1 MB per receipt). For a failed job
+without a receipt use `null`, not a substitute geometry. The example limits
+are illustrative only: choose thresholds for the material before review.
+
+```json mcp=mlp_read_receipt case=review-seeds
+{
+  "project_root": "<project root>",
+  "request": {
+    "operation": "review_relaxations",
+    "samples": [
+      {"sample_id":"start-A","receipt":{"path":"<relax receipt>","sha256":"<receipt SHA-256>"}},
+      {"sample_id":"start-B","receipt":null}
+    ],
+    "limits": {
+      "min_distance_angstrom": 1.2,
+      "max_displacement_angstrom": 0.8,
+      "max_principal_strain": 0.05
+    },
+    "seed_preview": {"task_family":"relax","periodic_boundary_flags":[true,true,false],"kpoints":[2,2,1]}
+  }
+}
+```
+
+For matched runs, pin the independently retained `initial_structure_sha256`
+as `samples[].expected_initial_structure_sha256`. This compares ordered species,
+coordinates, cell, PBC, fixed indices and declared electronic state, not just a
+permutation-invariant structure or an energy. The initial settings are preserved
+in new receipts. A missing or stale receipt, stopped run or unrecorded start
+is unavailable in the batch; old accepted snapshots still allow single export.
+
+Inspect each `records` entry. Minimum distance includes periodic self-images.
+The largest atomic shift in Å uses the same atom indices after mapping the
+original cell affinely into the final cell and taking minimum images. Principal
+strain is stretch minus one (0.05 means 5%). Endpoint checks cannot recover the
+motion along the path or prove site retention. Incomplete convergence, unknown
+state, charge or spin needing review, or any geometry warning withholds the
+automatic handoff. Only if you choose a `preview_available` row, pass its
+`inspect_request` unchanged as the next read request with the same roots.
+No cross-model energy ranking, submission or DFT accuracy assessment is made.
+
 A **preoptimization seed** can go straight from a fitted or registered FIRE
 receipt to the VASP input preview without copying coordinates or reading a
 POTCAR. For example, for a slab with physical periodicity along a and b:

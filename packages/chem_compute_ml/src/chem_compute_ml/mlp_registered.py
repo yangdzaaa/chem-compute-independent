@@ -290,6 +290,8 @@ def _relax_registered_calculator(operation, calculator, model_sha, versions, dia
         "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
         "model_sha256": model_sha,
         "runtime_versions": versions,
+        "initial_settings": spec.model_dump(mode="json"),
+        "initial_structure_sha256": spec.structure_sha256(),
         "initial_active_fmax_ev_per_angstrom": first["active_fmax_ev_per_angstrom"],
         "final_active_fmax_ev_per_angstrom": final["active_fmax_ev_per_angstrom"],
         "frames": [final],

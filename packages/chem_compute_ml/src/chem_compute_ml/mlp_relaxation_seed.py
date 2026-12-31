@@ -7,8 +7,9 @@ from typing import Annotated, Any, Literal
 
 from chem_compute_core.project_structure_conversion import order_for_poscar
 from chem_compute_core.runtime_support import JsonDict
-from pydantic import Field, StrictBool, TypeAdapter
+from pydantic import Field, FiniteFloat, StrictBool, TypeAdapter
 
+from chem_compute_ml.mlp_dynamics import RelaxationSettings
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     AtomIndex,
@@ -30,11 +31,12 @@ class SeedPreview(MlpInput):
     periodic_boundary_flags: tuple[StrictBool, StrictBool, StrictBool]
     kpoints: tuple[_MeshCount, _MeshCount, _MeshCount]
 
+    def check_axes(self) -> None:
+        if any(not flag and n != 1 for flag, n in zip(self.periodic_boundary_flags, self.kpoints, strict=True)):
+            raise MlpError("nonperiodic_mesh_must_be_one")
 
-def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
-    from ase.constraints import FixAtoms
-    from ase.io.vasp import write_vasp
 
+def _endpoint(result: JsonDict) -> tuple[Any, list[int], MlpElectronicState | None, RelaxationSettings | None]:
     status = result.get("status")
     if (
         status not in ("ok", "partial") or result.get("stop") is not None
@@ -63,6 +65,26 @@ def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
     if state is not None:
         check: Callable[..., Any] = state.check_atoms
         check(atoms)
+    start = None
+    if "initial_settings" in result or "initial_structure_sha256" in result:
+        start = RelaxationSettings.model_validate(result["initial_settings"])
+        if (
+            start.structure_sha256() != result["initial_structure_sha256"]
+            or start.geometry.species != geometry.species or start.cell_mode != mode
+            or list(start.fixed_indices) != fixed or start.electronic_state != state or step > start.steps
+            or (mode == "fixed" and start.geometry.cell_angstrom != geometry.cell_angstrom)
+            or any(start.geometry.positions_angstrom[i] != geometry.positions_angstrom[i] for i in fixed)
+        ):
+            raise MlpError("relaxation_input_endpoint_mismatch")
+    return atoms, fixed, state, start
+
+
+def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
+    from ase.constraints import FixAtoms
+    from ase.io.vasp import write_vasp
+
+    atoms, fixed, state, start = _endpoint(result)
+    frame = result["frames"][0]
     if fixed:
         constrain: Callable[..., Any] = atoms.set_constraint
         freeze: Callable[..., Any] = FixAtoms
@@ -79,8 +101,10 @@ def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
     handoff: JsonDict = dict(
         role="preoptimization_seed_only", scientific_qualification="not_assessed",
         model_sha256=TypeAdapter(SHA256).validate_python(result["model_sha256"]),
-        relaxation_status=status, optimizer_converged=result["converged"], completed_steps=step,
-        cell_mode=mode, cell_angstrom=frame["geometry"]["cell_angstrom"],
+        relaxation_status=result["status"], optimizer_converged=result["converged"],
+        completed_steps=result["completed_steps"], initial_structure_sha256=result.get("initial_structure_sha256"),
+        initial_settings=start.model_dump(mode="json") if start else None,
+        cell_mode=result["cell_mode"], cell_angstrom=frame["geometry"]["cell_angstrom"],
         electronic_state=result["electronic_state"], electronic_state_encoded_in_poscar=False,
         source_geometry_sha256=frame["geometry_sha256"], ordered_geometry_sha256=digest(frame["geometry"]),
         atom_index_base=0, atom_mapping=mapping, source_fixed_indices=fixed, output_fixed_indices=output_fixed,
@@ -94,8 +118,7 @@ def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
                "No DFT labels, electronic settings or evidence of DFT convergence transferred.",
     )
     if preview is not None:
-        if any(not flag and n != 1 for flag, n in zip(preview.periodic_boundary_flags, preview.kpoints, strict=True)):
-            raise MlpError("nonperiodic_mesh_must_be_one")
+        preview.check_axes()
         if state and (state.charge != 0 or state.multiplicity != 1):
             handoff["preview_blockers"] = ["review_charge_and_spin_before_vasp"]
         else:
@@ -104,3 +127,82 @@ def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
                 expected_structure_sha256=structure_sha, write=False, defer_potcar=True, prefer_vaspkit=False,
             ))
     return handoff
+
+
+class GeometryLimits(MlpInput):
+    min_distance_angstrom: Annotated[FiniteFloat, Field(strict=True, gt=0)]
+    max_displacement_angstrom: Annotated[FiniteFloat, Field(strict=True, ge=0)]
+    max_principal_strain: Annotated[FiniteFloat, Field(strict=True, ge=0)]
+
+
+def review_endpoint(result: JsonDict, limits: GeometryLimits, expected: str | None) -> JsonDict:
+    """Compare ordered sites in the final lattice after removing affine cell motion."""
+    import numpy as np
+    from ase.geometry import find_mic, minkowski_reduce
+
+    after, fixed, state, start = _endpoint(result)
+    if start is None:
+        raise MlpError("initial_settings_unavailable")
+    if expected and expected != start.structure_sha256():
+        raise MlpError("initial_structure_pin_mismatch")
+    before: Any = start.geometry.to_ase()
+    frame = result["frames"][0]
+    forces = np.asarray(frame["raw_forces_ev_per_angstrom"])
+    if forces.shape != (len(after), 3) or forces.dtype.kind not in "fiu" or not np.isfinite(forces).all():
+        raise MlpError("invalid_endpoint_forces")
+    active = np.delete(forces.astype(float), fixed, axis=0)
+    fmax = float(np.linalg.norm(active, axis=1).max())
+    if not np.isfinite(fmax) or not np.isclose(fmax, frame["active_fmax_ev_per_angstrom"], rtol=1e-8, atol=1e-12):
+        raise MlpError("endpoint_active_force_mismatch")
+    checks = []
+    if fmax >= start.fmax_ev_per_angstrom:
+        checks.append("force_threshold_not_met")
+    stress_max = None
+    if start.stress_fmax_ev_per_angstrom3 is not None:
+        stress = np.asarray(frame["stress_tensile_ev_per_angstrom3"])
+        if stress.shape != (6,) or stress.dtype.kind not in "fiu" or not np.isfinite(stress).all():
+            raise MlpError("invalid_endpoint_stress")
+        stress_max = float(np.abs(stress.astype(float)).max())
+        if stress_max >= start.stress_fmax_ev_per_angstrom3:
+            checks.append("stress_threshold_not_met")
+    if bool(result["converged"]) != (not checks):
+        raise MlpError("endpoint_convergence_mismatch")
+
+    def nearest(atoms: Any) -> float:
+        # Include the shortest nonzero self-image even for a one-site cell.
+        reduce_cell: Callable[..., Any] = minkowski_reduce
+        reduced, _ = reduce_cell(atoms.cell)
+        distances = atoms.get_all_distances(mic=True)
+        np.fill_diagonal(distances, np.inf)
+        return float(min(np.linalg.norm(reduced, axis=1).min(), distances.min()))
+
+    initial_min, final_min = nearest(before), nearest(after)
+    transform = np.eye(3) if start.cell_mode == "fixed" else np.linalg.solve(before.cell.array, after.cell.array)
+    principal = np.linalg.svd(transform, compute_uv=False) - 1
+    mic: Callable[..., Any] = find_mic
+    _, shifts = mic(after.positions - before.positions @ transform, after.cell, pbc=True)
+    moved = int(np.argmax(shifts))
+    if final_min < limits.min_distance_angstrom:
+        checks.append("short_final_contact")
+    if shifts[moved] > limits.max_displacement_angstrom:
+        checks.append("large_nonaffine_displacement")
+    if np.abs(principal).max() > limits.max_principal_strain:
+        checks.append("large_cell_strain")
+    if state is None:
+        checks.append("unknown_electronic_state")
+    if state and (state.charge or state.multiplicity != 1):
+        checks.append("review_charge_and_spin_before_vasp")
+    return dict(
+        status="review" if checks else "preview_available", reasons=checks,
+        model_sha256=TypeAdapter(SHA256).validate_python(result["model_sha256"]),
+        initial_structure_sha256=start.structure_sha256(), input_pin_checked=bool(expected),
+        electronic_state=result["electronic_state"], relaxation_status=result["status"],
+        final_geometry_ordered_sha256=digest(frame["geometry"]), completed_steps=frame["step"],
+        cell_mode=start.cell_mode, initial_volume_angstrom3=float(before.get_volume()),
+        final_volume_angstrom3=float(after.get_volume()), principal_strain=principal.tolist(),
+        initial_min_distance_angstrom=initial_min, final_min_distance_angstrom=final_min,
+        max_nonaffine_displacement_angstrom=float(shifts[moved]), most_displaced_index_zero_based=moved,
+        fixed_indices=fixed, final_active_fmax_ev_per_angstrom=fmax,
+        fmax_target_ev_per_angstrom=start.fmax_ev_per_angstrom, final_stress_max_abs_ev_per_angstrom3=stress_max,
+        stress_target_ev_per_angstrom3=start.stress_fmax_ev_per_angstrom3,
+    )

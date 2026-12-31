@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.calculators.lj import LennardJones
 from ase.io import read
@@ -22,7 +23,7 @@ from packages.chem_compute_ml.tests.test_acquisition_continuation import workflo
 from packages.chem_compute_ml.tests.test_acquisition_round_budget import Invoke
 
 
-def _fire(variable: bool = False) -> JsonDict:
+def _fire(variable: bool = False, fmax: float = 1e-7) -> JsonDict:
     settings = RelaxationSettings.model_validate(dict(
         geometry=dict(
             species=["Si", "O", "Si", "Si"], positions_angstrom=[[0,0,0], [2.4,0,0], [0,2.35,0], [0,0,2.5]],
@@ -30,7 +31,7 @@ def _fire(variable: bool = False) -> JsonDict:
         ),
         electronic_state=dict(charge=0, multiplicity=1), fixed_indices=[] if variable else [1,3],
         cell_mode="variable" if variable else "fixed", steps=2, max_step_angstrom=.05,
-        fmax_ev_per_angstrom=1e-7, stress_fmax_ev_per_angstrom3=1e-8 if variable else None,
+        fmax_ev_per_angstrom=fmax, stress_fmax_ev_per_angstrom3=1e-8 if variable else None,
     ))
     run: Callable[..., JsonDict] = _relax_registered_calculator
     make: Callable[..., Any] = LennardJones
@@ -104,10 +105,11 @@ def test_relaxed_structure_to_input_preview(workflow: tuple[Path, Invoke, Invoke
     changed["frames"][0]["geometry"]["positions_angstrom"][0][1] += .01
     assert inspect(changed)["code"] == "relaxation_endpoint_mismatch"
     assert inspect(dict(result, status="stopped"))["code"] == "no_accepted_relaxation_endpoint"
-    charged = inspect(dict(result, electronic_state=dict(charge=2, multiplicity=1)), seed_preview=preview)["value"]
+    legacy = {k: v for k, v in result.items() if k not in {"initial_settings", "initial_structure_sha256"}}
+    charged = inspect(dict(legacy, electronic_state=dict(charge=2, multiplicity=1)), seed_preview=preview)["value"]
     assert charged["preview_blockers"] and "application_plan" not in charged
     assert charged["canonical_parameters"]["charge"] == 2
-    assert "charge" not in inspect(dict(result, electronic_state=None))["value"]["canonical_parameters"]
+    assert "charge" not in inspect(dict(legacy, electronic_state=None))["value"]["canonical_parameters"]
     variable = _fire(variable=True)
     endpoint = inspect(variable)["value"]
     assert endpoint["cell_mode"] == "variable"
@@ -115,3 +117,92 @@ def test_relaxed_structure_to_input_preview(workflow: tuple[Path, Invoke, Invoke
     relaxed = read(StringIO(endpoint["poscar_content"]), format="vasp")
     assert isinstance(relaxed, Atoms)
     np.testing.assert_allclose(relaxed.cell.array, variable["frames"][0]["geometry"]["cell_angstrom"], atol=1e-12)
+
+
+def test_review_mixed_receipts_before_seed_preview(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    project, _, _, route = workflow
+    encode: Callable[..., bytes] = _receipt_bytes
+
+    def pin(name: str, result: JsonDict) -> JsonDict:
+        payload = encode(result, operation="relax", request_sha256=digest(name))
+        path = project / (name + ".json")
+        path.write_bytes(payload)
+        return dict(sample_id=name, receipt=dict(path=str(path), sha256=sha256(payload).hexdigest()))
+
+    def call(request: JsonDict) -> JsonDict:
+        return route(dict(server="ml-train", tool="mlp_read_receipt",
+                          arguments=dict(project_root=str(project), request=request)))
+
+    partial = _fire()
+    variable = _fire(variable=True)
+    accepted = _fire(fmax=.186)
+    initial = partial["initial_structure_sha256"]
+    assert accepted["converged"] and accepted["initial_structure_sha256"] == initial
+    legacy = {k: v for k, v in accepted.items() if k not in {"initial_settings", "initial_structure_sha256"}}
+    stale = pin("stale", accepted)
+    Path(stale["receipt"]["path"]).write_bytes(b"changed")
+    original = pin("expected", accepted)
+    request = skill_example("chem-ml-real-compute-runbook", "mlp_read_receipt", case="review-seeds")["request"]
+    request["samples"] = [
+        dict(sample_id="missing", receipt=None), stale,
+        pin("old", legacy), pin("stopped", dict(partial, status="stopped")),
+        pin("wrong-state", dict(accepted, electronic_state=dict(charge=2, multiplicity=1))),
+        dict(pin("wrong-input", accepted), expected_initial_structure_sha256=variable["initial_structure_sha256"]),
+        pin("threshold", partial), pin("cell", variable),
+        dict(original, expected_initial_structure_sha256=initial),
+    ]
+    request["limits"] = dict(min_distance_angstrom=2.3425, max_displacement_angstrom=.01, max_principal_strain=.0006)
+    review = call(request)
+    assert "records" in review, str(review)[:500]
+    assert review["counts"] == dict(unavailable=6, review=2, preview_available=1)
+    rows = review["records"]
+    assert [row["sample_id"] for row in rows] == [r["sample_id"] for r in request["samples"]]
+    assert not any("inspect_request" in row for row in rows[:-1])
+    assert rows[1]["reasons"] == ["mlp_source_digest_mismatch"]
+    assert rows[2]["reasons"] == ["initial_settings_unavailable"]
+    assert rows[4]["reasons"] == ["relaxation_input_endpoint_mismatch"]
+    assert rows[5]["reasons"] == ["initial_structure_pin_mismatch"]
+    assert rows[6]["reasons"] == ["force_threshold_not_met"]
+    cell = rows[7]
+    assert {"large_cell_strain", "short_final_contact", "stress_threshold_not_met"} <= set(cell["reasons"])
+    start = variable["initial_settings"]["geometry"]
+    end = variable["frames"][0]["geometry"]
+    a, b = np.array(start["cell_angstrom"]), np.array(end["cell_angstrom"])
+    delta = np.array(end["positions_angstrom"]) - np.array(start["positions_angstrom"]) @ np.linalg.inv(a) @ b
+    assert cell["max_nonaffine_displacement_angstrom"] == pytest.approx(np.linalg.norm(delta, axis=1).max())
+    assert np.prod(np.add(cell["principal_strain"], 1.)) == pytest.approx(np.linalg.det(b)/np.linalg.det(a))
+    assert cell["initial_min_distance_angstrom"] == pytest.approx(2.35)
+    assert rows[-1]["input_pin_checked"] and rows[-1]["completed_steps"] > 0
+    seed = call(rows[-1]["inspect_request"])["value"]
+    assert seed["initial_settings"] == partial["initial_settings"] | {"fmax_ev_per_angstrom": .186}
+    dest = project / "review-preview"
+    params = seed["application_plan"]["preview_parameters"]
+    compiled = route(dict(server="vasp", tool="vasp_input_bundle_compile", arguments=dict(workdir=str(dest), **params)))
+    assert compiled["status"] == "preview" and not dest.exists()
+    assert compiled["structure_identity"]["planned_sha256"] == seed["structure_sha256"]
+    assert not review["execution_performed"] and not review["submission_requested"]
+    changed = call(dict(request, limits=dict(request["limits"], max_displacement_angstrom=.001)))
+    assert changed["records"][-1]["reasons"] == ["large_nonaffine_displacement"]
+
+
+def test_geometry_review_removes_affine_motion_and_periodic_images() -> None:
+    from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
+    from chem_compute_ml.mlp_relaxation_seed import GeometryLimits, review_endpoint
+
+    # Geometric control only: impose a known deformation and a lattice translation
+    # on one site. The inherited partial forces do not qualify the altered frame.
+    result = _fire(variable=True)
+    start = result["initial_settings"]["geometry"]
+    frame = result["frames"][0]
+    transform = np.diag([1.12, 1., .95])
+    cell = np.asarray(start["cell_angstrom"]) @ transform
+    positions = np.asarray(start["positions_angstrom"]) @ transform
+    positions[1] += cell[0] - cell[1]
+    frame["geometry"].update(cell_angstrom=cell.tolist(), positions_angstrom=positions.tolist())
+    frame["geometry_sha256"] = geometry_key(MlpGeometry.model_validate(frame["geometry"]).to_ase())
+    limits = GeometryLimits(min_distance_angstrom=1., max_displacement_angstrom=.01, max_principal_strain=.1)
+    checked = review_endpoint(result, limits, None)
+    assert checked["principal_strain"] == pytest.approx([.12, 0., -.05])
+    assert checked["max_nonaffine_displacement_angstrom"] < 1e-10
+    assert "large_cell_strain" in checked["reasons"]
+    assert "large_nonaffine_displacement" not in checked["reasons"]

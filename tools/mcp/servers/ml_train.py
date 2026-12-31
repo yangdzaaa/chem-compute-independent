@@ -204,6 +204,9 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
                 "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "For up to 64 pinned relax receipts use operation=review_relaxations with samples "
+                "and explicit min_distance_angstrom, max_displacement_angstrom and max_principal_strain limits. "
+                "Inspect per-sample reasons and eligible seed requests. Old snapshots lack initial coordinates. "
                 "Use relaxation_seed to project a fitted or registered FIRE endpoint as POSCAR, "
                 "including both atom permutations, fixed indices and separate electronic state. "
                 "Optional seed_preview supplies task_family, periodic_boundary_flags and kpoints "

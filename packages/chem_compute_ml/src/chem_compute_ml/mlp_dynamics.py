@@ -47,6 +47,10 @@ class RelaxationSettings(MlpInput):
             raise MlpError("fixed_cell_disallows_stress_threshold")
         return self
 
+    def structure_sha256(self) -> str:
+        """Ordered input, fixed sites and state, independent of optimizer or potential."""
+        return digest(self.model_dump(mode="json", include={"geometry", "fixed_indices", "electronic_state"}))
+
 
 def relax_mlp_geometry(settings, artifact, model_sha256):
     """Run a bounded fixed-cell ASE FIRE relaxation with a fitted model."""
@@ -158,6 +162,8 @@ def relax_mlp_geometry(settings, artifact, model_sha256):
         "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
         "model_sha256": model_sha256,
         "runtime_versions": payload.runtime_versions,
+        "initial_settings": spec.model_dump(mode="json"),
+        "initial_structure_sha256": spec.structure_sha256(),
         "initial_active_fmax_ev_per_angstrom": first["active_fmax_ev_per_angstrom"],
         "final_active_fmax_ev_per_angstrom": final["active_fmax_ev_per_angstrom"],
         "frames": [final],

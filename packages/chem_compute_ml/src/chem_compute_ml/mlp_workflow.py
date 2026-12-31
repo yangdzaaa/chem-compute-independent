@@ -83,7 +83,12 @@ from chem_compute_ml.mlp_registered import (
     run_registered_relaxation,
     run_registered_segment,
 )
-from chem_compute_ml.mlp_relaxation_seed import SeedPreview, relaxation_seed
+from chem_compute_ml.mlp_relaxation_seed import (
+    GeometryLimits,
+    SeedPreview,
+    relaxation_seed,
+    review_endpoint,
+)
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
@@ -455,12 +460,25 @@ class MlpWorkflowRequest(MlpInput):
     request: Operation
 
 
+class RelaxationEntry(MlpInput):
+    sample_id: GroupName
+    receipt: FileRef | None
+    expected_initial_structure_sha256: SHA256 | None = None
+
+
+class ReviewRelaxations(MlpInput):
+    operation: Literal["review_relaxations"]
+    samples: tuple[RelaxationEntry, ...] = Field(min_length=1, max_length=64)
+    limits: GeometryLimits
+    seed_preview: SeedPreview | None = None
+
+
 class MlpReadRequest(MlpInput):
     project_root: Name
     artifact_read_root: Name | None = None
     cold_read: bool = False
     scoring_index: FileRef | None = None
-    request: InspectOperation
+    request: Annotated[InspectOperation | ReviewRelaxations, Field(discriminator="operation")]
 
 
 def _file_sha(data):
@@ -1112,6 +1130,7 @@ def _summary(result):
         "records",
         "relabel_candidates",
         "last_good",
+        "initial_settings",
         "manifest",
         "holdout_identity",
         "label_audit",
@@ -1553,6 +1572,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         if isinstance(operation, NebOperation):
             # Keep v2 checkpoints restorable while refreshing old summaries.
             request_data["neb_endpoint_force_revision"] = 1
+        if isinstance(operation, RelaxOperation):
+            request_data["relaxation_input_snapshot_revision"] = 1
         if isinstance(operation, RelaxOperation) and registered is None:
             # Older fitted relaxations discarded a converged initial snapshot.
             request_data["initial_convergence_revision"] = 1
@@ -1966,6 +1987,43 @@ def _fit_with_checkpoint(
     return result
 
 
+def _review_relaxations(project, scope, request):
+    if request.seed_preview:
+        request.seed_preview.check_axes()
+    if len({sample.sample_id for sample in request.samples}) != len(request.samples):
+        raise MlpError("duplicate_relaxation_sample_id")
+    rows = []
+    counts = {"unavailable": 0, "review": 0, "preview_available": 0}
+    for sample in request.samples:
+        ref = sample.receipt
+        try:
+            if ref is None:
+                raise MlpError("missing_relaxation_receipt")
+            envelope = _decode(_read_ref(project, scope, ref, max_bytes=1_000_000))
+            result = _result_envelope(envelope, "relax")
+            if result.get("status") in ("stopped", "failed", "blocked"):
+                raise MlpError("relaxation_" + result["status"])
+            item = review_endpoint(result, request.limits, sample.expected_initial_structure_sha256)
+            if item["status"] == "preview_available":
+                item["inspect_request"] = InspectOperation(
+                    operation="inspect", section="relaxation_seed", receipt=ref,
+                    seed_preview=request.seed_preview,
+                ).model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+        except MlpError as exc:
+            item = dict(status="unavailable", reasons=[exc.code])
+        except (ValueError, TypeError, OSError, RuntimeError, ArithmeticError, LookupError, AttributeError):
+            item = dict(status="unavailable", reasons=["invalid_or_unreadable_relaxation"])
+        counts[item["status"]] += 1
+        rows.append(dict(sample_id=sample.sample_id, receipt_sha256=ref.sha256 if ref else None, **item))
+    return dict(
+        status="partial" if counts["unavailable"] else "ok", operation=request.operation,
+        limits=request.limits.model_dump(mode="json"), counts=counts, records=rows,
+        execution_performed=False, submission_requested=False, scientific_qualification="not_assessed",
+        scope="Ordered endpoints only; periodic MIC after affine cell change. No path, chemical identity, "
+              "energy ranking or DFT validation. Inspect before use.",
+    )
+
+
 def inspect_mlp_workflow(arguments, *, project: Path):
     try:
         started = perf_counter()
@@ -1976,6 +2034,10 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             else None
         )
         request = spec.request
+        if isinstance(request, ReviewRelaxations):
+            if spec.scoring_index is not None:
+                raise MlpError("scoring_index_not_applicable")
+            return _review_relaxations(project, scope, request)
         if spec.scoring_index is not None:
             if request.section != "scoring_forces":
                 raise MlpError("mlp_scoring_index_requires_force_page")
