@@ -357,6 +357,7 @@ class VaspNebImageObservation(BaseModel):
     required_accuracy: Literal["reached", "not_reached", "unknown"]
     electronic_stop: ElectronicStop | None = Field(default=None, exclude_if=lambda value: value is None)
     contcar_force_frame: ContcarForceFrame | None = Field(default=None, exclude_if=lambda value: value is None)
+    poscar_force_frame: ContcarForceFrame | None = Field(default=None, exclude_if=lambda value: value is None)
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
     structure: VaspStructureFingerprint | None = None
@@ -526,7 +527,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
     final_energy = outcar_energy
     if not boundaries and not iterations and not force_heading and "TOTEN" not in tail:
         final_energy = oszicar_energy
-    structure = _select_structure(files)
+    structure = _select_structure(files, endpoint=image.role != "internal")
     positions: list[tuple[float, ...]] = []
     max_force = _parse_last_complete_force(
         final_cycle,
@@ -534,14 +535,15 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         positions=positions,
     )
     comparison = None
-    if (image.role == "internal" and structure is not None and structure.source_file == "CONTCAR"
+    # Endpoints can use a static POSCAR instead of CONTCAR. An internal
+    # POSCAR, however, is only the starting guess, not a relaxed image.
+    source = structure.source_file if structure else None
+    if (source and (image.role != "internal" or source == "CONTCAR")
             and max_force is not None and iterations):
-        # A CONTCAR can already be the next trial. Preserve the evaluated OUTCAR
-        # readings independently; do not bind a different trial to the peak.
         try:
             from chem_compute_vasp.calculation_analysis import _read_endpoint
 
-            atoms = _read_endpoint(files["CONTCAR"].text)
+            atoms = _read_endpoint(files[source].text)
             if atoms is not None and len(atoms) == len(positions):
                 comparison = compare_force_positions(atoms, positions)
         except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError, IndexError):
@@ -645,7 +647,8 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         tangent_force_ev_per_ang=tangent,
         required_accuracy=required_accuracy,
         electronic_stop=stop,
-        contcar_force_frame=comparison,
+        contcar_force_frame=comparison if source == "CONTCAR" else None,
+        poscar_force_frame=comparison if source == "POSCAR" else None,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,
         structure=structure,
@@ -741,9 +744,12 @@ def _runtime_fatals(
 
 
 def _select_structure(
-    files: dict[str, VaspNebParserFile],
+    files: dict[str, VaspNebParserFile], *, endpoint: bool,
 ) -> VaspStructureFingerprint | None:
-    for name in ("CONTCAR", "POSCAR"):
+    # The fixed path and project receipts use endpoint POSCARs. A nearby
+    # CONTCAR may come from an unrelated endpoint optimization.
+    order: tuple[Literal["POSCAR", "CONTCAR"], ...] = ("POSCAR", "CONTCAR") if endpoint else ("CONTCAR", "POSCAR")
+    for name in order:
         item = files.get(name)
         if item is None or not item.exists or item.truncated:
             continue

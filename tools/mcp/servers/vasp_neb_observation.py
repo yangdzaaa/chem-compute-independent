@@ -1379,7 +1379,7 @@ def prepare_neb_ts_frequency(
 
     if result["qualification_ceiling"] != "internal_review_candidate":
         for blocker in result["gate"]["blockers"]:
-            if blocker.endswith(":contcar_force_frame_mismatch"):
+            if blocker.endswith((":contcar_force_frame_mismatch", ":poscar_force_frame_mismatch")):
                 raise ValueError(blocker)
         raise ValueError("neb_barrier_review_required_before_ts_frequency")
     image_id = result["transition_image_id"]
