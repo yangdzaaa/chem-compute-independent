@@ -75,6 +75,9 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
         if radial:
             row["rdf"] = run["rdf"]
+            for key in ("lammps_type_evidence", "frame_clock_fields", "mlmd", "xdatcar_markers"):
+                if key in run:
+                    row[key] = run[key]
         if not row.get("frames") or (not radial and not row.get("blocks")):
             raise ValueError("missing frame or complete block counts")
         for key in () if motion else ("C", "N"):

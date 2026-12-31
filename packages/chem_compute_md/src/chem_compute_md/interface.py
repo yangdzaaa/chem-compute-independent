@@ -702,6 +702,7 @@ def analyze_frames(
 
 
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
+    from chem_compute_md.trajectory_state import ANALYSIS_REFS
     from chem_compute_md.trajectory_stream import (
         _identity,
         blocks,
@@ -712,9 +713,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     msd_only = options.get("detail") == "msd"
     rdf_only = options.get("detail") == "rdf"
     standalone = msd_only or rdf_only
-    if standalone:
-        from chem_compute_md.trajectory_state import ANALYSIS_REFS
+    native_rdf = rdf_only and ("native" in options or "aimd" in options)
 
+    if standalone:
         allowed = {
             "detail",
             "step_interval",
@@ -741,7 +742,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 }
             )
         else:
-            allowed.update({"rdf_sites", "rdf_edges_nm", "sampling_tick_ps", "max_interval_ps"})
+            allowed.update({"rdf_sites", "rdf_edges_nm"})
+            if native_rdf:
+                if "native" in options and "aimd" in options:
+                    raise ValueError("select only one of native and aimd")
+                allowed.update({"native", "aimd"})
+                allowed.difference_update(
+                    {"growing", "chunk_frames", "rebuild_changed", "openmm_binding", "step_clock"}
+                )
+                if options.get("replica_workers", 1) != 1:
+                    raise ValueError("bounded native RDF reads one replica at a time")
+            else:
+                allowed.update({"sampling_tick_ps", "max_interval_ps"})
             if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
                 raise ValueError("rdf detail requires rdf_sites and rdf_edges_nm")
         if extra_options := set(options) - allowed:
@@ -815,7 +827,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             analyzed_sources = tuple(paths)
     else:
         analyzed_sources = (topology,)
-        if not replicas and not standalone and options.get("detail") != "density":
+        if not replicas and (native_rdf or not standalone) and options.get("detail") != "density":
             analyzed_sources = (topology, *paths)
     expected_sources = [_identity(path) for path in analyzed_sources]
 
@@ -1149,11 +1161,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         verify_sources()
         return run
 
+    if native_rdf:
+        from chem_compute_md.bulk_rdf import bounded_frames
+
+        for key in ANALYSIS_REFS:
+            options.pop(key, None)
     if "native" in options:
         from chem_compute_md.trajectory_sources import native_frames
 
-        if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
-            raise ValueError("native files require full analysis per replica")
+        if options.pop("detail", "full") not in ("full", "rdf") or options.pop(
+            "resume_state", None
+        ):
+            raise ValueError("native files require full or rdf detail without resume_state")
         result = native_frames(
             paths,
             topology,
@@ -1162,17 +1181,25 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             stride,
             seed,
             options,
-            analyze_frames,
+            bounded_frames if native_rdf else analyze_frames,
             paired=tracking is not None and "representative_pair" in tracking,
         )
         return finish_full(result)
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
-        if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
-            raise ValueError("AIMD trajectories require full analysis")
+        if options.pop("detail", "full") not in ("full", "rdf") or options.pop(
+            "resume_state", None
+        ):
+            raise ValueError("AIMD trajectories require full or rdf detail without resume_state")
         result = aimd_frames(
-            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames,
+            paths[0],
+            options.pop("aimd"),
+            discard_ps,
+            stride,
+            seed,
+            options,
+            bounded_frames if native_rdf else analyze_frames,
             continuations=paths[1:],
         )
         return finish_full(result)
@@ -1270,28 +1297,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             rdf_only=rdf_only,
         )
 
-        def site_summary(indices: list[int]) -> list[JsonDict]:
-            from collections import Counter
-
-            sites: Counter[tuple[str, str, str | None]] = Counter()
-            for index in indices:
-                atom = top.atom(index)
-                sites[
-                    (atom.residue.name, atom.name, atom.element.symbol if atom.element else None)
-                ] += 1
-            return [
-                dict(residue_name=residue, atom_name=name, element=element, count=count)
-                for (residue, name, element), count in sites.items()
-            ]
+        if standalone:
+            from chem_compute_md.bulk_rdf import site_summary
 
         if rdf_only:
             radial = result["rdf"]
             radial["site_summary"] = {
-                key: site_summary(radial[key]) for key in ("reference", "neighbors")
+                key: site_summary(radial[key], top) for key in ("reference", "neighbors")
             }
         if msd_only:
             block = result["block_msd"]
-            block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"])
+            block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"], top)
             if "molecule_blocks" in block:
                 # Ranges and local template order identify every index without
                 # copying a long flat vector into each replica and curve.

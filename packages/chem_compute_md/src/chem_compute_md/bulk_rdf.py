@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -76,4 +77,78 @@ def summarize(
                 else dict(reason="zero_duration")
             ),
         )
+    return result
+
+
+def site_summary(indices: list[int], top: Any, symbols: list[str] | None = None) -> list[JsonDict]:
+    """Use the selected topology or the ordered symbols checked by a native reader."""
+    sites: Counter[tuple[str | None, str, str | None]] = Counter()
+    for index in indices:
+        if top is None:
+            if symbols is None:
+                raise ValueError("missing ordered atom symbols")
+            sites[(None, symbols[index], symbols[index])] += 1
+        else:
+            atom = top.atom(index)
+            symbol = symbols[index] if symbols else atom.element.symbol if atom.element else None
+            sites[(atom.residue.name, atom.name, symbol)] += 1
+    return [
+        dict(residue_name=residue, atom_name=name, element=element, count=count)
+        for (residue, name, element), count in sites.items()
+    ]
+
+
+def bounded_frames(
+    *,
+    times_ps: Any,
+    xyz_nm: Any,
+    boxes_nm: Any,
+    stride: int,
+    _step_lags_ps: Any,
+    rdf_sites: JsonDict,
+    rdf_edges_nm: list[float],
+    extract: list[int] | None = None,
+) -> JsonDict:
+    """Use the same shell estimator on the existing bounded, declared-grid readers."""
+    from .interface import _bins, _vectors
+    from .joint_blocks import sampled_geometry_digest
+    from .online import observe_rdf
+
+    x = np.asarray(xyz_nm[::stride], dtype=np.float64)
+    cell = np.asarray(boxes_nm[::stride], dtype=np.float64)
+    times = np.asarray(times_ps[::stride], dtype=np.float64)
+    if (
+        not len(times)
+        or not np.isfinite(x).all()
+        or not np.isfinite(cell).all()
+        or np.any(np.linalg.det(cell) <= 0)
+    ):
+        raise ValueError("native RDF requires retained finite periodic frames")
+    sites = groups(rdf_sites, x.shape[1])
+    stats: JsonDict = {}
+    options = dict(rdf_edges_nm=rdf_edges_nm)
+    observe_rdf(stats, options, x, cell, sites, _vectors, _bins)
+    result: JsonDict = dict(
+        detail="rdf",
+        rdf=summarize(stats, options, len(times), sites, None),
+        frames=len(times),
+        time_range_ps=[float(times[0]), float(times[-1])],
+        sampled_geometry_sha256=sampled_geometry_digest("", x, cell),
+        limitations="Frame-weighted full-cell atom RDF. Bounded native reader (5 million atom positions before discard or stride), not streaming. No pair independence or equilibrium qualification.",
+        scientific_qualification_passed=False,
+    )
+    if extract:
+        if any(not 0 <= i < len(times) for i in extract) or len(extract) * x.shape[1] > 50000:
+            raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
+        result["snapshots"] = [
+            dict(
+                frame=i,
+                time_ps=float(times[i]),
+                xyz_nm=x[i].tolist(),
+                cell_nm=cell[i].tolist(),
+                atom_indices=list(range(x.shape[1])),
+                nm_to_angstrom=10,
+            )
+            for i in extract
+        ]
     return result

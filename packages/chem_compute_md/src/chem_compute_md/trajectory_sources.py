@@ -749,6 +749,19 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
         _step_lags_ps=lags,
         **options,
     )
+    if result.get("detail") == "rdf":
+        from .bulk_rdf import site_summary
+
+        radial = result["rdf"]
+        result["source_format"] = "lammps-dump" if engine.startswith("lammps") else "openmm-dcd"
+        if engine.startswith("lammps"):
+            radial["lammps_ids"] = {
+                key: [identity[j] for j in radial[key]] for key in ("reference", "neighbors")
+            }
+        symbols = spec.get("topology_symbols") if engine.startswith("lammps") else None
+        radial["site_summary"] = {
+            key: site_summary(radial[key], top, symbols) for key in ("reference", "neighbors")
+        }
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
@@ -1156,6 +1169,13 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continua
         _step_lags_ps=lags,
         **options,
     )
+    if result.get("detail") == "rdf":
+        from .bulk_rdf import site_summary
+
+        radial = result["rdf"]
+        radial["site_summary"] = {
+            key: site_summary(radial[key], None, symbols) for key in ("reference", "neighbors")
+        }
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride

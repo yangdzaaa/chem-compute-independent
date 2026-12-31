@@ -7,6 +7,7 @@ from fractions import Fraction
 from functools import lru_cache
 from math import ceil, lcm
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -351,7 +352,17 @@ def growing_blocks(
     )
 
 
-def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors, *, per_frame=False, same_group=False):
+def pair_counts(
+    xyz: NDArray[np.float64],
+    cell: NDArray[np.float64],
+    carbon: Sequence[int],
+    nitrogen: Sequence[int],
+    edges: NDArray[np.float64],
+    vectors: Any,
+    *,
+    per_frame: bool = False,
+    same_group: bool = False,
+) -> NDArray[np.int64]:
     """Group frame pairs in bounded tiles, using the same MIC for both readers."""
     bins = len(edges) - 1
     hist = np.zeros((len(xyz), bins) if per_frame else bins, dtype=np.int64)
@@ -398,22 +409,41 @@ def observe(
                 np.asarray(stats.get(name, 0)) + np.histogram(z[:, a], edges, weights=weights)[0]
             ).tolist()
     if "rdf_edges_nm" in options:
-        r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
-        if r[0] != 0:
-            raise ValueError("RDF must start at zero")
-        ref, neighbors, same = rdf_sites or (options["carbon"], options["nitrogen"], False)
-        samples = pair_counts(
-            xyz, cell, ref, neighbors, r, vectors, per_frame=times is not None, same_group=same
-        )
-        hist = samples if times is None else samples.sum(axis=0)
-        inverse_volume = 1 / np.linalg.det(cell)
-        stats["hist"] = (np.asarray(stats.get("hist", 0)) + hist).tolist()
-        stats["inverse_volume"] = stats.get("inverse_volume", 0) + float(np.sum(inverse_volume))
-        if times is not None:
-            integrate_rdf(stats.setdefault("rdf_elapsed", {}), times, samples, inverse_volume)
+        sites = rdf_sites or (options["carbon"], options["nitrogen"], False)
+        observe_rdf(stats, options, xyz, cell, sites, vectors, bins, times)
 
 
-def integrate_rdf(state, times, counts, inverse_volume):
+def observe_rdf(
+    stats: dict[str, Any],
+    options: dict[str, Any],
+    xyz: NDArray[np.float64],
+    cell: NDArray[np.float64],
+    sites: tuple[list[int], list[int], bool],
+    vectors: Any,
+    bins: Any,
+    times: NDArray[np.float64] | None = None,
+) -> None:
+    ref, neighbors, same = sites
+    r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
+    if r[0] != 0:
+        raise ValueError("RDF must start at zero")
+    samples = pair_counts(
+        xyz, cell, ref, neighbors, r, vectors, per_frame=times is not None, same_group=same
+    )
+    hist = samples if times is None else samples.sum(axis=0)
+    inverse_volume = 1 / np.linalg.det(cell)
+    stats["hist"] = (np.asarray(stats.get("hist", 0)) + hist).tolist()
+    stats["inverse_volume"] = stats.get("inverse_volume", 0) + float(np.sum(inverse_volume))
+    if times is not None:
+        integrate_rdf(stats.setdefault("rdf_elapsed", {}), times, samples, inverse_volume)
+
+
+def integrate_rdf(
+    state: dict[str, Any],
+    times: NDArray[np.float64],
+    counts: NDArray[np.int64],
+    inverse_volume: NDArray[np.float64],
+) -> None:
     observations = np.column_stack((counts, inverse_volume))
     integral = np.diff(times) @ observations[:-1]
     if state:

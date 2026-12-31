@@ -242,6 +242,11 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 两组应互不重叠，或完全相同（例如两组都选水氧）。相同组排除自身，其余按有向对计数，N 个原子每帧有 N(N−1) 对；异组为两原子数乘积。不排除成键对。`rdf.g_r` 是各壳实测计数除以全胞均匀参考的期望计数：可用有向对数乘球壳体积再乘逐帧逆体积之和，不用平均体积倒数。最大半径不能超过任意所选帧最小胞高的一半。累计 `coordination` 是每个参考原子的邻居数，内边界含、外边界不含，唯最后一箱含末端。液滴或界面等空间不均匀体系不宜照搬这一均匀参考。显式采样时钟和最大间隔允许非均匀存帧（stride=1）；另看 `rdf.elapsed` 用左端帧代表相邻保存时间区间的统计，区别于逐帧等权。可沿用多副本与重启回执，不把原子对数当独立重复数。
 
+已有原生周期轨迹也可用同一 `detail="rdf"` 和报告。将上例的 `paths` 换成实际文件，去掉 `sampling_tick_ps`、`max_interval_ps`，改用下列一种等间隔时钟。计数、半径（nm）、绝对起始时间 `discard_ps`（ps）和零基索引约定不变。原生读取在裁帧前每个副本最多 500 万个原子位置（帧数乘原子数），只做逐帧等权，不支持分块续读、时间加权或并行读副本。
+
+- OpenMM 单个周期 DCD 或 LAMMPS dump 保留对应拓扑。例如 `"native":{"engine":"openmm","dt":0.002,"step_interval":100,"first_step":100,"check_header":true}`。这里 `dt` 是积分步长，OpenMM、`lammps_metal` 用 ps，`lammps_real` 用 fs。LAMMPS 的索引按原子 ID 升序对应拓扑，核对 `rdf.lammps_ids`，不是文件行号。
+- 单个 XDATCAR、周期 extxyz 或同源连续带标签的 MLMD 分段 extxyz 自带元素序，省略 `topology`，例如 `"aimd":{"frame_interval_fs":250,"step_interval":20,"first_step":0,"first_time_ps":0}`。这里填保存帧间隔（fs），不是积分步长。坐标和胞从 Å 转至 nm。可用 `extract`（裁剪、抽帧后的零基序号）和报告中的 `export_snapshots:true` 导出带来源索引的 extxyz（Å）。MLMD 的时钟和标签核验不代表已验证检查点链。
+
 要保留可复查的结果，在上例加 `project_root`、`"execute":true` 和 `"profile_report":{"destination":"rdf-review","label":"Hydration"}`。输出含 `rdf.csv`、原生计数与暴露量 `profile-0.json`、g(r) 和配位数两张图。后续用下文 `saved_profiles` 及对应 SHA-256，可按 `profile_weighting="elapsed"` 切换至已记录的时间权重。合并半径箱可传 `profile_edges_nm=[0,0.5,0.75]`，保留首末边界，只允许合并完整球壳。先合并有向对计数，再按合并后球壳体积归一，不能平均两个 g(r)。g(r) 标在半径中点，累计配位标在箱上边界。多种子先各自归一，再等权计算均值和副本 SEM；单条轨迹不从配对数推算 SEM。
 
 **纯溶剂和体相示踪扩散。** 有等间隔 XTC/TRR 和对应拓扑，不需构造表面、C/N 或分箱，直接用 `md_analysis_interface` 的 `detail="msd"`。下例每个合成盒只有一个水分子，以零基索引 0 的氧为示踪原子；真实多分子水应按拓扑选取全部目标氧。勿把水中氢的转动、振动位移或所有原子的等权平均称作分子质心扩散。此入口不推断分子质心，不以标签自动识别物种。查看 `block_msd.mobile_atom_indices` 与 `mobile_site_summary` 再解释结果。
