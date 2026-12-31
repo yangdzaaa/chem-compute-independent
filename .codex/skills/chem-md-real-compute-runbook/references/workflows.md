@@ -708,6 +708,8 @@ LAMMPS 项目不需要先转 XVG。生产段应固定盒、等间隔，且每行
 
 核对 `shear_source`：`Pxy/Pxz/Pyz` 取同一行，real 的 atm 转 bar，metal 已为 bar；`Volume` 由 Å³ 转 nm³。检查每个生产阶段与续接边界，拒绝压浴、变体积、缺失分量及不等间距。输出的积分步长与压力保存间隔不同，不能按积分步长积分稀疏存帧。是否为瞬时压力、温度代表性与平稳性仍由用户核查；保留原始三分量结果，不把三个分量当作独立重复。可用同一 `gk_report` 保存逐滞后积分与图。
 
+用 `md_engine_gromacs_run` 的能量分析明确选 `analysis_selection="Pres-XY Pres-XZ Pres-YZ"`（只给这三个具名项，顺序不限）时，使用 `analysis_result.transport_inputs`。将 XVG 回收进项目，调整 `shear_xvg.path`，另给 `project_root`、`method`、`temperature_k`、已确认的固定 `volume_nm3` 及相应取值窗口。分析检查实际表头和三列，不能用标量总压替代。对多个文件，把各 `shear_xvg` 对象原样放入各次运行的 `segments`，保留 XVG 与 EDR 摘要；同一 EDR 的不同时间导出要放在同一条运行，分到不同运行时不合算副本误差。不同 EDR 摘要仍不能证明母轨迹独立。仅回收单个流状态时没有此文件来源核对，仍需按原母轨迹记录。
+
 shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间按原文件物理时间（ps，含端点）选择，不外推。以 shear_source 复核原单位、零基列号、文件哈希及实际窗口。曲线默认返回前 128 个滞后，计算仍用全窗。Green–Kubo 不接受非均匀采样；若按 Einstein–Helfand 检查，改 method 为 einstein_helfand，去掉平台参数并给 fit_start_ps、fit_end_ps；非均匀时用明确的 lags_ps、max_sample_gap_ps 代替 max_lag。下述续段方式也可逐份传入压力文件；每段记录各自的 shear_source，不能把同一母轨迹的分段当独立副本。
 
 **多份剪切文件一次复查。** 已有完整序列时，按母轨迹分组并按时间列出各段；不需手工拼接时间或传输回执，单个 run 也可。每个 run 起段至少 16 个样本，max_lag 在 1–1024，至少比起段帧数少 2。每个接缝须严格连续，或只重复一条完全相同的末行；起点重置、缺口或重叠更多行时回查来源。各段可不同列序或时间单位，总数最多 64。逐段的 segments 给出文件摘要、累计帧数 total、实际追加 appended 和重复行数 boundary_duplicates。按全文件三列剪切量在截窗前计算 shear_history_sha256；不同 run 复用同一记录（即使改名、换列序、换时间单位或取不同窗）不给副本 SEM。每段都要用同一物理张量定义。仅检查观测值连续性，不证明模拟实际从同一检查点推进。
@@ -1043,7 +1045,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### 复核 GROMACS 生产段的能量和温压
 
-使用 `md_engine_gromacs_run`（`operation=analyze`、`analysis_kind=energy`）成功后，先回收 `analysis_result.output_path` 的原始 XVG，再把 `analysis_result.thermo_inputs` 传给 `md_analysis_energy_table`，补上本地项目根 `path`。如果使用数字、组合或非标准菜单选择，须另给单个支持的 `column`；命名选择也须与实际图例、单位一致。移动到项目子目录后只调整条目中的相对路径。工具会核验 XVG 的 `expected_sha256`；`source_edr_sha256` 留存上游 EDR 来源，不代表重新读过 EDR，也不表示远端文件已自动下载。
+使用 `md_engine_gromacs_run`（`operation=analyze`、`analysis_kind=energy`，三列剪切压强交接见 `transport_inputs`）成功后，先回收 `analysis_result.output_path` 的原始 XVG，再把 `analysis_result.thermo_inputs` 传给 `md_analysis_energy_table`，补上本地项目根 `path`。如果使用数字、组合或非标准菜单选择，须另给单个支持的 `column`；命名选择也须与实际图例、单位一致。移动到项目子目录后只调整条目中的相对路径。工具会核验 XVG 的 `expected_sha256`；`source_edr_sha256` 留存上游 EDR 来源，不代表重新读过 EDR，也不表示远端文件已自动下载。
 
 同一条轨迹先后回收的 `gmx energy -xvg xmgrace` 文件，在 `md_analysis_energy_table` 用 `path` 指定项目根、`column` 给准确图例，例如 `"column":"Potential","gromacs_energy":[{"path":"part1.xvg"},{"path":"part2.xvg"}],"production_start_ps":1.0`。可为每段加 `expected_sha256`。纵轴单位取自文件标注，时间轴 fs/ps/ns 统一为 ps。支持单一物理单位的文件：Potential、Kinetic-En.、Total-Energy、Conserved-En.、Enthalpy（kJ/mol），Temperature（K），Pressure（bar），Volume（nm³），Density（kg/m³）。混合单位建议按量分别导出；不猜测无图例的 `-xvg none` 表。
 

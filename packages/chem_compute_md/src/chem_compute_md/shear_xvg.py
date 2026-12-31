@@ -16,6 +16,7 @@ import numpy as np
 from .local_output import parse_md_artifacts, project_xvg
 
 Record = dict[str, Any]
+SHEAR_COMPONENTS = ("Pres-XY", "Pres-XZ", "Pres-YZ")
 
 
 def shear_series(rows: list[list[float]], labels: dict[str, str]) -> Record:
@@ -29,7 +30,7 @@ def shear_series(rows: list[list[float]], labels: dict[str, str]) -> Record:
         r"(?:(?i:pressure|stress)\s*)?(?:\(bar\)|\[bar\]|bar)", labels.get("yaxis", "")
     ):
         raise ValueError("shear_xvg requires an unambiguous pressure axis in bar")
-    components = ("Pres-XY", "Pres-XZ", "Pres-YZ")
+    components = SHEAR_COMPONENTS
     indices = []
     for component in components:
         candidates = [
@@ -74,6 +75,8 @@ def load_shear(path: Path, source: Record, method: str, options: Record) -> tupl
         raise ValueError(
             "shear_xvg requires fixed-volume viscosity without other signals or conflicting units"
         )
+    if "source_edr_sha256" in source and not source.get("expected_sha256"):
+        raise ValueError("EDR provenance requires the matching shear XVG expected_sha256")
     bundle = project_xvg(path, "shear", source.get("expected_sha256"))
     parsed = parse_md_artifacts(bundle, include_xvg_rows=True).data["files"][0]
     series = shear_series(parsed["xvg_rows"], parsed["xvg_labels"])
@@ -109,6 +112,8 @@ def load_shear(path: Path, source: Record, method: str, options: Record) -> tupl
         **series,
         limitations="Uses the named upper shear terms as recorded. No tensor symmetrization. Check instantaneous versus averaged output, temporal resolution, fixed volume and equilibrium separately.",
     )
+    if "source_edr_sha256" in source:
+        evidence["source_edr_sha256"] = source["source_edr_sha256"]
     result = dict(options, time_ps=time[start:stop])
     result.setdefault("curve_page", dict(limit=128))
     result[channel] = values[start:stop]
@@ -146,16 +151,19 @@ def review_shear_runs(
         raise ValueError("expected 1 to 16 pressure runs and at most 64 files")
     states = []
     sources = []
-    owners: dict[str, int] = {}
-    shared_sources = set()
+    owners: dict[tuple[str, str], int] = {}
+    shared_sources: dict[str, set[str]] = {}
     for i, run in enumerate(runs):
         state: Record = {}
         segments = []
         for j, part in enumerate(run["segments"]):
             request, source = load_shear(resolve(part["path"]), part, method, options)
-            digest = source["shear_history_sha256"]
-            if owners.setdefault(digest, i) != i:
-                shared_sources.add(digest)
+            # Two disjoint exports from one EDR can have entirely different
+            # signals. Multiple cuts within a single declared run are fine.
+            for key in ("shear_history_sha256", "source_edr_sha256"):
+                digest = source.get(key)
+                if digest and owners.setdefault((key, digest), i) != i:
+                    shared_sources.setdefault("shared_" + key, set()).add(digest)
             request.update(
                 replica_id=run.get("replica_id"),
                 trajectory_ref=run.get("trajectory_ref"),
@@ -191,6 +199,6 @@ def review_shear_runs(
         ensemble.pop("replica_summary", None)
         ensemble.update(
             replica_summary_status="reused_shear_source",
-            shared_shear_history_sha256=sorted(shared_sources),
+            **{key: sorted(digests) for key, digests in shared_sources.items()},
         )
     return ensemble

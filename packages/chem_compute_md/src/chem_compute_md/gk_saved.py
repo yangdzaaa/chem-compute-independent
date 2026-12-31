@@ -77,11 +77,17 @@ def _validate_curve(curve: Record, kind: str) -> tuple[NDArray[np.float64], NDAr
 def _identities(source: Record) -> set[str]:
     keys = {
         source.get(key)
-        for key in ("source_sha256", "shear_history_sha256", "current_history_sha256")
+        for key in (
+            "source_sha256",
+            "shear_history_sha256",
+            "current_history_sha256",
+            "source_edr_sha256",
+        )
     }
     for segment in source.get("segments", []):
         keys.add(segment["source_sha256"])
         keys.add(segment.get("shear_history_sha256"))
+        keys.add(segment.get("source_edr_sha256"))
     keys.update(s["log_sha256"] for s in source.get("lammps_runs", []))
     keys.discard(None)
     if not keys:

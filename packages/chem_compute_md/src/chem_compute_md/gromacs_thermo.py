@@ -13,6 +13,7 @@ from chem_compute_core.runtime_support import JsonDict
 
 from .local_output import parse_md_artifacts, project_xvg
 from .sampling_diagnostics import MAX_ROWS, sampling_diagnostics
+from .shear_xvg import SHEAR_COMPONENTS
 from .time_statistics import check_cadence, decimal_time_ps
 
 _UNITS = {
@@ -28,11 +29,11 @@ _UNITS = {
 
 def energy_inputs(name: str, digest: str, edr_digest: str, selection: str) -> JsonDict:
     """Only suggest a column for an unambiguous, supported named selection."""
-    args: JsonDict = {
-        "gromacs_energy": [
-            {"path": name, "expected_sha256": digest, "source_edr_sha256": edr_digest}
-        ],
-    }
+    file = {"path": name, "expected_sha256": digest, "source_edr_sha256": edr_digest}
+    terms = selection.split()
+    if len(terms) == len(SHEAR_COMPONENTS) and set(terms) == set(SHEAR_COMPONENTS):
+        return dict(property="viscosity", shear_xvg=file)
+    args: JsonDict = {"gromacs_energy": [file]}
     if selection in _UNITS:
         args["column"] = selection
     return args

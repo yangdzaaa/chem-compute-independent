@@ -63,6 +63,7 @@ def tools() -> list[ToolSpec]:
     pressure_file = object_schema({
         "path":{"type":"string","minLength":1},
         "expected_sha256":digest,
+        "source_edr_sha256":digest | {"description":"Upstream GROMACS EDR digest from analysis_result.transport_inputs; requires the corresponding XVG expected_sha256. Shared EDR exports are not independent runs."},
         "window_ps":{**edges,"maxItems":2},
     },required=["path"])
     site_tracking = object_schema({

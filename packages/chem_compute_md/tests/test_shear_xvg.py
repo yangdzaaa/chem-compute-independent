@@ -209,3 +209,107 @@ def test_shear_file_to_transport_stdio(tmp_path):
                 await call(alternate_args, True)
 
     asyncio.run(run())
+
+
+def test_bound_edr_windows_cannot_supply_independent_pressure_replicas(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from chem_compute_md import gromacs_runtime
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
+    from mcp_router_call import chem_compute_call_tool
+
+    pressure = np.random.default_rng(23).normal(size=(192, 3))
+    origin = "a" * 64
+
+    def export(i, edr):
+        path = tmp_path / f"part-{i}.xvg"
+        times = np.arange(64) * 0.25 + 16 * i
+        y = pressure[64 * i : 64 * (i + 1)]
+        np.savetxt(
+            path,
+            np.column_stack([times, y[:, [1, 0, 2]]]),
+            header='@ xaxis label "Time (ps)"\n@ yaxis label "(bar)"\n@ s0 legend "Pres-XZ"\n@ s1 legend "Pres-XY"\n@ s2 legend "Pres-YZ"',
+            comments="",
+        )
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def transport(**request):
+            assert request["tool_id"] == "md-gromacs-analyze"
+            assert "Pres-XZ Pres-XY Pres-YZ" in request["remote_command"]
+            lines = [f"CHEM_MD_INPUT {phase} source {edr} 64" for phase in ("before", "after")]
+            return dict(
+                status="completed", stdout="\n".join([*lines, f"{sha}  {path.name}"]), exit_code=0
+            )
+
+        monkeypatch.setattr(gromacs_runtime, "run_remote_process", transport)
+        args = dict(
+            remote_root=str(tmp_path),
+            remote_workdir=str(tmp_path / "inputs"),
+            operation="analyze",
+            analysis_source_path=f"{edr[0]}.edr",
+            analysis_kind="energy",
+            analysis_output_name=path.name,
+            analysis_selection="Pres-XZ Pres-XY Pres-YZ",
+            analysis_start_ps=float(times[0]),
+            analysis_end_ps=float(times[-1]),
+            execute=True,
+        )
+        response = chem_compute_call_tool(
+            dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args)
+        )
+        assert response["status"] == "ok", str(response)[:400]
+        result = response["result"]["analysis_result"]
+        assert "thermo_inputs" not in result
+        return result["transport_inputs"]["shear_xvg"]
+
+    a, b, c = export(0, origin), export(1, origin), export(2, "b" * 64)
+
+    def compare(*groups, **options):
+        args = dict(
+            project_root=str(tmp_path),
+            property="viscosity",
+            method="green_kubo",
+            temperature_k=300,
+            volume_nm3=8,
+            max_lag=6,
+            plateau_window_ps=[0.5, 1.0],
+            shear_xvg=dict(
+                runs=[
+                    dict(replica_id=str(i), trajectory_ref=f"parent-{i}", segments=g)
+                    for i, g in enumerate(groups)
+                ]
+            ),
+            **options,
+        )
+        response = chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=args))
+        assert response["status"] == "ok", str(response)[:450]
+        return response["result"]
+
+    same = compare([a], [b], execute=True, gk_report=dict(destination="review"))
+    assert same["shared_source_edr_sha256"] == [origin]
+    assert "replica_summary" not in same
+    _check_pressure(same["replicas"][0]["result"], pressure[:64])
+    _check_pressure(same["replicas"][1]["result"], pressure[64:128])
+    joined = compare([a, b], [c])
+    _check_pressure(joined["replicas"][0]["result"], pressure[:128])
+    assert joined["replica_summary_status"] == "descriptive_independent_replicas"
+    for path in tmp_path.glob("*.xvg"):
+        path.unlink()
+    reply = chem_compute_call_tool(
+        dict(
+            server="md-analysis",
+            tool=TOOL,
+            arguments=dict(
+                project_root=str(tmp_path),
+                property="viscosity",
+                method="green_kubo",
+                plateau_window_ps=[0.5, 1.25],
+                gk_saved=same["report"]["gk_saved"] | dict(independent_replicas=True),
+            ),
+        )
+    )
+    assert reply["result"]["replica_summary_status"] == "reused_signal"
+    assert "replica_summary" not in reply["result"]
