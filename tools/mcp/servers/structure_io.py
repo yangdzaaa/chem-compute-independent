@@ -153,9 +153,14 @@ def espresso_source(source):
     from structure_review_espresso_input import checked_espresso_structure
     with open_with_compression(source, "rb") as stream:
         raw = stream.read()
-    image, labels = checked_espresso_structure(raw)
+    image, labels, boundary = checked_espresso_structure(raw)
     if not append_paths:
         report.update(source_sha256=sha256(raw).hexdigest(), espresso_site_labels=labels)
+        if boundary and output_type == "vasp":
+            report["espresso_electronic_boundary"] = {
+                "source": "&SYSTEM", "declared": boundary,
+                "transferred_to_poscar": False, "physical_periodicity_inferred": False,
+            }
     return image
 def snapshots(source):
     fmt = checked_format(source)

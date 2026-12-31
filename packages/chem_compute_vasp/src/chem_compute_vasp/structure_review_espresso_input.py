@@ -10,7 +10,7 @@ from typing import Any
 from chem_compute_core.project_constraints import constraints_from_ase
 
 
-def checked_espresso_structure(raw: bytes) -> tuple[Any, list[str]]:
+def checked_espresso_structure(raw: bytes) -> tuple[Any, list[str], dict[str, str]]:
     from ase.io.espresso import read_espresso_in, read_fortran_namelist
 
     namelist: Callable[[StringIO], tuple[dict[str, Any], list[str]]] = read_fortran_namelist
@@ -54,4 +54,8 @@ def checked_espresso_structure(raw: bytes) -> tuple[Any, list[str]]:
         or {row["site_id"]: row["mask"] for row in actual} != expected
     ):
         raise ValueError("espresso_if_pos_readback_mismatch")
-    return atoms, labels
+    # Retain only explicitly supplied electronic boundary conditions. They
+    # are not declarations of geometric periodicity or POSCAR flags.
+    system = sections["system"]
+    boundary = {key: str(system[key]) for key in ("assume_isolated", "esm_bc") if key in system}
+    return atoms, labels, boundary

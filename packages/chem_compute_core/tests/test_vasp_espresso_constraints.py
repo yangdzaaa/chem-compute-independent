@@ -67,6 +67,7 @@ def test_qe_positions_constraints_and_atomic_order_through_stdio(tmp_path):
             return target, reply["result"]
 
         target, receipt = convert(4, TEMPLATE)
+        assert "espresso_electronic_boundary" not in receipt
         assert receipt["status"] == "completed", receipt
         assert receipt["constraint_round_trip"] == receipt["geometry_round_trip"] == "verified"
         assert receipt["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
@@ -79,6 +80,34 @@ def test_qe_positions_constraints_and_atomic_order_through_stdio(tmp_path):
         # QE's mobile Cartesian x is the third direct vector, not the first.
         rows = target.read_text().splitlines()[-3:]
         assert ["".join(r.split()[-3:]) for r in rows] == ["FFF", "FFT", "TTT"]
+
+        def vasp(i, tool, **kwargs):
+            reply = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                dict(server="vasp", tool=tool, arguments=kwargs),
+                i,
+            )
+            return reply["result"]
+
+        settings = dict(
+            workdir=str(tmp_path),
+            structure_path=target.name,
+            periodic_boundary_flags=[True, False, True],
+            expected_structure_sha256=receipt["output_sha256"],
+        )
+        phonon = vasp(9, "vasp_recommend_task_settings", task_family="phonon", **settings)
+        assert "cartesian_hessian_differs_from_relaxation_subspace" in phonon["warnings"]
+        assert phonon["application_plan"]["preview_parameters"] is None
+        relax = vasp(10, "vasp_recommend_task_settings", task_family="relax", **settings)
+        plan = relax["application_plan"]["preview_parameters"]
+        compiled = vasp(11, "vasp_input_bundle_compile", workdir=str(tmp_path / "child"), **plan)
+        assert compiled["status"] == "preview"
+        assert compiled["structure_identity"]["planned_sha256"] == receipt["output_sha256"]
+        assert compiled["kpoints_plan"]["mesh"][1] == 1
+        target.write_bytes(target.read_bytes() + b"\n")
+        stale = vasp(12, "vasp_recommend_task_settings", task_family="relax", **settings)
+        assert stale["blockers"] == ["structure_identity_changed"]
 
         skew = TEMPLATE.replace("4 0 0\nATOMIC", "4 1 0\nATOMIC")
         for i, (body, reason) in enumerate(
@@ -99,10 +128,16 @@ def test_qe_positions_constraints_and_atomic_order_through_stdio(tmp_path):
 
         target, receipt = convert(
             8,
-            skew.replace("1 0 0\nH 0", "1 1 0\nH 0").replace(
-                "CELL_PARAMETERS angstrom", "CELL_PARAMETERS bohr"
-            ),
+            skew.replace("1 0 0\nH 0", "1 1 0\nH 0")
+            .replace("CELL_PARAMETERS angstrom", "CELL_PARAMETERS bohr")
+            .replace("ibrav = 0", "ibrav = 0\nassume_isolated='mt'"),
         )
+        assert receipt["espresso_electronic_boundary"] == {
+            "source": "&SYSTEM",
+            "declared": {"assume_isolated": "mt"},
+            "transferred_to_poscar": False,
+            "physical_periodicity_inferred": False,
+        }
         assert receipt["constraint_round_trip"] == "verified"
         rows = target.read_text().splitlines()[-3:]
         assert ["".join(r.split()[-3:]) for r in rows] == ["FFF", "TFT", "TTT"]
