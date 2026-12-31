@@ -27,6 +27,13 @@ class StaticEnergy(BaseModel):
     source_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class RelaxationPair(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    adsorbed: StaticEnergy
+    clean: StaticEnergy
+    clean_indices_in_slab_order_1based: list[Annotated[int, Field(ge=1)]] = Field(min_length=1)
+
+
 class AdsorptionPair(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     adsorbed: StaticEnergy
@@ -35,11 +42,12 @@ class AdsorptionPair(BaseModel):
     facet: ExactIdentifier
     site_label: ExactIdentifier
     coverage_ml: float = Field(gt=0)
+    relaxations: RelaxationPair | None = None
 
 
 class AdsorptionTable(CsvReference):
     operation: Literal["adsorption_table_v1"]
-    reference_mode: Literal["frozen_slab"]
+    reference_mode: Literal["frozen_slab", "paired_relaxations"]
     cell_comparison: Literal["fixed_cell", "per_material"] = "fixed_cell"
     in_plane_axes_1based: list[Annotated[int, Field(ge=1, le=3)]] | None = Field(default=None, min_length=2, max_length=2)
     unstrained_clean: dict[ExactIdentifier, StaticEnergy] | None = None
@@ -51,6 +59,10 @@ class AdsorptionTable(CsvReference):
     folds: int = Field(default=2, ge=2, le=10)
 
 
+class _RunIssue(ValueError):
+    """Safe diagnostics from the adapter, not raw path or parser messages."""
+
+
 def _same_step(a: Any, b: Any) -> None:
     """Strict row identity within one task; not a test for slab deformation."""
     import numpy as np
@@ -59,10 +71,40 @@ def _same_step(a: Any, b: Any) -> None:
     if (a is None or b is None or a.species != b.species
             or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-5, rtol=0)
             or not np.all(image_distances(a.cart_coords - b.cart_coords, a.lattice.matrix) <= 2e-5)):
-        raise ValueError("energy_step_geometry_mismatch")
+        raise _RunIssue("energy_step_geometry_mismatch")
 
 
-def _static(path: Path) -> JsonDict:
+def _relaxation(run: Any) -> JsonDict:
+    import numpy as np
+    from chem_compute_vasp.force_metrics import max_mobile_force
+
+    initial = run.initial_structure
+    cell = initial.lattice.matrix
+    mask = np.asarray(initial.site_properties.get("selective_dynamics", [[True]*3]*len(initial)))
+    limit = -float(run.parameters.get("EDIFFG", 0))
+    if (run.parameters.get("IBRION") not in (1, 2) or run.parameters.get("ISIF") not in (0, 1, 2)
+            or not math.isfinite(limit) or limit <= 0 or len(run.ionic_steps) >= run.parameters["NSW"]
+            or not run.converged_ionic or not run.converged_electronic):
+        raise _RunIssue("fixed_cell_force_relaxation_required")
+    if mask.shape != (len(initial), 3) or mask.dtype.kind != "b" or not np.any(mask):
+        raise _RunIssue("invalid_relaxation_constraints")
+    for step in run.ionic_steps:
+        structure = step["structure"]
+        if not np.allclose(structure.lattice.matrix, cell, atol=1e-5, rtol=0):
+            raise _RunIssue("relaxation_cell_changed")
+        shift = structure.frac_coords - initial.frac_coords
+        if not np.all(np.abs((shift - np.rint(shift))[~mask]) <= 1.e-6):
+            raise _RunIssue("constrained_coordinate_changed")
+    forces = np.asarray(run.ionic_steps[-1].get("forces"), dtype=float)
+    if forces.shape != mask.shape or not np.isfinite(forces).all():
+        raise _RunIssue("relaxation_forces_missing")
+    peak = max_mobile_force(forces, mask, cell)
+    if not math.isfinite(peak) or peak > limit:
+        raise _RunIssue("relaxation_force_exceeds_ediffg")
+    return dict(start=initial.frac_coords, mask=mask, peak=peak, limit=limit)
+
+
+def _read_evidence(path: Path, *, relaxation: bool) -> JsonDict:
     from chem_compute_vasp.electronic_adsorption import energy_fields
     from chem_compute_vasp.electronic_bands import read_band_run
     from chem_compute_vasp.electronic_compatibility import method_evidence
@@ -71,24 +113,67 @@ def _static(path: Path) -> JsonDict:
     energy: Callable[..., JsonDict] = energy_fields
     method: Callable[..., JsonDict] = method_evidence
     run = read(path, parse_eigen=False, fermi_only=True)
-    if run.parameters.get("NSW") != 0 or len(run.ionic_steps) != 1:
-        raise ValueError("single_static_step_required")
+    if not relaxation and (run.parameters.get("NSW") != 0 or len(run.ionic_steps) != 1):
+        raise _RunIssue("single_static_step_required")
     if any(float(tags.get("PSTRESS", 0)) != 0 for tags in (run.parameters, run.incar)):
-        raise ValueError("external_pressure_not_supported")
-    if run.incar.get("ML_LMLFF") or not run.ionic_steps[0].get("electronic_steps"):
-        raise ValueError("electronic_step_required")
+        raise _RunIssue("external_pressure_not_supported")
+    if any(tags.get("ML_LMLFF") for tags in (run.incar, run.parameters)) or not all(
+        step.get("electronic_steps") for step in run.ionic_steps
+    ):
+        raise _RunIssue("electronic_step_required")
     _same_step(run.initial_structure, run.ionic_steps[0].get("structure"))
-    _same_step(run.final_structure, run.ionic_steps[0].get("structure"))
+    _same_step(run.final_structure, run.ionic_steps[-1].get("structure"))
     # No spectral features here. Mark DOS as absent explicitly; retain all
     # non-spectral method and convergence checks from electronic_adsorption.
     run.tdos = None
     evidence = method(run)
     evidence["method_issues"] = [i for i in evidence["method_issues"] if i != "dos_fermi_missing"]
     return dict(
-        **energy(run), **evidence, symbols=run.atomic_symbols, fractional=run.final_structure.frac_coords.tolist(),
+        **energy(run), **evidence, **(_relaxation(run) if relaxation else {}), symbols=run.atomic_symbols, fractional=run.final_structure.frac_coords.tolist(),
         lattice_angstrom=run.final_structure.lattice.matrix.tolist(), electronic_converged=bool(run.converged_electronic),
         ionic_converged=bool(run.converged_ionic),
     )
+
+
+def _check_relaxations(
+    pair: RelaxationPair, ads: JsonDict, clean: JsonDict, excluded: set[int],
+    read: Callable[[StaticEnergy, str], JsonDict], key: str,
+) -> JsonDict:
+    """Require a common mapped starting slab and two independent, verified endpoints."""
+    import numpy as np
+    from chem_compute_vasp.endpoint_identity import image_distances
+
+    result: JsonDict = {}
+    left = read(pair.adsorbed, "adsorbed_relaxation")
+    right = read(pair.clean, "clean_relaxation")
+    for role, ref, trace, label in (
+        ("adsorbed", pair.adsorbed, left, ads), ("clean", pair.clean, right, clean)
+    ):
+        cell = np.asarray(label["lattice_angstrom"])
+        end = np.asarray(trace["fractional"])
+        if (trace["method_issues"] or any(trace[k] != label[k] for k in (
+            "method", "potential_titles", "corrections", "symbols", "electrons",
+        )) or not np.allclose(cell, trace["lattice_angstrom"], atol=1e-5, rtol=0)
+                or not np.all(image_distances((end - label["fractional"]) @ cell, cell) <= 2e-5)):
+            raise ValueError("relaxation_static_mismatch:" + key + ":" + role)
+        result.update({
+            role + "_relaxation_task": ref.task_id,
+            role + "_relaxation_sha256": ref.source_sha256,
+            role + "_max_mobile_force_ev_per_angstrom": trace["peak"],
+            role + "_force_limit_ev_per_angstrom": trace["limit"],
+        })
+    slab = [i for i in range(len(ads["symbols"])) if i not in excluded]
+    mapping = [i - 1 for i in pair.clean_indices_in_slab_order_1based]
+    if (sorted(mapping) != list(range(len(slab)))
+            or [ads["symbols"][i] for i in slab] != [clean["symbols"][i] for i in mapping]
+            or not np.array_equal(left["mask"][slab], right["mask"][mapping])):
+        raise ValueError("relaxation_slab_mapping_mismatch:" + key)
+    cell = np.asarray(clean["lattice_angstrom"])
+    offset = left["start"][slab] - right["start"][mapping]
+    if not np.all(image_distances((offset - offset[0]) @ cell, cell) <= 2e-5):
+        raise ValueError("relaxation_start_slab_mismatch:" + key)
+    result["clean_indices_in_slab_order_1based"] = " ".join(map(str, pair.clean_indices_in_slab_order_1based))
+    return result
 
 
 def _surface_record(clean: JsonDict, axes: list[int], ref: JsonDict | None) -> JsonDict:
@@ -187,12 +272,9 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
             if sum(stamp[1][2] for stamp in stamps) > 512_000_000:
                 raise ValueError("static_xml_collection_too_large")
             try:
-                cache[ref] = _static(pin[0])
-            except ValueError as exc:
-                if str(exc) in ("energy_step_geometry_mismatch", "external_pressure_not_supported",
-                                "single_static_step_required", "electronic_step_required"):
-                    raise ValueError(f"{role}:{ref.task_id}:{exc}") from exc
-                raise ValueError(f"static_xml_unusable:{role}:{ref.task_id}") from exc
+                cache[ref] = _read_evidence(pin[0], relaxation=role.endswith("_relaxation"))
+            except _RunIssue as exc:
+                raise ValueError(f"{role}:{ref.task_id}:{exc}") from exc
             except ImportError:
                 raise
             except Exception as exc:
@@ -229,9 +311,15 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         if (len(indices) != len(spec.species) or max(indices) >= len(ads["symbols"])
                 or [ads["symbols"][i-1] for i in pair.atoms_1based] != spec.species):
             raise ValueError("adsorbate_atom_mismatch:" + key)
-        remaining = {k: [v for i, v in enumerate(ads[k]) if i not in indices] for k in ("symbols", "fractional")}
-        if not matches(dict(remaining, lattice_angstrom=ads["lattice_angstrom"]), clean):
-            raise ValueError("not_a_frozen_slab_pair:" + key)
+        if (pair.relaxations is not None) != (spec.reference_mode == "paired_relaxations"):
+            raise ValueError("relaxation_evidence_mode_mismatch:" + key)
+        provenance: JsonDict = {}
+        if pair.relaxations:
+            provenance = _check_relaxations(pair.relaxations, ads, clean, indices, read, key)
+        else:
+            remaining = {k: [v for i, v in enumerate(ads[k]) if i not in indices] for k in ("symbols", "fractional")}
+            if not matches(dict(remaining, lattice_angstrom=ads["lattice_angstrom"]), clean):
+                raise ValueError("not_a_frozen_slab_pair:" + key)
         condition = dict(
             facet=pair.facet, site_label=pair.site_label, coverage_ml=pair.coverage_ml,
             method=ads["method"], corrections=ads["corrections"], species=spec.species,
@@ -264,7 +352,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         geometry = fingerprint(ads)
         observed.append(dict(
             sample_id=key, structure_fingerprint=geometry, csv_record_number=index, material_id=parent[0], parent_id=parent[1],
-            rotation_group=entry.get("rotation_group"),
+            rotation_group=entry.get("rotation_group"), reference_mode=spec.reference_mode, **provenance,
             facet=pair.facet, site_label=pair.site_label, coverage_ml=pair.coverage_ml,
             species=" ".join(spec.species), atoms_1based=" ".join(map(str, pair.atoms_1based)),
             adsorbed_task=ref.task_id, clean_task=pair.clean.task_id, isolated_task=spec.isolated.task_id,
@@ -274,9 +362,16 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         ))
         train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=geometry))
     unchanged(stamps)
-    for role in ("adsorbed", "clean"):
-        structures = {k: cache[getattr(sample, role)] for k, sample in spec.samples.items()}
-        evidence = [dict(row, source_sha256=row[role + "_sha256"]) for row in observed]
+    structures_by_role = {
+        role: {k: cache[getattr(sample, role)] for k, sample in spec.samples.items()}
+        for role in ("adsorbed", "clean")
+    }
+    if spec.reference_mode == "paired_relaxations":
+        starts = {k: cache[sample.relaxations.clean] for k, sample in spec.samples.items() if sample.relaxations}
+        structures_by_role["initial_slab"] = {k: dict(data, fractional=data["start"].tolist()) for k, data in starts.items()}
+    for role, structures in structures_by_role.items():
+        source = "clean_relaxation" if role == "initial_slab" else role
+        evidence = [dict(row, source_sha256=row[source + "_sha256"]) for row in observed]
         if issues := conflicts(evidence, ["material_id", "parent_id"], structures):
             raise ValueError("cross_group_geometry:" + role + ":" + issues[0].split(":")[0])
     common.update(
@@ -315,7 +410,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         ),
         rows=observed, export=export, descriptor_table=audit, dos_required=False, conditions=common, independent_groups=len(set(groups)),
         regression_request=request, unavailable_reason=reason,
-        convention="Vasprun.final_energy: adsorbed - frozen clean slab - one isolated reference (eV/cell)",
+        convention="Vasprun.final_energy: adsorbed - clean slab - one isolated reference (eV/cell); " + spec.reference_mode,
         scope="Static electronic energy only. No DOS required. Facet, site, coverage and descriptors declared. "
               "Unstrained reference status declared, not proven. Equal ML need not imply equal areal density. "
               "Not a free energy, binding per atom, activity, model validation or selection.",

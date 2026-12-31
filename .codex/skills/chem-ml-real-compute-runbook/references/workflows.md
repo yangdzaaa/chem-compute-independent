@@ -250,7 +250,7 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。
 
-### 普通描述符 CSV 配静态吸附能（固定基底）
+### 普通描述符 CSV 配静态吸附能（固定或成对弛豫基底）
 
 已有 electronic-post 的完整 study 时直接用 `matrix_regression_v1`。只有几何等普通
 描述符和静态 VASP XML 时可改用下例，不需要 DOS。项目 CSV 表头举例：
@@ -283,12 +283,20 @@ request["additional_batches"].append({**source, "labels": new_labels})
 }
 ```
 
-- 路径相对项目根或项目内绝对路径。每份 XML 需提供完整方法信息、NSW=0、单个静态步和收敛证据。
+- 路径相对项目根或项目内绝对路径。每份用于能量的 XML 需提供完整方法信息、NSW=0、单个静态步和收敛证据。
   本例按每胞一份显式孤立参考计量，`species` 顺序对应吸附体系 `atoms_1based`；
   用 Vasprun.final_energy 算 **吸附体系 − 固定空基底 − 孤立参考**（eV/胞），不是自由能、
   逐原子能或活性。不同参考/计量、晶面、位点、覆盖度或方法要分批。
   孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
   不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
+- 若吸附与空基底分别弛豫后又做了静态计算，整批切换 `reference_mode="paired_relaxations"`。
+  每个 samples 项增补 `relaxations` 对象，含 adsorbed、clean 两份原弛豫 XML 的
+  {task_id,path,source_sha256}，及 `clean_indices_in_slab_order_1based`。例如吸附体系
+  Cu/O/H 去掉 H 后对应空基底 O/Cu 的行号为 [2,1]。核对同胞初态基底、约束映射、
+  各自末态与各自静态步的原子顺序、几何、方法和电子数，**不要求两支末态基底重合**。
+  限固定晶胞、IBRION 为 1 或 2、ISIF 为 0–2、EDIFFG 负值、结束于 NSW 上限前、
+  末步可移动方向受力达标且有收敛记录的弛豫。仍取三份静态能量作差，空基底为其自身
+  弛豫后的参考。须人工核实最终位点和结构合理性，不能据此判定全局最低能。
 - 默认 `cell_comparison="fixed_cell"` 要求全部同胞，并不代表各材料应变相同。
   要比较不同晶格常数，用 `cell_comparison="per_material"` 和 `in_plane_axes_1based=[1,2]`
   （按真实表面选择两条晶格矢量）。每对体系和同材料内仍须同胞。直接由 XML 报告材料晶胞、

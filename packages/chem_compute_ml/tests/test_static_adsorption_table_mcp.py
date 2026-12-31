@@ -170,3 +170,82 @@ def test_material_cell_pairs_and_energy_step(
     path.write_text(head + 'name="finalpos"' + final.replace(".5 .5 .5", ".5 .5 .52"))
     pin["source_sha256"] = sha256(path.read_bytes()).hexdigest()
     assert "energy_step_geometry_mismatch" in ml(query)["message"]
+
+
+def test_paired_relaxations_use_common_mapped_parent_not_equal_endpoints(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, ml, _, _ = workflow
+    root = project / "relaxed"
+    root.mkdir()
+    request = _case(root, monkeypatch)
+    request["isolated"]["path"] = "relaxed/H.xml"
+    table = Path(request["csv_path"])
+    table.write_text("\n".join(table.read_text().splitlines()[:2]) + "\n")
+    sample = request["samples"]["003"]
+    request.update(samples={"003": sample}, expected_file_sha256=sha256(table.read_bytes()).hexdigest())
+    sample["atoms_1based"] = [3]
+    fixture = import_module("test_electronic_adsorption")
+
+    def write(key: str, text: str) -> JsonDict:
+        path = root / (key + ".xml")
+        path.write_text(text)
+        return dict(task_id=key, path="relaxed/" + path.name, source_sha256=sha256(path.read_bytes()).hexdigest())
+
+    traces: JsonDict = {"clean_indices_in_slab_order_1based": [2, 1]}
+    for role, symbols, energy, end in (
+        ("adsorbed", ["Cu", "O", "H"], -20, ".42"), ("clean", ["O", "Cu"], -17, ".49"),
+    ):
+        text = fixture.xml(symbols, energy, 1)
+        text = text[:text.index("<dos>")] + text[text.index("</dos>")+6:]
+        positions = {"Cu": "0 0 0", "O": ".5 .5 .5", "H": ".1 .2 .3"}
+        initial = "".join(f"<v>{positions[e]}</v>" for e in symbols)
+        text = text.replace("<v>0 0 0</v>" + "<v>.5 .5 .5</v>" * (len(symbols)-1), initial)
+        final = text.replace(".5 .5 .5", end + " .5 .5")
+        key = sample[role]["task_id"]
+        sample[role] = write(key, final)
+        first, body = text.split("<calculation>")
+        last = final.split("<calculation>")[1]
+        constraints = "".join("<v>F F F</v>" if e == "Cu" else "<v>T T T</v>" for e in symbols)
+        forces = "".join("<v>1 0 0</v>" if e == "Cu" else "<v>.01 0 0</v>" for e in symbols)
+        first = first.replace('name="NSW">0', 'name="NSW">8').replace('name="IBRION">-1', 'name="IBRION">2')
+        first = first.replace("</parameters>", '<i name="EDIFFG">-0.02</i><i name="ISIF" type="int">2</i></parameters>')
+        first = first.replace("</structure>", f'<varray name="selective" type="logical">{constraints}</varray></structure>')
+        step = "<calculation>" + body.split("</calculation>")[0] + "</calculation>"
+        xml = (first + step + "<calculation>" + last).replace("</calculation>", f'<varray name="forces">{forces}</varray></calculation>')
+        traces[role] = write(key + "-relax", xml)
+
+    assert "not_a_frozen_slab_pair" in ml(request)["message"]
+    request["reference_mode"] = "paired_relaxations"
+    assert "relaxation_evidence_mode" in ml(request)["message"]
+    sample["relaxations"] = traces
+    result = ml(request)
+    assert "receipt" in result, str(result)[:500]
+    row = result["receipt"]["rows"][0]
+    assert row["delta_e_ev"] == -1 and row["clean_max_mobile_force_ev_per_angstrom"] == .01
+    assert row["clean_relaxation_sha256"] == traces["clean"]["source_sha256"]
+    traces["clean_indices_in_slab_order_1based"] = [1, 2]
+    assert "slab_mapping_mismatch" in ml(request)["message"]
+    traces["clean_indices_in_slab_order_1based"] = [2, 1]
+    clean = (project / traces["clean"]["path"]).read_text()
+    for before, after, error in (
+        (".5 .5 .5", ".39 .5 .5", "start_slab_mismatch"),
+        (".49 .5 .5", ".46 .5 .5", "relaxation_static_mismatch"),
+        (".01 0 0", ".08 0 0", "force_exceeds_ediffg"),
+        ("F F F", "T T T", "force_exceeds_ediffg"),
+    ):
+        traces["clean"] = write("other", clean.replace(before, after))
+        assert error in ml(request)["message"]
+
+    # Two distinct endpoint pairs from the same initial slab are not independent parents.
+    traces["clean"] = write("Cu-relax", clean)
+    copy = deepcopy(sample)
+    for role, old, new in (("clean", ".49", ".38"), ("adsorbed", ".42", ".36")):
+        for data in (copy, copy["relaxations"]):
+            pin = data[role]
+            text = (project / pin["path"]).read_text()
+            data[role] = write(pin["task_id"] + "-other", text.replace(old + " .5 .5", new + " .5 .5"))
+    request["samples"]["004"] = copy
+    table.write_text(table.read_text() + "004,Cu-H-other,Cu2,base-Cu2,1.2,angstrom\n")
+    request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
+    assert "cross_group_geometry:initial_slab" in ml(request)["message"]
