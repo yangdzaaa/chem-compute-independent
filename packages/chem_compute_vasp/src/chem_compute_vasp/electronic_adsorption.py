@@ -7,7 +7,10 @@ import json
 import math
 from collections import Counter, defaultdict
 from functools import lru_cache
+from pathlib import Path
 from statistics import fmean
+
+from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_vasp.electronic_compatibility import method_evidence
 
@@ -387,7 +390,46 @@ def metal_fit(fit, group, tolerance):
     return result
 
 
-def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
+def endpoint_review(
+    root: Path, endpoint: JsonDict, adsorbate: list[int], final: JsonDict, final_digest: str,
+) -> JsonDict:
+    """Recheck both local files against the initial declaration and XML structure check."""
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+    from chem_compute_vasp.endpoint_identity import classify_endpoint
+
+    def structure(ref: JsonDict, digest: str) -> str:
+        path: Path = (root / ref["path"]).resolve()
+        if (
+            not path.is_relative_to(root) or path.name.upper().startswith("POTCAR")
+            or not path.is_file() or not 0 < path.stat().st_size <= 8_000_000
+        ):
+            raise ValueError("endpoint_structure_invalid")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest.lower():
+            raise ValueError("endpoint_structure_digest_mismatch")
+        text = raw.decode("utf-8")
+        lines = text.splitlines()
+        if len(lines) < 8 or not lines[5].split() or lines[5].split()[0].isdigit():
+            raise ValueError("endpoint_explicit_elements_required")
+        return text
+
+    initial = endpoint["initial"]
+    spec = {k: endpoint[k] for k in (
+        "periodic_boundary_flags", "surface_contact", "bonds", "hydrogen_owners"
+    ) if k in endpoint}
+    spec["adsorbate_indices_1based"] = adsorbate
+    geometry = compare_geometry_text(
+        structure(initial, initial["sha256"]), structure(final, final_digest), spec
+    )
+    return {
+        **classify_endpoint(geometry, spec),
+        "surface_contact": geometry.get("surface_contact"),
+        "bonds": geometry.get("bonds", []),
+        "hydrogen_assignments": geometry.get("hydrogen_assignments", []),
+    }
+
+
+def study(root, config, base, metadata, audit, rows, units, dataset_blockers, *, final_structures=None):
     sources = {s["id"]: s for s in base["sources"]}
     observations = []
     cache = {}
@@ -453,6 +495,19 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             # a task or site contradicted by its supplied receipt.
             if "receipt" in checks and checks["receipt"].get("status") != "matched":
                 raise ValueError("adsorbed_receipt:" + checks["receipt"].get("reason", "unchecked"))
+            if "endpoint" in spec:
+                obs["initial_sha256"] = spec["endpoint"]["initial"]["sha256"].lower()
+                obs["final_sha256"] = checks["structure"]["sha256"]
+                review = endpoint_review(
+                    root, spec["endpoint"], meta["atoms"], (final_structures or {})[key],
+                    obs["final_sha256"],
+                )
+                obs["endpoint_identity"] = review
+                obs["endpoint_classification"] = review["classification"]
+                obs["contact_state"] = (review["surface_contact"] or {}).get("state")
+                if review["retain_original_label"] is not True:
+                    issue = review["changes"] or review["evidence_gaps"] or review["geometry_blockers"]
+                    raise ValueError("adsorbed_endpoint:" + issue[0])
             obs["delta_e_ev"] = difference(ads, clean, gas, meta)
         except Exception as exc:
             obs["reason"] = str(exc)[:200]
@@ -582,6 +637,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
         "delta_e_ev",
         "reason",
     ]
+    if any("endpoint" in o for o in observations):
+        fields.extend(["initial_sha256", "final_sha256", "endpoint_classification", "contact_state"])
     if metal_site:
         fields.append("element")
     features = [name for name in config["study"]["features"] if name in units]

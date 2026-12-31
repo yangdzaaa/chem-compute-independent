@@ -467,6 +467,54 @@ def doscar_schema():
     )
 
 
+def adsorption_endpoint_schema() -> JsonDict:
+    index = {"type": "integer", "minimum": 1}
+    distance = {"type": "number", "exclusiveMinimum": 0}
+    return object_schema(
+        {
+            "initial": object_schema(
+                {
+                    "path": {"type": "string", "minLength": 1},
+                    "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                },
+                ["path", "sha256"],
+            ),
+            "periodic_boundary_flags": {
+                "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "boolean"},
+                "description": "Two periodic directions in lattice order; one lattice direction is nonperiodic.",
+            },
+            "surface_contact": object_schema(
+                {
+                    "max_distance_angstrom": distance,
+                    "equivalent_sites_1based": {
+                        "type": "array",
+                        "items": {"type": "array", "items": index, "minItems": 2, "uniqueItems": True},
+                    },
+                },
+                ["max_distance_angstrom"],
+            ),
+            "bonds": {
+                "type": "array",
+                "items": object_schema(
+                    {
+                        "i_1based": index, "j_1based": index,
+                        "min_ang": {"type": "number", "minimum": 0}, "max_ang": distance,
+                    },
+                    ["i_1based", "j_1based", "min_ang", "max_ang"],
+                ),
+            },
+            "hydrogen_owners": {
+                "type": "array",
+                "items": object_schema(
+                    {"h_1based": index, "owner_1based": index, "max_ang": distance},
+                    ["h_1based", "owner_1based", "max_ang"],
+                ),
+            },
+        },
+        ["initial", "periodic_boundary_flags", "surface_contact"],
+    )
+
+
 def dataset_schema():
     identity = {"type": "string", "minLength": 1}
     energy = object_schema(
@@ -477,6 +525,10 @@ def dataset_schema():
             "configuration_id": identity,
             "rotation_group": identity,
             "coverage_ml": {"type": "number", "exclusiveMinimum": 0},
+            "endpoint": {
+                **adsorption_endpoint_schema(),
+                "description": "Optionally compare the original POSCAR against matched evidence.structure using adsorption.atoms. Exclude changed or unverified endpoints from original-site differences.",
+            },
         },
         ["clean", "isolated", "material_id", "configuration_id", "rotation_group", "coverage_ml"],
     )

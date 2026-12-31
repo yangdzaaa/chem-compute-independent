@@ -1877,7 +1877,12 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     if "study" in config:
         from chem_compute_vasp.electronic_adsorption import study
 
-        analysis = study(root, config, base, metadata, audit, rows, units, blockers)
+        analysis = study(
+            root, config, base, metadata, audit, rows, units, blockers,
+            final_structures={
+                s["id"]: s.get("evidence", {}).get("structure", {}) for s in batch["samples"]
+            },
+        )
         summary["study"] = analysis["summary"]
         extra["adsorption_study"] = analysis
         if analysis["summary"]["blockers"] and status == "ok":
