@@ -502,7 +502,7 @@ def _check_runtime_versions(artifact: dict[str, object]) -> None:
         raise ValueError("dependency_version_mismatch")
 
 
-def predict(raw, *, cache=None, candidate_csv_sha256=None):
+def predict(raw, *, cache=None, candidate_csv_sha256=None, known_csv_structures=None):
     view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
     if view.page_offset and view.page_size is None:
         raise ValueError("prediction_page_offset_requires_page_size")
@@ -516,7 +516,10 @@ def predict(raw, *, cache=None, candidate_csv_sha256=None):
         request = PredictGrouped.model_validate(raw)
         if digest(request.artifact) != request.expected_sha256:
             raise ValueError("artifact_digest_mismatch")
-        return _predict(request, bind_pool=bind_pool, candidate_csv_sha256=candidate_csv_sha256)
+        return _predict(
+            request, bind_pool=bind_pool, candidate_csv_sha256=candidate_csv_sha256,
+            known_csv_structures=known_csv_structures,
+        )
 
     if view.cache_policy == "bypass":
         analysis = compute()
@@ -606,7 +609,7 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         }
 
 
-def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None):
+def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None, known_csv_structures=None):
     import numpy as np
 
     artifact = request.artifact
@@ -872,6 +875,10 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
             known = set(artifact["seen"].get("structure_sha256", []))
             for row, src in zip(result["domain"], provenance, strict=True):
                 row["seen_structure"] = src["structure_sha256"] in known if known else None
+        if known_csv_structures:
+            for row in result["domain"]:
+                if row["sample_id"] in known_csv_structures:
+                    row["seen_structure"] = True
         feature_support(artifact.get("feature_domain", {}), values, result["domain"])
         result["domain_scope"] = (
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."

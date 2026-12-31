@@ -248,6 +248,14 @@ request["additional_batches"].append({**source, "labels": new_labels})
 
 - `candidate_table.export.content` 仅列当前页预测。另一个独立候选表也可使用 `export_format="csv"`，此时去掉 `from_training_table`、明确提供原 `features`，只交无响应列的候选表。不与 `compact` 混用。
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
+- 独立候选 CSV 可附 `poscar_path,poscar_sha256`（项目根相对路径或项目内绝对路径、原文件字节 SHA-256），
+  以及 `reference,settings_hash`（须与训练标签口径一致）。全表检查所附 POSCAR，包括未显示的页；
+  结构文件哈希与按晶格基、周期坐标及元素计算的 `structure_fingerprint` 分开列出。用已匹配的结构回查
+  与训练/校准/测试分区的关联；未匹配不证明独立，也不证明特征或计算条件正确。导出表不带文件路径。
+- 需要复查某几行时，在 candidates 内增添 `"review_sample_ids":["001","000"]`，填写用户选定的原始 ID，
+  不含 id: 前缀。看 `candidate_table.review`（全表按指定顺序，最多 32 行）；如果指定了结构，原路径、
+  受约束原子和晶胞仅用于本项目核对。参考标签中位数及最近样本仅来自训练行，不使用测试或校准标签；
+  沿用域判断的全特征极差缩放距离。并列时报告数量和前 5 行；域不可用时不推断近邻。不是验证或选样。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。
 
 ### 普通描述符 CSV 配静态吸附能（固定或成对弛豫基底）

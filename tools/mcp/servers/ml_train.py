@@ -358,6 +358,8 @@ def tools() -> list[ToolSpec]:
                 "Set candidates.from_training_table=true to reread the original mixed CSV and restore"
                 " its feature order. Optional candidates.export_format=csv exports this page with source"
                 " records, target units and descriptor support under candidate_table.export. "
+                "Independent candidate CSVs may pair poscar_path with poscar_sha256 and reference with settings_hash. "
+                "candidates.review_sample_ids returns project-only lookup and training neighbors; never exports local paths. "
                 "Report parent and training/holdout links separately from domain; predictions only."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
                 " For exported grouped random forests, predict_grouped_v1 local_sample_ids returns"
@@ -878,7 +880,11 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     if grouped and isinstance(raw.get("artifact"), dict) and "receipt_path" in raw["artifact"]:
                         raw, restored = reopen_regression(project, raw)
                         if "candidate_table" in restored:
-                            predictor = partial(predict, candidate_csv_sha256=restored["candidate_table"]["file_sha256"])
+                            table = restored["candidate_table"]
+                            predictor = partial(
+                                predict, candidate_csv_sha256=table["file_sha256"],
+                                known_csv_structures={r["sample_id"] for r in table["records"] if r.get("structure_partitions")},
+                            )
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
                     acquisition = raw.get("acquisition") if grouped else None

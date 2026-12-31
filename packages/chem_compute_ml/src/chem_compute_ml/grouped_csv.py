@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+from collections.abc import Callable
 from typing import Literal
 
 from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
@@ -40,6 +41,7 @@ class CandidateCsv(CsvReference):
     target: Column
     from_training_table: bool = False
     export_format: Literal["csv"] | None = None
+    review_sample_ids: list[ExactIdentifier] = Field(default_factory=list, max_length=32)
 
 
 class _Origin(BaseModel):
@@ -54,6 +56,13 @@ class _Origin(BaseModel):
     @property
     def split(self) -> None:
         return None
+
+
+class _PoolOrigin(_Origin):
+    poscar_path: str | None = None
+    poscar_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
+    reference: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    settings_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class _MixedOrigin(_Origin):
@@ -88,10 +97,14 @@ def _parse(
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
     metadata = set(_Origin.model_fields) if pool else _METADATA
+    if isinstance(table, CandidateCsv):
+        metadata = set(_PoolOrigin.model_fields)
     columns = [*features, *targets]
     names = [column.name for column in columns]
     units = {f"{column.name}_unit": column.unit for column in columns}
     reserved = _METADATA | QUALIFICATION_FIELDS | set(units)
+    if isinstance(table, CandidateCsv):
+        reserved |= metadata
     if len(set(map(str.casefold, names))) != len(names) or set(map(str.casefold, names)) & {
         key.casefold() for key in reserved
     }:
@@ -201,6 +214,7 @@ def check_training_table(
 
 def expand_pool(
     request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: bytes, receipt: JsonDict,
+    resolve_poscar: Callable[[str, str], JsonDict] | None = None,
 ) -> tuple[JsonDict, JsonDict]:
     """Audit the complete pool before paging. Do not treat it as an electronic matrix."""
     if request.get("acquisition") is not None or request.get("screen") is not None:
@@ -211,6 +225,7 @@ def expand_pool(
         request = dict(request, features=receipt["request"]["features"])
     if table.target != batch.target or TypeAdapter(list[Column]).validate_python(request["features"]) != batch.features:
         raise ValueError("candidate_csv_feature_or_target_mismatch")
+    structures: dict[str, JsonDict] = {}
     if table.from_training_table:
         checked = check_training_table(receipt, table, content)
         if not checked.get("candidate_records"):
@@ -223,8 +238,29 @@ def expand_pool(
         )
     else:
         samples, audit = _parse(batch.features, table, content, [])
-        origins = [_Origin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
-        records = _family_records(batch, origins)
+        origins = [_PoolOrigin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
+        links: dict[str, str] = {}
+        for origin in origins:
+            if (origin.reference or origin.settings_hash) and (
+                not (origin.reference and origin.settings_hash)
+                or dict(reference=origin.reference, settings_hash=origin.settings_hash) != receipt["artifact"].get("label_context")
+            ):
+                raise ValueError("candidate_csv_context_mismatch:" + origin.sample_id)
+            if origin.poscar_path or origin.poscar_sha256:
+                if not (origin.poscar_path and origin.poscar_sha256 and resolve_poscar):
+                    raise ValueError("candidate_csv_poscar_pair_required:" + origin.sample_id)
+                structure = resolve_poscar(origin.poscar_path, origin.poscar_sha256)
+                structures[origin.sample_id] = structure
+                links[origin.poscar_sha256] = structure["structure_fingerprint"]
+        records = _family_records(batch, list(origins), geometry=links)
+    if structures:
+        audit["checked_poscars"] = len(structures)
+    if table.review_sample_ids:
+        audit["review"] = _review(table.review_sample_ids, batch, receipt["artifact"], samples, records, structures)
+        audit["review_scope"] = (
+            "Requested IDs across the full CSV. Distance uses the fitted feature support metric. "
+            "Training label references only, not a validation or a selection. POSCAR identity does not verify descriptors."
+        )
     if table.export_format:
         audit["export_format"] = table.export_format
     audit.update(
@@ -234,7 +270,46 @@ def expand_pool(
     return dict(request, candidates=[dict(sample_id=s["sample_id"], values=s["values"]) for s in samples]), audit
 
 
-def _family_records(batch: GroupedRegression, origins: list[_Origin], *, mixed: bool = False) -> list[JsonDict]:
+def _review(
+    ids: list[str], batch: GroupedRegression, artifact: JsonDict,
+    samples: list[JsonDict], records: list[JsonDict], structures: dict[str, JsonDict],
+) -> list[JsonDict]:
+    import numpy as np
+
+    index = {row["sample_id"]: i for i, row in enumerate(samples)}
+    if len(set(ids)) != len(ids) or not set(ids) <= index.keys():
+        raise ValueError("candidate_csv_invalid_review_sample_ids")
+    train = [r for r in batch.rows if r.split in (None, "train")]
+    domain = artifact.get("feature_domain", {})
+    median = float(np.median([r.label for r in train]))
+    if domain.get("status") == "available":
+        matrix = (np.asarray([r.values for r in train]) - domain["center"]) / domain["scale"]
+        if not np.array_equal(np.unique(matrix, axis=0), domain["reference"]):
+            raise ValueError("candidate_review_training_reference_mismatch")
+    result = []
+    for key in ids:
+        i = index[key]
+        values = samples[i]["values"]
+        item: JsonDict = dict(
+            sample_id=key, csv_record_number=records[i].get("csv_record_number", i + 2),
+            values=values, structure=structures.get(key), training_median=median,
+            nearest_distance=None, nearest_training=[], distance_status=domain.get("status", "unavailable"),
+        )
+        if domain.get("status") == "available":
+            scaled = (np.asarray(values) - domain["center"]) / domain["scale"]
+            distances = np.linalg.norm(matrix - scaled, axis=1)
+            nearest = np.flatnonzero(distances == distances.min())
+            item.update(
+                nearest_distance=float(distances.min()), tied_count=len(nearest),
+                nearest_training=[train[int(j)].model_dump(exclude_none=True) for j in nearest[:5]],
+            )
+        result.append(item)
+    return result
+
+
+def _family_records(
+    batch: GroupedRegression, origins: list[_Origin], *, mixed: bool = False, geometry: dict[str, str] | None = None,
+) -> list[JsonDict]:
     for key in ("sample_id", "task_id", "source_sha256"):
         identity = str.lower if key == "source_sha256" else str
         seen = {identity(value) for row in batch.rows if (value := getattr(row, key))}
@@ -248,7 +323,20 @@ def _family_records(batch: GroupedRegression, origins: list[_Origin], *, mixed: 
     # Do not let a bridge through another candidate hide contact with the test
     # partition. This is a diagnostic projection, not a change to the saved split.
     labelled = [row.model_copy(update={"split": None}) for row in batch.rows]
-    groups = components([*labelled, *origins])
+    # Electronic matrices retain the original POSCAR digest; static XML labels
+    # retain the geometry key. Join them only through an actual checked file.
+    geometry = geometry or {}
+    links = {
+        origin.sample_id: geometry[origin.poscar_sha256]
+        for origin in origins if isinstance(origin, _PoolOrigin) and origin.poscar_sha256
+    }
+    partitions: dict[str, set[str]] = {}
+    for row in batch.rows:
+        if row.structure_sha256:
+            structure = geometry.get(row.structure_sha256, row.structure_sha256)
+            links[row.sample_id] = structure
+            partitions.setdefault(structure, set()).add(row.split or "train")
+    groups = components([*labelled, *origins], structure_links=links)
     if mixed:
         # Removing an unlabelled bridge must not create apparently independent folds.
         previous: dict[int, int] = {}
@@ -271,13 +359,15 @@ def _family_records(batch: GroupedRegression, origins: list[_Origin], *, mixed: 
         hits = families.get(group, set())
         parent = origin.parent_id
         records.append(dict(
-            **origin.model_dump(), linked_partitions=sorted(hits),
+            **origin.model_dump(exclude={"poscar_path"}), linked_partitions=sorted(hits),
             parent_scope="unknown" if parent is None else
             "training_parent" if "train" in parents.get(parent, set()) else
             "held_out_parent" if parent in parents else "unseen_parent",
             training_family_overlap=True if "train" in hits else
             False if known_rotations and parent and origin.material_id and origin.rotation_group else None,
         ))
+        if fingerprint := links.get(origin.sample_id):
+            records[-1].update(structure_fingerprint=fingerprint, structure_partitions=sorted(partitions.get(fingerprint, set())))
     return records
 
 
@@ -286,10 +376,12 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
     data = io.StringIO(newline="")
     writer = csv.writer(data)
     keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
+    structural = ("poscar_sha256", "structure_fingerprint") if audit.get("checked_poscars") else ()
     writer.writerow([
         "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
+        *structural,
     ])
     for index, (row, prediction, domain) in enumerate(zip(
         audit["records"], receipt["predictions"], receipt["domain"], strict=True,
@@ -305,6 +397,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
             row["parent_scope"], "unknown" if overlap is None else str(overlap).lower(),
             json.dumps(row["linked_partitions"]), domain["status"], json.dumps(domain["outside_features"]),
             domain["nearest_distance"], "sha256:" + audit["file_sha256"], "sha256:" + receipt["artifact_sha256"],
+            *("sha256:" + row[k] if row.get(k) else "" for k in structural),
         ])
         if data.tell() > MAX_TABLE_BYTES:
             raise ValueError("candidate_export_too_large_use_smaller_page")

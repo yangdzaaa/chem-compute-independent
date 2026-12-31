@@ -369,3 +369,86 @@ def test_saved_feedback_round_error_change_on_fixed_test_without_refitting(reope
     bad = deepcopy(prior)
     bad["artifact"]["training_median"] += 10
     assert "requires_bound" in ml(dict(options, compare_to=save("other-model", bad)))["message"]
+
+
+def test_review_candidate_sources_and_training_neighbors_only(tmp_path: Path) -> None:
+    import csv
+    import io
+
+    root = tmp_path
+    data = _training()
+    paths = []
+    for i in (1, 2, 3):
+        path = root / f"local-path-{i}.vasp"
+        path.write_text(
+            f"example\n1\n4 0 0\n0 4 0\n0 0 4\nFe O\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n.{i} .2 .3 T T T\n"
+        )
+        paths.append(path)
+    hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+    data["rows"][0]["structure_sha256"] = hashes[0]
+    # Independent check against the geometry key used by the static-XML table.
+    metric = [[16., 0., 0.], [0., 16., 0.], [0., 0., 16.]]
+    payload = dict(cell_metric=metric, sites=[["Fe", 0., 0., 0.], ["O", .2, .2, .3]])
+    data["rows"][-1]["structure_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    table = root / "inspect.csv"
+    rows = [dict(
+        sample_id=f"00{i}", parent_id=f"p{i}", material_id=f"m{i}", rotation_group=f"r{i}",
+        poscar_path=path.name, poscar_sha256=hashes[i], reference="clean+O", settings_hash="pbe-450",
+        constant=1., constant_unit="1", index=idx, index_unit="1", odd=1., odd_unit="1",
+    ) for i, (path, idx) in enumerate(zip(paths, (1., 7., 2.), strict=True))]
+    with _server(root) as ml:
+        fit = ml(data)["receipt"]
+        saved = root / "forest.json"
+        saved.write_text(json.dumps(fit))
+        pool: JsonDict = dict(csv_path=str(table), target=data["target"], export_format="csv")
+        query = dict(
+            operation="predict_grouped_v1", artifact=dict(
+                receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest(),
+            ), expected_sha256=fit["artifact_sha256"], features=data["features"], candidates=pool, cache_policy="use",
+            interval_policy="supported_only",
+        )
+
+        def write() -> None:
+            with table.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=sorted(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            pool["expected_file_sha256"] = hashlib.sha256(table.read_bytes()).hexdigest()
+
+        write()
+        before = ml(query)
+        assert "receipt" in before, str(before.get("message"))[:350]
+        pool["review_sample_ids"] = ["001", "000"]
+        out = ml(query)
+        assert not out["training_executed"] and out["prediction_executed"]
+        report = out["receipt"]
+        assert report["predictions"] == before["receipt"]["predictions"]
+        table_data = report["candidate_table"]
+        assert [r["linked_partitions"] for r in table_data["records"]] == [["train"], ["test"], []]
+        assert "known_structure" in report["predictions"][1]["interval_evidence"]["reasons"]
+        assert table_data["records"][0]["training_family_overlap"]
+        exported = table_data["export"]["content"]
+        assert "local-path" not in exported and str(root) not in exported
+        exported_row = list(csv.DictReader(io.StringIO(exported)))[1]
+        assert exported_row["poscar_sha256"] == "sha256:" + hashes[1]
+        assert exported_row["structure_fingerprint"] == "sha256:" + data["rows"][-1]["structure_sha256"]
+        held, near = table_data["review"]
+        assert held["sample_id"] == "001" and held["values"] == [1., 7., 1.]
+        assert held["structure"]["poscar_path"] == paths[1].name and held["structure"]["fixed_atoms_1based"] == [1]
+        assert held["nearest_distance"] == pytest.approx(report["domain"][1]["nearest_distance"])
+        assert held["nearest_training"][0]["sample_id"] == data["rows"][3]["sample_id"]
+        assert held["nearest_training"][0]["label"] == 6.
+        assert near["nearest_distance"] == 0 and near["nearest_training"][0]["label"] == 4.
+        assert near["training_median"] == 3.
+        page = ml(dict(query, page_size=1))["receipt"]["candidate_table"]
+        assert page["review"] == table_data["review"] and len(page["records"]) == 1
+        pool["review_sample_ids"] = ["missing"]
+        assert "review_sample" in ml(query)["message"]
+        pool["review_sample_ids"] = ["001"]
+        rows[0]["settings_hash"] = "other-method"
+        write()
+        assert "context_mismatch" in ml(query)["message"]
+        rows[0]["settings_hash"] = "pbe-450"
+        write()
+        paths[1].write_text(paths[2].read_text())
+        assert "poscar_digest_mismatch" in ml(query)["message"]

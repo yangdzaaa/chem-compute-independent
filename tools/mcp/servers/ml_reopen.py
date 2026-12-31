@@ -172,6 +172,43 @@ def read_table(project: Path, table: CsvReference) -> bytes:
         return stream.read(MAX_TABLE_BYTES + 1)
 
 
+def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
+    """Bind optional candidate POSCARs in the project, including off-page records."""
+    total = 0
+
+    def read(path: str, expected: str) -> JsonDict:
+        from chem_compute_vasp.electronic_adsorption import structure_context
+
+        from servers.structure_poscar import parse_poscar
+
+        nonlocal total
+        local = project / path
+        _check_dataset_paths(project, {str(local)})
+        size = local.stat().st_size
+        total += size
+        if local.name.upper().startswith("POTCAR") or not 0 < size <= 8_000_000 or total > 128_000_000:
+            raise ValueError("invalid_candidate_poscar_attachment")
+        structure = parse_poscar(local)
+        if structure["source_poscar_sha256"] != expected:
+            raise ValueError("candidate_poscar_digest_mismatch")
+        fingerprint: Callable[..., str | None] = structure_context
+        geometry = fingerprint(dict(
+            symbols=structure["atom_symbols"], lattice_angstrom=structure["lattice"],
+            fractional=structure["fractional"],
+        ))
+        if not geometry:
+            raise ValueError("invalid_candidate_poscar_geometry")
+        return dict(
+            poscar_path=path, poscar_sha256=expected, structure_fingerprint=geometry,
+            symbols=structure["symbols"], counts=structure["counts"], lattice_angstrom=structure["lattice"],
+            selective_dynamics=structure["selective_dynamics"],
+            fixed_atoms_1based=[i for i, row in enumerate(structure["selective_flags"], 1) if not any(row)],
+            partial_constraints_1based=[i for i, row in enumerate(structure["selective_flags"], 1) if any(row) and not all(row)],
+        )
+
+    return read
+
+
 def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
     """Recheck stored row/partition bindings without constructing or fitting an estimator."""
     source = SavedRegression.model_validate(request["artifact"])
@@ -202,7 +239,7 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     extra = {}
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
-        request, audit = expand_pool(request, batch, pool, read_table(project, pool), receipt)
+        request, audit = expand_pool(request, batch, pool, read_table(project, pool), receipt, _structure_reader(project))
         extra["candidate_table"] = audit
     return dict(request, artifact=artifact), dict(
         **extra,
