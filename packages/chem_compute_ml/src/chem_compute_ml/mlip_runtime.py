@@ -357,6 +357,10 @@ def tools() -> list[ToolSpec]:
                 "checked against the allowed subspace and excluded from raw comparisons. "
                 "Keep optimizer_steps and optimizer_converged on ML endpoints. Without true "
                 "convergence, an optimizer record supports geometry only. "
+                "Use eV and one energy_kind and energy_reference per model and comparison group. "
+                "For endpoint energy drops align ml.dft_energy_kind and ml.dft_energy_reference "
+                "with the DFT frame. Check dft_relaxation_drop_issue or energy_conflict_count. "
+                "Include nonempty aligned_frames when using pair_plan. "
                 "Conflicting source or SCF flags prevent a DFT "
                 "comparison. For screens they leave the label unverified. Use real family IDs for calibration."
             ),

@@ -1197,7 +1197,10 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
                 if not isinstance(data.get("frames", []), list):
                     raise ValueError("validation_frames_must_be_a_list")
                 result[section] = validate_predictions(data)
-                if any(frame["status"] != "compared" for frame in result[section]["frames"]):
+                if any(
+                    frame["status"] != "compared" or frame.get("dft_relaxation_drop_issue")
+                    for frame in result[section]["frames"]
+                ) or any(screen.get("energy_conflict_count") for screen in result[section]["screens"]):
                     result["status"] = "partial"
         except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError) as exc:
             errors[section] = str(exc)

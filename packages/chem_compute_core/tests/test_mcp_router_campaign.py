@@ -368,6 +368,26 @@ def test_campaign_rejected_parent_with_a_sound_completion_receipt_keeps_sibling_
             assert dag["dependency_blockers"]["c"]["p"]
 
 
+def test_matrix_energy_conflicts_report_partial_and_retain_independent_labels():
+    from _mcp_router_helpers import load_mcp_module
+
+    evaluate = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_campaign_evidence_matrix",
+                            case="independent-endpoint", reference="workflows.md")
+    valid = evaluate(request)
+    assert valid["status"] == "ok"
+    initial = valid["validation"]["frames"][0]
+    assert round(initial["dft_relaxation_drop_ev"], 8) == 0.1
+    request["validation"]["frames"][0]["dft"]["energy_kind"] = "sigma_zero_energy"
+    partial = evaluate(request)
+    assert partial["status"] == "partial"
+    row = partial["validation"]["frames"][0]
+    assert row["dft_relaxation_drop_ev"] is None
+    assert row["dft_relaxation_drop_issue"] == "mixed_dft_energy_conventions"
+    assert row["site_correct"] and row["dissociated_correct"]
+    assert partial["validation"]["independent_endpoints"] == valid["validation"]["independent_endpoints"]
+
+
 def test_matrix_preserves_valid_siblings_without_counting_contradictory_acceptance():
     from _mcp_router_helpers import load_mcp_module
 

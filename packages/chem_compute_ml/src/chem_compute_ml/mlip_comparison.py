@@ -77,6 +77,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     from chem_compute_ml.dft_validation import (
         STATE_FIELDS,
         prediction_element_issue,
+        prediction_energy_issue,
         top_k_with_ties,
     )
 
@@ -133,7 +134,9 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [str(exc)[:500]], "can_promote_to_success": False}
     limited = (
         bool(audits.get("aligned", {}).get("excluded_groups"))
-        or any(s["status"] == "insufficient_evidence" for s in audits.get("screens", []))
+        or any(r.get("dft_relaxation_drop_issue") for r in audits.get("aligned", {}).get("frames", []))
+        or any(s["status"] == "insufficient_evidence" or s.get("energy_conflict_count")
+               for s in audits.get("screens", []))
         or any(m["status"] != "empirical" for m in audits.get("calibration", {}).get("models", []))
     )
     tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
@@ -143,6 +146,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     unassigned_rows: list[JsonDict] = []
     issues: list[JsonDict] = []
     conflicted_results: set[tuple[str, str, str]] = set()
+    energy_conflicts: dict[str, str] = {}
+    conventions: dict[tuple[str, str], tuple[str | None, str | None]] = {}
     for index, row in enumerate(rows):
         group = row.get("comparison_group")
         # Older scores may omit candidate_id. Never replace an explicitly invalid key.
@@ -199,6 +204,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 }
             )
             continue
+        if conflict_reason := prediction_energy_issue(conventions, group, model, row):
+            energy_conflicts[group] = conflict_reason
         candidate_rows = grouped.setdefault(group, {}).setdefault(candidate, {})
         if model in candidate_rows:
             if "dft_rows" in arguments:
@@ -278,7 +285,12 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                         reason="invalid_physical_comparison", detail=str(exc)[:200],
                     ))
                 else:
+                    if group in energy_conflicts:
+                        detail["advice"] = "retain_alternatives_for_dft"
                     diagnostics.append(dict(comparison_group=group, candidate_id=candidate, **detail))
+        if group in energy_conflicts:
+            issues.append(dict(comparison_group=group, reason=energy_conflicts[group]))
+            continue
         if len(candidates) < 2 and "abc_structures_sha256" not in arguments.get("pair_plan", {}):
             issues.append({"comparison_group": group, "reason": "fewer_than_two_candidates"})
             continue
@@ -296,6 +308,9 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             relative = {
                 candidate: item["energy_ev"] - baseline for candidate, item in available.items()
             }
+            if not all(map(math.isfinite, relative.values())):
+                energy_conflicts[group] = "nonfinite_relative_energy"
+                break
             ranks = _tie_aware_ranks(relative, float(tie_tolerance))
             count = len(available)
             model_results[model] = {}
@@ -315,6 +330,9 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             top_k_union[model] = sorted(
                 top_k_with_ties(relative, top_k, float(tie_tolerance))
             )
+        if group in energy_conflicts:
+            issues.append(dict(comparison_group=group, reason=energy_conflicts[group]))
+            continue
         candidate_ids = sorted(candidates)
         if any(len(values) != len(models) for values in candidates.values()):
             issues.append(dict(comparison_group=group, reason="incomplete_model_coverage"))
@@ -405,6 +423,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.aligned_validation import paired_export
 
         try:
+            if not arguments.get("aligned_frames"):
+                raise ValueError("pair_plan_requires_aligned_frames")
             paired_export(arguments, comparisons, audits["aligned"], audits.get("abc"))
         except (KeyError, TypeError, ValueError) as exc:
             issues.append(dict(reason="paired_export_failed", detail=str(exc)))
@@ -617,6 +637,8 @@ def _check_reference(comparison, candidates, rows, tolerance):
         energies[key] = energy
     minimum = min(energies.values())
     relative = {k: v - minimum for k, v in energies.items()}
+    if not all(map(math.isfinite, relative.values())):
+        raise ValueError("nonfinite_relative_energy")
     best = top_k_with_ties(relative, comparison["top_k"], tolerance)
     models = {}
     force_by_model = {}

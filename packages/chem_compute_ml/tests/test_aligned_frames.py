@@ -164,6 +164,9 @@ def test_missing_trajectory_or_invalid_applicability_isolated_from_other_groups(
 
 
 def test_trajectory_candidate_label_receipt(call):
+    from ase.units import Hartree
+    from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
+
     row = deepcopy(batch()["aligned_frames"][0])
     ml, dft = row["ml"], row.pop("dft")
     ml["geometry"]["pbc"] = dft["geometry"]["pbc"] = [True] * 3
@@ -201,6 +204,14 @@ def test_trajectory_candidate_label_receipt(call):
     assert result["summary"]["qualification"]["comparable"] == 0
     label["source"]["evidence_kind"] = "native"
     assert invoke()["summary"]["qualification"]["comparable"] == 1
+    label.update(energy_unit="Ha", energy=1.0)
+    verified = invoke()["frames"][0]["trajectory_ref"]
+    assert verified["source_energy_unit"] == "Ha" and verified["energy_unit"] == "eV"
+    assert (verified["energy_kind"], verified["energy_reference"]) == ("free_energy", "same_composition")
+    _, canonical = adapt_trajectory_reference(row, digest)
+    assert canonical["energy_ev"] == pytest.approx(Hartree)
+    assert canonical["energy_kind"] == "free_energy"
+    label.update(energy_unit="eV", energy=0)
     label["source"]["electronic_state"] = dict(charge=2, multiplicity=1)
     assert invoke()["frames"][0]["reason"] == "trajectory_label_electronic_state_mismatch"
     label["source"]["electronic_state"] = dict(charge=0, multiplicity=3)
@@ -233,6 +244,10 @@ def test_trajectory_candidate_label_receipt(call):
     direct = invoke()
     assert direct["frames"][0]["reason"] == "unverified_magnetic_state"
     assert direct["frames"][0]["weight_ref"] == candidate["model_sha256"]
+    for part in (record, score):
+        part["energy_unit"] = "Ha"
+        assert invoke()["frames"][0]["reason"] == "energy_unit_conflict"
+        part.pop("energy_unit")
     for item in (score, record, state):
         item["force_basis"] = "active"
         rejected = invoke()["frames"][0]
@@ -366,14 +381,31 @@ def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
     assert structures[2]["screening"]["minimum"]["candidate_for_review"]
     assert structures[-1]["endpoint_evidence"]["retain_as_alternative"]
     assert structures[-1]["endpoint_evidence"]["initial_comparison"]["status"] == "matched"
-    for field, value in (("force_basis", "active"), ("force_unit", "Ha/bohr")):
+    for field, value in (("force_basis", "active"), ("force_unit", "Ha/bohr"), ("energy_unit", "Ha")):
         observation = origin["relaxed"][0]["initial_observation"]
         observation[field] = value
         review = call(request)["abc"]["structures"][-1]["endpoint_evidence"]
         assert review["initial_comparison"]["status"] == "conflict"
         assert review["retain_as_alternative"]
         observation.pop(field)
-    origin["relaxed"][0]["initial_observation"]["energy_ev"] = 0.1
+    for part in (origin["scored_scans"][0], scan, scan["points"][0], records[0]):
+        part["energy_units"] = "Ha"
+        assert call(request)["abc"]["structures"][1]["reason"] == "energy_unit_conflict"
+        part.pop("energy_units")
+    for record in records:
+        record.update(energy_kind="free_energy", energy_reference="cell")
+    observation = origin["relaxed"][0]["initial_observation"]
+    observation.update(energy_kind="total_energy", energy_reference="cell")
+    disagreement = call(request)["abc"]["structures"][-1]["endpoint_evidence"]
+    assert disagreement["initial_comparison"] == {
+        "status": "conflict", "reason": "mixed_ml_energy_conventions",
+    }
+    assert disagreement["retain_as_alternative"]
+    observation["energy_kind"] = "free_energy"
+    restored = call(request)["abc"]["structures"]
+    assert restored[2]["screening"]["energy_reference"] == "cell"
+    assert restored[-1]["endpoint_evidence"]["initial_comparison"]["status"] == "matched"
+    observation["energy_ev"] = 0.1
     drift = call(request)["abc"]["structures"][-1]["endpoint_evidence"]["initial_comparison"]
     assert drift["status"] == "conflict" and drift["delta_energy_ev"] == pytest.approx(0.1)
     records[0]["geometry"]["positions_angstrom"][1][2] += 0.2
@@ -1316,6 +1348,163 @@ def test_pair_cost_attempts_are_separated_by_hardware_and_terminal_state(call):
     alternate["initial"]["geometry"]["positions_angstrom"][1][2] += 0.03
     args["abc_plan"]["origins"].append(alternate)
     assert "parent_or_geometry_leakage" in call(args)["blockers"]
+
+
+@pytest.mark.parametrize("side", ["ml", "dft", "frame"])
+def test_energy_units_do_not_corrupt_ranks_or_remove_force_checks(call, side):
+    args = batch()
+    frames = args["aligned_frames"]
+    valid = [dict(deepcopy(row), comparison_group="untouched") for row in frames]
+    row = frames[0]
+    (row if side == "frame" else row[side])["energy_unit"] = "Ha"
+    frames.extend(valid)
+    result = call(args)
+    assert result["status"] == "partial"
+    assert result["aligned"]["excluded_groups"] == ["CuNO"]
+    assert [r["comparison_group"] for r in result["comparisons"]] == ["untouched"]
+    limited = result["aligned"]["frames"][0]
+    assert limited["status"] == "force_only" and limited["reason"] == "energy_unit_conflict"
+    assert limited["groups"]["all"]["mean_cosine"] == -1
+
+
+def test_direct_energy_ranking_cannot_silently_drop_a_conflicting_unit(call):
+    rows = [
+        dict(candidate_id=str(i), comparison_group=group, model=model, status="ok",
+             energy_ev=float(i), energy_units="eV")
+        for group in ("good", "bad") for i in range(3) for model in ("m1", "m2")
+    ]
+    rows[-1]["energy_unit"] = "eV/atom"
+    result = call(dict(result_rows=rows))
+    assert [item["comparison_group"] for item in result["comparisons"]] == ["good"]
+    assert any(item["reason"] == "energy_unit_conflict" and item["comparison_group"] == "bad"
+               for item in result["issues"])
+    rows[-1].pop("energy_unit")
+    rows[-1]["energy_ev"] = 1e308
+    rows[-3]["energy_ev"] = -1e308
+    overflow = call(dict(result_rows=rows))
+    assert [item["comparison_group"] for item in overflow["comparisons"]] == ["good"]
+    assert any(item["reason"] == "nonfinite_relative_energy" for item in overflow["issues"])
+
+
+def test_paired_energy_reference_is_bound_to_screen_design(call):
+    args = paired_case()
+    for row in args["aligned_frames"]:
+        row["dft"].update(energy_kind="free_energy", energy_reference="cell")
+    def binding():
+        return [item["design_sha256"] for item in call(args)["aligned"]["screening"]]
+    before = binding()
+    assert before
+    for row in args["aligned_frames"]:
+        row["dft"]["energy_reference"] = "atom"
+    assert binding() != before
+    args["pair_plan"]["energy_unit"] = "Ha"
+    assert any(r.get("detail") == "energy_unit_conflict" for r in call(args)["issues"])
+    args.pop("aligned_frames")
+    assert any(r.get("detail") == "pair_plan_requires_aligned_frames" for r in call(args)["issues"])
+
+
+def test_energy_conventions_within_a_model_must_match_before_ranking(call):
+    args = batch()
+    for r in args["aligned_frames"]:
+        r["ml"].update(energy_kind="total_energy", energy_reference=r["ml"]["weight_ref"])
+    assert call(args)["status"] == "ok"
+    args["aligned_frames"][-1]["ml"]["energy_reference"] = "per_atom"
+    mixed = call(args)
+    assert not mixed["comparisons"] and mixed["aligned"]["excluded_groups"] == ["CuNO"]
+    assert mixed["aligned"]["frames"][-1]["reason"] == "mixed_ml_energy_conventions"
+    assert "groups" in mixed["aligned"]["frames"][-1]
+    rows = [dict(r["ml"], model=r["ml"]["weight_ref"], status="ok",
+                 comparison_group="bulk", candidate_id=r["candidate_id"]) for r in args["aligned_frames"]]
+    raw = call(dict(result_rows=rows))
+    assert not raw["comparisons"]
+    assert any(i["reason"] == "mixed_ml_energy_conventions" for i in raw["issues"])
+
+
+def test_endpoint_energy_conventions_are_independent_of_structure_scores(call):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    def scores(row):
+        frames = [row]
+        return (call(dict(result_rows=[], aligned_frames=frames))["aligned"]["frames"][0],
+                validate_predictions({"frames": frames})["frames"][0])
+
+    base = batch()["aligned_frames"][0]
+    base.update(endpoint=True, stable_substrate=[0])
+    base["ml"].update(dft_settings_hash="pbe", dft_single_point_ev=1.0, site="top",
+                      energy_kind="free_energy", energy_reference="cell")
+    base["dft"].update(energy_ev=.2, independent_label=True, site="bridge",
+                       energy_kind="free_energy", energy_reference="cell")
+    for frame in scores(base):
+        assert frame["dft_relaxation_drop_ev"] == pytest.approx(.8)
+    distinct = deepcopy(base)
+    distinct["ml"].update(energy_kind="model_energy", dft_energy_kind="free_energy",
+                          dft_energy_reference="cell", dft_energy_unit="eV")
+    for frame in scores(distinct):
+        assert frame["dft_relaxation_drop_ev"] == pytest.approx(.8)
+    distinct["ml"]["dft_energy_unit"] = "Ha"
+    for frame in scores(distinct):
+        assert frame["dft_relaxation_drop_issue"] == "energy_unit_conflict"
+    for changes, issue in [
+        (dict(energy_unit="Ha"), "energy_unit_conflict"),
+        (dict(energy_units="meV"), "energy_unit_conflict"),
+        (dict(energy_kind="sigma_zero_energy"), "mixed_dft_energy_conventions"),
+        (dict(energy_reference="atom"), "mixed_dft_energy_conventions"),
+        (dict(energy_reference=[]), "incomplete_dft_energy_convention"),
+        (dict(energy_kind=" "), "incomplete_dft_energy_convention"),
+        (dict(energy_kind="unknown"), "incomplete_dft_energy_convention"),
+        (dict(energy_ev=False), "invalid_endpoint_energy"),
+    ]:
+        row = deepcopy(base)
+        row["dft"].update(changes)
+        for frame in scores(row):
+            assert frame["dft_relaxation_drop_ev"] is None
+            assert frame["dft_relaxation_drop_issue"] == issue
+            assert frame["site_correct"] is False and frame["rmsd_angstrom"]["all"] >= 0
+    base["ml"]["dft_single_point_ev"] = 1e308
+    base["dft"]["energy_ev"] = -1e308
+    for frame in scores(base):
+        assert frame["dft_relaxation_drop_ev"] is None
+        assert frame["dft_relaxation_drop_issue"] == "invalid_endpoint_energy"
+
+
+def test_screen_energy_conflicts_keep_label_counts_and_other_screens(call):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    design = dict(
+        composition="PtO", model_version="one", dft_settings_hash="fixed", validity_rule="intact",
+        k=1, degeneracy_ev=0., energy_kind="free_energy", energy_reference="surface",
+        candidates=[dict(candidate_id=str(i), kept=i == 0, valid=True, ml_ev=float(i),
+                         dft_ev=float(i), stratum="all") for i in range(3)],
+    )
+    screens = [deepcopy(design) for _ in range(5)]
+    screens[1]["candidates"][1]["energy_unit"] = "Ha"
+    screens[2]["candidates"][1]["energy_kind"] = "sigma_zero_energy"
+    screens[3]["candidates"][1]["energy_reference"] = "atom"
+    screens[4]["energy_units"] = "eV/atom"
+    original = deepcopy(screens)
+    result = call(dict(result_rows=[], screens=screens))
+    assert result["status"] == "partial"
+    assert result["screens"] == validate_predictions(dict(screens=screens))["screens"]
+    assert screens == original
+    good, *bad = result["screens"]
+    assert good["top_k_recall"] == good["spearman"] == 1
+    for record in bad:
+        assert record["top_k_recall"] is record["spearman"] is None
+        assert record["false_elimination_rate"] == pytest.approx(2 / 3)
+        assert record["pool_counts"] == good["pool_counts"]
+        assert record["energy_conflicts"]
+    assert bad[0]["energy_conflicts"] == {"1": "energy_unit_conflict"}
+    assert bad[1]["energy_conflicts"] == bad[2]["energy_conflicts"] == {"1": "mixed_dft_energy_conventions"}
+    page = call(dict(result_rows=[], screens=[dict(screens[2], detail_page=dict(offset=1, limit=1))]))
+    compact = page["screens"][0]
+    assert compact["energy_conflict_count"] == 1 and "energy_conflicts" not in compact
+    assert compact["detail_page"]["energy_conflicts"] == bad[1]["energy_conflicts"]
+    missing = deepcopy(design)
+    for field in ("energy_reference", "energy_kind"):
+        for row in missing["candidates"]:
+            row[field] = missing[field]
+        del missing[field]
+    assert call(dict(result_rows=[], screens=[missing]))["screens"][0] == good
 
 
 def test_dft_energy_conventions_cannot_mix(call):

@@ -1,5 +1,6 @@
 """Verify same-frame reference inputs from the MLP label and dynamics contracts."""
 
+from chem_compute_ml.dft_validation import compatible_energy_units
 from chem_compute_ml.force_conventions import compatible_force_units, raw_prediction
 from chem_compute_ml.mlp_fitting_data import (
     MlpGeometry,
@@ -64,6 +65,8 @@ def adapt_trajectory_reference(row, digest):
             raise ValueError("trajectory_prediction_score_mismatch")
         if record["ordered_geometry_sha256"] != label_digest(geometry.model_dump(mode="json")):
             raise ValueError("trajectory_prediction_atom_order_mismatch")
+        if not compatible_energy_units(score, record):
+            raise ValueError("energy_unit_conflict")
         if (
             score.get("force_basis", "raw") != "raw"
             or not compatible_force_units(score)
@@ -105,6 +108,9 @@ def adapt_trajectory_reference(row, digest):
         force_basis="raw",
         forces_ev_per_angstrom=forces.tolist(),
         energy_ev=float(energy),
+        energy_unit="eV",
+        energy_kind=source.energy_kind,
+        energy_reference=source.energy_reference,
         settings_hash=digest(label_lineage(source)),
         active_mask=state["active_mask"],
         mask_basis=state.get("mask_basis"),
@@ -117,6 +123,10 @@ def adapt_trajectory_reference(row, digest):
         if source.evidence_kind == "native" and frame.split == "test"
         else "observation",
         trajectory_ref=dict(
+            source_energy_unit=frame.energy_unit,
+            energy_unit="eV",
+            energy_kind=source.energy_kind,
+            energy_reference=source.energy_reference,
             source_sha256=source.source_sha256,
             source_frame_index=source.source_frame_index,
             evidence_kind=source.evidence_kind,

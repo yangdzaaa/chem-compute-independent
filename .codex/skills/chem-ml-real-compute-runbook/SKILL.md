@@ -132,6 +132,8 @@ Use numbers for coordinates, normals and both tolerances. A boolean or numeric s
 
 When comparing a relaxation endpoint in `aligned_frames` or `validation.frames`, copy `optimizer_steps` and `optimizer_converged` from the selected ML record into `ml`. If either field is present, only a boolean `true` for `optimizer_converged` permits endpoint scoring. `unverified_ml_endpoint_convergence` keeps distances and RMSD but excludes site, dissociation and relaxation energy statistics. To check forces at that geometry, compare the matching single-point frame without `endpoint=true`.
 
+Use eV for all `*_ev` fields. Keep one `energy_kind` and `energy_reference` per model within a comparison group. For the DFT single point on the ML endpoint, match `ml.dft_energy_kind`, `ml.dft_energy_reference` and `ml.dft_settings_hash` to the final DFT calculation. A conflicting unit can leave a frame `force_only`. For endpoints inspect `dft_relaxation_drop_issue`, and for screens check `energy_conflict_count` and the affected IDs in `energy_conflicts` or `detail_page.energy_conflicts`. Recover the matching values at the source before reranking.
+
 Preserve source and SCF flags when transferring DFT rows. An intactness check may yield `valid=false` after a successful calculation. A failed SCF instead leaves a missing observation in `screens`, with the candidate still counted in the pool. Check `validated`, `limitations` and the sampling design before interpreting recall. Use distinct, traceable family IDs in calibration. Keep rotations together and omit unknown optional metadata instead of filling it with placeholders.
 
 Check `geometry.species` in atom order before pairing raw force arrays. A copied geometry digest cannot resolve contradictory species orders. For `ordered_species_mismatch`, recover the source geometries and use `aligned_frames` with the verified atom map. Preserve separate energy rankings while the force comparison is unresolved.
@@ -174,6 +176,8 @@ In this synthetic example the fixed atom carries zero active force and the secon
 ```
 
 Run the paired example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
+
+For `pair_plan_requires_aligned_frames`, supply the paired `aligned_frames` before retrying. Keep `energy_kind` and `energy_reference` consistent across the scored scan, relaxation first frame and paired observation. A mismatch keeps the endpoint for review and prevents a false first-frame match.
 
 For a scored MD candidate, use `trajectory_reference={candidate,label,state,score,expected_sha256}` in place of `ml` and `dft`. Pair `relabel_candidates` with the returned label and its DFT `state` (active_mask, charge, magnetic_state). Keep the source's electronic state and energy convention. Use the matching `score={model_sha256,record}` from the `trajectory_frame` example below, with the full record from `mlp_read_receipt`. Pin the bundle excluding `expected_sha256` with SHA-256 of Python's `json.dumps(bundle, sort_keys=True, allow_nan=False).encode()`.
 

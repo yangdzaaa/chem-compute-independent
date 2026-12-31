@@ -1985,6 +1985,8 @@ Read each comparison's `status` and `reason` in a partial reply. A frame marked 
 
 Evaluate independent endpoints with `validation.frames` on `chem_compute_campaign_evidence_matrix`. The synthetic example tracks an OH group on a single Cu site. Expect one site match, one dissociation match and a 0.1 eV drop. Change only `dft.converged` to `false` to check recovery. The response becomes `partial`, retains the geometry with `geometry_only`, removes the energy difference and excludes the observation from both accuracy denominators. Restore verified evidence before recomputing. A confirmed change of species can still supply an independent dissociation label.
 
+For a second check, change only `dft.energy_kind` to `sigma_zero_energy`. Expect `partial` with `dft_relaxation_drop_issue=mixed_dft_energy_conventions` and both independent labels intact. Recover values on the same energy convention before subtracting. A screening `energy_conflict_count` leaves affected ranks unknown while retaining the observed sample and its validity counts.
+
 For force calibration, keep parent IDs, material IDs, rotation groups and sample source hashes consistent. Linked samples count once. Use distinct model versions for distinct weights and compare one DFT setup within each group. Resolve conflicting provenance before requesting advice.
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=independent-endpoint
@@ -1993,8 +1995,8 @@ For force calibration, keep parent IDs, material IDs, rotation groups and sample
   "validation": {"frames": [{
     "candidate_id": "ads-01", "endpoint": true, "stable_substrate": [0],
     "atom_map": [0, 1, 2], "geometry_tolerance_angstrom": 0.000001,
-    "ml": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2],[0,0,3]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","site":"top","dissociated":false,"dft_settings_hash":"pbe-fixed","dft_single_point_ev":-5},
-    "dft": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,1.9],[0,0,2.9]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe-fixed","energy_ev":-5.1,"independent_label":true,"site":"top","dissociated":false}
+    "ml": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2],[0,0,3]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","site":"top","dissociated":false,"dft_settings_hash":"pbe-fixed","dft_single_point_ev":-5,"dft_energy_unit":"eV","dft_energy_kind":"free_energy","dft_energy_reference":"same_cell"},
+    "dft": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,1.9],[0,0,2.9]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe-fixed","energy_ev":-5.1,"energy_unit":"eV","energy_kind":"free_energy","energy_reference":"same_cell","independent_label":true,"site":"top","dissociated":false}
   }]}
 }
 ```

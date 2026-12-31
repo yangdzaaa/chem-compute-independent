@@ -12,10 +12,12 @@ from chem_compute_ml.dft_validation import (
     STATE_FIELDS,
     check_panel_constraints,
     compare_frame,
+    compatible_energy_units,
     descriptive_comparison,
     electronic_checks,
     frame_state_issue,
     prediction_element_issue,
+    prediction_energy_issue,
     reference_energy_convention,
     same_normal,
     screening,
@@ -40,6 +42,8 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
                        reason="scan_receipt_incomplete")
             continue
         scan = receipt["height_scan"]
+        if not compatible_energy_units(receipt, scan):
+            raise ValueError("energy_unit_conflict")
         weight = scan["weight_ref"]
         fingerprint = scan["weights_sha256"]
         if (
@@ -57,6 +61,9 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
         fingerprints.add(fingerprint)
         records = {row["candidate_id"]: row for row in receipt["records"]}
         points = scan["points"] + scan["perturbations"]
+        if not all(compatible_energy_units(point) for point in points):
+            raise ValueError("energy_unit_conflict")
+        reference_energy_convention(records.values(), source="ml")
         if (
             len(records) != len(receipt["records"])
             or len(points) != len(records)
@@ -117,6 +124,7 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
                 weight_ref=weight, weights_sha256=fingerprint,
                 screening=dict(
                     energy_ev=energy, point=point, minimum=minimum,
+                    **{k: row[k] for k in ("energy_kind", "energy_reference") if k in row},
                     retain_for_review=retain, geometry_sha256=row["geometry_sha256"],
                     **({"origin_force_sha256": digest(row["forces_ev_per_angstrom"])}
                        if np.array_equal(geometry["positions_angstrom"], geo["positions_angstrom"])
@@ -526,9 +534,15 @@ def _shared_initial_observation(relaxed, scan_proposals, start):
     forces = observation.get("forces_ev_per_angstrom")
     if energy is None or forces is None:
         return {"status": "unknown", "reason": "missing_relaxation_first_frame_values"}
+    try:
+        reference_energy_convention([observation, screening], source="ml")
+    except ValueError as exc:
+        return {"status": "conflict", "reason": str(exc)}
     if not raw_prediction(observation) or type(energy) not in (float, int) or not isfinite(energy):
         return {"status": "conflict", "reason": "invalid_relaxation_first_frame_values"}
     delta = energy - screening["energy_ev"]
+    if not isfinite(delta):
+        return {"status": "conflict", "reason": "nonfinite_relative_energy"}
     same_force = digest(forces) == screening["origin_force_sha256"]
     return dict(
         status="matched" if same_force and abs(delta) <= 1e-8 else "conflict",
@@ -544,6 +558,7 @@ def align(rows, *, allow_pending_references=False):
     failed = set()
     seen = set()
     fingerprints = {}
+    conventions: dict[tuple[str, str], tuple[str | None, str | None]] = {}
     aliases = {}
     normalized = list(rows)
     for index, row in enumerate(rows):
@@ -590,6 +605,10 @@ def align(rows, *, allow_pending_references=False):
             if dft is None and row.get("reference_pending") is True:
                 if not allow_pending_references or row.get("endpoint"):
                     raise ValueError("pending_reference_requires_paired_plan")
+                if not compatible_energy_units(row):
+                    raise ValueError("energy_unit_conflict")
+                if issue := prediction_energy_issue(conventions, name, model, ml):
+                    raise ValueError(issue)
                 if (name, key, model) in seen:
                     raise ValueError("duplicate_mapped_frame")
                 if (
@@ -645,6 +664,11 @@ def align(rows, *, allow_pending_references=False):
                 continue
             if row.get("endpoint"):
                 report.update(metrics, status="endpoint_only")
+                continue
+            issue = prediction_energy_issue(conventions, name, model, ml)
+            if issue or not compatible_energy_units(row, dft):
+                report.update(metrics, status="force_only", reason=issue or "energy_unit_conflict")
+                failed.add(name)
                 continue
             if not metrics["raw_forces_available"]:
                 report.update(metrics, status="not_evaluated", reason="ranking_requires_raw_vectors")
@@ -1070,8 +1094,10 @@ def _paired_branch(index, row, arm, settings):
         raise ValueError("paired_abc_weight_mismatch")
     reasons = []
     scan = branch.get("screening", {})
-    if scan and abs(ml["energy_ev"] - scan["energy_ev"]) > 1e-8:
-        raise ValueError("paired_abc_scan_energy_mismatch")
+    if scan:
+        reference_energy_convention([ml, scan], source="ml")
+        if abs(ml["energy_ev"] - scan["energy_ev"]) > 1e-8:
+            raise ValueError("paired_abc_scan_energy_mismatch")
     if scan.get("retain_for_review"):
         reasons.append("scan_extremum_or_model_disagreement")
     if branch.get("endpoint_evidence", {}).get("retain_as_alternative"):
@@ -1087,7 +1113,7 @@ def paired_export(args, comparisons, aligned, abc=None):
 
     plan = args["pair_plan"]
     energy_options = {field: plan[field] for field in ("energy_kind", "energy_reference") if field in plan}
-    expected_energy = reference_energy_convention([energy_options])
+    expected_energy = reference_energy_convention([plan])
     arms = plan["arms"]
     held = plan["holdout_metals"]
     expected = plan.get("expected_design_sha256", {})
@@ -1208,7 +1234,10 @@ def paired_export(args, comparisons, aligned, abc=None):
                     composition=sorted(rows[0]["ml"]["geometry"]["species"]),
                     model_version=model,
                     dft_settings_hash=settings,
-                **energy_options,
+                    **(energy_options or (
+                        dict(energy_kind=actual_energy[0], energy_reference=actual_energy[1])
+                        if actual_energy[0] is not None else {}
+                    )),
                     **{k: plan[k] for k in ("sampling", "draw", "selection_stages") if k in plan},
             )
             if arm in expected.get(group, {}):

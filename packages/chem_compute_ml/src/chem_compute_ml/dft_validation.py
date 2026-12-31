@@ -27,6 +27,7 @@ from chem_compute_ml.candidate_eligibility import (
 )
 from chem_compute_ml.force_conventions import compatible_force_units
 from chem_compute_ml.grouped_regression import missing_group_label
+from chem_compute_ml.local_worker import finite_json_number
 from chem_compute_ml.split_calibration import components
 
 
@@ -291,16 +292,72 @@ def _indices(ids, n):
     return np.array(ids)
 
 
-def reference_energy_convention(rows):
-    conventions = {(row.get("energy_kind"), row.get("energy_reference")) for row in rows}
+def compatible_energy_units(*rows: Mapping[str, object]) -> bool:
+    """A *_ev field has a unit even on legacy records. Never convert conflicting values."""
+    for row in rows:
+        for key in ("energy_unit", "energy_units"):
+            if key in row:
+                unit = row[key]
+                if not isinstance(unit, str) or unit.strip() != "eV":
+                    return False
+    return True
+
+
+def reference_energy_convention(
+    rows: Iterable[Mapping[str, object]], *, source: str = "dft",
+) -> tuple[str | None, str | None]:
+    conventions: set[tuple[str | None, str | None]] = set()
+    for row in rows:
+        if not compatible_energy_units(row):
+            raise ValueError("energy_unit_conflict")
+        if "energy_kind" not in row and "energy_reference" not in row:
+            conventions.add((None, None))
+            continue
+        kind, reference = row.get("energy_kind"), row.get("energy_reference")
+        if not is_identifier(kind) or not is_identifier(reference):
+            raise ValueError(f"incomplete_{source}_energy_convention")
+        conventions.add((kind, reference))
     if len(conventions) > 1:
-        raise ValueError("mixed_dft_energy_conventions")
-    kind, reference = next(iter(conventions), (None, None))
-    if (kind is not None or reference is not None) and not all(
-        isinstance(value, str) and value.strip() for value in (kind, reference)
-    ):
-        raise ValueError("incomplete_dft_energy_convention")
-    return kind, reference
+        raise ValueError(f"mixed_{source}_energy_conventions")
+    return next(iter(conventions), (None, None))
+
+
+def prediction_energy_issue(
+    seen: dict[tuple[str, str], tuple[str | None, str | None]],
+    group: str, model: str, row: Mapping[str, object],
+) -> str | None:
+    """Rank relative energies only within a single model's reference convention."""
+    try:
+        convention = reference_energy_convention([row], source="ml")
+    except ValueError as exc:
+        return str(exc)
+    if seen.setdefault((group, model), convention) != convention:
+        return "mixed_ml_energy_conventions"
+    return None
+
+
+def _endpoint_energy_drop(
+    row: Mapping[str, object], ml: Mapping[str, object], dft: Mapping[str, object],
+) -> float:
+    # A DFT single point on the ML geometry is distinct from the model's own energy.
+    single = {key.removeprefix("dft_"): ml[key] for key in (
+        "dft_energy_unit", "dft_energy_units", "dft_energy_kind", "dft_energy_reference",
+    ) if key in ml}
+    if not compatible_energy_units(row, ml, single, dft):
+        raise ValueError("energy_unit_conflict")
+    source = single if "energy_kind" in single or "energy_reference" in single else ml
+    checks = [source, dft]
+    if "energy_kind" in row or "energy_reference" in row:
+        checks.append(row)
+    reference_energy_convention(checks)
+    initial, final = ml.get("dft_single_point_ev"), dft.get("energy_ev")
+    if (not isinstance(initial, (int, float)) or not isinstance(final, (int, float))
+            or not finite_json_number(initial) or not finite_json_number(final)):
+        raise ValueError("invalid_endpoint_energy")
+    delta = initial - final
+    if not finite_json_number(delta):
+        raise ValueError("invalid_endpoint_energy")
+    return float(delta)
 
 
 def oriented_normal(value: object) -> NDArray[np.float64]:
@@ -410,15 +467,12 @@ def compare_frame(row):
                 else None
             )
         result["dft_relaxation_drop_ev"] = None
-        if (
-            dft.get("settings_hash")
-            and dft["settings_hash"] == ml.get("dft_settings_hash")
-            and all(
-                type(value) in (int, float) and isfinite(value)
-                for value in (ml.get("dft_single_point_ev"), dft.get("energy_ev"))
-            )
-        ):
-            result["dft_relaxation_drop_ev"] = ml["dft_single_point_ev"] - dft["energy_ev"]
+        if ("dft_single_point_ev" in ml and dft.get("settings_hash")
+                and dft["settings_hash"] == ml.get("dft_settings_hash")):
+            try:
+                result["dft_relaxation_drop_ev"] = _endpoint_energy_drop(row, ml, dft)
+            except ValueError as exc:
+                result["dft_relaxation_drop_issue"] = str(exc)
         return result
     if dist.max() > tol:
         raise ValueError("geometry_mismatch")
@@ -739,6 +793,40 @@ def _partial_recall_bounds(rows, k, tolerance):
     return None
 
 
+def _screen_energy_issues(
+    rows: list[dict[str, object]], data: Mapping[str, object],
+) -> tuple[dict[str, str], dict[str, object]]:
+    """Check the energy convention independently of the validity of each structure."""
+    keys = ("energy_kind", "energy_reference")
+    convention = {k: data[k] for k in keys if k in data}
+    if convention:
+        reference_energy_convention([convention])
+    else:
+        # Infer a convention only if every supplied label carries the same pair.
+        for row in rows:
+            if row.get("dft_ev") is None:
+                continue
+            if not all(is_identifier(row.get(k)) for k in keys):
+                convention = {}
+                break
+            current = {k: row[k] for k in keys}
+            if convention and convention != current:
+                convention = {}
+                break
+            convention = current
+    unit_ok = compatible_energy_units(data)
+    conflicts: dict[str, str] = {}
+    for row in rows:
+        try:
+            if not unit_ok or not compatible_energy_units(row):
+                raise ValueError("energy_unit_conflict")
+            if any(k in row for k in keys):
+                reference_energy_convention([convention, {**convention, **row}])
+        except ValueError as exc:
+            conflicts[str(row["candidate_id"])] = str(exc)
+    return conflicts, convention
+
+
 def screening(data):
     """Finite-population combined ratio, linearized variance under stratified SRSWOR."""
     rows = data["candidates"]
@@ -773,6 +861,14 @@ def screening(data):
             dict(r, valid=None, dft_ev=None) if r["candidate_id"] in invalid_labels else r
             for r in rows
         ]
+    energy_conflicts, energy_convention = _screen_energy_issues(rows, data)
+    if energy_conflicts:
+        rows = list(rows)
+        for index, row in enumerate(rows):
+            if issue := energy_conflicts.get(row["candidate_id"]):
+                rows[index] = dict(row, dft_ev=None)
+                if issue == "energy_unit_conflict":
+                    rows[index]["ml_ev"] = None
     strata = defaultdict(list)
     stages = data.get("selection_stages")
     independent_draw = data.get("sampling") == "independent_bernoulli"
@@ -840,9 +936,7 @@ def screening(data):
             "draw",
         )
     }
-    if "energy_kind" in data or "energy_reference" in data:
-        reference_energy_convention([data])
-        design.update(energy_kind=data["energy_kind"], energy_reference=data["energy_reference"])
+    design.update(energy_convention)
     design["pool"] = sorted(
         [
             {k: r.get(k) for k in ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")}
@@ -919,6 +1013,11 @@ def screening(data):
     if invalid_labels:
         result["limitations"].append("unverified_reference_labels")
     page = data.get("detail_page")
+    if energy_conflicts:
+        result["limitations"].append("incomparable_screen_energies")
+        result["energy_conflict_count"] = len(energy_conflicts)
+        if page is None:
+            result["energy_conflicts"] = energy_conflicts
     if page is not None:
         ordered = sorted(rows, key=lambda row: str(row["candidate_id"]))
         digest = hashlib.sha256(json.dumps(
@@ -934,6 +1033,11 @@ def screening(data):
             next_offset=offset + limit if limit and offset + limit < len(rows) else None,
             candidates=ordered[offset:offset + limit],
         )
+        if energy_conflicts:
+            result["detail_page"]["energy_conflicts"] = {
+                r["candidate_id"]: energy_conflicts[r["candidate_id"]]
+                for r in ordered[offset:offset + limit] if r["candidate_id"] in energy_conflicts
+            }
     if bounds := _partial_recall_bounds(rows, k, tol):
         result["top_k_recall_bounds"] = bounds
     if budgets is not None:
