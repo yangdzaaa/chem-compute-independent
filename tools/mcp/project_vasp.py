@@ -2122,7 +2122,11 @@ def _project_vasp_action_tools(actions):
             "Sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
             {"$defs": profile_definitions, **object_schema(
                 {
-                    "states": {"type": "array", "items": {"type": "object"},
+                    "states": {"type": "array", "items": {"type": "object", "properties": {
+                        "vasp_static": {"type": "object", "description": "Use task_id or source_dir with scientific_spec."},
+                        "vasp_adsorbate_harmonics": {"type": "object", "description": "Bound local frequency source instead of delta_frequency_ev."},
+                        "adsorbate_indices_1based": {"description": "Ordered VASP indices for local adsorbate modes."},
+                    }},
                         "description": "For a VASP archive row set vasp_static to {task_id} or {source_dir, scientific_spec}; omit static_sources and delta_static_ev. Supply signed delta_reference_ev with evidence. Use delta_frequency_ev OR vasp_adsorbate_harmonics (same location format) and adsorbate_indices_1based for the local vibrational Helmholtz term including ZPE, with the support frozen."},
                     "project_root": {"type": "string", "description": "Project containing all vasp_sources."},
                     "vasp_sources": object_schema({

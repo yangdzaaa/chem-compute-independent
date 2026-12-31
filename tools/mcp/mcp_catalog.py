@@ -239,7 +239,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "query": {
                         "type": "string", "minLength": 1, "maxLength": 128,
-                        "description": "Match all words in tool name and description. Omit tool and tools.",
+                        "description": "Match all words in tool name, description or exact input field and operation names. Omit tool and tools.",
                     },
                     "selections": {
                         "type": "object", "minProperties": 1, "maxProperties": 32,
@@ -1481,7 +1481,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 "Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
                 " and consistent PASS evidence in gate_status or gate.status. In bridge_batch, malformed"
                 " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
-                " once with since_token and changes=[] before paging. For spatial kMC query task "
+                " once with since_token and changes=[] before paging. Read saved condition pages"
+                " with bridge_batch snapshot_page.inspect.kinetic_sweep and since_token, not new items."
+                " For spatial kMC query task "
                 "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
                 "task_family=microkinetics, passing source gate and handoff containing "
                 "model=lattice_kmc, document, options.event_budget and optional checkpoint."

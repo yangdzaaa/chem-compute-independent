@@ -387,6 +387,41 @@ class _NamedTool:
     from_disk: bool = False
 
 
+def _input_terms(schema: JsonDict) -> list[str]:
+    """Index public input names, not values from examples, defaults or output schemas."""
+    words: set[str] = set()
+    pending = [schema]
+    visited: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in visited:
+            continue
+        visited.add(id(node))
+        fields = node.get("properties", {})
+        words.update(name.casefold() for name in fields)
+        pending.extend(fields.values())
+        for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            pending.extend(node.get(key, []))
+        for key in ("items", "additionalProperties", "if", "then", "else"):
+            if key in node:
+                pending.append(node[key])
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            # Follow local references only; don't index unused definitions.
+            target = schema
+            for part in ref[2:].split("/"):
+                if not isinstance(target, dict):
+                    break
+                target = target.get(part.replace("~1", "/").replace("~0", "~"), {})
+            pending.append(target)
+        for key in ("operation", "action", "task_family", "schema", "mode"):
+            field = fields.get(key)
+            if isinstance(field, dict):
+                values = [field.get("const"), *field.get("enum", [])]
+                words.update(v.casefold() for v in values if isinstance(v, str) and v.isidentifier())
+    return sorted(words)
+
+
 @dataclass(frozen=True)
 class _CatalogIndex:
     descriptions: dict[str, str]
@@ -410,7 +445,9 @@ class _CatalogIndex:
             from_disk,
             # One catalog snapshot owns its query results. Refresh and scope
             # changes replace the index, including these ordered name tuples.
-            lru_cache(maxsize=8)(partial(_matching_descriptions, descriptions)),
+            lru_cache(maxsize=8)(partial(
+                _matching_descriptions, descriptions, {name: frozenset(row[2]) for name, row in rows.items()}
+            )),
         )
 
 
@@ -435,7 +472,9 @@ def _catalog_index(
                 and tuple(rows) == saved.available
                 and all(
                     isinstance(row, list)
-                    and len(row) == 2
+                    and len(row) == 3
+                    and isinstance(row[2], list)
+                    and all(isinstance(term, str) for term in row[2])
                     and isinstance(row[0], str)
                     and isinstance(row[1], str)
                     and _VERSION.fullmatch(row[1])
@@ -453,7 +492,7 @@ def _catalog_index(
             tool.annotations,
             tool.examples,
         ]
-        rows[name] = [tool.description, _digest(definition)]
+        rows[name] = [tool.description, _digest(definition), _input_terms(tool.input_schema)]
     if slot:
         encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         _save_schemas(*slot, _NamedTool(server, tuple(rows), encoded, _digest(rows)))
@@ -920,7 +959,10 @@ def _mcp_discovery_view(
         available_tools = _mcp_discovery_catalog(server, catalog, loader)
         available_names = tuple(sorted(available_tools))
         selected_names = _matching_descriptions(
-            {name: tool.description for name, tool in available_tools.items()}, query, stage_tools
+            {name: tool.description for name, tool in available_tools.items()},
+            {name: frozenset(_input_terms(tool.input_schema)) for name, tool in available_tools.items()}
+            if query else {},
+            query, stage_tools,
         )
         rows = [
             mcp_tool_discovery_row(
@@ -950,6 +992,7 @@ def _mcp_discovery_view(
 
 def _matching_descriptions(
     descriptions: dict[str, str],
+    inputs: dict[str, frozenset[str]],
     query: str | None,
     stage_tools: frozenset[str] | None,
 ) -> tuple[str, ...]:
@@ -960,11 +1003,14 @@ def _matching_descriptions(
     if not terms:
         return tuple(names)
     matches = []
+    parameter_matches = []
     for name in names:
         text = f"{name} {descriptions[name]}".casefold()
         if all(term in text for term in terms):
             matches.append(name)
-    return tuple(matches)
+        elif all(term in text or term in inputs[name] for term in terms):
+            parameter_matches.append(name)
+    return tuple(matches + parameter_matches)
 
 
 def _catalog_search(

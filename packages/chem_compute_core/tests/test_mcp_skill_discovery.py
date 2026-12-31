@@ -1,0 +1,112 @@
+"""Compact parameter lookup through both paths to the project and domain catalogs."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import jsonschema
+from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+LIST = "chem_compute_list_tools"
+
+
+def guide(*args):
+    path = Path(__file__).resolve().parents[3] / ".codex/skills/chem-knowledge/guide.py"
+    return json.loads(subprocess.check_output([sys.executable, "-B", str(path), *args, "--json"]))
+
+
+def test_nested_names_actions_and_refresh_are_scoped_to_public_inputs():
+    module = load_mcp_module("mcp_discovery")
+    registry = load_mcp_module("mcp_tool_registry")
+    fields = {
+        "operation": {"enum": ["review_run"]},
+        "user_input": {"default": "default_sentinel"},
+        "nested": {"items": {"$ref": "#/$defs/cycle"}},
+    }
+    schema = {
+        "properties": fields,
+        "$defs": {
+            "cycle": {"properties": {"reused_token": {"$ref": "#/$defs/cycle"}}},
+            "unused": {"properties": {"unused_sentinel": {}}},
+        },
+    }
+
+    def catalog(_):
+        return {
+            name: registry.ToolSpec(
+                name=name,
+                description=description,
+                input_schema=public,
+                handler=lambda _: {},
+                output_schema={"properties": {"output_sentinel": {}}},
+            )
+            for name, description, public in (
+                ("first", "demo", schema),
+                ("second", "demo reused_token", {}),
+            )
+        }
+
+    def lookup(q, **kwargs):
+        return module.chem_compute_list_tools(
+            dict(server="compute", query=q, **kwargs), catalog=catalog
+        )
+
+    for detail in ("index", "input", "full"):
+        hits = lookup("DEMO Reused_Token", detail=detail)
+        assert [r["name"] for r in hits["tools"]] == ["second", "first"]
+    first = lookup("reused_token", limit=1)
+    cursor = first["next_call"]["arguments"]
+    assert module.chem_compute_list_tools(cursor, catalog=catalog)["tools"][0]["name"] == "first"
+    assert lookup("review_run", limit=2)["match_count"] == 1
+    for miss in ("review_ru", "unused_sentinel", "output_sentinel", "default_sentinel"):
+        assert not lookup(miss)["tools"]
+    del fields["nested"]
+    stale = module.chem_compute_list_tools(dict(cursor, refresh=True), catalog=catalog)
+    assert stale["error"]["code"] == "catalog_version_mismatch"
+
+
+def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
+    (hit,) = guide("--examples", "按反应计量求分步自由能和限制电位", "--limit", "1")
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        assert (
+            call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["status"]
+            == "ok"
+        )
+        for index, query in enumerate(
+            ("vasp_adsorbate_harmonics", "vasp_sources", "plot_path_id", "potential_comparison"), 3
+        ):
+            result = call_mcp_tool(
+                process, LIST, dict(server=hit["server"], query=query, detail="index"), index
+            )
+            assert hit["tool"] in {row["name"] for row in result["tools"]}
+            assert all("inputSchema" not in row for row in result["tools"])
+        result = call_mcp_tool(
+            process,
+            LIST,
+            dict(search_servers=["compute", "visualization"], query="kinetic_sweep", limit=5),
+            7,
+        )
+        assert {"chem_compute_campaign_plan_followups", "visualization_scientific_plot"} <= {
+            row["name"] for row in result["tools"]
+        }
+        result = call_mcp_tool(
+            process,
+            LIST,
+            dict(server=hit["server"], query="plot_path_id potential_comparison", detail="input"),
+            8,
+        )
+        (selected,) = result["tools"]
+        assert selected["name"] == hit["tool"]
+        data = guide("--example", hit["id"])["template"]
+        data["che_profile"].update(
+            plot_path_id="peroxide", potential_comparison={"condition_index": 0, "window_v": [0, 1]}
+        )
+        jsonschema.validate(data, selected["inputSchema"])
+        response = call_mcp_tool(process, selected["name"], data, 9)
+        report = response["che_profile"]["potential_comparison"]
+        assert report["pathways"][0]["limiting_steps"] == ["form", "release"]
+        assert report["pathways"][1]["status"] == "unresolved"
