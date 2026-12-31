@@ -231,14 +231,28 @@ export class StructureControls {
     if (!this.viewer) return;
     this.stage.focus(); this.viewer.eventHandlers.transformControls.enterMode(mode, this.viewer.eventHandlers.currentMousePosition);
   }
+  // Temporary WEAS selections contain only real atom indices. Their change
+  // events must not replace the user's ordered picks (including image offsets).
+  private withNativeSelection(indices: number[], operation: () => void): void {
+    const avr = this.viewer.avr;
+    const previous = [...avr.selectedAtomsIndices], picks = [...this.selectedSites];
+    try {
+      avr.selectedAtomsIndices = indices;
+      operation();
+    } finally {
+      this.selectedSites.splice(0, this.selectedSites.length, ...picks);
+      avr.selectedAtomsIndices = previous;
+      this.refreshSelection();
+    }
+  }
   applyPreset(preset: string): void {
     if (!this.viewer) return;
     const view = cameraView(this.viewer), avr = this.viewer.avr;
-    const selected = [...avr.selectedAtomsIndices]; avr.selectedAtomsIndices = [];
-    avr.bondManager.bondRadius = 0.05;
-    avr.applyState({ modelStyle: 1, colorBy: "Element", colorType: "CPK", atomLabelType: "None", materialType: "Standard", atomScale: preset === "crystal.v1" ? 0.45 : 0.8 }, { redraw: "full" });
+    this.withNativeSelection([], () => {
+      avr.bondManager.bondRadius = 0.05;
+      avr.applyState({ modelStyle: 1, colorBy: "Element", colorType: "CPK", atomLabelType: "None", materialType: "Standard", atomScale: preset === "crystal.v1" ? 0.45 : 0.8 }, { redraw: "full" });
+    });
     this.labels.value = "None"; this.cell.checked = this.source?.pbc.some(Boolean) || false; this.axes.checked = this.cell.checked;
-    avr.selectedAtomsIndices = selected;
     this.updateDisplay(); this.styleMaterials();
     if (preset === "coordination.v1") this.showPolyhedra();
     restoreCamera(this.viewer, view); this.viewer.tjs.render();
@@ -299,9 +313,9 @@ export class StructureControls {
         apply.onclick = () => {
           const next = inputs.map((input: HTMLInputElement) => Number(input.value));
           if (!next.every(Number.isFinite)) { this.notify("坐标须为有限数值（Å）。", true); return; }
-          const old = [...this.viewer.avr.selectedAtomsIndices]; this.viewer.avr.selectedAtomsIndices = [site.index];
-          this.viewer.ops.transform.TranslateOperation({ vector: next.map((value: number, axis: number) => value - atoms.positions[site.index][axis]) });
-          this.viewer.avr.selectedAtomsIndices = old;
+          this.withNativeSelection([site.index], () => {
+            this.viewer.ops.transform.TranslateOperation({ vector: next.map((value: number, axis: number) => value - atoms.positions[site.index][axis]) });
+          });
         }; controls.append(apply); this.selection.append(controls);
       }
     });
@@ -396,13 +410,13 @@ export class StructureControls {
     if (!this.viewer || !this.source) return;
     const cutoff = Number(this.polyDistance.value); if (!(cutoff > 0)) throw new Error("配位距离须大于零（Å）。");
     const center = this.polyCenter.value, neighbors = this.polyNeighbor.value.split(/[ ,]+/).filter(Boolean);
-    const avr = this.viewer.avr, view = cameraView(this.viewer), selection = [...avr.selectedAtomsIndices];
+    const avr = this.viewer.avr, view = cameraView(this.viewer);
     // Bond settings are only a display neighbour graph, never an engine input.
     for (const [key, setting] of Object.entries(avr.bondManager.settings) as [string, any][]) {
       if (key.split("-").includes(center)) setting.max = neighbors.length && !neighbors.some(element => key.split("-").includes(element)) ? 0 : cutoff;
     }
-    avr.selectedAtomsIndices = avr.atoms.symbols.map((symbol: string, index: number) => symbol === center ? index : -1).filter((index: number) => index >= 0);
-    avr.modelStyle = 2; avr.selectedAtomsIndices = selection;
+    const centers = avr.atoms.symbols.map((symbol: string, index: number) => symbol === center ? index : -1).filter((index: number) => index >= 0);
+    this.withNativeSelection(centers, () => { avr.modelStyle = 2; });
     avr.drawModels(); this.styleMaterials();
     const mesh = avr.polyhedraManager.mesh;
     if (mesh?.material) { mesh.material.transparent = true; mesh.material.opacity = Number(this.polyOpacity.value); mesh.material.depthWrite = false; }
@@ -433,13 +447,17 @@ export class StructureControls {
     if (config.display?.bond_radius !== undefined && (!Number.isFinite(config.display.bond_radius) || config.display.bond_radius <= 0 || config.display.bond_radius > 2)) throw new Error("视图配置的显示键半径无效。");
     this.preset.value = config.preset; this.applyPreset(config.preset);
     this.background.value = config.background; this.labels.value = config.labels; this.cell.checked = config.cell; this.axes.checked = config.axes; this.legend.checked = config.legend;
-    if (config.display) {
-      const avr = this.viewer.avr, selected = [...avr.selectedAtomsIndices]; avr.selectedAtomsIndices = [];
-      if (config.display.bond_radius !== undefined) avr.bondManager.bondRadius = config.display.bond_radius;
-      avr.applyState({ atomScale: config.display.atom_scale }, { redraw: "none" });
-      const settings = avr.atomManager.toPlainSettings();
-      for (const [symbol, value] of Object.entries(config.display.species)) settings[symbol] = { ...settings[symbol], color: value.color, radius: value.radius };
-      avr.atomManager.setSettings(settings); avr.selectedAtomsIndices = selected; this.styleMaterials(); this.refreshLegend();
+    const display = config.display;
+    if (display) {
+      const avr = this.viewer.avr;
+      this.withNativeSelection([], () => {
+        if (display.bond_radius !== undefined) avr.bondManager.bondRadius = display.bond_radius;
+        avr.applyState({ atomScale: display.atom_scale }, { redraw: "none" });
+        const settings = avr.atomManager.toPlainSettings();
+        for (const [symbol, value] of Object.entries(display.species)) settings[symbol] = { ...settings[symbol], color: value.color, radius: value.radius };
+        avr.atomManager.setSettings(settings);
+      });
+      this.styleMaterials(); this.refreshLegend();
     }
     this.viewer.avr.boundary = config.boundary; this.updateDisplay(); restoreCamera(this.viewer, config.camera); this.viewer.tjs.render();
     if (config.image) { this.imageSize = { width: config.image.width, height: config.image.height }; this.lastImageOptions = { width: config.image.width, height: config.image.height, transparent: config.image.transparent ?? false, cell: config.image.cell ?? this.cell.checked, axes: config.image.axes ?? this.axes.checked, labels: config.image.labels ?? true, measurements: config.image.measurements ?? true, legend: config.image.legend ?? this.legend.checked }; }

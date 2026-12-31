@@ -11,6 +11,8 @@ async function api(resource, method = "GET", body) { const response = await fetc
 (async () => {
   await require("./live-target.cjs").fixture(origin, process.env.CHEM_COMPUTE_WORKBENCH_PROJECT_ROOT, project);
   const source = await api("structures/POSCAR"), textPath = `installed-${stamp}.txt`, candidatePath = `installed-${stamp}.vasp`;
+  const periodic = require("./structure-image-offsets.cjs"), crystalPath = `offsets-${stamp}.vasp`;
+  await api(`contents/${crystalPath}`, "PUT", { base_sha256: null, type: "file", format: "text", content: periodic.crystal }); created.push(crystalPath);
   await api(`contents/${textPath}`, "PUT", { base_sha256: null, type: "file", format: "text", content: "explicit installed file smoke\n" }); created.push(textPath);
   const browser = await chromium.launch({ executablePath: process.env.CHEM_COMPUTE_BROWSER || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
@@ -53,10 +55,15 @@ async function api(resource, method = "GET", body) { const response = await fetc
     const fieldLoadCount = fieldRequests.length, stage = page.locator(".wb-workspace:not([hidden]) .wb-weas-stage"), rect = await stage.boundingBox(); await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2); await page.mouse.wheel(0, -100); await page.mouse.down(); await page.mouse.move(rect.x + rect.width / 2 + 50, rect.y + rect.height / 2 + 20, { steps: 4 }); await page.mouse.up(); assert.equal(fieldRequests.length, fieldLoadCount);
     await page.screenshot({ path: path.join(evidence, "installed-field.png") }); await page.getByRole("button", { name: "释放三维资源", exact: true }).click(); assert.equal(await stage.locator("canvas").count(), 0);
     await openStructure("water.gjf"); assert.equal(await page.locator(".wb-workspace:not([hidden]) .wb-weas-stage canvas").count(), 1);
+    await page.reload();
+    await openStructure(crystalPath);
+    await periodic.checkOffsets(page);
+    await page.getByRole("button", { name: "撤销", exact: true }).click();
+    assert.equal((await api(`contents/${crystalPath}`)).content, periodic.crystal);
     const manifestBytes = Buffer.from(await (await fetch(origin + "/workbench-assets/asset-manifest.json")).arrayBuffer()), manifest = JSON.parse(manifestBytes);
     const runtimeBytes = Buffer.from(await (await fetch(origin + "/workbench-assets/workbench.js")).arrayBuffer()); assert.equal(hash(runtimeBytes), manifest.sha256["workbench-assets/workbench.js"]);
     assert.deepEqual(errors, []); assert.equal(network.filter(url => !url.startsWith(origin + "/") && !url.startsWith("data:")).length, 0); assert.equal(writes.filter(item => /\/(submit|cancel|probe)(?:\?|$)/.test(item.url)).length, 0);
-    const result = { status: "passed", origin, project, created, browser: await browser.version(), actual_page: "workbench.html; shipped assets; no test harness", checks: ["Jupyter explicit text save", "native candidate preview/adopt/UndoRedo", "scientific candidate new file/readback with source preserved", "exact transparent PNG download", "associated signed field and local camera interaction", "release/reopen native viewer", "same-origin offline runtime", "installed manifest/runtime hash"], image, network_requests: network.length, field_requests: fieldRequests.length, errors, manifest_sha256: hash(manifestBytes), runtime_sha256: hash(runtimeBytes), writes };
+    const result = { status: "passed", origin, project, created, browser: await browser.version(), actual_page: "workbench.html; shipped assets; no test harness", checks: ["Jupyter explicit text save", "native candidate preview/adopt/UndoRedo", "scientific candidate new file/readback with source preserved", "exact transparent PNG download", "associated signed field and local camera interaction", "release/reopen native viewer", "explicit periodic offset survives edit/undo/redo", "same-origin offline runtime", "installed manifest/runtime hash"], image, network_requests: network.length, field_requests: fieldRequests.length, errors, manifest_sha256: hash(manifestBytes), runtime_sha256: hash(runtimeBytes), writes };
     fs.writeFileSync(path.join(evidence, "installed-result.json"), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result, null, 2));
   } catch (error) { await page.screenshot({ path: path.join(evidence, "installed-failure.png") }).catch(() => {}); fs.writeFileSync(path.join(evidence, "installed-failure.json"), JSON.stringify({ error: error.stack, errors, network, writes }, null, 2)); throw error; }
   finally { await browser.close(); }
