@@ -6,6 +6,7 @@ import math
 import os
 import struct
 import sys
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -45,6 +46,81 @@ def scaled_lattice(scale_line: str, rows: "list[str]") -> "tuple[list[list[float
     ):
         raise ValueError("poscar_lattice_invalid")
     return cell, volume
+
+
+def consume_charge_grids(
+    text: "Iterator[str]", grid: "list[str]", atoms: int, *, spinor: bool = False,
+) -> "tuple[int, int]":
+    """Consume finite FFT blocks and their native per-ion records exactly once."""
+    expected = int(grid[0]) * int(grid[1]) * int(grid[2])
+
+    def consume_numbers(number: int) -> None:
+        consumed = 0
+        while consumed < number:
+            tokens = next(text).split()
+            if not all(math.isfinite(float(token)) for token in tokens):
+                raise ValueError("chgcar_density_nonfinite")
+            consumed += len(tokens)
+        if consumed != number:
+            raise ValueError("chgcar_grid_invalid_length")
+
+    grids, augmentation, extra = 1, 0, 0
+    augmented: set[int] = set()
+    imaginary: set[int] = set()
+    try:
+        consume_numbers(expected)
+        for line in text:
+            tokens = line.split()
+            if not tokens:
+                continue
+            if (spinor and tokens[:4] == ["augmentation", "occupancies", "(imaginary", "part)"]
+                    and len(tokens) == 6):
+                atom, number = int(tokens[4]), int(tokens[5])
+                if atom not in augmented or atom in imaginary or number < 0 or extra:
+                    raise ValueError("chgcar_imaginary_augmentation_invalid")
+                consume_numbers(number)
+                imaginary.add(atom)
+            elif tokens[:2] == ["augmentation", "occupancies"] and len(tokens) == 4:
+                atom, number = int(tokens[2]), int(tokens[3])
+                if not 1 <= atom <= atoms or number < 0 or extra:
+                    raise ValueError("chgcar_augmentation_invalid")
+                consume_numbers(number)
+                if atom in augmented:
+                    raise ValueError("chgcar_augmentation_duplicate")
+                augmented.add(atom)
+                augmentation += 1
+            elif tokens == grid:
+                if extra not in (0, atoms):
+                    raise ValueError("chgcar_intergrid_record_invalid")
+                if augmented and len(augmented) != atoms:
+                    raise ValueError("chgcar_augmentation_incomplete")
+                augmented.clear()
+                imaginary.clear()
+                extra = 0
+                consume_numbers(expected)
+                grids += 1
+            elif all("." in token and math.isfinite(float(token)) for token in tokens):
+                # VASP 6 can write one value per ion before the spin grid.
+                # As in pymatgen's VolumetricData.parse_file, this is not FFT data.
+                if imaginary:
+                    # A spinor file can include a single numeric metadata
+                    # record before each magnetization grid.
+                    if extra:
+                        raise ValueError("chgcar_intergrid_record_invalid")
+                    extra = atoms
+                else:
+                    extra += len(tokens)
+                if extra > atoms:
+                    raise ValueError("chgcar_intergrid_record_invalid")
+            else:
+                raise ValueError("chgcar_unrecognized_trailing_content")
+    except StopIteration as exc:
+        raise ValueError("chgcar_grid_or_augmentation_truncated") from exc
+    if extra:
+        raise ValueError("chgcar_unrecognized_trailing_content")
+    if augmentation and (augmentation != grids * atoms or len(augmented) != atoms):
+        raise ValueError("chgcar_augmentation_incomplete")
+    return grids, augmentation
 
 
 def inspect_file(path: str, name: str) -> "dict[str, Any]":
@@ -92,7 +168,7 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
                 digest.update(chunk)
         else:
             # Validate and hash the same bytes in one pass through every density grid.
-            def records():
+            def records() -> "Iterator[str]":
                 for line in stream:
                     digest.update(line)
                     yield line.decode("utf-8", errors="replace")
@@ -120,59 +196,7 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
             grid = next(line.split() for line in text if line.strip())
             if len(grid) != 3 or not all(v.isdigit() and int(v) > 0 for v in grid):
                 raise ValueError("chgcar_grid_invalid")
-            expected = int(grid[0]) * int(grid[1]) * int(grid[2])
-
-            def consume_numbers(number: int) -> None:
-                consumed = 0
-                while consumed < number:
-                    tokens = next(text).split()
-                    if not all(math.isfinite(float(token)) for token in tokens):
-                        raise ValueError("chgcar_density_nonfinite")
-                    consumed += len(tokens)
-                if consumed != number:
-                    raise ValueError("chgcar_grid_invalid_length")
-
-            grids, augmentation, extra = 1, 0, 0
-            atoms = sum(counts)
-            augmented: set[int] = set()
-            try:
-                consume_numbers(expected)
-                for line in text:
-                    tokens = line.split()
-                    if not tokens:
-                        continue
-                    if tokens[:2] == ["augmentation", "occupancies"] and len(tokens) == 4:
-                        atom, number = int(tokens[2]), int(tokens[3])
-                        if not 1 <= atom <= atoms or number < 0 or extra:
-                            raise ValueError("chgcar_augmentation_invalid")
-                        consume_numbers(number)
-                        if atom in augmented:
-                            raise ValueError("chgcar_augmentation_duplicate")
-                        augmented.add(atom)
-                        augmentation += 1
-                    elif tokens == grid:
-                        if extra not in (0, atoms):
-                            raise ValueError("chgcar_intergrid_record_invalid")
-                        if augmented and len(augmented) != atoms:
-                            raise ValueError("chgcar_augmentation_incomplete")
-                        augmented.clear()
-                        extra = 0
-                        consume_numbers(expected)
-                        grids += 1
-                    elif all("." in token and math.isfinite(float(token)) for token in tokens):
-                        # VASP 6 can write one value per ion before the spin grid.
-                        # As in pymatgen's VolumetricData.parse_file, this is not FFT data.
-                        extra += len(tokens)
-                        if extra > atoms:
-                            raise ValueError("chgcar_intergrid_record_invalid")
-                    else:
-                        raise ValueError("chgcar_unrecognized_trailing_content")
-            except StopIteration as exc:
-                raise ValueError("chgcar_grid_or_augmentation_truncated") from exc
-            if extra:
-                raise ValueError("chgcar_unrecognized_trailing_content")
-            if augmentation and (augmentation != grids * atoms or len(augmented) != atoms):
-                raise ValueError("chgcar_augmentation_incomplete")
+            grids, augmentation = consume_charge_grids(text, grid, sum(counts))
             result.update(
                 atom_counts=counts,
                 symbols=symbols,

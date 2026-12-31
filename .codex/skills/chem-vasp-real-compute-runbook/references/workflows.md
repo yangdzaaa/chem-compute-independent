@@ -377,6 +377,8 @@ Inspect current schemas for operation-specific resource and write limits.
 
 物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。本地固定密度（ICHARG=11）预检另查 `details.fixed_density_geometry`。它比较 CHGCAR 结构头与 POSCAR 的晶胞、逐行元素和坐标，允许周期等价位置，不把同种原子互换当作相同顺序。若不符，重新选择对应静态密度，不要单独重排 POSCAR。无法解析或远端仅有文件元数据时为 `unverified`，须另核对。即使 `matched` 也只代表几何相符，不验证密度网格内容、自旋通道、方法、来源或自洽收敛。ICHARG=1 只用作初始密度，不沿用这一固定几何判据。
 
+进一步用 `chem_compute_project_prepare` 为 `task_family=dos` 或 `band` 准备 ICHARG=11 固定密度任务时，原输入包及 `input_paths` 中母 CHGCAR 的字节会按 `scientific_spec.vasp_parent_artifacts.CHGCAR` 复核。必须显式 `LCHARG=.FALSE.`。即使哈希相符也会检查网格数值是否完整、有限，以及标量、共线双通道或非共线四分量是否相符。遇到 `vasp_chgcar_spin_grid_count_mismatch` 时核实母任务的自旋设置并取回原文件，不要为了通过检查擅改 ISPIN。该检查不证明母计算已收敛或方法一致。
+
 ```json mcp=vasp_task_family_check case=band_preflight
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/bands","task_family":"band","mode":"preflight"}}
 ```

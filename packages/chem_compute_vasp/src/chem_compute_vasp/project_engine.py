@@ -242,11 +242,22 @@ def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, s
                 grid = next(line.split() for line in stream if line.strip())
                 if len(grid) != 3 or any(int(size) <= 0 for size in grid):
                     raise ValueError("invalid_grid")
-                first_value = next(line.split()[0] for line in stream if line.strip())
-                if not math.isfinite(float(first_value)):
-                    raise ValueError("invalid_grid_data")
+                if icharg == 11 and family in {"dos", "band"}:
+                    from chem_compute_vasp.checkpoint_probe import consume_charge_grids
+
+                    spinor = bool(incar.get("LSORBIT") or incar.get("LNONCOLLINEAR"))
+                    grids, _ = consume_charge_grids(stream, grid, len(parent), spinor=spinor)
+                else:
+                    grids = None
+                    first_value = next(line.split()[0] for line in stream if line.strip())
+                    if not math.isfinite(float(first_value)):
+                        raise ValueError("invalid_grid_data")
         except (IndexError, StopIteration, ValueError, ParseError) as exc:
+            if str(exc).startswith("chgcar_"):
+                raise ValueError("vasp_" + str(exc)) from exc
             raise ValueError("vasp_chgcar_geometry_or_grid_header_invalid") from exc
+        if grids is not None and grids != (4 if spinor else int(incar.get("ISPIN", 1))):
+            raise ValueError("vasp_chgcar_spin_grid_count_mismatch")
         if (list(parent.symbols) != [site.specie.symbol for site in structure.structure]
                 or not np.allclose(parent.cell.array, structure.structure.lattice.matrix, rtol=0, atol=1e-6)):
             raise ValueError("vasp_chgcar_cell_or_species_mismatch")

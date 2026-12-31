@@ -301,3 +301,66 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
     finally:
         process.kill()
         process.wait()
+
+
+def test_project_fixed_density_dos_requires_all_spin_grids_even_with_matching_digest(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    project = tmp_path / "project"
+    static = project / "03_计算" / "scf"
+    static.mkdir(parents=True)
+    source = project / "01_原始" / "dos"
+    source.mkdir(parents=True)
+    for name, content in {"POSCAR": POSCAR, "KPOINTS": KPOINTS, "POTCAR": POTCAR}.items():
+        (source / name).write_text(content)
+    (source / "INCAR").write_text("ENCUT=400\nNSW=0\nICHARG=11\nISPIN=2\nLCHARG=.FALSE.\nNEDOS=101\n")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    density = static / "CHGCAR"
+    total = POSCAR + "\n1 1 2\n1.0 1.0\n"
+    spin = "1 1 2\n0.2 -0.2\n"
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    }) as server:
+        initialize_mcp(server)
+
+        def plan(name, text):
+            density.write_text(text)
+            digest = hashlib.sha256(density.read_bytes()).hexdigest()
+            return call_mcp_tool(server, "chem_compute_project_prepare", {
+                "task_id": name, "task_family": "dos", "engine": "vasp", "backend": "local",
+                "project_root": str(project), "source_directory": str(source),
+                "workdir": str(project / "03_计算" / (name + "_01")), "execute": False,
+                "input_paths": [str(density)], "scientific_spec": {"vasp_parent_artifacts": {"CHGCAR": digest}},
+            })
+
+        cases = {
+            "ok": total + spin,
+            "truncated": total + "1 1 2\n0.2\n",
+            "nonfinite": total + "1 1 2\n0.2 nan\n",
+            "scalar": total,
+            "metadata": total + "-0.00300\n" + spin,
+        }
+        reports = {name: plan(name, text) for name, text in cases.items()}
+        assert reports["ok"]["status"] == "planned", reports["ok"].get("blockers")
+        assert {name: r["status"] for name, r in reports.items()} == {
+            "ok": "planned", "truncated": "blocked", "nonfinite": "blocked",
+            "scalar": "blocked", "metadata": "planned",
+        }
+        for name, reason in {
+            "truncated": "vasp_chgcar_grid_or_augmentation_truncated",
+            "nonfinite": "vasp_chgcar_density_nonfinite",
+            "scalar": "vasp_chgcar_spin_grid_count_mismatch",
+        }.items():
+            assert reason in reports[name]["blockers"]
+
+        (source / "INCAR").write_text("ENCUT=400\nNSW=0\nICHARG=11\nLNONCOLLINEAR=T\nLCHARG=.FALSE.\nNEDOS=101\n")
+        paw = "augmentation occupancies 1 2\n0.1 0.2\naugmentation occupancies (imaginary part) 1 2\n0.1 -0.1\n"
+        part = "0.0E+00 0.0E+00 2.0E+00 0.0E+00\n" + spin + paw
+        assert plan("spinor", total + paw + part * 3)["status"] == "planned"
+        assert plan("spinor-missing", total + paw + part * 2)["status"] == "blocked"
