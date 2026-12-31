@@ -406,7 +406,7 @@ def test_local_order_from_saved_signed_fluxes(project_session, tmp_path):
 
 
 def test_local_order_does_not_convert_missing_stationarity_or_resolution_to_zero():
-    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, _local_order
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, _local_response
 
     opts = RecordedSweep(axis="activity", activity_species="A", metric="reservoir_production_per_site_s",
                          species="B", local_order_indices=[0, 1, 2])
@@ -416,12 +416,59 @@ def test_local_order_does_not_convert_missing_stationarity_or_resolution_to_zero
                 prediction=dict(steady_window="within_tolerance", reservoir_production_per_site_s={"B": a**-2}))
         for i, a in enumerate((.9, 1., 1.2))
     }
-    assert _local_order(opts, rows)["value"] == pytest.approx(-2)
+    assert _local_response(opts, rows)["value"] == pytest.approx(-2)
     rows[1]["prediction"]["steady_window"] = "not_evaluated"
-    assert _local_order(opts, rows)["reason"] == "stationary_samples_not_supported"
+    assert _local_response(opts, rows)["reason"] == "stationary_samples_not_supported"
     rows[1]["prediction"]["steady_window"] = "within_tolerance"
     for resolution in (None, 1.):
         rows[1]["flux_resolution_per_site_s"] = resolution
-        result = _local_order(opts, rows)
+        result = _local_response(opts, rows)
         assert "value" not in result
         assert result["reason"] == "net_production_not_resolved_positive"
+
+
+def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+    from _mcp_test_helpers import skill_example
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_artifact, sweep_csv
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    tool = "chem_compute_campaign_plan_followups"
+    run = getattr(load_mcp_module("mcp_campaign_tools"), tool)
+    task = skill_example("chem-reaction-kinetics", tool, case="branch-rate-control",
+                         reference="product-control.md")["task"]
+    item, = task.pop("items")
+    handoff = item["handoff"]
+    handoff.pop("steady_review")
+    handoff["sample_times_s"] = [15, 20]
+    temperatures = handoff["condition_sweep"]["temperatures"]
+    temperatures.append(dict(temperatures[0], temperature_k=330, evidence="synthetic-330"))
+    stored = run(dict(task=dict(task, items=[item])))
+    assert stored["status"] == "ok"
+    opts = dict(axis="temperature_k", metric="reservoir_production_per_site_s", species="B",
+                local_activation_indices=[0, 2, 4])
+    read = dict(task, since_token=stored["snapshot_token"],
+                snapshot_page=dict(inspect=dict(task_id="branch", kinetic_sweep=opts)))
+    reply = run(dict(task=read))
+    assert reply.get("solver_invocations") == 0, reply.get("caveats")
+    result = reply["kinetic_sweep"]["local_activation_ev"]
+    # Equal rates give r_B = k/4 with k proportional to T exp(-0.76 eV / kBT).
+    # Differentiate the interpolant through three known log rates against 1/T.
+    q0, q1, q2 = (1 / t for t in (300, 310, 330))
+    logs = [math.log(t) - .76 * electron_volt / (Boltzmann * t) for t in (300, 310, 330)]
+    weights = [(q1-q2)/((q0-q1)*(q0-q2)), 1/(q1-q0)+1/(q1-q2), (q1-q0)/((q2-q0)*(q2-q1))]
+    expected = -Boltzmann / electron_volt * sum(w*y for w, y in zip(weights, logs, strict=True))
+    assert result["value"] == pytest.approx(expected, abs=1e-8)
+    assert result["left_ev"] < expected < result["right_ev"]
+    assert result["points"][2]["temperature_evidence"] == "synthetic-330"
+    report, receipt = sweep_artifact(read, tmp_path, table=True)
+    assert receipt["local_activation_ev"]["indices"] == [0, 2, 4]
+    rows = list(csv.DictReader(io.StringIO(sweep_csv(report, stored["snapshot_token"]))))
+    assert sum(bool(row["local_activation_ev"]) for row in rows) == 1
+    assert float(rows[2]["local_activation_ev"]) == pytest.approx(expected)
+    for indices, reason in [([0, 2, 5], "other_conditions_differ"), ([1, 3, 5], "net_production_not_resolved_positive"),
+                            ([0, 4, 2], "positive_increasing_temperatures_required")]:
+        opts["local_activation_indices"] = indices
+        invalid = run(dict(task=read))["kinetic_sweep"]["local_activation_ev"]
+        assert "value" not in invalid and invalid["reason"] == reason

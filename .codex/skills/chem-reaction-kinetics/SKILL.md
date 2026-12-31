@@ -2159,6 +2159,31 @@ terminal sample window (not proof of unique steady state). Missing or
 incompatible points return a reason, not a fitted zero. Keep the
 three indices with the result when exporting the sweep CSV.
 
+### Apparent activation energy · 已保存的温度扫描求局部表观活化能
+
+Select three existing indices in increasing K. Each must have its own
+temperature evidence, a resolved positive net product rate and a
+supported terminal sample window. Hold reservoir activities, pH and
+electrode potential on **one chosen scale** fixed. Changing scales can
+change which thermal triplets qualify. Do not apply another CHE correction.
+
+**Fragment:** Merge into the original batch scope and supply its snapshot token.
+
+```json mcp=chem_compute_campaign_plan_followups case=local-activation-energy
+{"task":{"snapshot_page":{"inspect":{"task_id":"scan","kinetic_sweep":{
+  "axis":"temperature_k","species":"B","metric":"reservoir_production_per_site_s",
+  "local_activation_indices":[0,2,4]}}}}}
+```
+
+`local_activation_ev.value` estimates −kB d ln(net production) / d(1/T)
+in eV at the middle temperature. `left_ev` and `right_ev` are signed
+two-point estimates. The central result weights them by the opposite
+reciprocal-temperature spacing. Compare both sides and the inputs in
+`points`; curvature or noise may make this window unrepresentative.
+Only the middle row carries the value in a sweep CSV. A change in
+coverage or prefactor can affect this slope: it is **not** an elementary
+barrier, a mechanism assignment or a global Arrhenius fit.
+
 ### Coverage versus reservoir activity · 表面覆盖度随活度变化
 
 **Recorded:** 用已存的等温扫描作图，替换批次、令牌、任务和物种名。活度无量纲，不是压力。

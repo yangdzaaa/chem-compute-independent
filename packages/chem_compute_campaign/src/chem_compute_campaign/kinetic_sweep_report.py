@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 
 from chem_compute_core.electrochemistry import nernst_ev_per_ph
 from pydantic import Field
+from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
 from .kinetic_site_pool import project_pool, selected_pool, site_pools
@@ -40,6 +41,10 @@ class RecordedSweep(SweepPlot):
         default=None, min_length=3, max_length=3,
         description="Three recorded indices in increasing activity order for a local net production slope.",
     )
+    local_activation_indices: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None, min_length=3, max_length=3,
+        description="Three recorded indices in increasing K for apparent activation energy from net production.",
+    )
     compare: ProductComparison | None = None
     barrier_variant: BarrierVariant | None = None
     page_ids: list[Name] = Field(default_factory=list)
@@ -49,6 +54,10 @@ class RecordedSweep(SweepPlot):
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.local_activation_indices and (
+            self.axis != "temperature_k" or self.metric != "reservoir_production_per_site_s" or self.barrier_variant
+        ):
+            raise ValueError("local_activation_requires_temperature_and_net_reservoir_production")
         if self.local_order_indices and (
             self.axis != "activity" or self.metric != "reservoir_production_per_site_s" or self.barrier_variant
         ):
@@ -215,7 +224,7 @@ def _observation(raw: dict[str, Any], options: RecordedSweep) -> dict[str, Any]:
             potential_v=row["potential_v"] + sign * nernst_ev_per_ph(row["temperature_k"]) * row["ph"],
         )
     prediction = raw.get("prediction", {})
-    if options.local_order_indices and raw["index"] in options.local_order_indices:
+    if raw["index"] in (options.local_order_indices or options.local_activation_indices or []):
         row["flux_resolution_per_site_s"] = prediction.get("flux_resolution_per_site_s", {}).get(options.species)
         row["review_status"] = prediction.get("steady_review", {}).get("status")
     pair = options.compare
@@ -384,8 +393,9 @@ def recorded_sweep(
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
     if options.compare:
         result["comparison"] = comparison
-    if options.local_order_indices:
-        result["local_order"] = _local_order(options, rows)
+    if options.local_order_indices or options.local_activation_indices:
+        key = "local_order" if options.local_order_indices else "local_activation_ev"
+        result[key] = _local_response(options, rows)
     if options.include_table:
         result["table"] = table
     if options.include_plot:
@@ -395,14 +405,17 @@ def recorded_sweep(
     return result
 
 
-def _local_order(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> dict[str, Any]:
-    """Quadratic derivative on three user-selected, possibly nonuniform log activities."""
+def _local_response(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """Quadratic derivative at the middle sample in ln(activity) or 1/T."""
+    thermal = bool(options.local_activation_indices)
     points: list[dict[str, Any]] = []
-    for index in options.local_order_indices or []:
+    for index in options.local_order_indices or options.local_activation_indices or []:
         row = rows.get(index, {})
         pred = row.get("prediction", {})
         points.append(dict(
-            **{k: row[k] for k in ("temperature_evidence", "control_source", "reason") if k in row},
+            **{k: row[k] for k in (
+                "temperature_evidence", "control_source", "reason", "native_potential_scale", "native_potential_v",
+            ) if k in row},
             index=index, status=row.get("status", "missing"), activity=row.get("activity"),
             reservoir=row.get("reservoir"), temperature_k=row.get("temperature_k"),
             potential_v=row.get("potential_v"), potential_scale=row.get("potential_scale"), ph=row.get("ph"),
@@ -414,20 +427,26 @@ def _local_order(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> dic
         points=points, status="unavailable", definition="d ln(net production) / d ln(activity)",
         scope="three_recorded_points_at_middle_activity",
     )
+    if thermal:
+        out.update(definition="-k_B d ln(net production) / d(1/T)", unit="eV",
+                   scope="three_recorded_points_at_middle_temperature")
     if any(p["status"] == "missing" for p in points):
         return dict(out, reason="condition_not_recorded")
-    if any(p["value"] is None or p["activity"] is None for p in points):
-        return dict(out, reason="rate_or_activity_unavailable")
+    if any(p["value"] is None or p[options.axis] is None for p in points):
+        return dict(out, reason="rate_or_temperature_unavailable" if thermal else "rate_or_activity_unavailable")
+    if thermal and not all(p.get("temperature_evidence") for p in points):
+        return dict(out, reason="temperature_evidence_unavailable")
     fixed = {
-        (p["temperature_k"], p["potential_v"], p["potential_scale"], p["ph"],
-         tuple(sorted((key, value) for key, value in p["reservoir"]["activities"].items()
+        (None if thermal else p["temperature_k"], p["potential_v"], p["potential_scale"], p["ph"],
+         tuple(sorted((key, value) for key, value in (p["reservoir"] or {}).get("activities", {}).items()
                       if key != options.activity_species))) for p in points
     }
     if len(fixed) != 1:
         return dict(out, reason="other_conditions_differ")
-    a, b, c = [p["activity"] for p in points]
+    a, b, c = [p[options.axis] for p in points]
     if not 0 < a < b < c:
-        return dict(out, reason="positive_increasing_activities_required")
+        axis = "temperatures" if thermal else "activities"
+        return dict(out, reason=f"positive_increasing_{axis}_required")
     if any(p["steady_window"] != "within_tolerance" or p["review_status"] not in {
         None, "consistent_sampled_endpoints"
     } for p in points):
@@ -444,6 +463,17 @@ def _local_order(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> dic
         return math.log(y) - math.log(x)
 
     x, y, z = [p["value"] for p in points]
+    if thermal:
+        # Positive spacings in -1/T; preserve the sign of both log-rate changes.
+        low, high = (b - a) / b / a, (c - b) / c / b
+        if not 0 < low < math.inf or not 0 < high < math.inf:
+            return dict(out, reason="reciprocal_temperature_spacing_unresolved")
+        kb = Boltzmann / elementary_charge
+        left, right = kb * delta(x, y) / low, kb * delta(y, z) / high
+        if not (math.isfinite(left) and math.isfinite(right)):
+            return dict(out, reason="activation_energy_unresolved")
+        return dict(out, status="ok", left_ev=left, right_ev=right,
+                    value=left * (high / (low + high)) + right * (low / (low + high)))
     low, high = delta(a, b), delta(b, c)
     left, right = delta(x, y) / low, delta(y, z) / high
     return dict(out, status="ok", left_slope=left, right_slope=right,

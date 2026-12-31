@@ -62,9 +62,10 @@ def sweep_artifact(
             "failed_indices", "conflict_indices", "barrier_contrast", "excluded_pages", "omitted_reasons",
         ) if key in report
     }
-    if order := report.get("local_order"):
-        receipt["local_order"] = {k: v for k, v in order.items() if k != "points"}
-        receipt["local_order"]["indices"] = [point["index"] for point in order["points"]]
+    for key in ("local_order", "local_activation_ev"):
+        if response := report.get(key):
+            receipt[key] = {k: v for k, v in response.items() if k != "points"}
+            receipt[key]["indices"] = [point["index"] for point in response["points"]]
     if "barrier_hypothesis" in report["condition_context"]:
         receipt["barrier_hypothesis"] = report["condition_context"]["barrier_hypothesis"]
     receipt.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"])
@@ -104,12 +105,15 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     if report.get("axis") == "activity":
         fields.append("activity")
         shared.update(activity_species=report["activity_species"], activity_unit=report["axis_unit"])
-    order = report.get("local_order")
-    if order:
-        fields.extend(["flux_resolution_per_site_s", "review_status", "local_order_point",
-                       "local_order", "left_slope", "right_slope"])
-        shared.update(local_order_indices=[point["index"] for point in order["points"]],
-                      local_order_reason=order.get("reason"))
+    thermal = "local_activation_ev" in report
+    key = "local_activation" if thermal else "local_order"
+    value_column = "local_activation_ev" if thermal else key
+    sides = ("left_ev", "right_ev") if thermal else ("left_slope", "right_slope")
+    response = report.get(value_column)
+    if response:
+        fields.extend(["flux_resolution_per_site_s", "review_status", key + "_point", value_column, *sides])
+        shared[key + "_indices"] = [point["index"] for point in response["points"]]
+        shared[key + "_reason"] = response.get("reason")
     if "barrier_contrast" in report:
         fields.extend(["baseline", "variant"])
         shared.update({k: report["barrier_contrast"][k] for k in (
@@ -153,12 +157,12 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             for key in ("net_per_site_s", "gross_formation_per_site_s", "selectivity_sigma")
         }
         values = {**split, **row, **selected}
-        if order and order["status"] == "ok":
-            indices = shared["local_order_indices"]
+        if response and response["status"] == "ok":
+            indices = shared[key + "_indices"]
             if row["index"] == indices[1]:
-                values.update(local_order=order["value"], left_slope=order["left_slope"],
-                              right_slope=order["right_slope"])
+                values[value_column] = response["value"]
+                values.update({side: response[side] for side in sides})
             if row["index"] in indices:
-                values["local_order_point"] = ("low", "center", "high")[indices.index(row["index"])]
+                values[key + "_point"] = ("low", "center", "high")[indices.index(row["index"])]
         writer.writerow([*(_cell(values.get(k)) for k in fields), *map(_cell, shared.values())])
     return buf.getvalue()
