@@ -298,6 +298,10 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"SCF"}`。用任务的引擎、唯一已登记日志、摘要和分析段号，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
 
+需要从一批同物种、同方法的结果挑选优化结构时，在 `output_summaries` 给顶层 `output_stem`，再将下面的 `optimized_inputs.parameters` 去掉 `optimization_source`，补上预期的 `charge`、`multiplicity`，作为 `parameters.optimization_review.gaussian`。不同引擎分别填；自旋污染按显式 `spin_tolerance` 核对。
+
+先看 `source_counts`（取得能量），再看各行 `optimization.convergence`（`confirmed` 或 `unverified`）、实际电荷和多重度以及 `optimization_counts`（可续算与被阻断）。检查会复读完整文件，不与 `read_budget_bytes` 混用，不写输入或提交任务。只选 `optimization.status="ready"` 的行，将其 `followup_request` 用作本工具下一次调用的参数，再生成独立 Freq 和可选单点。不表示已证明为极小值。
+
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"gaussian","path":"oh-opt.log","level":"SCF"},{"engine":"gaussian","path":"oh-freq.log","level":"SCF"},{"engine":"gaussian","path":"oh-sp.log","level":"MP2"}]}}}
 ```

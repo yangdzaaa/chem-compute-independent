@@ -254,6 +254,8 @@ class ProjectAnalysisService:
             receipt = self._finish(request, summary)
             if receipt["status"] == "saved":
                 receipt["source_counts"] = summary["source_counts"]
+                if "optimization_counts" in summary:
+                    receipt["optimization_counts"] = summary["optimization_counts"]
             return receipt
         if operation == "reaction_free_energies":
             from chem_compute_ops.molecular_plots import reaction_plot

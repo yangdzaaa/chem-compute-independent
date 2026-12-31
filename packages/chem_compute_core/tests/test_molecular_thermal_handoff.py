@@ -2055,10 +2055,67 @@ def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(an
     followup = _example(engine, "optimized_inputs")
     followup["output_stem"] = task + "-followup"
     followup["parameters"]["optimization_source"] = good["thermal_source"]
-    candidate, = call(**followup)["candidates"]
+    options = dict(followup["parameters"], charge=0, multiplicity=2)
+    del options["optimization_source"]
+    review["parameters"]["optimization_review"] = {engine: options}
+    review["output_stem"] = followup["output_stem"]
+    analyzed = call(**review)
+    assert analyzed["optimization_counts"] == {"ready": 1, "blocked": 5}
+    verified = analyzed["rows"][0]["optimization"]["followup_request"]
+    assert verified["parameters"]["optimization_source"] == good["thermal_source"]
+    candidate, = call(**verified)["candidates"]
     assert candidate["multiplicity"] == 2
     log.write_text(opt.replace("0.97", "0.98"))
     review["parameters"]["sources"] = [source]
     stale, = call(**review)["rows"]
     assert stale["status"] == "blocked" and "thermal_source" not in stale
     assert stale["reason"] == "task_output_identity_mismatch"
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_summary_reviews_optimization_before_offering_followup(analysis, engine):
+    root, call = analysis
+    (opt, _, sp), _, end = _outputs(engine, "7"*64)
+    state = "Multiplicity = 2" if engine == "gaussian" else "Mult .... 2"
+    wrong = opt.replace(state, state[:-1] + "4").replace("0.75", "3.75")
+    contaminated = opt.replace("0.75", "1.75")
+    levels = _example(engine, "thermal_sources")["parameters"]["sources"]
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    sources = []
+    for i, body in enumerate([opt, wrong, opt.replace(end, ""), sp, contaminated]):
+        path = f"review-{engine}-{i}.out"
+        (root / path).write_text(body)
+        sources.append({**levels[-1 if i == 3 else 0], "path": path})
+    stem = f"review-{engine}-result"
+    study = dict(operation="output_summaries", output_stem=stem, parameters=dict(
+        sources=sources, detail="compact", optimization_review={engine: options},
+    ))
+    summary = call(**study)
+    accepted, mismatched, partial, energy_only, bad_spin = summary["rows"]
+    assert mismatched["status"] == "available" and energy_only["status"] == "available"
+    assert summary["optimization_counts"] == {"ready": 1, "blocked": 4}
+    assert bad_spin["optimization"]["reason"] == "spin_missing_or_outside_tolerance"
+    assert mismatched["optimization"]["convergence"] == "confirmed"
+    assert mismatched["optimization"]["multiplicity"] == 4
+    assert energy_only["optimization"]["convergence"] == "unverified"
+    assert mismatched["optimization"]["reason"] == "optimization_electronic_state_mismatch"
+    for row in (mismatched, partial, energy_only, bad_spin):
+        assert row["optimization"]["status"] == "blocked" and "followup_request" not in row["optimization"]
+    assert not list(root.glob(stem+"*"))
+    stored = call(**study, output_path=stem + ".json")
+    assert stored["optimization_counts"] == summary["optimization_counts"]
+    proposal = call(operation="load", path=stem + ".json")["document"]["rows"][0]["optimization"]
+    assert proposal == accepted["optimization"]
+    limited = deepcopy(study)
+    limited["parameters"]["sources"] = [dict(sources[0], read_budget_bytes=10000)]
+    assert call(**limited)["rows"][0]["optimization"]["reason"] == "optimization_review_requires_unbudgeted_read"
+    assert proposal["status"] == "ready" and proposal["spin_check"]["observed"] == 0.75
+    followup = proposal["followup_request"]
+    assert followup["parameters"]["optimization_source"]["expected_sha256"] == accepted["sha256"]
+    item, = call(**followup)["candidates"]
+    assert item["candidate_id"] == proposal["candidate_id"]
+    assert item["charge"] == 0 and item["multiplicity"] == 2
+    assert sorted(item["artifacts"]) == ["frequency", "single_point"]
+    (root / sources[0]["path"]).write_text(wrong)
+    assert call(**followup)["blockers"] == ["optimization_source_revision_mismatch"]

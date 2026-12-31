@@ -48,10 +48,10 @@ def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
     return model
 
 
-def followup_inputs(
-    request: Row, read_source: Callable[[str], tuple[bytes, str]], version: str,
-    reader: Callable[..., Row], save: Callable[[str, bytes], Row],
-) -> Row:
+def validated_followup(
+    request: Row, read_source: Callable[[str], tuple[bytes, str]], reader: Callable[..., Row],
+) -> tuple[Row, dict[str, str]]:
+    """Apply the engine's full continuation checks in memory, without project writes."""
     engine, params = request["engine"], request["parameters"]
     pin = params["optimization_source"]
     resources = {"gaussian": {"memory", "nprocshared"}, "orca": {"nprocs", "maxcore_mb"}}[engine]
@@ -80,11 +80,21 @@ def followup_inputs(
     record = reader(path, raw, segment_index=selected, irc_role="optimization", irc_prepare=params)
     record["sha256"] = digest
     verify_thermal_source(pin, record, "optimization")
-    row = record["optimized_candidate"]
+    return record["optimized_candidate"], record["inputs"]
+
+
+def followup_inputs(
+    request: Row, read_source: Callable[[str], tuple[bytes, str]], version: str,
+    reader: Callable[..., Row], save: Callable[[str, bytes], Row],
+) -> Row:
+    row, inputs = validated_followup(request, read_source, reader)
+    engine = request["engine"]
+    pin = request["parameters"]["optimization_source"]
+    path, digest = pin["path"], pin["expected_sha256"]
     stem = request["output_stem"] + "-" + row["candidate_id"][:16]
     suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
     row["artifacts"] = {
-        role: save(stem + "-" + role + suffix, text.encode()) for role, text in record["inputs"].items()
+        role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
     }
     return {"status": "ok", "result": {
         "status": "complete", "engine": engine, "source_path": path, "source_sha256": digest,

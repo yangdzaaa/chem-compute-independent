@@ -139,6 +139,47 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
     return {**spec, **task, "path": path, "segment_index": segment, "expected_sha256": digest}
 
 
+def _review_optimization(
+    service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any],
+) -> dict[str, Any]:
+    """Energy acceptance alone says nothing about convergence or the requested state."""
+    from chem_compute_core.molecular_followup import validated_followup
+    from chem_compute_core.molecular_irc import verify_thermal_source
+
+    review: dict[str, Any] = {"status": "blocked", "convergence": "unverified"}
+    if row["status"] != "available":
+        return {**review, "reason": row.get("reason", "accepted_output_required")}
+    if "thermal_source" not in row:
+        return {**review, "reason": "single_optimization_log_required"}
+    if "read_budget_bytes" in spec:
+        return {**review, "reason": "optimization_review_requires_unbudgeted_read"}
+    engine, pin = row["engine"], row["thermal_source"]
+    options = request["parameters"]["optimization_review"].get(engine)
+    if not isinstance(options, dict) or "optimization_source" in options:
+        return {**review, "reason": "engine_followup_settings_required"}
+    if not {"charge", "multiplicity"} <= options.keys():
+        return {**review, "reason": "expected_optimization_electronic_state_required"}
+    try:
+        _, reader = service.readers[engine]
+        raw, digest = service._source(pin["path"])
+        row["io"] = {**row.get("io", {}), "optimization_review_bytes": len(raw)}
+        if digest != pin["expected_sha256"]:
+            raise ValueError("optimization_source_revision_mismatch")
+        observed = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
+        verify_thermal_source(pin, {**observed, "sha256": digest}, "optimization")
+        review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
+        proposal = {
+            "engine": engine, "operation": "conformer_inputs", "output_stem": request.get("output_stem"),
+            "parameters": {**options, "optimization_source": pin},
+        }
+        candidate, _ = validated_followup(proposal, lambda _: (raw, digest), reader)
+        review.update(status="ready", candidate_id=candidate["candidate_id"], spin_check=candidate["spin_check"],
+                      followup_request=proposal)
+    except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+        review["reason"] = str(exc)
+    return review
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
@@ -146,6 +187,9 @@ def summaries(service, request):
     handoff = p.get("include_thermal_sources", False)
     if type(handoff) is not bool:
         raise ValueError("include_thermal_sources_requires_boolean")
+    reviewing = "optimization_review" in p
+    if reviewing and not isinstance(p["optimization_review"], dict):
+        raise ValueError("engine_followup_settings_required")
     if not sources or type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("sources_and_one_to_four_workers_required")
     page = None
@@ -203,7 +247,7 @@ def summaries(service, request):
             row.update(result)
             # A manifest of stream parts has no single file for thermal reuse.
             # Bind the observed segment, not the default (moving) last job.
-            if handoff and result["status"] == "available" and "sha256" in result:
+            if (handoff or reviewing) and result["status"] == "available" and "sha256" in result:
                 ref = dict(
                     path=spec["path"], segment_index=result["segment"],
                     expected_sha256=result["sha256"],
@@ -223,6 +267,10 @@ def summaries(service, request):
                 row["thermal_source"] = ref
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
+        if reviewing:
+            row["optimization"] = _review_optimization(service, request, spec, row)
+            if not handoff:
+                row.pop("thermal_source", None)
         return row
 
     source_keys = [identity(spec) for spec in sources]
@@ -256,6 +304,9 @@ def summaries(service, request):
     # Count requested entries on this page, before changed_only hides unchanged failures.
     available = sum(row["status"] == "available" for row in rows)
     source_counts = {"available": available, "blocked": len(rows) - available}
+    if reviewing:
+        ready = sum(row["optimization"]["status"] == "ready" for row in rows)
+        counts = {"ready": ready, "blocked": len(rows) - ready}
     science = [{k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")} for row in rows]
     analysis_id = identity(science)
     if page is not None or prior is not None:
@@ -299,6 +350,8 @@ def summaries(service, request):
         "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }
+    if reviewing:
+        result["optimization_counts"] = counts
     if page is not None:
         result["page"] = page
     return result
