@@ -1,9 +1,12 @@
 """Next-round handoff through ml_train_evaluate_predictions, without submitting work."""
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from copy import deepcopy
+from importlib import import_module
 from itertools import count
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -164,7 +167,7 @@ def test_refresh_is_inclusive_and_invalid_retry_does_not_discard_labels(call: In
 
 
 @pytest.fixture(scope="module")
-def rpc(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Invoke]:
+def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, Invoke, Invoke]]:
     project = str(tmp_path_factory.mktemp("same-pool"))
     server = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": project, "CHEM_COMPUTE_EVIDENCE_ROOT": project,
@@ -181,23 +184,41 @@ def rpc(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Invoke]:
         assert not result["runner_dispatch_permitted"] and not result["side_effects_executed"]
         return result
 
+    def descriptors(request: JsonDict) -> JsonDict:
+        output = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "execution_mode": "assist",
+            "arguments": request,
+        }, next(seq))["result"]
+        assert "feature_matrix" in output, str(output)[:300]
+        return {k: output[k] for k in ("feature_matrix", "dataset", "adsorption_study") if k in output}
+
     try:
         initialize_mcp(server)
-        assert "ml-train" in call_mcp_tool(
+        assert {"ml-train", "electronic-post"} <= set(call_mcp_tool(
             server, "chem_compute_list_servers", {"compact": True}, next(seq),
-        )["servers"]
+        )["servers"])
+        post = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, next(seq))
+        assert "dos_batch" in str(post["tools"])
         schema = call_mcp_tool(server, "chem_compute_list_tools", {
             "server": "ml-train", "tool": tool, "detail": "full",
         }, next(seq))["tools"][0]["inputSchema"]["$defs"]
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
+        assert "completed_from_study" in str(schema["MatrixDescriptorBatch"]["properties"]["labels"])
         assert "reuse_descriptors_sha256" in schema["ReusedMatrixBatch"]["properties"]
         for name in ("Acquisition", "MultiobjectiveSelection"):
             assert "continuation" in schema[name]["properties"]
-        yield invoke
+        yield Path(project), invoke, descriptors
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+@pytest.fixture
+def rpc(workflow: tuple[Path, Invoke, Invoke]) -> Invoke:
+    return workflow[1]
 
 
 def test_same_pool_example_against_real_schema(rpc: Invoke) -> None:
@@ -322,3 +343,81 @@ def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke
     again = dict(query, acquisition=dict(params, rows=query["acquisition"]["rows"]),
                  artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"])
     assert call(again)["receipt"]["acquisition"]["cost"] <= params["budget"]
+
+
+def test_backfill_completed_adsorption_only(
+    workflow: tuple[Path, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, render = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    train = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="adsorption-completed",
+    )["request"]
+    feedback = train.pop("feedback")
+    (back,) = train.pop("additional_batches")
+    train.update(render(synthetic.inputs(root)))
+    fit = ml(train)["receipt"]
+    pool = root / "pool"
+    pool.mkdir()
+    args = synthetic.inputs(pool)
+    rows = []
+
+    def source(key: str, symbols: list[str], energy: int, density: int = 1) -> JsonDict:
+        path = pool / (key + ".xml")
+        path.write_text(synthetic.xml(symbols, energy, density))
+        return dict(id=key, path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    samples = args["dos_batch"]["samples"]
+    for i, (sample, metal) in enumerate(zip(samples, ["Ru", "Rh", "Pd", "Ag"], strict=True), 5):
+        key = str(i)
+        spec = args["dataset"]["files"].pop(sample["id"])
+        pos = pool / sample["evidence"]["structure"]["path"]
+        pos.write_text(pos.read_text().replace(spec["energy"]["material_id"], metal))
+        sample.update(source(key, [metal, "H"], -12 - i, i), task_id="task" + key)
+        spec["adsorption"].update(parent_id=metal, substrate_id=metal)
+        spec["energy"].update(clean=source(metal, [metal], -10), material_id=metal,
+                              configuration_id="top" + key, rotation_group="rot" + key)
+        args["dataset"]["files"][key] = spec
+        rows.append(dict(sample_id=key, parent_id=metal, material_id=metal, rotation_group="rot" + key,
+                         species="H", cost=1))
+
+    # Candidate DOS already exists. Do not expose clean/reference energies at selection.
+    preview = deepcopy(args)
+    del preview["dataset"]["study"]
+    for spec in preview["dataset"]["files"].values():
+        del spec["energy"]
+    query = dict(operation="predict_grouped_v1", artifact=fit["artifact"],
+                 expected_sha256=fit["artifact_sha256"], **render(preview),
+                 acquisition=dict(rows=rows, count=3, diversity_weight=0.5, budget=4, cost_unit="job", outside="explore"))
+    result = ml(query)
+    assert "receipt" in result, str(result)[:500]
+    plan = result["receipt"]["acquisition"]
+    done, failed, running = [s["sample_id"] for s in plan["selected"]]
+    back.update(render(args))
+    feedback.update(plan=plan, expected_plan_sha256=plan["plan_sha256"])
+    for outcome, row in zip(feedback["outcomes"], plan["selected"], strict=True):
+        outcome["sample_id"] = row["sample_id"]
+    train.update(additional_batches=[back], feedback=feedback)
+    mode = back.pop("labels")
+    assert "acquisition_feedback_sample_mismatch" in ml(train)["message"]
+    back["labels"] = mode
+    refit = ml(train)
+    assert "receipt" in refit, str(refit)[:500]
+    receipt = refit["receipt"]
+    assert receipt["matrix"]["feedback"]["appended"] == [done]
+    query.update(artifact=receipt["artifact"], expected_sha256=receipt["artifact_sha256"],
+                 acquisition=dict(receipt["next_round"]["parameters"], rows=rows))
+    next_plan = ml(query)["receipt"]["acquisition"]
+    assert {r["sample_id"] for r in next_plan["selected"]} == set("5678") - {done, failed, running}
+    study = back["adsorption_study"]
+    label = next(r for r in study["ml_handoff"]["labels"] if r["sample_id"] == done)
+    back["labels"] = [dict(label, species="H")]
+    assert ml(train)["receipt"]["artifact_sha256"] == receipt["artifact_sha256"]
+    back["labels"] = mode
+    meta = back["dataset"]["sample_metadata"][done]
+    observed = meta.pop("ordered_elements")
+    assert "missing_adsorption_species_evidence" in ml(train)["message"]
+    meta["ordered_elements"] = observed
+    next(r for r in study["observations"] if r["sample_id"] == running)["terms_ev"][0] += 1
+    assert "adsorption_evidence_mismatch" in ml(train)["message"]

@@ -46,6 +46,30 @@
 - 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。
 - 这里按已验证身份排除样本，不将未完成值当标签，也不为在途任务虚构预测值。可对照 [BoTorch 的异步目标掩码](https://botorch.readthedocs.io/en/stable/acquisition.html) 理解按目标区分在途结果的必要性。此交接不模拟在途后验，不提交、扣费或证明标签独立。
 
+### 按完成名单回填吸附能
+
+1. 用 `electronic-post/sumo_band_dos_render` 读取带结构证据的 DOS、洁净基底和孤立参考，取同一回执的 `feature_matrix`、`dataset`、`adsorption_study` 作为下例训练输入。首次训练时先省略 `additional_batches` 和 `feedback`。
+2. 对候选先用同样的 DOS 配方，不给 `study` 或参考能量。把候选矩阵和数据集交给 `predict_grouped_v1`，使用上一步模型和摘要、带母体与旋转组及费用的 `acquisition.rows`。保存计划和摘要。本例只模拟参考能量陆续核准的情况，已有 DOS 的计算成本不应重复计价。
+3. 收到补算证据后，用候选原来的任务、结构和 DOS，加入洁净基底、孤立参考和 `study`，重取完整三项作为追加批次。按**实核**状态填 `outcomes`，而非按能否读到一个数填。例中只有 5 进入训练，8 和 6 不进入标签或下一轮候选。例中编号换成实际入选 ID。
+
+```json mcp=ml_train_evaluate_predictions case=adsorption-completed
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation":"matrix_regression_v1", "seed":7, "trees":8, "folds":2, "export_model":true,
+    "feature_matrix":{}, "dataset":{}, "adsorption_study":{},
+    "additional_batches":[{"feature_matrix":{}, "dataset":{}, "adsorption_study":{}, "labels":"completed_from_study"}],
+    "feedback":{
+      "plan":{}, "expected_plan_sha256":"<retained plan SHA-256>",
+      "outcomes":[{"sample_id":"5","status":"completed"},{"sample_id":"8","status":"failed"},{"sample_id":"6","status":"running"}],
+      "next_round":{}
+    }
+  }
+}
+```
+
+核对 `receipt.matrix.feedback.appended`，再按上节用原候选池续选。整份研究仍须通过校验，不要裁剪 CSV、跳过阻断项或把未复核标签当完成。若原研究不完整，应单独导出可验证的有效研究，或只回填状态。选样声明了吸附物化学式时，数据集须有一致的原子标签。需要额外的时间、分区或材料类别信息时，继续显式给出带这些字段的 `labels` 列表；此接口不推断它们。
+
 ### 多次回填同一个描述符池
 
 首次加入某池的标签时，完整保留该 `additional_batches` 项中的 `feature_matrix` 和可选 `dataset`。开启上面的 `feedback.next_round` 后，从 `receipt.matrix.feedback.descriptor_inputs` 按原 `additional_batches` 的零基下标（如 `"0"`）取对象；多目标从 `receipt.targets.<目标名>.feedback.descriptor_inputs` 取。在同一目标的后续批次复用这份矩阵时，将**该对象和新标签**合成一条追加项：

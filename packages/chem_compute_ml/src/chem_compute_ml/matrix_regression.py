@@ -85,7 +85,9 @@ class DescriptorMatrix(_Record):
 
 class MatrixDescriptorBatch(_Record):
     feature_matrix: JsonDict
-    labels: list[JsonDict] | None = Field(default=None, exclude_if=lambda value: value is None)
+    labels: list[JsonDict] | Literal["completed_from_study"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     dataset: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
     adsorption_study: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -658,6 +660,32 @@ def _study_request(raw, *, partial_labels=False):
     return request
 
 
+def _completed_study_labels(extra: JsonDict, feedback: AcquisitionFeedback) -> list[JsonDict]:
+    """Slice the handoff, not the study: all observations must still pass _study_request."""
+    done = {r.sample_id for r in feedback.outcomes if r.status == "completed"}
+    choices = {r["sample_id"]: r for r in feedback.plan["selected"]}
+    labels: list[JsonDict] = []
+    for source in extra["adsorption_study"]["ml_handoff"]["labels"]:
+        key = source["sample_id"]
+        if key not in done:
+            continue
+        label = dict(source)
+        # The study exports atom tags in the dataset, not an adsorbate formula
+        # in each label. Preserve the selected spelling only with matching tags.
+        species = choices.get(key, {}).get("species")
+        if species and "species" not in label:
+            dataset = extra.get("dataset")
+            metadata = dataset["sample_metadata"][key] if dataset else {}
+            if (
+                not isinstance(metadata, dict) or not metadata.get("species")
+                or metadata["species"] != metadata.get("ordered_elements")
+            ):
+                raise ValueError("missing_adsorption_species_evidence:" + key)
+            label["species"] = species  # candidate_metadata_matches checks stoichiometry.
+        labels.append(label)
+    return labels
+
+
 def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=False):
     if raw.get("feedback") is not None or raw.get("additional_batches"):
         # Recover the batch boundaries once. Re-converting every prefix used
@@ -683,6 +711,9 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             info["batch_hashes"] = [info["matrix_sha256"]]
             if "study_scope" in info:
                 info["study_batches"] = [info.pop("study_scope")]
+        batch_round = {
+            i: item for start, item in rounds for i in range(start, start + item.new_batches)
+        }
         for index, extra in enumerate(batches):
             if isinstance(extra, dict) and "reuse_descriptors_sha256" in extra:
                 reuse = ReusedMatrixBatch.model_validate(extra)
@@ -699,6 +730,10 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
                 or extra.keys() - {"feature_matrix", "labels", "dataset", "adsorption_study"}
             ):
                 raise ValueError("invalid_matrix_batch")
+            if extra.get("labels") == "completed_from_study":
+                if "adsorption_study" not in extra or index not in batch_round:
+                    raise ValueError("completed_labels_require_study_feedback")
+                extra = {**extra, "labels": _completed_study_labels(extra, batch_round[index])}
             options = {k: v for k, v in base.items() if k not in ("labels", "dataset")}
             next_batch, next_info = convert(
                 {**options, **extra},

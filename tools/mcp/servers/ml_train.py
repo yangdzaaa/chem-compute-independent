@@ -257,6 +257,8 @@ def tools() -> list[ToolSpec]:
                 " feature_explanation_v1 can use local_attribution=tree_shap for explicit local_sample_ids when SHAP is installed."
                 " Use include_group_errors and group_error_offset to inspect primary-scope model and baseline error by connected group in target units."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
+                " For a feedback batch with an intact adsorption_study, labels='completed_from_study'"
+                " selects only explicitly completed outcomes from its own round, retaining all evidence checks."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
                 " independently retained expected_sha256 and matching feature_matrix or features and candidates."
