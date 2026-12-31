@@ -678,8 +678,17 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 data_note="Fixed-charge CHE levels relative to one reference. No transition barriers.",
             ),
         ))
+    chart: dict[str, Any]
     if config.plot_path_id is None:
-        chart = figure(labels, datasets, temperature)
+        # A state diagram compares *all* rows, even when independent paths
+        # were checked separately. Do not plot unlike zeroes on a common axis.
+        try:
+            if paths:
+                check_energy_context(rows)
+        except ValueError as exc:
+            chart = {"state_plot": {"status": "unresolved", "blockers": [str(exc)]}}
+        else:
+            chart = figure(labels, datasets, temperature)
     else:
         chart = path_figure(config.plot_path_id, series, lookup, reference.model_dump(),
                             config.reference_ref, baseline["method_profile"], temperature)

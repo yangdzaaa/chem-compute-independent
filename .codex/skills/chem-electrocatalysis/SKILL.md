@@ -344,7 +344,7 @@ H₂ 的热力学差，不是平衡吸附等温线。
 
 ### 用同一份热校正表画指定路径
 
-保留上述输入，只在 `che_profile` 内增加 `"plot_path_id":"peroxide"`。原 `chem_compute_project_free_energy` 入口按步的计量和方向直接出图，不必重排 `states`、手算 ΔG 或再加电位修正。不指定时，图仍按输入行显示各态自由能，并非路径累计值。
+保留上述输入，只在 `che_profile` 内增加 `"plot_path_id":"peroxide"`。原 `chem_compute_project_free_energy` 入口按步的计量和方向直接出图，不必重排 `states`、手算 ΔG 或再加电位修正。不指定时，图按输入行显示各态自由能，并非路径累计值。若任意行的能量基准与其它行明确冲突，不生成共轴图，原因见 `che_profile.state_plot.blockers`；仍可指定基准一致的路径单独出图。
 
 - 读取 `che_profile.path_plot.levels`：初始组合为零，`after_step` 标明刚完成的步，`amounts` 是各态的量，含后续消耗、因此起点即需具备的共反应物。按每态累计计量的最大缺口确定最小起始量；这是物料记账，不是覆盖度。循环中同名态可以多次出现，按 `index` 复查。
 - 逐级相加 `delta_static_ev`、`delta_frequency_ev`、`delta_reference_ev` 得到相对起点的 `reference_ev`。在 `path_plot.series` 按 `condition` 选曲线：同下标的 `electron_ev`、`proton_ev` **已计入** `energies_ev`。图含声明的基准条件；若目标已包含该条件，不再重复。此例基准平台为 0、−0.70、−1.40 eV；0.60 V vs RHE 时为 0、−0.10、−0.20 eV。所有反应系数加倍，平台差亦加倍，限制电位不变。
