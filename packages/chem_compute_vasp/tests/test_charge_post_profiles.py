@@ -355,3 +355,43 @@ def test_native_charge_series_compares_observed_cell_and_composition_without_ord
         blocked = run()
         assert blocked["status"] == "BLOCK" and "target" not in blocked
         assert reason in blocked["reason"] and last.name in blocked["reason"]
+
+
+def test_one_charge_series_can_be_read_on_she_or_rhe_without_rezeroing_twice(tmp_path, charge):
+    sample = skill_example("chem-vasp-real-compute-runbook", "vasp_charge_post_check", case="fixed_charge_rhe")
+    options = sample["arguments"]["fixed_charge_series"]
+    target = options.pop("target_potential_v")
+    for key, value in native_charge_points(tmp_path).items():
+        assert options[key] == value
+
+    def run(**extra):
+        return charge(tmp_path, "fixed_charge_series", **(options | extra))
+
+    # R*T*ln(10)/F at 298.15 K, independent of the CHE helper.
+    shift = 7 * .05915935
+    single = run(target_potential_v=target)
+    assert single["potential_shift_v"] == pytest.approx(shift)
+    assert single["target"]["estimated_charge_e"] == pytest.approx(.1-shift)
+    assert single["reference"]["electrode"] == "RHE"
+    assert single["reference_energy_scale"] == "SHE"
+    assert single["reference_energy_ev"] == 4.44
+    assert single["fit"]["zero_charge_potential_v"] == pytest.approx(shift)
+    batch = run(target_potentials_v=[.1, -.9], energy_convention="vacuum_minus_fermi",
+                reference_uncertainty_v=.02, target_tolerance_v=.05)
+    assert batch["points"] == single["points"]
+    assert batch["targets"][0]["charge_interval_e"] == pytest.approx([.08-shift, .12-shift])
+    assert batch["targets"][1]["status"] == "outside_range"
+    assert not batch["constant_potential_verified"]
+
+    zero = single["effective_reference_energy_ev"]
+    reverse = run(electrode="SHE", reference_energy_scale="RHE", reference_energy_ev=zero,
+                  reference_ref="example:declared_absolute_RHE", target_potential_v=.1)
+    assert reverse["target"]["estimated_charge_e"] == pytest.approx(.1)
+    assert [x["work_function_ev"] for x in reverse["points"]] == [x["work_function_ev"] for x in batch["points"]]
+    del options["reference_energy_scale"]
+    legacy = run(reference_energy_ev=zero, reference_ref="example:declared_absolute_RHE", target_potential_v=.1)
+    assert legacy["potential_shift_v"] == 0 and legacy["target"] == single["target"]
+
+    del options["ph"]
+    assert run(reference_energy_scale="SHE")["reason"] == "rhe_requires_ph_and_temperature"
+    assert run(reference_energy_scale="SHE", electrode="custom")["status"] == "BLOCK"

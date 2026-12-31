@@ -1393,7 +1393,14 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "properties": {
                             "vacuum_side": {"type": "string", "enum": ["upper", "lower", "mean"]},
-                            "reference_energy_ev": {"type": "number"},
+                            "reference_energy_ev": {
+                                "type": "number",
+                                "description": "Absolute electrode zero in eV. Defaults to the requested electrode scale; no implicit pH shift.",
+                            },
+                            "reference_energy_scale": {
+                                "enum": ["SHE", "RHE"],
+                                "description": "Explicit scale of reference_energy_ev. Set electrode to the output scale and supply reference_ref. For RHE on either side provide ph and temperature_k; ideal SHE/RHE conversion at those same conditions.",
+                            },
                             "target_potentials_v": {"type": "array", "items": {"type": "number"},
                                                     "minItems": 1, "maxItems": 256},
                             "electrode": {"enum": ["SHE", "RHE", "custom"]},

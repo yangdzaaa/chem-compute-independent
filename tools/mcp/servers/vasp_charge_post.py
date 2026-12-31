@@ -212,6 +212,9 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 max_range_ev=series.get("max_range_ev"),
                 target_potential_v=series.get("target_potential_v"),
                 curve=series if "target_potentials_v" in series else None,
+                reference_options=series if "target_potentials_v" not in series and (
+                    "electrode" in series or "reference_energy_scale" in series or "reference_ref" in series
+                ) else None,
             )
         except (ImportError, OSError, ValueError, KeyError) as exc:
             return {

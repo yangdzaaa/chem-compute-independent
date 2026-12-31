@@ -1216,6 +1216,16 @@ For two-channel LOCPOT choose `component` explicitly (`spin_up` or `spin_down`),
 
 定电荷序列用 LOCPOT 补读时，先按目标精度指定 `max_range_ev`。省略时仅按拟合区分相邻电位点的数值精度（1e−10 V，对单电子对应 1e−10 eV，加首尾浮点末位误差）判断数值相同（`numerically_constant`）。这不是文件打印精度声明或物理真空判据。显式容差优先，`explicit_range_passed` 仅说明通过该跨度检查。被拒窗口只保留 `window_mean_ev` 等原始统计，不把它作为该面的真空能。若所选面不合格，`fit_available=false`，按 `failed_point` 中的 OUTCAR、LOCPOT 路径和 `locpot_review.sides` 的窗口，用 `work_function`、`axis="c"` 复查。不要为通过检查而直接放宽容差。
 
+### 同一固定电荷序列换电位标尺
+
+先按表面、覆盖构型和计算方法分组。不要混用空位、不同吸附位点或不同晶胞。每个点保留 OUTCAR 摘要、可读的晶格与组成；这些信息相符也不能证明构型相同。正电荷表示移去电子。下例绝对零点和电荷仅为示范，请换成实际标定和记录。
+
+```json mcp=vasp_charge_post_check case=fixed_charge_rhe
+{"server":"vasp","tool":"vasp_charge_post_check","arguments":{"workdir":"/path/to/same-surface","fixed_charge_series":{"vacuum_side":"upper","points":[{"outcar":"OUTCAR.-1","charge_e":-1},{"outcar":"OUTCAR.0","charge_e":0},{"outcar":"OUTCAR.1","charge_e":1}],"reference_energy_ev":4.44,"reference_ref":"example:declared_absolute_SHE","reference_energy_scale":"SHE","electrode":"RHE","ph":7,"temperature_k":298.15,"target_potential_v":0.1}}}
+```
+
+`reference_energy_scale` 是输入绝对零点的标尺，`electrode` 是目标和输出的标尺。二者不同才按同一溶液条件换算：U_RHE = U_SHE + kT ln(10) pH/e。核对 `potential_shift_v` 和 `effective_reference_energy_ev`；省略输入标尺时沿用已给电极的绝对零点，**不再加 pH 项**。若要同时复核多个目标，把 `target_potential_v` 换成 `target_potentials_v` 数组，并指定 `energy_convention="vacuum_minus_fermi"`、`reference_uncertainty_v` 和 `target_tolerance_v`。超出实测区间不外推。换标尺不等于改变溶液或重新计算界面响应，插值电荷也不等于恒电位计算结果。
+
 ### Density cross-check and data sets
 
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.

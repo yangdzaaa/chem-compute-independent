@@ -25,6 +25,7 @@ from chem_compute_core.electrochemical_uncertainty import evaluate_electrochemic
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
+    nernst_ev_per_ph,
 )
 from chem_compute_core.energy_corrections import (
     EnergyCorrectionAccountingResult,
@@ -266,11 +267,45 @@ def slab_work_function(outcar: Path, locpot: Path, spec: dict[str, Any]) -> dict
     }
 
 
+def _charge_reference(reference_ev: float, options: dict[str, Any]) -> dict[str, Any]:
+    """An unqualified absolute zero stays on the supplied electrode, as in legacy series."""
+    source = options.get("reference_energy_scale", options.get("electrode"))
+    destination = options.get("electrode")
+    shift = 0.0
+    if "reference_energy_scale" in options:
+        if (destination not in {"SHE", "RHE"} or source not in {"SHE", "RHE"}
+                or not options.get("reference_ref", "").strip() or reference_ev <= 0):
+            raise ValueError("explicit_absolute_electrode_reference_required")
+        if "RHE" in (source, destination):
+            if not math.isfinite(options.get("ph", math.nan)) or not 0 < options.get("temperature_k", 0) < math.inf:
+                raise ValueError("rhe_requires_ph_and_temperature")
+            if source != destination:
+                # U_RHE = U_SHE + (kT/e) ln(10) pH at the same solution conditions.
+                shift = nernst_ev_per_ph(options["temperature_k"]) * options["ph"]
+                if destination == "SHE":
+                    shift = -shift
+                if not 0 < reference_ev - shift < math.inf:
+                    raise ValueError("invalid_converted_electrode_reference")
+    fields = ("electrode", "reference_ref", "ph", "temperature_k", "energy_convention",
+              "reference_uncertainty_v", "target_tolerance_v")
+    return {
+        "reference": {key: options[key] for key in fields if key in options},
+        "reference_energy_scale": source,
+        "potential_shift_v": shift,
+        "effective_reference_energy_ev": reference_ev - shift,
+        "potential_definition": (
+            "vacuum_minus_fermi_minus_supplied_absolute_electrode_energy"
+            if source == destination else "vacuum_minus_fermi_minus_supplied_absolute_electrode_energy_plus_ideal_shift"
+        ),
+    }
+
+
 def fixed_charge_work_function_series(
     sources: list[tuple[float, Path, Path | None]], *, vacuum_side: str, reference_ev: float,
     locpot_windows: dict[str, list[float]] | None = None,
     target_potential_v: float | None = None,
     curve: dict[str, Any] | None = None,
+    reference_options: dict[str, Any] | None = None,
     locpot_component: str = "scalar", max_range_ev: float | None = None,
 ) -> dict[str, Any]:
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
@@ -278,6 +313,11 @@ def fixed_charge_work_function_series(
 
     if not math.isfinite(reference_ev):
         raise ValueError("finite_potential_reference_required")
+    if curve is not None and reference_options is not None:
+        raise ValueError("one_fixed_charge_reference_required")
+    options = curve if curve is not None else reference_options
+    basis = _charge_reference(reference_ev, options) if options else {}
+    effective_ev = basis.get("effective_reference_energy_ev", reference_ev)
     rows = []
     windows = locpot_windows or {}
     series_context = None
@@ -368,7 +408,7 @@ def fixed_charge_work_function_series(
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
             "vacuum_source": vacuum_source, "outcar_sha256": point["sha256"],
             **({"locpot_review": evidence} if evidence else {}),
-            "work_function_ev": work_function, "potential_v": work_function - reference_ev,
+            "work_function_ev": work_function, "potential_v": work_function - effective_ev,
         })
     neutral = None
     if any(row["nelect"] is not None for row in rows):
@@ -425,10 +465,7 @@ def fixed_charge_work_function_series(
                             estimated_charge_e=float(np.interp(requested, v, q)),
                             charge_interval_e=sorted(np.interp([lower, upper], v, q).tolist()) if covered else None)
             targets.append(item)
-        target.update(targets=targets, reference={k: curve[k] for k in (
-            "electrode", "reference_ref", "reference_uncertainty_v", "energy_convention",
-            "target_tolerance_v", "ph", "temperature_k") if k in curve},
-            potential_definition="vacuum_minus_fermi_minus_supplied_absolute_electrode_energy",
+        target.update(targets=targets,
             uncertainty_scope="reference_shift_only_no_extrapolation",
             observed_potential_range_v=[float(v[0]), float(v[-1])],
             charge_curve=[rows[i] for i in order])
@@ -447,7 +484,7 @@ def fixed_charge_work_function_series(
             "constant_potential_verified": False,
         }
     return {
-        **target,
+        **target, **basis,
         "constant_potential_verified": False, "evidence_kind": "fixed_charge",
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
