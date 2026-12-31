@@ -93,7 +93,7 @@ function updateControls(){
   $("run").disabled = pending || !active;
   $("save").disabled = pending || !active || !path || !$("document").value.trim();
   $("origin").textContent = analysisBinding
-    ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path} · 科学结论待复核。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
+    ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path} · 科学结论待复核。原读取操作填“保存到”可保存本次结果为 JSON，留空可重新读取。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
     : "";
   $("binding").textContent = revision
     ? `读取版本 ${revision.path} · SHA-256 ${revision.hash}${path !== revision.path ? " · 新路径仅允许新建文件" : ""}`
@@ -171,6 +171,19 @@ function requestBody(){
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
     if ($(id).value.trim()) body[key] = $(id).value.trim();
   selectDataWriter(body);
+  // The user is saving the result on screen. Importing the same path again
+  // could silently save a different calculation after the file was replaced.
+  if (analysisBinding && body.output_path && ["import","from_task"].includes(body.operation)) {
+    if (body.path || body.document || (body.operation === "import") !== !!analysisBinding.source_path ||
+        body.segment_index !== analysisBinding.segment_index ||
+        (body.task_id !== undefined && body.task_id !== analysisBinding.task_id) ||
+        (body.format !== undefined && body.format !== "json"))
+      throw new Error("来源或选项已切换，请先留空“保存到”重新读取。");
+    delete body.task_id;
+    delete body.segment_index;
+    body.operation = "export_data";
+    body.format = "json";
+  }
   if (body.operation === "from_task") {
     const id = $("task").value.trim();
     if (id && body.task_id && body.task_id !== id) throw new Error("任务来源冲突。");
@@ -237,6 +250,11 @@ async function execute(body){
     if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
+      return;
+    }
+    if (!response.ok && body.analysis_binding && result.error === "analysis_source_changed_reopen") {
+      $("status").textContent = body.output_path ? "来源已变化，未保存。" : "来源已变化。";
+      $("result").textContent = "请留空“保存到”，重新导入原始结果或读取任务后再操作。";
       return;
     }
     if (!response.ok && body.operation === "from_task") {

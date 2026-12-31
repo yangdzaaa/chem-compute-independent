@@ -148,3 +148,35 @@ test("field and surface saves require a JSON intermediate, linked to the exact p
   assert.equal(reopened.context.requestBody().path,path);
   assert.equal(reopened.context.requestBody().format,"obj");
 });
+
+test("saving a displayed import or task checks the displayed revision, not just the filename", async () => {
+  for (const query of ["file=history.out","task=t1"]) {
+    const {get,context,calls} = await open(query);
+    const initial = calls[0].body;
+    get("output").value = "snapshot.json";
+    get("options").value = '{"base_sha256":"expected"}';
+    const save = context.requestBody();
+    assert.equal(save.operation,"export_data");
+    assert.equal(save.format,"json");
+    assert.equal(save.analysis_binding.analysis_id,"analysis.a");
+    assert.equal(save.base_sha256,"expected");
+    assert.equal(save.document,undefined);
+    assert.equal(save.source_path,undefined);
+    assert.equal(save.task_id,undefined);
+    const original = get("document").value;
+    context.fetch = async () => ({ok:false,status:400,json:async () => ({error:"analysis_source_changed_reopen"})});
+    await context.execute(save);
+    assert.match(get("status").textContent,/未保存/);
+    assert.equal(get("document").value,original);
+    get("options").value = '{"segment_index":2}';
+    assert.throws(() => context.requestBody(),/来源/);
+    get("options").value = "{}";
+    get("document").value = "draft";
+    assert.throws(() => context.requestBody(),/已编辑/);
+    get("document").value = original;
+    get(initial.operation === "import" ? "source" : "task").value = "changed";
+    assert.throws(() => context.requestBody(),/来源/);
+    get("output").value = "";
+    assert.equal(context.requestBody().operation,initial.operation);
+  }
+});
