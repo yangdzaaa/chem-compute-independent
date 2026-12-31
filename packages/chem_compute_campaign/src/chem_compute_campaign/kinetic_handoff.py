@@ -25,7 +25,7 @@ class Input(BaseModel):
         "initial", "pools", "species", "sites", "site_types", "reactants", "products",
         "coverage", "surface_coverages", "gas_mole_fractions", "gas_partial_pressures_bar",
         "net_gas_flux_per_site_s", "native_rates_s_inv", "reservoir_change", "inventory", "reservoir_activities",
-        "activities", "transfer_coefficients", "state_checks", "reference_stoichiometry",
+        "activities", "electron_equivalents", "transfer_coefficients", "state_checks", "reference_stoichiometry",
         "reference_formulas", "film_boundary", "site_type_pools", "initial_overrides",
         "surface", "reservoirs",
         "surface_ev", "transition_ev", "species_g_ev", "forward_barriers_ev",

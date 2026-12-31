@@ -1,9 +1,12 @@
 """Observed product splits are not gross turnover or measured Faradaic efficiencies."""
 
+import math
+from copy import deepcopy
 from itertools import count
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from test_che_candidate_replay import analytical, components, item, network
 from test_kinetic_conditions import redox
 
 TOOL = "chem_compute_campaign_plan_followups"
@@ -17,6 +20,9 @@ def service(tmp_path_factory):
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(root / "evidence"))
     with start_mcp_server("compute", env_overrides=env) as server:
         initialize_mcp(server)
+        assert call_mcp_tool(server, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(server, "chem_compute_list_tools", dict(server="compute", tool=TOOL, detail="full"), 3)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
         numbers = count(4)
 
         def call(task, tool=TOOL):
@@ -44,3 +50,135 @@ def test_reversible_release_is_not_net_production(service):
     plot = service(task)["required_followups"][0]["plot"]["document"]
     assert "Gross" in plot["y_axis"]["label"]
     assert plot["datasets"][0]["points"][0]["y"] == pytest.approx(rate["reverse_flux_per_site_s"])
+
+
+def test_analytical_competing_sinks_match_paged_branch_comparison(service):
+    receipt = service(components(), "chem_compute_project_free_energy")
+    model = network(receipt)
+    model["steady_review"].pop("product")
+    model["steady_review"].pop("step_ev")
+    model["condition_sweep"]["potentials_v"] = [-0.08, 0.0, 0.08, 0.4]
+    del model["periodic_state"]["free_energy"]
+    scope = dict(task_family="bridge_batch", project_id="kinetics", batch_ref="sinks",
+                 source_ref="synthetic", changes_only=True)
+    jobs = [item("signed", receipt)]
+    for index in [4, 0]:
+        net = deepcopy(model)
+        net["page"] = dict(offset=index, limit=4)
+        child = item(f"voltage-{index}", net, "microkinetics", ["signed"])
+        child["reference_from_task_id"] = "signed"
+        jobs.append(child)
+    result = service(dict(scope, items=jobs))
+    assert result["status"] == "ok" and not result["failed"], result.get("rows")
+    params = dict(task_prefix="voltage-", metric="net_product_selectivity", species="H2", axis="potential_v")
+
+    def read(**options):
+        inspect = dict(task_id="voltage-0", kinetic_sweep=params | options)
+        reply = service(dict(scope, since_token=result["snapshot_token"], snapshot_page=dict(inspect=inspect)))
+        assert reply["status"] == "ok", reply.get("caveats")
+        assert not reply["solver_invocations"]
+        return reply["kinetic_sweep"]
+
+    compact = read()
+    assert "table" not in compact and compact["status"] == "partial"
+    assert compact["products"] == ["H2", "C2H6"]
+    assert compact["failed_indices"] == [6, 7]
+    assert compact["series"][0]["leading_product_counts"] == {"H2": 2, "C2H6": 1}
+    detailed = read(include_plot=True, include_table=True)
+    assert detailed["value_unit"] == "fraction"
+    assert detailed["basis"] == "molar_net_production_of_listed_products"
+    assert detailed["plot"]["omitted_indices"] == [6, 7]
+    doc = detailed["plot"]["document"]
+    assert "molar" in doc["y_axis"]["label"].lower()
+    assert len(doc["datasets"]) == 2
+    for row in detailed["table"][:6]:
+        _, h2, ethane = analytical(receipt["rows"][0]["delta_g_ev"], row["potential_v"], row["ph"])
+        split = row["split"]
+        assert row["value"] == pytest.approx(h2 / (h2 + ethane), abs=1e-9)
+        assert split["net_per_site_s"] == pytest.approx({"H2": h2, "C2H6": ethane}, rel=1e-7)
+        assert split["leader"] == ("H2" if h2 > ethane else "C2H6")
+        assert split["steady_review"] == "consistent_sampled_endpoints"
+        assert split["sampled_endpoints_support"] is True
+        assert sum(split["fractions"].values()) == pytest.approx(1)
+        source = doc["datasets"][row["index"] % 2]["source"]["point_sources"][str(row["index"])]
+        assert source["split"] == split
+    weighted = read(electron_equivalents={"H2": 2, "C2H6": 2}, include_table=True)
+    assert weighted["basis"] == "electron_equivalents_of_listed_net_products"
+    assert weighted["table"][2]["value"] == detailed["table"][2]["value"]
+    negative = read(products=["H2", "C2H4"], include_table=True)
+    assert negative["status"] == "unavailable"
+    assert negative["table"][0]["reason"] == "negative_net_product"
+    assert negative["table"][0]["value"] is None
+    assert negative["omitted_reasons"]["negative_net_product"] == 6
+    assert read() == compact
+
+
+def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
+    data = redox(voltage=0)
+    for key, barrier in (("B", 0.69), ("C", 0.72)):
+        data["species"][key] = dict(data["species"]["H+"], formula="H2", charge=0, activity=0.0)
+        data["steps"].append(dict(
+            data["steps"][0], ts=key, reactants={"H*": 2}, products={key: 1, "*": 2},
+            forward_barrier_ev=barrier, connectivity_evidence=f"synthetic channel {key}",
+        ))
+    data["steady_review"] = dict(
+        products=["B", "C"], initials=[{"*": 0, "H*": 1}], coverage_tolerance=1e-7, product="B", step_ev=1e-5,
+        barrier_covariance_ev2=[[0, 0, 0], [0, 1e-6, 0], [0, 0, 1e-6]],
+    )
+    data["condition_sweep"] = dict(
+        potentials_v=[0], ph_values=[0, 1],
+        temperatures=[
+            dict(temperature_k=t, species_g_ev=dict.fromkeys(data["species"], 0.0),
+                 forward_barriers_ev=dict(tsC=0.65, B=first, C=second), evidence=f"synthetic at {t}")
+            for t, first, second in ((300, 0.69, 0.72), (350, 0.72, 0.69))
+        ],
+    )
+    data["page"] = dict(plot=dict(metric="net_product_selectivity", axis="temperature_k", species="B"))
+    schema = service(dict(task_family="microkinetics", schema="condition_sweep"))["schema"]
+    assert "net_product_selectivity" in schema["$defs"]["SweepPlot"]["properties"]["metric"]["enum"]
+    task = dict(task_id="competing", task_family="microkinetics", handoff=data, gate_status="PASS")
+    reply = service(task)
+    assert reply["status"] == "ok", reply.get("caveats")
+    sweep, = reply["required_followups"]
+    assert sweep["plot"]["status"] == "ok"
+    datasets = sweep["plot"]["document"]["datasets"]
+    assert len(datasets) == 2
+    for dataset in datasets:
+        assert len(dataset["points"]) == 2
+        for point in dataset["points"]:
+            t = point["x"]
+            kt = 8.617333262145e-5 * t
+            fraction = 1 / (1 + math.exp((-0.03 if t == 300 else 0.03) / kt))
+            assert point["y"] == pytest.approx(fraction)
+            split = dataset["source"]["point_sources"][point["point_id"]]["split"]
+            assert split["leader"] == ("B" if t == 300 else "C")
+            sigma = math.sqrt(2e-6) * fraction * (1 - fraction) / kt
+            assert split["selectivity_sigma"]["B"] == pytest.approx(sigma, rel=1e-5)
+
+
+def test_weighted_split_is_not_molar_selectivity_or_a_steady_state_claim():
+    from chem_compute_campaign.kinetic_sweep import SweepPlot
+
+    pred = dict(
+        reservoir_production_per_site_s={"CO": 2.0, "CH4": 1.0},
+        reservoir_formation_per_site_s={"CO": 12.0, "CH4": 1.0},
+        flux_resolution_per_site_s={"CO": 1e-8, "CH4": 1e-8}, steady_window="unresolved",
+    )
+    row = dict(prediction=pred)
+    opts = dict(metric="net_product_selectivity", axis="potential_v", species="CO", products=["CO", "CH4"])
+    molar = SweepPlot(**opts).resolved({})
+    assert molar.project(row)["split"]["fractions"]["CO"] == pytest.approx(2/3)
+    weighted = SweepPlot(**opts, electron_equivalents={"CO": 2, "CH4": 8}).resolved({})
+    split = weighted.project(row)["split"]
+    assert split["fractions"]["CO"] == pytest.approx(1/3)
+    assert split["leader"] == "CH4" and not split["sampled_endpoints_support"]
+    assert split["gross_formation_per_site_s"]["CO"] == 12
+    assert split["denominator_per_site_s"] == 12
+    with pytest.raises(ValueError, match="electron_equivalents_must_match"):
+        SweepPlot(**opts, electron_equivalents={"CO": 2}).resolved({})
+    pred["reservoir_production_per_site_s"]["CO"] = 1.0
+    assert molar.project(row)["split"]["tied_products"] == ["CO", "CH4"]
+    pred["reservoir_production_per_site_s"] = {"CO": 1e-12, "CH4": 1e-12}
+    assert molar.project(row)["reason"] == "unresolved_denominator"
+    del pred["flux_resolution_per_site_s"]
+    assert weighted.project(row)["reason"] == "flux_resolution_not_recorded"

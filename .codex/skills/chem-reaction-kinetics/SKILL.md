@@ -1001,6 +1001,52 @@ neither the modeled flux nor the reservoir reference. Do not merge distinct
 grid hashes by relabeling their voltage axes. Keep the snapshot token with
 the output so each point can be looked up in its source task.
 
+### Which product leads at each sampled condition?
+
+Use the signed H* table and `adsorption-che-grid` network above. At 300 K,
+try `potentials_v:[-0.08,0,0.08,0.4]` vs SHE at `ph_values:[0,2]`.
+Keep the model's ±0.25 V range: the last two conditions are deliberate
+failed points. Store offsets 0 and 4 (limit 4) in one batch as `voltage-0`
+and `voltage-4`, both referring to the same signed parent. Keep
+`steady_review.products` and the second initial coverage. For endpoint
+comparison without perturbation controls, omit both `product` and
+`step_ev` from the review. Substitute the resulting token here:
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-product-split
+{"task":{"task_family":"bridge_batch","project_id":"kinetics","batch_ref":"sinks",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"voltage-0","kinetic_sweep":{
+   "task_prefix":"voltage-","axis":"potential_v","metric":"net_product_selectivity",
+   "species":"H2","include_table":true,"include_plot":true
+ }}}}}
+```
+
+At pH 0, H₂'s net molar share is about 0.646, 0.394 and 0.520 at the
+three usable voltages. The largest computed product therefore changes
+H₂ → C₂H₆ → H₂. This is a comparison at sampled points, not a fitted
+crossover potential. Check `table[].split` for **all** products' rates and
+fractions, ties, numerical resolution and endpoint evidence. The figure
+shows the named product, not the winner alone. For a new sweep, the same
+`axis`, `metric` and `species` also work directly in `page.plot`.
+
+- The denominator is the sum of listed **net** molar rates, not gross
+  formation, transient cumulative yield or total current. It uses
+  `steady_review.products` unless you name a different `products` list.
+  Negative net products or an unresolved denominator leave a gap, not zero.
+  Read `omitted_reasons` and `individually_unresolved` before interpreting a trend.
+- For an explicit electron-equivalent comparison supply, for example,
+  `electron_equivalents:{"H2":2,"C2H6":2}` for the stated ethylene feed.
+  Each net rate and its numerical resolution are weighted before normalization.
+  Use overall stoichiometry from the actual feed, **not** the electron count of
+  the final elementary step. This is a share among listed products, not
+  experimental Faradaic efficiency. No charge closure is assumed.
+- Compare `sampled_endpoints_support_count` with each series' point count.
+  Unreviewed transient fractions can be plotted but do not prove steady state.
+  For the original molar basis, available `selectivity_sigma` values describe
+  local barrier uncertainty only. Do not transfer them to a changed denominator,
+  infer independent errors between conditions, or take a ranking as proof of
+  mechanism or a statistically resolved difference.
+
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep

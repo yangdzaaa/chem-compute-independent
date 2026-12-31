@@ -2,7 +2,7 @@
 
 import json
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -65,14 +65,51 @@ class SweepPlot(Input):
     """Editable scatter plot for this page only. Omit failed points, never fill them with zero."""
 
     axis: Literal["potential_v", "ph", "temperature_k"]
-    metric: Literal["coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s"]
+    metric: Literal[
+        "coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s", "net_product_selectivity",
+    ]
     species: Name
+    products: list[Name] | None = None
+    electron_equivalents: dict[Name, Positive] | None = None
+
+    def resolved(self, context: dict[str, Any]) -> Self:
+        if self.metric != "net_product_selectivity":
+            if self.products is not None or self.electron_equivalents is not None:
+                raise ValueError("product_set_requires_net_product_selectivity")
+            return self
+        products = self.products if self.products is not None else context.get("review_products")
+        if products is None and self.electron_equivalents:
+            products = list(self.electron_equivalents)
+        if not products or len(products) < 2 or len(set(products)) != len(products) or self.species not in products:
+            raise ValueError("selectivity_requires_distinct_products_including_target")
+        if self.electron_equivalents is not None and self.electron_equivalents.keys() != set(products):
+            raise ValueError("electron_equivalents_must_match_all_listed_products")
+        return self.model_copy(update={"products": products})
+
+    def split_basis(self) -> dict[str, Any]:
+        if self.metric != "net_product_selectivity":
+            return {}
+        basis = ("electron_equivalents_of_listed_net_products" if self.electron_equivalents
+                 else "molar_net_production_of_listed_products")
+        unit = "electron equivalents/(reference site s)" if self.electron_equivalents else "1/(reference site s)"
+        return dict(basis=basis, denominator_unit=unit, products=self.products,
+                    electron_equivalents=self.electron_equivalents)
+
+    def project(self, row: dict[str, Any]) -> dict[str, Any]:
+        if self.metric != "net_product_selectivity" or not self.products:
+            return row
+        from .kinetic_product_split import project_split
+
+        return project_split(row, self.products, self.electron_equivalents)
 
     def value_axis(self) -> tuple[str, str]:
         if self.metric == "coverage":
             return "Surface amount", "1/reference site"
         if self.metric == "reservoir_formation_per_site_s":
             return "Gross formation", "1/(reference site s)"
+        if self.metric == "net_product_selectivity":
+            label = "Net electron-equivalent share" if self.electron_equivalents else "Net molar share"
+            return label, "fraction"
         return "Net production", "1/(reference site s)"
 
 
@@ -160,6 +197,8 @@ def _condition_context(cfg: SweepNetwork) -> dict[str, Any]:
     context: dict[str, Any] = dict(
         method_profile=step.method_profile, reference_state=step.reference_state, time_s=cfg.time_s,
     )
+    if cfg.steady_review and cfg.steady_review.products:
+        context["review_products"] = cfg.steady_review.products
     if cfg.che:
         context.update(
             model=cfg.che.model, potential_scale=cfg.che.convention.potential_scale,
@@ -204,6 +243,8 @@ def _page_plot(
         ScientificPlot,
     )
 
+    plot = plot.resolved(context)
+    context = {**context, **plot.split_basis()}
     scale = context.get("potential_scale")
     axes = {
         "potential_v": (f"Potential vs {scale}", "V"),
@@ -214,15 +255,18 @@ def _page_plot(
     y_label, y_unit = plot.value_axis()
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     omitted = []
-    for row in rows:
+    for original in rows:
+        row = plot.project(original)
         prediction = row.get("prediction", {})
         if row[plot.axis] is None or plot.species not in prediction.get(plot.metric, {}):
             omitted.append(row["index"])
             continue
         groups.setdefault(_series_labels(row, plot.axis, scale), []).append(row)
     report: dict[str, Any] = dict(
-        **plot.model_dump(), scope="returned_page", omitted_indices=omitted, total_conditions=total,
+        **plot.model_dump(exclude_none=True), scope="returned_page", omitted_indices=omitted, total_conditions=total,
     )
+    if plot.metric == "net_product_selectivity":
+        report.update(plot.split_basis())
     if not groups:
         return dict(report, status="unavailable", reason="no_evaluated_points_for_axis_and_species")
     # At constant RHE a paired transfer can give identical curves at

@@ -1,7 +1,7 @@
 """Reversible mean-field kinetics with amounts per reference site."""
 
 import math
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from ase.formula import Formula
@@ -171,7 +171,9 @@ def resolved_open_network(prediction):
     )
 
 
-def net_product_selectivity(production, products, resolution):
+def net_product_selectivity(
+    production: dict[str, float], products: list[str], resolution: dict[str, float],
+) -> dict[str, Any]:
     """Use the sum of the listed molar net production rates as the denominator."""
     rates = {name: production[name] for name in products}
     total = math.fsum(rates.values())
