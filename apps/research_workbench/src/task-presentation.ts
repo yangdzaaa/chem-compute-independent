@@ -316,6 +316,12 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const DIAGNOSTIC_LABELS: Record<string, string> = {
+  scheduler_time_limit: "作业达到时限",
+  scheduler_node_failure: "节点故障",
+  scheduler_boot_failure: "节点启动失败",
+  scheduler_out_of_memory: "作业内存不足",
+  scheduler_cancelled: "作业已取消",
+  scheduler_preempted: "作业被抢占",
   vaspkit_recovery_local_adapter_unavailable: "当前工作台未配置 VASPKIT 约束适配器。请在已配置 VASPKIT 的统一 MCP 中用 chem_compute_project_recover 恢复，保留原约束参数",
   selective_dynamics_policy_invalid: "约束策略格式不正确，请核对 selective_dynamics_policy",
   vaspkit_recovery_requires_vasp_final_geometry_and_relaxation_overrides: "重新生成约束需要 VASP 已回收的最终结构和弛豫参数 incar_overrides",

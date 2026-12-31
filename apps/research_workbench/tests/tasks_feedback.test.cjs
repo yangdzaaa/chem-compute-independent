@@ -73,10 +73,11 @@ test("forces stay with their job, preserve measured zeros and label unresolved c
   assert.doesNotMatch(unknown, /倍|已收敛|NaN/);
   assert.match(format({ ...task, scientific_progress: { ...row, force_mask_warning: "no_active_directions" } }), /无活动方向/);
 });
+let chooseInput = async () => ({ button: { accept: false } });
 const { TasksPane } = compile("tasks-pane", name => {
   if (name === "./task-presentation") return presentation;
   if (name === "./api") return { errorText: error => error.message || String(error) };
-  if (name === "@jupyterlab/apputils") return { InputDialog: { getItem: async () => ({ button: { accept: false } }) } };
+  if (name === "@jupyterlab/apputils") return { InputDialog: { getItem: options => chooseInput(options) } };
   throw new Error(name);
 });
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -647,4 +648,97 @@ test("a recovered task links back to the exact parent after reload, not a namesa
     result:{status:"blocked",blockers:["vaspkit_recovery_local_adapter_unavailable"]}});
   assert.equal(blocked.severity,"warning");
   assert.match(blocked.text,/未配置 VASPKIT.*chem_compute_project_recover/);
+});
+
+test("recovery arguments stay with the selected run across filtering, missing tasks and refreshed IDs", async () => {
+  let rows = ["one","two"].map(id => ({task_id:id, title:"same", calculation_id:"calc."+id,
+    scheduler_terminal_confirmed:true, available_actions:["recover"]}));
+  const sent = [];
+  const api = {get:async () => ({tasks:rows}),url:(_, key)=>key,request:async (...args) => {sent.push(args);return {status:"failed"};}};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("one");
+  const first = '{"new_task_id":"child-one","recovery_mode":"original"}';
+  pane.argumentsEditor.value = first;
+  await pane.selectTask("two");
+  await pane.act(rows[1],"recover"); // default mock cancels the source dialog
+  assert.deepEqual(sent, []);
+  assert.equal(pane.argumentsEditor.value,"{}");
+  await pane.selectTask("one");
+  assert.equal(pane.argumentsEditor.value,first);
+  await pane.selectTask("missing");
+  assert.equal(pane.taskId,null);
+  assert.equal(pane.argumentsEditor.value,"{}");
+  await pane.selectTask("one");
+  rows = [{...rows[0],calculation_id:"calc.changed"}]; await pane.refresh();
+  assert.equal(pane.argumentsEditor.value,"{}");
+  assert.deepEqual(sent,[]);
+});
+
+test("a recovery source dialog cannot outlive its run, action receipt, list or task view", async () => {
+  const task = {task_id:"same",calculation_id:"calc",job_ids:["local-fixture"],available_actions:["recover"]};
+  const saved = chooseInput;
+  try {
+    for (const change of ["run","pending","receipt","partial","page","dirty","unavailable","unchanged"]) {
+      const sent = [];
+      let data = {tasks:[task]}, dirty = false;
+      const api = {project:{id:"P"},get:async () => data,url:(_, key)=>key,request:async (url,method) => {
+        if(method === "POST") { sent.push(url); return {operation_id:"op"}; }
+        return {status:"completed",result:{status:"blocked"}};
+      }};
+      const pane = new TasksPane(new Element("section"),api,()=>{},()=>dirty,()=>{});
+      await pane.selectTask("same");
+      chooseInput = async options => {
+        if (change === "run") data = {tasks:[{...task,job_ids:["other"]}]};
+        if (change === "pending") data = {tasks:[{...task,pending_operations:{recover:"op"}}]};
+        if (change === "receipt") data = {tasks:[task],operation_read_error:"offline"};
+        if (change === "partial") data = {tasks:[],status:"partial"};
+        if (change === "page") pane.leaveView();
+        if (change === "dirty") dirty = true;
+        if (change === "unavailable") api.project.availability = "unavailable";
+        await pane.refresh();
+        return {button:{accept:true},value:options.items[0]};
+      };
+      await pane.act(task,"recover"); await settle();
+      assert.deepEqual(sent,change === "unchanged" ? ["same/recover"] : [],change);
+    }
+  } finally { chooseInput = saved; }
+});
+
+test("interruption review compares recorded failures and recovery prerequisites without queries or mutations", async () => {
+  const base = {title:"same",engine:"orca",task_id:"late",phase:"failed",calculation_id:"calc.A",
+    scheduler_terminal_confirmed:true,scheduler:{state:"TIMEOUT",identity_verified:true},
+    task_card:{failure_codes:["scheduler_time_limit"]},available_actions:["recover"],
+    input_files:{"water.inp":{sha256:"a".repeat(64)}}};
+  const child = {engine:"orca",task_id:"next",phase:"prepared",calculation_id:"calc.B",
+    lineage:{parent_task_id:"late",parent_calculation_id:"calc.A",recovery_mode:"original"}};
+  const rows = [base,child,{...child,task_id:"other",lineage:{...child.lineage,parent_calculation_id:"old"}},
+    {...base,task_id:"node",task_card:{failure_codes:["scheduler_node_failure"]},scheduler:{state:"NODE_FAIL",identity_verified:true}},
+    {...base,task_id:"unknown",submission_uncertain:true},
+    {...base,task_id:"unverified",scheduler:{state:"TIMEOUT",identity_verified:false}},
+    {...base,task_id:"active",pending_operations:{recover:"op"}},
+    {...base,task_id:"stopped",scheduler:{state:"CANCELLED"},task_card:{failure_codes:["scheduler_cancelled"]}},
+    {task_id:"healthy",phase:"completed",scheduler_terminal_confirmed:true,available_actions:["recover"]},
+    {task_id:"live",phase:"running",scheduler:{query_status:"failed",error:"timeout"}}];
+  let requests = 0, offline = false;
+  const api = {get:async () => {requests++; if(offline) throw new Error("offline");return {tasks:rows};}};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.refresh();
+  pane.collectionFilters.get("中断与恢复").onclick();
+  assert.equal(pane.comparison.open,true);
+  const table = () => pane.compareTable.textContent;
+  assert.match(table(),/达到时限.*已有下一轮.*next/);
+  assert.match(table(),/节点故障.*核对恢复来源/);
+  assert.match(table(),/提交.*待核对/);
+  assert.match(table(),/归属待核对/);
+  assert.match(table(),/恢复已受理/);
+  assert.match(table(),/核对取消原因/);
+  assert.doesNotMatch(table(),/healthy|other|live|查询超时/);
+  assert.equal(requests,1);
+  pane.filter.value="节点故障";pane.filter.oninput();
+  assert.equal(pane.list.children.length,1);
+  assert.equal(pane.list.children[0].dataset.taskId,"node");
+  offline=true;await pane.refresh();
+  assert.doesNotMatch(table(),/可核对恢复来源/);
+  assert.match(table(),/刷新/);
+  assert.equal(requests,2);
 });

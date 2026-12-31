@@ -202,6 +202,7 @@ class Workbench {
     if (project.availability === "unavailable" && !previous) { this.notify(`项目目录不可用：${project.root} · ${project.error || "Not provided"}`, true); this.projects.value = this.view === "hub" ? "" : this.active?.api.project.id || ""; return; }
     if (previous && previous.api.project.root !== project.root) { this.notify("项目标识对应的目录已变化，已保留原工作区和草稿。请重新添加正确目录并选择其独立项目。", true); return; }
     if (!this.workspaces.has(id)) this.workspaces.set(id, this.create(project));
+    if (this.active && this.active.api.project.id !== id) this.active.tasks.leaveView();
     this.active = this.workspaces.get(id)!; this.projects.value = id;
     for (const workspace of this.workspaces.values()) workspace.root.hidden = workspace !== this.active;
     this.message.hidden = true; this.show(this.view === "hub" ? "files" : this.view);
@@ -228,6 +229,7 @@ class Workbench {
   }
 
   private show(view: View): void {
+    if (this.view === "tasks" && view !== "tasks") this.active?.tasks.leaveView();
     const enteringHub = view === "hub" && this.view !== "hub";
     this.view = view;
     if (enteringHub) { this.hub.refreshing(); void this.refreshHub(); }

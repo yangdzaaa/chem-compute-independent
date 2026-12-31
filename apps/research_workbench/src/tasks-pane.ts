@@ -22,8 +22,24 @@ function collectionLabel(task: Task): string {
   return partial ? "回收不完整" : "";
 }
 
+const interrupted = new Set(["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail",
+  "cancelled", "canceled", "preempted", "deadline", "oom", "to", "nf", "bf", "ca", "f"]);
+
+// A failed query (including a transport timeout) is not a failed calculation.
+function interruption(task: Task): string {
+  const state = [task.backend === "local" ? task.local_process_status : task.scheduler?.state,
+    task.phase, task.stage, task.status].map(value => String(value || "").toLowerCase().split(/[+ ]/)[0])
+    .find(value => interrupted.has(value));
+  const codes = task.task_card?.failure_codes;
+  if (!state && !codes?.length && !task.submission_uncertain && !task.pending_operations?.recover) return "";
+  if (task.submission_uncertain) return "提交结果待核对";
+  if (task.scheduler?.identity_verified === false && task.backend !== "local") return "作业归属待核对";
+  return [state && formatStatus(state), codes?.length && formatDiagnostic(codes)].filter(Boolean).join(" · ") || "恢复记录";
+}
+
 function matchesCollection(task: Task, group: string): boolean {
   if (!group) return true;
+  if (group === "中断与恢复") return !!interruption(task);
   const state = collectionLabel(task);
   return state === group || (group === "待回收" && state === "待补齐");
 }
@@ -57,11 +73,14 @@ export class TasksPane {
   private selectionRevision = 0;
   private listConfirmed = false;
   private listError?: string;
+  private receiptsUnavailable = false;
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
   private readonly operationSummary = document.createElement("p");
   private readonly operationDetails = document.createElement("details");
+  private readonly argumentDrafts = new Map<string, string>();
+  private argumentScope = "";
   private readonly argumentsEditor = document.createElement("textarea");
   private readonly engine = document.createElement("select");
   private readonly input = document.createElement("input");
@@ -85,10 +104,11 @@ export class TasksPane {
     this.filter.oninput = () => { this.page = 0; this.render(); };
     this.count.setAttribute("aria-live", "polite");
     toolbar.append(refresh, this.filter, this.count);
-    for (const group of ["待回收", "已回收"]) {
+    for (const group of ["待回收", "已回收", "中断与恢复"]) {
       const button = document.createElement("button");
       button.onclick = () => {
         this.collection = this.collection === group ? "" : group;
+        if (this.collection === "中断与恢复") this.comparison.open = true;
         this.page = 0;
         if (this.selectedId && !this.filtered().some(t => this.id(t) === this.selectedId)) {
           this.selectedId = null; this.selectResult(null);
@@ -96,7 +116,7 @@ export class TasksPane {
         this.render();
       };
       button.className = "wb-collection-filter";
-      button.title = group === "待回收" ? "包括需补齐的结果。选择一项后点击回收。再次点击取消筛选。" : "查看已回收的产物。再次点击取消筛选。";
+      button.title = group === "中断与恢复" ? "按已有记录核对中断原因、下一轮及恢复条件；不查询队列、不提交。" : group === "待回收" ? "包括需补齐的结果。选择一项后点击回收。再次点击取消筛选。" : "查看已回收的产物。再次点击取消筛选。";
       this.collectionFilters.set(group, button);
       toolbar.append(button);
     }
@@ -141,6 +161,8 @@ export class TasksPane {
     else if (/\.(?:tpr|mdp|gro)$/i.test(path)) this.engine.value = "gromacs";
     else if (/(?:^|\/)(?:POSCAR|CONTCAR|INCAR|KPOINTS|POTCAR)(?:\..*)?$|\.(?:vasp|incar|poscar)$/i.test(path)) this.engine.value = "vasp";
   }
+  leaveView(): void { this.selectionRevision++; }
+
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> {
     const revision = ++this.selectionRevision;
@@ -151,7 +173,14 @@ export class TasksPane {
     if (this.closed || revision !== this.selectionRevision || !this.listConfirmed) return;
     const selected = this.tasks.find(t => this.id(t) === id);
     if (selected) this.choose(selected);
-    else this.notify("当前项目未找到指定任务，请刷新总览核对。", true);
+    else {
+      if (this.selectedId) {
+        this.selectedId = null;
+        this.selectResult(null);
+        this.render();
+      }
+      this.notify("当前项目未找到指定任务，请刷新总览核对。", true);
+    }
   }
 
   refresh(): Promise<void> {
@@ -171,7 +200,7 @@ export class TasksPane {
     const requested = this.selectedId;
     this.listConfirmed = false;
     try {
-      const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean } | Task[]>("tasks");
+      const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean, operation_read_error?: string } | Task[]>("tasks");
       if (this.closed) return;
       const rows = Array.isArray(result) ? result : result.tasks;
       if (!Array.isArray(rows)) throw new Error("未取得任务列表");
@@ -191,6 +220,7 @@ export class TasksPane {
         this.clearNotice?.(this.listError);
         this.listError = undefined;
       }
+      this.receiptsUnavailable = !Array.isArray(result) && !!result.operation_read_error;
       this.tasks = rows;
       this.listConfirmed = !partial;
       if (!partial && this.selectedId && requested === this.selectedId && !this.refreshRequested &&
@@ -214,12 +244,27 @@ export class TasksPane {
 
   private id(task: Task): string { return task.task_id || task.id || task.logical_task_id; }
 
+  private runKey(task: Task): string {
+    return JSON.stringify([this.id(task), taskEngine(task), task.calculation_id, task.run_id || task.current_run_id,
+      task.input_revision, task.local_run_id, task.job_ids || task.job_id]);
+  }
+
+  private bindArguments(task?: Task): void {
+    const scope = task ? this.runKey(task) : "";
+    if (scope === this.argumentScope) return;
+    const text = this.argumentsEditor.value;
+    if (text.trim() && text.trim() !== "{}") this.argumentDrafts.set(this.argumentScope, text);
+    else this.argumentDrafts.delete(this.argumentScope);
+    this.argumentsEditor.value = this.argumentDrafts.get(scope) ?? "{}";
+    this.argumentScope = scope;
+  }
+
   private filtered(): Task[] {
     const words = this.filter.value.trim().toLowerCase().split(/\s+/);
     if (!words[0]) return this.collection ? this.tasks.filter(t => matchesCollection(t, this.collection)) : this.tasks;
     return this.tasks.filter(t => {
       if (!matchesCollection(t, this.collection)) return false;
-      const fields = [collectionLabel(t), ...(t.task_card?.failure_codes || []), this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
+      const fields = [collectionLabel(t), interruption(t), ...(t.task_card?.failure_codes || []), this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
         t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
         t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review), formatEndpointReview(t)].join(" ").toLowerCase();
       return words.every(word => fields.includes(word));
@@ -233,6 +278,27 @@ export class TasksPane {
     this.render();
   }
 
+  private recoveryAdvice(task: Task, children: string[]): string {
+    if (!this.listConfirmed || this.api.project?.availability === "unavailable") return "记录未核实，请刷新任务";
+    if (children.length) return "已有下一轮：" + children.join("、") + "。请先打开核对";
+    if (this.receiptsUnavailable) return "操作回执未读取，请先刷新";
+    const operation = this.operations.get(this.id(task));
+    if (task.pending_operations?.recover || (operation?.pending && operation.label === "恢复 / 下一轮"))
+      return "恢复已受理，请勿重复创建";
+    if (operation?.envelope.status === "uncertain" || task.submission_uncertain) return "先核对原操作回执，勿重复提交";
+    if (task.backend !== "local" && task.scheduler?.identity_verified === false) return "先核对作业归属";
+    if (task.backend !== "local" && task.scheduler?.query_status === "failed") return "上次查询未成功，先核实状态";
+    if (!(task.backend === "local" ? task.local_terminal_confirmed : task.scheduler_terminal_confirmed))
+      return "先核实运行是否结束";
+    if (/cancel|^ca$/i.test(task.scheduler?.state || task.local_process_status || task.stage || task.status || "") ||
+        task.task_card?.failure_codes?.includes("scheduler_cancelled")) return "先核对取消原因";
+    if (!task.available_actions?.includes("recover") || taskActionReason(task, "recover"))
+      return task.action_reasons?.recover ? formatDiagnostic(task.action_reasons.recover) : "当前记录未提供恢复操作";
+    if (!Object.keys(task.input_files || task.input_identity || {}).length) return "未见原输入登记，请核对来源";
+    if (task.incomplete_collection?.length) return "回收不完整，先核对所需文件";
+    return "可核对恢复来源 · " + (collectionLabel(task) || "先检查输入和产物");
+  }
+
   private renderComparison(rows: Task[]): void {
     this.compareTable.replaceChildren();
     if (!this.comparison.open) return;
@@ -242,11 +308,22 @@ export class TasksPane {
     const table = document.createElement("table");
     const header = table.createTHead().insertRow();
     const page = rows.slice(this.page * pageSize, (this.page + 1) * pageSize);
+    const recovery = this.collection === "中断与恢复";
+    const children = new Map<string, string[]>();
+    if (recovery) {
+      for (const row of this.tasks) {
+        const parent = row.lineage?.parent_task_id, calculation = row.lineage?.parent_calculation_id;
+        if (!parent || !calculation || parent === this.id(row)) continue;
+        const key = JSON.stringify([taskEngine(row), parent, calculation]);
+        const ids = children.get(key) || [];
+        ids.push(this.id(row)); children.set(key, ids);
+      }
+    }
     const progress = page.map(progressReading);
     const showProgress = progress.some(Boolean);
     if (showProgress) table.className = "wb-compare-monitor";
     const progressLabel = progress.some(item => item?.images) ? "后台观察" : "后台受力";
-    for (const label of ["任务", "引擎", "运行阶段", "记录值", ...(showProgress ? [progressLabel] : []),
+    for (const label of recovery ? ["任务", "引擎", "运行阶段", "中断记录", "下一步核对"] : ["任务", "引擎", "运行阶段", "记录值", ...(showProgress ? [progressLabel] : []),
       "SCF 失败 / 完整帧", "SCF 未确认", "NELM 触限", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
       const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
     }
@@ -256,6 +333,12 @@ export class TasksPane {
       button.textContent = this.id(t);
       button.onclick = () => { this.comparison.open = false; this.choose(t); };
       row.insertCell().append(button);
+      if (recovery) {
+        const key = JSON.stringify([taskEngine(t), this.id(t), t.calculation_id]);
+        for (const value of [taskEngine(t) || "—", taskStage(t), interruption(t), this.recoveryAdvice(t, children.get(key) || [])])
+          row.insertCell().textContent = value;
+        continue;
+      }
       const obs = t.review?.observations || {};
       const endpoint = t.endpoint_review;
       const recorded = [resultValues(obs)];
@@ -275,7 +358,7 @@ export class TasksPane {
         row.insertCell().textContent = value;
     }
     const note = document.createElement("p");
-    note.textContent = "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
+    note.textContent = recovery ? "仅核对本项目记录。点击任务查看详情；未验证磁盘文件、查询队列、创建或提交任务。" : "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
     this.compareTable.append(note);
     if (pages > 1) {
       const prev = document.createElement("button"), next = document.createElement("button"), page = document.createElement("span");
@@ -421,6 +504,7 @@ export class TasksPane {
     }
     this.detail.replaceChildren();
     const task = this.tasks.find(item => this.id(item) === this.selectedId);
+    this.bindArguments(task);
     if (this.playback && (!task || this.playback.key !== this.replayKey(task)))
       this.playback = undefined;
     if (!task) { this.outputView = undefined; const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
@@ -437,7 +521,10 @@ export class TasksPane {
     for (const [action, label] of actions) {
       if (action === "cancel" && task.backend === "local") continue;
       const button = document.createElement("button"); button.textContent = label;
-      const reason = pending?.pending ? `正在${pending.label}，完成后可继续操作。` : taskActionReason(task, action);
+      const unavailableSource = (this.listError || this.api.project?.availability === "unavailable") &&
+        ["submit", "cancel", "recover"].includes(action);
+      const unknownReceipt = this.receiptsUnavailable && ["submit", "cancel", "recover"].includes(action);
+      const reason = unknownReceipt ? "操作回执暂不可用，请先刷新，勿重复发起。" : unavailableSource ? "任务来源暂不可用，请刷新后核对。" : pending?.pending ? `正在${pending.label}，完成后可继续操作。` : taskActionReason(task, action);
       button.disabled = !!reason; if (reason) button.title = reason;
       button.setAttribute("aria-busy", String(pending?.pending && pending.label === label));
       if (pending?.pending && pending.label === label) button.textContent = `${label}中…`;
@@ -702,16 +789,17 @@ export class TasksPane {
     let operation: OperationView | undefined;
     try {
       if (["check", "prepare", "submit", "recover"].includes(action) && this.dirty()) throw new Error("存在未保存输入草稿。先保存或明确重新读取磁盘版本，再执行此动作。");
+      const revision = this.selectionRevision;
+      const run = this.runKey(task);
+      const argumentsText = this.argumentsEditor.value;
       const actionArguments = this.arguments();
       if (action === "cancel") {
-        // The JSON editor survives task switches. Bind the POST to the precise
-        // member confirmed here, never to a batch or a server-side default.
+        // Bind to the confirmed member, never to a batch or server-side default.
         if ("tasks" in actionArguments) throw new Error("任务卡只能取消当前任务的一项作业，请移除 tasks 参数。");
         const jobs: string[] = task.job_ids?.length ? task.job_ids.map(String) :
           [task.job_id || task.scheduler?.job_id].filter(Boolean).map(String);
         let job = "job_id" in actionArguments ? String(actionArguments.job_id) : jobs[0];
         if (!("job_id" in actionArguments) && jobs.length > 1) {
-          const revision = this.selectionRevision;
           const choice = await InputDialog.getItem({ title: "选择要取消的作业", label: key,
             items: jobs, current: 0, okLabel: "下一步", cancelLabel: "返回" });
           if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||
@@ -723,7 +811,6 @@ export class TasksPane {
         actionArguments.job_id = job;
       }
       if (action === "recover" && !Object.prototype.hasOwnProperty.call(actionArguments, "recovery_mode")) {
-        const revision = this.selectionRevision;
         const sources = ["本次原始输入", "已回收的最终结构"];
         const choice = await InputDialog.getItem({
           title: "从选定父计算创建新运行",
@@ -733,6 +820,16 @@ export class TasksPane {
         if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||
             this.operations.get(key)?.pending) return;
         actionArguments.recovery_mode = choice.value === sources[1] ? "final_geometry" : "original";
+      }
+      if (["recover", "submit", "cancel"].includes(action)) {
+        if (this.loading) await this.loading;
+        if (this.closed || revision !== this.selectionRevision || this.operations.get(key)?.pending) return;
+        const current = this.tasks.find(row => this.id(row) === key);
+        if (!this.listConfirmed || this.receiptsUnavailable || this.api.project?.availability === "unavailable" || this.selectedId !== key ||
+            !current || this.runKey(current) !== run || current.pending_operations?.[action] ||
+            taskActionReason(current, action) || this.argumentsEditor.value !== argumentsText)
+          throw new Error("任务来源、运行或操作条件已变化。未执行，请刷新后核对。");
+        if (action !== "cancel" && this.dirty()) throw new Error("新增未保存输入草稿，未执行。");
       }
       operation = this.beginOperation(key, label);
       const project = this.api.project?.id;
