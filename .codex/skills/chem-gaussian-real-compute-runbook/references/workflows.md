@@ -302,6 +302,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 先看 `source_counts`（取得能量），再看各行 `optimization.convergence`（`confirmed` 或 `unverified`）、实际电荷和多重度以及 `optimization_counts`（可续算与被阻断）。检查会复读完整文件，不与 `read_budget_bytes` 混用，不写输入或提交任务。只选 `optimization.status="ready"` 的行，将其 `followup_request` 用作本工具下一次调用的参数，再生成独立 Freq 和可选单点。不表示已证明为极小值。
 
+导出 XLSX 的 **Optimization review** 按输出编号查任务、来源、预期和实际状态、拒绝原因及可复查的续算请求。完整清单里，同一引擎下同一声明分子与模型、通过复核的 Gaussian SCF 或 ORCA FINAL 各自在至少两条结果间比较；`reference_output` 是该组最低电子能的输出编号（从 1 开始），`relative_electronic_kj_mol` 为电子能差，不是自由能。分页和变动清单不作局部排序。`same_geometry_as_output` 仅指按当前顺序进入后续计算的几何标识相同，不判断等价位点、简并度或旋转后重合。
+
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"gaussian","path":"oh-opt.log","level":"SCF"},{"engine":"gaussian","path":"oh-freq.log","level":"SCF"},{"engine":"gaussian","path":"oh-sp.log","level":"MP2"}]}}}
 ```

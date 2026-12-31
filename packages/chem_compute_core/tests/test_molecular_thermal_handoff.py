@@ -2061,6 +2061,14 @@ def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(an
     review["output_stem"] = followup["output_stem"]
     analyzed = call(**review)
     assert analyzed["optimization_counts"] == {"ready": 1, "blocked": 5}
+    output = task + "-review.xlsx"
+    call(operation="export_data", document=analyzed, format="xlsx", output_path=output)
+    book = load_workbook(root / output, read_only=True)
+    header, good_row, wrong_row, *_ = book["Optimization review"].values
+    assert good_row[header.index("task_id")] == task
+    assert wrong_row[header.index("reason")] == "task_output_identity_mismatch"
+    assert not wrong_row[header.index("followup_request")]
+    book.close()
     verified = analyzed["rows"][0]["optimization"]["followup_request"]
     assert verified["parameters"]["optimization_source"] == good["thermal_source"]
     candidate, = call(**verified)["candidates"]
@@ -2107,6 +2115,33 @@ def test_summary_reviews_optimization_before_offering_followup(analysis, engine)
     assert stored["optimization_counts"] == summary["optimization_counts"]
     proposal = call(operation="load", path=stem + ".json")["document"]["rows"][0]["optimization"]
     assert proposal == accepted["optimization"]
+    from scipy.constants import physical_constants
+
+    more = deepcopy(study)
+    alternative = root / f"lower-{engine}.out"
+    alternative.write_text(opt.replace("0.97", "0.98").replace("-75.0", "-75.001"))
+    more["parameters"]["sources"].extend([{**sources[0], "path": alternative.name}, sources[0]])
+    compared = call(**more)
+    output = stem + ".xlsx"
+    call(operation="export_data", document=compared, format="xlsx", output_path=output)
+    book = load_workbook(root / output, read_only=True)
+    headings, *entries = book["Optimization review"].values
+    reviewed = [dict(zip(headings, values, strict=True)) for values in entries]
+    book.close()
+    assert reviewed[1]["energy_hartree"] == -75 and reviewed[1]["multiplicity"] == 4
+    assert reviewed[1]["expected_multiplicity"] == 2
+    assert reviewed[1]["reason"] == "optimization_electronic_state_mismatch"
+    assert all(not row["reference_output"] for row in reviewed[1:5])
+    assert all(not row["followup_request"] for row in reviewed[1:5])
+    assert [row["output"] for row in compared["optimization_comparisons"]] == [1, 6, 7]
+    assert json.loads(reviewed[0]["followup_request"]) == proposal["followup_request"]
+    eh = physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
+    assert reviewed[0]["relative_electronic_kj_mol"] == pytest.approx(.001 * eh)
+    assert reviewed[0]["reference_output"] == 6 and reviewed[5]["relative_electronic_kj_mol"] == 0
+    assert reviewed[6]["same_geometry_as_output"] == 1
+    assert reviewed[6]["optimized_candidate_id"] == reviewed[0]["optimized_candidate_id"]
+    more["parameters"]["page"] = {"limit": 7}
+    assert "optimization_comparisons" not in call(**more)
     limited = deepcopy(study)
     limited["parameters"]["sources"] = [dict(sources[0], read_budget_bytes=10000)]
     assert call(**limited)["rows"][0]["optimization"]["reason"] == "optimization_review_requires_unbudgeted_read"

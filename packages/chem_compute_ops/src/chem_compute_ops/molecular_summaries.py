@@ -147,6 +147,12 @@ def _review_optimization(
     from chem_compute_core.molecular_irc import verify_thermal_source
 
     review: dict[str, Any] = {"status": "blocked", "convergence": "unverified"}
+    options = request["parameters"]["optimization_review"].get(row.get("engine"))
+    if isinstance(options, dict):
+        review["expected"] = {
+            key: options[key] for key in ("smiles", "charge", "multiplicity", "electronic_model", "spin_tolerance")
+            if key in options
+        }
     if row["status"] != "available":
         return {**review, "reason": row.get("reason", "accepted_output_required")}
     if "thermal_source" not in row:
@@ -154,7 +160,6 @@ def _review_optimization(
     if "read_budget_bytes" in spec:
         return {**review, "reason": "optimization_review_requires_unbudgeted_read"}
     engine, pin = row["engine"], row["thermal_source"]
-    options = request["parameters"]["optimization_review"].get(engine)
     if not isinstance(options, dict) or "optimization_source" in options:
         return {**review, "reason": "engine_followup_settings_required"}
     if not {"charge", "multiplicity"} <= options.keys():
@@ -178,6 +183,41 @@ def _review_optimization(
     except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
         review["reason"] = str(exc)
     return review
+
+
+def _optimization_comparisons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compare only complete batches, with one declared molecule/model per engine."""
+    from chem_compute_core.molecular_analysis import finite
+    from chem_compute_core.molecular_cycles import KJ_PER_HARTREE
+
+    sizes: dict[str, int] = {}
+    eligible: dict[int, dict[str, Any]] = {}
+    references: dict[str, int] = {}
+    first: dict[tuple[str, str], int] = {}
+    levels = {"gaussian": "SCF", "orca": "FINAL"}
+    for output, row in enumerate(rows, 1):
+        engine = row.get("engine")
+        if (row["optimization"]["status"] != "ready" or not engine or row["level"] != levels.get(engine)
+                or not finite(row.get("energy_hartree"))):
+            continue
+        sizes[engine] = sizes.get(engine, 0) + 1
+        eligible[output] = row
+        if engine not in references or row["energy_hartree"] < eligible[references[engine]]["energy_hartree"]:
+            references[engine] = output
+    comparisons = []
+    for output, row in eligible.items():
+        engine = row["engine"]
+        if sizes[engine] < 2:
+            continue
+        reference = references[engine]
+        same = first.setdefault((engine, row["optimization"]["candidate_id"]), output)
+        delta = row["energy_hartree"] - eligible[reference]["energy_hartree"]
+        comparisons.append({
+            "output": output, "reference_output": reference,
+            "relative_electronic_kj_mol": delta * KJ_PER_HARTREE,
+            **({"same_geometry_as_output": same} if same != output else {}),
+        })
+    return comparisons
 
 
 def summaries(service, request):
@@ -352,6 +392,8 @@ def summaries(service, request):
     }
     if reviewing:
         result["optimization_counts"] = counts
+        if page is None and prior is None:
+            result["optimization_comparisons"] = _optimization_comparisons(rows)
     if page is not None:
         result["page"] = page
     return result

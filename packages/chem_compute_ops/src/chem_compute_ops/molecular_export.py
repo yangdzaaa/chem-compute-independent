@@ -540,6 +540,8 @@ def molecular_sheets(book, document):
         from .molecular_summaries import compact_evidence
 
         output_rows = []
+        reviews = []
+        differences = {item["output"]: item for item in document.get("optimization_comparisons", [])}
         atoms = []
         modes = []
         scan_points = []
@@ -554,6 +556,18 @@ def molecular_sheets(book, document):
                     if row.get("level") in printed.get("correlated_total_labels", {}) else None
                 ),
             ))
+            if review := row.get("optimization"):
+                proposal = review.get("followup_request")
+                if proposal and len(json.dumps(proposal, ensure_ascii=False)) > 32767:
+                    proposal = {"sheet": "Scientific data", "output": index}
+                reviews.append({
+                    **row, **review, **differences.get(index, {}), "output": index,
+                    "energy_status": row["status"], "input_candidate_id": row.get("echoed_candidate_id"),
+                    "optimized_candidate_id": review.get("candidate_id"),
+                    "segment_sha256": row.get("reviewed_segment", {}).get("sha256"),
+                    "followup_request": proposal, "analysis_id": document.get("analysis_id"),
+                    **{"expected_" + key: value for key, value in review.get("expected", {}).items()},
+                })
             geometry = evidence.get("geometry", {})
             masses = geometry.get("isotope_masses_amu", [])
             for atom, (number, coordinates) in enumerate(
@@ -604,9 +618,24 @@ def molecular_sheets(book, document):
                 "manifest_sha256",
                 "reviewed_segment",
                 "evidence",
+                "task_id",
+                "task_analysis_id",
+                "calculation_id",
             ],
             output_rows,
         )
+        if reviews:
+            table(
+                "Optimization review",
+                ["output", "batch_index", "task_id", "engine", "path", "segment", "level",
+                 "energy_status", "energy_hartree", "convergence", "status", "reason",
+                 "expected_charge", "charge", "expected_multiplicity", "multiplicity", "expected_spin_tolerance",
+                 "spin_check", "expected_smiles", "expected_electronic_model", "relative_electronic_kj_mol",
+                 "reference_output", "same_geometry_as_output", "input_candidate_id", "optimized_candidate_id",
+                 "sha256", "segment_sha256", "reader", "calculation_id", "task_analysis_id", "analysis_id",
+                 "followup_request"],
+                reviews,
+            )
         if atoms:
             table("Geometry", ["output", "atom", "atomic_number", "x_angstrom", "y_angstrom", "z_angstrom", "mass_amu"], atoms)
         if modes:
