@@ -4891,3 +4891,216 @@ def test_fast_nmr_reuses_thermal_sites_not_printed_rows(analysis, engine):
     assert [s["x"] for s in mapped["sticks"]] == pytest.approx([2.5, 8.0])
     assert mismatch["reason"] == "nmr_followup_geometry_mismatch"
     assert unknown["reason"] == "unique_nmr_followup_or_explicit_mapped_members_required"
+
+
+def _partial_panel(root, call, engine):
+    planned = []
+    sources = []
+    stem = engine + "-partial-sp"
+    spec = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    parents = []
+    for i, distance in enumerate(("0.97", "1.02")):
+        path = root / f"{stem}-{i}-opt.out"
+        path.write_text(_outputs(engine, str(i) * 64)[0][0].replace("0.97", distance))
+        parents.append(dict(spec, path=path.name))
+    settings = _example(engine, "optimized_inputs")["parameters"]
+    del settings["optimization_source"]
+    settings.update(charge=0, multiplicity=2)
+    settings["geometry_review"] = dict(rmsd_angstrom=0.001)
+    reviewed = call(
+        operation="output_summaries",
+        parameters=dict(sources=parents, optimization_review={engine: settings}),
+        output_stem=stem,
+        output_path=stem + "-opt.json",
+    )
+    selection = reviewed["representative_selections"][engine]
+    prepared = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=reviewed["path"],
+        output_stem=stem,
+        parameters=dict(optimization_selection=selection),
+    )
+    for c in prepared["candidates"]:
+        i = c["output"] - 1
+        distance = ("0.97", "1.02")[i]
+        planned.append(c)
+        for role, part in (("frequency", 1), ("single_point", 2)):
+            path = root / f"{stem}-{i}-{role}.out"
+            path.write_text(
+                _outputs(engine, c["candidate_id"])[0][part]
+                .replace("0.97", distance)
+                .replace("-75.2", ("-75.2", "-75.201")[i])
+            )
+            sources.append(dict(c["review_sources"][role], path=path.name))
+    policy = dict(
+        candidates=planned,
+        degeneracies={c["candidate_id"]: i for i, c in enumerate(planned, 1)},
+        max_rmsd_angstrom=0.001,
+    )
+    return planned, sources, policy
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_complete_only_unresolved_single_points(analysis, engine):
+    root, call = analysis
+    stem = engine + "-refill"
+    planned, sources, policy = _partial_panel(root, call, engine)
+    complete = dict(policy, single_point_completion=True)
+
+    def inspect(logs, review=complete, **options):
+        return call(
+            operation="output_summaries",
+            parameters=dict(
+                sources=logs,
+                followup_review=review,
+                include_thermal_sources=True,
+            ),
+            **options,
+        )
+
+    # An old title alone cannot link a different single-point geometry.
+    forged = dict(sources[3], path=stem + "-forged.out")
+    (root / forged["path"]).write_text(
+        (root / sources[3]["path"]).read_text().replace("1.02", "1.40")
+    )
+    mismatched = inspect([*sources[:3], forged], review=policy)["followup_review"]
+    assert (
+        mismatched["status"] == "blocked"
+        and mismatched["reason"] == "single_point_geometry_mismatch"
+    )
+    review = inspect([*sources[:3], forged])["followup_review"]
+    assert review["status"] == "partial" and "conformers" not in review
+    good, bad = review["single_point_inventory"]
+    assert bad["status"] == "rejected" and bad["reason"] == "single_point_geometry_mismatch"
+    assert good["status"] == "retained" and good["energy_selection"]["level"] == "MP2"
+    failed = dict(sources[3], path=stem + "-failed.out")
+    (root / failed["path"]).write_text("SCF failed; no final energy\n")
+    review = inspect([*sources[:3], failed])["followup_review"]
+    unavailable = review["single_point_inventory"][1]
+    assert unavailable["status"] == "unavailable" and unavailable["reason"]
+
+    failed.pop("candidate_id")
+    loose = inspect([*sources[:3], failed])["followup_review"]
+    assert loose["unassigned_failed_outputs"][0]["output"] == 4
+    assert loose["single_point_inventory"][1]["status"] == "missing"
+
+    # Earlier campaigns may have planned just Freq. Upgrade those same parents,
+    # choose one missing SP and leave the other explicitly unresolved.
+    frequency_plans = []
+    for entry in planned:
+        low = deepcopy(entry["followup_parameters"])
+        high = low.pop("single_point_model")
+        proposal = call(
+            operation="conformer_inputs",
+            engine=engine,
+            source_path=low["optimization_source"]["path"],
+            output_stem=stem + "-low",
+            parameters=low,
+        )
+        frequency_plans.extend(proposal["candidates"])
+    upgrade = dict(policy, candidates=frequency_plans, single_point_completion=high)
+    panel = inspect([sources[2], sources[0]], review=upgrade, output_path=stem + "-low.json")
+    assert panel["single_point_selection"]["frequency_outputs"] == [2, 1]
+    batch = dict(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=panel["path"],
+        output_stem=stem + "-upgrade",
+        parameters=dict(
+            single_point_selection=dict(panel["single_point_selection"], frequency_outputs=[1])
+        ),
+    )
+    only = call(**batch)
+    assert only["unselected_frequency_outputs"] == [2]
+    (chosen,) = only["candidates"]
+    assert chosen["candidate_id"] == planned[1]["candidate_id"] and set(chosen["artifacts"]) == {
+        "single_point"
+    }
+    existing = root / chosen["artifacts"]["single_point"]["path"]
+    existing.write_text("earlier user edit")
+    batch["parameters"]["single_point_selection"]["frequency_outputs"] = [2, 1]
+    assert call(**batch)["status"] == "blocked"
+    assert (
+        existing.read_text() == "earlier user edit"
+        and len(list(root.glob(stem + "-upgrade-*"))) == 1
+    )
+
+    # Reuse an analyzed task without retyping a path, and collect out of order.
+    key = stem + "-old-sp"
+    result = call(
+        tool="chem_compute_project_analyze",
+        engine=engine,
+        backend="local",
+        local_outputs={key: sources[1]["path"]},
+        execute=True,
+        analysis_kind="log",
+    )
+    assert result["status"] == "ok", result
+    (task,) = call(tool="chem_compute_project_tasks", view="results", task_ids=[key])["tasks"]
+    accepted = dict(task_id=key, analysis_id=task["analysis_id"], level=sources[1]["level"])
+    saved = inspect([sources[2], accepted, sources[0]], output_path=stem + ".json")
+    assert saved["followup_status"] == "partial" and "ensemble_templates" not in saved, saved
+    reopened = call(operation="load", path=saved["path"])
+    select = saved["single_point_selection"]
+    assert reopened["single_point_selection"] == select and select["frequency_outputs"] == [1]
+    first, second = reopened["document"]["followup_review"]["single_point_inventory"]
+    assert first["task_id"] == key and first["task_analysis_id"] == task["analysis_id"]
+    assert second["status"] == "missing" and second["frequency_output"] == 1
+    call(operation="export_data", path=saved["path"], output_path=stem + ".xlsx", format="xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    columns, row1, row2 = book["Single point inventory"].values
+    assert row1[columns.index("energy_hartree")] == pytest.approx(-75.2)
+    assert (
+        row2[columns.index("energy_hartree")] is None and row2[columns.index("status")] == "missing"
+    )
+    book.close()
+
+    def prepare(**changes):
+        return call(
+            operation="conformer_inputs",
+            source_path=saved["path"],
+            engine=engine,
+            output_stem=stem,
+            parameters=dict(single_point_selection={**select, **changes}),
+        )
+
+    assert prepare(frequency_outputs=[3])["blockers"] == [
+        "distinct_unresolved_frequency_outputs_required"
+    ]
+    assert prepare(expected_sha256="0" * 64)["blockers"] == [
+        "single_point_summary_revision_mismatch"
+    ]
+    assert not list(root.glob(stem + "-????????????????-frequency.*"))
+    prepared = prepare()
+    assert prepared["status"] == "prepared", prepared
+    (replacement,) = prepared["candidates"]
+    assert replacement["candidate_id"] == planned[1]["candidate_id"]
+    assert set(replacement["artifacts"]) == {"single_point"}
+    sp = replacement["artifacts"]["single_point"]
+    assert sp["sha256"] == planned[1]["artifacts"]["single_point"]["sha256"]
+    assert "MP2" in (root / sp["path"]).read_text()
+    assert not list(root.glob(stem + "-????????????????-frequency.*"))
+    assert prepare()["candidates"][0]["artifacts"]["single_point"]["reused"]
+    replay = prepared["resume_template"]
+    retained = replay["parameters"]["sources"]
+    assert len(retained) == 3 and all(row["expected_sha256"] for row in retained)
+    assert len([row for row in retained if row.get("task_id") == key]) == 1
+    retained.append(dict(replacement["review_sources"]["single_point"], path=sources[3]["path"]))
+    finished = call(**replay, output_path=stem + "-completed.json")
+    assert finished["followup_status"] == "linked", finished
+    assert "single_point_selection" not in finished
+    corrected = finished["ensemble_templates"]["corrected"]
+    params = corrected["parameters"]
+    params.update(temperature_k=298.15, reference="1atm", target="1atm")
+    params["single_point_model"]["max_rmsd_angstrom"] = 0.001
+    params["species"]["molecule"]["rmsd_angstrom"] = 0.001
+    thermo = call(operation="reaction_free_energies", **corrected)
+    assert thermo["status"] == "complete", thermo
+    old, new = thermo["conformers"]
+    assert old["single_point"]["task_id"] == key
+    assert new["single_point"]["path"] == sources[3]["path"]
+    assert [old["g_hartree"], new["g_hartree"]] == pytest.approx([-75.19, -75.191])
+    path = root / sources[1]["path"]
+    path.write_text(path.read_text() + "\n")
+    assert prepare()["status"] == "blocked"

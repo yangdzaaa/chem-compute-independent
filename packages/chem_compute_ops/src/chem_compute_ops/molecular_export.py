@@ -752,6 +752,16 @@ def molecular_sheets(book, document):
                  "task_id", "task_analysis_id", "calculation_id", "scientifically_qualified", "analysis_id"],
                 _followup_rows(document),
             )
+            if inventory := document["followup_review"].get("single_point_inventory"):
+                table(
+                    "Single point inventory",
+                    ["candidate_id", "frequency_output", "frequency_path", "frequency_sha256",
+                     "frequency_segment", "frequency_level", "frequency_energy_hartree",
+                     "single_point_output", "status", "reason", "task_id", "task_analysis_id", "calculation_id",
+                     "path", "level", "segment", "sha256", "energy_hartree", "energy_selection",
+                     "max_rmsd_angstrom", "rmsd_angstrom"],
+                    inventory,
+                )
         if reviews:
             table(
                 "Optimization review",

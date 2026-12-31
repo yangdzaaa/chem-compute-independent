@@ -731,7 +731,9 @@ def _single_point_alignment(
     return maximum
 
 
-def _bind_frequency(frequency, optimized, reference):
+def _bind_frequency(
+    frequency: dict[str, Any], optimized: dict[str, Any], reference: dict[str, Any],
+) -> dict[str, Any]:
     if (
         frequency["sha256"] == optimized["sha256"]
         and frequency["segment"]["segment_index"] == optimized["segment"]["segment_index"]

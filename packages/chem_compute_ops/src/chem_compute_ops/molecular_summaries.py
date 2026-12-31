@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -457,12 +457,160 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
     }}
 
 
+
+def _completion_settings(settings: dict[str, Any], model: Any) -> dict[str, Any]:
+    """Allow a frequency-only plan to acquire one explicit correlated model."""
+    if model is True and "single_point_model" in settings:
+        return settings
+    if (not isinstance(model, dict) or not {"method", "basis", "environment"} <= model.keys()
+            or model.keys() - {"method", "basis", "environment", "solvation_model"}
+            or settings.get("single_point_model", model) != model):
+        raise ValueError("explicit_matching_single_point_model_required")
+    return {**settings, "single_point_model": model}
+
+
+def _unavailable_child(service: Any, output: dict[str, Any]) -> dict[str, Any]:
+    """Keep a returned failure inspectable, never treat its claimed title as positive evidence."""
+    evidence = {k: output[k] for k in ("task_id", "path", "level", "reason", "engine") if k in output}
+    if "path" in output:
+        with suppress(ValueError, OSError):
+            evidence["observed_sha256"] = service._source(output["path"])[1]
+    elif "task_id" in output:
+        with suppress(ValueError, OSError, KeyError, TypeError, IndexError):
+            resolved = _summary_task_source(service, {"task_id": output["task_id"], "engine": output.get("engine")})
+            evidence["observed_sha256"] = resolved["expected_sha256"]
+    return evidence
+
+
+def _review_children(
+    service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
+    output: dict[str, Any] | None, *, allow_rejection: bool,
+) -> dict[str, Any]:
+    """Check returned fixed-geometry jobs independently of the echoed title."""
+    from chem_compute_core.molecular_irc import check_model, check_spin, verify_thermal_source
+    from chem_compute_core.molecular_reactions import _bind_frequency, _single_point_alignment
+
+    reader = service.readers[engine][1]
+
+    def read(ref: dict[str, Any], kind: str) -> dict[str, Any]:
+        if "task_id" in ref:
+            _summary_task_source(service, {**ref, "engine": engine})
+        data, sha = service._source(ref["path"])
+        sp = kind == "single_point"
+        model = settings["single_point_model" if sp else "electronic_model"]
+        extra = {"summary_level": model["method"]} if sp else {}
+        record: dict[str, Any] = reader(
+            ref["path"], data, irc_role=kind, segment_index=ref["segment_index"], **extra,
+        )
+        record.update(sha256=sha, path=ref["path"], reader=service.readers[engine][0])
+        verify_thermal_source(ref, record, kind)
+        check_model(record["route"], model)
+        check_spin(record, settings.get("spin_tolerance"))
+        if not record["frames"]:
+            raise ValueError(kind + "_geometry_required")
+        return record
+
+    frequency = read(member, "frequency")
+    parent = read(member["optimization"], "optimization")
+    _bind_frequency(frequency, parent, member["optimization"])
+    if output is None:
+        return {"status": "missing", "reason": "missing_single_point_output"}
+    evidence = {k: output[k] for k in (
+        "task_id", "task_analysis_id", "calculation_id", "path", "level", "segment", "sha256", "energy_hartree",
+    ) if k in output}
+    if output.get("status") != "available":
+        return {**evidence, **_unavailable_child(service, output), "status": "unavailable",
+                "reason": output.get("reason", "unavailable_single_point")}
+    try:
+        ref = member["single_point"]
+        point = read(ref, "single_point")
+        selection = point["energy_selection"]
+        if (selection["segment_index"] != ref["segment_index"]
+                or selection["level"] != settings["single_point_model"]["method"]
+                or point["energy_hartree"] != output["energy_hartree"]):
+            raise ValueError("single_point_energy_geometry_segment_mismatch")
+        if point["state"] != frequency["state"]:
+            raise ValueError("single_point_state_or_atoms_mismatch")
+        z, reference = frequency["frames"][-1]
+        mapping = ref.get("atom_map", list(range(len(z))))
+        distance = _single_point_alignment(point, mapping, z, reference, limit)
+        return {**evidence, "status": "retained", "rmsd_angstrom": distance, "energy_selection": selection}
+    except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError) as exc:
+        if not allow_rejection:
+            raise
+        return {**evidence, "status": "rejected", "reason": str(exc)}
+
+
+def single_point_selection(links: dict[str, Any], digest: str) -> dict[str, Any]:
+    """Offer only the one-based frequency output numbers, never a saved command."""
+    items = links.get("single_point_inventory")
+    if not isinstance(items, list) or links.get("status") != "partial":
+        return {}
+    return {"expected_sha256": digest, "frequency_outputs": [
+        item["frequency_output"] for item in items if isinstance(item, dict)
+        and item.get("status") in ("unavailable", "missing", "rejected")
+        and type(item.get("frequency_output")) is int
+    ]}
+
+
+def selected_single_points(service: Any, request: dict[str, Any], reserve: FollowupWriter) -> dict[str, Any]:
+    """Reopen the review and stage only explicitly selected unresolved SP inputs."""
+    from chem_compute_core.molecular_followup import save_followup, validated_followup
+
+    options = request["parameters"]
+    selection = options["single_point_selection"]
+    if (set(options) != {"single_point_selection"} or not isinstance(selection, dict)
+            or set(selection) != {"expected_sha256", "frequency_outputs"}
+            or "segment_index" in request or "task_id" in request):
+        raise ValueError("explicit_single_point_completion_selection_required")
+    raw, digest = service._source(request["source_path"])
+    if digest != selection["expected_sha256"]:
+        raise ValueError("single_point_summary_revision_mismatch")
+    summary = json.loads(raw)
+    engine = request["engine"]
+    links = summary["followup_review"]
+    if (summary["schema_version"] != "molecular.summary.v1" or links["status"] != "partial"
+            or engine != links["engine"]):
+        raise ValueError("partial_single_point_review_required")
+    policy = links["completion_policy"]
+    checked = _link_followups(service, summary["rows"], policy)
+    if checked != links:
+        raise ValueError("single_point_inventory_changed_review_again")
+    allowed = single_point_selection(checked, digest)["frequency_outputs"]
+    selected = selection["frequency_outputs"]
+    if (not isinstance(selected, list) or not selected or any(type(i) is not int or i not in allowed for i in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("distinct_unresolved_frequency_outputs_required")
+    candidates = []
+    for item, slot in zip(policy["candidates"], checked["single_point_inventory"], strict=True):
+        if slot["frequency_output"] not in selected:
+            continue
+        settings = _completion_settings(item["followup_parameters"], policy["single_point_completion"])
+        job = {"engine": engine, "output_stem": request["output_stem"], "parameters": settings}
+        candidate, inputs = validated_followup(job, service._source, service.readers[engine][1])
+        if candidate["candidate_id"] != slot["candidate_id"]:
+            raise ValueError("optimization_summary_geometry_mismatch")
+        save_followup(job, candidate, {"single_point": inputs["single_point"]}, reserve)
+        candidate.update(frequency_output=slot["frequency_output"], previous_status=slot["status"])
+        candidates.append(candidate)
+    return {"status": "ok", "result": {
+        "status": "prepared", "engine": engine, "source_path": request["source_path"], "source_sha256": digest,
+        "candidates": candidates, "unselected_frequency_outputs": [i for i in allowed if i not in selected],
+        "resume_template": {"operation": "output_summaries", "parameters": {
+            "include_thermal_sources": True, "followup_review": policy, "sources": checked["retained_sources"],
+        }},
+        "scientifically_qualified": False,
+    }}
+
+
 def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> dict[str, Any]:
     """Bind all requested child sources, never infer their roles from file order."""
     from chem_compute_core.molecular_analysis import finite
     from chem_compute_core.molecular_followup import child_sources, validated_followup
 
-    if not isinstance(policy, dict) or set(policy) != {"candidates", "degeneracies", "max_rmsd_angstrom"}:
+    completion = isinstance(policy, dict) and "single_point_completion" in policy
+    if (not isinstance(policy, dict)
+            or set(policy) - {"single_point_completion"} != {"candidates", "degeneracies", "max_rmsd_angstrom"}):
         raise ValueError("explicit_followup_review_required")
     planned = policy["candidates"]
     if not isinstance(planned, list) or not planned:
@@ -484,8 +632,24 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         raise ValueError("positive_optimization_frequency_rmsd_limit_required")
 
     children = {}
+    unassigned = []
+    if completion:
+        first = planned[0]
+        target_engine = first["review_sources"]["frequency"]["engine"]
+        high = _completion_settings(first["followup_parameters"], policy["single_point_completion"])
+        target_level = high["single_point_model"]["method"]
     for i, row in enumerate(rows, 1):
         if row.get("status") != "available" or "thermal_source" not in row:
+            if (completion and row.get("status") == "blocked" and row.get("level") == target_level
+                    and row.get("engine", target_engine) == target_engine):
+                if "candidate_id" not in row:
+                    unassigned.append({"output": i, **_unavailable_child(service, row)})
+                    continue
+                failed = (target_engine, row["candidate_id"], row["level"])
+                if failed in children:
+                    raise ValueError("ambiguous_followup_output")
+                children[failed] = (i, row)
+                continue
             raise ValueError(f"output_{i}_not_available_for_followup")
         title = row.get("echoed_candidate_id")
         # An explicit expected title was already enforced in projection.
@@ -501,9 +665,14 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     conformers = []
     matches = []
     models: set[str] = set()
+    inventory = []
+    retained = []
     for item in planned:
         title = item["candidate_id"]
         settings = item["followup_parameters"]
+        original_roles = {"frequency", "single_point"} if "single_point_model" in settings else {"frequency"}
+        if completion:
+            settings = _completion_settings(settings, policy["single_point_completion"])
         engine = item["review_sources"]["frequency"]["engine"]
         # Do not trust saved child paths or execute a supplied operation.
         job = {"engine": engine, "parameters": settings, "output_stem": "review"}
@@ -520,17 +689,28 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         if len(models) > 1:
             raise ValueError("followup_review_requires_one_molecule_and_model")
         expected = child_sources(engine, title, inputs, settings)
-        if set(inputs) != set(item["artifacts"]) or item["review_sources"] != expected:
+        if (original_roles != set(item["artifacts"])
+                or item["review_sources"] != {key: expected[key] for key in original_roles}):
             raise ValueError("followup_input_roles_mismatch")
         paired = {}
         indices = {}
+        point_output = None
         for role, deck in inputs.items():
-            if hashlib.sha256(deck.encode()).hexdigest() != item["artifacts"][role]["sha256"]:
+            if role in original_roles and hashlib.sha256(deck.encode()).hexdigest() != item["artifacts"][role]["sha256"]:
                 raise ValueError("followup_input_revision_mismatch")
             matched = children.pop((engine, title, expected[role]["level"]), None)
             if matched is None:
+                if completion and role == "single_point":
+                    continue
                 raise ValueError("missing_followup_output")
             index, row = matched
+            if role == "single_point":
+                point_output = row
+                if completion and row.get("status") == "blocked":
+                    indices[role] = index
+                    continue
+            elif row.get("status") != "available":
+                raise ValueError(f"output_{index}_not_available_for_followup")
             if role == "frequency" and not row.get("evidence", {}).get("vibrations", {}).get("frequency_count"):
                 raise ValueError("followup_frequency_evidence_missing")
             task = {key: row[key] for key in ("task_id", "task_analysis_id", "calculation_id") if row.get(key)}
@@ -554,10 +734,32 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         }
         if "single_point" in paired:
             member["single_point"] = paired["single_point"]
+        if completion or "single_point" in member:
+            status = _review_children(service, engine, settings, member, limit, point_output, allow_rejection=completion)
+            if completion:
+                freq_row = rows[indices["frequency"] - 1]
+                inventory.append({
+                    "frequency_level": freq_row["level"], "frequency_segment": freq_row["segment"],
+                    "frequency_energy_hartree": freq_row.get("energy_hartree"),
+                    "candidate_id": title, "frequency_output": indices["frequency"],
+                    "frequency_path": member["path"], "frequency_sha256": member["expected_sha256"],
+                    "single_point_output": indices.get("single_point"), "max_rmsd_angstrom": limit, **status,
+                })
+                for role, pin in paired.items():
+                    if role != "single_point" or status["status"] == "retained":
+                        retained.append({**expected[role], **pin})
         conformers.append(member)
         matches.append({"candidate_id": title, "outputs": indices})
     if children:
         raise ValueError("unexpected_followup_output")
+    if completion and any(slot["status"] != "retained" for slot in inventory):
+        return {
+            "status": "partial", "reason": "single_points_incomplete", "engine": engine,
+            "single_point_inventory": inventory, "completion_policy": policy, "retained_sources": retained,
+            "unassigned_failed_outputs": unassigned, "scientifically_qualified": False,
+        }
+    if unassigned:
+        raise ValueError("unexpected_unassigned_failed_output")
     # Reuse just the verified model fields, not arbitrary request keys.
     levels = {
         name: {k: settings[name][k] for k in ("method", "basis", "environment", "solvation_model")
@@ -567,7 +769,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if "spin_tolerance" in settings:
         levels["electronic_model"]["spin_tolerance"] = settings["spin_tolerance"]
     return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
-            "molecule": molecule, **levels, "scientifically_qualified": False}
+            "molecule": molecule, **levels, "scientifically_qualified": False,
+            **({"single_point_inventory": inventory} if completion else {})}
 
 
 def ensemble_templates(links: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:

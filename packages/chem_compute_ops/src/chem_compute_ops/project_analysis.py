@@ -56,6 +56,11 @@ class ProjectAnalysisService:
         if "preview_scene" in params and (params.get("review_only") is not True
                 or "optimization_selection" in params or "optimization_source" in params):
             raise ValueError("candidate_scene_requires_review_only")
+        if "single_point_selection" in params:
+            from .molecular_summaries import selected_single_points
+
+            with staged_followup_outputs(self) as save:
+                return selected_single_points(self, request, save)
         if "optimization_selection" in params or "optimization_source" in params:
             from chem_compute_core.molecular_followup import followup_inputs
 
@@ -319,6 +324,7 @@ class ProjectAnalysisService:
             from chem_compute_ops.molecular_summaries import (
                 ensemble_templates,
                 representative_selections,
+                single_point_selection,
                 summaries,
             )
 
@@ -337,6 +343,8 @@ class ProjectAnalysisService:
                         receipt["ensemble_templates"] = ensemble_templates(links, receipt)
                     else:
                         receipt["followup_reason"] = links["reason"]
+                        if links["status"] == "partial":
+                            receipt["single_point_selection"] = single_point_selection(links, receipt["sha256"])
                 if "geometry_review" in summary:
                     receipt["representative_selections"] = representative_selections(summary, receipt["sha256"])
             return receipt
@@ -493,11 +501,14 @@ class ProjectAnalysisService:
                 from chem_compute_ops.molecular_summaries import (
                     ensemble_templates,
                     representative_selections,
+                    single_point_selection,
                 )
 
                 if "geometry_review" in document:
                     loaded["representative_selections"] = representative_selections(document, digest)
                 links = document.get("followup_review")
+                if isinstance(links, dict) and links.get("status") == "partial":
+                    loaded["single_point_selection"] = single_point_selection(links, digest)
                 if isinstance(links, dict) and links.get("status") == "linked":
                     templates = ensemble_templates(links, {"path": request["path"], "sha256": digest})
                     if templates:
