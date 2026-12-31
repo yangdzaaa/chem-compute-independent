@@ -708,6 +708,10 @@ def native_frames(
     if dt <= 0 or step < 1 or not np.isfinite(dt):
         raise ValueError("invalid step interval or timestep")
     top = md.load_topology(topology)
+    if "rdf_sites" in options:
+        from .bulk_rdf import resolve_groups
+
+        resolve_groups(options, top, spec.get("topology_symbols") if engine.startswith("lammps") else None)
     removed = 0
     if engine == "openmm":
         if len(paths) != 1:
@@ -1214,6 +1218,10 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continua
         Fraction(str(spec.get("first_time_ps", 0))),
         Fraction(str(spec["frame_interval_fs"])) / 1000,
     )
+    if "rdf_sites" in options:
+        from .bulk_rdf import resolve_groups
+
+        resolve_groups(options, None, symbols)
     result = analyze(
         times_ps=times,
         xyz_nm=xyz[start:],

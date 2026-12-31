@@ -1338,6 +1338,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 options["molecule_blocks"], top.n_atoms
             )
             centers = MolecularCenters(_molecule_graphs(mobile_groups, top.n_atoms))
+        if rdf_only:
+            from chem_compute_md.bulk_rdf import resolve_groups
+
+            resolve_groups(options, top)
         result = density(
             paths,
             topology,

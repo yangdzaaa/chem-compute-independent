@@ -46,6 +46,18 @@ def tools() -> list[ToolSpec]:
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    rdf_group = {
+        "oneOf": [
+            {**indices, "uniqueItems": True},
+            object_schema({
+                "atom_name": {"type": "string", "minLength": 1},
+                "residue_name": {"type": "string", "minLength": 1},
+                "element": {"type": "string", "minLength": 1},
+                "expected_count": {"type": "integer", "minimum": 1},
+            }) | {"anyOf": [{"required": ["atom_name"]}, {"required": ["element"]}]},
+        ],
+        "description": "Indices or an exact, case-sensitive match on all supplied parsed topology labels. For AIMD use element only. Validate with expected_count. Auto omits resolved lists above 128 sites; use response_detail=full for all indices.",
+    }
     pressure_file = object_schema({
         "path":{"type":"string","minLength":1},
         "expected_sha256":digest,
@@ -447,8 +459,8 @@ def tools() -> list[ToolSpec]:
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
                         "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
-                        "reference":{**indices,"uniqueItems":True},
-                        "neighbors":{**indices,"uniqueItems":True},
+                        "reference":rdf_group,
+                        "neighbors":rdf_group,
                     }, required=["reference","neighbors"]) | {
                         "description":"Bulk atom RDF: use disjoint or identical groups. Directed pairs excluding self, per-reference coordination, homogeneous instantaneous inverse-volume normalization. With an explicit time grid also return left-held elapsed weighting."
                     },
@@ -1232,6 +1244,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         result["resume_state"] = pack_state(result["resume_state"])
     replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
     for run in result.get("replicas",[result]):
+        if options.get("detail") == "rdf" and "rdf" in run:
+            from chem_compute_md.bulk_rdf import describe_groups
+
+            describe_groups(run["rdf"], options["rdf_sites"], response)
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
         ):

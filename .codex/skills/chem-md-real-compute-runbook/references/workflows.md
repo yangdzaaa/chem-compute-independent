@@ -270,6 +270,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 两组应互不重叠，或完全相同（例如两组都选水氧）。相同组排除自身，其余按有向对计数，N 个原子每帧有 N(N−1) 对；异组为两原子数乘积。不排除成键对。`rdf.g_r` 是各壳实测计数除以全胞均匀参考的期望计数：可用有向对数乘球壳体积再乘逐帧逆体积之和，不用平均体积倒数。最大半径不能超过任意所选帧最小胞高的一半。累计 `coordination` 是每个参考原子的邻居数，内边界含、外边界不含，唯最后一箱含末端。液滴或界面等空间不均匀体系不宜照搬这一均匀参考。显式采样时钟和最大间隔允许非均匀存帧（stride=1）；另看 `rdf.elapsed` 用左端帧代表相邻保存时间区间的统计，区别于逐帧等权。可沿用多副本与重启回执，不把原子对数当独立重复数。
 
+溶剂位点很多时，`rdf_sites.reference` 和 `neighbors` 可分别用索引数组或精确标签。例如 `"rdf_sites":{"reference":[0],"neighbors":{"residue_name":"HOH","atom_name":"O","expected_count":200}}`，不把配体同名氧算入水氧。至少给 `atom_name` 或 `element`，可加 `residue_name`；以解析后的拓扑名为准，区分大小写且所有字段同时匹配。AIMD/MLMD 只支持按元素（如 `{"element":"O"}`），无法从元素判断是否属于水分子。建议先给预期数 `expected_count`，零匹配或数量不符会拒绝。核对 `rdf.site_summary` 和 `rdf.resolved_groups`。标签匹配组超过 128 个位点时默认仅回传计数、前 8 个零基索引与完整索引 SHA-256（小端 int64）；`response_detail="full"` 或保存的 `profile-0.json` 保留全部解析索引。只缩短回复，不对 RDF 抽点。
+
 若要区分“每个中心恰好 1 个邻居”和“一半 0、一半 2”，在 `rdf_sites` 内加 `"coordination_cutoff_nm":0.5`。明确选择 `rdf_edges_nm` 已列出的正上边界，不自动推断第一壳层。读 `rdf.coordination_population.states`：`neighbors` 是邻居**原子**数（按分子计时需每分子只选一个代表位点），`site_frames` 和 `probability` 按参考原子×保留帧等权，包含实际观测到的零邻居状态；如有显式时间权重，另看 `site_ps` 和 `elapsed_probability`。最后一帧不外推。`first_reference` 是首次例子的零基拓扑索引；把去重后的 `first_frame` 列表给同一选择条件的 `extract`。XTC/TRR 可同时传原 `resume_state`，按 `indexed_snapshots` 核对段号、源帧、时间、坐标及晶胞。首次例子仅便于复核，不能据其判断驻留时间或独立性。
 
 已有原生周期轨迹也可用同一 `detail="rdf"` 和报告。将上例的 `paths` 换成实际文件，去掉 `sampling_tick_ps`、`max_interval_ps`，改用下列一种等间隔时钟。计数、半径（nm）、绝对起始时间 `discard_ps`（ps）和零基索引约定不变。原生读取在裁帧前每个副本最多 500 万个原子位置（帧数乘原子数），只做逐帧等权，不支持分块续读、时间加权或并行读副本。
