@@ -443,6 +443,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **配对后直接算构象系综**：用 `output_path` 保存这张完整的配对摘要 JSON。检查回执的 `followup_status` 和 `ensemble_templates`（用 `load` 重开也会按实际文件摘要重建模板）：选择 `thermal`（未作单点替换）或 `corrected`（已经配对单点时才提供），保留选中项的 `engine` 与 `parameters`，操作为 `reaction_free_energies`。按实际条件补上 `parameters.temperature_k`、`reference`、`target`、`species.molecule.rmsd_angstrom`（构象去重）；校正项还要给 `single_point_model.max_rmsd_angstrom`。不另填 `conformers`。模板锁定摘要文件及修订，读取时重新检查各计算来源。可分别给两个模板加 `id` 放入同一批次 `cases`，用 `compare_single_point` 从热基准到校正项比较；导出 XLSX 时用 Conformers 表的 `followup_summary` 追查所选文件与校正状态。
 
+**从系综表继续**：`reaction_free_energies` 用 `output_path` 保存 `ensemble_only` 热表后，或用 `load` 重开，在回包的 `ensemble_actions` 按 `species`、`case_id`、`temperature_k` 选完整的一组。用其 `scene_request` 看结构；或取 `spectra_template`，在 `parameters.ensemble` 补 `kind`（ir/raman）、`fwhm`（cm⁻¹）及对应 `options` 后调用，加权谱沿用本条件的频率输出。模板不代表日志中一定有强度。
+
 **权重对应哪一帧？** 用 `scene`，`path` 给已保存的 `ensemble_only` 热表 JSON（不是配对摘要），`parameters` 给 `{"expected_sha256":"<实际热表摘要>","species":"molecule","conformer_indices":[1,0],"coordinate":[0,1]}`。多条件热表必须另选准确的 `case_id`。只读取已完整纳入的物种；省去 `conformer_indices` 即按该表零基索引列出全部构象。可选的测量按分子图原子零基顺序给距离、角或二面角。检查场景的 `source.frame_sources`：`conformer_index`、`weight`、`degeneracy`、`relative_g_kj_mol`、`atom_map` 与频率输出路径、段号、摘要。仅显示部分时不重新归一化。几何从选中频率段重新读取，权重取自已锁定热表并按表内 G 和简并度复核，不重新做单点或校正。保存场景后用 `render` 看单幅或 `sequence` 看离散结构，不能当作分子运动轨迹。
 
 ```json mcp=visualization_molecular_analysis case=thermal_correction

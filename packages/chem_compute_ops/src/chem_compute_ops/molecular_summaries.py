@@ -580,6 +580,42 @@ def ensemble_templates(links: dict[str, Any], receipt: dict[str, Any]) -> dict[s
     return templates
 
 
+def ensemble_actions(document: dict[str, Any], path: str, digest: str) -> list[dict[str, Any]]:
+    """Carry a saved selection into the existing scene and spectrum tools."""
+    multi = document.get("schema_version") == "molecular.cycles.v1"
+    runs = document.get("runs") if multi else [document]
+    actions: list[dict[str, Any]] = []
+    if not isinstance(runs, list):
+        return actions
+    for case in runs:
+        if not isinstance(case, dict) or case.get("schema_version") != "molecular.reaction.v1":
+            continue
+        conditions, groups = case.get("conditions"), case.get("ensembles")
+        if (not isinstance(conditions, dict) or not isinstance(groups, dict)
+                or conditions.get("ensemble_only") is not True or (multi and "id" not in case)):
+            continue
+        for name, group in groups.items():
+            if not isinstance(group, dict) or group.get("status") != "complete":
+                continue
+            selected = {"case_id": case["id"]} if multi else {}
+            donor = {"case_ids": [case["id"]], "spectral_case_id": case["id"]} if multi else {}
+            actions.append({
+                **selected, "species": name, "temperature_k": conditions.get("temperature_k"),
+                "scene_request": {
+                    "operation": "scene", "path": path,
+                    "parameters": {"expected_sha256": digest, "species": name, **selected},
+                },
+                # Width, observable, and any Raman settings are user choices.
+                "spectra_template": {
+                    "operation": "spectra_batch",
+                    "parameters": {"ensemble": {
+                        "reaction_path": path, "reaction_sha256": digest, "species": name, **donor,
+                    }},
+                },
+            })
+    return actions
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]

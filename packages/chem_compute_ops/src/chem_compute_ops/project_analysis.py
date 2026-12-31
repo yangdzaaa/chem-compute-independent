@@ -362,9 +362,15 @@ class ProjectAnalysisService:
                     result["plot"] = {"status": "blocked", "reason": str(exc)}
                 else:
                     result["plot"] = self._save_plot(request, plot)
-            if "cases" in parameters and request.get("output_path"):
-                reused = result.pop("reused_sources")
-                return {**self._finish(request, result), "reused_sources": reused}
+            if request.get("output_path"):
+                from chem_compute_ops.molecular_summaries import ensemble_actions
+
+                saved_metrics = {"reused_sources": result.pop("reused_sources")} if "cases" in parameters else {}
+                stored = {**self._finish(request, result), **saved_metrics}
+                actions = ensemble_actions(result, stored["path"], stored["sha256"])
+                if actions:
+                    stored["ensemble_actions"] = actions
+                return stored
             return self._finish(request, result)
         if operation == "fragment_energies":
             from chem_compute_core.molecular_fragments import analyze_fragments
@@ -475,6 +481,13 @@ class ProjectAnalysisService:
                     templates = ensemble_templates(links, {"path": request["path"], "sha256": digest})
                     if templates:
                         loaded["ensemble_templates"] = templates
+            if isinstance(document, dict) and document.get("schema_version") in (
+                    "molecular.reaction.v1", "molecular.cycles.v1"):
+                from chem_compute_ops.molecular_summaries import ensemble_actions
+
+                actions = ensemble_actions(document, request["path"], digest)
+                if actions:
+                    loaded["ensemble_actions"] = actions
             return loaded
         if operation == "save":
             document = request["document"]

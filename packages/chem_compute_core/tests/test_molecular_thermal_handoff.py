@@ -2981,6 +2981,12 @@ def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures
     assert absent["conformers"][0]["reason"] == "orca_unique_matching_thermal_temperature_required"
     assert call(**request)["runs"] == result["runs"]
     summary = call(operation="save", document=result, path="orca-populations-scene.json")
+    actions = call(operation="load", path=summary["path"])["ensemble_actions"]
+    assert [action["case_id"] for action in actions] == ["298.15","400.0"]
+    for action in actions:
+        assert action["case_id"] == action["scene_request"]["parameters"]["case_id"]
+        spectrum = action["spectra_template"]["parameters"]["ensemble"]
+        assert spectrum["case_ids"] == [action["case_id"]] == [spectrum["spectral_case_id"]]
 
     def inspect(key):
         return call(
@@ -3686,14 +3692,43 @@ def test_scene_from_pinned_ensemble_keeps_discrete_population_sources(analysis, 
             reordered = " H 1.00 0 0\n O 0 0 0"
         assert original in text
         log.write_text(text.replace(original, reordered))
+    for i, member in enumerate(model["species"]["OH"]["conformers"]):
+        log = root / member["path"]
+        raw = log.read_text()
+        if engine == "gaussian":
+            raw = raw.replace(
+                " Frequencies -- 3500.00\n",
+                f" Frequencies -- 3500.00\n IR Inten -- {5 + 2 * i}.0\n",
+            )
+        else:
+            table = (
+                "IR SPECTRUM\n-----------\n\n"
+                "Mode   freq       eps      Int      T**2         TX        TY        TZ\n"
+                "      cm**-1   L/(mol*cm) km/mol    a.u.\n"
+                "---------------------------------------------------------------------\n"
+                f"5: 3500.00 0.0001 {5 + 2 * i}.0 0.1 ( 0.0 0.0 0.0 )\n\n"
+            )
+            raw = raw.replace("NORMAL MODES\n", "NORMAL MODES\n" + table)
+        log.write_text(raw)
     folder = "population-scene-" + engine
     name = folder + ".json"
     request = dict(operation="reaction_free_energies", engine=engine, parameters=model)
     saved = call(**request, output_path=name)
-    report = call(operation="load", path=name)["document"]
-    opts = dict(
-        species="OH", expected_sha256=saved["sha256"], coordinate=[0, 1], conformer_indices=[1, 0]
-    )
+    loaded = call(operation="load", path=name)
+    report = loaded["document"]
+    assert "ensemble_actions" in saved
+    assert saved["ensemble_actions"] == loaded["ensemble_actions"]
+    (action,) = saved["ensemble_actions"]
+    assert action["species"] == "OH" and action["temperature_k"] == 298.15
+    assert call(**action["scene_request"])["source"]["species"] == "OH"
+    spectra = action["spectra_template"]
+    spectra["parameters"]["ensemble"].update(kind="ir", fwhm=14, options={"samples": 101})
+    projected = call(**spectra)
+    assert projected["weighted"][0]["status"] == "available", projected
+    assert [item["source_sha256"] for item in projected["weighted"][0]["members"]] == [
+        row["sha256"] for row in report["conformers"]
+    ]
+    opts = dict(action["scene_request"]["parameters"], coordinate=[0, 1], conformer_indices=[1, 0])
 
     def view(**overrides):
         return call(operation="scene", path=name, parameters={**opts, **overrides})
@@ -3737,6 +3772,10 @@ def test_scene_from_pinned_ensemble_keeps_discrete_population_sources(analysis, 
     )
     name = batch["path"]
     opts["expected_sha256"] = batch["sha256"]
+    assert batch["ensemble_actions"] == call(operation="load", path=name)["ensemble_actions"]
+    selected_spectrum = batch["ensemble_actions"][0]["spectra_template"]
+    selected_spectrum["parameters"]["ensemble"].update(kind="ir", fwhm=14, options={"samples": 101})
+    assert call(**selected_spectrum)["weighted"][0]["points"] == projected["weighted"][0]["points"]
     assert view()["status"] == "blocked"
     assert view(case_id="first")["frames"] == scene["frames"]
     stale = root / report["conformers"][0]["path"]
