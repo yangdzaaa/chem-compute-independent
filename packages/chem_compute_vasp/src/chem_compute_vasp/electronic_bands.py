@@ -14,7 +14,7 @@ from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
 from chem_compute_vasp.periodic_sampling import grid_problems, periodic_flags
 
 
-def unknown(reason):
+def unknown(reason: str) -> dict[str, Any]:
     return {"type": "unknown", "gap_ev": None, "reason": reason}
 
 
