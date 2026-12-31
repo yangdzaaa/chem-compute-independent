@@ -293,6 +293,90 @@ def parameter_matches(parameters, query):
     return [dict(ref=key, **parameters[key]) for _, _, key in sorted(result)]
 
 
+def skill_sections(examples, selected):
+    """Read published skill markdown, never project files or external evidence."""
+    skills = ROOT.parents[2]
+    path = "SKILL.md" if examples else "references/decisions.md"
+    cards = {}
+    for source in sorted(skills.glob("*/" + path)):
+        relative = source.relative_to(skills)
+        skill = relative.parts[0]
+        if selected and selected != skill:
+            continue
+        if (not skill.startswith(("chem-", "vasp-")) or source.resolve() != source
+                or not (skills / skill / "SKILL.md").is_file()):
+            continue
+        text = source.read_text(encoding="utf-8")
+        if examples:
+            heading = ""
+            pattern = r"^#{1,5} (.+?)$|^```json mcp=(\S+) case=(\S+)\n([\s\S]*?)^```$"
+            for item in re.finditer(pattern, text, re.MULTILINE):
+                if item[1]:
+                    heading = item[1]
+                    continue
+                name, case, payload = item[2], item[3], item[4]
+                try:
+                    content = json.loads(payload)
+                except ValueError:
+                    continue
+                if not isinstance(content, dict):
+                    continue
+                code = f"{skill}:{name}:{case}"
+                cards[code] = dict(
+                    skill=skill, title=heading, keywords=f"{name} {case}", field=case, refs=[],
+                    tool=name, server=content.get("server") if content.get("tool") == name else "compute", text=payload,
+                    path=str(relative), line=text.count("\n", 0, item.start()) + 1,
+                )
+        else:
+            titles = list(re.finditer(r"^## ([A-Z]+[0-9]+) · (.+)$", text, re.MULTILINE))
+            for i, item in enumerate(titles):
+                body = text[item.end():titles[i+1].start() if i+1 < len(titles) else None].strip()
+                words = re.search(r"^检索词：(.+)$", body, re.MULTILINE)
+                cards[item[1]] = dict(
+                    skill=skill, title=item[2], keywords=words[1] if words else "", field=skill,
+                    text=body, refs=[], path=str(relative), line=text.count("\n", 0, item.start()) + 1,
+                )
+    return cards
+
+
+def navigate(args, parser):
+    """Topic pointers and opt-in example retrieval, not a replacement for snapshot evidence."""
+    examples = args.examples or args.example is not None
+    if (args.limit < 1 or ((args.example or args.read or args.list) and args.query)
+            or args.task or args.example == "" or (args.read and args.skill)):
+        parser.error("Select a single action and a positive limit; task metadata needs evidence.json")
+    cards = skill_sections(examples, args.skill)
+    if args.skill and not cards:
+        parser.error("Unknown skill or no matching skill sections")
+    target = args.example if examples else (args.read or "").upper()
+    if target and target not in cards:
+        parser.error("Unknown skill section: " + target)
+    keys = [target] if target else ranked(cards, " ".join(args.query), args.skill)
+    missing = not (ROOT / "evidence.json").is_file()
+    note = "Skill 导航，非原始证据。" + (" 缺少本机资料 evidence.json。" if missing else "")
+    items = []
+    for key in keys if args.list else keys[:args.limit]:
+        card = cards[key]
+        row = {k: card[k] for k in ("skill", "title", "path", "line", "tool", "server") if k in card}
+        row.update(id=key, source="skill_example" if examples else "skill_decision", notice=note)
+        if target:
+            if examples:
+                row["template"] = json.loads(card["text"])
+            else:
+                row["text"] = card["text"]
+        items.append(row)
+    if args.json:
+        if not items and missing:
+            print(note, file=sys.stderr)
+        print(json.dumps(items[0] if target else items, ensure_ascii=False))
+    else:
+        print(note)
+        for row in items:
+            print(f"{row['id']}  {row['title']}  [{row['path']}:{row['line']}]", row.get("tool", ""))
+            if target:
+                print(json.dumps(row["template"], ensure_ascii=False, indent=2) if examples else row["text"])
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -315,11 +399,21 @@ def main():
     group.add_argument("--reaction", metavar="ID", help="按完整反应编号逐项复算电子能")
     group.add_argument("--replay", metavar="ID", help="查看构建时复核的量和读数")
     group.add_argument("--list", action="store_true")
+    group.add_argument("--examples", action="store_true", help="按标题、参数或工具名查已安装的 MCP 示例")
+    group.add_argument("--example", metavar="SKILL:TOOL:CASE", help="只读取一个 MCP 示例，不执行")
     parser.add_argument("--skill")
     parser.add_argument("--task", help="按六类研究任务筛选")
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    snapshot_only = (args.source or args.replay or args.reaction or args.settings or args.task
+                     or args.extract is not None or args.parameter is not None)
+    if args.examples or args.example is not None or (
+        not snapshot_only and not (ROOT / "evidence.json").is_file()
+        and (args.query or args.read or args.skill or args.list)
+    ):
+        navigate(args, parser)
+        return
     required = ["evidence.json"]
     if args.extract is not None:
         required.append("extracts.json")

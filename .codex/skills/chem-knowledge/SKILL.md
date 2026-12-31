@@ -63,6 +63,19 @@ description: Use for Chem Compute method and workflow research, local literature
 
 语义检索需要与索引相同的 `provider` 和 `model`。如返回 `design_kb_query_failed`，先用 `design_kb_verify` 核对元数据，向量异常时可继续用 `lexical` 查原文。刷新索引后用 `metadata_updated_paths` 核对只改了归属或筛选条件的文档，这类更新可复用原向量。切勿对日常项目做测试性重建。
 
+## 从问题找到计算示例
+
+在本技能目录或 `assets/chemexpert-73` 运行同一命令。缺少已授权的 `evidence.json` 时，普通查询与 `--read` 仅定位已安装的 `references/decisions.md` 章节；输出会注明资料缺失。这些是使用指南，不是原始证据。来源、参数原件或复算仍需完整资料，不从示例推断。
+
+```sh
+python3 -B guide.py "自由能校正" --skill chem-electrocatalysis --limit 2
+python3 -B guide.py --read EC05
+python3 -B guide.py --examples "已保存的动力学覆盖度扫描" --limit 2 --json
+python3 -B guide.py --example chem-reaction-kinetics:chem_compute_campaign_plan_followups:recorded-sweep --json
+```
+
+`--examples` 只查本次安装的各技能主文档，按标题、参数或工具名返回简短定位；`--example` 用完整 `id` 取单个 `template`，不会执行。按返回的 `server` 和 `tool` 用 `chem_compute_list_tools` 查询 `detail=full`，核对当前参数。以真实项目记录替换示例标识；`server=compute` 的模板为该工具参数，其余为 `chem_compute_call_tool` 请求。不要直接运行带示例路径或写操作的模板。
+
 ## 项目内只读检索
 
 分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions`、`quality` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符、投影方向无效或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。订阅回执、来源版本或许可字段缺失时，保持待核查状态。

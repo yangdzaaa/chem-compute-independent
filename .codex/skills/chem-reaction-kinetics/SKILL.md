@@ -987,7 +987,7 @@ Then use `operation="export"` with the same path, a new `output_stem` and
 its point sources include the condition index, physical settings and status, and
 the dataset source identifies the grid. A picture alone does not establish a steady state.
 
-### Report a saved sweep without running the solver again
+### Report a saved sweep without running the solver again · 复用已保存的动力学覆盖度扫描
 
 A read-only page marked `kinetic_evidence:legacy_recording_resend_empty_changes`
 is historical evidence, not a fresh check. Before using it for a new analysis,

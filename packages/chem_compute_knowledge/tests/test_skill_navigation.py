@@ -1,0 +1,93 @@
+"""Installed skill navigation with and without a *synthetic* snapshot."""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SKILLS = Path(__file__).resolve().parents[3] / ".codex/skills"
+ASSETS = "chem-knowledge/assets/chemexpert-73"
+
+
+@pytest.fixture
+def guides(tmp_path):
+    root = tmp_path / "installed/skills"
+    for name in (
+        "chem-knowledge/guide.py",
+        f"{ASSETS}/guide.py",
+        "chem-knowledge/SKILL.md",
+        *(
+            f"{skill}/{path}"
+            for skill in ("chem-electrocatalysis", "chem-reaction-kinetics")
+            for path in ("SKILL.md", "references/decisions.md")
+        ),
+    ):
+        dest = root / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SKILLS / name, dest)
+
+    def call(*args, nested=False, fail=False):
+        target = root / (ASSETS if nested else "chem-knowledge") / "guide.py"
+        run = subprocess.run(
+            [sys.executable, "-I", "-B", str(target), *args, "--json"],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            check=False,
+        )
+        if fail:
+            assert run.returncode == 2 and not run.stdout
+            return run.stderr
+        assert run.returncode == 0, run.stderr
+        return json.loads(run.stdout)
+
+    return root, call
+
+
+def test_absent_snapshot_only_navigates_installed_docs(guides):
+    root, call = guides
+    (hit,) = call("自由能校正", "--skill", "chem-electrocatalysis", "--limit", "1")
+    assert hit["id"] == "EC05" and hit["source"] == "skill_decision"
+    assert "evidence.json" in hit["notice"] and "非原始证据" in hit["notice"]
+    section = call("--read", hit["id"], nested=True)
+    assert section["text"] in (root / hit["path"]).read_text(encoding="utf-8")
+    assert "evidence.json" in call("--source", "method:VASP.ENCUT@0", fail=True)
+    assert "evidence.json" in call("--replay", "EC05", fail=True)
+    assert "evidence.json" in call("--parameter", "MAX_SCF", fail=True)
+    assert call("not_an_indexed_query") == []
+    assert "Unknown skill" in call("--skill", "../", fail=True)
+
+
+def test_present_snapshot_has_priority_and_duplicate_case_names_do_not_collide(guides):
+    root, call = guides
+    card = dict(title="Synthetic", skill="chem-electrocatalysis", text="only in fixture")
+    (root / ASSETS / "evidence.json").write_text(json.dumps({"topics": {"EC05": card}}))
+    assert call("--read", "EC05") == call("--read", "EC05", nested=True) == dict(id="EC05", **card)
+    assert "Unknown topic" in call("--read", "KIN01", fail=True)
+    hits = call("--examples", "--skill", "chem-knowledge", "isolated-offline")
+    lookup = {hit["tool"]: hit["id"] for hit in hits}
+    for name in ("design_kb_refresh", "design_kb_verify"):
+        assert call("--example", lookup[name])["template"]["tool"] == name
+
+
+@pytest.mark.parametrize(
+    ("question", "case"),
+    [
+        ("从已回收静态和振动结果画自由能路径", "archived-static-path"),
+        ("复用已保存的动力学覆盖度扫描", "recorded-sweep"),
+    ],
+)
+def test_exact_example_only_on_demand(guides, question, case):
+    root, call = guides
+    (hit,) = call("--examples", question, "--limit", "1")
+    assert hit["server"] == "compute" and hit["id"].endswith(":" + case)
+    assert "template" not in hit and len(json.dumps(hit, ensure_ascii=False)) < 512
+    source = (root / hit["path"]).read_text(encoding="utf-8").splitlines()
+    assert f"mcp={hit['tool']} case={case}" in source[hit["line"] - 1]
+    item = call("--example", hit["id"], nested=True)
+    assert item["template"] == json.loads(
+        "\n".join(source[hit["line"] : source.index("```", hit["line"])])
+    )
