@@ -62,6 +62,7 @@ def sweep_artifact(
         key: report[key] for key in (
             "status", "grid_sha256", "usable_conditions", "total_conditions", "missing_ranges",
             "failed_indices", "conflict_indices", "barrier_contrast", "excluded_pages", "omitted_reasons",
+            "comparison",
         ) if key in report
     }
     for key in ("local_order", "local_activation_ev"):
@@ -134,6 +135,13 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             "leader", "lead_status", "sampled_endpoints_support", "net_per_site_s",
             "gross_formation_per_site_s", "denominator_per_site_s", "selectivity_sigma", "split",
         ])
+    comparison = report.get("comparison")
+    if comparison:
+        shared.update({"comparison_" + key: comparison.get(key) for key in (
+            "axis", "axis_unit", "from_index", "to_index", "direction", "status", "reason",
+            "sampled_endpoints_support", "barrier_errors", "uncertainty_status",
+        )})
+        fields.extend(["comparison_endpoint", "delta_percentage_points", "sigma_percentage_points"])
     shares = {}
     if report.get("overlay_products"):
         roles = ["baseline", "variant"] if "barrier_contrast" in report else [""]
@@ -167,6 +175,12 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             for key in ("net_per_site_s", "gross_formation_per_site_s", "selectivity_sigma")
         }
         values = {**split, **row, **selected}
+        if comparison:
+            roles = [side for side in ("from", "to") if row["index"] == comparison[side + "_index"]]
+            values["comparison_endpoint"] = ",".join(roles)
+            if "to" in roles and comparison["status"] == "evaluated":
+                for name in ("delta_percentage_points", "sigma_percentage_points"):
+                    values[name] = comparison.get(name)
         for column, (role, name) in shares.items():
             member = (row.get(role) or {}) if role else row
             values[column] = member.get("split", {}).get("fractions", {}).get(name)

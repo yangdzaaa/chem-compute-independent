@@ -148,7 +148,7 @@ def test_analytical_competing_sinks_match_paged_branch_comparison(service, proje
     assert "sigma_fraction" not in comparison
 
 
-def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
+def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service, project):
     data = redox(voltage=0)
     for key, barrier in (("B", 0.69), ("C", 0.72)):
         data["species"][key] = dict(data["species"]["H+"], formula="H2", charge=0, activity=0.0)
@@ -213,6 +213,43 @@ def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
     assert same["sigma_fraction"] < 1e-10 and abs(same["delta_percentage_points"]) < 1e-10
     assert compare(0, 3)["reason"] == "different_fixed_conditions"
     assert compare(0, 4)["reason"] == "missing_or_unresolved_endpoint"
+
+    def visual(**args):
+        spec = dict(server="visualization", tool="visualization_scientific_plot",
+                    arguments=dict(project_root=str(project), **args))
+        return service(spec, "chem_compute_call_tool")["result"]
+
+    reverse = compare(2, 0, barrier_errors="shared_additive_offsets")
+    assert reverse["delta_percentage_points"] == -paired["delta_percentage_points"]
+    assert reverse["sigma_percentage_points"] == paired["sigma_percentage_points"]
+    for expected in [paired, reverse, compare(0, 3, barrier_errors="shared_additive_offsets")]:
+        start, end = expected["from_index"], expected["to_index"]
+        query = dict(data["page"]["plot"], compare=dict(
+            from_index=start, to_index=end, barrier_errors="shared_additive_offsets"
+        ))
+        inspect = dict(task_id="competing", kinetic_sweep=query)
+        request = dict(scope, since_token=reply["snapshot_token"], snapshot_page=dict(inspect=inspect))
+        assert expected["to_condition"]["ph"] == end % 2
+        for fmt in ("json", "csv"):
+            path = f"contrast-{end}.{fmt}"
+            saved = visual(operation="from_kinetic_sweep", task=request, format=fmt, path=path)
+            assert saved["status"] == "saved" and saved["kinetic_sweep"]["solver_invocations"] == 0
+            assert saved["kinetic_sweep"]["comparison"] == expected
+            if fmt == "json":
+                opened = visual(operation="load", path=path)
+                source = opened["document"]["datasets"][0]["source"]
+                assert source["analysis_input_identity"]["comparison"] == expected
+            else:
+                with (project / path).open(newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                assert rows[start]["comparison_endpoint"] == "from" and not rows[start]["delta_percentage_points"]
+                assert rows[end]["comparison_endpoint"] == "to"
+                if end != 3:
+                    assert float(rows[end]["delta_percentage_points"]) == expected["delta_percentage_points"]
+                    assert float(rows[end]["sigma_percentage_points"]) == expected["sigma_percentage_points"]
+                else:
+                    assert rows[end]["comparison_reason"] == "different_fixed_conditions"
+                    assert all(not row["delta_percentage_points"] for row in rows)
 
 
 def test_weighted_split_is_not_molar_selectivity_or_a_steady_state_claim():

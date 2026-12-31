@@ -426,7 +426,7 @@ def recorded_sweep(
         result["table"] = table
     if options.include_plot:
         rendered = _page_plot(plot, ordered, context, base["grid_sha256"], total,
-                              overlay_products=options.overlay_products)
+                              overlay_products=options.overlay_products, comparison=result.get("comparison"))
         rendered.update(status=status, scope="recorded_grid", missing_ranges=missing)
         result["plot"] = rendered
     return result
@@ -515,6 +515,14 @@ def _compare(
     a = rows.get(pair.from_index, {})
     b = rows.get(pair.to_index, {})
     out = pair.model_dump(exclude_none=True)
+    out.update(axis=options.axis, species=options.species, direction="to_minus_from",
+               axis_unit={"temperature_k": "K", "ph": None, "activity": "dimensionless", "potential_v": "V"}[options.axis])
+    for side, row in (("from", a), ("to", b)):
+        if row:
+            out[side + "_condition"] = {key: row[key] for key in (
+                "temperature_k", "potential_v", "potential_scale", "ph", "reservoir",
+                "activity", "activity_species", "native_potential_v", "native_potential_scale",
+            ) if key in row}
     if "prediction" not in a or "prediction" not in b:
         return dict(out, status="unavailable", reason="missing_or_unresolved_endpoint")
     fixed = _series_labels(a, options.axis, scale)

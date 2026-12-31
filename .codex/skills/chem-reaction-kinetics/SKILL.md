@@ -1379,6 +1379,11 @@ fixed pH 0 this reports H₂'s change from −0.08 to 0 V as −25.105 percentag
 points, not −25.105 percent relative to the first point. Different fixed
 conditions or a failed endpoint leave this comparison unavailable without
 losing the other rows. Choose the relevant `axis` first.
+With `from_kinetic_sweep`, check `kinetic_sweep.comparison` on the save receipt
+or `datasets[0].source.analysis_input_identity.comparison` on reopening.
+CSV marks both endpoints, with the difference (to minus from) and available
+uncertainty in percentage points on the destination row only. A saved plot
+can still have `comparison_status=unavailable` in the table; check `comparison_reason`.
 
 Only if a common additive error in each transition-state barrier is a
 justified model for **both** endpoints, request
