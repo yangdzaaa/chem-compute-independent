@@ -62,6 +62,8 @@ def test_structure_aliases_cannot_define_independent_groups(
                      linear_feature=fit["request"]["features"][0]["name"]))["receipt"]
     table = list(csv.DictReader(io.StringIO(parity["export"]["content"])))
     assert len(table) == 4 and parity["overall"]["linear"]["groups"] == 3
+    # Explicit parent names such as Fe are not element metadata.
+    assert parity["transfer"]["element_rows"] == dict(seen=0, unseen=0, unknown=4)
     for record in table:
         origin = rows[int(record["request_index"])]
         for field in ("sample_id", "task_id", "source_sha256", "structure_sha256"):
@@ -150,6 +152,17 @@ def test_reopen_and_distinguish_observation_replay_from_geometry_overlap(
     source = root / "new1.xml"
     source.write_text(synthetic.xml(["Fe", "H"], -20, 5))
     samples[0]["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
-    revised = ml(dict(query, **render(args), acquisition=acquire))["receipt"]["acquisition"]
+    altered = render(args)
+    revised = ml(dict(query, **altered, acquisition=acquire))["receipt"]["acquisition"]
     assert revised["cost"] == 4
     assert revised["electronic_review"]["known_structures"] == {"new1": "different_observation"}
+
+    # Even a different electronic observation does not turn a reserved
+    # geometry into independent training evidence.
+    for label, split in zip(labels, ("test", "train", "train", "calibration"), strict=True):
+        label.update(split=split, element=label["parent_id"], species="H")
+    held = ml(dict(train, coverage=0.8, folds=2))["receipt"]
+    query.update(artifact=held["artifact"], expected_sha256=held["artifact_sha256"])
+    withheld = ml(dict(query, **altered, acquisition=acquire))["receipt"]["acquisition"]
+    assert withheld["electronic_review"]["known_structures"] == {"new1": "held_structure"}
+    assert withheld["excluded"]["held_structure"] == 1 and withheld["cost"] == 3

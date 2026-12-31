@@ -80,6 +80,9 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         assert all(report["overall"][method]["rows"] == len(rows)
                    for method in ("model", "training_median", "linear"))
         assert report["overall"]["linear"]["group_mae"] == pytest.approx(0.)
+        assert report["transfer"]["element_rows"] == dict(seen=0, unseen=0, unknown=32)
+        assert report["transfer"]["overlapping_parent_rows"] == 0
+        assert all(item["training_element_status"] == "unknown" for item in report["transfer"]["strata"])
         assert report["linear_reference"]["model_minus_linear_group_mae"] > 0
         for line in report["linear_reference"]["fits"]:
             assert line["slope"] == pytest.approx(3.)

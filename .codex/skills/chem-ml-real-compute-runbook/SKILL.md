@@ -1126,6 +1126,14 @@ A gain over the training median in these folds alone does not justify screening.
 ```
 
 - Use the same `evaluation_weights` map as in the explanation and compare `evaluation_weights_sha256` with `methods.evaluation_weights.sha256`. Defaults are one per row. Only within-group MAE uses weights; each group has one vote. Compare `overall`, `within_selected_marginals` and `outside_selected_marginals` against the training median. These are marginal ranges per fit, not joint or chemical support. A single group is descriptive only. Groups can occur in both range bins.
+- Inspect `transfer.element_rows`, `transfer.overlapping_parent_rows` and each
+  fit's marginal range checks separately. Only the declared element symbol counts;
+  absent or incomplete metadata can give `unknown`. A held row may contain a
+  familiar element yet have an unseen parent or an out-of-range descriptor.
+  `transfer.strata` compares predictions and baselines on identical rows within
+  each combination of element status and model/linear range flags. Normalize
+  weights within each connected group in that stratum; never sum group counts
+  across strata or treat any flag as proof of reliability.
 - Use `parent_diagnostics` for the largest absolute residual and the ten highest
   parent MAEs. Read the CSV for **every** parent: the repeated parent MAEs use
   within-parent weights. Parent p50, p90 and maximum are unweighted absolute model
@@ -1151,7 +1159,8 @@ A gain over the training median in these folds alone does not justify screening.
   per feature unit. Positive `model_minus_linear_group_mae` favors the line. Check
   `overall` for identical model, training median and linear sample counts. Evaluation
   weights affect within-group losses only. CSV includes linear residuals and range
-  flags; hollow diamonds in SVG show linear predictions on the same axes.
+  flags. SVG diamonds show linear predictions on the same axes; filled diamonds
+  flag values outside the reference feature’s own training range.
   Do not expand a screen on a forest's apparent advantage over the median if the
   simpler line does just as well. Even an improvement on both needs external checks.
 

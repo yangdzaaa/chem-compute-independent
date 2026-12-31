@@ -84,6 +84,23 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
             errors = [abs(float(r[pred]) - float(r["label"])) for r in rows[-2:]]
             assert float(rows[-1][key]) == pytest.approx((errors[0] + 4 * errors[1]) / 5)
 
+        # Deliberately outside the reference axis but inside the selected
+        # model range on 23 rows. Calibration saw Cu; the fitted model did not.
+        mismatch = ml(dict(query, linear_feature="noise"))["receipt"]
+        support = mismatch["transfer"]
+        assert support["element_rows"] == dict(seen=0, unseen=24, unknown=0)
+        assert support["overlapping_parent_rows"] == 0
+        assert (support["outside_selected_rows"], support["outside_linear_rows"]) == (1, 24)
+        inside, outside = support["strata"]
+        for part, expected_rows in ((inside, 23), (outside, 1)):
+            assert part["training_element_status"] == "unseen" and part["outside_linear_range"]
+            assert all(part[k]["rows"] == expected_rows for k in ("model", "training_median", "linear"))
+        assert outside["status"] == "single_group_descriptive_only"
+        assert outside["outside_selected_marginals"] and not inside["outside_selected_marginals"]
+        assert outside["model"]["group_mae"] == pytest.approx(abs(float(rows[-1]["prediction_minus_label"])))
+        svg = mismatch["export"]["content"]
+        assert "parent overlap 0" in svg and "Linear outside 24" in svg
+        assert svg.count("outside linear range: True") == 24
         paired = dict(query, linear_feature="d_center")
         compared = ml(paired)["receipt"]
         assert compared["overall"]["model"] == report["overall"]["model"]
@@ -108,6 +125,8 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         summary = ml(oof)["receipt"]
         assert "export" not in summary
         assert summary["overall"]["model"]["rows"] == 32
+        assert summary["transfer"]["element_rows"] == dict(seen=0, unseen=32, unknown=0)
+        assert summary["transfer"]["outside_linear_rows"] is None
         assert summary["overall"]["model"]["group_mae"] == pytest.approx(fit["group_validation"]["group_mae"])
         assert summary["points_sha256"] != report["points_sha256"]
         raw = ml(dict(oof, export_format="csv"))["receipt"]

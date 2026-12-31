@@ -48,6 +48,7 @@ def _points(
     receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
 ) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
     import numpy as np
+    from ase.data import atomic_numbers
 
     raw = receipt.get("request")
     if (
@@ -108,6 +109,8 @@ def _points(
         low, high = train.min(axis=0), train.max(axis=0)
         selected_columns = set(selected)
         elements = {batch.rows[i].element for i in plan.train}
+        complete = all(atomic_numbers.get(name) for name in elements)
+        parents = {batch.rows[i].parent_id for i in plan.train}
         if linear is not None:
             line = _reference_line(train[:, axis].tolist(), y[plan.train].tolist())
             linear["fits"].append(dict(fold=plan.name, **line))
@@ -125,6 +128,14 @@ def _points(
                 or not finite_number(row.get("prediction")) or abs(row["prediction"]) > 1e140
             ):
                 raise ValueError(f"saved_regression_evaluation_drift:{sample.sample_id}")
+            # A known match is usable even with partial metadata. Absence is
+            # informative only when every training element was specified.
+            element_status = "unknown"
+            if atomic_numbers.get(sample.element):
+                if sample.element in elements:
+                    element_status = "seen"
+                elif complete:
+                    element_status = "unseen"
             points.append(dict(
                 sample_id=sample.sample_id, material_id=sample.material_id, parent_id=sample.parent_id,
                 request_index=int(i), task_id=sample.task_id, source_sha256=sample.source_sha256,
@@ -133,7 +144,9 @@ def _points(
                 label=sample.label, prediction=row["prediction"], training_median=median,
                 prediction_minus_label=row["prediction"] - sample.label,
                 weight=weights.get(sample.sample_id, 1.0),
-                unseen_training_element=sample.element not in elements if sample.element else None,
+                training_element_status=element_status,
+                unseen_training_element=None if element_status == "unknown" else element_status == "unseen",
+                parent_in_training=sample.parent_id in parents,
                 outside_selected_features=[
                     dict(name=names[j], unit=batch.features[j].unit, value=float(x[i, j]),
                          train_min=float(low[j]), train_max=float(high[j]))
@@ -242,8 +255,27 @@ def grouped_parity(
         for key in ("mae", "rmse")
     ):
         raise ValueError("saved_regression_evaluation_metric_mismatch")
+    # Each point enters exactly one bin, using only that point's training fold.
+    bins: dict[tuple[str, bool, bool | None], list[int]] = defaultdict(list)
+    for index, row in enumerate(points):
+        bins[row["training_element_status"], bool(outside[index]), row.get("outside_linear_range")].append(index)
+    transfer = dict(
+        element_rows={name: sum(r["training_element_status"] == name for r in points)
+                      for name in ("seen", "unseen", "unknown")},
+        overlapping_parent_rows=sum(r["parent_in_training"] for r in points),
+        outside_selected_rows=int(outside.sum()),
+        outside_linear_rows=sum(r["outside_linear_range"] for r in points) if linear else None,
+        strata=[
+            dict(training_element_status=element, outside_selected_marginals=model_out,
+                 outside_linear_range=line_out, **scores(indices))
+            for (element, model_out, line_out), indices in sorted(bins.items())
+        ],
+        scope="Relative to each fit. Parent IDs, element occurrence and marginal ranges are distinct "
+              "checks, not joint support. Groups can span strata; weights normalize within each stratum.",
+    )
     parents = _parent_errors(points, table_sha)
     report = dict(
+        transfer=transfer,
         parent_diagnostics=parents, csv_checked=bool(table_sha),
         schema_version="chem.compute.ml.grouped_parity.v1", scope=scope, target=target,
         file_sha256=file_sha, training_request_sha256=receipt["request_sha256"],
@@ -315,6 +347,14 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
     if not span:
         span = max(abs(lo) * .1, 1.0)
         lo -= span / 2
+    transfer = report["transfer"]
+    elements = transfer["element_rows"]
+    footer = (
+        f'Rows · element seen {elements["seen"]} / unseen {elements["unseen"]} / unknown {elements["unknown"]}'
+        f' · parent overlap {transfer["overlapping_parent_rows"]}'
+    )
+    if linear:
+        footer += f' · ◆ Linear outside {transfer["outside_linear_rows"]}'
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
     svg = [
@@ -353,18 +393,22 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         '<text x="64" y="745" fill="#006b73">● Within selected ranges</text>',
         '<text x="300" y="745" fill="#b54413">▲ Outside</text>',
         '<text x="470" y="745">Dashed: prediction = label</text>',
+        f'<text x="360" y="769" font-size="12" text-anchor="middle">{footer}</text>',
     ])
     for row in points:
         x = 140 + 500 * ((row["label"] - lo) / span)
         y = 640 - 500 * ((row["prediction"] - lo) / span)
         origin = f'parent: {escape(row["parent_id"])} · request index: {row["request_index"]}'
+        origin += f' · parent overlap: {row["parent_in_training"]} · element: {row["training_element_status"]}'
         if "csv_record_number" in row:
             origin += f' · CSV record: {row["csv_record_number"]}'
         if linear:
             other = 640 - 500 * ((row["linear_prediction"] - lo) / span)
+            fill = "#6b399e" if row["outside_linear_range"] else "none"
             svg.append(
                 f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
-                f'fill="none" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
+                f'fill="{fill}" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
+                f'outside linear range: {row["outside_linear_range"]} · '
                 f'linear - label: {row["linear_prediction_minus_label"]:.6g} · {origin}</title></path>'
             )
         symbol = (
