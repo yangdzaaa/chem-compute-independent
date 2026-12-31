@@ -1068,3 +1068,28 @@ def test_neb_barrier_qualification_rejects_tampering_and_overclaim() -> None:
     overclaim["scientific_success"] = True
     with pytest.raises(ValidationError):
         VaspNebBarrierQualification.model_validate(overclaim)
+
+
+def test_tied_peak_cannot_select_a_transition_hessian_by_path_direction(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    settings = dict(neb_workdir=str(tmp_path), output_directory="fd", potim_angstrom=0.015)
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        for i, energies in enumerate([(-10, -9.2, -9.2), (-9.2, -9.2, -10), (-10, -9.2, -9.2001)], 2):
+            request = _request(observation=_observation(energies=energies))
+            payload = dict(request=request.model_dump(mode="json"), prepare_ts_frequency=settings)
+            result = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "vasp", "tool": "vasp_neb_qualify_barrier", "arguments": payload,
+            }, i)["result"]
+            assert result["absolute_energies_ev"] == list(energies)
+            if i == 4:
+                assert result["transition_image_id"] == "01"
+                assert result["gate"]["status"] == "pass"
+                continue
+            assert result["transition_image_id"] is result["forward_barrier_ev"] is result["reverse_barrier_ev"] is None
+            assert set(result["gate"]["blockers"]) == {"barrier_peak_not_unique", "barrier_peak_not_internal"}
+            assert result["ts_frequency_input"]["reason"] == "neb_barrier_review_required_before_ts_frequency"
+            assert not (tmp_path / "fd").exists()

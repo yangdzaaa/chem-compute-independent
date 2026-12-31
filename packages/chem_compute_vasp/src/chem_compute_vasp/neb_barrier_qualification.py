@@ -628,10 +628,11 @@ def qualify_vasp_neb_barrier(
             (abs(current - previous) for previous, current in pairwise(energy_tuple)),
             default=0.0,
         )
-        if profile.require_internal_energy_peak and transition_index in {
-            0,
-            len(energy_tuple) - 1,
-        }:
+        # A tied maximum has a sampled height but no unique image for the
+        # transition Hessian. Do not let traversal order select a structure.
+        if energy_tuple.count(peak_energy) != 1:
+            _append(blockers, "barrier_peak_not_unique")
+        if profile.require_internal_energy_peak and peak_energy in (energy_tuple[0], energy_tuple[-1]):
             _append(blockers, "barrier_peak_not_internal")
         if maximum_energy_jump > profile.maximum_adjacent_energy_jump_ev:
             _append(blockers, "adjacent_energy_jump_exceeds_profile_limit")
