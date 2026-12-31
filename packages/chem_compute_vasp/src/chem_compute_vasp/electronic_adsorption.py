@@ -427,10 +427,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
                 raise ValueError("missing_adsorbed_xml")
             if "adsorption" in audit[key]["issues"]:
                 raise ValueError(audit[key]["issues"]["adsorption"])
-            if (
-                base.get("source_checks", {}).get(key, {}).get("structure", {}).get("status")
-                != "matched"
-            ):
+            checks = base.get("source_checks", {}).get(key, {})
+            if checks.get("structure", {}).get("status") != "matched":
                 raise ValueError("adsorbed_structure_unchecked")
             ads = sources[key]
             if "metal_site" in config["study"]:
@@ -451,6 +449,10 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             obs["clean_structure_fingerprint"] = structure_context(clean)
             obs["isolated_structure_fingerprint"] = structure_context(gas)
             obs["terms_ev"] = [r["total_ev"] for r in (ads, clean, gas)]
+            # Keep the raw terms for review, but do not assign a difference to
+            # a task or site contradicted by its supplied receipt.
+            if "receipt" in checks and checks["receipt"].get("status") != "matched":
+                raise ValueError("adsorbed_receipt:" + checks["receipt"].get("reason", "unchecked"))
             obs["delta_e_ev"] = difference(ads, clean, gas, meta)
         except Exception as exc:
             obs["reason"] = str(exc)[:200]
