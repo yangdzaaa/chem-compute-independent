@@ -25,6 +25,7 @@ from .results import (
     printed_state_values,
     printed_symmetry_number,
     printed_vibrations,
+    thermal_at_temperature,
     thermal_records,
     thermal_reference_issue,
     without_credits,
@@ -281,7 +282,7 @@ def printed_frame(segment: str, role: str, start: int, stop: int) -> tuple[list[
     return nums, xyz
 
 
-def endpoint_record(segment, role, *, path=None, irc_source=None):
+def endpoint_record(segment, role, *, path=None, irc_source=None, thermal_temperature_k=None):
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
@@ -393,6 +394,15 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         # OptTS Calc_Hess can print a complete thermal analysis at the starting
         # structure too. Only the post-convergence block describes this endpoint.
         thermal = vibration_text
+        if thermal_temperature_k is not None:
+            # Multiple temperatures must describe one completed Hessian.
+            # A later geometry, SCF or restart does not belong to this block.
+            tail = vibration_text.split("VIBRATIONAL FREQUENCIES", 1)[1]
+            if ANGSTROM_TABLE.search(tail) or re.search(
+                r"(?im)^[ \t*]*(?:INPUT FILE|SCF CONVERGED AFTER|THE OPTIMIZATION HAS CONVERGED)\b", tail,
+            ):
+                raise ValueError("orca_single_thermal_frequency_stage_required")
+            thermal, record["thermal_block"] = thermal_at_temperature(vibration_text, thermal_temperature_k)
         if role in ("stationary", "frequency") and negative_rotational_entropy(thermal):
             raise ValueError("orca_negative_rotational_entropy")
         printed = {}

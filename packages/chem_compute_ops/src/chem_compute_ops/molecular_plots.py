@@ -202,7 +202,7 @@ def ensemble_plot(report: dict[str, Any], selection: dict[str, Any]) -> Scientif
     members = [
         {**_level_member(row), **{k: row[k] for k in (
             "index", "optimized_id", "task_id", "task_analysis_id", "calculation_id",
-            "relative_g_kj_mol", "reference_conformer_index", "route_corrections",
+            "relative_g_kj_mol", "reference_conformer_index", "route_corrections", "thermal_block",
         ) if k in row}}
         for row in run["conformers"] if row["species"] == name and row["status"] == "used"
     ]

@@ -15,6 +15,7 @@ import math
 import re
 from collections.abc import Callable, Iterator
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol, TypedDict, TypeGuard
 
@@ -153,6 +154,35 @@ def thermal_records(segment: str) -> Iterator[tuple[str, float | None, str | Non
             yield key, None, None
         else:
             raise ValueError("orca_invalid_thermal_record")
+
+
+def thermal_at_temperature(text: str, target: float) -> tuple[str, dict[str, Any]]:
+    """Select one labelled ORCA %freq Temp block, not a fallback or interpolation."""
+    headings = list(_THERMAL_HEADING.finditer(text))
+    if not headings:
+        raise ValueError("orca_labelled_thermal_blocks_required")
+    # Keep segment-wide declarations (e.g. QRRHO) when selecting the table.
+    prelude = text[:headings[0].start()]
+    if next(thermal_records(prelude), None) is not None:
+        raise ValueError("orca_labelled_thermal_blocks_required")
+    if next(final_energy_records(text[headings[0].start():headings[-1].start()]), None) is not None:
+        raise ValueError("orca_single_thermal_frequency_stage_required")
+    blocks = [
+        text[h.start():headings[i + 1].start() if i + 1 < len(headings) else len(text)]
+        for i, h in enumerate(headings)
+    ]
+    temperatures = []
+    for block in blocks:
+        fields = [(v, u) for key, v, u in thermal_records(block) if key == "temperature"]
+        if len(fields) != 1 or fields[0][0] is None or fields[0][1] != "k":
+            raise ValueError("orca_labelled_thermal_blocks_required")
+        temperatures.append(fields[0][0])
+    ordered = sorted(temperatures)
+    matches = [i for i, value in enumerate(temperatures) if abs(value - target) <= .001]
+    if len(matches) != 1 or any(b - a <= .001 for a, b in pairwise(ordered)):
+        raise ValueError("orca_unique_matching_thermal_temperature_required")
+    index, = matches
+    return prelude + blocks[index], {"index": index, "count": len(blocks), "temperatures_k": temperatures}
 
 
 def thermal_reference_issue(

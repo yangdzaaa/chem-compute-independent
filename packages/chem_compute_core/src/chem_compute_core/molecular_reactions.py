@@ -898,6 +898,9 @@ def _vibration_request(
 
 def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     only = p.get("ensemble_only", False)
+    by_temperature = p.get("select_thermal_by_temperature", False)
+    if type(by_temperature) is not bool or (by_temperature and (engine != "orca" or not only)):
+        raise ValueError("thermal_temperature_selection_requires_orca_ensemble")
     if type(only) is not bool or (only and p.get("reactions", []) != []):
         raise ValueError("ensemble_only_excludes_reaction_definitions")
     if only and (not p.get("species") or any(
@@ -972,7 +975,9 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     ):
                         raise ValueError("single_point_energy_geometry_segment_mismatch")
                 else:
-                    extra = {"irc_source": source} if has_trajectory else {}
+                    extra: dict[str, Any] = {"irc_source": source} if has_trajectory else {}
+                    if by_temperature and role == "stationary":
+                        extra["thermal_temperature_k"] = temperature
                     rec = reader(path, raw, segment_index=segment, irc_role=kind, **extra)
                     check_model(rec["route"], p)
                     if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
@@ -1064,6 +1069,8 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 ):
                     raise ValueError("hess_requires_pinned_orca_ts_and_mode_overlap")
                 record = read(conf, "stationary")
+                if by_temperature:
+                    row["thermal_block"] = record["thermal_block"]
                 if record.get("echoed_candidate_id"):
                     row["echoed_candidate_id"] = record["echoed_candidate_id"]
                 expected_masses = spec.get("isotope_masses_amu")

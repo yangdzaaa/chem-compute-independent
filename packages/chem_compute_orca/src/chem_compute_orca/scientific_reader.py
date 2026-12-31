@@ -48,7 +48,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v49"
+VERSION = "orca.scientific-reader.v50"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -307,6 +307,7 @@ def _thermal_spin(segment: str) -> float | None:
 def read_scientific(
     path: str, raw: bytes, *, segment_index: int | None = None,
     irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
+    thermal_temperature_k: float | None = None,
     irc_source: Callable[[str], tuple[bytes, str]] | None = None,
     fragment_energy: bool = False, summary_level: str | None = None,
     progress_state: dict[str, Any] | None = None, spectral: bool = False,
@@ -381,7 +382,8 @@ def read_scientific(
     if irc_role:
         from .irc import endpoint_record
 
-        record = {**endpoint_record(segment, irc_role, path=path, irc_source=irc_source), "segment": source,
+        record = {**endpoint_record(segment, irc_role, path=path, irc_source=irc_source,
+                                    thermal_temperature_k=thermal_temperature_k), "segment": source,
                   "echoed_candidate_id": _candidate_title(segment),
                   "s2": (_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency"}
                          else printed_electronic(segment).get("s2"))}

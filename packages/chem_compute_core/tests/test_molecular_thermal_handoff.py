@@ -2895,6 +2895,8 @@ def test_population_rejects_mixed_explicit_route_corrections_without_choosing_fi
     add("reversed", [plain, paired])
     add("dropped", [(d3, ""), plain])
     add("water", [(water, water), (smd, smd)], solvent=True)
+    ethanol = water.replace("Water", "Ethanol")
+    add("wrong_solvent", [(water, water), (ethanol, ethanol)], solvent=True)
     add("composite", [paired, paired], high=["", ""])
     add("unlike_sp", [paired, paired], high=[d3, ""])
     result = call(operation="reaction_free_energies", parameters=dict(cases=cases))
@@ -2906,8 +2908,90 @@ def test_population_rejects_mixed_explicit_route_corrections_without_choosing_fi
         for row in runs[name]["conformers"]:
             assert row["reason"] == "mixed_conformer_route_corrections"
             assert "weight" not in row and "printed_g_hartree" in row
+    assert runs["wrong_solvent"]["status"] == "partial"
+    assert runs["wrong_solvent"]["conformers"][1]["reason"] == "solvation_keywords_not_confirmed"
     assert runs["dropped"]["status"] == "partial"
     assert (
         runs["dropped"]["conformers"][0]["reason"]
         == "optimization_frequency_route_corrections_mismatch"
     )
+
+
+def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures(analysis):
+    root, call = analysis
+    cold = _only_ensemble(root, "orca")
+    cold["select_thermal_by_temperature"] = True
+    members = cold["species"]["OH"]["conformers"]
+    for i, member in enumerate(members):
+        raw = (root / member["path"]).read_text()
+        member["path"] = f"two-temperatures-{i}.out"
+        head, rest = raw.split("Temperature ...")
+        _, tail = rest.split("FINAL SINGLE POINT ENERGY")
+
+        def block(temp, g, h):
+            return (
+                f"THERMOCHEMISTRY AT {temp}K\nTemperature ... {temp} K\nPressure ... 1.00 atm\n"
+                f"Electronic energy ... -75.00 Eh\nTotal enthalpy ... {h} Eh\n"
+                f"Final Gibbs free energy ... {g} Eh\nG-E(el) ... {g + 75:.6f} Eh\n"
+            )
+
+        tables = [
+            block(298.15, -74.99 + i * 0.001, -74.96),
+            block(400.0, -74.995 - i * 0.002, -74.955),
+        ]
+        if i:
+            tables.reverse()
+        (root / member["path"]).write_text(
+            head + "".join(tables) + "FINAL SINGLE POINT ENERGY" + tail
+        )
+    cases = dict(
+        workers=2,
+        cases=[
+            dict(id=str(temp), engine="orca", parameters=dict(cold, temperature_k=temp))
+            for temp in (298.15, 400.0, 330.0)
+        ],
+    )
+    request = dict(operation="reaction_free_energies", parameters=cases)
+    result = call(**request)
+    low, high, absent = result["runs"]
+    assert low["status"] == high["status"] == "complete", low["conformers"]
+    for i, run in enumerate((low, high)):
+        assert run["ensembles"]["OH"]["minimum_conformer_index"] == i
+        for j, row in enumerate(run["conformers"]):
+            assert row["thermal_block"]["index"] == (j if not i else 1 - j)
+            assert row["thermal_block"]["count"] == 2
+            assert row["observed_temperature_k"] == (298.15 if not i else 400.0)
+            assert row["printed_h_hartree"] == pytest.approx(-74.96 if not i else -74.955)
+    assert absent["status"] == "blocked"
+    assert absent["conformers"][0]["reason"] == "orca_unique_matching_thermal_temperature_required"
+    assert call(**request)["runs"] == result["runs"]
+    call(
+        operation="export_data",
+        document=result,
+        format="xlsx",
+        output_path="orca-temperature-blocks.xlsx",
+    )
+    book = load_workbook(root / "orca-temperature-blocks.xlsx", read_only=True)
+    heading, *rows = book["Conformers"].values
+    assert json.loads(rows[2][heading.index("thermal_block")])["index"] == 1
+    book.close()
+    single = dict(operation="reaction_free_energies", parameters=cold, engine="orca")
+    del cold["select_thermal_by_temperature"]
+    assert call(**single)["status"] == "blocked"
+    cold["select_thermal_by_temperature"] = True
+    first = root / members[0]["path"]
+    original = first.read_text()
+    for bad in [
+        original.replace("400.0", "298.15"),
+        original.replace("298.15K", "288.15K"),
+        original.replace("0.010000 Eh", "0.100000 Eh"),
+        original.replace("298.15 K", "298.15 C"),
+        original.replace("THERMOCHEMISTRY AT 400", "FINAL SINGLE POINT ENERGY -74.9\nTHERMOCHEMISTRY AT 400"),
+        original.replace("THERMOCHEMISTRY AT 400", "VIBRATIONAL FREQUENCIES\nTHERMOCHEMISTRY AT 400"),
+    ]:
+        first.write_text(bad)
+        blocked = call(**single)
+        assert blocked["status"] == "partial" and "weight" not in blocked["conformers"][0]
+    first.write_text(original.replace("NORMAL MODES", "NORMAL MODES\nQuasi-RRHO ... true"))
+    cold.update(rrho_confirmed=True, qh_cutoff_cm1=100.0)
+    assert call(**single)["conformers"][0]["reason"] == "already_quasi_rrho"
