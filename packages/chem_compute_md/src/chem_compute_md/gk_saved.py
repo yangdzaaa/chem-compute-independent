@@ -185,8 +185,17 @@ def _archived_runs(
 ) -> Iterator[tuple[Record, Record, Record]]:
     """Open a report once, retaining per-run identities rather than its displayed mean."""
     budget = 32 * 1024**2
-    batch = "ensemble" in saved
-    for spec in [saved["ensemble"]] if batch else saved["runs"]:
+    batch = "runs" not in saved
+    if "ensembles" in saved:
+        specs = saved["ensembles"]
+        if saved.get("independent_replicas"):
+            raise ValueError("compare labeled collections without cross-condition pooling")
+        if len({item["label"].casefold() for item in specs}) != len(specs):
+            raise ValueError("use distinct labels for the saved ensembles")
+    else:
+        specs = [saved["ensemble"]] if batch else saved["runs"]
+    total = 0
+    for spec in specs:
         with resolve(spec["path"]).open("rb") as handle:
             data = handle.read(budget + 1)
         budget -= len(data)
@@ -210,6 +219,9 @@ def _archived_runs(
                 or len(rows) != parent["evaluated_replicas"]
             ):
                 raise ValueError("require a complete GK ensemble of the requested property")
+            total += len(rows)
+            if total > 16:
+                raise ValueError("compare at most 16 saved Green-Kubo curves in total")
             for row in rows:
                 if row["status"] != "ok":
                     raise ValueError("incomplete GK ensemble member")
@@ -217,6 +229,14 @@ def _archived_runs(
                 if "segments" in row and kind == "viscosity":
                     curve["shear_source"] = _segmented_source(row)
                 identity = dict(spec, replica_id=row["id"], trajectory_ref=row["trajectory_ref"])
+                if "label" in spec:
+                    identity["replica_id"] = f"{spec['label']}:{row['id']}"
+                    identity["condition_label"] = spec["label"]
+                    identity["member_id"] = row["id"]
+                elif "condition_label" in row:
+                    identity.update(
+                        condition_label=row["condition_label"], member_id=row["member_id"]
+                    )
                 if parent.get("replica_summary_status") in {"reused_signal", "reused_shear_source"}:
                     identity["source_reused"] = True
                 yield identity, curve, row.get("recorded_references", refs)
@@ -275,6 +295,7 @@ def review_archives(
                 status="ok",
                 result=curve,
                 archive_sha256=spec["sha256"],
+                **{key: spec[key] for key in ("condition_label", "member_id") if key in spec},
                 recorded_statistics=recorded,
                 recorded_references={key: refs.get(key) for key in ANALYSIS_REFS},
             )
@@ -331,6 +352,8 @@ def summarize_runs(
                         "ordered_ids_types_sha256",
                         "system_sha256",
                         "production_mdp_sha256",
+                        "friction_per_ps",
+                        "velocity_offset_ps",
                     )
                 ),
             )
@@ -371,6 +394,15 @@ def summarize_runs(
         if archived
         else "One measured current per seed. SEM requires independent parent runs and comparable conditions. Neither independence nor equilibrium was verified.",
     )
+    if any("condition_label" in row for row in rows):
+        result["limitations"] += (
+            " Labeled collections are overlaid on native lag grids without pooling."
+        )
+        return dict(
+            result,
+            replica_summary_status="condition_comparison_only",
+            repeated_replica_ids=repeated,
+        )
     if len(rows) == 1:
         return dict(result, replica_summary_status="single_run")
     for field in ("id", "trajectory_ref"):

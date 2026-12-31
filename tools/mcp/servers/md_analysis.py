@@ -845,9 +845,15 @@ def tools() -> list[ToolSpec]:
                         "trajectory_ref":{"type":"string","minLength":1,"pattern":r"\S"},
                     },required=["path","sha256","replica_id"])},
                     "ensemble":object_schema({"path":{"type":"string","minLength":1},"sha256":digest},required=["path","sha256"]),
+                    "ensembles":{"type":"array","minItems":2,"maxItems":8,
+                        "items":object_schema({
+                            "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,19}$"},
+                            "path":{"type":"string","minLength":1},"sha256":digest,
+                        },required=["label","path","sha256"]),
+                        "description":"Compare labeled ensembles on their native lag grids, 16 curves total, no pooling. Copy each report.gk_saved.ensemble and add a unique label."},
                     "independent_replicas":{"type":"boolean"},
-                }) | {"oneOf":[{"required":["runs"]},{"required":["ensemble"]}],
-                    "description":"Review complete single-run analysis.json files or one ensemble from a multi-run shear_xvg, trr_collection or gk_saved report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
+                }) | {"oneOf":[{"required":["runs"]},{"required":["ensemble"]},{"required":["ensembles"]}],
+                    "description":"Review complete single-run analysis.json files or labeled ensembles from multi-run shear_xvg, openmm_current, trr_collection or gk_saved reports, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
                 },
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},

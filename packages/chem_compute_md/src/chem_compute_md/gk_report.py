@@ -15,8 +15,14 @@ from .msd_report import lag_plot
 from .transport_properties import Record, curve_bounds
 
 
-def _run_label(curve: Record, tag: str) -> str:
+def _run_label(curve: Record, tag: str, result: Record) -> str:
     seed = curve.get("current_source", {}).get("seed")
+    if result.get("replicas"):
+        member = result["replicas"][int(tag) - 1]
+        if member.get("condition_label") or (
+            seed is None and member.get("archive_sha256") and member.get("id")
+        ):
+            return f"Run {tag}: {member['id']}"
     return f"Run {tag} (seed {seed})" if seed is not None else f"Run {tag}"
 
 
@@ -57,11 +63,7 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
         mean = i >= len(curves)
         tag = "mean" if mean else str(i + 1)
         window = common if mean else bounds[i]
-        label = "Mean (replica SEM)" if mean else _run_label(curve, tag)
-        if not mean and result.get("replicas") and not curve.get("current_source", {}).get("seed"):
-            member = result["replicas"][i]
-            if member.get("archive_sha256") and member.get("id"):
-                label += ": " + member["id"]
+        label = "Mean (replica SEM)" if mean else _run_label(curve, tag, result)
         for j, component in enumerate(curve["components"]):
             column = 0 if mean else curve["correlation_components"].index(component)
             points = []
@@ -122,7 +124,7 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
     return files
 
 
-def _helfand_files(curves: list[Record], digest: str) -> list[tuple[str, bytes]]:
+def _helfand_files(curves: list[Record], digest: str, result: Record) -> list[tuple[str, bytes]]:
     """Use the measured moment grid, never a second coefficient axis."""
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
@@ -174,7 +176,7 @@ def _helfand_files(curves: list[Record], digest: str) -> list[tuple[str, bytes]]
             datasets.setdefault(key, []).append(
                 dict(
                     dataset_id=f"{component}-{i}" if key else component,
-                    label=_run_label(curve, str(i)) if key else component,
+                    label=_run_label(curve, str(i), result) if key else component,
                     points=points,
                     x_unit="ps",
                     y_unit=unit,
@@ -229,7 +231,7 @@ def write_gk_report(
         *_running_files(result, curves, digest),
     ]
     if "paired_helfand" in curves[0]:
-        files.extend(_helfand_files(curves, digest))
+        files.extend(_helfand_files(curves, digest, result))
     manifest: Record = dict(
         schema_version="chem.compute.md.gk-report.v1",
         file_sha256={},

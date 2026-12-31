@@ -12,7 +12,7 @@ from chem_compute_md.lammps_current import current_inputs
 from chem_compute_md.transport_properties import green_kubo
 from packages.chem_compute_md.tests.test_lammps_current import _fixture
 from packages.chem_compute_md.tests.test_shear_xvg import TOOL, _write
-from scipy.constants import Boltzmann
+from scipy.constants import Boltzmann, elementary_charge
 
 
 def _archive(tmp_path, label, seed, *, temperature=300, spacing=0.25, scale=1.0):
@@ -281,3 +281,104 @@ def test_reopen_segmented_pressure_ensemble_without_files(tmp_path, monkeypatch)
     assert call(**new, gk_saved=checked())["replica_summary_status"] == "reused_signal"
     rows[1]["segments"][0]["total"] += 1
     call(**new, gk_saved=checked(), error=True)
+
+
+def test_compare_saved_current_conditions(tmp_path, monkeypatch):
+    from chem_compute_md.gk_saved import summarize_runs
+    from chem_compute_md.transport_properties import paired_helfand
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    specs = []
+    signals = []
+    for index, (label, dt) in enumerate((("dilute", 0.01), ("dense", 0.02))):
+        rows = []
+        for seed in (11, 19):
+            current = np.random.default_rng(seed + index).normal(size=(64, 3))
+            params = dict(
+                property="conductivity",
+                observable=current,
+                time_ps=np.arange(64) * dt,
+                observable_unit="e_nm_ps",
+                temperature_k=300,
+                volume_nm3=8,
+                plateau_window_ps=[0.02, 0.08],
+                max_lag=12,
+            )
+            curve = green_kubo(params)
+            curve["paired_helfand"] = paired_helfand(params, curve)
+            curve["current_source"] = dict(
+                seed=seed,
+                current_history_sha256=hashlib.sha256(current).hexdigest(),
+                selected_rows=len(current),
+                observed_window_ps=[0, 63 * dt],
+                friction_per_ps=1 + index,
+            )
+            rows.append(
+                dict(
+                    id=f"seed-{seed}",
+                    status="ok",
+                    trajectory_ref=f"{label}-{seed}",
+                    result=curve,
+                    recorded_references={},
+                )
+            )
+            signals.append((dt, current))
+        bundle = summarize_runs("conductivity", rows, False, archived=False)
+        receipt = _save(tmp_path, label, bundle)
+        specs.append(dict(path=receipt["path"], sha256=receipt["sha256"], label=label))
+
+    def call(saved, **extra):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool=TOOL,
+                arguments=dict(
+                    project_root=str(tmp_path),
+                    property="conductivity",
+                    method="green_kubo",
+                    gk_saved=saved,
+                    paired_helfand=True,
+                    plateau_window_ps=[0.04, 0.10],
+                    **extra,
+                ),
+            )
+        )
+
+    assert call(dict(ensembles=specs, independent_replicas=True))["status"] != "ok"
+    assert call(dict(ensembles=[specs[0], specs[1] | dict(label="Dilute")]))["status"] != "ok"
+    reply = call(dict(ensembles=specs), execute=True, gk_report=dict(destination="comparison"))
+    assert reply["status"] == "ok", str(reply)[:800]
+    result = reply["result"]
+    assert (
+        result["replica_summary_status"] == "condition_comparison_only"
+        and "replica_summary" not in result
+    )
+    assert result["replica_count"] == 4
+    for i, (row, (dt, current)) in enumerate(zip(result["replicas"], signals, strict=True)):
+        assert row["condition_label"] == specs[i // 2]["label"]
+        assert row["member_id"] == f"seed-{(11, 19)[i % 2]}"
+        assert row["archive_sha256"] == specs[i // 2]["sha256"]
+        pair = row["result"]["paired_helfand"]
+        indices = np.arange(round(0.04 / dt), round(0.1 / dt) + 1)
+        pos = np.vstack((np.zeros(3), np.cumsum((current[1:] + current[:-1]) * dt / 2, axis=0)))
+        y = np.array([((pos[k:] - pos[:-k]) ** 2).mean(axis=0) for k in indices])
+        assert pair["fit_lag_point_count"] == len(indices)
+        np.testing.assert_allclose(
+            np.polyfit(dt * indices, y, 1)[0]
+            * ((elementary_charge * 1e-9) ** 2 / (2 * 1e-12 * 8e-27 * Boltzmann * 300)),
+            pair["estimate"],
+        )
+    component = result["replicas"][0]["result"]["components"][0]
+    for prefix in ("gk", "helfand"):
+        plot = json.loads((tmp_path / "comparison" / f"{prefix}-{component}.plot.json").read_text())
+        assert len(plot["datasets"]) == 4
+        for row, curve in zip(result["replicas"], plot["datasets"], strict=True):
+            assert row["id"] in curve["label"]
+            assert [p["x"] for p in curve["points"]] == pytest.approx(row["result"]["lag_ps"])
+    for spec in specs:
+        (tmp_path / spec["path"]).unlink()
+    reopened = call(result["report"]["gk_saved"] | dict(independent_replicas=True))
+    assert reopened["result"]["replica_summary_status"] == "condition_comparison_only"
