@@ -91,7 +91,13 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 间距也可逐轴传入，真空方向填 `null`，例如上例可用 `[null,null,0.15]`。周期方向填 `null` 时保留模板起始值。核对返回的三轴上限和实际间距，再交给收敛检查。
 
-用 `vasp_task_family_check` 做 `task_family=convergence`、`mode=preflight` 预检。固定几何的 `modeling_request.axis=kpoints` 可用一维或二维原始快照，保持 `source_structure.pbc` 和内容哈希。将候选网格序列作为 `values`，核对每点的 `input_bundle_arguments`。每个真空方向始终只有一个零偏移点。该流程限固定超胞单点能量比较，不生成表面参照态。预检通过后仍需检查各点真实计算和收敛回执。
+用 `vasp_task_family_check` 做收敛预检。把原始快照填入下例的 `modeling_request.source_structure`，保持其 `pbc` 和内容哈希。按实际周期轴替换 `values`，核对每点的 `input_bundle_arguments`。真空向始终只取一个零偏移点。收齐 `point-000` 起的各点后切换到 `mode=acceptance`，检查实际网格、电子收敛与 `details.differing_settings`。固定几何序列不要混用电子数或磁初态。
+
+```json mcp=vasp_task_family_check case=fixed_force_series
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/grid","task_family":"convergence","mode":"preflight","modeling_request":{"axis":"kpoints","values":[[2,1,1],[4,1,1],[6,1,1]]},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.002,"force_tolerance_ev_per_ang":0.02}}}
+```
+
+阈值按研究量选择。固定结构、无表面参照的 `kpoints` 或 `encut` 扫描可加 `force_tolerance_ev_per_ang`。至少保留三个点，检查每原子能量极差和所有点对的同一原子力矢量差最大值（含固定原子，eV/Å）。后者见 `details.remaining_max_force_difference_ev_per_ang`。省略力阈值只判能量。平台判据不判断离子弛豫收敛。未达标时看 `details.refinement`，缺件只补 `retry_points`。
 
 检查 `application_plan.preview_parameters`，补本地 `workdir` 与同源 `poscar_path` 后传给 `vasp_input_bundle_compile`。预览保留结构哈希及网格预期。检查写入依据后再物化，用同一 `periodic_boundary_flags` 和 `expected_kpoints` 调 `vasp_validate_input_set`，核对 `input_settings` 的网格、偏移、INCAR 和约束数。材料维度不能单独决定偶极修正。直接编译时给出周期标记会移除模板假定的 c 向修正，采用前需明确传入已核实的覆盖值。
 

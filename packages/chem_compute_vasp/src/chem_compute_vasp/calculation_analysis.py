@@ -28,6 +28,7 @@ from chem_compute_vasp.endpoint_identity import (
 from chem_compute_vasp.execution_settings import (
     METHOD_TAGS,
     OutcarSettings,
+    canonical_precision,
     within_print_resolution,
 )
 from chem_compute_vasp.force_metrics import (
@@ -74,8 +75,7 @@ OUTCAR_METHOD_ARRAYS = frozenset({"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"})
 
 def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool:
     if key == "PREC":
-        names = {"accura": "accurate"}
-        return names.get(requested.lower(), requested.lower()) == names.get(actual.lower(), actual.lower())
+        return canonical_precision(requested) == canonical_precision(actual)
     if key not in OUTCAR_METHOD_ARRAYS and key != "MAGMOM":
         return outcar_scalar_setting_matches(requested, actual)
 

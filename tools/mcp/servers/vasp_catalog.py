@@ -703,7 +703,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "axis_checks": {
                         "type": "object",
-                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings, max_additional_values and input_sha256_by_point per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings, max_additional_values and input_sha256_by_point per axis. Only fixed kpoints/encut scans inherit or override force_tolerance_ev_per_ang. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
                     },
                     "input_sha256_by_point": {
                         "type": "object",
@@ -744,6 +744,17 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "analysis_parameters": {
                         "type": "object",
+                        "properties": {
+                            "force_tolerance_ev_per_ang": {
+                                "type": "number", "exclusiveMinimum": 0,
+                                "description": (
+                                    "Optional for fixed-geometry kpoints or encut without surface references. "
+                                    "Require the maximum same-site Cartesian force difference (eV/angstrom) "
+                                    "over all pairs of remaining points as well as the energy tolerance."
+                                ),
+                            },
+                        },
+                        "additionalProperties": True,
                         "description": (
                             "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
                             "replace the tolerance with max_fit_residual_ev and select eos_model: birchmurnaghan, vinet or murnaghan. For a surface "

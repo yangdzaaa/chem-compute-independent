@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 import numpy as np
 from numpy.typing import NDArray
 
+from chem_compute_vasp.execution_settings import canonical_precision
 from chem_compute_vasp.modeling._generated_geometry import _surface_image_shifts
 from chem_compute_vasp.modeling.adapters import snapshot_to_ase
 from chem_compute_vasp.modeling.defects import DefectModelingRequest, enumerate_defect_candidates
@@ -72,6 +73,12 @@ def _mapped_clean(frozen: LocalStructureSnapshot, spec: dict[str, Any], key: str
 
 def _review_parameters(axis: str, parameters: dict[str, Any]) -> set[str]:
     optional = {"expected_settings", "max_additional_values", "maximum_reciprocal_spacing_inv_angstrom"} & parameters.keys()
+    if "force_tolerance_ev_per_ang" in parameters:
+        if axis not in ("kpoints", "encut") or parameters.get("observable"):
+            raise ValueError("force_tolerance_requires_fixed_geometry_kpoints_or_encut")
+        if not _positive(parameters["force_tolerance_ev_per_ang"]):
+            raise ValueError("positive_force_tolerance_required")
+        optional.add("force_tolerance_ev_per_ang")
     if "maximum_reciprocal_spacing_inv_angstrom" in optional:
         limits = parameters["maximum_reciprocal_spacing_inv_angstrom"]
         if (not isinstance(limits, list) or len(limits) != 3 or all(value is None for value in limits)
@@ -556,8 +563,10 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
     return result
 
 
-def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any]) -> dict[str, Any]:
-    stable = sum(span <= tolerance for span in spans)
+def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any],
+                force_spans: list[float] | None = None) -> dict[str, Any]:
+    stable = sum(span <= tolerance and (force_spans is None or force_spans[i] <= parameters["force_tolerance_ev_per_ang"])
+                 for i, span in enumerate(spans))
     minimum = max(0, 3 - stable)
     budget = parameters.get("max_additional_values")
     return {"stable_suffix_points": stable, "minimum_additional_values": minimum,
@@ -602,6 +611,24 @@ def _comparable_point_groups(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if key not in first or key not in other or first[key] != other[key]
     }
     return {"comparable_point_groups": point_groups, "differing_settings": sorted(differing)}
+
+
+def _force_spans(rows: list[dict[str, Any]]) -> list[float]:
+    """Largest same-site vector difference over every pair in each suffix."""
+    if any(row.get("force_unit") != "eV/angstrom" for row in rows):
+        raise ValueError("convergence_force_units_mismatch")
+    arrays = [np.asarray(row["forces"]) for row in rows]
+    if any(a.ndim != 2 or a.shape[1] != 3 or len(a) == 0 or a.shape != arrays[0].shape
+           or a.dtype.kind not in "fiu" or not np.isfinite(a).all() for a in arrays):
+        raise ValueError("convergence_force_vectors_invalid")
+    vectors = [a.astype(float, copy=False) for a in arrays]
+    spans = [0.0] * len(rows)
+    for i in range(len(rows) - 2, -1, -1):
+        largest = max(float(np.linalg.norm(vectors[i] - other, axis=1).max()) for other in vectors[i + 1:])
+        if not np.isfinite(largest):
+            raise ValueError("convergence_force_difference_nonfinite")
+        spans[i] = max(spans[i + 1], largest)
+    return spans
 
 
 def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
@@ -653,19 +680,26 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
     energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
     spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
     values = [item["metadata"]["value"] for item in observations]
-    selected = next((value for value, span in zip(values[:-2], spans[:-2], strict=True)
-                     if span <= tolerance), None)
-    handoff = {}
+    force_spans = _force_spans(observations) if "force_tolerance_ev_per_ang" in parameters else None
+    refinement = _refinement(spans, tolerance, parameters, force_spans)
+    count = refinement["stable_suffix_points"]
+    selected = values[-count] if count >= 3 else None
+    handoff: dict[str, Any] = {}
+    scope = "static energy per atom only, no inference for surface or adsorption energies"
+    if force_spans is not None:
+        handoff.update(force_tolerance_ev_per_ang=parameters["force_tolerance_ev_per_ang"],
+                       remaining_max_force_difference_ev_per_ang=force_spans)
+        scope = "static energy per atom and Cartesian force differences on all sites, not relaxation convergence"
     if series and selected is not None:
         entry = series[values.index(selected)]
-        handoff = {"recommended_input": point_input(entry), "selected_key": entry["key"],
-                   "selected_structure_sha256": entry["structure"]["content_sha256"]}
+        handoff.update(recommended_input=point_input(entry), selected_key=entry["key"],
+                       selected_structure_sha256=entry["structure"]["content_sha256"])
     return {**handoff, "axis": observations[0]["metadata"]["axis"], "values": values,
             "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
             "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
-            "refinement": _refinement(spans, tolerance, parameters),
+            "refinement": refinement,
             "status": "plateau" if selected is not None else "extend_series",
-            "scope": "static energy per atom only, no inference for surface or adsorption energies"}
+            "scope": scope}
 
 
 def replay_observation(directory, identity_parts, cache, stamps, compute):
@@ -755,10 +789,16 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         try:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not folder.is_symlink():
-                from chem_compute_vasp import force_metrics, input_validation, text_output
+                from chem_compute_vasp import (
+                    execution_settings,
+                    force_metrics,
+                    input_validation,
+                    text_output,
+                )
 
                 digest = hashlib.sha256()
-                for source in (__file__, input_validation.__file__, force_metrics.__file__, text_output.__file__):
+                for source in (__file__, input_validation.__file__, force_metrics.__file__, text_output.__file__,
+                               execution_settings.__file__):
                     digest.update(Path(source).read_bytes())
                 cache = (folder, (digest.hexdigest(),
                                   version("pymatgen"), version("ase"), np.__version__))
@@ -922,6 +962,8 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 model["vacuum_angstrom"] = spec["vacuum_angstrom"]
             params = dict(parameters)
             params.pop("interaction_tolerance_ev_per_atom", None)
+            if axis not in ("kpoints", "encut"):
+                params.pop("force_tolerance_ev_per_ang", None)
             expected = dict(params.get("expected_settings", {}))
             expected.pop({"encut": "ENCUT", "kpoints": "mesh"}.get(axis), None)
             expected.update(spec.get("expected_settings", {}))
@@ -931,7 +973,8 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 params.pop("expected_settings", None)
             key = next(k for k in params if k.startswith("tolerance_ev_per_"))
             params[key] = spec["tolerance"]
-            for option in ("max_additional_values", "maximum_reciprocal_spacing_inv_angstrom"):
+            for option in ("max_additional_values", "maximum_reciprocal_spacing_inv_angstrom",
+                           "force_tolerance_ev_per_ang"):
                 if option in spec:
                     params[option] = spec[option]
             if "relaxed_clean_references" in params:
@@ -1429,6 +1472,22 @@ def _check_final_xml_records(stream) -> None:
         raise ValueError("specialized_final_energy_value_or_unit_invalid")
 
 
+def _scan_setting(tag: str, value: Any) -> Any:
+    if tag == "PREC" and isinstance(value, str):
+        return canonical_precision(value).capitalize()
+    if tag == "MAGMOM" and value is not None:
+        import hashlib
+
+        # pymatgen can expose per-site Magmom objects or a flat XML vector.
+        # Preserve direction and order without returning an array per mesh.
+        moments = np.asarray([getattr(item, "moment", item) for item in value], dtype="<f8").ravel()
+        if not moments.size or not np.isfinite(moments).all():
+            raise ValueError("convergence_invalid_magnetic_seed")
+        moments[moments == 0] = 0.0
+        return {"components": int(moments.size), "sha256": hashlib.sha256(moments.tobytes()).hexdigest()}
+    return value
+
+
 def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read=None) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
@@ -1494,11 +1553,18 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         expected_mesh = value["kpoints"]
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
+    fixed = {}
     if "axis" in metadata or phonon_force_series:
         written = Incar.from_file(root / "INCAR")
-        for tag in ("NSW", "IBRION", *_METHOD_TAGS):
-            if tag in written and written[tag] != executed.get(tag, run.incar.get(tag)):
+        tags: tuple[str, ...] = _METHOD_TAGS
+        if axis in ("encut", "kpoints", "encut_kpoints") and "reference_coefficient" not in metadata:
+            tags = (*tags, "ISYM", "NELECT", "MAGMOM")
+        for tag in ("NSW", "IBRION", *tags):
+            actual = _scan_setting(tag, executed.get(tag, run.incar.get(tag)))
+            if tag in written and _scan_setting(tag, written[tag]) != actual:
                 raise ValueError("convergence_collected_incar_mismatch:" + tag)
+            if tag in tags:
+                fixed[tag] = actual
         planned_mesh = Kpoints.from_file(root / "KPOINTS")
         if (planned_mesh.style.name not in {"Gamma", "Monkhorst"}
                 or planned_mesh.style != run.kpoints.style
@@ -1556,7 +1622,6 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
     if "axis" in metadata or phonon_force_series:
-        fixed = {key: executed.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
         evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:

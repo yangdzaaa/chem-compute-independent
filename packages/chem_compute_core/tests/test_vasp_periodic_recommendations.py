@@ -223,6 +223,92 @@ def test_wire_mesh_series_preserves_boundary_and_rechecks_executed_shift(tmp_pat
         read_specialized_observation(str(work), entry)
 
 
+def test_static_grid_replays_effective_precision_and_keeps_spin_controls_separate(tmp_path):
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+    from chem_compute_vasp.modeling.specialized import build_specialized_series, inspect_convergence
+
+    helpers = runpy.run_path(str(
+        Path(__file__).parents[3] / "packages/chem_compute_campaign/tests/test_specialized_vasp_workflow.py"
+    ))
+    source = snapshot_from_ase(model(tmp_path, (0, 2, 1), 1), structure_id="tilted")
+    request = dict(axis="kpoints", values=[[n, 1, 1] for n in (2, 4, 6)],
+                   source_structure=source.model_dump(mode="json"))
+    policy = dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.002)
+
+    def point(entry, *, prec="Accura", moments="2 -2 0 0", electron_count=36, incar=None):
+        work = tmp_path / entry["key"]
+        helpers["write_outputs"](work, entry)
+        count = entry["metadata"]["value"][0]
+        xml = helpers["xml_for"](entry).replace('type="int">1 1 1</v>', f'type="int">{count} 1 1</v>')
+        xml = xml.replace("</parameters>", (
+            f'<i type="string" name="PREC">{prec}</i><i type="int" name="ISPIN">2</i>'
+            f'<i name="NELECT">{electron_count}</i><v name="MAGMOM">{moments}</v></parameters>'
+        ))
+        (work / "vasprun.xml").write_text(xml)
+        (work / "INCAR").write_text(
+            f"NSW=0\nIBRION=-1\nPREC=Accurate\nISPIN=2\nMAGMOM={incar or moments}\n"
+        )
+        (work / "KPOINTS").write_text(f"Series\n0\nGamma\n{count} 1 1\n0 0 0\n")
+
+    series = build_specialized_series("convergence", request, policy)
+    for entry in series:
+        point(entry)
+
+    def check():
+        return inspect_convergence(tmp_path, request, policy, False)
+
+    assert check()["details"]["status"] == "plateau"
+    for bad in ("Normal", "Accur", "Accura-extra"):
+        point(series[1], prec=bad)
+        assert check()["blockers"] == ["point-001:convergence_collected_incar_mismatch:PREC"]
+    point(series[1], moments="2 2 0 0", incar="2 -2 0 0")
+    assert check()["blockers"] == ["point-001:convergence_collected_incar_mismatch:MAGMOM"]
+    for change, key in [({"moments": "2 2 0 0"}, "MAGMOM"), ({"electron_count": 35}, "NELECT")]:
+        point(series[1], **change)
+        report = check()["details"]
+        assert report["status"] == "incomparable_settings" and report["recommended_value"] is None
+        assert report["differing_settings"] == [key]
+    point(series[1], prec="Accurate")
+    assert check()["details"]["status"] == "plateau"
+
+
+def test_static_grid_requires_vector_agreement_across_the_entire_suffix_when_requested(tmp_path):
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+    from chem_compute_vasp.modeling.specialized import build_specialized_series, convergence_report
+
+    source = snapshot_from_ase(model(tmp_path, (2, 0, 1), 1), structure_id="filament")
+    meshes = [[1, k, 1] for k in (2, 4, 6, 8)]
+    request = dict(axis="kpoints", values=meshes, source_structure=source.model_dump(mode="json"))
+    base = dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.002)
+    cfg = dict(base, force_tolerance_ev_per_ang=.05, max_additional_values=1)
+    series = build_specialized_series("convergence", request, cfg)
+    for value in (0, -1, True, None, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive_force_tolerance"):
+            build_specialized_series("convergence", request, dict(cfg, force_tolerance_ev_per_ang=value))
+    with pytest.raises(ValueError, match="fixed_geometry"):
+        build_specialized_series("convergence", dict(request, axis="vacuum", values=[8, 12, 16]), cfg)
+    rows = [
+        dict(key=e["key"], metadata=e["metadata"], energy_ev=-9., force_unit="eV/angstrom",
+             forces=[[0., 0., 0.], [f, 0., 0.], [0., .3, 0.], [0., 0., 0.]])
+        for e, f in zip(series, [-.04, 0., .04, 0.], strict=True)
+    ]
+    # All adjacent changes pass, the first and third vectors differ by .08.
+    assert convergence_report(rows, base, series)["recommended_value"] == meshes[0]
+    report = convergence_report(rows, cfg, series)
+    assert report["recommended_value"] == meshes[1]
+    assert report["selected_key"] == "point-001"
+    assert report["remaining_max_force_difference_ev_per_ang"] == pytest.approx([.08, .04, .04, 0])
+    assert report["refinement"]["stable_suffix_points"] == 3
+    rows[-1]["forces"][1] = [-.04, 0., 0.]
+    report = convergence_report(rows, cfg, series)
+    assert report["status"] == "extend_series" and report["recommended_value"] is None
+    assert report["refinement"]["minimum_additional_values"] == 2
+    assert not report["refinement"]["fits_budget"]
+    for invalid in ({"force_unit": "eV/bohr"}, {"forces": [[0, 0, 0]]}):
+        with pytest.raises(ValueError, match="force"):
+            convergence_report([*rows[:-1], dict(rows[-1], **invalid)], cfg, series)
+
+
 def test_wire_preflight_refuses_shift_or_density_in_vacuum(tmp_path):
     vasp = import_vasp_server()
     flags = [False, False, True]
@@ -332,7 +418,9 @@ def test_collinear_readback_checks_each_selected_site(tmp_path, tags, issue):
 
 
 def test_physical_model_skill_examples_over_stdio(tmp_path):
-    model(tmp_path, (1, 2, 0), 1)
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+
+    atoms = model(tmp_path, (1, 2, 0), 1)
     skill = "chem-vasp-real-compute-runbook"
     name = "vasp_recommend_task_settings"
     with start_mcp_server("vasp") as process:
@@ -342,6 +430,14 @@ def test_physical_model_skill_examples_over_stdio(tmp_path):
         plan = rec["recommendation"]["kpoints"]["plan_arguments"]
         actual = call_mcp_tool(process, "vasp_kpoints_plan", plan, 5)
         assert actual["status"] == "ok" and actual["mesh"][:2] == [1, 1]
+        check = skill_example(skill, "vasp_task_family_check", case="fixed_force_series")["arguments"]
+        check["modeling_request"].update(
+            source_structure=snapshot_from_ase(atoms, structure_id="axis").model_dump(mode="json"),
+            values=rec["recommendation"]["kpoints"]["convergence_meshes"],
+        )
+        ready = call_mcp_tool(process, "vasp_task_family_check", dict(check, workdir=str(tmp_path)), 7)
+        assert ready["status"] == "ok"
+        assert [p["input_bundle_arguments"]["kpoints"] for p in ready["points"]] == check["modeling_request"]["values"]
         model(tmp_path, (2, 0, 1), 2)
         args = skill_example(skill, name, case="oxide_sites")["arguments"]
         rec = call_mcp_tool(process, name, dict(args, workdir=str(tmp_path)), 6)

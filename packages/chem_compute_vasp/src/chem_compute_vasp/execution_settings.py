@@ -24,6 +24,11 @@ _ASSIGN = re.compile(r"(?:^|;)[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([^;!#\r\n]*)"
 _NUMBER = re.compile(r"(?:\d+\*)?[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?")
 
 
+def canonical_precision(value: str) -> str:
+    """VASP can print Accurate as Accura in both OUTCAR and XML parameters."""
+    return "accurate" if value.lower() == "accura" else value.lower()
+
+
 def within_print_resolution(tag: str, expected: str, observed: str, source: str) -> bool:
     """An effective scalar printed with fewer digits can be ambiguous, never an exact match."""
     if tag not in {"ENCUT", "EDIFF", "EDIFFG", "SIGMA", "NELECT", "NUPDOWN", "POTIM"}:
