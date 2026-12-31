@@ -628,6 +628,30 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
     )
 
 
+def _carry_failed_allocation(record: JsonDict, previous: JsonDict, result: JsonDict) -> None:
+    """Downloading or parsing diagnostic files doesn't change how the job ended."""
+    prior = tasks._scheduler_failure_stage(previous)
+    if prior and record.get("scheduler_terminal_confirmed") is True:
+        outcome = prior
+        if record["action"] in {"status", "monitor", "reconcile"} and result.get("scheduler_terminal_confirmed"):
+            # A retained collection/assessment can mask a corrected allocation in lifecycle_stage.
+            observed = tasks._observed_task_stage({**record, "assessment": None}, result)
+            if observed in {"completed", "failed", "cancelled", "timeout"}:
+                outcome = observed
+        if outcome != "completed" and record["lifecycle_stage"] != outcome:
+            record["scheduler_failure_stage"] = outcome
+    repeated_failure = (
+        record["lifecycle_stage"] in {"failed", "timeout", "cancelled"}
+        and record["lifecycle_stage"] == previous.get("lifecycle_stage")
+    )
+    if not record["failure_diagnosis"] and (
+        repeated_failure or (prior and tasks._scheduler_failure_stage(record) == prior)
+    ):
+        record["failure_diagnosis"] = tasks._safe_failure_diagnosis(
+            previous.get("failure_diagnosis"), job_ids=record["job_ids"]
+        )
+
+
 def _history_values(record: Any, previous: Any, arguments: dict[str, Any], result: dict[str, Any], *, action: Any, thread_id: Any) -> Any:
     if action == "supplement":
         record["supplements"] = {
@@ -855,17 +879,8 @@ def _save_task_event_locked(
             }
     elif same_attempt and tasks._assessment_matches_record(record, previous.get("species_change")):
         record["species_change"] = deepcopy(previous["species_change"])
-    if (
-        same_calculation
-        and job_ids
-        and not record["failure_diagnosis"]
-        and record["lifecycle_stage"] in {"failed", "timeout", "cancelled"}
-        and record["lifecycle_stage"] == previous.get("lifecycle_stage")
-    ):
-        # A scheduler-only poll may confirm the same failure without reading its logs.
-        record["failure_diagnosis"] = tasks._safe_failure_diagnosis(
-            previous.get("failure_diagnosis"), job_ids=job_ids
-        )
+    if same_attempt and job_ids:
+        _carry_failed_allocation(record, previous, result)
     meaningful = _history_values(record, previous, arguments, result, action=action, thread_id=thread_id)
     # A first database event is self-contained, including an imported legacy task.
     old = previous if (previous_payload or {}).get("record") else {}

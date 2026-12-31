@@ -825,6 +825,14 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
     return review
 
 
+def _scheduler_failure_stage(record: JsonDict) -> str | None:
+    # Old records may carry the terminal stage only until the first collection.
+    if not record.get("job_ids") or record.get("scheduler_terminal_confirmed") is not True:
+        return None
+    stage = record.get("scheduler_failure_stage") or record.get("lifecycle_stage")
+    return str(stage) if stage in {"failed", "timeout", "cancelled"} else None
+
+
 def recorded_result_card(record: JsonDict) -> JsonDict:
     """Stored evidence only. A newer file on disk requires a fresh analysis."""
     from chem_compute_ops.task_record_storage import task_record_ref
@@ -847,6 +855,7 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
         "job_ids": card["job_ids"],
         "stage": card["stage"],
         "next_action": card["next_action"],
+        **{key: card[key] for key in ("failure_codes", "failure_domain", "scheduler_failure_stage") if key in card},
         "last_action": record.get("action"),
         "last_status": record.get("status"),
         "blockers": record.get("blockers") or [],
@@ -1019,7 +1028,9 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         else _task_next_call(record, next_action, stop_after=stop_after)
     )
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
-    recovery = {}
+    recovery: JsonDict = {}
+    if failed_stage := _scheduler_failure_stage(record):
+        recovery["scheduler_failure_stage"] = failed_stage
     if context.get("aimd_run_id") and next_action in {"prepare", "recover", "analyze"}:
         recovery["native_recovery"] = (record.get("last_observation") or {}).get("recovery")
     if (next_action == "monitor" and monitor.get("monitor_id") and record.get("project_root")
