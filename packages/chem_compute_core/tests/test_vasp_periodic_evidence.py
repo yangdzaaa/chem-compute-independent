@@ -1604,3 +1604,74 @@ def test_dimer_followup_binds_geometry_and_modes(tmp_path, public_vasp_route):
     assert review()["status"] == "ok"
     (vib / "POSCAR").write_text(pos.replace("0 0 0", "1 0 0"))
     assert "dimer_ts_geometry_mismatch" in review()["blockers"]
+
+
+def test_surface_phase_selected_ph_reopens_with_same_scale_basis_and_signed_counts(tmp_path, monkeypatch):
+    import csv
+    import hashlib
+    import io
+
+    from _mcp_router_helpers import load_chem_mcp_server
+    from _mcp_test_helpers import skill_example
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    server = load_chem_mcp_server()
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="surface_phase_che")
+    args = request["arguments"]
+    args["workdir"] = str(project)
+    spec = args["surface_phase_diagram"]
+    spec["baseline"]["potential_v"] = .05
+    spec.update(potential_scale="RHE", potential_series_ph=7)
+    phase = spec["phases"][1]
+    phase.update(reference_surface_free_energy_ev=-.2, electrons_consumed=2, protons_consumed=2,
+                 exposed_area_angstrom2=20, source_ref="trial,2H")
+    crossing = .05 + .1 + 7 * 8.617333262145e-5 * 300 * 2.302585092994046
+    spec["conditions"] = [dict(potential_v=u, ph=ph) for u, ph in (
+        (.9, 7), (0, 3), (-.1, 7), (crossing, 7), (.9, 7), (2, 7)
+    )]
+
+    def call(tool, **arguments):
+        req = dict(tool=tool, server=tool.split("_")[0])
+        [schema] = server.chem_compute_list_tools({**req, "detail": "input"})["tools"]
+        validate(arguments, schema["inputSchema"])
+        reply = server.chem_compute_call_tool({**req, "arguments": arguments, "execution_mode": "assist"})
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["result"]
+
+    report = call(request["tool"], **args)
+    assert report["phases"] == spec["phases"] and report["can_promote_to_success"] is False
+    assert report["conditions"][-1]["status"] == "outside_review_bounds"
+    export = report["potential_series"]
+    assert hashlib.sha256(export["csv"].encode()).hexdigest() == export["csv_sha256"]
+    table = list(csv.DictReader(io.StringIO(export["csv"])))
+    assert len(table) == 6
+    assert [row["among_lowest"] for row in table] == ["False", "True", "True", "True", "True", "False"]
+    assert [row["condition_1based"] for row in table[3:]] == ["3", "4", "1"]
+    for row in table[3:]:
+        assert row["source_ref"] == "trial,2H"
+        assert row["baseline_potential_scale"] == "SHE" and row["potential_scale"] == "RHE"
+        assert row["electrons_consumed"] == "2" and row["exposed_area_angstrom2"] == "20"
+        assert float(row["surface_free_energy_ev_per_angstrom2"]) == pytest.approx(
+            (float(row["potential_v"]) - crossing) / 10
+        )
+    dest = dict(project_root=str(project), path="phase.plot.json")
+    saved = call("visualization_scientific_plot", operation="save", document=export["document"], **dest)
+    assert saved["status"] == "saved", saved
+    assert saved["figure_identity"] == export["figure_identity"]
+    doc = call("visualization_scientific_plot", operation="load", **dest)["document"]
+    assert doc["x_axis"]["unit"] == "V vs RHE"
+    assert doc["datasets"][1]["source"]["analysis_input_identity"]["phase"] == phase
+    assert [p["y"] for p in doc["datasets"][1]["points"]] == [
+        float(row["surface_free_energy_ev_per_angstrom2"]) for row in table[3:]
+    ]
+    spec["potential_series_ph"] = 3
+    missing = call(request["tool"], **args)
+    assert missing["conditions"] == report["conditions"]
+    assert missing["potential_series"]["status"] == "unavailable"
+    spec["phases"][1]["reference_ref"] = "other-standard-state"
+    rejected = call(request["tool"], **args)
+    assert rejected["status"] == "needs_attention" and "potential_series" not in rejected

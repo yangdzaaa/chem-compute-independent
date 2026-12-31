@@ -219,6 +219,11 @@ def _surface_phase_schema() -> JsonDict:
         "phases": {"type": "array", "minItems": 2, "maxItems": 32,
                    "items": object_schema(phase, required=list(phase))},
         "conditions": {"type": "array", "maxItems": 128, "items": object_schema(point, required=list(point))},
+        "potential_series_ph": {
+            "type": "number",
+            "description": "按给定 pH 导出电位-表面自由能 CSV 和可编辑图。Select at least two distinct "
+                           "in-bounds potentials from conditions at this pH. No extra grid is generated.",
+        },
     }, required=["baseline", "potential_scale", "potential_bounds_v", "ph_bounds",
                  "tie_tolerance_ev_per_angstrom2", "phases"])
 

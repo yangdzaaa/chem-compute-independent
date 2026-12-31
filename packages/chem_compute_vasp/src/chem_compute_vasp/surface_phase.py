@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from itertools import combinations
+from typing import Any
 
 import numpy as np
 from chem_compute_core.electrochemistry import (
@@ -136,4 +137,91 @@ def review_surface_phase_diagram(spec: dict) -> dict:
         "potential_bounds_v": potential_bounds, "ph_bounds": ph_bounds, "boundaries": boundaries,
         "energetically_indistinguishable_pairs": coincident, "conditions": conditions,
         "source_refs": {phase["id"]: phase["source_ref"] for phase, _ in phases},
+        "phases": spec["phases"], "tie_tolerance_ev_per_angstrom2": tolerance,
+        "stoichiometry_scope": "declared_signed_counts_per_exposed_area_not_independently_balanced",
+        **({"potential_series": _potential_series(spec, conditions)} if "potential_series_ph" in spec else {}),
+    }
+
+
+def _potential_series(spec: dict[str, Any], conditions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Export one isothermal pH slice, not a trajectory connecting different reservoirs."""
+    import csv
+    import hashlib
+    import json
+    from io import StringIO
+
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotSource,
+        ScientificPlot,
+    )
+
+    ph = spec["potential_series_ph"]
+    # Retain the original condition index. All repeats remain in the main report.
+    selected: dict[float, tuple[int, dict[str, Any]]] = {}
+    for i, row in enumerate(conditions, 1):
+        if row["status"] == "review" and row["ph"] == ph:
+            selected.setdefault(row["potential_v"], (i, row))
+    if len(selected) < 2:
+        return {"status": "unavailable", "ph": ph, "reason": "need_two_distinct_in_bounds_potentials_at_selected_ph"}
+
+    declaration = hashlib.sha256(json.dumps(spec, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    baseline = spec["baseline"]
+    scale = spec["potential_scale"]
+    unit = f"V vs {scale}"
+    temperature = baseline["temperature_k"]
+    tolerance = spec["tie_tolerance_ev_per_angstrom2"]
+    table = StringIO()
+    writer = csv.writer(table, lineterminator="\n")
+    writer.writerow([
+        "phase_id", "source_ref", "condition_1based", "potential_v", "potential_scale", "ph", "temperature_k",
+        "surface_free_energy_ev_per_angstrom2", "among_lowest", "tie_tolerance_ev_per_angstrom2",
+        "reference_surface_free_energy_ev", "exposed_area_angstrom2", "electrons_consumed", "protons_consumed",
+        "baseline_potential_v", "baseline_potential_scale", "baseline_ph", "reference_ref", "surface_ref",
+        "method_ref", "solvent_ref", "declaration_sha256",
+    ])
+
+    def text(value: str) -> str:
+        return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+
+    datasets = []
+    for j, phase in enumerate(spec["phases"], 1):
+        label = phase["id"]
+        points = []
+        for potential, (index, row) in sorted(selected.items()):
+            value = row["surface_free_energies_ev_per_angstrom2"][label]
+            points.append(PlotPoint(x=potential, y=value, point_id=f"condition-{index}"))
+            writer.writerow([
+                text(label), text(phase["source_ref"]), index, potential, scale, ph, temperature, value,
+                label in row["lowest_phase_ids"], tolerance, phase["reference_surface_free_energy_ev"],
+                phase["exposed_area_angstrom2"], phase["electrons_consumed"], phase["protons_consumed"],
+                baseline["potential_v"], baseline["potential_scale"], baseline["ph"],
+                *(text(baseline[k]) for k in ("reference_ref", "surface_ref", "method_ref", "solvent_ref")),
+                declaration,
+            ])
+        datasets.append(PlotDataset(
+            dataset_id=f"che-{declaration[:20]}-{j}", label=f"{label} (pH {ph}, {temperature} K)",
+            x_unit=unit, y_unit="eV/Å²", points=points,
+            source=PlotSource(
+                engine="vasp", data_status="declared_surface_states_fixed_charge_che",
+                source_ref={"phase": phase["source_ref"], "declaration_sha256": declaration},
+                analysis_input_identity={"phase": phase, "baseline": baseline, "slice": {
+                    "ph": ph, "potential_scale": scale, "tie_tolerance_ev_per_angstrom2": tolerance,
+                }},
+                data_note="Declared free energies and signed counts. No independent balance or constant-potential verification.",
+            ),
+        ))
+    doc = ScientificPlot(
+        figure_id=f"surface-che-{declaration[:20]}",
+        title=f"Fixed-charge CHE, pH {ph}, {temperature} K",
+        x_axis=PlotAxis(label="Potential", unit=unit),
+        y_axis=PlotAxis(label="Surface free energy", unit="eV/Å²"), datasets=datasets,
+    )
+    data = table.getvalue()
+    return {
+        "status": "review", "ph": ph, "potential_scale": scale, "declaration_sha256": declaration,
+        "csv": data, "csv_sha256": hashlib.sha256(data.encode()).hexdigest(),
+        "document": doc.model_dump(mode="json", exclude_none=True), "figure_identity": doc.identity(),
     }
