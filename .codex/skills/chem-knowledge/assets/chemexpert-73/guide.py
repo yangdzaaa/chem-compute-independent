@@ -414,16 +414,18 @@ def navigate(args, parser):
                 row["next_call"] = dict(tool="chem_compute_list_tools", arguments=route)
                 if row.get("template_kind") == "recorded":
                     prefix = ["arguments"] if "arguments" in row["template"] else []
-                    path = [*prefix, "task", "snapshot_page", "inspect", "kinetic_sweep"]
+                    path = [*prefix, "task", "snapshot_page", "inspect"]
                     selection = row["template"]
                     for part in path:
                         selection = selection.get(part) if isinstance(selection, dict) else None
-                    if isinstance(selection, dict):
-                        row["schema_path"] = path
-                        row["schema_call"] = dict(
-                            tool="chem_compute_campaign_plan_followups",
-                            arguments={"task": {"task_family": "bridge_batch", "schema": "kinetic_sweep"}},
-                        )
+                    for field in ("kinetic_sweep", "kinetic_channel"):
+                        if isinstance(selection, dict) and isinstance(selection.get(field), dict):
+                            row["schema_path"] = [*path, field]
+                            row["schema_call"] = dict(
+                                tool="chem_compute_campaign_plan_followups",
+                                arguments={"task": {"task_family": "bridge_batch", "schema": field}},
+                            )
+                            break
             else:
                 row["text"] = card["text"]
         items.append(row)

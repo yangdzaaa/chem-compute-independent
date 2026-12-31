@@ -24,6 +24,14 @@ class SurfaceHop(Input):
 
 
 class ChannelSelection(Input):
+    """bridge_batch snapshot_page.inspect.kinetic_channel on a saved NEB review.
+
+    Omit the mapping to see missing fields. Supplying reference_from_task_id
+    previews the adsorption table; complete the mapping for a linked fragment.
+    Initial/final always name the source endpoints, even for reverse direction.
+    All channels share the reference state and jointly cover the signed table.
+    """
+
     additional_channels: list[SurfaceHop] = Field(default_factory=list, max_length=255)
     state_offset: int = Field(default=0, ge=0)
     reference_from_task_id: Name | None = None

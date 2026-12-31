@@ -181,25 +181,37 @@ def test_sdk_saved_sweep_schema_follows_guide_without_network_or_snapshot(tmp_pa
                 cmd = [sys.executable, "-I", "-B", str(entry), *args, "--json"]
                 return json.loads(subprocess.check_output(cmd, cwd=tmp_path))
 
-            schema = None
-            for question in ("哪种产物占优", "已保存的动力学控制度表图", "将扫描覆盖度导出 CSV"):
+            schemas = {}
+            for question in (
+                "哪种产物占优", "已保存的动力学控制度表图", "将扫描覆盖度导出 CSV",
+                "用已存自由能和正逆势垒准备动力学模型",
+            ):
                 (hit,) = lookup("--examples", question, "--limit", "1")
                 assert "schema_call" not in hit and "template" not in hit
                 detail = lookup("--example", hit["id"])
                 call = detail["schema_call"]
-                if schema is None:
+                field = detail["schema_path"][-1]
+                assert call["arguments"]["task"]["schema"] == field
+                if field not in schemas:
                     response = await client.call_tool(call["tool"], call["arguments"])
                     assert not response.isError
                     result = response.structuredContent
                     assert result["status"] == "ok" and result["can_promote_to_success"] is False
                     assert "snapshot_token" not in result
-                    schema = result["schema"]
-                    assert {"compare", "include_plot", "transition_state"} <= schema["properties"].keys()
+                    schemas[field] = result["schema"]
+                schema = schemas[field]
                 selection = detail["template"]
                 for part in detail["schema_path"]:
                     selection = selection[part]
                 jsonschema.validate(selection, schema)
+                if field == "kinetic_channel":
+                    assert {"additional_channels", "reference_from_task_id"} <= schema["properties"].keys()
+                    invalid = dict(selection, direction="guess")
+                else:
+                    assert {"compare", "include_plot", "transition_state"} <= schema["properties"].keys()
+                    invalid = dict(selection, potential_scale="unspecified")
                 with pytest.raises(jsonschema.ValidationError):
-                    jsonschema.validate(dict(selection, potential_scale="unspecified"), schema)
+                    jsonschema.validate(invalid, schema)
+            assert set(schemas) == {"kinetic_sweep", "kinetic_channel"}
 
     anyio.run(check)
