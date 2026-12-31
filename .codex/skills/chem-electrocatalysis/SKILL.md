@@ -253,6 +253,31 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 `coefficient` 与 `signed_ev`。若同时用下述局域频率，两部分各自提供证据；
 否则保留手填振动项的证据。
 
+### 扫描理想气体分压与吸附覆盖度
+
+在上面的中性吸附档案中，先确认每个构型都相对于同一裸表面和同一份气相
+G°。仅在没有隐含 H⁺ 或电子交换时使用；各构型的 `counts` 必须均为零。
+不要把电化学 H⁺ + e⁻ 改成零来模拟真实氢气。例中只考虑指定构型与气相
+H₂ 的热力学差，不是平衡吸附等温线。
+
+**Fragment:** 合并到原有热修正和覆盖度参数；以下合成标准态为 2 bar，须改成真实证据对应的数值。
+
+```json mcp=chem_compute_project_free_energy case=coverage-gas-pressure
+{"vasp_sources":{"references":{"H2":{"thermal_correction":{
+  "kind":"standard_gibbs_minus_electronic","formula":"H2","temperature_k":300,
+  "value":-0.02,"unit":"eV","reference_state":"CHE","standard_state":"gas 2 bar",
+  "standard_pressure_bar":2,"evidence_ref":"synthetic gas table"}}}},
+ "che_profile":{"coverage_series":{"plot":"incremental_g_ev",
+  "ideal_gas_sweep":{"reference_id":"H2","partial_pressures_bar":[0.2,2,20]}}}}
+```
+
+在 `coverage_energy_table.rows[].gas_conditions` 核对每个**分压**对应的修正。
+原表 `conditions` 不变；覆盖度图只画明确选择的分压。保持温度及其余参考
+不变，每晶胞只加一次 ν kBT ln(p/p°)：消耗半份 H₂ 时 ν=−0.5，生成一份
+时 ν=+1，p=p° 时无修正。图稿与 CSV 的 `cell_shift_ev` 是整胞位移，
+`metric_shift_ev` 才是所选纵轴位移。不得重复加入已含分压的 μ，非理想
+气体与溶液不适用；未给出标准压力时不从标签推断。
+
 ### 用冻结基底的局域频率取代手录振动项
 
 在上例中，若 one-freq 以同一 Pt₂H 结构固定前两个 Pt，仅 H 的三个方向可动，可从 H* 行删除 `delta_frequency_ev` 和 `imaginary_modes`，加入以下字段。H₂* 行同理，改用 two-freq、索引 [3,4]。保留 `vasp_static`、`delta_reference_ev` 及其独立证据。

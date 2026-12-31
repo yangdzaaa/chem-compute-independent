@@ -42,17 +42,36 @@ def coverage_plot(table: Row, lookup: dict[str, Row], config: "CHEProfile", meth
     )
     digest = sha256(json.dumps(replay, sort_keys=True, allow_nan=False).encode()).hexdigest()
     datasets = []
-    for index, condition in enumerate(config.conditions):
+    gas = selection.get("ideal_gas_sweep")
+    count = len(gas["partial_pressures_bar"]) if gas else len(config.conditions)
+    for index in range(count):
+        if gas:
+            pressure = gas["partial_pressures_bar"][index]
+            label = f"{gas['reference_id']}: {pressure:g} bar"
+        else:
+            condition = config.conditions[index]
+            label = f"{condition.potential_v:g} V vs {condition.scale}, pH {condition.ph:g}"
         points = []
         sources = {}
         for row in table["rows"]:
             name = row["state_id"]
-            level = next(v for v in row["conditions"] if v["condition"] == condition.model_dump())
+            if gas:
+                level = row["gas_conditions"][index]
+                source = {k: v for k, v in level.items() if k not in labels}
+                # Whole-cell stoichiometry need not equal the selected average or increment.
+                source["metric_shift_ev"] = (
+                    level[metric] - row["conditions"][0][metric] if level[metric] is not None else None
+                )
+            else:
+                level = next(v for v in row["conditions"] if v["condition"] == condition.model_dump())
+                source = dict(
+                    potential_v=condition.potential_v, scale=condition.scale, ph=condition.ph,
+                    reference_v=config.reference.potential_v, reference_scale=config.reference.scale,
+                    reference_ph=config.reference.ph,
+                )
             points.append(PlotPoint(point_id=name, x=row["occupied_fraction"], y=level[metric]))
             sources[name] = dict(
-                temperature_k=temperature, potential_v=condition.potential_v, scale=condition.scale, ph=condition.ph,
-                reference_v=config.reference.potential_v, reference_scale=config.reference.scale,
-                reference_ph=config.reference.ph, support_sha256=table["support"]["artifact_sha256"],
+                temperature_k=temperature, **source, support_sha256=table["support"]["artifact_sha256"],
                 metric=metric, adsorbate_count=row["adsorbate_count"], unit_formula=selection["unit_formula"],
                 sites_per_cell=selection["sites_per_cell"], sites_per_adsorbate=selection["sites_per_adsorbate"],
                 site_basis_ref=selection["site_basis_ref"], artifact_sha256=row["artifact_sha256"],
@@ -61,7 +80,7 @@ def coverage_plot(table: Row, lookup: dict[str, Row], config: "CHEProfile", meth
             )
         datasets.append(PlotDataset(
             dataset_id=f"coverage-{index + 1}", points=points, y_unit="eV",
-            label=f"{condition.potential_v:g} V vs {condition.scale}, pH {condition.ph:g}",
+            label=label,
             style=PlotSeriesStyle(marker=("circle", "square", "triangle", "diamond", "cross", "circle")[index]),
             source=PlotSource(
                 input_identity={"coverage": replay} if not index else {},
@@ -74,7 +93,8 @@ def coverage_plot(table: Row, lookup: dict[str, Row], config: "CHEProfile", meth
         return {"status": "unavailable", "reason": "no_resolved_coverage_points"}
     document = ScientificPlot(
         figure_id="che-coverage-" + metric, kind="scatter", datasets=datasets,
-        title=f"CHE adsorption at {temperature:g} K", x_axis=PlotAxis(label="Occupied site fraction"),
+        title=f"{'Ideal gas' if gas else 'CHE'} adsorption at {temperature:g} K",
+        x_axis=PlotAxis(label="Occupied site fraction"),
         y_axis=PlotAxis(label=labels[metric], unit="eV"),
     )
     return dict(status="ok", document=document.model_dump(mode="json"), figure_identity=document.identity())

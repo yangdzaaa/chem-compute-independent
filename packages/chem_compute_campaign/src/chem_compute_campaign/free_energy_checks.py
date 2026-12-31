@@ -96,7 +96,11 @@ def reference_ledger(
         term = point.get("thermal_correction")
         issue = f"reference_correction_missing_or_incompatible:{name}"
         if (
-            not isinstance(term, dict) or set(term) != fields
+            not isinstance(term, dict) or set(term) - {"standard_pressure_bar"} != fields
+            or ("standard_pressure_bar" in term and (
+                type(term["standard_pressure_bar"]) not in (int, float)
+                or not math.isfinite(term["standard_pressure_bar"]) or term["standard_pressure_bar"] <= 0
+            ))
             or term["kind"] != "standard_gibbs_minus_electronic"
             or term["unit"] not in ("eV", "kJ/mol")
             or type(term["value"]) not in (int, float) or not math.isfinite(term["value"])

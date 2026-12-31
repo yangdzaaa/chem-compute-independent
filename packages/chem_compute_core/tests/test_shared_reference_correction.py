@@ -88,26 +88,7 @@ def test_shared_reference_on_retained_static_to_che_path(project, monkeypatch):
         assert result["rows"][0]["delta_g_ev"] == pytest.approx(-0.2 + fvib + 0.01)
 
 
-        # O* = slab+O - slab - H2O + H2: a produced reference has the opposite sign.
-        create(root, "water", {"O": 1, "H": 2}, -14)
-        # Synthetic H-O-H line with O at the centre. Keep POSCAR, fractional
-        # coordinates and the sampled output frame in the same order.
-        for file in ("POSCAR", "OUTCAR"):
-            path = root / "water" / file
-            text = path.read_text().replace("\n0 0 0\n1 0 0\n", "\n1 0 0\n0 0 0\n")
-            text = text.replace("0.0 0 0\n0.1 0 0\n", "0.1 0 0\n0.0 0 0\n")
-            text = text.replace("0 0 0 0 0 0\n1 0 0 0 0 0\n", "1 0 0 0 0 0\n0 0 0 0 0 0\n")
-            path.write_text(text)
-        create(root, "oxygen", {"Pt": 2, "O": 1}, -104.2)
-        spec = data["states"][1]["vasp_static"]["scientific_spec"]
-        bonds = dict(bonds=spec["bonds"][:2])
-        oh = dict(bonds=[dict(bonds["bonds"][0], j_1based=j) for j in (2, 3)])
-        refs["water"] = dict(source_dir="water", scientific_spec=oh, thermal_correction=dict(
-            ref["thermal_correction"], formula="H2O", evidence_ref="synthetic steam", value=-0.1))
-        oxygen = dict(data["states"][1], state_id="O*", net_formula="O", delta_frequency_ev=0.1,
-                      vasp_static=dict(source_dir="oxygen", scientific_spec=bonds))
-        data["states"] = [oxygen]
-        data["reference_stoichiometry"] = {"O*": {"water": -1, "gas": 1}}
+        oxygen_model(root, data, "gas")
         data.pop("che_profile")
         response = call_mcp_tool(process, FREE, data, 14)
         assert response["status"] == "ok", response
@@ -121,3 +102,104 @@ def test_shared_reference_on_retained_static_to_che_path(project, monkeypatch):
         blocked = call_mcp_tool(process, FREE, data, 15)
         assert "reference_correction_missing_or_incompatible:water" in str(blocked)
         assert "rows" not in blocked
+
+
+def oxygen_model(root, data, name):
+    refs = data["vasp_sources"]["references"]
+    ref = refs[name]
+    # O* = slab+O - slab - H2O + H2: a produced reference has the opposite sign.
+    create(root, "water", {"O": 1, "H": 2}, -14)
+    # Synthetic H-O-H line with O at the centre. Keep POSCAR, fractional
+    # coordinates and the sampled output frame in the same order.
+    for file in ("POSCAR", "OUTCAR"):
+        path = root / "water" / file
+        text = path.read_text().replace("\n0 0 0\n1 0 0\n", "\n1 0 0\n0 0 0\n")
+        text = text.replace("0.0 0 0\n0.1 0 0\n", "0.1 0 0\n0.0 0 0\n")
+        text = text.replace("0 0 0 0 0 0\n1 0 0 0 0 0\n", "1 0 0 0 0 0\n0 0 0 0 0 0\n")
+        path.write_text(text)
+    create(root, "oxygen", {"Pt": 2, "O": 1}, -104.2)
+    spec = data["states"][1]["vasp_static"]["scientific_spec"]
+    bonds = dict(bonds=spec["bonds"][:2])
+    oh = dict(bonds=[dict(bonds["bonds"][0], j_1based=j) for j in (2, 3)])
+    refs["water"] = dict(source_dir="water", scientific_spec=oh, thermal_correction=dict(
+        ref["thermal_correction"], formula="H2O", evidence_ref="synthetic steam", value=-0.1))
+    oxygen = dict(data["states"][1], state_id="O*", net_formula="O", delta_frequency_ev=0.1,
+                  vasp_static=dict(source_dir="oxygen", scientific_spec=bonds))
+    data["states"] = [oxygen]
+    data["reference_stoichiometry"] = {"O*": {"water": -1, name: 1}}
+
+
+def test_ideal_gas_pressure_scan_from_standard_reference_and_archived_cells(tmp_path, monkeypatch):
+    import csv
+    import io
+
+    from _mcp_router_helpers import load_mcp_module
+    from chem_compute_campaign.free_energy_coverage_plot import coverage_csv
+    from chem_compute_core.scientific_plot import ScientificPlot
+    from scipy.constants import Boltzmann
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "data"))
+    run = load_mcp_module("project_vasp")._ProjectVaspActions(None).free_energy
+    data = example(root)
+    ref = data["vasp_sources"]["references"]["H2"]
+    correction = ref["thermal_correction"] = dict(
+        kind="standard_gibbs_minus_electronic", formula="H2", temperature_k=300, unit="eV", value=-.02,
+        reference_state="CHE", standard_state="synthetic gas", evidence_ref="fixture",
+    )
+    profile = data["che_profile"]
+    profile.pop("pathways")
+    profile.pop("plot_path_id")
+    profile["conditions"] = [profile["reference"]]
+    for row in data["states"]:
+        del row["delta_reference_ev"]
+        profile["counts"][row["state_id"]] = dict(electrons=0, protons=0)
+    options = profile["coverage_series"] = dict(
+        unit_formula="H", sites_per_cell=4, sites_per_adsorbate=1, site_basis_ref="fixture",
+        adsorbate_counts={"H*": 1, "H2*": 2}, plot="incremental_g_ev",
+    )
+
+    def table():
+        return run(deepcopy(data))["che_profile"]["coverage_energy_table"]
+
+    baseline = table()
+    assert "gas_conditions" not in baseline["rows"][0]
+    original = ScientificPlot.model_validate(baseline["plot"]["document"])
+    assert "partial_pressure_bar" not in coverage_csv(original)
+    options["ideal_gas_sweep"] = dict(reference_id="H2", partial_pressures_bar=[.2, 2., 20.])
+    with pytest.raises(ValueError, match="requires_standard_pressure"):
+        table()
+    correction["standard_pressure_bar"] = 2.
+    output = table()
+    kt = Boltzmann * 300 / elementary_charge
+    shifts = [-kt*math.log(10), 0., kt*math.log(10)]
+    one, two = output["rows"]
+    assert one["conditions"] == baseline["rows"][0]["conditions"]
+    for delta, first, second in zip(shifts, one["gas_conditions"], two["gas_conditions"], strict=True):
+        assert first["cell_g_ev"] == pytest.approx(-.09 - .5*delta)
+        assert second["cell_g_ev"] == pytest.approx(-.38 - delta)
+        assert second["average_g_ev"] == pytest.approx(-.19 - .5*delta)
+        assert second["incremental_g_ev"] == pytest.approx(-.29 - .5*delta)
+    doc = ScientificPlot.model_validate(output["plot"]["document"])
+    rows = list(csv.DictReader(io.StringIO(coverage_csv(doc))))
+    assert [float(r["source.partial_pressure_bar"]) for r in rows] == [.2, .2, 2., 2., 20., 20.]
+    assert float(rows[-1]["source.standard_pressure_bar"]) == 2.
+    assert float(rows[-1]["source.cell_shift_ev"]) == pytest.approx(-shifts[-1])
+    assert float(rows[-1]["source.metric_shift_ev"]) == pytest.approx(-.5*shifts[-1])
+    assert float(rows[-1]["y"]) == pytest.approx(-.29 - .5*shifts[-1])
+    options["ideal_gas_sweep"]["partial_pressures_bar"].append(0.)
+    with pytest.raises(ValueError, match="partial_pressures_bar"):
+        table()
+    options["ideal_gas_sweep"]["partial_pressures_bar"].pop()
+    profile["counts"]["H*"] = dict(electrons=1, protons=1)
+    profile["counts"]["H2*"] = dict(electrons=2, protons=2)
+    with pytest.raises(ValueError, match="neutral"):
+        table()
+
+    oxygen_model(root, data, "H2")
+    profile["counts"] = {"O*": dict(electrons=0, protons=0)}
+    options.update(unit_formula="O", adsorbate_counts={"O*": 1})
+    produced, = table()["rows"]
+    assert [r["cell_g_ev"] for r in produced["gas_conditions"]] == pytest.approx([-.02+d for d in shifts])

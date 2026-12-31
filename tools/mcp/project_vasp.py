@@ -2135,7 +2135,7 @@ def _project_vasp_action_tools(actions):
                         "method_version": {"type": "string", "minLength": 1},
                         "energy_reference": {"type": "string", "minLength": 1},
                         "supports": {"type": "object", "description": "Map system_ref to a VASP static source."},
-                        "references": {"type": "object", "description": "Map each stoichiometry reference to a VASP static source on one energy convention. Optional thermal_correction beside task_id or source_dir: {kind:standard_gibbs_minus_electronic, value, unit:eV or kJ/mol, formula, temperature_k, reference_state, standard_state, evidence_ref}. Use G° minus E per whole reference, not total G or a presigned contribution; the same signed stoichiometry is applied once."},
+                        "references": {"type": "object", "description": "Map each stoichiometry reference to a VASP static source on one energy convention. Optional thermal_correction beside task_id or source_dir: {kind:standard_gibbs_minus_electronic, value, unit:eV or kJ/mol, formula, temperature_k, reference_state, standard_state, evidence_ref}. For ideal_gas_sweep include the verified positive standard_pressure_bar in thermal_correction. Use G° minus E per whole reference, not total G or a presigned contribution; the same signed stoichiometry is applied once."},
                     }, required=["method_version", "energy_reference", "supports", "references"]),
                     "reference_stoichiometry": {"type": "object"},
                     "method_profile": {"type": "string"},
