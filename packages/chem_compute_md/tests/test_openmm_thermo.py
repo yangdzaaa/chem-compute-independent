@@ -1,6 +1,7 @@
 """OpenMM thermostat and pressure checks across two restarted seeds using only TSVs."""
 
 import asyncio
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -94,6 +95,42 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 assert run["mean"] == pytest.approx(data[20:, 4].mean())
                 assert run["sampling_diagnostics"]["reason"] == "too_few_samples"
 
+            report = receipt | dict(
+                production_start_ps=0.02, execute=True, thermo_report=dict(destination="review")
+            )
+            await request(report | dict(execute=False), error="execute=true")
+            assert not (root / "review").exists()
+            published = await request(report)
+            destination = root / "review"
+            manifest = published["report"]
+            for name, digest in manifest["file_sha256"].items():
+                assert hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
+            assert (destination / "thermo.png").read_bytes().startswith(b"\x89PNG")
+            plot = json.loads((destination / "thermo.plot.json").read_text())
+            assert plot["x_axis"]["unit"] == "ps" and plot["y_axis"]["unit"] == "K"
+            assert plot["guides"][0]["value"] == 300.0
+            for raw, dataset, run in zip(
+                rows, plot["datasets"], published["replicas"], strict=True
+            ):
+                name = f"seed-{run['seed']}.csv"
+                assert dataset["source"]["source_sha256"] == manifest["file_sha256"][name]
+                with (destination / name).open() as stream:
+                    records = list(csv.DictReader(stream))
+                assert (
+                    len(records) == 40 and sum(row["selected"] == "True" for row in records) == 35
+                )
+                assert [float(row["recorded_time_ps"]) for row in records] == pytest.approx(
+                    raw[:, 1]
+                )
+                assert [float(row["pressure_bar"]) for row in records] == pytest.approx(raw[:, 4])
+                assert [p["x"] for p in dataset["points"]] == pytest.approx(raw[5:, 1])
+                selected = raw[5:, 3] * 2 / (9 * 0.00831446261815324)
+                assert [p["y"] for p in dataset["points"]] == pytest.approx(selected)
+                assert run["mean"] == pytest.approx(selected.mean())
+            await request(report, error="already_exists")
+            await request(
+                report | dict(thermo_report=dict(destination="seed-11/extra")), error="non-seed"
+            )
             source = receipt["openmm_production"]
             altered = source | dict(temperature=source["temperature"] | dict(degrees_of_freedom=12))
             await request(receipt | dict(openmm_production=altered), error="manifest")
@@ -114,3 +151,13 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
             last.write_text(original)
 
     asyncio.run(invoke())
+
+
+def test_long_thermo_extrema_preserve_original_step_order():
+    from chem_compute_md.openmm_thermo_report import _display
+
+    values = np.zeros(12345)
+    values[[4097, 4098, 9905]] = [5000, -8000, 32000]
+    indices = _display(values)
+    assert indices == sorted(set(indices)) and len(indices) <= 1024
+    assert {0, 4097, 4098, 9905, len(values) - 1}.issubset(indices)

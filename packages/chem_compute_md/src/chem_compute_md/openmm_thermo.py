@@ -115,6 +115,8 @@ def summarize(
     receipt: JsonDict,
     column: str,
     start_ps: float = 0,
+    *,
+    destination: Path | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -130,6 +132,7 @@ def summarize(
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
     manifests, series = [], []
+    traces: list[JsonDict] = []
     used: set[str] = set()
     for seed in seeds:
         manifest, protocol, rows, hashes = _read_series(file, seed)
@@ -145,9 +148,20 @@ def summarize(
         first = int(np.searchsorted(time, math.nextafter(start_ps, -math.inf)))
         if first == len(rows):
             raise ValueError("start time excludes all production samples")
-        columns = {key: data[first:, i] for i, key in enumerate(FIELDS[1:]) if i}
+        columns = {key: data[:, i] for i, key in enumerate(FIELDS[1:]) if i}
         if conversion:
             columns["temperature_k"] = columns["kinetic_kj_mol"] * conversion
+        if destination is not None:
+            traces.append(
+                dict(
+                    step=steps,
+                    time_ps=time,
+                    recorded_time_ps=data[:, 0],
+                    **columns,
+                    selected=np.arange(len(rows)) >= first,
+                )
+            )
+        columns = {key: values[first:] for key, values in columns.items()}
         values = columns[column]
         half = len(values) // 2
         trace = np.column_stack((time[first:], values))
@@ -182,7 +196,7 @@ def summarize(
     if _digest([temperature, manifests]) != receipt["manifest_sha256"]:
         raise ValueError("OpenMM production manifest or temperature conversion changed")
     means = np.array([run["mean"] for run in series])
-    return dict(
+    result = dict(
         status="ok",
         column=column,
         unit=UNITS[column],
@@ -199,3 +213,9 @@ def summarize(
         "No equilibration or convergence test.",
         scientific_qualification_passed=False,
     )
+
+    if destination is not None:
+        from .openmm_thermo_report import publish
+
+        result["report"] = publish(destination, result, traces)
+    return result

@@ -1,0 +1,128 @@
+"""Portable, per-seed production tables and one selected thermodynamic trace."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from collections.abc import Iterator
+from pathlib import Path
+
+import numpy as np
+from chem_compute_core.runtime_support import JsonDict
+from chem_compute_core.scientific_plot import ScientificPlot
+from chem_compute_core.scientific_plot_render import render_plot
+from numpy.typing import NDArray
+
+from .aimd_sampling_export import _write_new_bundle
+from .bias_report import _style
+
+LABELS = dict(
+    temperature_k="Kinetic temperature",
+    pressure_bar="Pressure",
+    volume_nm3="Volume",
+    kinetic_kj_mol="Kinetic energy",
+    potential_kj_mol="Potential energy",
+)
+
+
+def _display(values: NDArray[np.float64]) -> list[int]:
+    """Show real extrema in time order, including narrow transients and endpoints."""
+    if len(values) <= 1024:
+        return list(range(len(values)))
+    indices = {0, len(values) - 1}
+    start = 1
+    for block in np.array_split(values[1:-1], 511):
+        indices.update([start + int(block.argmin()), start + int(block.argmax())])
+        start += len(block)
+    return sorted(indices)
+
+
+def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, bytes]]:
+    yield "analysis.json", json.dumps(result, allow_nan=False, sort_keys=True).encode()
+    column, unit = result["column"], result["unit"]
+    datasets = []
+    sampled = False
+    for row, series in zip(result["replicas"], traces, strict=True):
+        seed = row["seed"]
+        filename = f"seed-{seed}.csv"
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream)
+        writer.writerow(series)
+        writer.writerows(zip(*series.values(), strict=True))
+        data = stream.getvalue().encode()
+        yield filename, data
+        first = row["discarded_rows"]
+        values = series[column][first:]
+        indices = [first + i for i in _display(values)]
+        reduced = len(indices) < len(values)
+        sampled |= reduced
+        datasets.append(
+            dict(
+                dataset_id=f"seed-{seed}",
+                label=f"Seed {seed}",
+                x_unit="ps",
+                y_unit=unit,
+                points=[
+                    dict(
+                        point_id=f"step-{series['step'][i]}",
+                        x=float(series["time_ps"][i]),
+                        y=float(series[column][i]),
+                    )
+                    for i in indices
+                ],
+                source=dict(
+                    engine="md_analysis_energy_table",
+                    source_sha256=hashlib.sha256(data).hexdigest(),
+                    source_ref=dict(file=filename, column=column),
+                    data_status="sampled" if reduced else "complete",
+                    data_note="Display retains endpoints and time-ordered extrema of 511 interior groups. CSV retains every production row; statistics use all selected records."
+                    if reduced
+                    else "All selected production records.",
+                ),
+                style=dict(
+                    marker="circle" if len(values) < 80 else "none", marker_size_pt=3, width_pt=1.1
+                ),
+            )
+        )
+    guides = []
+    if column in {"temperature_k", "pressure_bar"}:
+        guides.append(
+            dict(
+                guide_id="target",
+                axis="y",
+                value=result["replicas"][0][f"target_{column}"],
+                label="Setpoint",
+            )
+        )
+    plot = ScientificPlot.model_validate(
+        dict(
+            figure_id="thermo",
+            title="OpenMM production" + (" (sampled extrema)" if sampled else ""),
+            x_axis=dict(label="Simulation time", unit="ps"),
+            y_axis=dict(label=LABELS[column], unit=unit),
+            datasets=datasets,
+            guides=guides,
+            style=_style()
+            | dict(show_legend=True, legend_font=dict(family="DejaVu Sans", size_pt=12)),
+        )
+    )
+    yield "thermo.plot.json", plot.model_dump_json().encode()
+    yield "thermo.png", render_plot(plot, dpi=160)
+
+
+def publish(destination: Path, result: JsonDict, traces: list[JsonDict]) -> JsonDict:
+    manifest: JsonDict = dict(
+        schema_version="chem.compute.md.openmm-thermo.v1",
+        file_sha256={},
+        source_manifest_sha256=result["manifest_sha256"],
+        column=result["column"],
+        qualification="not_evaluated",
+    )
+    path = Path(_write_new_bundle(destination, _artifacts(result, traces), manifest))
+    return dict(
+        **manifest,
+        manifest_path=str(path),
+        manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )

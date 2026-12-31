@@ -879,6 +879,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 默认按引擎报告的自由度将动能换算为 `temperature_k`（无正自由度时默认势能）。也可改 `column` 为 `pressure_bar`、`potential_kj_mol`、`kinetic_kj_mol` 或 `volume_nm3`。需要截去已判定的初始过渡时段时，传 `production_start_ps`，按包含预热的绝对时钟选取不早于该值的生产记录；不自动选平衡段。检查每副本实际步数和时间范围、各列 `means` 与所选列后半减前半的差值（奇数行跳过中点）。各种子等权，`replica_sem` 是副本间差异。单次运行的 `sampling_diagnostics` 沿用能量采样诊断，少于 32 行不估计时间相关 SEM；两者都不是收敛证明。
 
+需要可复核的温压曲线时，额外加 `"execute":true,"thermo_report":{"destination":"review"}`。只写运行目录下新的非种子子目录，默认不写。每种子 CSV 保留所有生产记录；`recorded_time_ps` 是原表时间，`time_ps` 由已核验的步数时钟换算，`selected` 标示统计所用时窗。`thermo.plot.json` 与 `thermo.png` 显示所选列；温度、压力的水平线是协议设定值，不是实测均值。每种子超 1024 点时图中只显示首尾和按时间分组的原始极值，完整 CSV 与统计不抽点。用 `manifest.json` 核对文件哈希。
+
 #### OpenMM 多副本直接计算溶剂质心 MSD
 
 对已完成的无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。

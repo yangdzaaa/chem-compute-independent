@@ -491,6 +491,12 @@ def tools() -> list[ToolSpec]:
                     "path": {"type": "string"},
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
+                    "execute":{"type":"boolean","default":False},
+                    "thermo_report":object_schema({
+                        "destination":{"type":"string","minLength":1},
+                    }, required=["destination"]) | {
+                        "description":"OpenMM only. With execute=true, write full production CSV per seed and one selected trace to a new report directory directly under path. Never edits existing outputs."
+                    },
                     "openmm_production": object_schema({
                         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
                         "temperature":object_schema({
@@ -1244,14 +1250,24 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    report = arguments.get("thermo_report")
+    if bool(report) != arguments.get("execute", False) or (report and "openmm_production" not in arguments):
+        raise ValueError("thermo_report requires openmm_production and execute=true")
     if "openmm_production" in arguments:
         from chem_compute_md.openmm_thermo import summarize
 
         if set(arguments) & {"lammps_final_step", "continuous_restart", "lammps_units", "delimiter"}:
             raise ValueError("OpenMM thermo_inputs cannot be mixed with other table options")
         paths = _project_paths(arguments["path"])
+        try:
+            destination = paths.destination(report["destination"]) if report else None
+        except FileExistsError as exc:
+            raise ValueError("thermo destination_already_exists") from exc
+        if destination and (destination.parent != paths.root or destination.name.startswith("seed-")):
+            raise ValueError("thermo_report requires a new non-seed directory under the run root")
         result = summarize(
-            paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0)
+            paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0),
+            destination=destination,
         )
         return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
     if "production_start_ps" in arguments:
