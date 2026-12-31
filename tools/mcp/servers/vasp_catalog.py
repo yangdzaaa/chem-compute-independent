@@ -861,7 +861,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "description": (
                             "Replay matching vib/POSCAR and vib/OUTCAR for the selected point. Each states role needs "
-                            "structure_sha256 and expected_mode_count. Supply temperature_k and reference_ref. Optional "
+                            "structure_sha256 and expected_mode_count (positive integer, or active_dof for a "
+                            "complete finite-difference subspace with executed IBRION=5/6). "
+                            "Supply temperature_k and reference_ref. Optional "
                             "require_active_mode_count and minimum_frequency_cm1 check the vibrational subspace. "
                             "Surfaces use reference_adjustment_ev_per_bulk_cell. Optional temperatures_k evaluates a fixed geometry grid. "
                             "An excess-species surface also needs reservoir_chemical_potentials_ev, one species-to-eV map per temperature. "

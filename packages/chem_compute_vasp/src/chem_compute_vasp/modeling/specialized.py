@@ -1105,7 +1105,11 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         active = sum(sum(row) for row in mask)
         incar_path = path.with_name("INCAR")
         settings = calculation_analysis.incar_values(incar_path.read_text()) if incar_path.is_file() else {}
-        if spec.get("require_active_mode_count") and binding["expected_mode_count"] != active:
+        use_active = binding["expected_mode_count"] == "active_dof"
+        expected = active if use_active else binding["expected_mode_count"]
+        if not isinstance(expected, int) or isinstance(expected, bool) or expected < 1:
+            raise ValueError("frequency_expected_positive_mode_count_required:" + role)
+        if spec.get("require_active_mode_count") and expected != active:
             raise ValueError("frequency_expected_modes_do_not_match_active_dof:" + role)
         geometry_sha256 = hashlib.sha256(frequency_bytes).hexdigest()
         stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -1122,6 +1126,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             raise ValueError("frequency_executed_atom_count_mismatch:" + role)
         if executed is not None and requested is not None and str(executed) != requested:
             raise ValueError("frequency_executed_ibrion_mismatch:" + role)
+        if use_active and executed not in (5, 6):
+            raise ValueError("frequency_active_dof_requires_executed_finite_differences:" + role)
         ibrion = str(executed) if executed is not None else requested
         if ibrion in {"5", "6"}:
             review = displacement_review(
@@ -1133,7 +1139,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             check_hessian_subspace(mask, frequency.cell, ibrion)
         replay[role] = {"reused": reused, "outcar_bytes_read": 0 if reused else stat.st_size}
         states[role] = evaluate_outcar_spectrum(
-            spectrum, temperature=temperature, expected_mode_count=binding["expected_mode_count"],
+            spectrum, temperature=temperature, expected_mode_count=expected,
             temperatures=spec.get("temperatures_k"), minimum_frequency_cm1=spec.get("minimum_frequency_cm1"),
         )
         states[role]["parent_point"] = {
@@ -1144,6 +1150,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         states[role]["executed_nions"] = spectrum.get("executed_nions")
         states[role]["frequency_poscar_sha256"] = geometry_sha256
         states[role]["active_dof"] = active
+        states[role]["expected_mode_count"] = expected
+        states[role]["mode_count_source"] = "active_dof" if use_active else "declared"
         corrections[role] = states[role]["frequency_correction_ev"]
     if "reservoirs" in report and (
         spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]

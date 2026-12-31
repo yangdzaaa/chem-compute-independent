@@ -301,7 +301,13 @@ def _check_selected_thermal_source(root, args, call):
     assert scan["parent_point"]["key"] == "point-000"
     assert scan["parent_point"]["structure_sha256"] == binding["structure_sha256"]
     assert scan["active_dof"] == 6 and scan["includes_zero_point_energy"]
-    assert call("acceptance")["free_energy"]["frequency_replay"]["scan"]["reused"]
+    binding["expected_mode_count"] = "active_dof"
+    automatic = call("acceptance")["free_energy"]
+    assert automatic["frequency_replay"]["scan"]["reused"]
+    assert automatic["states"]["scan"]["expected_mode_count"] == 6
+    assert automatic["states"]["scan"]["mode_count_source"] == "active_dof"
+    assert automatic["states"]["reference"]["mode_count_source"] == "declared"
+    assert automatic["selected_ev_per_molecule"] == good["free_energy"]["selected_ev_per_molecule"]
     (vib / "INCAR").write_text("IBRION=6\n")
     assert "free_energy:frequency_executed_ibrion_mismatch:scan" in call("acceptance")["blockers"]
     (vib / "INCAR").unlink()
@@ -310,5 +316,6 @@ def _check_selected_thermal_source(root, args, call):
     log.write_text(valid.replace("H: 1s", "He: 1s"))
     assert "free_energy:frequency_parent_executed_species_mismatch" in call("acceptance")["blockers"]
     log.write_text(old)
+    assert "free_energy:frequency_active_dof_requires_executed_finite_differences:scan" in call("acceptance")["blockers"]
     binding["expected_mode_count"] = 1
     del args["reuse_observations"]
