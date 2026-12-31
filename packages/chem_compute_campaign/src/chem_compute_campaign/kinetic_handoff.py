@@ -124,12 +124,16 @@ class Cantera(Observation):
     initial: dict[Name, float]
 
 
-class Network(Input):
+class ClosedTiming(Input):
+    time_s: float = Field(gt=0)
+    sample_times_s: list[Annotated[float, Field(ge=0)]] = Field(default_factory=list, max_length=1000)
+
+
+class Network(ClosedTiming):
     observations: list[CatMap | Cantera] = Field(default_factory=list)
     free_energy: Energy
     steps: list[Step] = Field(min_length=1)
     initial: dict[Name, Annotated[float, Field(ge=0, le=1)]] = Field(max_length=128)
-    time_s: float = Field(gt=0)
 
 
 def kinetics_backend_probe():
@@ -391,7 +395,7 @@ def kinetic_transient(data):
                 "reverse_barrier_ev": ts - b,
             }
         )
-    result, generator = solve_closed(network.initial, network.time_s, energy.temperature_k, rates)
+    result, generator = solve_closed(network.initial, network, energy.temperature_k, rates)
     return dict(
         result, reference=reference, method_profile=energy.method_profile,
         evidence={k: v.evidence for k, v in states.items()},
@@ -400,9 +404,12 @@ def kinetic_transient(data):
 
 
 def solve_closed(
-    initial: dict[str, float], time_s: float, temperature_k: float, rates: list[dict[str, Any]],
+    initial: dict[str, float], timing: ClosedTiming, temperature_k: float, rates: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], np.ndarray[Any, Any]]:
     """Same reversible generator for checked absolute TS energies and linked directional barriers."""
+    time_s, times = timing.time_s, timing.sample_times_s
+    if times and (times != sorted(set(times)) or times[-1] > time_s):
+        raise ValueError("ordered_sample_times_within_horizon_required")
     index = {name: i for i, name in enumerate(initial)}
     generator = np.zeros((len(index), len(index)))
     for rate in rates:
@@ -413,20 +420,36 @@ def solve_closed(
         generator[j, i] += forward
         generator[j, j] -= reverse
         generator[i, j] += reverse
-    theta, propagation = propagate_closed_network(generator, time_s, np.array(list(initial.values())))
-    if not np.isfinite(theta).all() or theta.min() < -1e-12 or abs(theta.sum() - 1) > 1e-8:
-        raise ValueError("numerical_site_balance_failure")
-    coverage = dict(zip(index, theta.tolist(), strict=True))
+    x0 = np.array(list(initial.values()))
+
+    def point(time: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        if time == 0:
+            theta, solver = x0, {}
+        else:
+            theta, solver = propagate_closed_network(generator, time, x0)
+        if not np.isfinite(theta).all() or theta.min() < -1e-12 or abs(theta.sum() - 1) > 1e-8:
+            raise ValueError("numerical_site_balance_failure")
+        coverage = dict(zip(index, theta.tolist(), strict=True))
+        flux = {
+            r["ts"]: r["forward_s_inv"] * coverage[r["reactant"]] - r["reverse_s_inv"] * coverage[r["product"]]
+            for r in rates
+        }
+        return dict(time_s=time, coverage=coverage, net_flux_per_site_s=flux,
+                    residual_s_inv=float(max(abs(generator @ theta)))), solver
+
+    endpoint, propagation = point(time_s)
     for rate in rates:
-        rate["net_flux_per_site_s"] = (
-            rate["forward_s_inv"] * coverage[rate["reactant"]]
-            - rate["reverse_s_inv"] * coverage[rate["product"]]
-        )
-    return dict(
+        rate["net_flux_per_site_s"] = endpoint["net_flux_per_site_s"][rate["ts"]]
+    result: dict[str, Any] = dict(
         type="closed_single_site_transient", propagation=propagation, model="Eyring transmission=1",
-        temperature_k=temperature_k, rates=rates, initial=initial, time_s=time_s, coverage=coverage,
-        residual_s_inv=float(max(abs(generator @ theta))),
-    ), generator
+        temperature_k=temperature_k, rates=rates, initial=initial, time_s=time_s,
+        coverage=endpoint["coverage"], residual_s_inv=endpoint["residual_s_inv"],
+    )
+    if times:
+        # Each requested time starts at the original population. Adding
+        # intermediate observations cannot alter later points or the endpoint.
+        result["history"] = [endpoint if t == time_s else point(t)[0] for t in times]
+    return result, generator
 
 
 def propagate_closed_network(

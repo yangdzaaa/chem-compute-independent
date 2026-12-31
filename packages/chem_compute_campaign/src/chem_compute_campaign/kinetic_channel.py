@@ -9,7 +9,7 @@ from chem_compute_core.energy_evidence import energy_source_layers
 from pydantic import Field
 
 from .free_energy_checks import signed_energy_kind
-from .kinetic_handoff import Input, Name
+from .kinetic_handoff import ClosedTiming, Input, Name
 from .kinetic_pathways import SurfacePath, path_report
 from .open_kinetics import Positive
 from .periodic_handoff import _bind_signed_state, _checked_neb_barriers, bind_neb, review_periodic
@@ -29,6 +29,7 @@ class PredictionPair(Input):
     """Two recorded open or two closed models from a common signed table. Select endpoint amounts and/or TS rates."""
 
     compare_task_id: Name
+    time_s: float | None = Field(default=None, ge=0, description="Recorded closed sample time in both models.")
     surface: list[Name] = Field(default_factory=list)
     channels: list[Name] = Field(default_factory=list)
 
@@ -80,7 +81,7 @@ def recorded_channel(
         if selection.model_dump(exclude_defaults=True, exclude={"prediction"}):
             raise ValueError("choose_prediction_or_neb_mapping")
         pair = selection.prediction
-        return recorded_pair(anchor, pair.compare_task_id, records, pair.surface, pair.channels)
+        return recorded_pair(anchor, pair.compare_task_id, records, pair.surface, pair.channels, pair.time_s)
     record = records[anchor]
     data = _receipt(record)
     if selection.pathways and data.get("rows"):
@@ -279,12 +280,11 @@ def recorded_channel(
     )
 
 
-class ClosedHops(Input):
+class ClosedHops(ClosedTiming):
     model: Literal["closed"]
     periodic_state: dict[str, Any]
     steps: list[dict[str, Any]] = Field(min_length=1)
     initial: dict[Name, float] = Field(min_length=2, max_length=128)
-    time_s: Positive
 
 
 def closed_hops(data: dict[str, Any]) -> dict[str, Any]:
@@ -337,7 +337,7 @@ def closed_hops(data: dict[str, Any]) -> dict[str, Any]:
             versions.update(layer["method_version"] for layer in energy_source_layers(point) if "method_version" in layer)
     if len(versions) != 1:
         raise ValueError("kinetic_channel_method_version_mismatch")
-    result, _ = solve_closed(initial, cfg.time_s, table["temperature_k"], rates)
+    result, _ = solve_closed(initial, cfg, table["temperature_k"], rates)
     return dict(
         result, method_profile=table["method_profile"], periodic_state=mapped,
         reference=dict(site=next(iter(origin["sites"])), common_support_frame=common,

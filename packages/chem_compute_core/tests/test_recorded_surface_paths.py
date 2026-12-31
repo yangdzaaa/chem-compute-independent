@@ -7,7 +7,7 @@ from itertools import count
 
 import numpy as np
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from scipy.constants import Boltzmann, Planck, electron_volt
 from scipy.linalg import expm
 from test_che_candidate_replay import two_position_network, two_positions
@@ -59,6 +59,21 @@ def test_compare_and_export_named_neb_routes(tmp_path):
         scope = guide("--example", hit["id"])["template"]["task"]
         page = scope.pop("snapshot_page")
         scope.pop("since_token")
+        # Exercise the original absolute TS receipt as well as linked NEBs.
+        legacy = skill_example("chem-reaction-kinetics", TOOL, case="fast-isomerization")
+        data = legacy["task"]["handoff"]
+        data["free_energy"] = call("chem_compute_project_free_energy", skill_example(
+            "chem-reaction-kinetics", "chem_compute_project_free_energy", case="fast-isomerization-free-energies",
+        ))
+        data["sample_times_s"] = [0, 1e-25, 1e-10]
+        receipt = call(TOOL, legacy)
+        assert receipt["status"] == "ok", receipt.get("caveats")
+        old, = receipt["required_followups"]
+        kf, kr = Boltzmann * 300 / Planck * np.exp(-np.array([.20, .18]) * electron_volt / (Boltzmann * 300))
+        assert old["time_s"] == 1 and len(old["history"]) == 3
+        for row in old["history"]:
+            expected = -np.expm1(-row["time_s"] * (kf+kr)) * kf / (kf+kr)
+            assert row["coverage"]["B"] == pytest.approx(expected, rel=1e-12, abs=0)
         table = call("chem_compute_project_free_energy", minima())
         assert table["status"] == "ok"
         inputs = dict(minima=table, first=source("A", "e"), second=source("B", "d"), direct=source("C", "a", .6, .08))
@@ -308,7 +323,9 @@ def compare_closed(call, scope, routes):
             initial["H_bridge*"] = 0
         alternative = route["kinetic_fragment"]["closed_alternative"]
         assert alternative["reservoir_exchange"] is False
-        handoff.update(model=alternative["model"], initial=initial, time_s=.002)
+        handoff.update(model=alternative["model"], initial=initial, time_s=.002,
+                       sample_times_s=[0, .0001, .001, .002] if route["path_id"] == "direct"
+                       else [0, .0001, .0015, .002])
         jobs.append(dict(patch, task_id="closed-" + route["path_id"], gate_status="PASS"))
     result = call(TOOL, dict(task=dict(scope, changes=jobs, detail_ids=[job["task_id"] for job in jobs])))
     assert result["status"] == "ok", {k: x.get("caveats") for k, x in result["details"].items()}
@@ -321,6 +338,12 @@ def compare_closed(call, scope, routes):
     k1, k2 = rate(.63), rate(.55)
     expected = k1 / (k1 + k2) * (1 - np.exp(-.002 * (k1 + k2)))
     assert direct["coverage"] == pytest.approx({"H*": 1-expected, "H_hollow*": expected})
+    assert [row["time_s"] for row in direct["history"]] == [0, .0001, .001, .002]
+    for row in direct["history"]:
+        fraction = -np.expm1(-row["time_s"] * (k1+k2)) * k1 / (k1+k2)
+        assert row["coverage"]["H_hollow*"] == pytest.approx(fraction, abs=1e-13)
+        assert row["residual_s_inv"] == pytest.approx(abs((1-fraction)*k1 - fraction*k2), abs=1e-12)
+    assert direct["history"][-1]["coverage"] == direct["coverage"]
     assert direct["rates"][0]["net_flux_per_site_s"] == pytest.approx(k1*(1-expected)-k2*expected)
     assert direct["rates"][0]["neb_evidence"]["qualification_id"] == "C"
     assert "reservoir_activities" not in direct
@@ -349,8 +372,21 @@ def compare_closed(call, scope, routes):
     assert contrast["channels"]["next"]["baseline"]["reactant"] == "H_hollow*"
     assert contrast["channels"]["skip"]["candidate"]["net_flux_per_site_s"] == pytest.approx(k1*(1-expected)-k2*expected)
 
+    pair["time_s"] = .0001
+    early = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], snapshot_page=dict(inspect=inspect))))
+    report = early["kinetic_channel"]
+    assert early["solver_invocations"] == 0 and report["conditions"]["time_s"] == .0001
+    left = expm(.0001 * generator)[:, 0][-1]
+    right = direct["history"][1]["coverage"]["H_hollow*"]
+    assert report["surface"]["H_hollow*"]["candidate_minus_baseline"] == pytest.approx(right - left)
+    assert report["channels"]["skip"]["candidate"]["net_flux_per_site_s"] == pytest.approx(k1*(1-right)-k2*right)
+    pair["time_s"] = .001
+    absent = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], snapshot_page=dict(inspect=inspect))))
+    assert "time_not_recorded:closed-via" in str(absent.get("caveats"))
+
     errors = {
         "initial": "invalid_initial_site_balance",
+        "unordered": "ordered_sample_times_within_horizon_required",
         "missing": "closed_hops_require_signed_parent_and_every_neb_link",
         "duplicate": "neb_context_or_direction_mismatch",
         "multisite": "closed_hops_require_one_occupied_site",
@@ -367,6 +403,8 @@ def compare_closed(call, scope, routes):
         job = deepcopy(jobs[1])
         if name == "initial":
             job["handoff"]["initial"]["H*"] = .9
+        elif name == "unordered":
+            job["handoff"]["sample_times_s"] = [.001, .0001]
         elif name == "missing":
             job.pop("neb_from_task_ids")
         elif name == "duplicate":

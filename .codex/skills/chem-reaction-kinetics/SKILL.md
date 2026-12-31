@@ -2001,6 +2001,13 @@ evidence. A missing barrier leaves a static profile only. The result is
 population redistribution at the signed reference with Eyring transmission
 one, not a lattice diffusion coefficient, steady-state turnover or yield.
 
+To see intermediate populations rather than repeating a full solve, supply
+`handoff.sample_times_s`, e.g. `[0,0.0001,0.001,0.002]` for the example
+above. This also works with the original closed isomerization receipt.
+Supply strictly increasing seconds within `[0,time_s]`. Only those times
+appear in `history`, with coverage, residual and net flux by reversible TS.
+The final result remains at `time_s` even if it is not requested in history.
+
 ### Reopen two model endpoints · 对比已保存的动力学单点速率与覆盖度
 
 **Recorded:** 替换快照、两条已求解任务、态名和通道名。读取同一签名表关联的两条开放或两条封闭网络，不重复求解。
@@ -2013,7 +2020,10 @@ one, not a lattice diffusion coefficient, steady-state turnover or yield.
  }}}}}}
 ```
 
-Use the **post-solve** token. Review `kinetic_channel.conditions`, the candidate
+Use the **post-solve** token. For two linked closed routes, set
+`prediction.time_s` to a common recorded time (e.g. `0.0001`) for a
+sample-to-sample comparison. No interpolation or nearest-neighbor matching.
+Omit it to inspect the two endpoints. Review `kinetic_channel.conditions`, the candidate
 overrides and `mismatches`. Only matched amounts receive a candidate-minus-baseline
 difference. An absent species or step is null, not zero. For two closed single-site tasks,
 `surface_basis` denotes fractions of the conserved population; no gas activity

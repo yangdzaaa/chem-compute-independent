@@ -246,8 +246,27 @@ def _signed_prediction(record: Row) -> tuple[Row, Row]:
     return output, conditions
 
 
+def _closed_sample(output: Row, task_id: str, time_s: float) -> Row:
+    if time_s == output["time_s"]:
+        return output
+    row = next((p for p in output.get("history", []) if p["time_s"] == time_s), None)
+    if row is None:
+        raise ValueError(f"time_not_recorded:{task_id}")
+    # A fixed barrier's Eyring constants are unchanged. Its flux is not:
+    # never reuse a terminal flux or residual at an earlier sampled time.
+    rates = []
+    for step in output["rates"]:
+        updated = {k: v for k, v in step.items() if not k.endswith("flux_per_site_s")}
+        fluxes = row.get("net_flux_per_site_s", {})
+        if step["ts"] in fluxes:
+            updated["net_flux_per_site_s"] = fluxes[step["ts"]]
+        rates.append(updated)
+    return dict(time_s=time_s, rates=rates, coverage=row["coverage"], residual_s_inv=row.get("residual_s_inv"))
+
+
 def recorded_pair(
     anchor: str, other: str, records: dict[str, Row], surface: list[str], channels: list[str],
+    time_s: float | None = None,
 ) -> Row:
     """Matched endpoint amounts only. Never subtract fluxes of differently bound steps."""
     if anchor == other or not (surface or channels):
@@ -257,6 +276,12 @@ def recorded_pair(
     if first["type"] != second["type"]:
         raise ValueError("cannot_compare_closed_populations_to_open_amounts")
     closed = first["type"] == "closed_single_site_transient"
+    if time_s is not None:
+        if not closed:
+            raise ValueError("sample_comparison_requires_closed_models")
+        first = _closed_sample(first, anchor, time_s)
+        second = _closed_sample(second, other, time_s)
+        base["time_s"] = candidate["time_s"] = time_s
     mismatches = [k for k in base if not same_input(base[k], candidate[k])]
     shared = first.get("species", {}).keys() & second.get("species", {}).keys()
     if any(not same_input(first["species"][name], second["species"][name]) for name in shared):
@@ -298,5 +323,7 @@ def recorded_pair(
             "fraction_of_closed_single_site_population" if closed else "endpoint_amount_per_reference_site"
         ),
         channels={name: dict(baseline=left.get(name), candidate=right.get(name)) for name in channels},
-        scope="recorded_model_endpoints_not_steady_state_rankings", missing_value="not_recorded_in_model",
+        scope=("recorded_model_samples_not_steady_state_rankings" if time_s is not None
+               else "recorded_model_endpoints_not_steady_state_rankings"),
+        missing_value="not_recorded_in_model",
     )
