@@ -11,6 +11,16 @@ from chem_compute_core.scientific_plot import PlotStick, ScientificPlot
 from .project_plots import plot_from_spectra
 
 
+def _nmr_conditions(row: dict[str, Any]) -> dict[str, Any]:
+    """Keep user declarations separate from the printed calculation route."""
+    spec = row["request"]
+    return {
+        **{k: row[k] for k in ("case", "route", "task_id", "task_analysis_id", "calculation_id") if k in row},
+        "declared_model": {k: spec[k] for k in ("method", "basis", "environment", "solvation_model") if k in spec},
+        "reference_origin": "calculated" if "nmr_reference" in row else "manual",
+    }
+
+
 def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[str, Any]:
     """Use the reported grid as-is. Only sticks need population factors."""
     if group["status"] != "available":
@@ -29,6 +39,7 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
             **member, "path": row["path"], "sample_index": row.get("sample_index"),
             "analysis_id": row["analysis_id"], **({} if exchange else {"first_stick_index": len(sticks)}),
             "sticks": row["sticks"],
+            **(_nmr_conditions(row) if row["kind"] == "nmr" else {}),
         })
         omitted.extend({**item, "case": member["case"]} for item in row["omitted"])
         if exchange:
@@ -139,6 +150,11 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
                 evidence["reference_ppm"] = row["nmr_reference"]["shielding_ppm"]
             if not weighted:
                 evidence["raw_sticks"] = row["sticks"]
+                if row.get("kind") == "nmr":
+                    evidence.update(_nmr_conditions(row))
+                    if len(rows) > 1:
+                        sigma = evidence["reference_ppm"]
+                        dataset.label += f" · {evidence['reference_origin']} ref shielding {sigma} ppm"
         if settings["kind"] in {"ir", "raman", "uv_vis"}:
             missing = {"unreported_raman_activity", "missing_or_invalid_energy_or_oscillator_strength"}
             if any(o["reason"] in missing or o.get("missing_positive_mode") for o in row["omitted"]):

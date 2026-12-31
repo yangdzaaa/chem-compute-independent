@@ -4848,6 +4848,9 @@ def test_fast_nmr_reuses_thermal_sites_not_printed_rows(analysis, engine):
     plot = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
     (dataset,) = plot["datasets"]
     assert "fast exchange" in dataset["label"]
+    for member in dataset["source"]["spectrum_parameters"]["members"]:
+        assert member["route"] == report["rows"][member["case"]]["route"]
+        assert member["declared_model"]["method"] == "HF"
     assert [s["x"] for s in dataset["sticks"]] == pytest.approx([2.5, 8.0])
     assert [s["point_id"] for s in dataset["sticks"]] == ["1", "2"]
     assert all(s["y"] == 1 for s in dataset["sticks"])
@@ -7117,3 +7120,60 @@ def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analys
         assert blocked["experimental_trace"]["reason"] == "absorbance_csv_axis_or_ordinate_mismatch"
         assert blocked["weighted"] == report["weighted"] and blocked["plot"]["status"] == "blocked"
     assert not (root / "ir-mismatch.plot.json").exists()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_nmr_manual_calibrations_retain_sample_conditions(analysis, engine):
+    root, call = analysis
+    stem = "calibration-review-" + engine
+    path = root / (stem + ".out")
+    gaussian = engine == "gaussian"
+    water = " SCRF=(PCM,Solvent=Water)" if gaussian else " CPCM(Water)"
+    path.write_text(_nmr_log(engine).replace(" NMR", " NMR" + water))
+    spec = dict(
+        path=path.name,
+        engine=engine,
+        segment_index=0,
+        kind="nmr",
+        method="HF",
+        basis="def2-SVP",
+        element="H",
+        isotope="1H",
+        reference_name="synthetic",
+        fwhm=0.1,
+        options=dict(samples=101),
+        environment="Water",
+        solvation_model="PCM" if gaussian else "CPCM",
+        reference_method="HF",
+        reference_basis="def2-SVP",
+        reference_ppm=31.2,
+    )
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=[spec, dict(spec, reference_ppm=29.5)]),
+        plot_path=stem + ".plot.json",
+        output_path=stem + ".json",
+    )
+    path.rename(path.with_suffix(".moved"))
+    figure = call(
+        tool="visualization_scientific_plot", operation="load", path=saved["plot"]["path"]
+    )["document"]
+    for i, dataset in enumerate(figure["datasets"]):
+        reference = (31.2, 29.5)[i]
+        assert f"manual ref shielding {reference} ppm" in dataset["label"]
+        evidence = dataset["source"]["spectrum_parameters"]
+        assert evidence["case"] == i and evidence["declared_model"]["environment"] == "Water"
+        assert water.strip() in evidence["route"]
+        assert dataset["sticks"][0]["point_id"] == "1"
+        assert dataset["sticks"][0]["x"] == pytest.approx(reference - 25.2)
+    call(operation="export_data", format="xlsx", path=saved["path"], output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    header, first, second = book["NMR shielding"].values
+    for i, row in enumerate([first, second]):
+        assert row[header.index("case")] == i and row[header.index("role")] == "sample"
+        assert (
+            row[header.index("declared_isotope")] == "1H" and row[header.index("atom_index")] == 1
+        )
+        assert row[header.index("shielding_ppm")] == 25.2
+        assert row[header.index("environment")] == "Water"
+    book.close()

@@ -102,7 +102,12 @@ def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
 
 
 def _nmr_sources(row: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
-    for site in row.get("sample_shieldings", []):
+    # A manually calibrated spectrum has no separate standard file, but its
+    # printed sample shieldings are still available, including in old archives.
+    sites = row.get("sample_shieldings")
+    if sites is None and row.get("kind") == "nmr":
+        sites = [line for line in row.get("sticks", []) if "shielding_ppm" in line]
+    for site in sites or []:
         request = row["request"]
         model = {k: request[k] for k in ("method", "basis", "environment", "solvation_model") if k in request}
         yield "sample", {**model, **row, **site, "declared_isotope": request.get("isotope")}
@@ -520,7 +525,7 @@ def molecular_sheets(book, document):
                   "file_line": row["sample_start_line"] + part["sample_line"] - 1}
                  for row in rows for line in row.get("sticks", []) for part in line.get("orbital_components", [])),
             )
-        if any("sample_shieldings" in row for row in rows):
+        if any("sample_shieldings" in row or (row.get("kind") == "nmr" and row.get("sticks")) for row in rows):
             table(
                 "NMR shielding",
                 ["case", "role", "element", "atom_index", "shielding_ppm",
