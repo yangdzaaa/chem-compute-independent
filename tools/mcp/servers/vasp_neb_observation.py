@@ -1370,8 +1370,10 @@ def prepare_neb_ts_frequency(
     result: JsonDict,
     settings: JsonDict,
 ) -> JsonDict:
+    from chem_compute_vasp.force_metrics import displacement_review
     from pymatgen.io.vasp.inputs import Incar
 
+    from servers.structure_poscar import strip_poscar_velocity_block
     from servers.vasp_charge_post import publish_new_vasp_bundle
     from servers.vasp_input_compiler import apply_selective_dynamics_policy_to_poscar
 
@@ -1397,6 +1399,7 @@ def prepare_neb_ts_frequency(
     if parse_neb_structure_fingerprint(poscar.decode(), source_file="CONTCAR") != image.structure:
         raise ValueError("ts_contcar_differs_from_qualified_image")
     source_sha256 = hashlib.sha256(poscar).hexdigest()
+    poscar = strip_poscar_velocity_block(poscar)
     incar_path = (root / "INCAR").resolve()
     if not incar_path.is_relative_to(root):
         raise ValueError("neb_incar_required_under_workdir")
@@ -1412,6 +1415,10 @@ def prepare_neb_ts_frequency(
     incar.update(IBRION=5, ISIF=2, NFREE=2, NSW=1, POTIM=potim, ISTART=0, ICHARG=2)
     if policy := settings.get("selective_dynamics_policy"):
         poscar, _ = apply_selective_dynamics_policy_to_poscar(poscar, policy)
+    review = displacement_review(poscar.decode(), "5")
+    if review["blockers"]:
+        raise ValueError(review["blockers"][0])
+    modes = review["requested_components"]
     files = {"POSCAR": poscar, "INCAR": str(incar).encode()}
     for name in ("KPOINTS", "POTCAR"):
         path = (root / name).resolve()
@@ -1430,18 +1437,32 @@ def prepare_neb_ts_frequency(
     if destination == root or not destination.is_relative_to(root):
         raise ValueError("ts_frequency_destination_required_under_neb_workdir")
     publish_new_vasp_bundle(destination, {".": files})
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+    spec: JsonDict = {"expected_frequency_modes": modes}
+    if hashes["POSCAR"] == source_sha256:
+        spec["vasp_parent_geometry"] = {"sha256": source_sha256, "bytes": len(poscar)}
     return {
         "status": "inputs_prepared",
-        "task_family": "phonon",
+        "task_family": "ts_frequency",
+        "method_profile": "vasp.neb_transition_finite_difference.v1",
+        "displacement_review": review,
+        "saddle_verified": False,
         "workdir": str(destination),
         "transition_image_id": image_id,
         "source_contcar": str(source),
         "source_contcar_sha256": source_sha256,
-        "input_sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()},
+        "input_sha256": hashes,
         "project_prepare_arguments": {
-            "engine": "vasp",
-            "task_family": "phonon",
-            "workdir": str(destination),
+            "engine": "vasp", "backend": "local", "execute": False,
+            "task_family": "ts_frequency", "source_directory": str(destination),
+            "scientific_spec": spec,
+        },
+        "frequency_readback": {
+            "server": "vasp", "tool": "vasp_parse_phonon",
+            "arguments": {
+                "workdir": str(destination), "frequency_outcar": "OUTCAR",
+                "transition_state": True, "expected_mode_count": modes,
+            },
         },
         "submission_performed": False,
     }

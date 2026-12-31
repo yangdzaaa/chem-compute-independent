@@ -536,9 +536,24 @@ class VaspProjectEngine(NativeProjectEngine):
                            if family == "defect" else {})
         method_errors = _native_method_blockers(family, incar, structure, arguments)
         expected_modes = None
+        displacement = None
+        warnings: list[str] = []
         if family in _FREQUENCY_FAMILIES:
             if structure.selective_dynamics is None:
                 expected_modes = 3 * len(structure.structure)
+            elif incar.get("IBRION") in {5, 6}:
+                from chem_compute_vasp.force_metrics import displacement_review
+
+                displacement = displacement_review(contents["POSCAR"].decode(), str(incar["IBRION"]))
+                for reason in displacement["blockers"]:
+                    # A standalone Cartesian Hessian need not match a relaxation
+                    # subspace. Do not infer a parent from flags alone.
+                    if not parent_geometry and reason == "cartesian_hessian_differs_from_relaxation_subspace":
+                        warnings.append(reason)
+                    else:
+                        method_errors.append(reason)
+                if displacement["requested_components"] and incar["IBRION"] == 5:
+                    expected_modes = displacement["requested_components"]
             declared_modes = scientific_spec.get("expected_frequency_modes")
             if declared_modes is not None:
                 if (type(declared_modes) is not int or not 1 <= declared_modes <= 3 * len(structure.structure)
@@ -557,13 +572,16 @@ class VaspProjectEngine(NativeProjectEngine):
                 {"failure_class": "not_enough_output"}, "preflight")
         else:
             task_family_check = {"blockers": [], "warnings": [], "details": {}}
+        if displacement:
+            task_family_check["details"]["displacement_review"] = displacement
+            task_family_check["warnings"].extend(warnings)
         task_family_check["blockers"].extend(method_errors)
         blockers.extend(task_family_check.get("blockers") or [])
         resources = resource_blockers(arguments)
         if not valid_stack_limit(arguments.get("stack_limit")):
             resources.append("stack_limit_invalid")
         script = self.script(arguments) if not resources else None
-        return {"blockers": blockers, "warnings": [], "can_submit": not blockers and not resources,
+        return {"blockers": blockers, "warnings": warnings, "can_submit": not blockers and not resources,
                 "configuration_blockers": resources, "engine_adapter_version": self.adapter_version,
                 "input_file": "POSCAR", "atom_count": len(structure.structure),
                 "task_family_check": task_family_check,

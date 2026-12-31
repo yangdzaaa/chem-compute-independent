@@ -73,6 +73,16 @@ The dependency check returns `REVIEW` when no parent was declared for this input
 - For adsorbate-only vibrations, use the `phonon` recommendation with `bare_slab_workdir` and pass the reviewed `selective_dynamics_policy` to the input compiler. Use `vasp.vasp_parse_phonon` with `frequency_outcars` to summarize explicit files, or with `temperature_k` and `expected_mode_count` for the fixed-geometry harmonic correction.
 - Use `vasp.vasp_neb_qualify_barrier` with `prepare_ts_frequency` to stage local inputs from the reviewed transition image. Supply the collected NEB directory, a new output directory and the displacement. Use the returned project preparation arguments to hand off the child task. The optional `harmonic_correction` input uses explicit initial, transition and final frequency files.
 
+用已复核的完整资格请求替换下例的 `request`。选择唯一内峰及本次运算的 CONTCAR、INCAR、KPOINTS 和本地授权的 POTCAR，独立核对后两者与归档输入摘要。新建目录不能覆盖旧结果。模板 `vasp.neb_transition_finite_difference.v1` 保留父电子方法，改用 IBRION=5、ISIF=2、NFREE=2、NSW=1、ISTART=0、ICHARG=2；先复核 EDIFF 和指定步长。
+
+```json mcp=vasp_neb_qualify_barrier case=transition_hessian
+{"server":"vasp","tool":"vasp_neb_qualify_barrier","arguments":{"request":{},"prepare_ts_frequency":{"neb_workdir":"/path/to/project/03_计算/band","output_directory":"transition-fd","potim_angstrom":0.015}}}
+```
+
+`ts_frequency_input.project_prepare_arguments` 加上 `project_root`、独立的 `task_id` 后传给 `chem_compute_project_prepare` 做本地预览。确认 `ts_frequency`、活动笛卡尔分量数和结构摘要；截去速度或另定选择性约束时分别核对原始和新结构摘要。全固定或沿用的松弛允许方向与[有限差分](https://vasp.at/wiki/Phonons_from_finite_differences)不等价时，先复核约束，不强行指定模数。
+
+回收后把 `frequency_readback.arguments.workdir` 指到对应的频率运算目录，核对输入摘要并将 `frequency_readback` 传给 `chem_compute_call_tool`。无需温度即可查看 `state_mode_review` 对指定 OUTCAR 的模数与虚频检查。即使另有声子谱也只读此项核查候选。缺模、虚频数错误或未正常终止须复核。`counts_match` 不验证虚频方向或下坡连通性。热校正另给 `temperature_k`。
+
 ## Charge and electronic structure
 
 - In `vasp.vasp_charge_post_check`, use `prepare_fragments` with a parent CHGCAR for two fragments, or with `system_structure` and an explicit `fft_grid` for all three structures. With `reference_inputs` and an output directory, the tool can generate static inputs from the neutral reference. Review vacuum and NBANDS suggestions separately from the written INCAR. Use the project tools for each calculation. After collecting all three densities, use `charge_difference`, optionally with `verify_reference_inputs` and `volume_output`.

@@ -684,6 +684,32 @@ def _configuration_statistics(spec: JsonDict) -> JsonDict:
     }
 
 
+def _state_mode_review(observation: JsonDict, arguments: JsonDict) -> JsonDict:
+    """Check the requested OUTCAR mode signature, never a saddle or connectivity."""
+    expected = arguments["expected_mode_count"]
+    imaginary = int(arguments["transition_state"])
+    issues = list(observation["mode_blockers"])
+    if not observation["execution_verified"]:
+        issues.append("frequency_outcar_incomplete_changed_or_unconverged")
+    if observation["observed_mode_count"] != expected:
+        issues.append("frequency_mode_count_mismatch")
+    if observation["imaginary_mode_count"] != imaginary:
+        issues.append("unexpected_imaginary_mode_count")
+    if observation["zero_mode_count"]:
+        issues.append("zero_frequency_requires_explicit_method")
+    return {
+        "status": "blocked" if issues else "counts_match",
+        "source": observation["source"],
+        "expected_mode_count": expected,
+        "expected_imaginary_mode_count": imaginary,
+        "observed_mode_count": observation["observed_mode_count"],
+        "imaginary_modes_cm1": observation["imaginary_modes_cm1"],
+        "blockers": list(dict.fromkeys(issues)),
+        "mode_direction_verified": False,
+        "saddle_verified": False,
+    }
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
@@ -758,6 +784,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
         result["outcar_frequency_summaries"] = observations
         if any(item["status"] == "unavailable" for item in observations):
             result["status"] = "partial"
+    check_state = "transition_state" in arguments and "expected_mode_count" in arguments
     try:
         if name := arguments.get("frequency_outcar"):
             outcar = (workdir / name).resolve()
@@ -769,7 +796,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                 ("vib/OUTCAR", "vib/OUTCAR-", "OUTCAR", "OUTCAR-"),
             )
         if outcar is None:
-            if "temperature_k" not in arguments:
+            if "temperature_k" not in arguments and not check_state:
                 if (result["spectrum_source_issues"] and not result["frequency_count"]
                         and not result["force_constants_present"] and not arguments.keys() - {"workdir"}):
                     result["status"] = "unavailable"
@@ -782,6 +809,11 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
         finally:
             observation = observe_frequency_outcar(outcar, summary=summary or None)
             result["outcar_frequency_summary"] = observation
+            if check_state:
+                review = _state_mode_review(observation, arguments)
+                result["state_mode_review"] = review
+                if review["blockers"]:
+                    result["status"] = "partial"
             if not result["frequency_count"] and observation["observed_mode_count"]:
                 from chem_compute_vasp.text_output import _THZ_TO_CM1
 
