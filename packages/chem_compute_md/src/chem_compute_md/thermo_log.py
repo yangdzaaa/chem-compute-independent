@@ -31,13 +31,28 @@ def thermo_runs(path, column, expected_step, style=None, continuous=False):
 
     if path.stat().st_size > 32 * 1024**2:
         raise ValueError("LAMMPS log exceeds 32 MiB")
+    # Some pymatgen versions intentionally drop an unfinished final block.
+    # A previous run at the requested step must not certify a later restart.
+    pending = False
     with path.open() as stream:
         for line in stream:
+            if line.startswith(
+                ("Memory usage per processor =", "Per MPI rank memory allocation (min/avg/max) =")
+            ):
+                if pending:
+                    raise ValueError("incomplete LAMMPS thermo run before next block")
+                pending = True
+            elif line.startswith("Loop time of"):
+                if not pending:
+                    raise ValueError("unmatched LAMMPS thermo run end")
+                pending = False
             words = line.split()
             if style and words[:1] == ["units"] and words[1:2] != [style]:
                 raise ValueError("LAMMPS unit declaration conflicts with log")
             if ENGINE_ERROR.search(line):
                 raise ValueError("engine error or lost atoms")
+    if pending:
+        raise ValueError("incomplete final LAMMPS thermo run")
     result = []
     for table in parse_lammps_log(str(path)):
         if table.empty or "Step" not in table or column not in table:

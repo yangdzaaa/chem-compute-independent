@@ -31,3 +31,14 @@ def test_thermo(tmp_path):
     path.write_text(path.read_text() + block)
     with pytest.raises(ValueError):
         thermo_runs(path, "Temp", 10)
+
+
+def test_unpaired_thermo_markers_at_a_reused_step(tmp_path):
+    pytest.importorskip("pymatgen.io.lammps.outputs")
+    path = tmp_path / "log.lammps"
+    table = "Memory usage per processor = 1\nStep Temp\n0 298\n10 302\n"
+    end = "Loop time of 1 on 1 procs for 10 steps with 2 atoms\n"
+    for log in [table + end + table, table + table + end, table + end + end]:
+        path.write_text(log)
+        with pytest.raises(ValueError, match="LAMMPS thermo run"):
+            thermo_runs(path, "Temp", 10)
