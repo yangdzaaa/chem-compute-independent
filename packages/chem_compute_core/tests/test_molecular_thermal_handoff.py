@@ -6904,3 +6904,113 @@ def test_edited_archive_frame_keeps_printed_state_and_requires_new_review(analys
     assert read(root / kept["path"]).get_masses().tolist() == [17.99916, 1.008]
     labelled_review = call(**kept["candidate_preview_template"], engine=target)
     assert labelled_review["candidates"][0]["mass_record"]["nondefault_source_indices"] == [0]
+
+
+def test_absorbance_overlay_reopens_only_selected_uv_roots_without_resampling_experiment(analysis):
+    from chem_compute_core.molecular_analysis import EV_NM
+    from test_molecular_spectra import GAUSS, ORCA_UV
+
+    root, call = analysis
+    stem = "uv-absorbance"
+    spectrum = root / (stem + ".csv")
+    observed = [(446.0, -0.02), (411.3, 0.2), (394.5, 0.8), (299.0, 0.32)]
+    spectrum.write_text("wavelength_nm,absorbance\n" + "".join(f"{x},{y}\n" for x, y in observed))
+    digest = hashlib.sha256(spectrum.read_bytes()).hexdigest()
+    trace = dict(label="test solution", path=spectrum.name, expected_sha256=digest)
+    sources = []
+    for engine, body in (("gaussian", GAUSS), ("orca", ORCA_UV)):
+        path = root / (stem + "-" + engine + ".out")
+        path.write_text(body)
+        sources.append(
+            dict(
+                path=path.name,
+                engine=engine,
+                method="B3LYP",
+                basis="def2-SVP",
+                kind="uv_vis",
+                fwhm=0.2,
+                options=dict(axis="nm", samples=101, normalize=True, bounds=[290, 480]),
+            )
+        )
+    args = dict(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, detail="compact", experimental_trace=trace),
+    )
+    saved = call(**args, output_path=stem + ".json", plot_path=stem + ".plot.json")
+    assert saved["experimental_trace"]["source"]["sha256"] == digest
+    tool = "visualization_scientific_plot"
+    live = call(tool=tool, operation="load", path=stem + ".plot.json")["document"]
+    assert len(live["datasets"]) == 3
+    measured = live["datasets"][-1]
+    assert not measured["sticks"] and measured["source"]["source_sha256"] == digest
+    assert [(p["x"], p["y"]) for p in measured["points"]] == [(x, y / 0.8) for x, y in observed]
+    assert measured["source"]["point_sources"]["2"]["absorbance"] == -0.02
+    assert measured["source"]["spectrum_parameters"]["normalization_divisor"] == 0.8
+    opened = call(operation="load", path=saved["path"])
+    old = opened["document"]
+    assert all("points" not in r for r in old["rows"])
+    template = opened["uv_template"]
+    params = template["parameters"]
+    assert params["experimental_trace"] == {"from_archive": True}
+    params.update(fwhm=0.17, axis="eV", samples=141, bounds=[2.5, 4.5], cases=[1])
+    for src in sources:
+        path = root / src["path"]
+        path.rename(path.with_suffix(".old"))
+    spectrum.write_text("energy_ev,absorbance\n3,0.2\n4,0.1\n")
+    receipt = call(
+        **template, output_path=stem + "-again.json", plot_path=stem + "-again.plot.json"
+    )
+    assert receipt["experimental_trace"]["source"]["sha256"] == digest
+    plot = call(tool=tool, operation="load", path=stem + "-again.plot.json")["document"]
+    model, experiment = plot["datasets"]
+    assert model["source"]["spectrum_parameters"]["archive_source"]["case"] == 1
+    replay = experiment["source"]["spectrum_parameters"]
+    assert replay["reading_origin"] == "archived_readings" and replay["archive_source"]["sha256"] == saved["sha256"]
+    figure = call(tool=tool, operation="export", path=stem + "-again.plot.json", output_stem=stem, formats=["svg"])
+    assert figure["figure_identity"] == call(tool=tool, operation="validate", document=plot)["figure_identity"]
+    assert "test solution" in (root / (stem + ".svg")).read_text()
+    assert len(model["points"]) == 141 and len(experiment["points"]) == len(observed)
+    for i, (point, (x, y)) in enumerate(zip(experiment["points"], observed, strict=True), 2):
+        assert point["point_id"] == str(i) and point["x"] == pytest.approx(EV_NM / x)
+        assert point["y"] == pytest.approx(y / 0.8)
+    call(operation="export_data", format="xlsx", path=receipt["path"], output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    head, *entries = book["Absorbance"].values
+    for row, (x, y) in zip(entries, observed, strict=True):
+        item = dict(zip(head, row, strict=True))
+        assert (item["observed_x_unit"], item["display_x_unit"]) == ("nm", "eV")
+        assert (item["observed_x"], item["absorbance"]) == (x, y)
+        assert item["display_x"] == pytest.approx(EV_NM / x) and item[
+            "relative_y"
+        ] == pytest.approx(y / 0.8)
+    head, *lines = book["Sticks"].values
+    assert [r[head.index("weight")] for r in lines] == [s["f"] for s in old["rows"][1]["sticks"]]
+    book.close()
+    bad = stem + "-invalid.plot.json"
+
+    def check(reason, **change):
+        result = call(**dict(template, parameters={**params, **change}), plot_path=bad)
+        assert result["rows"][0]["status"] == "available"
+        assert result["experimental_trace"]["reason"] == reason
+        assert result["plot"]["status"] == "blocked" and not (root / bad).exists()
+
+    check("experimental_trace_revision_mismatch", experimental_trace=trace)
+    check("absorbance_requires_normalized_uv_curves_on_common_non_density_axis", normalize=False)
+    check(
+        "absorbance_requires_normalized_uv_curves_on_common_non_density_axis",
+        axis="nm",
+        bounds=[290, 480],
+        wavelength_density=True,
+    )
+    unpinned = dict(path=spectrum.name, label="different sample")
+    other = call(**dict(template, parameters={**params, "experimental_trace": unpinned}))
+    assert [p["x"] for p in other["experimental_trace"]["points"]] == [3, 4]
+    spectrum.write_text("energy_ev,absorbance\n3,0.2\n3,0.1\n")
+    check("absorbance_axis_requires_one_monotonic_scan", experimental_trace=unpinned)
+    old["experimental_trace"]["readings"][0]["absorbance"] = 0
+    path = root / saved["path"]
+    path.write_text(json.dumps(old))
+    check(
+        "archived_absorbance_reading_mismatch",
+        expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )

@@ -302,7 +302,7 @@ class ProjectAnalysisService:
         if operation=="spectra_batch":
             from functools import partial
 
-            from chem_compute_core.molecular_spectra import batch
+            from chem_compute_core.molecular_spectra import attach_absorbance, batch
 
             from chem_compute_ops.molecular_summaries import _summary_task_source
 
@@ -314,13 +314,15 @@ class ProjectAnalysisService:
             cache = self._spectral_projection if use_cache else None
             # A compact reply and a full editable plot can share a single parse.
             plot_path = request.get("plot_path")
-            compact_plot = plot_path and parameters.get("detail") == "compact"
+            compact_plot = (plot_path or "experimental_trace" in parameters) and parameters.get("detail") == "compact"
             if compact_plot:
                 parameters = {**parameters, "detail": "full"}
             result = batch(
                 parameters, self._source, self.readers, cached_projection=cache,
                 resolve_task=partial(_summary_task_source, self),
             )
+            if "experimental_trace" in parameters:
+                attach_absorbance(result, parameters["experimental_trace"], self._source)
             if plot_path:
                 try:
                     from chem_compute_ops.molecular_plots import batch_plot
@@ -331,10 +333,10 @@ class ProjectAnalysisService:
                     result["plot"] = {"status": "blocked", "reason": str(exc)}
                 else:
                     result["plot"] = self._save_plot(request, plot)
-                if compact_plot:
-                    result["detail"] = "compact"
-                    for row in result["rows"]:
-                        row.pop("points", None)
+            if compact_plot:
+                result["detail"] = "compact"
+                for row in result["rows"]:
+                    row.pop("points", None)
             return self._finish(request, result)
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import (
@@ -552,6 +554,11 @@ class ProjectAnalysisService:
                 if cases and len(set(cases)) == len(cases):
                     loaded["uv_template"] = {"operation": "uv_vis", "path": request["path"],
                                              "parameters": {"expected_sha256": digest, "cases": cases}}
+                    if (isinstance(document.get("experimental_trace"), dict)
+                            and document["experimental_trace"].get("status") == "available"):
+                        loaded["uv_template"]["parameters"].update(
+                            normalize=True, experimental_trace={"from_archive": True},
+                        )
             if (isinstance(document, dict) and document.get("schema_version") == "chem.compute.molecular-scene.v1"
                     and molecular.saved_mode_source(document)):
                 loaded["mode_view"] = dict(operation="scene", path=request["path"],
@@ -642,7 +649,7 @@ class ProjectAnalysisService:
             )
             return self._finish(request, scene.model_dump(mode="json"))
         if operation == "uv_vis" and "cases" in (request.get("parameters") or {}):
-            from chem_compute_core.molecular_spectra import archived_uv
+            from chem_compute_core.molecular_spectra import archived_uv, attach_absorbance
 
             from chem_compute_ops.molecular_plots import batch_plot
 
@@ -651,9 +658,19 @@ class ProjectAnalysisService:
             ):
                 raise ValueError("uv_archive_requires_saved_source_and_new_destinations")
             raw, digest = self._source(request["path"])
-            replay = archived_uv(json.loads(raw), request["path"], digest, request["parameters"])
+            archived = json.loads(raw)
+            params = {k: v for k, v in request["parameters"].items() if k != "experimental_trace"}
+            replay = archived_uv(archived, request["path"], digest, params)
+            if "experimental_trace" in request["parameters"]:
+                attach_absorbance(replay, request["parameters"]["experimental_trace"], self._source,
+                                  archived.get("experimental_trace"))
             if request.get("plot_path"):
-                replay["plot"] = self._save_plot(request, batch_plot(replay, "sources"))
+                try:
+                    chart = batch_plot(replay, "sources")
+                except ValueError as exc:
+                    replay["plot"] = {"status": "blocked", "reason": str(exc)}
+                else:
+                    replay["plot"] = self._save_plot(request, chart)
             return self._finish(request, replay)
         paired_plot: ScientificPlot | None = None
         if operation == "export_data" and "plot_ensemble" in (request.get("parameters") or {}):
@@ -779,6 +796,8 @@ class ProjectAnalysisService:
     def _finish(self, request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         if request.get("output_path"):
             receipt = self._save(request["output_path"], result, request.get("base_sha256"))
+            if trace := result.get("experimental_trace"):
+                receipt["experimental_trace"] = {k: trace[k] for k in ("status", "reason", "source") if k in trace}
             if request.get("plot_path") and "plot" in result:
                 receipt["plot"] = result["plot"]
             return receipt

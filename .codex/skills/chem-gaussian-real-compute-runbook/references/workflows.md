@@ -636,3 +636,6 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 **从优化结果或其编辑场景重建输入。** 对保存的 `import` 结果或由它创建并编辑的 `scene`，用 `export_data`，指定原引擎、`format:"xyz"`、新 `.extxyz` 路径和例如 `parameters:{"frame_index":0,"optimization_candidate":{"smiles":"[OH+]","rmsd_angstrom":0.001}}`。帧从 0 计，图和阈值换成自己的；顺序不同时在 `optimization_candidate` 中给从分子图到场景的 `atom_map`。会重查原日志和段，沿用印出的电荷、多重度；查看 `frame_origins` 标注的坐标是否与原帧、末构型一致。即使一致也只作为待审试构型。将 `candidate_preview_template` 补上目标引擎，按常规先预览再选取和写入。普通查看和几何导出不用这些参数。
 
 原段有自定义同位素时，还需匹配原子顺序的完整质量表；缺表不按核素整数猜质量。候选 ExtXYZ 可保留质量，后续量化输入是否传递质量须另行核实，不能用普通几何导出代替。
+
+**UV–Vis 与实测吸光度叠图。** 在 `spectra_batch.parameters` 与 `sources` 同级加 `"experimental_trace":{"path":"obs.csv","label":"样品及条件"}`（可给 `expected_sha256`），各 UV 来源的 `options` 设 `normalize:true`、相同的 `axis:"nm"` 或 `"eV"`，不要选 `wavelength_density`。用 `plot_path` 存图，`output_path` 存复查用 JSON。CSV 为 UTF-8 单次单调扫描，首行 `wavelength_nm,absorbance` 或 `energy_ev,absorbance`。吸光度点只换横轴，不展宽、移峰、扣基线或乘雅可比。各曲线各除自身采样范围内的最大值；宜用一致范围，只比较形状，不能据此认定绝对消光系数或归属。无效实验数据只阻断叠图，先查 `experimental_trace.status`。
+重开后用 `uv_template` 取选定构型；保留 `experimental_trace:{"from_archive":true}` 可复用已保存读数，无需重传 CSV。若要换样，再显式给新路径与标签。XLSX 的 Experimental source 和 Absorbance 页列出原单位、读数、图示量及来源，计算跃迁仍在 Sticks。

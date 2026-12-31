@@ -499,6 +499,18 @@ def molecular_sheets(book, document):
             ],
             rows,
         )
+        if trace := document.get("experimental_trace"):
+            table("Experimental source", ["status", "reason", "path", "sha256", "label", "x_unit", "y_unit",
+                                         "convention", "normalization_divisor", "scope", "reading_id",
+                                         "reading_origin", "archive_source"],
+                  [{**trace, **trace.get("source", {})}])
+            if trace["status"] == "available":
+                table("Absorbance", ["row", "observed_x", "observed_x_unit", "absorbance", "display_x",
+                                     "display_x_unit", "relative_y", "reading_id"],
+                      (dict(row=raw["row"], observed_x=raw["x"], observed_x_unit=trace["source"]["x_unit"],
+                            absorbance=raw["absorbance"], display_x=point["x"], display_x_unit=trace["x_unit"],
+                            relative_y=point["y"], reading_id=trace["reading_id"])
+                       for raw, point in zip(trace["readings"], trace["points"], strict=True)))
         if any("orbital_components" in line for row in rows for line in row.get("sticks", [])):
             table(
                 "UV components",

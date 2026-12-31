@@ -71,7 +71,29 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
         rows = [_ensemble_row(group, sources) for group in report["weighted"]]
     else:
         raise ValueError("plot_series_requires_sources_or_declared_weighted_spectra")
-    return spectrum_plot(rows, report["analysis_id"], weighted=selection == "weighted")
+    trace = report.get("experimental_trace")
+    if trace and trace["status"] != "available":
+        raise ValueError(trace["reason"])
+    plot = spectrum_plot(rows, report["analysis_id"], weighted=selection == "weighted")
+    if trace:
+        from chem_compute_core.scientific_plot import PlotDataset, PlotSeriesStyle, PlotSource
+
+        info = trace["source"]
+        measured = PlotSource(
+            output_origin="experimental_csv", source_sha256=info["sha256"],
+            output_identity={info["path"]: {"sha256": info["sha256"]}},
+            point_sources={str(row["row"]): row for row in trace["readings"]},
+            spectrum_parameters={k: v for k, v in trace.items() if k not in ("points", "readings")},
+            data_note="Measured absorbance. Each series divided by its own sampled maximum; shape only.",
+        )
+        plot.datasets.append(PlotDataset(
+            dataset_id="measured", label="Measured · " + info["label"], x_unit=trace["x_unit"],
+            y_unit=trace["y_unit"], points=trace["points"], source=measured,
+            style=PlotSeriesStyle(color="#222222", dash="dash-dot"),
+        ))
+        plot.y_axis.label = "Individually normalized intensity"
+        plot.title += " · shape comparison"
+    return plot
 
 
 def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool = False) -> ScientificPlot:

@@ -542,6 +542,144 @@ def printed_summary(segment, source, engine, printed, geometry_reader, *, observ
 
 
 
+def _absorbance(
+    spec: dict[str, Any],
+    rows: list[dict[str, Any]],
+    source: Callable[[str], tuple[bytes, str]],
+    previous: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare shapes only: absorbance is a sampled ordinate, not a density or stick strength."""
+    import csv
+    import io
+
+    if not rows or any(
+        r.get("status") != "available"
+        or r.get("kind") != "uv_vis"
+        or r["x_unit"] != rows[0]["x_unit"]
+        or not r["parameters"]["normalize"]
+        or r["parameters"].get("wavelength_density")
+        or not any(p["y"] > 0 for p in r["points"])
+        for r in rows
+    ):
+        raise ValueError("absorbance_requires_normalized_uv_curves_on_common_non_density_axis")
+    axis = rows[0]["x_unit"]
+    if not isinstance(spec, dict):
+        raise ValueError("experimental_trace_source_required")
+    if set(spec) == {"from_archive"} and spec["from_archive"] is True:
+        if not previous or previous.get("status") != "available":
+            raise ValueError("archived_absorbance_unavailable")
+        original = previous["source"]
+        raw = previous["readings"]
+        if previous["reading_id"] != identity([original, raw]):
+            raise ValueError("archived_absorbance_reading_mismatch")
+    else:
+        if not {"path", "label"} <= spec.keys() or spec.keys() - {
+            "path",
+            "expected_sha256",
+            "label",
+        }:
+            raise ValueError("experimental_trace_path_and_label_required")
+        payload, digest = source(spec["path"])
+        if spec.get("expected_sha256", digest) != digest:
+            raise ValueError("experimental_trace_revision_mismatch")
+        reader = csv.reader(io.StringIO(payload.decode("utf-8-sig")), strict=True)
+        header = next(reader, [])
+        if header not in (["energy_ev", "absorbance"], ["wavelength_nm", "absorbance"]):
+            raise ValueError("absorbance_csv_requires_wavelength_nm_or_energy_ev_and_absorbance")
+        original = dict(
+            path=spec["path"],
+            sha256=digest,
+            label=spec["label"],
+            x_unit="nm" if header[0] == "wavelength_nm" else "eV",
+            y_unit="absorbance",
+        )
+        raw = []
+        for i, fields in enumerate(reader, 2):
+            if len(fields) != 2:
+                raise ValueError("two_absorbance_columns_required")
+            raw.append(dict(row=i, x=num(fields[0]), absorbance=num(fields[1])))
+    if (
+        original["x_unit"] not in ("nm", "eV")
+        or original["y_unit"] != "absorbance"
+        or not isinstance(original["label"], str)
+        or not original["label"].strip()
+        or not original["path"]
+        or not original["sha256"]
+        or not isinstance(raw, list)
+        or len(raw) < 2
+        or any(
+            not finite(p["x"]) or p["x"] <= 0 or not finite(p["absorbance"]) or p["row"] != i
+            for i, p in enumerate(raw, 2)
+        )
+    ):
+        raise ValueError("invalid_experimental_absorbance_trace")
+    ascending = raw[0]["x"] < raw[-1]["x"]
+    if any(a["x"] == b["x"] or (a["x"] < b["x"]) != ascending for a, b in pairwise(raw)):
+        raise ValueError("absorbance_axis_requires_one_monotonic_scan")
+    maximum = max(p["absorbance"] for p in raw)
+    if maximum <= 0:
+        raise ValueError("positive_absorbance_maximum_required")
+    points = [
+        dict(
+            point_id=str(p["row"]),
+            x=p["x"] if axis == original["x_unit"] else EV_NM / p["x"],
+            y=p["absorbance"] / maximum,
+        )
+        for p in raw
+    ]
+    if any(not finite(p["x"]) or not finite(p["y"]) for p in points):
+        raise ValueError("nonfinite_absorbance_projection")
+    lo, hi = sorted((points[0]["x"], points[-1]["x"]))
+    if any(
+        max(lo, r["parameters"]["bounds"][0]) >= min(hi, r["parameters"]["bounds"][1]) for r in rows
+    ):
+        raise ValueError("experimental_trace_does_not_overlap_calculation")
+    return dict(
+        status="available",
+        source=original,
+        readings=raw,
+        reading_id=identity([original, raw]),
+        points=points,
+        x_unit=axis,
+        y_unit="relative",
+        normalization_divisor=maximum,
+        convention="each_trace_divided_by_own_sampled_maximum_no_baseline_or_jacobian",
+        scope="shape_only_not_absolute_intensity_or_assignment",
+    )
+
+
+def attach_absorbance(
+    report: dict[str, Any],
+    spec: dict[str, Any],
+    source: Callable[[str], tuple[bytes, str]],
+    previous: dict[str, Any] | None = None,
+) -> None:
+    """Keep valid calculations even when a requested experimental reference is unavailable."""
+    import csv
+
+    try:
+        if report["weighted"]:
+            raise ValueError("absorbance_overlay_requires_unweighted_uv_sources")
+        trace = _absorbance(spec, report["rows"], source, previous)
+        if spec.get("from_archive") is True:
+            trace.update(reading_origin="archived_readings", archive_source=report["archive_source"])
+        else:
+            trace["reading_origin"] = "csv_snapshot"
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+        AttributeError,
+        csv.Error,
+        OverflowError,
+    ) as exc:
+        trace = {"status": "blocked", "reason": str(exc), "request": spec}
+    report["experimental_trace"] = trace
+    report["analysis_id"] = identity([report["analysis_id"], trace])
+
+
 def archived_uv(
     report: dict[str, Any], path: str, digest: str, selection: dict[str, Any],
 ) -> dict[str, Any]:
