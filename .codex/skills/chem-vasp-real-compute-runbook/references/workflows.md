@@ -397,7 +397,9 @@ Available operations include:
 {"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/parent","task_family":"relax","periodic_boundary_flags":[true,true,false],"supercell_matrix":[[2,0,0],[0,0,1],[0,-1,0]],"maximum_reciprocal_spacing_inv_angstrom":0.35}}
 ```
 
-矩阵左乘原胞行晶格。此处 `periodic_boundary_flags` 指原胞，`application_plan.preview_parameters.periodic_boundary_flags` 指超胞（此例为 true、false、true，b 方向只取 Γ）。补新目录 `workdir` 后直接调用 `vasp_input_bundle_compile`。保留 `supercell_source` 内的原文件路径、原文件摘要、原周期方向、矩阵及快照摘要，无须传 POSCAR 文本。推荐时的 `expected_structure_sha256` 可核对原胞文件；返回的预览参数里同名字段核对生成的超胞 POSCAR，不能互换。源文件变更后重新核对。此快捷入口限本地、原胞无约束或整原子固定、扩胞后最多 4096 个原子。部分方向冻结请保留原文件另查约束变换，勿用整原子冻结替代。
+矩阵左乘原胞行晶格。此处 `periodic_boundary_flags` 指原胞，`application_plan.preview_parameters.periodic_boundary_flags` 指超胞（此例为 true、false、true，b 方向只取 Γ）。补新目录 `workdir` 后直接调用 `vasp_input_bundle_compile`。保留 `supercell_source` 内的原文件路径、原文件摘要、原周期方向、矩阵及快照摘要，无须传 POSCAR 文本。推荐时的 `expected_structure_sha256` 可核对原胞文件；返回的预览参数里同名字段核对生成的超胞 POSCAR，不能互换。源文件变更后重新核对。此快捷入口限本地，扩胞后最多 4096 个原子。
+
+原 POSCAR 的部分冻结标记按**直接晶格方向**解释，即使坐标用 Cartesian 写入。仅当新晶格方向能精确张成原自由位移子空间时才转换。对角扩胞保留标记；上例换轴后 `T T F` 变为 `T F T`。对 `a+b, b, c` 这样的剪切，原来只允许沿 a 移动的原子无法用新轴的独立开关表示，工具会指出从 1 开始的母结构行号，请另选矩阵。核对 `recommendation.selective_dynamics.selective_flags_preview` 与各副本映射，勿另传覆盖冻结层的策略。快照只表达整原子冻结，部分标记由原文件重建，使用编译参数里的生成 POSCAR 摘要核对。若准备有限差分振动，仍需检查 `displacement_review` 的笛卡尔分量是否等价。
 
 已经运行 `vasp_modeling_supercell` 时，把原样的 `candidates[0]` 传给本地 `vasp_recommend_task_settings.modeling_candidate`，不再填写 `structure_path`。选 `task_family="relax"`、`"static"` 或 `"phonon"`，指定目标倒空间间距。直接沿用变换后的周期方向；不要再填原胞的轴顺序。若建模时未明确物理边界，先确认快照中的 pbc，不能凭真空距离自动决定。
 

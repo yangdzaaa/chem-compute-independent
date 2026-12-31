@@ -51,7 +51,7 @@ def _supercell_matrix() -> JsonDict:
             "items": {"type": "integer", "minimum": -16, "maximum": 16},
         },
         "description": "Integer rows acting on the parent lattice. Supply parent periodic flags. "
-                       "Local only, up to 4096 atoms after expansion, whole-atom constraints only.",
+                       "Local only, up to 4096 atoms after expansion. Partial direct-axis constraints must have an exact representation in the new lattice.",
     }
 
 

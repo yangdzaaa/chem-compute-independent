@@ -80,7 +80,9 @@ def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _modeling_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
+def _modeling_candidate(
+    arguments: JsonDict, *, direct_masks: list[list[bool]] | None = None,
+) -> tuple[bytes, JsonDict, JsonDict]:
     """Bridge a modeled structure without regrouping atoms or reinterpreting its PBC."""
     from io import StringIO
 
@@ -151,12 +153,28 @@ def _modeling_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]
         settings = {"periodic_boundary_flags": physical, "adsorbate_indices": adsorbate, "slab_indices": substrate}
     try:
         buf = StringIO()
-        write_vasp(buf, snapshot_to_ase(snapshot), direct=True, sort=False)
+        atoms = snapshot_to_ase(snapshot)
+        if direct_masks is not None:
+            from collections.abc import Callable
+
+            from ase.constraints import FixScaled
+
+            scaled: Callable[[int, tuple[bool, bool, bool]], FixScaled] = FixScaled
+            extra = [scaled(i, (not a, not b, not c))
+                     for i, (a, b, c) in enumerate(direct_masks) if 0 < a + b + c < 3]
+            atoms.set_constraint([*atoms.constraints, *extra])
+            details["partial_constraint_atoms"] = len(extra)
+        write_vasp(buf, atoms, direct=True, sort=False)
         content = buf.getvalue().encode()
     except (ValueError, KeyError, RuntimeError, ArithmeticError):
         raise ValueError("modeling_candidate_poscar_conversion_failed") from None
     if len(content) > 8_000_000:
         raise ValueError("modeling_candidate_poscar_size_limit")
+    if direct_masks is not None:
+        from servers.structure_poscar import _parse_poscar_bytes
+
+        if _parse_poscar_bytes(content)["selective_flags"] != direct_masks:
+            raise ValueError("supercell_constraint_readback_mismatch")
     identity = {
         "candidate_id": candidate.candidate_id, "operation": candidate.operation,
         "output_sha256": candidate.output_sha256, "snapshot_pbc": list(snapshot.pbc),
@@ -205,13 +223,14 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
     supercell_source = None
+    supercell_masks = None
     if "supercell_matrix" in arguments:
         from servers.vasp_supercell import recommendation_source
 
         try:
             if is_remote_backend(backend):
                 raise ValueError("supercell_preview_local_only")
-            arguments, supercell_source = recommendation_source(arguments)
+            arguments, supercell_source, supercell_masks = recommendation_source(arguments)
         except (ValueError, OSError, ImportError, RuntimeError, ArithmeticError) as exc:
             return {**_invalid_structure(backend, source_workdir, ""), "blockers": [str(exc)]}
     candidate_content = None
@@ -258,7 +277,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         try:
             if is_remote_backend(backend):
                 raise ValueError("modeling_candidate_local_only")
-            candidate_content, candidate_identity, groups = _modeling_candidate(arguments)
+            candidate_content, candidate_identity, groups = _modeling_candidate(arguments, direct_masks=supercell_masks)
             arguments = {**arguments, **groups}
         except ValueError as exc:
             return {**_invalid_structure(backend, source_workdir, ""), "structure_path": None,

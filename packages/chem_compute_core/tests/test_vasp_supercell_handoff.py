@@ -97,7 +97,11 @@ def test_local_matrix_to_compiler_without_transferring_any_atoms(tmp_path, monke
     assert call(compiler, **dict(request, supercell_source=altered))["blockers"] == ["supercell_snapshot_changed"]
     source.write_text(POSCAR.replace("F F F", "T F F"))
     assert call(compiler, **request)["blockers"] == ["structure_identity_changed"]
-    assert call(name, **args)["blockers"] == ["supercell_preview_requires_whole_atom_constraints"]
+    partial = call(name, **args)
+    assert partial["recommendation"]["selective_dynamics"]["partial_atom_indices"] == [1, 2]
+    shear = [[2, 1, 0], [0, 1, 0], [0, 0, 1]]
+    blocked = call(name, **dict(args, supercell_matrix=shear))
+    assert blocked["blockers"] == ["supercell_direct_constraint_not_representable:parent_row_1based=1"]
     args.pop("periodic_boundary_flags")
     assert call(name, **args)["blockers"] == ["supercell_requires_parent_periodic_boundary_flags"]
     assert not output.exists()
@@ -112,3 +116,89 @@ def test_local_matrix_to_compiler_without_transferring_any_atoms(tmp_path, monke
     assert loaded.get_scaled_positions(wrap=False)[:, 1] == pytest.approx([-.05, -.05, .05, .05])
     assert (output / "KPOINTS").read_text().splitlines()[3].split() == list(map(str, preview["kpoints"]))
     assert source.read_text() == POSCAR
+
+
+def test_partial_supercell_replay_preserves_free_spans_in_cartesian_space(tmp_path):
+    import numpy as np
+    from pymatgen.io.vasp.inputs import Poscar
+
+    source = tmp_path / "POSCAR"
+    source.write_text(
+        "inclined\n1\n5 1 0\n2 4.5 0\n4 0 20\nCu O\n3 1\nSelective dynamics\nCartesian\n"
+        "0 0 0 T F T\n2 2 1 F T F\n2 0 -1 F F F\n1 3 2 T T T\n"
+    )
+    original = Poscar.from_file(source, check_for_potcar=False)
+    name = "vasp_recommend_task_settings"
+    matrix = [[0, 0, 1], [2, 0, 0], [0, 1, 0]]
+    args = dict(workdir=str(tmp_path), task_family="relax", periodic_boundary_flags=[True, True, False],
+                maximum_reciprocal_spacing_inv_angstrom=.35)
+    plan = call(name, **args, supercell_matrix=matrix)
+    assert plan["status"] == "REVIEW", plan.get("blockers")
+    mapping = plan["modeling_source"]
+    assert mapping["partial_constraint_atoms"] == 4
+    assert mapping["parent_source_indices"] == [0, 0, 1, 1, 2, 2, 3, 3]
+    request = plan["application_plan"]["preview_parameters"]
+    assert request["periodic_boundary_flags"] == [False, True, True] and request["kpoints"][0] == 1
+    assert "poscar_content" not in request
+    output = tmp_path / "expanded"
+    request.update(workdir=str(output), project_root=str(tmp_path))
+    compiler = "vasp_input_bundle_compile"
+    preview = call(compiler, **request)
+    assert preview["status"] == "preview", preview.get("blockers")
+    assert not output.exists()
+    policy = call(compiler, **dict(request, selective_dynamics_policy={}))
+    assert policy["blockers"] == ["supercell_partial_constraints_conflict_with_replacement_policy"]
+    # IBRION=5 selects Cartesian Hessian components, not direct axes.
+    phonon = call(name, **dict(args, task_family="phonon", supercell_matrix=matrix))
+    assert "cartesian_hessian_differs_from_relaxation_subspace" in phonon["recommendation"]["displacement_review"]["blockers"]
+    assert phonon["application_plan"]["preview_parameters"] is None
+    reasons = {k: f"斜胞位移子空间测试: 已复核 {k}" for k in preview["missing_incar_parameter_reasons"]}
+    published = call(compiler, **dict(request, write=True, parameter_reasons=reasons))
+    assert published["status"] == "partial", published.get("blockers")
+    assert hashlib.sha256((output / "POSCAR").read_bytes()).hexdigest() == request["expected_structure_sha256"]
+    final = Poscar.from_file(output / "POSCAR", check_for_potcar=False)
+    np.testing.assert_allclose(final.structure.lattice.matrix, matrix @ original.structure.lattice.matrix)
+
+    def projector(poscar, index):
+        vectors = poscar.structure.lattice.matrix[poscar.selective_dynamics[index]]
+        return np.linalg.pinv(vectors) @ vectors
+
+    for i, parent in enumerate(mapping["parent_source_indices"]):
+        assert original.structure[parent].specie == final.structure[i].specie
+        np.testing.assert_allclose(projector(original, parent), projector(final, i), atol=1e-12)
+    diagonal = call(name, **args, supercell_matrix=[[1, 0, 0], [0, 2, 0], [0, 0, 1]])
+    assert diagonal["status"] == "REVIEW", diagonal.get("blockers")
+    flags = diagonal["recommendation"]["selective_dynamics"]["selective_flags_preview"]
+    assert list(flags.values()) == ["T F T"] * 2 + ["F T F"] * 2 + ["F F F"] * 2 + ["T T T"] * 2
+    source.write_text(source.read_text().replace("F T F", "T F F"))
+    assert call(compiler, **request)["blockers"] == ["structure_identity_changed"]
+
+
+def test_exact_mask_mapping_matches_all_cartesian_projectors_for_integer_shears():
+    from itertools import product
+
+    import numpy as np
+    from _mcp_router_helpers import load_mcp_module
+
+    transform = load_mcp_module("servers.vasp_supercell")._map_direct_flags
+    cell = np.array([[3., .7, .9], [1.1, 5., 1.3], [2., 0., 8.]])
+    masks = list(product([False, True], repeat=3))
+
+    def projector(lattice, mask):
+        rows = lattice[list(mask)]
+        return np.linalg.pinv(rows) @ rows
+
+    for matrix in (
+        ((2, 1, 0), (0, 1, 0), (0, 0, 1)),
+        ((1, 1, 0), (0, 1, 1), (0, 0, 1)),
+        ((0, -1, 0), (1, 0, 0), (0, 0, 3)),
+    ):
+        for mask in masks:
+            allowed = projector(cell, mask)
+            valid = [list(row) for row in masks
+                     if np.allclose(allowed, projector(matrix @ cell, row), atol=1e-12, rtol=0)]
+            if valid:
+                assert transform([list(mask)], matrix) == valid
+            else:
+                with pytest.raises(ValueError, match="not_representable"):
+                    transform([list(mask)], matrix)
