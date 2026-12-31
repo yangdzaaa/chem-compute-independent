@@ -1806,7 +1806,13 @@ def output_tools(_handlers) -> list[ToolSpec]:
                             "items": {"type": "string", "enum": ["adsorbate", "binding_atom", "initial_site"]},
                             "description": "Defaults to adsorbate. Initial site and binding atom require directed placement.",
                         },
-                        "orbital": {"type": "string", "enum": ["ldos", "s", "p", "d", "f"]},
+                        "orbital": {
+                            "type": "string",
+                            "enum": ["ldos", "s", "p", "d", "f", "px", "py", "pz", "dxy", "dyz", "dz2", "dxz",
+                                     "dx2", "dx2_y2", "dx2-y2"],
+                            "description": "Single p or d components require resolved XML projections in the "
+                                           "calculation frame, not a surface- or bond-aligned rotation.",
+                        },
                     }, required=["candidate_manifest_path"]),
                     "elements": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
                 },

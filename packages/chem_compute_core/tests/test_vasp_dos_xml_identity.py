@@ -375,6 +375,16 @@ def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp
     assert restored["status"] == "ok", restored
     assert restored["site_mapping"]["relaxation"]["terminal_iteration"] == 2
     assert restored["csv"] == result["csv"]
+    config["adsorption"]["orbital"] = "dx2"
+    assert measure()["reason"] == "orbital_or_spin_missing"
+    _add_d_components(model, permute=True)
+    resolved = measure()
+    assert resolved["status"] == "ok", resolved
+    table = list(csv.reader(io.StringIO(resolved["csv"])))
+    assert list(map(float, table[2])) == [0, 98, 196, 28, 56, 14, 28]
+    for index, dataset in enumerate(resolved["document"]["datasets"], 1):
+        assert dataset["source"]["spectrum_parameters"]["orbital"] == "dx2"
+        assert [p["y"] for p in dataset["points"]] == [float(row[index]) for row in table[1:]]
     (folder / "CONTCAR").write_bytes(content)
     assert measure()["reason"] == "vasp_site_relaxation_unverified"
 
@@ -485,3 +495,100 @@ def test_site_pdos_two_sites_overlay_matches_atomic_and_element_sums(tmp_path, m
     for old, new in zip(overlay["datasets"], loaded["document"]["datasets"], strict=True):
         assert old["source"]["spectrum_parameters"] == new["source"]["spectrum_parameters"]
         assert [(p["x"], p["y"]) for p in old["points"]] == [(p["x"], p["y"]) for p in new["points"]]
+
+
+def _add_d_components(model, *, permute):
+    array = model.find(".//partial/array")
+    fields = ["py", "pz", "px", "dxy", "dyz", "dz2", "dxz", "dx2"]
+    if permute:
+        fields[5], fields[7] = fields[7], fields[5]
+    for index, field in enumerate(fields, 2):
+        element = ET.Element("field")
+        element.text = field
+        array.insert(index, element)
+    for i, ion in enumerate(array.findall("set/set"), 1):
+        for spin, group in enumerate(ion, 1):
+            for factor, row in zip([1, 2, 1], group, strict=True):
+                row.text += " " + " ".join(str(i * spin * factor * {"dz2": 2, "dx2": 7}.get(k, 0)) for k in fields)
+
+
+def test_named_projectors_survive_column_permutation_energy_shift_and_cached_survey(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    server = load_chem_mcp_server()
+    samples = []
+    for name, fermi in [("native", 4), ("permuted", -2), ("duplicate", 0)]:
+        model = ET.fromstring(spectrum(["Fe"], [1], fermi))
+        _add_d_components(model, permute=name != "native")
+        if name == "duplicate":
+            model.findall(".//partial/array/field")[-1].text = "dx2_y2"
+        path = tmp_path / f"{name}.xml"
+        path.write_bytes(ET.tostring(model))
+        samples.append(dict(id=name, path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+
+    def run():
+        args = dict(workdir=str(tmp_path), parse_only=True, dos_batch=dict(
+            samples=samples, window_ev=[-1, 1], near_fermi_ev=.25, curves=True, persistent_cache=True,
+            selections=[dict(site=k, orbital=k, atoms=[1]) for k in ("dx2", "dz2", "dx2_y2", "d")]
+            + [dict(site="cell", orbital="total")],
+        ))
+        reply = server.chem_compute_call_tool(dict(server="electronic-post", tool="sumo_band_dos_render",
+                                                   arguments=args, execution_mode="assist"))
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["result"]
+
+    first = run()
+    assert first["rows"] == run()["rows"]
+    assert len(first["rows"]) == 37
+    for row in first["rows"]:
+        if row["orbital"] == "total":
+            assert row["states"] == {"up": 18, "down": 20, "sum": 38}[row["spin"]]
+        elif row["id"] == "duplicate":
+            assert row["projection_error"] == "projection_orbital_conflict"
+        else:
+            value = {"up": 1, "down": 2, "sum": 3}[row["spin"]] * {"dx2": 7, "dx2_y2": 7, "dz2": 2, "d": 9}[row["orbital"]]
+            assert row["density_states_per_ev"] == [value, 2 * value, value]
+            assert row["states"] == 3 * value and row["center_ev"] == 0
+
+
+def test_native_dx2_xml_matches_spin_resolved_doscar_without_alias_double_count(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    server = load_chem_mcp_server()
+
+    def source(name, data):
+        (tmp_path / name).write_bytes(data)
+        return dict(id=name, path=name, source_sha256=hashlib.sha256(data).hexdigest())
+
+    model = ET.fromstring(spectrum(["Fe"], [1], 4))
+    _add_d_components(model, permute=True)
+    basis = ["s", "py", "pz", "px", "dxy", "dyz", "dz2", "dxz", "dx2-y2"]
+    table = "1 1 1 0\n64 4e-10 4e-10 4e-10 1e-15\n300\nCAR\nFe\n5 3 3 4 1\n"
+    table += "3 9 10 0 0\n4 9 10 9 10\n5 9 10 18 20\n5 3 3 4 1\n"
+    for energy, q in [(3, 1), (4, 2), (5, 1)]:
+        table += f"{energy} 1 3 0 0 0 0 0 0 0 0 0 0 {2*q} {4*q} 0 0 {7*q} {14*q}\n"
+    options = dict(
+        source=source("DOSCAR", table.encode()),
+        structure=source("POSCAR", b"Fe\n1\n4 0 0\n0 4 0\n0 0 4\nFe\n1\nDirect\n0 0 0\n"),
+        compare_xml=dict(source=source("vasprun.xml", ET.tostring(model))),
+        window_ev=[-1, 1], persistent_cache=True,
+        projection=dict(atoms=[1], orbital_columns=basis, orbitals=["dx2"], spin_mode="collinear"),
+    )
+
+    def run():
+        reply = server.chem_compute_call_tool(dict(server="electronic-post", tool="sumo_band_dos_render",
+            arguments=dict(workdir=str(tmp_path), parse_only=True, doscar=options), execution_mode="assist"))
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["result"]
+
+    result = run()
+    assert result["status"] == "ok", result
+    for spin, states in (("up", 21), ("down", 42), ("sum", 63)):
+        row = result["xml_comparison"]["channels"][spin]
+        assert row["xml_states"] == row["doscar_states"] == states
+    options["projection"]["orbitals"] = ["dx2", "dx2_y2"]
+    assert run()["reason"] == "doscar_overlapping_orbital_selections"

@@ -147,9 +147,11 @@ def selected_atom_indices(symbols, selection):
 def projected(run, selection, spin):
     import numpy as np
 
+    from chem_compute_vasp.electronic_native import orbital_label
+
     symbols = run.atomic_symbols
     ids = selected_atom_indices(symbols, selection)
-    orbital = selection["orbital"]
+    orbital = orbital_label(selection["orbital"])
     if orbital == "total":
         if selection.get("element") or "atoms" in selection:
             raise ValueError("total_is_cell_only")
@@ -160,6 +162,8 @@ def projected(run, selection, spin):
         raise ValueError("projection_missing")
     values = []
     for i in ids:
+        if i in getattr(run, "invalid_projection_orbitals", ()):
+            raise ValueError("projection_orbital_conflict")
         if i in getattr(run, "invalid_projection_spins", ()):
             raise ValueError("invalid_projection_spin")
         if i in getattr(run, "duplicate_projection_spins", ()):
@@ -170,7 +174,7 @@ def projected(run, selection, spin):
             v
             for k, v in run.pdos[i - 1].items()
             if orbital == "ldos"
-            or k.name == orbital
+            or orbital_label(k.name) == orbital
             or getattr(getattr(k, "orbital_type", None), "name", None) == orbital
         ]
         if not channels or any(spin not in v for v in channels):
@@ -379,7 +383,7 @@ def compare_doscar_xml(root, request, structure, table, options, *, cache):
             raise ValueError("doscar_comparison_xml_invalid") from exc
         return json.dumps([info, rows], allow_nan=False)
 
-    key = ["doscar_xml.v2", reference, selectors]
+    key = ["doscar_xml.v3", reference, selectors]
     info, rows = json.loads(cache.get(key, compute) if cache else compute())
     unchanged([verified])
     if len(info["symbols"]) != table["ion_count"]:
@@ -429,7 +433,7 @@ def doscar_observation(root, options, *, cache=None):
             return json.dumps(table, allow_nan=False)
 
         key = [
-            "doscar.v4", path.name, source["source_sha256"].lower(), options.get("projection"),
+            "doscar.v5", path.name, source["source_sha256"].lower(), options.get("projection"),
             structure_ref, bool(options.get("normalization_check")),
         ]
         table = json.loads(cache.get(key, read) if cache else read())
@@ -1127,7 +1131,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v6", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v7", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1138,7 +1142,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v14", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v15", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:

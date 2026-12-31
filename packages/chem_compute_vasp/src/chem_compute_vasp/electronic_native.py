@@ -183,8 +183,13 @@ def selected_ions(options, structure, count):
     return set(ids)
 
 
+def orbital_label(name: str) -> str:
+    """VASP and pymatgen releases use several names for d(x^2-y^2)."""
+    return "dx2" if name in {"dx2", "dx2_y2", "dx2-y2", "x2-y2"} else name
+
+
 def verify_orbital_selection(orbitals):
-    labels = {label.lower().replace("_", "") for label in orbitals}
+    labels = {orbital_label(label.lower()).replace("_", "") for label in orbitals}
     if len(labels) != len(orbitals) or (
         len(labels) > 1 and labels.intersection({"tot", "total", "ldos"})
     ) or any(
@@ -265,10 +270,10 @@ def _doscar_table(
         selected = selected_ions(projection, structure, atoms)
         chosen = sorted(selected)
         mode = projection["spin_mode"]
-        basis = projection["orbital_columns"]
+        basis = [orbital_label(k) for k in projection["orbital_columns"]]
         if (mode == "collinear") != (width == 5):
             raise ValueError("doscar_spin_mode_conflict")
-        orbitals = projection["orbitals"]
+        orbitals = [orbital_label(k) for k in projection["orbitals"]]
         if len(set(basis)) != len(basis) or set(orbitals).difference(basis):
             raise ValueError("doscar_orbital_labels_missing_or_ambiguous")
         verify_orbital_selection(orbitals)

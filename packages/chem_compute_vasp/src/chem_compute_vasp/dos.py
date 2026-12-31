@@ -93,7 +93,10 @@ def vaspkit_projected_dos_sum(path: Path, orbitals: Sequence[str]) -> dict[str, 
 def dos_reader():
     """Validate the XML energy columns before pymatgen discards projected axes."""
     import numpy as np
+    from pymatgen.electronic_structure.core import Orbital, OrbitalType
     from pymatgen.io.vasp.outputs import Vasprun
+
+    from chem_compute_vasp.electronic_native import orbital_label
 
     class CheckedDos(Vasprun):
         def _parse_dos(self, elem):
@@ -157,7 +160,32 @@ def dos_reader():
                     for group in groups:
                         if not np.array_equal(grid, axis(group)):
                             self.bad_projection_axes.add((index, group.get("comment")))
-            return super()._parse_dos(elem)
+            # pymatgen converts column *positions* to enum members, ignoring
+            # the XML labels. Preserve labelled permutations before elem.clear().
+            fields = elem.findall("partial/array/field")
+            labels = [orbital_label((f.text or "").strip()) for f in fields[1:]]
+            labels = ["d" + k if k in {"xy", "yz", "z2", "xz"} else k for k in labels]
+            total, integrated, pdos = super()._parse_dos(elem)
+            self.invalid_projection_orbitals = set()
+            if labels:
+                shells = {k.name: k for k in OrbitalType}
+                components = {orbital_label(k.name): k for k in Orbital if not k.name.startswith("f")}
+                unique = set(labels)
+                names = shells if unique <= shells.keys() else components
+                for index, channels in enumerate(pdos, 1):
+                    if not channels:  # selective reader omits unrequested sites
+                        continue
+                    if len(channels) != len(labels) or len(unique) != len(labels):
+                        self.invalid_projection_orbitals.add(index)
+                        continue
+                    # Keep legacy f spellings on their original enum only.
+                    keys = [names.get(labels[k.value], k) for k in channels]
+                    if len(set(keys)) != len(keys):
+                        self.invalid_projection_orbitals.add(index)
+                        continue
+                    if keys != list(channels):
+                        pdos[index - 1] = dict(zip(keys, channels.values(), strict=True))
+            return total, integrated, pdos
 
     return CheckedDos
 
@@ -265,6 +293,9 @@ def parse_vasp_dos(
     if projection != "total":
         if getattr(run, "projection_ion_order_mismatch", False):
             raise ValueError("vasp_dos_projection_ion_order_mismatch")
+        for i in getattr(run, "invalid_projection_orbitals", ()):
+            if projection == "spd" or run.atomic_symbols[i - 1] in elements:
+                raise ValueError("vasp_dos_projection_orbital_conflict")
         for i in getattr(run, "invalid_projection_spins", ()):
             if projection == "spd" or run.atomic_symbols[i - 1] in elements:
                 raise ValueError("vasp_dos_invalid_projection_spin")
