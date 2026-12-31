@@ -21,6 +21,27 @@ function select(label: string, options: [string, string][], action: (value: stri
   input.onchange = () => action(input.value); return input;
 }
 
+// WEAS uses its zero-based geometry index for both the Index layer and
+// highlights. Supply display strings only for this synchronous draw; labels
+// stored in the model, explicit text arrays and overlays are not site numbers.
+function displaySiteNumbers(viewer: NativeViewer): () => void {
+  const manager = viewer.avr.ALManager;
+  const draw = manager.drawAtomLabels;
+  manager.drawAtomLabels = () => {
+    const settings = manager.settings;
+    manager.settings = settings.map((layer: { origins: unknown; texts: unknown; selection?: number[] }) => {
+      if (layer.origins !== "positions" || layer.texts !== "index") return layer;
+      const texts = layer.selection
+        ? layer.selection.map(index => String(index + 1))
+        : Array.from({ length: viewer.avr.atoms.getAtomsCount() }, (_, index) => String(index + 1));
+      return { ...layer, texts };
+    });
+    try { return draw.call(manager); }
+    finally { manager.settings = settings; }
+  };
+  return () => { manager.drawAtomLabels = draw; };
+}
+
 /** Container controls delegate selection, model styles, transform operations,
  * measurements and undo to pinned WEAS. Geometry remains in its native model. */
 export class StructureControls {
@@ -139,6 +160,7 @@ export class StructureControls {
 
   attach(viewer: NativeViewer, onChange: () => void, geometry?: () => Geometry): void {
     this.viewer = viewer; this.currentGeometry = geometry || null;
+    this.cleanup.push(displaySiteNumbers(viewer));
     const nativeGui = viewer.guiManager.gui.domElement; this.nativeDetails.append(nativeGui);
     nativeGui.parentElement.style.position = "static";
     viewer.guiManager.gui.closed = false;
