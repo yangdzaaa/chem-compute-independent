@@ -474,6 +474,8 @@ const DIAGNOSTIC_LABELS: Record<string, string> = {
   vaspkit_recovery_requires_vasp_final_geometry_and_relaxation_overrides: "重新生成约束需要 VASP 已回收的最终结构和弛豫参数 incar_overrides",
   log_tail_response_invalid: "远端日志返回格式不符合预期，未取得日志内容",
   timeout: "查询超时",
+  completed_exit_not_zero: "已完成标记与非零退出码冲突",
+  completed_exit_unverified: "已完成标记缺少有效退出码",
   timed_out: "查询超时",
   remote_timeout: "远端查询超时",
   slurm_monitor_sources_failed: "Slurm 查询来源均未返回有效结果",
@@ -867,6 +869,19 @@ export function formatMonitor(value: unknown): string {
 
 /** A member's terminal state describes scheduling only, not scientific success. */
 type Member = { job_id: string; observation: string; state: string; terminal: boolean; reason?: string; exit_code?: string };
+export function exitEvidence(task: Record<string, any>): string {
+  const conflicts = task.scheduler_exit_conflicts;
+  if (!conflicts || task.backend === "local" || !Array.isArray(task.job_ids)) return "";
+  const lines: string[] = [];
+  for (const job of task.job_ids) {
+    const entry = conflicts[job];
+    if (!entry?.reason) continue;
+    const code = entry.reason === "completed_exit_not_zero" && entry.exit_code ? " " + entry.exit_code : "";
+    lines.push(job + " " + formatDiagnostic(entry.reason) + code);
+  }
+  return lines.length ? "退出待核对 · " + lines.join(" · ") : "";
+}
+
 export function jobGroup(task: Record<string, any>) {
   const ids = task.job_ids;
   if (task.backend === "local" || !Array.isArray(ids) || ids.length < 2) return;

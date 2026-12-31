@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { analysisAlert, jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
+import { analysisAlert, exitEvidence, jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "collect" | "analyze" | "unconverged" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["collect", "待回收"], ["analyze", "待分析"], ["unconverged", "记录未收敛"], ["attention", "需处理"]];
@@ -26,6 +26,8 @@ function hasSchedulerEvidence(task: HubTask): boolean {
     || known(record.state || record.scheduler_state);
 }
 function submissionLabel(task: HubTask, group: ReturnType<typeof jobGroup>): string {
+  if (exitEvidence(task)) return "退出待核对";
+  if (task.accounting_stage) return "";
   if (!group && task.backend !== "local" && observation(task).query_status === "unverified") return "记录身份待核对";
   if (task.submission_uncertain) return "提交待核对";
   if (snapshotOnly(task) || task.backend === "local" && (task.local_run_id || task.local_process_status)) return "";
@@ -39,13 +41,13 @@ function submissionLabel(task: HubTask, group: ReturnType<typeof jobGroup>): str
 
 export function categories(task: HubTask): Filter[] {
   const record = observation(task), schedulerState = record.state || record.scheduler_state;
-  const state = String(task.backend === "local" ? task.local_process_status || task.stage || task.status :
-    schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "").split("+")[0].toLowerCase();
+  const state = String(task.accounting_stage || (task.backend === "local" ? task.local_process_status || task.stage || task.status :
+    schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "")).split("+")[0].toLowerCase();
   const group = jobGroup(task);
   const label = submissionLabel(task, group);
   // An observed scheduler row is still useful for lookup. It is not a
   // confirmed failure, pending or running state of the selected task.
-  const states = group ? group.members.map(item => item.state.toLowerCase()) : label === "记录身份待核对" ? [] : [state];
+  const states = group ? group.members.map(item => item.state.toLowerCase()) : label === "记录身份待核对" || label === "退出待核对" ? [] : [state];
   const result: Filter[] = [];
   if (states.some(state => ["running", "completing", "r", "cg"].includes(state))) result.push("running");
   if (states.some(state => ["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state))) result.push("pending");
@@ -53,7 +55,7 @@ export function categories(task: HubTask): Filter[] {
   if (task.result_step === "collect" || task.result_step === "collect_missing") result.push("collect");
   if (task.result_step === "analyze") result.push("analyze");
   if (task.review?.findings?.includes("not_converged")) result.push("unconverged");
-  if (task.result_step === "review_collection" || analysisAlert(task) || label === "记录身份待核对" || label === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (label === "退出待核对" || task.result_step === "review_collection" || analysisAlert(task) || label === "记录身份待核对" || label === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -80,7 +82,7 @@ function searchText(task: HubTask): string {
     snapshotOnly(task) ? "文件快照" : [stage, formatStatus(stage)].join(" "),
     group ? group.details : [state, formatStatus(state)].join(" "),
     group?.members.filter(m => m.observation === "confirmed").map(m => m.state).join(" "),
-    submissionLabel(task, group), resultStep(task), analysisAlert(task), task.review?.findings, formatEndpointReview(task)].join(" ").toLocaleLowerCase();
+    submissionLabel(task, group), exitEvidence(task), resultStep(task), analysisAlert(task), task.review?.findings, formatEndpointReview(task)].join(" ").toLocaleLowerCase();
 }
 
 /** Read-only cross-project projection. Workspace instances remain owned by
@@ -246,8 +248,8 @@ export class HubPane {
       if (!latest.length) { const note = document.createElement("p"); note.textContent = this.readError || project.availability === "unavailable" || this.overview.project_errors?.some(error => error.project_id === project.id) ? "任务历史本次未能读取。" : query ? "暂无匹配任务" : "暂无已登记任务"; card.append(note); }
       for (const task of latest) {
         const link = document.createElement("button"); link.className = "wb-hub-recent-task";
-        const status = task.status || task.stage || task.phase;
-        link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : jobGroup(task)?.summary || formatStatus(status)}`;
+        const status = task.accounting_stage || task.status || task.stage || task.phase;
+        link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : exitEvidence(task) || jobGroup(task)?.summary || formatStatus(status)}`;
         if (resultStep(task)) link.textContent += " · " + resultStep(task);
         link.title = rawValue(status) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`;
         link.onclick = () => this.open(project, taskId(task), task.calculation_id); link.disabled = project.availability === "unavailable";
@@ -271,7 +273,7 @@ export class HubPane {
     const group = jobGroup(task);
     const label = submissionLabel(task, group), unsubmitted = label === "尚未提交";
     const values: [string, unknown, unknown?][] = [
-      ["状态", snapshotOnly(task) ? "文件快照" : formatStatus(stage), stage],
+      ["状态", snapshotOnly(task) ? "文件快照" : exitEvidence(task) || formatStatus(stage), stage],
       local ? ["本机运行", unsubmitted && !task.local_run_id && !task.local_process_status
         ? "尚无本机运行记录" : [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
         group ? ["调度器 / 作业", group.summary, group.details] : ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
@@ -282,6 +284,7 @@ export class HubPane {
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
+    if (task.accounting_stage) values.splice(1, 0, ["计费核对", "已确认调度终态 · " + formatStatus(task.accounting_stage)]);
     if (resultStep(task)) values.splice(1, 0, ["结果进度", resultStep(task)]);
     if (group?.failures.length) {
       const terms = this.search.value.trim().split(/\s+/);

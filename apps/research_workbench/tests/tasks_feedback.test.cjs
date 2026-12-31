@@ -1691,3 +1691,26 @@ test("automatic retry after a failed export check never downloads by itself", as
   assert.equal(downloads.length,0);
   assert.equal(named("选择分析 sample").checked,true);
 });
+
+test("accounting separates terminal timeout, successful allocation and contradictory exit", async () => {
+  const {categories}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const base={job_ids:["801"],job_id:"801",status:"observed",action:"reconcile",backend:"remote",
+    scheduler:{state:"observed",job_id:"801"},scheduler_terminal_confirmed:true};
+  const ok={...base,task_id:"ok",phase:"completed",accounting_stage:"completed",result_step:"collect"};
+  const late={...base,task_id:"late",phase:"timeout",accounting_stage:"timeout"};
+  const check={...base,task_id:"check",phase:"submitted",scheduler_terminal_confirmed:false,
+    scheduler_exit_conflicts:{"801":{reason:"completed_exit_not_zero",exit_code:"1:0"}},
+    available_actions:["reconcile","status"]};
+  assert.ok(categories(ok).includes("collect"));
+  assert.ok(categories(late).includes("failed"));
+  assert.deepEqual([...categories(check)],["attention"]);
+  assert.equal(presentation.exitEvidence({...check,job_ids:["802"]}),"");
+  assert.match(presentation.exitEvidence({...check,scheduler_exit_conflicts:{"801":{reason:"completed_exit_unverified"}}}),/缺少有效退出码/);
+  const pane=new TasksPane(new Element("section"),{get:async()=>({tasks:[ok,late,check]})},()=>{},()=>false,()=>{});
+  await pane.selectTask("check");
+  assert.match(pane.detail.textContent,/退出待核对.*801.*非零退出码冲突.*1:0/);
+  assert.equal(all(pane.detail).find(el=>el.textContent==="核对退出记录").disabled,false);
+  assert.equal(all(pane.detail).find(el=>el.textContent==="取消作业").disabled,true);
+  assert.match(pane.list.textContent,/超时/);
+  assert.doesNotMatch(pane.list.textContent,/其他状态/);
+});

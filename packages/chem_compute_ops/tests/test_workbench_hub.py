@@ -795,3 +795,56 @@ def test_project_task_list_never_reuses_another_root_or_an_incomplete_monitor_re
         incomplete = client.get(first, headers=headers)
         assert incomplete.status_code == 200 and incomplete.json()["monitor_error"] == "OSError"
         assert "etag" not in incomplete.headers
+
+
+def test_reconciled_accounting_is_distinct_from_live_sampling_and_scientific_approval(hub, tmp_path):
+    service, _ = hub
+    root = tmp_path / "accounted"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    conflicts = {"801": {"reason": "completed_exit_not_zero", "exit_code": "1:0"}}
+    clean = {"job_ids": ["801"], "status": "observed", "scheduler_terminal_confirmed": True}
+    base = {**clean, "scheduler_identity": {"job_id": "801"}, "action": "reconcile",
+            "lifecycle_stage": "completed", "last_observation": clean}
+    for name, overrides in {
+        "ok": {}, "timeout": {"lifecycle_stage": "timeout"},
+        "other": {"last_observation": {**clean, "job_ids": ["802"]}},
+        "unbound": {"scheduler_identity": {}}, "unknown": {"scheduler_terminal_confirmed": False},
+        "unresolved": {"scheduler_exit_conflicts": conflicts, "scheduler_terminal_confirmed": False,
+                       "lifecycle_stage": "submitted"},
+        "sibling": {"scheduler_exit_conflicts": {"802": conflicts["801"]}},
+    }.items():
+        _seed_record(project, target="fixture", cpu=1, task_id=name,
+                     extra={**base, "calculation_id": "calc." + name, **overrides})
+    result = service.task_overview()
+    assert not result["project_errors"]
+    rows = {task["task_id"]: task for task in result["tasks"]}
+    assert len(rows) == 7
+    assert {k: r["accounting_stage"] for k, r in rows.items() if "accounting_stage" in r} == {
+        "timeout": "timeout", "ok": "completed",
+    }
+    assert {k: r["result_step"] for k, r in rows.items() if "result_step" in r} == {"ok": "collect"}
+    assert rows["unresolved"]["scheduler_exit_conflicts"] == conflicts
+    assert "scheduler_exit_conflicts" not in rows["sibling"]
+    assert all(not r["scientific_qualification_passed"] for r in rows.values())
+    assert all(r["scheduler"]["state"] == "Not provided" for r in rows.values())
+    service.close()
+
+
+def test_exit_conflict_follows_the_matching_reconcile_card_on_list_and_detail(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "exit"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    conflicts = {"801": {"reason": "completed_exit_unverified", "exit_code": ""}}
+    row = {"task_id": "one", "job_ids": ["801"], "scheduler_exit_conflicts": conflicts, "backend": "remote",
+           "task_card": {"next_action": "reconcile", "scheduler_exit_conflicts": conflicts},
+           "available_actions": ["cancel", "status"], "action_reasons": {"reconcile": "not available"}}
+    monkeypatch.setattr(project.application, "call", lambda *_: {"task": row, "tasks": [row]})
+    result = service.call(project, "tasks", {"view": "full"})
+    for task in (result["task"], result["tasks"][0]):
+        assert task["available_actions"] == ["status", "reconcile"]
+        assert "reconcile" not in task["action_reasons"] and "cancel" in task["action_reasons"]
+    row["job_ids"] = ["802"]
+    assert "reconcile" not in service.call(project, "tasks", {"view": "full"})["task"]["available_actions"]
+    service.close()

@@ -899,11 +899,11 @@ class WorkbenchService:
             store = self.operations[project.id].store
             result = dict(result)
             if isinstance(result.get("tasks"), list):
-                result["tasks"] = [with_scientific_progress(project, store, task, task)
+                result["tasks"] = [_accounting_actions(with_scientific_progress(project, store, task, task))
                                    for task in with_endpoints(project.root, store, result["tasks"])]
             if isinstance(task := result.get("task"), dict):
                 row = {**task, **endpoint_fields(task), **review_fields(task, task)}
-                result["task"] = with_scientific_progress(project, store, task, row)
+                result["task"] = _accounting_actions(with_scientific_progress(project, store, task, row))
         return result
 
     def enqueue(
@@ -1126,9 +1126,47 @@ def _overview_review(record: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _accounting_actions(task: dict[str, Any]) -> dict[str, Any]:
+    """A recorded exit conflict needs the card's read-only reconciliation, not a cancellation."""
+    card = task.get("task_card") or {}
+    conflicts = task.get("scheduler_exit_conflicts")
+    if (not conflicts or card.get("scheduler_exit_conflicts") != conflicts
+            or card.get("next_action") != "reconcile" or task.get("backend") == "local"
+            or not set(conflicts).issubset(set(task.get("job_ids") or []))):
+        return task
+    reasons = dict(task.get("action_reasons") or {})
+    reasons.pop("reconcile", None)
+    blocked: tuple[str, ...] = ("collect", "recover", "submit")
+    if len(conflicts) == len(task["job_ids"]):
+        blocked += ("cancel",)
+    for action in blocked:
+        reasons[action] = "调度状态与退出证据不一致。请先核对作业退出记录。"
+    actions = [name for name in task.get("available_actions") or [] if name not in blocked]
+    if "reconcile" not in actions:
+        actions.append("reconcile")
+    return {**task, "available_actions": actions, "action_reasons": reasons}
+
+
+def _accounted_terminal(record: dict[str, Any]) -> bool:
+    # Accounting receipts can be complete without an scontrol snapshot. Do
+    # not promote an unbound job, a partial group, or a status string alone.
+    jobs = record.get("job_ids") or []
+    sample = record.get("last_observation") or {}
+    return bool(
+        record.get("action") == "reconcile" and record.get("status") == "observed"
+        and sample.get("status") == "observed" and (record.get("context") or {}).get("backend") == "remote"
+        and not record.get("scheduler_exit_conflicts") and not record.get("submission_uncertain")
+        and record.get("scheduler_terminal_confirmed") is True and len(jobs) == 1
+        and sample.get("scheduler_terminal_confirmed") is True and sample.get("job_ids") == jobs
+        and not sample.get("scheduler") and record.get("calculation_id")
+        and (record.get("scheduler_identity") or {}).get("job_id") == jobs[0]
+        and record.get("lifecycle_stage") in {"completed", "failed", "timeout", "cancelled", "out_of_memory", "node_fail"}
+    )
+
+
 def _overview_result_step(record: dict[str, Any], scheduler: dict[str, Any]) -> str | None:
     """Use the stored continuation, not an allocation state alone. Never authorize execution."""
-    if not record.get("calculation_id") or record.get("submission_uncertain"):
+    if not record.get("calculation_id") or record.get("submission_uncertain") or record.get("scheduler_exit_conflicts"):
         return None
     if (record.get("context") or {}).get("backend") == "local":
         if (not record.get("local_run_id") or record.get("local_terminal_confirmed") is not True
@@ -1138,7 +1176,10 @@ def _overview_result_step(record: dict[str, Any], scheduler: dict[str, Any]) -> 
         jobs = record.get("job_ids") or []
         if not jobs or record.get("scheduler_terminal_confirmed") is not True:
             return None
-        if len(jobs) == 1:
+        if _accounted_terminal(record):
+            if record["lifecycle_stage"] != "completed":
+                return None
+        elif len(jobs) == 1:
             from .remote_slurm_monitor import confirmed_slurm_state
 
             sample = record.get("last_observation") or {}
@@ -1210,8 +1251,13 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
         provenance["query_status"] = "unverified" if not verified else "failed" if failed else "available"
     members = scheduler_member_fields(jobs, observation)
     step = _overview_result_step(record, {**provenance, **members})
+    conflicts = record.get("scheduler_exit_conflicts") or {}
+    exits = {str(job): {key: conflicts[str(job)].get(key) for key in ("reason", "exit_code")}
+             for job in jobs if isinstance(conflicts.get(str(job)), dict)}
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
             **({"result_step": step} if step else {}),
+            **({"scheduler_exit_conflicts": exits} if exits else {}),
+            **({"accounting_stage": stage} if _accounted_terminal(record) else {}),
             **endpoint_fields(record), **_overview_review(record),
             "engine": context.get("engine") or record.get("engine"), "backend": context.get("backend"),
             "target": context.get("target"), "task_family": context.get("task_family"),

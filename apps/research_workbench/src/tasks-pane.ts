@@ -1,7 +1,7 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
 import { download, type Structure } from "./structure-visuals";
-import { analysisAlert, compareSites, comparisonCsv, comparisonNotice, metricComparison, metricOptions, metricCsv, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { analysisAlert, exitEvidence, compareSites, comparisonCsv, comparisonNotice, metricComparison, metricOptions, metricCsv, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -52,7 +52,7 @@ function recoveryStep(task: Task) {
 }
 
 function taskStage(task: Task): string {
-  return snapshotOnly(task) ? "文件快照" : formatStatus(task.phase || task.stage || task.status);
+  return snapshotOnly(task) ? "文件快照" : exitEvidence(task) || formatStatus(task.phase || task.stage || task.status);
 }
 // Use the same continuation as the project task card. A scheduler
 // COMPLETED string alone is not authorization to retrieve results.
@@ -80,6 +80,8 @@ const interrupted = new Set(["failed", "failure", "timeout", "out_of_memory", "n
 
 // A failed query (including a transport timeout) is not a failed calculation.
 function interruption(task: Task): string {
+  const conflict = exitEvidence(task);
+  if (conflict) return conflict;
   const group = jobGroup(task);
   if (group && !task.submission_uncertain && (group.failures.length || group.uncertain))
     return [group.failures.join(" · "), group.uncertain && "成员状态待核对"].filter(Boolean).join(" · ");
@@ -411,6 +413,7 @@ export class TasksPane {
 
   private recoveryAdvice(task: Task, children: string[]): string {
     if (!this.listConfirmed || this.api.project?.availability === "unavailable") return "记录未核实，请刷新任务";
+    if (exitEvidence(task)) return "先核对退出记录，勿重复提交";
     if (children.length) return "已有下一轮：" + children.join("、") + "。请先打开核对";
     if (this.receiptsUnavailable) return "操作回执未读取，请先刷新";
     const operation = this.operations.get(this.id(task));
@@ -750,7 +753,8 @@ export class TasksPane {
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
-      const stage = snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState);
+      const stage = snapshotOnly(task) || listedState === "observed" ? taskStage(task)
+        : exitEvidence(task) || jobGroup(task)?.summary || formatStatus(listedState);
       const step = recoveryStep(task);
       button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${step && !step.bound ? step.label : stage}`;
       if (task.backend !== "local" && task.scheduler?.query_status === "unverified" && !jobGroup(task))
@@ -782,7 +786,8 @@ export class TasksPane {
     const toolbar = document.createElement("div"); toolbar.className = "wb-toolbar";
     const unavailable = new Map<string, string[]>();
     const pending = this.operations.get(this.id(task));
-    for (const [action, label] of actions) {
+    for (const [action, defaultLabel] of actions) {
+      const label = action === "reconcile" && exitEvidence(task) ? "核对退出记录" : defaultLabel;
       if (action === "cancel" && task.backend === "local") continue;
       const button = document.createElement("button"); button.textContent = label;
       const unavailableSource = (this.listError || this.api.project?.availability === "unavailable") &&
@@ -855,7 +860,7 @@ export class TasksPane {
       ["查询 / 失败诊断", formatDiagnostic(task.failure || task.diagnostics || task.monitor?.error)]
     ] : [
       ["集群 / 作业号", [observation.cluster || task.cluster, observation.job_id || task.job_id].map(missing).join(" / ")],
-      ["状态 / 原因", [formatStatus(observation.state || observation.scheduler_state || task.scheduler_state), observation.reason].map(missing).join(" / "), { state: observation.state || observation.scheduler_state || task.scheduler_state, reason: observation.reason }],
+      ["状态 / 原因", [observation.state === "observed" ? "无实时调度采样" : formatStatus(observation.state || observation.scheduler_state || task.scheduler_state), observation.reason].map(missing).join(" / "), { state: observation.state || observation.scheduler_state || task.scheduler_state, reason: observation.reason }],
       ["来源 / 采样时间", [formatSource(observation.source), formatLocalTime(observation.observed_at || observation.updated_at)].join(" / "), { source: observation.source, observed_at: observation.observed_at || observation.updated_at }],
       ["观察活性", observation.stale ? "已过期（保留上次观察）" : observation.stale === false ? "按最近采样记录" : "未提供"],
       ["监控服务 / 期限", formatMonitor(task.monitor), task.monitor],
@@ -914,9 +919,10 @@ export class TasksPane {
     const jobId = observation.job_id || task.job_id;
     headline.textContent = snapshotOnly(task) ? "VASP · 文件快照" :
       local ? `本机运行 · ${formatStatus(task.phase || task.local_process_status || task.status)}` :
-      group ? `作业组 · ${group.summary} · ${formatLocalTime(observation.observed_at || observation.updated_at)}` :
+      exitEvidence(task) || (group ? `作业组 · ${group.summary} · ${formatLocalTime(observation.observed_at || observation.updated_at)}` :
+      observation.state === "observed" && task.scheduler_terminal_confirmed ? `已确认调度终态 · ${taskStage(task)} · 作业 ${missing(jobId)}` :
       !jobId ? formatStatus(task.phase || task.status) :
-      `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
+      `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`);
     const nextStep = this.listConfirmed && !this.receiptsUnavailable &&
       this.api.project?.availability !== "unavailable" && !pending?.pending && recoveryStep(task);
     if (nextStep) {
@@ -1498,7 +1504,7 @@ export class TasksPane {
   }
 
   private async act(task: Task, action: string, preview = false, artifacts?: string[]): Promise<void> {
-    const key = this.id(task), label = preview ? "提交预览" : actions.find(item => item[0] === action)?.[1] || action;
+    const key = this.id(task), label = preview ? "提交预览" : action === "reconcile" && exitEvidence(task) ? "核对退出记录" : actions.find(item => item[0] === action)?.[1] || action;
     if (this.operations.get(key)?.pending) return;
     let operation: OperationView | undefined;
     try {
