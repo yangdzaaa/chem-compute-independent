@@ -24,7 +24,7 @@ from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
     import_ml_candidate_predictions,
 )
-from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
+from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression_run
 from chem_compute_ml.grouped_csv import (
     CandidateCsv,
     CsvReference,
@@ -309,6 +309,8 @@ def tools() -> list[ToolSpec]:
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
                 " Local batch accepts only feature_explanation_v1, which explains an inline regression with an optional regression_receipt"
                 " and explicit scope (training, out_of_fold or independent_test)."
+                " In feature_explanation_v1 regression, reuse the original grouped CSV or pinned matrix"
+                " references including additional_batches. Files are checked before analysis cache lookup."
                 " For matrix_regression_v1 and predict_grouped_v1, feature_matrix may be"
                 " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
                 " JSON result (up to 32 MiB). The same reference works in matrix_regression_v1 additional_batches "
@@ -822,6 +824,28 @@ def _read_sissopp_report(project: Path, report: SissoppReport) -> bytes:
         raise ValueError("sissopp_report_unavailable") from exc
 
 
+def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
+    """Resolve only the original regression sources, using the same readers as fitting."""
+    source = raw.get("regression")
+    if not isinstance(source, dict):
+        return raw
+    if source.get("operation") == "grouped_regression_v1" and isinstance(source.get("rows"), dict):
+        table = GroupedCsv.model_validate(source["rows"])
+        expanded, audit = expand_csv(source, table, read_table(project, table))
+        key = "table_audit"
+    elif source.get("operation") == "matrix_regression_v1":
+        expanded, electronic = reopen_electronic(project, source)
+        if electronic is None:
+            return raw
+        key, audit = "reopened_electronic", electronic
+    else:
+        return raw
+    reference = raw.get("regression_receipt")
+    if isinstance(reference, dict) and key in reference and reference[key] != audit:
+        raise ValueError("explanation_regression_source_mismatch")
+    return dict(raw, regression=expanded)
+
+
 def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
     mode = active_execution_mode() or configured_execution_mode()
     operation = "evaluate_predictions"
@@ -875,8 +899,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         training_backend_available=raw.get("linear_feature") is not None,
                     )
                 if operation == "feature_explanation_v1":
+                    receipt, refitted = explain_grouped_regression_run(_explanation_input(project, raw))
                     return _preview_result(
-                        operation, mode, receipt=explain_grouped_regression(raw),
+                        operation, mode, receipt=receipt, training_executed=refitted, training_backend_available=True,
                         evaluation_executed=True, independent_validation=False,
                         metric_origin=raw["scope"],
                     )

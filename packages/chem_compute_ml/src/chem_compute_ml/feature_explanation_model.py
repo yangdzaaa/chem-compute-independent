@@ -593,8 +593,6 @@ def check_portable(
 
 
 def _explain_candidates(request, artifact, names, replay_query, ranking_fit, batch, cache_policy):
-    from ase.formula import Formula
-
     query = {
         key: replay_query[key]
         for key in ("operation", "artifact", "expected_sha256", "expected_dataset_sha256")
@@ -669,6 +667,8 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
     parent_material = {}
     rotation_parent = {}
     for sample_id, context in request.contexts.items():
+        from ase.formula import Formula
+
         source = sources.setdefault(sample_id, {})
         for key in ("material_id", "parent_id", "rotation_group"):
             supplied = getattr(context, key)

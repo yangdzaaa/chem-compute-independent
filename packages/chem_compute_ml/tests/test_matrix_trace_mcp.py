@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.matrix_regression import digest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_ml.tests.test_acquisition_continuation import (
     workflow as workflow,
@@ -547,3 +548,24 @@ def test_reopen_multiple_studies_and_trace_worst_parent_fold(
         assert row["electronic_receipt_sha256"] == saved[i]["expected_file_sha256"]
         assert row["sample_id"] in batches[i]["feature_matrix"]["samples"]
     assert worst["electronic_receipt_sha256"] == saved[worst["electronic_batch_1based"] - 1]["expected_file_sha256"]
+
+    explain = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="grouped-explanation",
+    )["request"]
+    explain.update(
+        regression=query, regression_receipt=fit, expected_regression_receipt_sha256=digest(fit),
+        permutation_repeats=2, cache_policy="use", show_cache_status=True,
+    )
+    first = ml(explain)
+    assert first["training_executed"], str(first.get("message"))
+    matched = first["receipt"]["scope_evidence"]
+    assert matched["reference_prediction_rows_checked"] == 8 and matched["reference_prediction_status"] == "matched"
+    second = ml(dict(explain, regression=inline))
+    assert not second["training_executed"] and second["receipt"]["cache_status"] == "hit"
+    assert first["receipt"]["analysis_sha256"] == second["receipt"]["analysis_sha256"]
+    # Cached analyses cannot excuse swapping a referenced batch.
+    replacement = dict(query, additional_batches=[dict(feature_matrix=saved[0])])
+    assert "explanation_regression_source_mismatch" in ml(dict(explain, regression=replacement))["message"]
+    second_path = Path(saved[1]["receipt_path"])
+    second_path.write_bytes(second_path.read_bytes() + b" ")
+    assert "digest_mismatch" in ml(explain)["message"]

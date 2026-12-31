@@ -76,7 +76,9 @@ class BlockExchange:
 def block_exchange(rows, groups, roles, within_element, *, strata=None):
     """Exchange complete blocks between different groups with matching row roles."""
     import numpy as np
-    from ase.data import atomic_numbers
+
+    if within_element:
+        from ase.data import atomic_numbers
 
     blocks = defaultdict(list)
     for index, group in enumerate(groups):

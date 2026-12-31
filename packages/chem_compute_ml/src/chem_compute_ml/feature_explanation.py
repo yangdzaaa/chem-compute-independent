@@ -39,7 +39,7 @@ from chem_compute_ml.feature_explanation_statistics import (
     paired_effect,
     rank_stability,
 )
-from chem_compute_ml.grouped_regression import _Record
+from chem_compute_ml.grouped_regression import _Record, reporting_atomic_numbers
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_boosting import FORMATS, booster_version
 from chem_compute_ml.portable_forest import versions
@@ -379,10 +379,18 @@ def explain_grouped_regression(raw, *, cache=None):
     An optional grouped-regression receipt binds input order, fold selection and available
     predictions. The statistical methods describe the fitted model on these cohorts.
     """
+    return explain_grouped_regression_run(raw, cache=cache)[0]
+
+
+def explain_grouped_regression_run(raw, *, cache=None):
+    """Keep the actual per-call refit flag out of the stable report and page hashes."""
     request = FeatureExplanation.model_validate(raw)
-    runtime = dict(
-        **versions(), scipy=version("scipy"), ase=version("ase"), pydantic=version("pydantic")
-    )
+    runtime = dict(**versions(), scipy=version("scipy"), pydantic=version("pydantic"))
+    # Include actual symbol availability in cross-process cache identity.
+    try:
+        runtime["ase"] = version("ase") if reporting_atomic_numbers() else None
+    except PackageNotFoundError:
+        runtime["ase"] = "unversioned"
     family = request.regression.get("model_family")
     if request.local_attribution == "tree_shap" or (
         request.include_shap_interactions and family == "lightgbm"
@@ -418,10 +426,15 @@ def explain_grouped_regression(raw, *, cache=None):
             else _CACHE
         )
     key = digest([_METHOD, _REVISION, runtime, analysis_request_sha])
-    result, analysis_sha, cache_status = cache.resolve(
-        key, lambda: _analyse(request, runtime, analysis_request_sha), request.cache_policy
-    )
-    return project_report(result, request, input_sha, analysis_sha, cache_status)
+    refitted = False
+
+    def compute():
+        nonlocal refitted
+        refitted = True
+        return _analyse(request, runtime, analysis_request_sha)
+
+    result, analysis_sha, cache_status = cache.resolve(key, compute, request.cache_policy)
+    return project_report(result, request, input_sha, analysis_sha, cache_status), refitted
 
 
 def _contrasts(request, names):
@@ -781,7 +794,8 @@ def _compare_local(locals_, comparisons, primary_folds, holdouts):
 
 def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget, tuning=None):
     import numpy as np
-    from ase.data import atomic_numbers
+
+    atomic_numbers = reporting_atomic_numbers()
 
     raw = request.regression
     reference = request.regression_receipt

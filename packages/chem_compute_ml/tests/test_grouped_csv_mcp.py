@@ -10,6 +10,7 @@ from statistics import fmean
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.matrix_regression import digest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
 from packages.chem_compute_ml.tests.test_portable_reopen_mcp import _server
@@ -42,7 +43,7 @@ def _write(request: JsonDict, rows: list[JsonDict]) -> None:
     request["rows"]["expected_file_sha256"] = sha256(path.read_bytes()).hexdigest()
 
 
-def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
+def test_descriptor_csv_to_grouped_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "activity.csv"
     query, rows = _table(path)
     inline = dict(query, rows=[
@@ -61,6 +62,28 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         assert audit["checked_unit_columns"] == ["activity_unit", "strain_unit", "transfer_unit", "width_unit"]
         assert audit["file_sha256"] == query["rows"]["expected_file_sha256"]
         assert fit["predictions"] == ml(inline)["receipt"]["predictions"]
+        explain = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="grouped-explanation",
+        )["request"]
+        explain.update(
+            regression=query, regression_receipt=fit, expected_regression_receipt_sha256=digest(fit),
+            permutation_repeats=2,
+        )
+        checked = ml(explain)
+        assert checked["training_executed"], str(checked.get("message"))
+        assert checked["receipt"]["scope_evidence"]["reference_prediction_rows_checked"] == 32
+
+        # Process-local library replay: ordinary group permutations and scores
+        # need neither elemental strata nor the optional chemistry library.
+        from chem_compute_ml.feature_explanation import explain_grouped_regression
+
+        with monkeypatch.context() as isolated:
+            isolated.setitem(sys.modules, "ase.data", None)
+            numeric = explain_grouped_regression(dict(explain, regression=fit["request"]))
+        assert numeric["scope_evidence"]["reference_prediction_status"] == "matched"
+        assert numeric["metrics"]["unknown_element_rows"] == 32
+        assert numeric["metrics"]["model"] == checked["receipt"]["metrics"]["model"]
+
         other = dict(query, target=query["rows"]["other_targets"][0],
                      rows=dict(query["rows"], other_targets=[query["target"]]))
         second = ml(other)["receipt"]
