@@ -1715,6 +1715,39 @@ For a discrete NEB maximum, check both electronic barriers before applying therm
 }
 ```
 
+### Isothermal NEB sweep · 复用正逆势垒比较不同活度
+
+Start with the complete, reviewed open-network item from
+[`neb-channel-parent`](../chem-real-compute-orchestration/references/workflows.md).
+Keep the NEB parent unchanged. With a saved batch reuse its exact identifiers
+and `since_token`; submit the modified network item in `changes` rather than
+resending the parent. In the child keep `depends_on`, `neb_from_task_ids`,
+both surface endpoints and direction, matching temperature, method,
+reference state and justified `tolerance_ev`. The resolved network schema
+applies **after** the parent supplies the NEB report: do not also enter the
+barrier or add a second thermal correction. Verify initial populations, site
+capacities, standard states, activities and the other reaction steps separately.
+
+**Fragment:** 等温活度扫描：合入原有动力学网络；将合成 H 活度替换为相同标准态的实际无量纲活度。
+
+```json mcp=chem_compute_campaign_plan_followups case=neb-activity-sweep
+{"task":{"handoff":{"condition_sweep":{"reservoir_cases":[
+  {"id":"lean","activities":{"H":0.5},"evidence":"synthetic dilute H"},
+  {"id":"rich","activities":{"H":2.0},"evidence":"synthetic concentrated H"}
+]}}}}
+```
+
+Check `neb_reference.channels` and each row's `reservoir`. The model uses
+Eyring rates (kBT/h, unit transmission) at the reviewed temperature, not
+fitted prefactors. This is not constant-potential barrier evidence. Changing
+reservoir activity affects mass action, not the stored standard barriers.
+Do not use one report across temperatures or apply a second potential-response
+grid. Inspect `page:{"limit":1,"detail":"full","offset":0}` for
+`prediction.rates[].neb_evidence`, including source direction, frequency hashes
+and the adjustment of the reverse barrier for the network endpoints.
+
+### Other backend interfaces
+
 The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.
 
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-reaction-kinetics`定位题号，按记录和版本复核。历史案例不代表当前计算。

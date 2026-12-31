@@ -274,6 +274,8 @@ def recorded_sweep(
         series=series, source_ranges=sources, excluded_pages=excluded, missing_ranges=missing,
         failed_indices=failed, conflict_indices=sorted(conflicts), duplicate_indices=sorted(duplicates - conflicts),
     )
+    if "neb_reference" in base:
+        result["neb_reference"] = base["neb_reference"]
     if options.metric in CONTROL_METRICS:
         result["definition"] = "-k_B T d ln(target) / d G_TS; fixed state energies"
         result["target"] = ("net molar share of reviewed products"

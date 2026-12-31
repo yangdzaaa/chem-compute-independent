@@ -1,6 +1,7 @@
 """Bounded pages of independent mean-field conditions."""
 
 import json
+from collections.abc import Callable
 from hashlib import sha256
 from typing import Any, Literal, Self
 
@@ -15,7 +16,7 @@ from .kinetic_conditions import (
     with_reservoir_activities,
 )
 from .kinetic_handoff import Input, Name
-from .open_kinetics import OpenNetwork, Positive
+from .open_kinetics import OpenNetwork, Positive, attach_neb_evidence
 
 
 class TemperatureCase(Input):
@@ -179,6 +180,8 @@ class SweepNetwork(OpenNetwork):
     system_ref, a complete free_energy receipt and species (one name, or a
     list matching all its surface states). List mode can supply absent surface
     records. Use reference rows, not shifted plot energies; omit bound g_ev.
+    An isothermal step may obtain forward_barrier_ev from the same reviewed
+    steps[].neb handoff as a single condition, before schema validation.
     """
 
     che: Conditions | None = None
@@ -370,10 +373,54 @@ def sweep_base(cfg: SweepNetwork) -> tuple[dict[str, Any], str]:
     return base, sha256(serialized).hexdigest()
 
 
+def prepare_sweep(
+    data: dict[str, Any],
+) -> tuple[SweepNetwork, dict[str, Any], str, dict[str, Any]]:
+    """Resolve isothermal surface hops once, before typed grid validation."""
+    bindings = [s["neb"] for s in data.get("steps", []) if isinstance(s, dict) and "neb" in s]
+    evidence: dict[str, Any] = {}
+    if bindings:
+        from .periodic_handoff import bind_neb
+
+        if "potential_response" in data:
+            raise ValueError("potential_energy_grid_cannot_reapply_CHE_or_NEB")
+        if (data.get("condition_sweep") or {}).get("temperatures"):
+            raise ValueError("neb_sweep_requires_matched_temperature_specific_barriers")
+        bind: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]] = bind_neb
+        data, evidence = bind(data)
+    cfg = SweepNetwork.model_validate(data)
+    base, digest = sweep_base(cfg)
+    if bindings:
+        # Do not page across different evidence with coincidentally equal barriers.
+        source = json.dumps([digest, bindings], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        digest = sha256(source.encode()).hexdigest()
+    return cfg, base, digest, evidence
+
+
+def _neb_summary(cfg: SweepNetwork, channels: dict[str, Any]) -> dict[str, Any]:
+    # Report the reference barriers, not a coverage-dependent instantaneous rate.
+    result = {}
+    for step in cfg.steps:
+        if step.ts not in channels:
+            continue
+        evidence = channels[step.ts]
+        result[step.ts] = dict(
+            qualification_id=evidence["qualification_id"],
+            source_endpoint_species=evidence["source_endpoint_species"],
+            network_forward_source_direction=evidence["network_forward_source_direction"],
+            temperature_k=step.temperature_k, reaction_free_energy_ev=evidence["network_reaction_ev"],
+            forward_barrier_ev=step.forward_barrier_ev,
+            reverse_barrier_ev=step.forward_barrier_ev - evidence["network_reaction_ev"],
+            reverse_barrier_adjustment_ev=evidence["reverse_barrier_adjustment_ev"],
+            constant_potential_barrier=False,
+        )
+    return dict(scope="reference_barriers", rate_model="Eyring", prefactor="k_B*T/h",
+                transmission_coefficient=1.0, channels=result)
+
+
 def condition_sweep(data, solve):
     """Solve just the selected Cartesian product slice, starting each condition independently."""
-    cfg = SweepNetwork.model_validate(data)
-    base, grid_sha256 = sweep_base(cfg)
+    cfg, base, grid_sha256, channels = prepare_sweep(data)
     context = _condition_context(cfg)
     grid, page = cfg.condition_sweep, cfg.page
     cases = grid.temperatures or [None]
@@ -424,6 +471,8 @@ def condition_sweep(data, solve):
             row["reservoir"] = reservoir.model_dump()
         try:
             prediction = solve(document)
+            if channels and page.detail == "full":
+                attach_neb_evidence(prediction, channels)
             row["status"] = "evaluated"
             row["prediction"] = (
                 prediction
@@ -482,6 +531,7 @@ def condition_sweep(data, solve):
         scientific_qualification="not_evaluated",
         conditions=rows,
         condition_context=context,
+        **({"neb_reference": _neb_summary(cfg, channels)} if channels else {}),
         **({"plot": _page_plot(page.plot, rows, context, grid_sha256, total)} if page.plot else {}),
         next_cursor=cursor.model_dump() if cursor else None,
     )

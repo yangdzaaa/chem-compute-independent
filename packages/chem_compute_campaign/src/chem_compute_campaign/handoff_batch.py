@@ -5,6 +5,7 @@ import json
 from collections import OrderedDict
 from threading import Lock
 from time import monotonic
+from typing import Any
 
 from .bridge_snapshot import Snapshot, same_input
 from .task_evidence import dependency_order, source_issue
@@ -174,7 +175,9 @@ def _with_md_parent(item, source_id, by_id, parents):
     return dict(item, handoff=handoff)
 
 
-def _with_energy_parents(child, by_id, results):
+def _with_energy_parents(
+    child: dict[str, Any], by_id: dict[str, Any], results: dict[str, Any],
+) -> dict[str, Any]:
     parents = child.get("_parent_digests", {})
     handoff = dict(child["handoff"])
     if child.get("task_family") != "microkinetics" or handoff.get("model") != "open":
@@ -486,8 +489,12 @@ def replay(task, invoke):
             if child.get("system_ref") != by_id[source].get("system_ref"):
                 raise ValueError("cantera_bridge_system_mismatch")
             parent = results[source]["required_followups"][0]
+            original = by_id[source]
+            if "condition_index" in link and "neb_from_task_ids" in original:
+                parents = {key: fingerprints[key] for key in graph[source]}
+                original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
             handoff, observed, context = bind_cantera(
-                child["handoff"], parent, by_id[source]["handoff"], link,
+                child["handoff"], parent, original["handoff"], link,
             )
             attempts += 1
             response = invoke({"task": dict(child, handoff=handoff)})

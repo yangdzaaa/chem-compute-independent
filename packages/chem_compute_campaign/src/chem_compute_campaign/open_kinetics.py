@@ -1037,6 +1037,26 @@ def _surface_amount_scale(
     return np.asarray(np.minimum(1.0, limits.min(axis=0)), dtype=np.float64)
 
 
+def attach_neb_evidence(result: dict[str, Any], evidence: dict[str, Any]) -> None:
+    """Join only the channels already direction-checked against this open network."""
+    for rate in result.get("rates", []):
+        if rate["ts"] in evidence:
+            channel = evidence[rate["ts"]]
+            rate["neb_evidence"] = channel
+            rate.update(channel.get("network_entropy", {}))
+            rate.update(
+                channel.get(
+                    "network_enthalpy",
+                    dict(
+                        reaction_enthalpy_kj_mol=None,
+                        reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
+                    ),
+                )
+            )
+    if "strata" in result:
+        result["neb_evidence"] = evidence
+
+
 def open_transient(data, *, integrate_flux=False, linearize=False):
     if "condition_sweep" in data:
         from .kinetic_sweep import condition_sweep
@@ -1081,22 +1101,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
 
         request, evidence = bind_neb(data)
         result = open_transient(request, integrate_flux=integrate_flux, linearize=linearize)
-        for rate in result.get("rates", []):
-            if rate["ts"] in evidence:
-                channel = evidence[rate["ts"]]
-                rate["neb_evidence"] = channel
-                rate.update(channel.get("network_entropy", {}))
-                rate.update(
-                    channel.get(
-                        "network_enthalpy",
-                        dict(
-                            reaction_enthalpy_kj_mol=None,
-                            reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
-                        ),
-                    )
-                )
-        if "strata" in result:
-            result["neb_evidence"] = evidence
+        attach_neb_evidence(result, evidence)
         return result
     if "steady_review" in data:
         from .kinetic_conditions import steady_review

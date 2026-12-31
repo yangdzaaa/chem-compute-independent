@@ -8,7 +8,7 @@ from .open_kinetics import net_product_selectivity, resolved_open_network
 def _grid_point(
     source: dict[str, Any], page: dict[str, Any], index: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    from .kinetic_sweep import SweepNetwork, _temperature_document, sweep_base
+    from .kinetic_sweep import _temperature_document, prepare_sweep
 
     if type(index) is not int or page.get("type") != "open_condition_sweep":
         raise ValueError("cantera_condition_requires_recorded_grid_index")
@@ -27,8 +27,7 @@ def _grid_point(
 
     # Summary rows omit the reaction document. Rebuild it only from the
     # exact input grid, not from a convenient baseline at another temperature.
-    cfg = SweepNetwork.model_validate(source)
-    base, identity = sweep_base(cfg)
+    cfg, base, identity, _ = prepare_sweep(source)
     if identity != page["grid_sha256"]:
         raise ValueError("cantera_condition_grid_mismatch")
     cases = cfg.condition_sweep.temperatures
