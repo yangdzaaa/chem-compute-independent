@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import io
+import json
 import posixpath
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
+from chem_compute_core.runtime_support import normalize_remote_target, quote_linux_args
 from chem_compute_core.slurm_queue import normalize_scheduler_workdir
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from remote_log_tail import (
@@ -36,7 +42,7 @@ _START = re.compile(
     re.M,
 )
 _RUNTIME = re.compile(
-    r"^CHEM_RUNTIME mpi_type=([\w.-]+) ntasks=(\d+|unknown) pmi_library=([\w.+/ :\-]{1,512})$",
+    r"^CHEM_RUNTIME mpi_type=([\w.-]+) ntasks=(\d{1,9}|unknown) pmi_library=([\w.+/ :\-]{1,512})$",
     re.M,
 )
 
@@ -77,7 +83,13 @@ def vasp_launch_evidence(delegated: dict[str, Any]) -> list[dict[str, Any]]:
                     row.update(engine_header_observed=True, phase="engine_initialized")
                 if summary.get("electronic_step") or summary.get("ionic_steps_completed"):
                     row.update(electronic_step_observed=True, phase="electronic_iteration_observed")
-        if diagnosis.get("job_id") == job_id:
+        if diagnosis.get("job_id") == job_id and state in {"failed", "cancelled"}:
+            directory = item.get("workdir")
+            digest = diagnosis.get("signal_workdir_sha256")
+            if (job.get("WorkDir") and directory != job["WorkDir"]) or (
+                digest and (not directory or hashlib.sha256(normalize_scheduler_workdir(directory).encode()).hexdigest() != digest)
+            ):
+                continue
             row["startup"] = diagnosis.get("startup")
             if diagnosis.get("failure_domain") == "cluster_environment":
                 row.update(phase="environment_failure", next_action="verify_environment_before_followups")
@@ -91,6 +103,152 @@ def vasp_launch_evidence(delegated: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _rank_signals(stream, size):
+    """Portable bounded reducer for local tails and version-checked remote reads."""
+    import re
+
+    rank_re = re.compile(rb"\brank\s*[:=#]?\s*(\d{1,9})\b|^\s*\[(\d{1,9})\]", re.I)
+    killed = re.compile(rb"KILLED BY SIGNAL:\s*(\d{1,2})\b")
+    electronic = re.compile(rb"^\s*(?:DAV|RMM|CGA):\s*\d+")
+    ionic = re.compile(rb"^\s*\d+\s+F=")
+    startup = re.compile(rb"^\s*(?:CHEM_START|vasp\.\d)")
+    records, counts, ranks = {}, {}, {}
+    phase = first_phase = first = pending = None
+    anonymous = conflict = restarted = False
+    end = min(size, 64 * 1024 * 1024)
+    complete = size == end
+    continuation = False
+    while stream.tell() < end:
+        line = stream.readline(min(65536, end - stream.tell()))
+        if not line:
+            complete = False
+            break
+        fragment = continuation
+        continuation = not line.endswith(b"\n")
+        if fragment or continuation:
+            # Never turn the prefix of a cut signal 11 into signal 1.
+            complete = False
+            pending = None
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith((b"DAV", b"RMM", b"CGA")) and electronic.match(line):
+            phase = "electronic"
+        elif stripped[:1].isdigit() and ionic.match(line):
+            phase = "ionic"
+        elif stripped.rstrip().lower() == b"entering main loop":
+            phase = None
+        elif stripped.startswith((b"CHEM_START", b"vasp.")) and startup.match(line):
+            if first is not None or phase in ("electronic", "ionic"):
+                restarted = True
+            phase = "startup"
+        if b"KILLED BY SIGNAL:" not in line and b"PID" not in line:
+            pending = None
+            continue
+        match = rank_re.search(line)
+        rank = int(match[1] or match[2]) if match else None
+        signal = killed.search(line)
+        if not signal:
+            # Intel MPI prints the RANK / PID header immediately before its signal.
+            pending = rank if rank is not None and b"PID" in line.upper() else None
+            continue
+        if rank is None:
+            rank = pending
+        pending = None
+        number = int(signal[1])
+        key = str(number)
+        records[key] = records.get(key, 0) + 1
+        if first is None:
+            first, first_phase = number, phase
+        if rank is None:
+            anonymous = True
+        elif rank in ranks:
+            # A rank has one terminal outcome. Keep its first report and flag contradictions.
+            conflict |= ranks[rank] != number
+            continue
+        elif len(ranks) >= 65536:
+            complete = False
+            break
+        else:
+            ranks[rank] = number
+        counts[key] = counts.get(key, 0) + 1
+    return dict(records=records, counts=counts, first=first, phase=first_phase or "unknown",
+                complete=complete, conflict=conflict, restarted=restarted,
+                unit="mixed" if anonymous and ranks else "records" if anonymous else "ranks")
+
+
+def _read_rank_signals():
+    """Read just the same regular file as the first, path-guarded observation."""
+    import json
+    import os
+    import stat
+    import sys
+
+    directory, name, version = sys.argv[1:4]
+    expected = json.loads(version)
+
+    def matches(st):
+        return stat.S_ISREG(st.st_mode) and [
+            st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        ] == expected
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    for part in directory.strip("/").split("/"):
+        child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+        os.close(parent)
+        parent = child
+    with os.fdopen(os.open(name, flags | os.O_NONBLOCK, dir_fd=parent), "rb") as stream:
+        if not matches(os.fstat(stream.fileno())):
+            sys.exit(1)
+        summary = _rank_signals(stream, expected[2])
+        if not matches(os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            sys.exit(1)
+    print(json.dumps(dict(summary, file_version=expected, name=name)))
+
+
+def _signal_evidence(row, workdir, run):
+    scan = row["scan"]
+    # A complete tail needs no additional transport. A clipped one cannot
+    # establish process identity from the shared scanner's first eight offsets.
+    head, tail = row.get("head", "").encode(), row["text"].encode()
+    offset = row["offset_bytes"]
+    if not offset or (len(head) >= offset and len(head) == 8192 and len(tail) == row["captured_bytes"]
+                      and head[offset:] == tail[:len(head) - offset]):
+        data = head[:offset] + tail
+        summary = _rank_signals(io.BytesIO(data), len(data))
+    else:
+        summary = None
+        if row.get("file_version"):
+            source = inspect.getsource(_rank_signals) + "\n" + inspect.getsource(_read_rank_signals)
+            command = quote_linux_args(["python3", "-c", source + "\n_read_rank_signals()", workdir,
+                                        row["name"], json.dumps(row["file_version"]), "signals"])
+            receipt = run(command)
+            if isinstance(receipt, dict) and complete_remote_receipt(receipt):
+                output = receipt.get("stdout")
+                if isinstance(output, str) and len(output) <= 4096:
+                    summary = json.loads(output)
+                    if (not isinstance(summary, dict) or summary.get("name") != row["name"]
+                            or summary.get("file_version") != row["file_version"]):
+                        return {}
+    if not isinstance(summary, dict):
+        return {}
+    counts = summary.get("counts")
+    first = summary.get("first")
+    if (not isinstance(counts, dict) or type(first) is not int or first <= 0 or str(first) not in counts
+            or first != scan["first"] or summary.get("phase") not in ("unknown", "startup", "electronic", "ionic")
+            or summary.get("unit") not in ("records", "mixed", "ranks")
+            or any(type(v) is not int or not 0 < v <= scan["counts"].get(k, 0) for k, v in counts.items())):
+        return {}
+    complete = (scan["complete"] and summary.get("complete") is True and summary.get("conflict") is False
+                and summary.get("restarted") is False
+                and summary.get("records") == scan["counts"] and set(counts) == set(scan["counts"]))
+    return dict(signal_counts=counts, first_observed_signal=first,
+                phase="unknown" if summary.get("restarted") else summary["phase"],
+                signal_scan_complete=complete, signal_count_unit=summary["unit"],
+                signal_multiple_launches=summary.get("restarted") is True,
+                signal_rank_conflict=summary.get("conflict") is True)
+
+
 def quantum_failure_diagnosis(
     *,
     engine: str,
@@ -100,10 +258,10 @@ def quantum_failure_diagnosis(
     run_remote: Callable[..., dict[str, Any]],
 ) -> dict[str, Any] | None:
     jobs = observation.get("jobs") or []
-    if len(jobs) != 1 or jobs[0].get("status") not in {"failed", "cancelled"}:
+    if len(jobs) != 1 or not isinstance(jobs[0], dict) or jobs[0].get("status") not in {"failed", "cancelled"}:
         return None
     job = jobs[0]
-    if job.get("terminal_confirmed") is not True:
+    if job.get("terminal_confirmed") is not True or not job.get("job_id"):
         return None
     names = ["OUTCAR", "stdout", "stderr"] if engine == "vasp" else ["stdout", "stderr"]
     if engine == "vasp" and re.fullmatch(r"[0-9]+", str(job.get("job_id") or "")):
@@ -117,28 +275,54 @@ def quantum_failure_diagnosis(
         workdirs = arguments.get("workdirs") or []
         workdir = workdirs[0] if len(workdirs) == 1 else None
     reason = "task_directory_unavailable"
+    details = {"scheduler_exit_code": job.get("exit_code")} if engine == "vasp" else {}
+    signal_source = f"slurm-{job['job_id']}.out" if engine == "vasp" else None
+    signal_row = None
     if job.get("source_kind") == "remote" and isinstance(workdir, str) and workdir:
         scheduler_dir = job.get("workdir")
         reason = "scheduler_workdir_conflict"
         directory_key = normalize_scheduler_workdir(workdir)
-        if directory_key and (not scheduler_dir or normalize_scheduler_workdir(str(scheduler_dir)) == directory_key):
+        expected_jobs = arguments.get("job_ids", observation.get("job_ids"))
+        target = arguments.get("target")
+        site = job.get("target") or observation.get("target")
+        if (job.get("conflicts") or job.get("identity") == "mismatch"
+                or (site and target and normalize_remote_target(site) != normalize_remote_target(target))
+                or (expected_jobs is not None and (not isinstance(expected_jobs, (tuple, list))
+                    or len(expected_jobs) != 1 or str(expected_jobs[0]) != str(job["job_id"])))):
+            reason = "scheduler_identity_conflict"
+        elif directory_key and (not scheduler_dir or normalize_scheduler_workdir(str(scheduler_dir)) == directory_key):
             reason = "log_read_unavailable"
             try:
-                command = build_remote_log_tail_command(
+                timeout = min(int(arguments.get("timeout_seconds") or 30), 30)
+                started = time.monotonic()
+
+                def run(command):
+                    remaining = timeout - int(time.monotonic() - started)
+                    if remaining <= 0:
+                        return {}
+                    return run_remote(
+                        target=arguments.get("target"), remote_command=command,
+                        timeout_seconds=remaining, expected_outputs=[],
+                        tool_id=f"{engine}-failure-logs", side_effect_level="P3_remote_probe",
+                    ) or {}
+
+                execution = run(build_remote_log_tail_command(
                     workdir=workdir, names=names, remote_root=remote_root, scan_signals=engine == "vasp"
-                )
-                execution = run_remote(
-                    target=arguments.get("target"),
-                    remote_command=command,
-                    timeout_seconds=min(int(arguments.get("timeout_seconds") or 30), 30),
-                    expected_outputs=[],
-                    tool_id=f"{engine}-failure-logs",
-                    side_effect_level="P3_remote_probe",
-                )
-                if complete_remote_receipt(execution):
+                ))
+                if isinstance(execution, dict) and complete_remote_receipt(execution):
                     rows = decode_remote_log_tails(str(execution.get("stdout") or ""), names=names)
                     reason = "bounded_log_observation"
-            except (OSError, ValueError, RuntimeError):
+                    signal_row = next((r for r in rows if r["name"] == signal_source and r["status"] == "observed"), None)
+                    if signal_row and (signal_row.get("scan") or {}).get("counts"):
+                        details.update(signal_scan_complete=False,
+                                       signal_mtime_ns=signal_row["mtime_ns"],
+                                       signal_workdir_sha256=hashlib.sha256(directory_key.encode()).hexdigest())
+                        if scheduler_dir:
+                            details["signal_source"] = signal_source
+                        if target:
+                            details["signal_target_sha256"] = hashlib.sha256(normalize_remote_target(target).encode()).hexdigest()
+                        details.update(_signal_evidence(signal_row, workdir, run))
+            except (OSError, ValueError, RuntimeError, RecursionError):
                 pass  # Supplemental logs never erase a confirmed scheduler state.
     observations = []
     scheduler_code = {
@@ -155,22 +339,17 @@ def quantum_failure_diagnosis(
             {"code": scheduler_code, "source": "scheduler", "certainty": "observed"}
         )
     startup = {}
-    details = {}
     # Generic stdout/stderr can outlive several attempts. Do not mix their
     # signal streams with the job-specific scan or count mirrored logs twice.
-    signal_source = next((
-        item["name"] for item in rows if item["status"] == "observed"
-        and item["name"] == f"slurm-{job['job_id']}.out" and (item.get("scan") or {}).get("counts")
-    ), None)
     for row in rows:
         if row["status"] != "observed":
             continue
-        text = row.get("head", "") + "\n" + row["text"]
+        text = row["text"]
+        if row.get("truncated") and row.get("head"):
+            # Clipping can create fake start-of-line markers at either boundary.
+            text = row["head"].rpartition("\n")[0] + "\n" + text.partition("\n")[2]
         if engine == "vasp":
             from chem_compute_vasp.input_validation import launch_fingerprint
-
-            if fingerprint := launch_fingerprint(text):
-                startup["fingerprint"] = fingerprint
             from chem_compute_vasp.text_output import (
                 STDERR_ERROR_PATTERNS,
                 collect_outcar_error_markers,
@@ -180,34 +359,39 @@ def quantum_failure_diagnosis(
                 set(collect_outcar_error_markers(text))
                 | {code for code, pattern in STDERR_ERROR_PATTERNS if pattern.search(text)}
             )
-            if limits := re.search(r"(?m)^CHEM_LIMITS stack_kib=(unlimited|\d+) threads=(\d+) binary=([\w./+-]+)$", text):
+            if signal_row and row is not signal_row:
+                # Keep independent engine symptoms, without importing a prior
+                # attempt's launcher, environment or signal into this allocation.
+                observations.extend(
+                    {"code": f"vasp_{code}", "source": row["name"], "certainty": "symptom"}
+                    for code in markers if code != "segmentation_fault"
+                    and f"vasp_{code}" not in _CLUSTER_ENVIRONMENT_FAILURES
+                )
+                continue
+            if fingerprint := launch_fingerprint(text):
+                startup["fingerprint"] = fingerprint
+            if limits := re.search(r"(?m)^CHEM_LIMITS stack_kib=(unlimited|\d+) threads=(\d{1,9}) binary=([\w./+-]+)$", text):
                 startup.update(stack_limit=limits[1], threads=int(limits[2]), binary=limits[3])
             if version := re.search(r"(?im)^\s*vasp\.([0-9.]+)", text):
                 startup["vasp_version"] = version[1]
             if re.search(r"(?im)^\s*vasp_stack_limit_failed\s*$", text):
                 markers.append("stack_limit_failed")
-            scan = row.get("scan")
-            if signal_source and row["name"] != signal_source:
-                scan = None
+            counts = details.get("signal_counts")
+            if counts:
+                first = details["first_observed_signal"]
                 markers = [marker for marker in markers if marker != "segmentation_fault"]
-            if scan and scan["counts"]:
-                counts = scan["counts"]
-                details.update(signal_counts=counts, signal_source=row["name"], first_observed_signal=scan["first"],
-                               signal_scan_complete=scan["complete"], phase=scan["phase"] or "unknown",
-                               scheduler_exit_code=job.get("exit_code"))
                 if "11" in counts:
-                    if "segmentation_fault" not in markers:
-                        markers.append("segmentation_fault")
+                    markers.append("segmentation_fault")
                     details.update(failure_class="vasp_segmentation_fault",
-                                   possible_mpi_cleanup=scan["first"] == 11 and "9" in counts)
+                                   possible_mpi_cleanup=details["signal_scan_complete"] and first == 11 and "9" in counts)
                 else:
-                    details["failure_class"] = "signal_" + str(scan["first"])
+                    details["failure_class"] = "signal_" + str(first)
             if match := _MISSING_LIBRARY.search(text):
                 if "shared_library_missing" in markers:
                     markers.remove("shared_library_missing")
                 markers.append("dynamic_library_missing")
                 startup["missing_library"] = match[1]
-            if observed := re.search(r"(?im)^\s*running\s+(\d+)\s+(?:mpi-ranks|total cores|cores)", text):
+            if observed := re.search(r"(?im)^\s*running\s+(\d{1,9})\s+(?:mpi-ranks|total cores|cores)", text):
                 startup["observed_mpi_ranks"] = int(observed[1])
             if context := _START.search(text):
                 startup.update(dict(zip(("node", "launcher", "executable", "module"), context.groups(), strict=True)))
@@ -227,9 +411,8 @@ def quantum_failure_diagnosis(
         # separate observations. Never prescribe a stack retry from the latter.
         details.update(failure_class=scheduler_code, failure_domain="resource",
                        next_action="review_memory_allocation_and_peak_usage")
-    elif engine == "vasp" and any(o["code"] == "vasp_segmentation_fault" for o in observations):
-        details["failure_class"] = "vasp_segmentation_fault"
-        details.setdefault("phase", "unknown")
+    elif (engine == "vasp" and job.get("raw_state") == "FAILED"
+          and details.get("first_observed_signal") == 11 and details.get("signal_scan_complete") is True):
         details["recovery"] = {
             "mode": "preview_only",
             "check": ["per_image_electronic_progress", "restart_geometry_validity",

@@ -1,5 +1,7 @@
 """Read-only wording over existing engine observations; never a scientific gate."""
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from math import isfinite
@@ -89,6 +91,41 @@ def diagnostic_needs_attention(code: str) -> bool:
     return _MESSAGES.get(code, ("review", ""))[0] == "review"
 
 
+def _signal_context(value: Mapping[str, Any]) -> dict[str, str]:
+    """Keep comparable launch settings without persisting paths or free-form probes."""
+    startup = value.get("startup")
+    startup = startup if isinstance(startup, Mapping) else {}
+    fp = startup.get("fingerprint")
+    saved = value.get("signal_context")
+    fields = dict(saved) if isinstance(saved, Mapping) else {}
+    if isinstance(fp, Mapping):
+        fields.update(fp)
+    for key in ("node", "vasp_version", "stack_limit", "mpi_type"):
+        if key in startup:
+            fields[key] = startup[key]
+    context = {}
+    for key, pattern in {
+        "vasp_version": r"\d{1,4}(?:\.\d{1,4}){1,3}",
+        "stack_limit": r"unlimited|\d{1,12}",
+        "mpi_type": r"[\w.+-]{1,48}",
+        "node": r"[\w.-]{1,128}",
+        "LSCALAPACK": r"(?i)\.?(?:true|false|t|f)\.?",
+        **dict.fromkeys(("NPAR", "NCORE", "KPAR", "IMAGES", "ranks", "ranks_per_image", "threads"), r"\d{1,9}"),
+        **dict.fromkeys(("input_sha256", "binary_sha256", "script_sha256", "compiler_sha256",
+                         "launcher_version_sha256", "library_sha256"), "[a-f0-9]{64}"),
+    }.items():
+        item = fields.get(key)
+        if isinstance(item, str) and re.fullmatch(pattern, item) and item.lower() != "unknown":
+            context[key] = item
+    for key in ("compiler", "launcher_version", "library"):
+        item = fields.get(key)
+        parts = item if key == "library" else [item]
+        if (isinstance(parts, list) and 0 < len(parts) <= 24
+                and all(isinstance(p, str) and 0 < len(p) <= 320 for p in parts)):
+            context[key + "_sha256"] = hashlib.sha256(json.dumps(sorted(set(parts))).encode()).hexdigest()
+    return context
+
+
 def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[str, Any]:
     """Keep only fixed failure codes and bounded log-observation metadata.
 
@@ -139,15 +176,39 @@ def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[s
         "logs": logs,
     }
     if schema_version == "chem.compute.vasp.failure-diagnosis.v1":
+        exit_code = value.get("scheduler_exit_code")
+        if isinstance(exit_code, str) and re.fullmatch(r"\d{1,3}:\d{1,3}", exit_code):
+            output["scheduler_exit_code"] = exit_code
         counts = value.get("signal_counts")
         if isinstance(counts, Mapping):
             output["signal_counts"] = {
-                k: v for k, v in counts.items() if k in {"11", "9"} and type(v) is int and 0 < v <= 10**7
+                k: v for k, v in counts.items() if isinstance(k, str) and re.fullmatch(r"[1-9]\d?", k)
+                and type(v) is int and 0 < v <= 10**7
             }
+            first = value.get("first_observed_signal")
+            if type(first) is int and str(first) in output["signal_counts"]:
+                output["first_observed_signal"] = first
+                output["failure_class"] = f"signal_{first}"
             if "11" in output["signal_counts"]:
                 output["failure_class"] = "vasp_segmentation_fault"
             if value.get("phase") in ("startup", "electronic", "ionic", "unknown"):
                 output["phase"] = value["phase"]
+            for key in ("signal_scan_complete", "possible_mpi_cleanup", "signal_rank_conflict", "signal_multiple_launches"):
+                if type(value.get(key)) is bool:
+                    output[key] = value[key]
+            if value.get("signal_count_unit") in ("records", "mixed", "ranks"):
+                output["signal_count_unit"] = value["signal_count_unit"]
+            if type(value.get("signal_mtime_ns")) is int and 0 < value["signal_mtime_ns"] < 2**63:
+                output["signal_mtime_ns"] = value["signal_mtime_ns"]
+            for key in ("signal_workdir_sha256", "signal_target_sha256"):
+                digest = value.get(key)
+                if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest):
+                    output[key] = digest
+            source = value.get("signal_source")
+            if source and source != f"slurm-{diagnosis_job_id}.out":
+                output["signal_scan_complete"] = False
+            if context := _signal_context(value):
+                output["signal_context"] = context
         if {"code": "scheduler_out_of_memory"} in observations:
             output["failure_class"] = "scheduler_out_of_memory"
     failure_domain = value.get("failure_domain")
@@ -160,6 +221,7 @@ def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[s
     if log_observation in {
         "task_directory_unavailable",
         "scheduler_workdir_conflict",
+        "scheduler_identity_conflict",
         "log_read_unavailable",
         "bounded_log_observation",
     }:

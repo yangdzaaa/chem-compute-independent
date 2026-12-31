@@ -27,6 +27,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
     normalize_execution_mode,
 )
+from chem_compute_core.slurm_queue import normalize_scheduler_workdir
 from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_task_store import read_task_authority_page, selected_latest_tasks
 from chem_mcp_shared import (
@@ -46,6 +47,7 @@ from project_monitor_values import _json_bytes, _parse_utc_timestamp
 from project_status_overview_anomalies import ANOMALY_REASONS, anomaly_reasons, reason_unconfirmed
 from project_status_overview_evidence import (
     SnapshotRows,
+    _instant,
     allocation_matches,
     enrich_native_evidence,
     local_vasp_status,
@@ -1877,23 +1879,105 @@ def _observe(
     return result
 
 
-def _repeated_signals(rows):
+def _current_failure(row, issue):
+    if (row.get("engine", "vasp") != "vasp" or row.get("identity", "matched") != "matched"
+            or row.get("status", "failed") != "failed" or row.get("terminal_unconfirmed")
+            or row.get("scheduler_terminal_confirmed") is False or row.get("binding_change") not in (None, "added")
+            or issue.get("signal_scan_complete") is not True or issue.get("signal_rank_conflict")
+            or issue.get("signal_multiple_launches")
+            or issue.get("phase") not in ("startup", "electronic", "ionic")):
+        return False
+    counts = issue.get("signal_counts")
+    first = issue.get("first_observed_signal")
+    if (not isinstance(counts, dict) or type(first) is not int or str(first) not in counts
+            or any(type(n) is not int or n <= 0 for n in counts.values())):
+        return False
+    expected = "vasp_segmentation_fault" if "11" in counts else f"signal_{first}"
+    if issue.get("failure_class") not in (expected, "scheduler_out_of_memory"):
+        return False
+    path = row.get("workdir")
+    digest = issue.get("signal_workdir_sha256")
+    if path and digest and (not isinstance(path, str)
+                            or hashlib.sha256(normalize_scheduler_workdir(path).encode()).hexdigest() != digest):
+        return False
+    # A recycled id may point to the same directory, even without a prior overview.
+    offset = 0 if row.get("scheduler_timezone") == "UTC" else row.get("scheduler_utc_offset_seconds")
+    started = _instant(row.get("allocation_epoch") or row.get("allocation_submit_time"), offset)
+    if started is not None:
+        modified = issue.get("signal_mtime_ns")
+        observed = _instant(row["recorded_evidence"].get("observed_at"), None)
+        if (type(modified) is int and modified / 1e9 < started) or (observed is not None and observed < started):
+            return False
+    return True
+
+
+def _repeated_signals(rows, default_target=None, *, page=None):
+    """Compare symptoms across distinct allocations, never infer a common cause."""
     groups = {}
+    seen = {}
+    conflicts = set()
     for row in rows:
-        issue = (row.get("recorded_evidence") or {}).get("failure") or {}
-        if (not issue.get("signal_counts") or not issue.get("failure_class")
-                or row.get("identity") == "mismatch" or row.get("status") in {"running", "pending"}):
+        job = str(row.get("job_id") or "")
+        target = row.get("site") or row.get("target") or default_target
+        identity = (target, job)
+        issue = (row.get("recorded_evidence") or {}).get("failure")
+        if not job or not isinstance(issue, dict) or not _current_failure(row, issue):
+            conflicts.add(identity)
             continue
-        key = (issue["failure_class"], issue.get("phase", "unknown"))
-        node = issue.get("node") or row.get("node") or (row.get("resources") or {}).get("node_list")
-        job_key = (row.get("target"), row["job_id"])
-        groups.setdefault(key, {})[job_key] = node if isinstance(node, str) else None
-    return [
-        {"failure_class": code, "phase": phase,
-         "jobs": [{"target": target, "job_id": job, "node": node} for (target, job), node in jobs.items()],
-         "cross_node": len(set(jobs.values()) - {None, ""}) > 1, "root_cause_confirmed": False}
-        for (code, phase), jobs in groups.items() if len(jobs) > 1
-    ]
+        context = issue.get("signal_context") or {}
+        if not isinstance(context, dict) or not all(isinstance(v, str) for v in context.values()):
+            conflicts.add(identity)
+            continue
+        version = context.get("vasp_version")
+        key = (issue["failure_class"], issue["phase"], issue["first_observed_signal"], version)
+        node = row.get("node") or (row.get("resources") or {}).get("node_list") or issue.get("node")
+        item = dict(target=target, job_id=job, node=node if isinstance(node, str) else None,
+                    signal_counts=issue["signal_counts"], signal_count_unit=issue.get("signal_count_unit"),
+                    scheduler_exit_code=issue.get("scheduler_exit_code"), context=context)
+        binding = (key, item, row.get("workdir"), row.get("allocation_epoch"), row.get("allocation_submit_time"))
+        if identity in seen:
+            if seen[identity] != binding:
+                conflicts.add(identity)
+            continue
+        seen[identity] = binding
+        groups.setdefault(key, {})[identity] = item
+
+    visible = None if page is None else {
+        (row.get("site") or row.get("target") or default_target, str(row["job_id"])) for row in page
+    }
+    repeated = []
+    for (code, phase, first, version), members in groups.items():
+        jobs = [item for identity, item in members.items() if identity not in conflicts]
+        if len(jobs) < 2:
+            continue
+        nodes = {(item["target"], item["node"]) for item in jobs if item["node"]}
+        different, unknown = [], []
+        for field in ("input_sha256", "vasp_version", "binary_sha256", "script_sha256", "stack_limit", "mpi_type",
+                      "launcher_version_sha256", "library_sha256", "compiler_sha256", "NPAR", "NCORE", "KPAR",
+                      "LSCALAPACK", "threads", "ranks", "ranks_per_image"):
+            values = {item["context"].get(field) for item in jobs}
+            if None in values:
+                unknown.append(field)
+            if len(values - {None}) > 1:
+                different.append(field)
+        if any(not item["node"] for item in jobs):
+            unknown.append("node")
+        if len(nodes) > 1:
+            different.append("node")
+        # Aggregate over the entire cohort. Bound detailed launch context to the
+        # requested page so a large failure burst cannot swamp every receipt.
+        shown = jobs if visible is None else [j for j in jobs if (j["target"], j["job_id"]) in visible]
+        inputs = Counter(j["context"].get("input_sha256") for j in jobs)
+        for j in shown:
+            digest = j["context"].get("input_sha256")
+            j["matching_input_fingerprint_jobs"] = inputs[digest] if digest else None
+        repeated.append(dict(failure_class=code, phase=phase, first_observed_signal=first,
+                             vasp_version=version, jobs=shown, job_count=len(jobs),
+                             jobs_not_shown=len(jobs) - len(shown), cross_node=len(nodes) > 1,
+                             different_fields=different, unknown_fields=unknown,
+                             distinct_input_fingerprints=len(inputs.keys() - {None}),
+                             root_cause_confirmed=False))
+    return repeated
 
 
 def _failure_type(row):
@@ -2253,7 +2337,7 @@ def project_status_overview(args):
             anomalies=dict(raw_anomalies),
             anomaly_reason_counts=dict(reasons_count),
             **({"failure_types": dict(failure_types)} if failure_types else {}),
-            repeated_signals=_repeated_signals(rows),
+            repeated_signals=_repeated_signals(rows, result.get("target"), page=page),
             dependency_counts=dict(dependency_counts),
             progress_counts=dict(progress_counts),
             counts=dict(counts),
