@@ -8,6 +8,7 @@ from itertools import pairwise
 from pathlib import Path
 from stat import S_ISREG
 
+from chem_compute_vasp.band_path import advanced_band_source
 from chem_compute_vasp.calculation_analysis import (
     OUTCAR_METHOD_ARRAYS,
     OUTCAR_METHOD_SCALARS,
@@ -904,32 +905,42 @@ def vasp_family_result(
     if family == "dos_band":
         sampling = input_summary["input_settings"].get("kpoints") or {}
         line = bool(sampling.get("coordinate_system"))
-        if requested == "band" or (requested != "dos" and line):
+        icharg = int_or_none(incar.get("ICHARG"))
+        if requested != "dos" and line:
             effective_profile = normalize_profile(profile or "band")
-            if not line:
-                result["blockers"].append("band_path_requires_line_mode")
-            if int_or_none(incar.get("ICHARG")) != 11:
-                result["blockers"].append("band_path_requires_icharg11")
+            if icharg not in {10, 11, 12}:
+                result["blockers"].append("line_mode_requires_fixed_density")
+            elif icharg != 11:
+                result["warnings"].append("fixed_density_not_from_scf_chgcar")
+        elif requested == "band":
+            source = advanced_band_source(workdir, sampling, incar)
+            if not source:
+                result["blockers"].append("band_path_requires_line_mode_or_reviewed_points")
+            else:
+                effective_profile = normalize_profile(profile or "static")
+                result["details"]["band_path_candidate"] = source
+                result["warnings"].append("advanced_band_path_requires_review")
         if requested == "dos" and line:
             result["blockers"].append("vasp_dos_requires_brillouin_zone_sampling")
-        if int_or_none(incar.get("ICHARG")) in {1, 11}:
+        if icharg in {1, 10, 11}:
             # Remote snapshots intentionally carry metadata, not checkpoint bytes.
+            checkpoint = "WAVECAR" if icharg == 10 else "CHGCAR"
             if isinstance(remote_file_metadata, dict):
-                meta = remote_file_metadata.get("CHGCAR") or {}
+                meta = remote_file_metadata.get(checkpoint) or {}
                 size = meta.get("size")
-                charge_seen = meta.get("exists") is True and type(size) is int and size > 0
+                present = meta.get("exists") is True and type(size) is int and size > 0
             else:
                 try:
-                    charge = (workdir / "CHGCAR").lstat()
-                    charge_seen = S_ISREG(charge.st_mode) and charge.st_size > 0
+                    stat = (workdir / checkpoint).lstat()
+                    present = S_ISREG(stat.st_mode) and stat.st_size > 0
                 except OSError:
-                    charge_seen = False
-            result["details"]["nonempty_chgcar_seen"] = charge_seen
-            if not charge_seen:
+                    present = False
+            result["details"][f"nonempty_{checkpoint.lower()}_seen"] = present
+            if not present:
                 if mode == "preflight":
-                    result["blockers"].append("nonempty_chgcar_required_for_icharg")
+                    result["blockers"].append(f"nonempty_{checkpoint.lower()}_required_for_icharg")
                 else:
-                    result["warnings"].append("static_chgcar_prerequisite_not_seen")
+                    result["warnings"].append(f"static_{checkpoint.lower()}_prerequisite_not_seen")
     require_runbook_profile = False
     profile_summary = (
         vasp_validate_incar_profile(

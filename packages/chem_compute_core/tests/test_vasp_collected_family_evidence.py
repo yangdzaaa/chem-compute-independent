@@ -457,7 +457,7 @@ def test_preflight_distinguishes_band_and_scf_dos(route, tmp_path):
     incar = Incar.from_file(tmp_path / "INCAR")
     assert "NEDOS" not in incar and incar["ICHARG"] == 11 and not incar["LCHARG"]
     bad = route("vasp_input_bundle_compile", tmp_path, **args, incar_overrides={"ICHARG": 2})
-    assert "band_path_requires_icharg11" in bad["blockers"]
+    assert "line_mode_requires_fixed_density" in bad["blockers"]
 
     def check(**options):
         return route("vasp_task_family_check", tmp_path, case="band_preflight", **options)
@@ -472,7 +472,7 @@ def test_preflight_distinguishes_band_and_scf_dos(route, tmp_path):
     assert valid["profile"] == "band"
     assert "vasp_dos_requires_brillouin_zone_sampling" in check(task_family="dos")["blockers"]
     (tmp_path / "KPOINTS").write_text("Gamma\n0\nGamma\n4 4 1\n0 0 0\n")
-    assert "band_path_requires_line_mode" in check()["blockers"]
+    assert "band_path_requires_line_mode_or_reviewed_points" in check()["blockers"]
     charge.unlink()
     (tmp_path / "runbook.md").write_text("method_profile: dos\n")
     incar.update(ICHARG=2, NEDOS=101)
@@ -496,3 +496,56 @@ def test_band_checkpoint_snapshot_uses_metadata_without_fetching_charge(tmp_path
         result = family(tmp_path, "band", "preflight", remote_file_metadata=snapshot)
         assert result["details"]["nonempty_chgcar_seen"] == bool(size)
         assert ("nonempty_chgcar_required_for_icharg" in result["blockers"]) == (not size)
+
+
+def test_review_explicit_and_optional_band_routes_without_imposing_line_template(route, tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    line = "Band\n20\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    mesh = "Mesh\n0\nGamma\n2 2 1\n0 0 0\n"
+    weighted = (
+        "IBZ + path\n4\nReciprocal\n0 0 0 0.5\n0.5 0.5 0 0.5\n"
+        "0 0 0 0 ! G\n0.5 0 0 0 ! X\n"
+    )
+    common = "ENCUT=400\nEDIFF=1E-5\nNSW=0\n"
+    hybrid = common + "ICHARG=2\nLHFCALC=.TRUE.\nHFSCREEN=0.2\n"
+    incar = tmp_path / "INCAR"
+    primary = tmp_path / "KPOINTS"
+    opt = tmp_path / "KPOINTS_OPT"
+
+    def check(family="band"):
+        return route("vasp_task_family_check", tmp_path, case="band_preflight", task_family=family)
+
+    def audit():
+        result = route("vasp_task_readiness_audit", tmp_path, task_family="band", stage="preflight")
+        return {row["check_id"]: row["risk"] for row in result["findings"]}
+
+    incar.write_text(hybrid)
+    primary.write_text(weighted)
+    for source, family in (("mixed_weight_path", "hybrid"), ("optional_line_path", "hse")):
+        report = check()
+        assert not report["blockers"] and not check(family)["blockers"]
+        assert report["details"]["band_path_candidate"] == source
+        assert "advanced_band_path_requires_review" in report["warnings"]
+        assert audit()["kpoints.advanced_band_path"] == "REVIEW"
+        primary.write_text(mesh)
+        opt.write_text(line)
+    incar.write_text(hybrid + "LKPOINTS_OPT=.FALSE.\n")
+    assert "band_path_requires_line_mode_or_reviewed_points" in check()["blockers"]
+    incar.write_text(hybrid)
+    opt.write_text("Band\n20\nLine-mode\nReciprocal\n")
+    assert "kpoints.band_not_line_mode" in audit()
+    opt.unlink()
+    primary.write_text(weighted.replace("0.5 0 0 0 ! X", "0.5 0 0 NaN ! X"))
+    assert "band_path_requires_line_mode_or_reviewed_points" in check()["blockers"]
+
+    primary.write_text(line)
+    incar.write_text(common + "ICHARG=12\n")
+    atomic = check()
+    assert not atomic["blockers"] and atomic["profile_summary"]["status"] == "ok"
+    assert "fixed_density_not_from_scf_chgcar" in atomic["warnings"]
+    assert "dos_band.chgcar_missing" not in audit()
+    incar.write_text(common + "ICHARG=10\nISTART=1\n")
+    assert "nonempty_wavecar_required_for_icharg" in check()["blockers"]
+    (tmp_path / "WAVECAR").write_bytes(b"synthetic presence check only")
+    assert not check()["blockers"]
+    assert "dos_band.chgcar_missing" not in audit()

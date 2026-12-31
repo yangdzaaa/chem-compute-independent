@@ -336,11 +336,13 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"electronic-post","tool":"sumo_band_dos_render","arguments":{"workdir":"/path/to/project","parse_only":true,"analysis_batch":{"detail":true,"samples":[{"id":"bands","path":"bands/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","kpath":"line\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","scf":{"id":"static","path":"scf/vasprun.xml","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}]}}}
 ```
 
-物化后在实际输入目录做预检。能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。预检只确认文件存在且非空，不确认来源或收敛。
+物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。预检只确认文件存在且非空，不确认来源或收敛。
 
 ```json mcp=vasp_task_family_check case=band_preflight
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/bands","task_family":"band","mode":"preflight"}}
 ```
+
+上述模板不是全部能带路线。已有 [混合泛函能带](https://vasp.at/wiki/Band-structure_calculation_using_hybrid_functionals) 保留自洽积分点及零权重路径，或按实际版本核对 `KPOINTS_OPT`，不要改成 ICHARG=11 的单独线模式。使用相应 `hybrid` 或 `hse` 入口复核方法。`advanced_band_path_requires_review` 只表明预检发现候选点，仍要核对网格完整性、权重、路径和额外文件是否实际带入任务。非自洽 ICHARG=10 需要相符的 WAVECAR，ICHARG=12 为原子密度叠加，均不能声称读取了自洽 CHGCAR。这些路线不由 `electronic_prepare_followup` 的固定密度模板生成。
 
 对回收的非自洽 DOS 任务，先核对输入、显式 NEDOS 与 DOSCAR 声明值和两份原生表的完整性。若只保留了 XML，`xml_spectral_rows` 统计最后一个计算步骤中数值可读的本征值与总 DOS 记录。空表、坏数值或截断时，恢复同一次计算的文件。即使存在数值行，也需要用相应的 DOS 或能带解析核实网格、占据和归一化。下例只适用于非自洽 DOS 方案，自洽静态单点使用下文的静态验收。
 

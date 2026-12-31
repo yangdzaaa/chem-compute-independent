@@ -929,6 +929,8 @@ def check_incar_consistency(context: JsonDict, findings: list[JsonDict]) -> None
 
 
 def check_kpoints(context: JsonDict, findings: list[JsonDict]) -> None:
+    from chem_compute_vasp.band_path import advanced_band_source
+
     kpoints = context["parsed"]["kpoints"]
     if not kpoints["exists"]:
         return
@@ -944,6 +946,11 @@ def check_kpoints(context: JsonDict, findings: list[JsonDict]) -> None:
             "K-point sampling is unknown",
         )
     if context["raw_family"] == "band" and not kpoints.get("line_mode"):
+        if source := advanced_band_source(context["workdir"], kpoints, context["parsed"]["incar"]["settings"]):
+            add(findings, "kpoints", "kpoints.advanced_band_path", "REVIEW",
+                str(context["workdir"]), source, "review explicit path, grid and weights",
+                "Path labels, optional-grid version support and convergence are not verified")
+            return
         add(
             findings,
             "kpoints",
@@ -951,7 +958,7 @@ def check_kpoints(context: JsonDict, findings: list[JsonDict]) -> None:
             "BLOCK",
             str(context["workdir"] / "KPOINTS"),
             kpoints.get("mode"),
-            "line-mode path for band task",
+            "line-mode, explicit path points or a reviewed KPOINTS_OPT",
             "Band structure path is not defined",
         )
 
@@ -1161,10 +1168,15 @@ def check_dos_band(context: JsonDict, findings: list[JsonDict]) -> None:
     if context["raw_family"] == "dos" and line:
         add(findings, "kpoints", "kpoints.dos_line_mode", "BLOCK", files["KPOINTS"]["path"],
             "line-mode", "Brillouin-zone sampling", "A path does not sample a density of states")
-    if line and icharg != 11:
-        add(findings, "dos_band", "dos_band.line_requires_icharg11", "BLOCK", files["INCAR"]["path"],
-            icharg, "ICHARG=11", "Line-mode sampling is not a self-consistent integration grid")
-    if not files["CHGCAR"]["size"] and not (icharg == 2 and not line):
+    if line and icharg not in {10, 11, 12}:
+        add(findings, "dos_band", "dos_band.line_requires_fixed_density", "BLOCK", files["INCAR"]["path"],
+            icharg, "fixed density", "Line-mode sampling is not a self-consistent integration grid")
+    if icharg == 10 and not files["WAVECAR"]["size"]:
+        add(findings, "dos_band", "dos_band.wavecar_missing",
+            "BLOCK" if context["stage"] == "preflight" else "REVIEW",
+            files["WAVECAR"]["path"], "missing", "WAVECAR required for ICHARG=10",
+            "Initial density from orbitals unavailable")
+    if not files["CHGCAR"]["size"] and icharg not in {2, 10, 12}:
         add(
             findings,
             "dos_band",

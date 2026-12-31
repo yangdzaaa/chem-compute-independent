@@ -330,7 +330,7 @@ INCAR_PROFILES: dict[str, JsonDict] = {
     "band": {
         "required": ["ENCUT", "EDIFF", "NSW", "ICHARG"],
         "recommended": ["LORBIT", "LWAVE"],
-        "allowed_values": {"NSW": {"0"}, "ICHARG": {"11"}},
+        "allowed_values": {"NSW": {"0"}, "ICHARG": {"10", "11", "12"}},
     },
     "aimd": {
         "required": ["ENCUT", "EDIFF", "NSW", "POTIM", "TEBEG"],

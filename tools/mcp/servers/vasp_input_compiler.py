@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
+from chem_compute_vasp.band_path import explicit_weights
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import displacement_review
 from chem_compute_vasp.incar_annotations import (
@@ -108,7 +109,7 @@ def observed_kpoints_mesh(content: str) -> JsonDict:
     """Return only automatic regular grids. Do not infer a mesh from a title or point."""
     lines = content.splitlines()
     if len(lines) < 3 or lines[2].strip().lower()[:1] not in {"g", "m"}:
-        return {"mesh": None, "centering": None, "shift": None}
+        return {"mesh": None, "centering": None, "shift": None, **explicit_weights(content)}
     from pymatgen.io.vasp.inputs import Kpoints
 
     # Kpoints.from_str silently substitutes zero when a supplied shift fails to parse.
@@ -891,8 +892,8 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     if profile == "phonon" and not use_fd_profile:
         defaults.clear()
     defaults.update(overrides)
-    if profile == "band" and defaults.get("ICHARG") != "11":
-        return {"status": "BLOCK", "blockers": ["band_path_requires_icharg11"], "files_written": False}
+    if profile == "band" and defaults.get("ICHARG") not in {"10", "11", "12"}:
+        return {"status": "BLOCK", "blockers": ["line_mode_requires_fixed_density"], "files_written": False}
     vasp_version = optional_string(arguments.get("vasp_version"))
     (
         kpoints_plan,

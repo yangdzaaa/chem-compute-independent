@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", re.ASCII)
 
@@ -116,3 +119,53 @@ def read_line_path(content: str, flags: list[bool] | None) -> tuple[dict[str, ob
         "points_per_segment": count,
         "coordinate_system": "reciprocal" if reciprocal else "cartesian",
     }, problems
+
+
+def explicit_weights(content: str) -> dict[str, int]:
+    """Observe explicit integration and zero-weight points, not path provenance."""
+    rows = content.splitlines()
+    if len(rows) < 4 or rows[2].strip().lower()[:1] not in {"r", "c", "k"}:
+        return {}
+    try:
+        count = int(rows[1].split()[0])
+        if count <= 0 or count > len(rows) - 3:
+            return {}
+        zero = 0
+        for line in rows[3:3 + count]:
+            x, y, z, weight = (float(field) for field in line.split()[:4])
+            if weight < 0 or not all(math.isfinite(v) for v in (x, y, z, weight)):
+                return {}
+            zero += weight == 0
+    except (ValueError, IndexError):
+        return {}
+    return {"weighted_points": count - zero, "zero_weight_points": zero}
+
+
+def advanced_band_source(
+    directory: Path, sampling: Mapping[str, Any], incar: Mapping[str, str],
+) -> str | None:
+    """Identify a candidate path for review; no assumption of grid completeness or convergence."""
+    weighted = sampling.get("weighted_points", 0)
+    zero = sampling.get("zero_weight_points", 0)
+    if weighted and zero >= 2:
+        return "mixed_weight_path"
+    if weighted + zero >= 2 and incar.get("ICHARG") in {"10", "11", "12"}:
+        return "explicit_fixed_density_points"
+    if not (sampling.get("mesh") or weighted):
+        return None
+    if incar.get("LKPOINTS_OPT", "").strip(".").upper() in {"F", "FALSE", "0"}:
+        return None
+    path = directory / "KPOINTS_OPT"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4_000_000:
+            return None
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rows = content.splitlines()
+    if len(rows) > 2 and rows[2].strip().lower().startswith("l"):
+        if not read_line_path(content, None)[1]:
+            return "optional_line_path"
+    elif sum(explicit_weights(content).values()) >= 2:
+        return "optional_explicit_points"
+    return None
