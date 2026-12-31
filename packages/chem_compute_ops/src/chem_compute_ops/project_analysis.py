@@ -263,20 +263,28 @@ class ProjectAnalysisService:
                     receipt["optimization_counts"] = summary["optimization_counts"]
             return receipt
         if operation == "reaction_free_energies":
+            from functools import partial
+
             from chem_compute_ops.molecular_plots import reaction_plot
+            from chem_compute_ops.molecular_summaries import _summary_task_source
+
+            resolve_task = partial(_summary_task_source, self)
 
             parameters = dict(request["parameters"])
             selection = parameters.pop("plot_reaction", None)
             if "cases" in parameters:
                 from chem_compute_core.molecular_cycles import evaluate
 
-                result = evaluate(parameters, self._source, self.readers, cached_parse=self._thermal_projection)
+                result = evaluate(
+                    parameters, self._source, self.readers, cached_parse=self._thermal_projection,
+                    resolve_task=resolve_task,
+                )
             else:
                 from chem_compute_core.molecular_reactions import reaction_batch
 
                 engine = request["engine"]
                 version, reader = self.readers[engine]
-                result = reaction_batch(engine, version, parameters, self._source, reader)
+                result = reaction_batch(engine, version, parameters, self._source, reader, resolve_task=resolve_task)
             if request.get("plot_path"):
                 try:
                     plot = reaction_plot(result, selection)

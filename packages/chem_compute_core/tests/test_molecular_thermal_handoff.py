@@ -2704,3 +2704,97 @@ def test_population_skill_compares_synthetic_anti_and_gauche_without_reaction(an
     anti, gauche = report["conformers"]
     assert anti["weight"] > gauche["weight"] > 0
     assert gauche["relative_g_kj_mol"] == pytest.approx(2.6255, abs=0.0001)
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_population_from_analysis_list_checks_parent_and_child_task_identities(analysis, engine):
+    root, call = analysis
+    params = _only_ensemble(root, engine)
+    members = params["species"]["OH"]["conformers"]
+    sources = {}
+    ids = []
+    for i, member in enumerate(members):
+        name = f"population-{engine}-{i}"
+        ids.append((name + "-opt", name + "-freq", name + "-sp"))
+        sp = _outputs(engine, member["candidate_id"])[0][2]
+        sources[ids[i][2]] = name + "-sp.out"
+        (root / sources[ids[i][2]]).write_text(sp.replace("0.97", "1.00" if i else "0.97"))
+        sources[ids[i][0]] = member["optimization"]["path"]
+        sources[ids[i][1]] = member["path"]
+    imported = call(
+        tool="chem_compute_project_analyze",
+        local_outputs=sources,
+        engine=engine,
+        backend="local",
+        execute=True,
+        analysis_kind="log",
+    )
+    assert imported["status"] == "ok", imported.get("blockers")
+    listing = call(tool="chem_compute_project_tasks", view="results", task_ids=list(sources))
+    pins = {
+        r["task_id"]: {"task_id": r["task_id"], "analysis_id": r["analysis_id"]}
+        for r in listing["tasks"]
+    }
+    request = dict(operation="reaction_free_energies", engine=engine, parameters=params)
+    direct = call(**request)
+    mixed = deepcopy(request)
+    wrong = mixed["parameters"]["species"]["OH"]["conformers"][0]
+    wrong["optimization"].update(pins[ids[1][0]])
+    assert call(**mixed)["conformers"][0]["reason"] == "task_output_identity_mismatch"
+    for i, member in enumerate(members):
+        del member["path"], member["optimization"]["path"]
+        member.update(pins[ids[i][1]])
+        member["optimization"].update(pins[ids[i][0]])
+    reviewed = call(**request)
+    assert reviewed["status"] == "complete", reviewed
+    assert reviewed["ensembles"] == direct["ensembles"]
+    for i, row in enumerate(reviewed["conformers"]):
+        assert row["task_id"] == ids[i][1] and row["optimization"]["task_id"] == ids[i][0]
+        assert row["task_analysis_id"] == pins[ids[i][1]]["analysis_id"]
+        assert (
+            row["path"] == sources[ids[i][1]] and row["sha256"] == direct["conformers"][i]["sha256"]
+        )
+    cases = dict(
+        operation="reaction_free_energies",
+        parameters=dict(
+            cases=[dict(id="from_tasks", engine=engine, parameters=params)],
+        ),
+    )
+    assert call(**cases)["runs"][0]["conformers"] == reviewed["conformers"]
+    call(
+        operation="export_data",
+        document=reviewed,
+        output_path=f"{engine}-from-tasks.xlsx",
+        format="xlsx",
+    )
+    book = load_workbook(root / f"{engine}-from-tasks.xlsx", read_only=True)
+    heading, first, second = book["Conformers"].values
+    assert first[heading.index("task_id")] == ids[0][1]
+    assert json.loads(second[heading.index("optimization")])["task_id"] == ids[1][0]
+    book.close()
+    composite = deepcopy(request)
+    model = composite["parameters"]
+    model["single_point_model"] = _example(engine, "thermal_correction")["parameters"][
+        "single_point_model"
+    ]
+    for i, item in enumerate(model["species"]["OH"]["conformers"]):
+        item["single_point"] = dict(pins[ids[i][2]], candidate_id=item["candidate_id"])
+    corrected = call(**composite)
+    assert corrected["status"] == "complete", corrected
+    for i, item in enumerate(corrected["conformers"]):
+        assert item["single_point"]["task_id"] == ids[i][2]
+        assert item["g_hartree"] == pytest.approx(reviewed["conformers"][i]["g_hartree"] - 0.2)
+    model["species"]["OH"]["conformers"][0]["single_point"] = pins[ids[1][2]]
+    mismatch = call(**composite)
+    assert mismatch["status"] == "partial"
+    assert mismatch["conformers"][0]["reason"] == "single_point_geometry_mismatch"
+    members[0]["analysis_id"] = "old"
+    stale = call(**request)
+    assert stale["status"] == "partial"
+    assert stale["conformers"][0]["reason"] == "task_analysis_identity_mismatch"
+    assert stale["conformers"][1]["weight"] == 1
+    members[0].update(pins[ids[0][1]])
+    source = root / sources[ids[0][0]]
+    source.write_text(source.read_text().replace("0.97", "0.98"))
+    result = call(**request)
+    assert result["status"] == "partial" and "weight" not in result["conformers"][0]

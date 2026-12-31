@@ -504,6 +504,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
+也可直接用同项目 `chem_compute_project_tasks(view="results")` 中已分析的任务。仅在 `ensemble_only:true` 下，构象、独立的 `optimization` 和 `single_point` 来源各自可用 `task_id` 和该行的 `analysis_id` 替代 `path`，保留简并度、模型与几何匹配要求。仅支持唯一登记的日志与已分析段；若同时给路径或摘要，必须一致。任务失效时检查该行 `reason` 和 `requested_tasks`，不要把其余构象的条件权重当作全体分布。
+
 ```json mcp=visualization_molecular_analysis case=conformer_populations
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"operation":"reaction_free_energies","engine":"gaussian","project_root":"/path/to/project","output_path":"populations.json","parameters":{"ensemble_only":true,"method":"B3LYP","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","species":{"butane":{"smiles":"CCCC","atomnos":[6,6,6,6,1,1,1,1,1,1,1,1,1,1],"charge":0,"multiplicity":1,"rmsd_angstrom":0.1,"role":"minimum","conformers":[{"path":"anti.log","degeneracy":1},{"path":"gauche.log","degeneracy":2}]}}}}}
 ```

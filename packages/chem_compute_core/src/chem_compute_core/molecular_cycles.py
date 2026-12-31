@@ -138,7 +138,7 @@ def _single_point_shifts(
     }
 
 
-def evaluate(p, source, readers, *, cached_parse=None):
+def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
     snapshots = {}
     parsed = {}
     lock = Lock()
@@ -201,7 +201,7 @@ def evaluate(p, source, readers, *, cached_parse=None):
         try:
             version, reader = readers[engine]
             parse = partial(read_engine, engine, version, reader)
-            result = reaction_batch(engine, version, model, read, parse)
+            result = reaction_batch(engine, version, model, read, parse, resolve_task=resolve_task)
             row.update(result)
             row["closures"] = []
             labels = {}

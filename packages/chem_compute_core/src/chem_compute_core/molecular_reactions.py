@@ -871,7 +871,7 @@ def _vibration_request(
     )
 
 
-def reaction_batch(engine, version, p, source, reader):
+def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     only = p.get("ensemble_only", False)
     if type(only) is not bool or (only and p.get("reactions", []) != []):
         raise ValueError("ensemble_only_excludes_reaction_definitions")
@@ -899,6 +899,8 @@ def reaction_batch(engine, version, p, source, reader):
     )
     cache = {}
     snapshots: dict[str, tuple[bytes, str]] = {}
+
+    task_bindings: list[dict[str, Any]] = []
 
     def snapshot(path: str) -> tuple[bytes, str]:
         if path not in snapshots:
@@ -1007,6 +1009,30 @@ def reaction_batch(engine, version, p, source, reader):
             try:
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
+                tasks: dict[str, dict[str, Any]] = {}
+                if only:
+                    conf = dict(conf)
+                    for role in ("stationary", "optimization", "single_point"):
+                        origin = conf if role == "stationary" else conf.get(role)
+                        if not isinstance(origin, dict) or "task_id" not in origin:
+                            continue
+                        row.setdefault("requested_tasks", {})[role] = origin["task_id"]
+                        if resolve_task is None:
+                            raise ValueError("analyzed_project_task_required")
+                        if origin.get("engine", engine) != engine:
+                            raise ValueError("task_engine_mismatch")
+                        bound = resolve_task({**origin, "engine": engine})
+                        tasks[role] = {k: bound[k] for k in ("task_id", "task_analysis_id", "calculation_id")}
+                        task_bindings.append({
+                            **tasks[role], "species": name, "index": i, "role": role,
+                            "path": bound["path"], "sha256": bound["expected_sha256"],
+                            "segment": bound["segment_index"],
+                        })
+                        if role == "stationary":
+                            conf = bound
+                            row.update(path=bound["path"], **tasks[role])
+                        else:
+                            conf[role] = bound
                 if "irc_mode_source" in conf and (
                     engine != "orca" or spec.get("role") != "ts" or p.get("irc_min_abs_mode_overlap") is None
                     or not conf.get("expected_sha256") or type(conf.get("segment_index")) is not int
@@ -1036,7 +1062,7 @@ def reaction_batch(engine, version, p, source, reader):
                             expected_masses, optimized, [optimization_map[i] for i in mapping]
                         )
                 if "optimization" in record:
-                    row["optimization"] = record["optimization"]
+                    row["optimization"] = {**record["optimization"], **tasks.get("optimization", {})}
                 if "candidate_id" in conf:
                     row["candidate_id"] = conf["candidate_id"]
                 row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
@@ -1215,6 +1241,7 @@ def reaction_batch(engine, version, p, source, reader):
                     delta = point["energy_hartree"] - record["electronic"]
                     row.update(
                         single_point={
+                            **tasks.get("single_point", {}),
                             **{
                                 k: point[k]
                                 for k in (
@@ -1315,7 +1342,10 @@ def reaction_batch(engine, version, p, source, reader):
         "status": status,
         "engine": engine,
         "reader": version,
-        "analysis_id": identity([engine, version, p, [(k, v[1]) for k, v in snapshots.items()]]),
+        "analysis_id": identity(
+            [engine, version, p, [(k, v[1]) for k, v in snapshots.items()]]
+            + ([task_bindings] if task_bindings else [])
+        ),
         "conditions": {k: v for k, v in p.items() if k not in ("species", "reactions")},
         "parse_count": len(cache),
         "conformers": conformers,
