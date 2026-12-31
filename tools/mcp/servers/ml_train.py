@@ -27,6 +27,7 @@ from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grou
 from chem_compute_ml.grouped_csv import CandidateCsv, GroupedCsv, expand_csv
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
+    SissoppInspection,
     TuningInterrupted,
     grouped_regression,
 )
@@ -287,6 +288,9 @@ def tools() -> list[ToolSpec]:
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
                 " Optional model_family=xgboost, lightgbm or catboost fits installed CPU backends with the same split and grouped calibration. Their version-pinned native model data support reload and explicit local_sample_ids for native Tree SHAP."
+                " With grouped_regression_v1 and model_family=sissopp, add top-level sissopp_inspection={}"
+                " for training-only input hashes without invoking SISSO++. Set partition to a zero-based fold"
+                " or final and include_inputs=true for training.csv, sisso.json and sample mapping."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
@@ -541,6 +545,7 @@ def _evaluation_schema() -> JsonDict:
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     props["request"] = {"oneOf": variants}
+    props["sissopp_inspection"] = SissoppInspection.model_json_schema()
     handoff = _dataset_schema("selection_structures", SelectionStructures)
     schema["$defs"].update(handoff["$defs"])
     props["selection_structures"] = handoff["properties"]["selection_structures"]
@@ -726,6 +731,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
         project = resolve_project_root(arguments["project_root"])
         scope = _artifact_read_scope(arguments)
         raw = arguments["request"]
+        if "sissopp_inspection" in arguments and (
+            not isinstance(raw, dict) or raw.get("operation") != "grouped_regression_v1"
+        ):
+            raise ValueError("sissopp_inspection_requires_grouped_regression")
         if "selection_structures" in arguments and (
             not isinstance(raw, dict) or raw.get("operation") not in ("predict_grouped_v1", "predict_multiobjective_v1")
         ):
@@ -810,9 +819,17 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     if isinstance(raw.get("rows"), dict):
                         table = GroupedCsv.model_validate(raw["rows"])
                         raw, audit = expand_csv(raw, table, read_table(project, table))
-                    receipt = grouped_regression(raw)
+                    inspection = (
+                        SissoppInspection.model_validate(arguments["sissopp_inspection"])
+                        if "sissopp_inspection" in arguments else None
+                    )
+                    receipt = grouped_regression(raw, sissopp_inspection=inspection)
                     if audit is not None:
                         receipt = dict(receipt, table_audit=audit)
+                    if inspection is not None:
+                        return _preview_result(
+                            operation, mode, receipt=receipt, independent_validation=False, metric_origin="not_evaluated",
+                        )
             except TuningInterrupted as exc:
                 target = {"target": exc.target} if isinstance(exc, MultiobjectiveTuningInterrupted) else {}
                 return _preview_result(

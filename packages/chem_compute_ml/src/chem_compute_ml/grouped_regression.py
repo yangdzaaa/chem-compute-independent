@@ -85,6 +85,13 @@ class SymbolicOptions(_Record):
     training_rmse_tolerance: float = Field(default=0.0, ge=0)
 
 
+class SissoppInspection(_Record):
+    """Inspect one zero-based grouped fold or the final training partition, without a worker."""
+
+    partition: Literal["final"] | int = "final"
+    include_inputs: bool = False
+
+
 class SissoppOptions(_Record):
     operators: list[Literal["+", "-", "*", "/"]] = Field(min_length=1, max_length=4)
     max_rung: int = Field(default=1, ge=0, le=2)
@@ -858,7 +865,7 @@ def _permutation(model, x, y, groups, names, repeats, seed):
 
 def grouped_regression(
     raw, *, matrix_spec=None, _symbolic_worker=False, include_test_predictions=False,
-    shared_groups=None,
+    shared_groups=None, sissopp_inspection: SissoppInspection | None = None,
 ):
     import numpy as np
     import sklearn
@@ -943,6 +950,20 @@ def grouped_regression(
         splits = list(islice(splits, 7))
         if len(splits) > 6:
             raise ValueError("symbolic_fit_exceeds_local_budget")
+    if sissopp_inspection is not None:
+        from chem_compute_ml.sissopp_regression import inspect_inputs
+
+        if not sissopp:
+            raise ValueError("sissopp_inspection_requires_sissopp")
+        part = sissopp_inspection.partition
+        if part != "final" and not 0 <= part < len(splits):
+            raise ValueError("invalid_sissopp_partition")
+        train = np.arange(len(rows)) if part == "final" else splits[part][0]
+        selected = select_training_columns(x[train], y[train], batch.select_k)
+        return inspect_inputs(
+            batch, sissopp_inspection, [rows[i] for i in train], selected, x[train][:, selected], y[train],
+            dataset_version,
+        )
     if pysr and not _symbolic_worker:
         from chem_compute_ml.symbolic_regression import run_symbolic_worker
 

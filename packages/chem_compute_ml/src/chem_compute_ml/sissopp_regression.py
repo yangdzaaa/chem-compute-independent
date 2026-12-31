@@ -3,6 +3,7 @@
 import ast
 import csv
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -88,19 +89,74 @@ def _read_model(path, symbols, labels, fit_intercept):
     return tree, expression, complexity, np.asarray(predicted), hashlib.sha256(output).hexdigest()
 
 
+def _validate(batch):
+    target_unit = _units([batch.target])[0]
+    _units(batch.features)
+    if batch.sissopp.fit_intercept and target_unit != DIMENSIONLESS:
+        raise ValueError("sissopp_fitted_intercept_requires_dimensionless_target")
+    if len(set(batch.sissopp.operators)) != len(batch.sissopp.operators):
+        raise ValueError("duplicate_symbolic_operator")
+    if batch.sissopp.max_models > batch.sissopp.sis_features:
+        raise ValueError("sissopp_max_models_exceeds_sis_features")
+
+
+def _native_inputs(options, columns, target, values, labels):
+    if options.max_rung == 2 and len(columns) > 6:
+        raise ValueError("sissopp_rung_two_requires_at_most_six_features")
+    symbols = {f"x{i}": i for i in range(len(columns))}
+    settings = dict(
+        data_file="training.csv", property_key="y", desc_dim=1, n_sis_select=options.sis_features,
+        max_rung=options.max_rung, n_residual=1, n_models_store=options.max_models,
+        calc_type="regression", fix_intercept=not options.fit_intercept,
+        override_n_sis_select=True,
+        opset=[_OPERATORS[op] for op in options.operators],
+    )
+    header = [_header("y", _units([target])[0]), *(
+        _header(key, unit) for key, unit in zip(symbols, _units(columns), strict=True)
+    )]
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(["# Material", *header])
+    for i, (row, label) in enumerate(zip(values, labels, strict=True)):
+        writer.writerow([f"sample{i}", label, *row])
+    files = {"training.csv": stream.getvalue(), "sisso.json": json.dumps(settings)}
+    return symbols, settings, files
+
+
+def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_version):
+    """Reuse exactly the checked partition, feature order and bytes passed to the native executable."""
+    _validate(batch)
+    columns = [batch.features[i] for i in selected]
+    symbols, settings, files = _native_inputs(batch.sissopp, columns, batch.target, values, labels)
+    positions = {r.sample_id: i for i, r in enumerate(batch.rows)}
+    row_map = [
+        dict(native_id=f"sample{i}", request_index=positions[row.sample_id], sample_id=row.sample_id,
+             parent_id=row.parent_id, material_id=row.material_id)
+        for i, row in enumerate(rows)
+    ]
+    manifest = dict(
+        partition=inspection.partition, training_rows=len(rows), target=batch.target.model_dump(),
+        columns={key: dict(request_index=j, **batch.features[j].model_dump())
+                 for key, j in zip(symbols, selected, strict=True)},
+        file_sha256={name: hashlib.sha256(text.encode()).hexdigest() for name, text in files.items()},
+        row_map_sha256=hashlib.sha256(json.dumps(row_map, sort_keys=True).encode()).hexdigest(),
+    )
+    result = dict(
+        **manifest, input_sha256=hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
+        native_settings=settings, dataset_version=dataset_version, expected_version=SISSOPP_VERSION,
+        training_executed=False, external_run_verified=False,
+    )
+    if inspection.include_inputs:
+        result.update(files=files, row_map=row_map)
+    return result
+
+
 class SissoppRegressor:
     def __init__(self, batch):
         self.options = batch.sissopp
         self.columns = batch.features
         self.target = batch.target
-        target_unit = _units([self.target])[0]
-        _units(self.columns)
-        if self.options.fit_intercept and target_unit != DIMENSIONLESS:
-            raise ValueError("sissopp_fitted_intercept_requires_dimensionless_target")
-        if len(set(self.options.operators)) != len(self.options.operators):
-            raise ValueError("duplicate_symbolic_operator")
-        if self.options.max_models > self.options.sis_features:
-            raise ValueError("sissopp_max_models_exceeds_sis_features")
+        _validate(batch)
         self.exe, self.root, self.runtime = _configured_runtime()
 
     def get_params(self):
@@ -110,27 +166,11 @@ class SissoppRegressor:
         import numpy as np
 
         self.selected = [self.columns[i] for i in selected]
-        if self.options.max_rung == 2 and len(self.selected) > 6:
-            raise ValueError("sissopp_rung_two_requires_at_most_six_features")
-        symbols = {f"x{i}": i for i in range(len(selected))}
+        symbols, settings, files = _native_inputs(self.options, self.selected, self.target, values, labels)
         with TemporaryDirectory(prefix="sissopp-fit-", dir=self.root) as directory:
             work = Path(directory)
-            settings = dict(
-                data_file="training.csv", property_key="y", desc_dim=1, n_sis_select=self.options.sis_features,
-                max_rung=self.options.max_rung, n_residual=1, n_models_store=self.options.max_models,
-                calc_type="regression", fix_intercept=not self.options.fit_intercept,
-                override_n_sis_select=True,
-                opset=[_OPERATORS[op] for op in self.options.operators],
-            )
-            header = [_header("y", _units([self.target])[0]), *(
-                _header(key, unit) for key, unit in zip(symbols, _units(self.selected), strict=True)
-            )]
-            with (work / "training.csv").open("w", newline="") as stream:
-                writer = csv.writer(stream, lineterminator="\n")
-                writer.writerow(["# Material", *header])
-                for i, (row, label) in enumerate(zip(values, labels, strict=True)):
-                    writer.writerow([f"sample{i}", label, *row])
-            (work / "sisso.json").write_text(json.dumps(settings))
+            for name, text in files.items():
+                (work / name).write_bytes(text.encode())
             env = local_process.local_science_environment(1)
             try:
                 run = local_process.run_local_process(
