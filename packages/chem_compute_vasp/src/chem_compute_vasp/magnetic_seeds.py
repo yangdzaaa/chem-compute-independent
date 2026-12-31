@@ -6,12 +6,15 @@ import csv
 import hashlib
 import math
 import re
-from collections import deque
-from collections.abc import Mapping, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
 from importlib.resources import files
 from itertools import combinations
 from pathlib import Path
 from typing import Any
+
+from chem_compute_vasp.execution_settings import OutcarSettings
 
 _TABLE = "DFT+U-5-7.csv"
 _TABLE_SHA256 = "16228fddc96a928459c340d4ea3ba2d6739829b73a2bf661a277e5b2e0e4b822"
@@ -104,6 +107,140 @@ def compare_spin_seeds(
     return _compare_spin_seeds(workdirs, indices, tolerance_ev, retained=None)
 
 
+def _collinear_seed(declared: Mapping[str, str], atom_count: int) -> list[float]:
+    """Expand only after checking the exact count, including Fortran exponents."""
+    if issue := magmom_blocker(declared, atom_count):
+        raise ValueError(issue)
+    values = []
+    for token in declared.get("MAGMOM", "").split():
+        repeat, _, value = token.rpartition("*")
+        values.extend([float(value.upper().replace("D", "E"))] * int(repeat or 1))
+    return values
+
+
+def _projected_order(seed: Sequence[float], moments: Sequence[float]) -> dict[str, Any]:
+    """Describe the printed site signs. The cell integral is not a local moment."""
+    lost, reversed_sites, gained = [], [], []
+    for site, (start, final) in enumerate(zip(seed, moments, strict=True), 1):
+        if start and not final:
+            lost.append(site)
+        elif final and not start:
+            gained.append(site)
+        elif start and (start < 0) != (final < 0):
+            reversed_sites.append(site)
+    seeded = sum(value != 0 for value in seed)
+    if not seeded:
+        change = "polarized_from_zero" if gained else "zero_at_print_precision"
+    elif not any(moments):
+        change = "collapsed"
+    elif len(lost) == seeded or 0 < len(reversed_sites) < seeded - len(lost):
+        change = "reordered"
+    elif lost:
+        change = "partial_collapse"
+    elif reversed_sites:
+        change = "seeded_signs_reversed" if gained else "global_reversal"
+    else:
+        change = "induced_moments" if gained else "retained"
+    return {
+        "state_change": change,
+        "zeroed_sites_1based": lost,
+        "sign_reversed_sites_1based": reversed_sites,
+        "polarized_sites_1based": gained,
+    }
+
+
+def _static_spin_output(
+    directory: Path,
+) -> tuple[dict[str, Any], OutcarSettings, Callable[[dict[str, Any]], dict[str, Any]]]:
+    """Use one byte stream for terminal energy, geometry, method and local moments."""
+    from chem_compute_vasp.magnetic_observation import magnetization_collector
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    log = OutcarSettings()
+    collect, finish = magnetization_collector(collinear=True, static_comparison=True)
+
+    def observe(block: str) -> None:
+        log.consume(block)
+        collect(block)
+
+    summary = stream_outcar_summary(
+        directory / "OUTCAR", observe=observe, capture_relaxation_step=True,
+        health_options={},
+    )
+    return summary, log, finish
+
+
+def _static_projection(
+    directory: Path, poscar: str, summary: dict[str, Any], observation: dict[str, Any],
+    indices: Sequence[int], seed: Sequence[float],
+) -> dict[str, Any]:
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
+    from chem_compute_vasp.parse import collected_structure_issues
+
+    step = summary["final_ionic_step"]
+    if (
+        not step.get("force_table_is_final")
+        or len(seed) != summary["force_row_count"]
+        or _check_relaxation_geometry(dict(step), poscar, poscar, allow_cell_change=False)
+    ):
+        raise ValueError("static_geometry_or_seed_length_mismatch")
+    endpoint = directory / "CONTCAR"
+    if endpoint.is_file() and endpoint.stat().st_size:
+        final = endpoint.read_text(encoding="utf-8")
+        if collected_structure_issues(final, poscar) or _check_relaxation_geometry(
+            dict(step), poscar, final, allow_cell_change=False,
+        ):
+            raise ValueError("static_contcar_mismatch")
+    moments = observation["moments_mu_b"]
+    symbols = [site.species_string for site in Poscar.from_str(poscar, read_velocities=False).structure]
+    executed = observation["outcar_species"]
+    if executed is not None and executed != symbols:
+        raise ValueError("magnetic_source_species_mismatch")
+    if len(moments) != len(symbols) or max(indices) > len(moments):
+        raise ValueError("fragment_or_magnetization_size_mismatch")
+    sites = {str(i): moments[i - 1] for i in indices}
+    return {
+        "species": symbols,
+        "species_check": "matched" if executed is not None else "not_observed",
+        "table_count_final_iteration": observation["table_count_final_iteration"],
+        "projection_table_format": observation["projection_table_format"],
+        "opposite_site_signs": min(moments) < 0 < max(moments),
+        "final_projected_mu_b": moments,
+        "sites_mu_b": sites,
+        "fragment_moment_mu_b": math.fsum(sites.values()),
+    }
+
+
+def _effective_spin_method(log: OutcarSettings, xml: dict[str, Any] | None) -> dict[str, str]:
+    """Defaults absent from both INCARs can still invalidate a spin-only control."""
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+    from chem_compute_vasp.execution_settings import within_print_resolution
+
+    parameters = (xml or {}).get("method_settings", {}).get("parameters", {})
+    for observed in (log.parameters, parameters):
+        for key, expected in (("ISTART", "0"), ("ICHARG", "2"), ("NSW", "0"),
+                              ("ISPIN", "2"), ("LSORBIT", "F"), ("LNONCOLLINEAR", "F")):
+            if key in observed and not outcar_method_setting_matches(key, expected, observed[key]):
+                raise ValueError("executed_static_collinear_fresh_start_required")
+    effective: dict[str, str] = {}
+    for key in ("NELECT", "NUPDOWN", "ENCUT", "ISMEAR", "SIGMA", "LDAU", "LDAUU",
+                "LDAUL", "LDAUJ", "LDAUTYPE", "LHFCALC", "HFSCREEN", "AEXX",
+                "GGA", "METAGGA", "LORBIT", "ISYM", "LASPH", "LDIPOL", "IDIPOL"):
+        text = log.parameters.get(key)
+        value = parameters.get("ENMAX" if key == "ENCUT" else key, text)
+        if value is None:
+            continue
+        if (
+            text is not None and not outcar_method_setting_matches(key, value, text)
+            and not within_print_resolution(key, value, text, "outcar.parameters")
+        ):
+            raise ValueError(f"spin_output_method_conflict:{key}")
+        effective[key] = value
+    return effective
+
+
 def _compare_spin_seeds(
     workdirs: Sequence[Path], indices: Sequence[int], tolerance_ev: float, *,
     retained: Mapping[Path, Mapping[str, str]] | None,
@@ -112,28 +249,35 @@ def _compare_spin_seeds(
     from pymatgen.io.vasp.inputs import Incar
 
     from chem_compute_vasp.calculation_analysis import (
-        _check_relaxation_geometry,
         check_executed_method,
         incar_values,
+        outcar_method_setting_matches,
     )
-    from chem_compute_vasp.execution_settings import OutcarSettings
     from chem_compute_vasp.force_metrics import poscar_mask_text
     from chem_compute_vasp.terminal_energy import local_comparison_records
-    from chem_compute_vasp.text_output import stream_outcar_summary
 
-    if not math.isfinite(tolerance_ev) or tolerance_ev < 0 or len(set(workdirs)) != len(workdirs):
+    if (
+        isinstance(tolerance_ev, bool) or not math.isfinite(tolerance_ev) or tolerance_ev < 0
+        or len({p.resolve() for p in workdirs}) != len(workdirs)
+    ):
         raise ValueError("unique_spin_runs_and_nonnegative_tolerance_required")
+    if not indices or any(type(i) is not int or i < 1 for i in indices) or len(set(indices)) != len(indices):
+        raise ValueError("unique_one_based_fragment_indices_required")
     rows = []
     fingerprints: list[dict[str, object]] = []
+    effective: list[dict[str, str]] = []
     blocked = []
     for directory in workdirs:
         entry: dict[str, Any] = {
             "workdir": str(directory),
             "delta_energy_ev": None,
             "near_degenerate": None,
+            "scf_status": "unknown",
+            "state_change": "unknown",
         }
         rows.append(entry)
         fingerprints.append({})
+        effective.append({})
         try:
             bound = retained[directory] if retained is not None else None
             structure = (directory / "POSCAR").read_bytes()
@@ -143,10 +287,9 @@ def _compare_spin_seeds(
                 raise ValueError("project_spin_input_mismatch")
             duplicates: set[str] = set()
             declared = incar_values(raw, conflicts=duplicates)
-            if issue := magmom_blocker(declared, len(poscar_mask_text(poscar))):
-                raise ValueError(issue)
+            seed = _collinear_seed(declared, len(poscar_mask_text(poscar)))
             settings = Incar.from_str(raw)
-            entry["seed_mu_b"] = settings.pop("MAGMOM", None)
+            settings.pop("MAGMOM", None)
             settings.pop("SYSTEM", None)
             fingerprints[-1] = dict(settings)
             hashes = {"POSCAR": hashlib.sha256(structure).hexdigest()}
@@ -172,36 +315,35 @@ def _compare_spin_seeds(
                 or settings.get("LSORBIT")
                 or settings.get("LNONCOLLINEAR")
                 or settings.get("NSW", 0) != 0
-                or not entry["seed_mu_b"]
+                or not seed
             ):
                 raise ValueError("explicit_collinear_static_seed_required")
-            log = OutcarSettings()
-            summary = stream_outcar_summary(
-                directory / "OUTCAR",
-                observe=log.consume,
-                capture_relaxation_step=True,
-                health_options={"adsorbate_indices_1based": list(indices)},
-            )
+            entry["seed_mu_b"] = seed
+            summary, log, finish = _static_spin_output(directory)
             health = summary["trajectory_health"]
             entry["execution"] = health["execution"]
             entry["outcar_sha256"] = summary.get("source_sha256")
+            if health["latest_frame_confirmed"] and summary["source_unchanged"]:
+                converged = health["endpoint_scf_converged"]
+                if converged is True and not summary["electronic_cycles"]["last_cycle_converged"]:
+                    converged = None
+                entry["scf_status"] = {True: "converged", False: "unconverged", None: "unknown"}[converged]
+                entry["energy_sigma0_ev"] = summary.get("energy_sigma0_ev")
             if (
                 not summary["completed"]
                 or not summary["source_unchanged"]
                 or summary["error_markers"]
-                or not health["endpoint_scf_converged"]
                 or not health["latest_frame_confirmed"]
                 or summary["run_header_count"] > 1
                 or health["complete_steps"] != 1
+                or summary["electronic_cycles"]["cycles"] != 1
+                or summary["last_ionic_iteration"] != 1
             ):
                 raise ValueError("completed_static_scf_required")
+            if entry["scf_status"] != "converged":
+                raise ValueError("static_scf_" + entry["scf_status"])
             frame = health["segments"][0]["frames"][0]
-            entry.update(
-                cell_moment_mu_b=frame["cell_magnetization_mu_b"],
-                fragment_moment_mu_b=frame.get("adsorbate_projected_moment_mu_b"),
-                sites_mu_b=frame.get("adsorbate_site_moments_mu_b"),
-                energy_sigma0_ev=summary.get("energy_sigma0_ev"),
-            )
+            entry["cell_moment_mu_b"] = frame["cell_magnetization_mu_b"]
             review, xml = local_comparison_records(directory, summary)
             entry["terminal_energy_review"] = review
             if bound is not None and (
@@ -221,29 +363,41 @@ def _compare_spin_seeds(
                 entry["kpoints"] = health["kpoints"]
                 if health["kpoints"]["status"] != "consistent":
                     raise ValueError("project_spin_mesh_not_verified")
-                # Matching files cannot establish a MAGMOM control if the state
-                # was initialized from a previous wavefunction or charge density.
                 if settings.get("ISTART") != 0 or settings.get("ICHARG") != 2:
                     raise ValueError("project_spin_fresh_start_required")
                 if method["status"] != "matched":
                     raise ValueError("project_spin_method_not_verified")
-            step = summary["final_ionic_step"]
-            if len(entry["seed_mu_b"]) != summary["force_row_count"] or _check_relaxation_geometry(
-                step, poscar, poscar, allow_cell_change=False
-            ):
-                raise ValueError("static_geometry_or_seed_length_mismatch")
-            if (
-                entry["sites_mu_b"] is None
-                or entry["energy_sigma0_ev"] is None
-                or entry["cell_moment_mu_b"] is None
-            ):
+            if settings.get("ISTART", 0) != 0 or settings.get("ICHARG", 2) != 2:
+                raise ValueError("spin_fresh_start_required")
+            effective[-1] = _effective_spin_method(log, xml)
+            entry.update(_static_projection(directory, poscar, summary, finish(summary), indices, seed))
+            if entry["energy_sigma0_ev"] is None or entry["cell_moment_mu_b"] is None:
                 raise ValueError("spin_or_energy_evidence_missing")
             if health["kpoints"]["status"] == "mismatch":
                 raise ValueError("kpoints_mismatch")
-        except (OSError, ValueError, TypeError, IndexError, KeyError, RuntimeError) as exc:
+        except (OSError, ValueError, TypeError, IndexError, KeyError, RuntimeError, OverflowError) as exc:
             entry["reason"] = str(exc)
             blocked.append("spin_seed_evidence_incomplete")
-    differences = {}
+    copies = Counter(row["outcar_sha256"] for row in rows if row.get("outcar_sha256"))
+    for row in rows:
+        if copies[row.get("outcar_sha256")] > 1:
+            row.setdefault("reason", "duplicate_spin_output")
+            blocked.append("duplicate_spin_output")
+        elif "reason" not in row:
+            row["seed_evidence"] = (
+                "parameters_matched" if "MAGMOM" in row["method_check"]["checked"]
+                else "echo_matched" if "MAGMOM" in row["method_check"]["echo_only"] else "incar_only"
+            )
+            if row["seed_evidence"] != "incar_only":
+                row.update(_projected_order(row["seed_mu_b"], row["final_projected_mu_b"]))
+    differences: dict[str, list[object]] = {}
+    for key in sorted(set().union(*effective)):
+        observed_values = [record.get(key) for record in effective]
+        known = [value for value in observed_values if value is not None]
+        if any(not outcar_method_setting_matches(key, known[0], value) for value in known[1:]):
+            differences[f"executed_method.{key}"] = list(observed_values)
+        elif any(value is None and "reason" not in row for row, value in zip(rows, observed_values, strict=True)):
+            blocked.append("executed_spin_method_incomplete")
     for group, records in (
         ("INCAR", fingerprints),
         ("execution", [row.get("execution", {}) for row in rows]),
@@ -255,19 +409,28 @@ def _compare_spin_seeds(
                 differences[f"{group}.{key}"] = values
     if differences:
         blocked.append("geometry_potentials_grid_or_incar_differ")
-    if len(rows) < 2 or len({str(item.get("seed_mu_b")) for item in rows}) < 2:
+    if len({tuple(item["seed_mu_b"]) for item in rows if item.get("seed_mu_b")}) < 2:
         blocked.append("distinct_seeds_required")
     if not blocked:
         minimum = min(row["energy_sigma0_ev"] for row in rows)
+        groups: dict[tuple[float, ...], int] = {}
         for row in rows:
-            row["delta_energy_ev"] = row["energy_sigma0_ev"] - minimum
-            row["near_degenerate"] = row["delta_energy_ev"] <= tolerance_ev
+            # Compare at the inclusive boundary without binary cancellation.
+            delta = Decimal(str(row["energy_sigma0_ev"])) - Decimal(str(minimum))
+            row["delta_energy_ev"] = float(delta)
+            row["near_degenerate"] = delta <= Decimal(str(tolerance_ev))
+            projection = tuple(row["final_projected_mu_b"])
+            row["printed_projection_group"] = groups.setdefault(projection, len(groups) + 1)
     return {
         "status": "not_evaluated" if blocked else "compared",
         "blockers": sorted(set(blocked)),
         "scope": "static collinear runs, identical POSCAR/KPOINTS/POTCAR and settings except SYSTEM and MAGMOM",
         "near_degeneracy_ev": tolerance_ev,
         "indices_1based": list(indices),
+        "order_basis": "MAGMOM vs all final site projections in POSCAR order at printed precision; "
+                       "a zero cell integral does not imply zero local spin",
+        "energy_basis": "sigma->0 eV per cell relative to the lowest printed energy; inclusive user tolerance",
+        "ground_state": "not_evaluated",
         "wavefunction_stability": "not_evaluated",
         "sites_in_run_order": {
             str(i): {
@@ -275,7 +438,9 @@ def _compare_spin_seeds(
                     row["seed_mu_b"][i - 1] if 0 < i <= len(row.get("seed_mu_b") or []) else None
                     for row in rows
                 ],
-                "final_projected_mu_b": [(row.get("sites_mu_b") or {}).get(str(i)) for row in rows],
+                "final_projected_mu_b": [
+                    (row.get("sites_mu_b") or {}).get(str(i)) if "reason" not in row else None for row in rows
+                ],
             }
             for i in indices
         },
@@ -389,9 +554,13 @@ def wyckoff_magnetic_candidates(
 
 def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return the final per-site OUTCAR magnetization with its ordered species."""
-    from pymatgen.io.vasp.inputs import Incar, Poscar
+    from pymatgen.io.vasp.inputs import Poscar
 
-    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
+    from chem_compute_vasp.calculation_analysis import (
+        _check_relaxation_geometry,
+        incar_values,
+        outcar_method_setting_matches,
+    )
     from chem_compute_vasp.magnetic_observation import magnetization_collector
     from chem_compute_vasp.parse import collected_structure_issues
     from chem_compute_vasp.text_output import stream_outcar_summary
@@ -404,8 +573,13 @@ def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | 
     outcar_path = workdir / "OUTCAR"
     if observation is None and not outcar_path.is_file():
         outcar_path = workdir / "OUTCAR-"
-    settings = Incar.from_file(workdir / "INCAR") if (workdir / "INCAR").is_file() else {}
-    if settings.get("LSORBIT") or settings.get("LNONCOLLINEAR") or settings.get("ISPIN") == 1:
+    incar = workdir / "INCAR"
+    conflicts: set[str] = set()
+    settings = incar_values(incar.read_text(), conflicts=conflicts) if incar.is_file() else {}
+    if conflicts.intersection({"ISPIN", "MAGMOM", "LSORBIT", "LNONCOLLINEAR"}) or any(
+        key in settings and not outcar_method_setting_matches(key, value, settings[key])
+        for key, value in (("ISPIN", "2"), ("LSORBIT", "F"), ("LNONCOLLINEAR", "F"))
+    ):
         raise ValueError("collinear_site_moments_required")
     raw = structure_path.read_bytes()
     final = raw.decode("utf-8")
@@ -442,13 +616,17 @@ def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | 
         ):
             raise ValueError("magnetic_source_geometry_mismatch")
         geometry_check = "matched"
-    initial = settings.get("MAGMOM")
+    initial = _collinear_seed(settings, len(structure))
+    reported = observation.pop("reported_seeds", [])
+    if initial and any(not outcar_method_setting_matches("MAGMOM", settings["MAGMOM"], v) for v in reported):
+        raise ValueError("magnetic_source_seed_mismatch")
     return {
         "outcar": str(outcar_path),
         "structure": str(structure_path),
         "structure_sha256": hashlib.sha256(raw).hexdigest(),
         "geometry_check": geometry_check,
-        "initial_magmom": initial if isinstance(initial, list) and len(initial) == len(structure) else None,
+        "initial_magmom": initial or None,
+        "seed_evidence": ("outcar_matched" if reported else "incar_only") if initial else "not_observed",
         "species": symbols,
         "species_check": "matched" if executed is not None else "not_observed",
         **observation,
