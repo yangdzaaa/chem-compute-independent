@@ -278,8 +278,38 @@ def _gaps(indices: list[int], total: int) -> list[list[int]]:
     return missing
 
 
+def neb_trace(
+    token: str, page: dict[str, Any], baseline: str, owner: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Locate each reviewed report by its recorded binding, never by title, energy or TS position."""
+    trace: dict[str, Any] = dict(since_token=token, network_task_id=baseline, channels={})
+    network = _page(owner or {})
+    if not owner or not network or network.get("neb_reference") != page["neb_reference"]:
+        return dict(trace, reason="network_record_unavailable")
+    item = owner["item"]
+    links = item.get("neb_from_task_ids", {})
+    inline = {step["ts"]: i for i, step in enumerate(item["handoff"].get("steps", []))
+              if (step.get("neb") or {}).get("report")}
+    for ts, evidence in page["neb_reference"]["channels"].items():
+        channel = {k: evidence[k] for k in (
+            "qualification_id", "network_forward_source_direction", "source_endpoint_species",
+        )}
+        if ts in links and links[ts] in owner["parents"]:
+            source = links[ts]
+            channel.update(source="neb_qualification", parent_digest=owner["parents"][source])
+        elif ts in inline:
+            source = baseline
+            channel.update(source="inline", step_index=inline[ts])
+        else:
+            continue
+        channel["snapshot_page"] = dict(inspect=dict(task_id=source, input=True))
+        trace["channels"][ts] = channel
+    return trace
+
+
 def recorded_sweep(
     options: RecordedSweep, anchor: str, keys: set[str], records: dict[str, Any],
+    *, neb_trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if options.candidate_pages:
         return _candidate_table(options, anchor, records)
@@ -410,6 +440,8 @@ def recorded_sweep(
         result["overlay_products"] = True
     if "neb_reference" in base:
         result["neb_reference"] = base["neb_reference"]
+        if neb_trace:
+            result["neb_trace"] = neb_trace
     if options.metric in CONTROL_METRICS:
         result["definition"] = "-k_B T d ln(target) / d G_TS; fixed state energies"
         result["target"] = ("net molar share of reviewed products"
@@ -426,7 +458,8 @@ def recorded_sweep(
         result["table"] = table
     if options.include_plot:
         rendered = _page_plot(plot, ordered, context, base["grid_sha256"], total,
-                              overlay_products=options.overlay_products, comparison=result.get("comparison"))
+                              overlay_products=options.overlay_products,
+                              analysis={k: result[k] for k in ("comparison", "neb_trace") if k in result})
         rendered.update(status=status, scope="recorded_grid", missing_ranges=missing)
         result["plot"] = rendered
     return result

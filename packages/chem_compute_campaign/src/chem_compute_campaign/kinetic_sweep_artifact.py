@@ -62,7 +62,7 @@ def sweep_artifact(
         key: report[key] for key in (
             "status", "grid_sha256", "usable_conditions", "total_conditions", "missing_ranges",
             "failed_indices", "conflict_indices", "barrier_contrast", "excluded_pages", "omitted_reasons",
-            "comparison",
+            "comparison", "neb_trace",
         ) if key in report
     }
     for key in ("local_order", "local_activation_ev"):
@@ -103,6 +103,11 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             name: {k: channel[k] for k in ("qualification_id", "network_forward_source_direction")}
             for name, channel in report["neb_reference"]["channels"].items()
         }
+        if trace := report.get("neb_trace"):
+            shared["neb_network_task_id"] = trace["network_task_id"]
+            shared["neb_sources"].update(trace["channels"])
+            if "reason" in trace:
+                shared["neb_trace_reason"] = trace["reason"]
         if any("neb_barriers_ev" in row for row in report["table"]):
             fields.append("neb_barriers_ev")
     if report.get("axis") == "activity":

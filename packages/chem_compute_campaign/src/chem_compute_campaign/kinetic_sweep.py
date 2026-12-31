@@ -365,7 +365,7 @@ def _series_labels(row: dict[str, Any], axis: str, scale: str | None) -> tuple[s
 def _page_plot(
     plot: SweepPlot, rows: list[dict[str, Any]], context: dict[str, Any], grid_sha256: str, total: int,
     *, overlay_products: bool = False, variant_context: dict[str, Any] | None = None,
-    comparison: dict[str, Any] | None = None,
+    analysis: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from chem_compute_core.scientific_plot import (
         PlotAxis,
@@ -465,7 +465,7 @@ def _page_plot(
             x_unit=x_unit, y_unit=y_unit, points=points, style=styles[(i - 1) % len(styles)],
             source=PlotSource(
                 source_ref=reference, point_sources=sources,
-                analysis_input_identity={"comparison": comparison} if comparison and i == 1 else {},
+                analysis_input_identity=analysis if analysis and i == 1 else {},
                 data_note="Independent endpoints; not proof of steady state.",
             ),
         ))

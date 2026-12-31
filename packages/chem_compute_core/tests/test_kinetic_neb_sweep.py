@@ -313,3 +313,60 @@ def test_temperature_series_checks_directional_units_and_local_temperature(invok
     harmonic["reverse"]["temperature_k"] = 400
     denied = invoke(task("reference-mismatch", model))
     assert denied["status"] == "BLOCK" and "neb_reference_source_invalid" in str(denied["caveats"])
+
+
+def test_reopen_reverse_neb_from_local_control_probe_by_binding_not_qualification_name(invoke):
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+
+    model = thermal_network()
+    hop = model["steps"][-1]
+    hop["reactants"], hop["products"] = hop["products"], hop["reactants"]
+    hop["ts"] = "hop-R"
+    hop["neb"]["direction"] = "reverse"
+    report = hop["neb"].pop("report")
+    del hop["neb"]["method_version"], hop["connectivity_evidence"]
+    # A reservoir sink provides a nonzero production rate at the 400 K endpoint.
+    model["species"]["exit"] = dict(model["species"]["N2"], formula="H", activity=0)
+    model["steps"].append(dict(model["steps"][0], ts="release", reactants={"H_bridge": 1},
+                               products={"exit": 1, "*": 1}, connectivity_evidence="test"))
+    for row in model["condition_sweep"]["temperatures"]:
+        row["species_g_ev"]["exit"] = 0
+        row["forward_barriers_ev"]["release"] = 0.55
+    parent = dict(task("source-74", dict(neb_qualification=report, system_ref="fixture")),
+                  task_family="periodic_review")
+    duplicate = dict(parent, task_id="source-02")
+    grid = dict(task("grid", model), depends_on=["source-02", "source-74"],
+                neb_from_task_ids={"hop-R": "source-74"})
+    scope = dict(task_family="bridge_batch", project_id="fixture", batch_ref="trace",
+                 source_ref="synthetic", changes_only=True)
+    stored = invoke(dict(scope, items=[duplicate, parent, grid], detail_ids=["grid"]))
+    page, = stored["details"]["grid"]["required_followups"]
+    initial = model["initial"] | {"*": 0, "H_top": 1}
+    review = dict(product="exit", step_ev=1e-5, initials=[initial], coverage_tolerance=1e-6)
+    probe = dict(task("probe", dict(model="open", steady_review=review)), depends_on=["grid"],
+                 barrier_from_task=dict(task_id="grid", grid_sha256=page["grid_sha256"]))
+    saved = invoke(dict(scope, since_token=stored["snapshot_token"], changes=[probe]))
+    query = dict(axis="temperature_k", metric="degree_of_rate_control", species="exit",
+                 transition_state="hop-R", include_table=True, include_plot=True)
+    read = invoke(dict(scope, since_token=saved["snapshot_token"],
+                       snapshot_page=dict(inspect=dict(task_id="probe", kinetic_sweep=query))))
+    assert read["solver_invocations"] == read["snapshot_io"]["written_bytes"] == 0
+    sweep = read["kinetic_sweep"]
+    source = sweep["plot"]["document"]["datasets"][0]["source"]
+    trace = source["analysis_input_identity"]["neb_trace"]
+    assert trace == sweep["neb_trace"] and trace["network_task_id"] == "grid"
+    link = trace["channels"]["hop-R"]
+    assert link["network_forward_source_direction"] == "reverse"
+    assert link["source_endpoint_species"] == {"initial": "H_top", "final": "H_bridge"}
+    assert link["snapshot_page"]["inspect"]["task_id"] == "source-74"
+    original = invoke(dict(scope, since_token=trace["since_token"], snapshot_page=link["snapshot_page"]))
+    assert original["solver_invocations"] == 0
+    thermal = original["input"]["handoff"]["neb_qualification"]["harmonic_barriers"]
+    csv_row = next(csv.DictReader(io.StringIO(sweep_csv(sweep, saved["snapshot_token"]))))
+    assert json.loads(csv_row["neb_sources"])["hop-R"] == link
+    values = json.loads(csv_row["neb_barriers_ev"])["hop-R"]
+    assert int(csv_row["index"]) == 0 and values["thermal_grid_index"] == 2
+    matched = thermal["temperature_rows"][values["thermal_grid_index"]]
+    assert matched["temperature_k"] == float(csv_row["temperature_k"]) == 400
+    assert values["forward"] == pytest.approx(matched["reverse"]["harmonic_free_energy_barrier_ev"], abs=1e-12)
+    assert values["reverse"] == pytest.approx(0.82)

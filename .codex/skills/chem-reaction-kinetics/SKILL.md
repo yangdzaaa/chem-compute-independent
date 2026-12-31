@@ -2268,6 +2268,17 @@ signed state table is not a multi-temperature species reference.
 Read `conditions[].neb_barriers_ev` in network direction, not the baseline
 `neb_reference`. Full detail retains source-direction terms and the exact
 grid index. This uses fixed geometries, not temperature-relaxed structures.
+
+To reopen a saved scan's original hop, use `kinetic_sweep.neb_trace` (also
+in the first dataset's `source.analysis_input_identity`). Within the same
+batch scope, pass its `since_token` and `channels[ts].snapshot_page` to
+inspect `input.handoff.neb_qualification` or the inline
+`input.handoff.steps[step_index].neb.report`. CSV has `snapshot_token` and
+`neb_sources`. Use the point's zero-based `thermal_grid_index` in the source
+`harmonic_barriers.temperature_rows`, **not** the scan index. For a reverse
+binding read the source reverse term for network forward. This is the
+unperturbed hop even when inspecting a local control derivative.
+
 Explicit directional temperatures must agree with the row. Keep the original
 eV barrier; any accompanying `harmonic_free_energy_barrier_kj_mol` must convert
 to that same value. Never relabel the eV field as a molar quantity. A conflict
