@@ -492,6 +492,19 @@ def test_openmm_paired_snapshot_skill_and_replica_isolation(tmp_path):
                 density | dict(replicas=[dict(seed=19, paths=copied)]),
                 error="trajectory reused",
             )
+            # Joining the two runs of the same seed changes every file hash,
+            # but does not create a second sample for the replica SEM.
+            joined = tmp_path / "joined.trr"
+            joined.write_bytes(b"".join(Path(path).read_bytes() for path in args["paths"]))
+            repackaged = dict(seed=19, paths=[str(joined)])
+            await call(
+                analysis, density | dict(replicas=[repackaged]), error="trajectory reused",
+            )
+            isolated = await call(
+                analysis, density | dict(replicas=[repackaged], isolate_failures=True)
+            )
+            assert isolated["status"] == "partial" and "ensemble" not in isolated
+            assert [r["seed"] for r in isolated["replicas"]] == [11]
             legacy = await call(
                 analysis, density | dict(replicas=[dict(seed=19, paths=bad["paths"])])
             )

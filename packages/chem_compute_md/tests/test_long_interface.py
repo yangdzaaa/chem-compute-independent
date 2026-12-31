@@ -1004,7 +1004,7 @@ def test_stream_resume(series):
 def test_residence_diffusion(series):
     args, write = series
     first = write("one.xtc", range(24))
-    second = write("two.trr", range(24))
+    second = write("two.trr", range(24), pair_dx=0.15)
     result = analyze_segments(
         [first],
         seed=1,
@@ -1310,7 +1310,8 @@ def test_correlated_trace(series):
 def test_rolling(series):
     args, write = series
     a, b = write("a.xtc", range(8)), write("b.trr", range(6, 16))
-    c, d = write("c.trr", range(8)), write("d.xtc", range(6, 16))
+    c = write("c.trr", range(8), pair_dx=0.15)
+    d = write("d.xtc", range(6, 16), pair_dx=0.15)
     opts = args | dict(detail="density", growing=True, seed=17, step_interval=20)
     start = analyze_segments([a], replicas=[dict(seed=19, paths=[c])], **opts)
     config = opts | dict(replicas=[dict(seed=19, paths=[c, d])])
@@ -1511,7 +1512,7 @@ def test_linked_replica(series, tmp_path):
 def test_corrupt_and_partial(series, tmp_path):
     args, write = series
     path = write("a.xtc", range(8))
-    other = write("b.trr", range(8))
+    other = write("b.trr", range(8), pair_dx=0.15)
     config = args | dict(detail="density", seed=3, replicas=[dict(seed=5, paths=[other])])
     initial = analyze_segments([path], **config)
     state = initial["resume_state"]

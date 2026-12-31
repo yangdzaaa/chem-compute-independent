@@ -218,6 +218,8 @@ def analyze_frames(
     surface_motion=False,
     _step_lags_ps=None,
 ):
+    from chem_compute_md.joint_blocks import sampled_geometry_digest
+
     single = np.asarray(times_ps).dtype == np.float32
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -319,6 +321,7 @@ def analyze_frames(
         del heights, counts
     result = dict(
         frames=n,
+        sampled_geometry_sha256=sampled_geometry_digest("", x, box),
         molecules=molecular,
         normals=normal.tolist(),
         area_nm2=area.tolist(),
@@ -842,6 +845,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             else:
                 known.append(None)
         hashes = replica_hashes([sources for _, sources in analyzed], known)
+        # A copied trajectory can be split differently, or joined after a
+        # restart. File hashes alone then miss the same sequence of samples.
+        for run, identities_seen in zip(outcomes, hashes, strict=True):
+            if fingerprint := run.get("sampled_geometry_sha256"):
+                identities_seen.add("samples:" + fingerprint)
         # Each trajectory may be internally consistent but refer to a different
         # element or type at the same selected index. Never average such runs.
         orders = {}
@@ -850,12 +858,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         used: set[str] = set()
         for i in sorted(range(len(groups)), key=lambda j: "openmm_binding" not in outcomes[j]):
             run = outcomes[i]
-            if used.intersection(hashes[i]):
-                error = f"trajectory reused between replicas at seed {run['seed']}"
-                if not isolate:
-                    raise ValueError(error)
-                outcomes[i] = dict(seed=run["seed"], error=error)
-                continue
+            next_orders = orders.copy()
             for label, identity in (
                 ("AIMD element order", run.get("ordered_symbols_sha256")),
                 ("OpenMM ensemble", run.get("openmm_binding", {}).get("ensemble_sha256")),
@@ -864,15 +867,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     run.get("lammps_type_evidence", {}).get("ordered_types_sha256"),
                 ),
             ):
-                if identity is None or orders.setdefault(label, identity) == identity:
+                if identity is None or next_orders.setdefault(label, identity) == identity:
                     continue
                 error = f"inconsistent {label} across replicas at seed {run['seed']}"
-                if not isolate:
-                    raise ValueError(error)
-                outcomes[i] = dict(seed=run["seed"], error=error)
                 break
             else:
-                used.update(hashes[i])
+                if not used.intersection(hashes[i]):
+                    orders = next_orders
+                    used.update(hashes[i])
+                    continue
+                error = f"trajectory reused between replicas at seed {run['seed']}"
+            if not isolate:
+                raise ValueError(error)
+            outcomes[i] = dict(seed=run["seed"], error=error)
         runs = [run for run in outcomes if "error" not in run]
         failures = [run for run in outcomes if "error" in run]
         if failures:

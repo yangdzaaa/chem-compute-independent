@@ -226,7 +226,7 @@ def tools() -> list[ToolSpec]:
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
-                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse or copy segments between replicas. Supply each OpenMM receipt separately.",
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse segments or identical sampled coordinate and cell sequences across replicas, even after resegmentation. Supply each OpenMM receipt separately.",
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -264,7 +264,7 @@ def tools() -> list[ToolSpec]:
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence evidence require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
+                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
                         "enum": ["full", "delta"],

@@ -110,7 +110,9 @@ MIX 1
 
 分析多个副本时，首个副本保留顶层参数，其他副本在 `replicas` 中分别传自己的 `paths`、`seed`、`expected_last_step` 和 `openmm_binding`。同一组需共享分析拓扑、时钟和系综，不能把不同伞窗当作等价副本。若启用 `isolate_failures`，检查 `failed_replicas`，不从缺副本的结果推断集合平均。
 
-多副本配对一旦使用 OpenMM 回执，每个副本都须携带自己的回执。常规分析保留兼容旧数据的入口，混合输入时 `unverified_openmm_seeds` 列出缺少回执的种子。多副本分析会检查复制改名的轨迹分段，存在完全相同的段时不能当成独立重复。对没有摘要的文件先用长度与首尾数据排除明显差异，再核对候选文件的全部内容。不同摘要无法证明样本独立，尤其是重编码、重切分或共同起点的短轨。
+多副本配对一旦使用 OpenMM 回执，每个副本都须携带自己的回执。常规分析保留兼容旧数据的入口，混合输入时 `unverified_openmm_seeds` 列出缺少回执的种子。多副本分析会检查复制改名的轨迹分段，存在完全相同的段时不能当成独立重复。对没有摘要的文件先用长度与首尾数据排除明显差异，再核对候选文件的全部内容。
+
+再检查各副本的 `sampled_geometry_sha256`。在去除续算重叠、裁去 `discard_ps` 之前的数据并应用 `stride` 后，按帧核对所有原子的有序坐标和周期盒。把上例种子 11 的两段 TRR 合为一个文件，改成另一种子作为额外副本，仍会报 `trajectory reused`。仅把采样时刻或种子改名不是新的观测。使用 `isolate_failures=true` 时可保留核验通过的副本，不汇总集合均值和标准误；换回真正独立的生产回执后重试。分箱占比相同并不等于轨迹相同。摘要不同也不能证明独立，例如部分重叠、精度损失、周期重映射或从同一检查点分叉。旧密度状态没有这个摘要时，首次恢复会从原轨迹重读一次（`sampled_geometry_unverified`）。
 
 分段密度读取可使用上述回执的 `paths` 前缀、`detail="density"` 和 `growing=true`，去掉 `expected_last_step`、`molecules`、`site_tracking`、`extract`。保留原始完整 `openmm_binding`。仅接受从第一段起按序提交的完整 TRR 文件。检查 `verified_prefix` 和 `verified_segments`，追加文件后使用上次的 `resume_state`，读完回执内全部段后应返回 `verified`。若生产端又提交了新段，则改用同一种子的新回执并从第一段列出所有路径。状态只核实回执覆盖的部分，仍要回查生产端的 `complete`。
 

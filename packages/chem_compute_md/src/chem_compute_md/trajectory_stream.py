@@ -866,6 +866,7 @@ def density(
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     horizon = options.pop("residence_horizon_ps", None)
+    from chem_compute_md.joint_blocks import sampled_geometry_digest
     from chem_compute_md.online import (
         advance_digest,
         analysis_times,
@@ -1159,6 +1160,8 @@ def density(
         replay_reason = "overlap_steps_unverified"
     if state and not replay_reason and "cadence" not in state:
         replay_reason = "cadence_unverified"
+    if state and not replay_reason and "sampled_geometry_sha256" not in state:
+        replay_reason = "sampled_geometry_unverified"
     matching = 0
     for old, current in zip(old_files, files, strict=False):
         if old != current:
@@ -1244,6 +1247,7 @@ def density(
     ]
     raw = state.get("raw", 0)
     selected = state.get("selected", 0)
+    fingerprint = state.get("sampled_geometry_sha256", "")
     initial = selected
     last = state.get("last_step")
     first = state.get("first_time")
@@ -1312,6 +1316,7 @@ def density(
             observables=stats,
             raw=raw,
             selected=selected,
+            sampled_geometry_sha256=fingerprint,
             first_time=first,
             cadence=cadence.copy(),
             last_step=last,
@@ -1443,6 +1448,7 @@ def density(
             continue
         cell = box[take].astype(float)
         coords = xyz[take]
+        fingerprint = sampled_geometry_digest(fingerprint, coords, cell)
         if charge_spec is None and not solvent:
             coords = coords[:, ids]
         coords = coords.astype(float, copy=False)
@@ -1609,6 +1615,7 @@ def density(
         rebuilt_corrupt_state=rebuilt,
         rebuilt_changed_segments=changed,
         frames=selected,
+        sampled_geometry_sha256=fingerprint,
         new_frames=selected - initial,
         blocks=count,
         pending_frames=selected % width,

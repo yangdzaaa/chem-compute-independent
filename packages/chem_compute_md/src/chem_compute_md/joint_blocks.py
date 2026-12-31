@@ -152,6 +152,26 @@ def observe_segments(paths: Sequence[str | Path]) -> list[tuple[Path, _Stamp]]:
     return [(path, _stamp(path)) for path in map(Path, paths)]
 
 
+def sampled_geometry_digest(previous: str, xyz: np.ndarray, cells: np.ndarray) -> str:
+    """Fingerprint ordered, sampled geometries (nm), independent of file/chunk boundaries.
+
+    Chain one complete frame at a time so a density checkpoint can continue
+    without reading coordinates from earlier segments. Preserve exact decoded
+    values, except for the sign of zero as in XDR overlap checks.
+    """
+    prefix = bytes.fromhex(previous)
+    batch = max(1, 65536 // (xyz.shape[1] + 3))
+    for start in range(0, len(xyz), batch):
+        section = slice(start, start + batch)
+        rows = np.concatenate((xyz[section], cells[section]), axis=1, dtype="<f8")
+        rows[rows == 0] = 0.0
+        for frame in np.ascontiguousarray(rows):
+            digest = hashlib.sha256(prefix)
+            digest.update(frame)
+            prefix = digest.digest()
+    return prefix.hex()
+
+
 def replica_hashes(
     sources: list[list[tuple[Path, _Stamp]]], known: list[list[str] | None]
 ) -> list[set[str]]:

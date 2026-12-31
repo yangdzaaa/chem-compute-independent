@@ -107,6 +107,49 @@ def test_openmm_changed_append_cadence_through_stdio(tmp_path, series):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("detail", ["full", "density", "growing"])
+def test_resegmented_copy_not_eligible_for_replica_statistics(series, detail):
+    args, write = series
+    primary = write("one.trr", range(8))
+    left = write("left.xtc", range(5))
+    right = write("right.trr", range(4, 8))
+    config = args | dict(seed=17, chunk_frames=2, discard_ps=0.25, stride=2, block_frames=2)
+    if detail != "full":
+        config.update(detail="density", growing=detail == "growing")
+        # Resume only the second seed from a prefix which contains two selected frames.
+        prefix = analyze_segments([left], **(config | dict(seed=23)))
+        config["resume_state"] = {"23": prefix["resume_state"]}
+
+    copy = dict(seed=23, paths=[left, right])
+    isolated = analyze_segments([primary], replicas=[copy], isolate_failures=True, **config)
+    assert isolated["status"] == "partial" and "ensemble" not in isolated
+    assert [r["seed"] for r in isolated["replicas"]] == [17]
+    assert "trajectory reused" in isolated["failed_replicas"][0]["error"]
+    with pytest.raises(ValueError, match="trajectory reused"):
+        analyze_segments([primary], replicas=[copy], **config)
+    # Same density profile, but a different C-N separation.
+    other = write("different.xtc", range(8), pair_dx=.15)
+    config.pop("resume_state", None)
+    independent = analyze_segments([primary], replicas=[dict(seed=23, paths=[other])], **config)
+    assert "ensemble" in independent
+
+
+def test_sample_identity_survives_resume_and_legacy_receipt_upgrade(series):
+    args, write = series
+    paths = [write("head.trr", range(5)), write("tail.trr", range(4, 8))]
+    whole = analyze_segments(paths, **args)
+    old = analyze_segments(paths[:1], detail="density", **args)["resume_state"]
+    old.pop("sampled_geometry_sha256")
+    old.pop("state_sha256")
+    old["state_sha256"] = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+    upgraded = analyze_segments(paths, detail="density", resume_state=old, **args)
+    assert upgraded["recovery"]["reason"] == "sampled_geometry_unverified"
+    assert upgraded["sampled_geometry_sha256"] == whole["sampled_geometry_sha256"]
+    warm = analyze_segments(paths, detail="density", resume_state=upgraded["resume_state"], **args)
+    assert warm["sampled_geometry_sha256"] == whole["sampled_geometry_sha256"]
+    assert warm["recovery"]["decoded_frames"] == 0
+
+
 def test_campaign_cannot_treat_signed_zero_reencoding_as_independent(series):
     from chem_compute_campaign.md_profile import checked_runs
 
@@ -117,14 +160,17 @@ def test_campaign_cannot_treat_signed_zero_reencoding_as_independent(series):
         [write("replica-17.trr", range(6))],
         [write("replica-23-a.trr", range(3)), write("replica-23-b.trr", range(3, 6))],
     ]
-    result = analyze_segments(
-        replica_paths[0],
-        seed=17,
-        replicas=[dict(seed=23, paths=replica_paths[1])],
-        extract=list(range(6)),
-        **args,
+    # Build a legacy aggregate from separate reads to keep testing the
+    # downstream campaign veto independently of the upstream replica guard.
+    result = dict(
+        status="ok",
+        weighting="equal per replica; independent seeds declared, independence not verified",
+        edges_nm=args["edges_nm"],
+        replicas=[
+            analyze_segments(paths, seed=seed, extract=list(range(6)), **args)
+            for paths, seed in zip(replica_paths, (17, 23), strict=True)
+        ],
     )
-    result["status"] = "ok"
     data = dict(
         result=result,
         topology=args["topology"],

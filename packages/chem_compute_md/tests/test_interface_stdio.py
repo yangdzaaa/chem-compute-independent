@@ -496,6 +496,7 @@ def test_router(tmp_path):
                 path = str(tmp_path / f"dwell-{i}.trr")
                 coordinates = np.zeros((6, 3, 3))
                 coordinates[:, 1, 2] = 0.1
+                coordinates[:, 2, 0] = 0.1 * i  # Distinct paths at the same layer heights.
                 coordinates[:, 2, 2] = [0.8, 0.2, 0.2, 0.8, 0.2, 0.2]
                 varying_area_cells = np.tile(np.eye(3) * 2, (6, 1, 1))
                 varying_area_cells[1::2, 0, 0] *= 2
