@@ -241,6 +241,56 @@ def test_collect_and_parse_binds_one_transfer_and_one_parse_to_task(retained_cas
     assert compact["details_call"]["arguments"]["record_ref"] == result["task_record_ref"]
 
 
+def test_combined_parse_projects_retained_outputs_before_requesting_another_transfer(retained_case):
+    from chem_compute_ops.project_task_store import task_recovery_card
+
+    case = retained_case
+    case.tasks.save_task_event(
+        case.arguments, action="status",
+        result={"status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True},
+    )
+    result = case.server.chem_compute_project_collect(case.arguments | {"parse": True})
+    _parsed(result)
+    record = case.tasks.latest_task(case.arguments)
+    assert record["scheduler_terminal_confirmed"] and record["retained_vasp_collection"]
+    assert record["lifecycle_stage"] == "collected"
+    legacy = dict(record, lifecycle_stage="completed")
+    for item in (record, legacy):
+        card = task_recovery_card(item)
+        assert (card["stage"], card["next_action"]) == ("collected", "analyze")
+        assert card["next_call"]["tool"] == "chem_compute_project_vasp_assess"
+        assert not item["scientific_qualification_passed"]
+    for patch in (
+        {"retained_vasp_collection": None},
+        {"calculation_id": "different"},
+        {"scheduler_terminal_confirmed": False},
+        {"output_identity": {}},
+        {"output_origin": "local_import"},
+        {"incomplete_collection": ["vasprun.xml"]},
+    ):
+        assert task_recovery_card(legacy | patch)["stage"] != "collected"
+    changed = deepcopy(legacy)
+    changed["retained_vasp_collection"]["artifacts"][0]["sha256"] = "0" * 64
+    assert task_recovery_card(changed)["stage"] != "collected"
+    for key, value in (
+        ("version", "unrecognized"),
+        ("directory_relative", "../other"),
+        ("missing", ["OUTCAR"]),
+    ):
+        invalid = deepcopy(legacy)
+        invalid["retained_vasp_collection"][key] = value
+        assert task_recovery_card(invalid)["stage"] != "collected"
+    assert task_recovery_card(legacy | {"job_ids": ["987"]})["stage"] != "collected"
+    for key, value in (("bytes", True), ("bytes", -1), ("sha256", "not-a-digest")):
+        invalid = deepcopy(legacy)
+        artifact = invalid["retained_vasp_collection"]["artifacts"][0]
+        artifact[key] = invalid["output_identity"][artifact["name"]][key] = value
+        if key == "sha256":
+            artifact["remote_sha256"] = value
+        assert task_recovery_card(invalid)["stage"] != "collected"
+    assert case.calls.count("transfer") == case.calls.count("parser") == 1
+
+
 def test_collect_and_parse_preview_does_not_transfer_parse_or_record(retained_case):
     case = retained_case
     before = case.tasks.latest_task(case.arguments)

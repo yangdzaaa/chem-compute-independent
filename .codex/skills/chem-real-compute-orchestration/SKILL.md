@@ -39,6 +39,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。即使 `output_identity_bound=true`，只要监控仍显示 `collection.status=partial` 就按原任务再执行 `collect`，等补齐后再分析。遇到 `artifact_missing_on_retry` 先核实 `missing_artifacts`，保留此前已校验的本地文件。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
 
+对远端 VASP 的 `collect(parse=true)`，完整留存的回收清单与当前任务、计算版本和输出摘要一致时，任务卡直接给出 `chem_compute_project_vasp_assess`，无需再次下载。仅回收和解析完成时仍需复核数值收敛与结构。清单冲突先对账，按原范围补齐。
+
 批量查询 `chem_compute_project_monitor` 时，`last_attempt.retained_previous=true` 表示本次读取失败，保留了上次观测。即使两次时间戳相同，也要先按 `next_action` 复查该任务。不要用 `stale=true` 行中的历史状态决定续算。已读到原生检查点但进程退出状态未知时，仍需单独核对执行结果。
 
 仅用 `fixture_stdout` 回放 `remote_job_detail` 时无需配置站点。真实查询若返回 `remote_target_not_configured`，补充原任务的 `target` 后只重试查询。缺少作业行不能据此判定作业已结束。

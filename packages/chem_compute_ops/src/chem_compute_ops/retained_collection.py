@@ -82,7 +82,7 @@ def _relative_path(project: Any, value: Any, *, allow_root: bool=False, check_fi
     return path
 
 
-def _canonical_collection(project: Any, binding: Any) -> Any:
+def _canonical_collection(project: Any, binding: Any, *, check_filesystem: bool = True) -> Any:
     # The private v1 schema stores exactly one representation of each fact.
     # Never silently discard conflicting aliases while reconstructing a receipt.
     if set(binding) != {
@@ -90,8 +90,10 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
         "remote_workdir", "directory_relative", "expected", "artifacts",
     }:
         raise ValueError("retained_vasp_collection_manifest_invalid")
-    directory = _relative_path(project, binding.get("directory_relative"), allow_root=True)
-    if not directory.is_dir():
+    directory = _relative_path(
+        project, binding.get("directory_relative"), allow_root=True, check_filesystem=check_filesystem
+    )
+    if check_filesystem and not directory.is_dir():
         raise ValueError("retained_vasp_collection_directory_missing")
     entries = binding.get("artifacts")
     expected = binding.get("expected")
@@ -124,7 +126,7 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
             or size < 0
         ):
             raise ValueError("retained_vasp_collection_manifest_invalid")
-        path = _relative_path(project, item.get("relative_path"))
+        path = _relative_path(project, item.get("relative_path"), check_filesystem=check_filesystem)
         if path != directory / name:
             raise ValueError("retained_vasp_collection_path_invalid")
         artifacts.append(
@@ -150,6 +152,20 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
         "hash_verification": "sha256",
     }
     return directory, collection
+
+
+def matches_retained_manifest(binding: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Project recorded facts only. A later analysis must still verify the files."""
+    if binding.get("version") != _VERSION:
+        return False
+    try:
+        _, collection = _canonical_collection(PurePosixPath("."), binding, check_filesystem=False)
+    except ValueError:
+        return False
+    return identity == {
+        row["name"]: {"bytes": row["size"], "sha256": row["local_sha256"]}
+        for row in collection["artifacts"]
+    } and all(type(item["bytes"]) is int for item in identity.values())
 
 
 def _check_output_version(

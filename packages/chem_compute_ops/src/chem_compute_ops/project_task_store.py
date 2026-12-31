@@ -880,6 +880,26 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
     return result
 
 
+def _matches_retained_collection(record: JsonDict) -> bool:
+    """Check a combined collection event against its retained manifest, without file I/O."""
+    from chem_compute_ops.retained_collection import matches_retained_manifest
+
+    retained = record.get("retained_vasp_collection")
+    context = record.get("context") or {}
+    identity = record.get("output_identity")
+    if (
+        context.get("engine") != "vasp" or context.get("backend") != "remote"
+        or not isinstance(retained, dict) or not isinstance(identity, dict) or not identity
+        or record.get("output_origin") != "collected" or record.get("scheduler_terminal_confirmed") is not True
+        or record.get("status") not in {"ok", "completed", "analyzed"}
+        or any(not record.get(k) or record[k] != retained.get(k)
+               for k in ("task_id", "calculation_id", "project_root_sha256"))
+        or any(not context.get(k) or context[k] != retained.get(k) for k in ("target", "remote_workdir"))
+    ):
+        return False
+    return record["calculation_id"] == _calculation_id(record) and matches_retained_manifest(retained, identity)
+
+
 def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
     """Distinguish completed execution from complete collection for this attempt."""
     if pending:
@@ -888,6 +908,9 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
             if record.get("local_process_status") in {"completed", "failed", "timeout"}:
                 return str(record["local_process_status"])
             return "submitted" if record.get("job_ids") or record.get("local_run_id") else "planned"
+    elif stage == "completed" and record.get("action") == "analyze" and _matches_retained_collection(record):
+        # VASP collect(parse=True) stores one analyze event, including in older histories.
+        return "collected"
     elif (stage == "completed" and record.get("action") in {"monitor", "status", "reconcile"}
           and record.get("output_origin") == "collected" and record.get("output_identity")):
         return "collected"

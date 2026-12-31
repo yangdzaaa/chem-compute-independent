@@ -864,7 +864,9 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
             description=(
                 "Collect outputs for one project task through the engine-specific transfer boundary. "
                 "Use execute=true to collect, or omit it to preview. Add parse=true to collect "
-                "remote VASP, Gaussian or native ORCA outputs and parse verified files in the same call."
+                "remote VASP, Gaussian or native ORCA outputs and parse verified files in the same call. "
+                "Use chem_compute_project_vasp_assess on a complete retained VASP collection. Retry a partial transfer "
+                "with the original scope."
             ),
             input_schema={
                 **object_schema(
@@ -1583,7 +1585,14 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "nonnegative times and a contiguous attempt history per fault."
                             ),
                         },
-                        "reuse": {"type": "array", "items": {"type": "object"}},
+                        "reuse": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": (
+                                "Bind a demand_id to a result_id and source_system_id (defaults to "
+                                "demand_id). Check verified_reuse and reuse_source_conflicts before "
+                                "counting replacements. Missing or withdrawn results are not savings."
+                            ),
+                        },
                         "intervals": {"type": "array", "items": {"type": "object"}},
                         "workflows": {
                             "type": "array", "items": {"type": "object"},
@@ -1747,7 +1756,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                             "description": (
                                 "Join attempts from tasks by pair_id and arm, including retries. "
                                 "Record resource observations on the task. observed_core_hours "
-                                "is a pre-allocation lower bound."
+                                "is a pre-allocation lower bound. Match initial_hash, parent_id, "
+                                "metal, facet, adsorbate, settings and acceptance basis to origins. "
+                                "Preserve before/after INCAR changes and check parameter_interventions "
+                                "before comparing arms."
                             ),
                         },
                         "overhead_system_ids": {

@@ -148,6 +148,10 @@ Fe 样例先因 rot_matrix 设 ISYM=0，再改 ISMEAR=2、SIGMA=0.2 eV，最后�
 
 从 ML 回填时使用原始筛选回执和独立 DFT 尝试。召回只对低能目标有定义，错淘只对有效参考有定义。候选级字段缺失时，完整同范围的池级回执可按用户给定的召回下限和错淘上限参与试验优先级判断。配对验收、结构身份和核时仍需独立回执。出现 `screening_pool_scope_unresolved` 时，按原名册补齐 DFT 对照或索取匹配该分层的筛选回执。
 
+用 `paired.from_tasks=true` 从任务回执提取观测。`origins` 与各臂任务的 `initial_hash`、`parent_id`、金属、晶面、吸附物、DFT 设置、验收规则和环境须对应。相同母体、旋转组或初始几何不得跨金属分组。`incar_changes` 或 `lineage.recovery_report.incar_changes` 给出 `before` 和 `after`。检查 `parameter_interventions`，有 `uncontrolled_parameter_change` 时保留成本，不据此推荐。按臂看 `observations` 的样本量、未知数与均值，另核查人工时间区间及未完成尝试。
+
+用 `efficiency.reuse` 记录需求、来源与替代结果，`source_system_id` 省略时回落到 `demand_id`。按来源和 `result_id` 核实撤回。`reuse` 保留自报值，`verified_reuse` 以合格需求为分母。未决记录看 `pending`、`bounds` 和 `reuse_source_conflicts`，不能计作已节省的计算。
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-delivery-allocation
 {
   "paired": {
