@@ -1715,6 +1715,36 @@ For a discrete NEB maximum, check both electronic barriers before applying therm
 }
 ```
 
+### Draft one surface hop · 用已存自由能和正逆势垒准备动力学模型
+
+Inspect a saved `periodic_review` NEB task with `kinetic_channel:{}` for the
+thermal barriers **in the source direction** and missing mapping fields.
+For a linked draft use the two-state adsorption free-energy receipt in the
+same snapshot. Identify the source endpoints yourself: equal energy or
+a similar name is not evidence of connectivity. Direction reverses the
+network channel, not the source labels. Use a justified tolerance in eV.
+
+**Recorded:** 用同一快照的 NEB 与双端点自由能表。替换批次、令牌、任务、方向、基准态和容差；不会运行求解。
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-neb-channel
+{"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"synthetic",
+ "batch_ref":"hopping","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"saddle","kinetic_channel":{
+   "reference_from_task_id":"minima","initial":"H*","final":"H_bridge*",
+   "ts":"hop","reference_state":"CHE","direction":"forward","tolerance_ev":0.00001
+ }}}}}
+```
+
+Review `kinetic_channel.reference` against the signed baseline, **not** a
+voltage-shifted plot. A returned `item_patch` is one incomplete network
+item. Merge the two links and `periodic_state` into your existing network;
+append or replace the corresponding step, not the entire step list. Do not
+copy barrier values or the source tables. Retain the source snapshot and
+use `changes` only after completing `required` and reviewing the Eyring
+assumptions. For a compact historic spectrum independently confirm the
+imaginary mode count. Never infer initial coverages, site capacities,
+the other steps, or experimental prefactors from this fragment.
+
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
 Start with the complete, reviewed open-network item from

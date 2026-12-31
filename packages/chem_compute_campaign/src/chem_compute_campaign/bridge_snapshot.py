@@ -526,7 +526,7 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
-        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep"}
+        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep", "kinetic_channel"}
         if (
             not isinstance(request, dict)
             or request.keys() - ({"task_id", "input"} | projections)
@@ -568,6 +568,21 @@ class Snapshot:
             from .kinetic_sweep_report import recorded_options
 
             reply["kinetic_sweep_options"] = recorded_options(result, record)
+        if "kinetic_channel" in request:
+            from .kinetic_channel import ChannelSelection, recorded_channel
+
+            selection = ChannelSelection.model_validate(request["kinetic_channel"])
+            reference = None
+            source = selection.reference_from_task_id
+            if source is not None:
+                if source not in self.manifest["task_ids"]:
+                    raise ValueError("snapshot_inspection_requires_known_task")
+                other = self._load_records([source])
+                if not other:
+                    return dict(reply, detail_status="shard_unavailable")
+                reference = other[source]
+            reply["kinetic_channel"] = recorded_channel(key, record, selection, reference)
+            reply["snapshot_io"]["read_bytes"] = self.bytes_read
         if "kinetic_sweep" in request:
             from .kinetic_sweep_report import RecordedSweep, recorded_sweep
 
