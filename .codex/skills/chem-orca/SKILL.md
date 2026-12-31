@@ -289,6 +289,12 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 
 用 `.hess` 中的频率核对 `.out` 的模式编号和打印精度。预览从末帧恢复时用 `chem_compute_project_recover`，设置 `recovery_mode="final_geometry", execute=false`，核对新目录和父任务身份。
 
+单个 `.hess` 先以 `operation:"import", engine:"orca", source_path:"spectral.hess", output_path:"spectral.json"` 保存。下例读回 Raman，峰位按 0.97 显示，Stokes 权重仍取未缩放频率；展开图稿的 `source.spectrum_parameters.raw_sticks` 核对原始活性与去偏振比。用 `export_data` 导出 XLSX 后查 Sticks、Processing 和 Omitted。换成 `ir` 仅需 fwhm、samples、scale_factor；图稿的 `raw_sticks` 保留 km/mol 和原波数，后续 `process` 从原值重新缩放。缺失活性不按零补；只打印跃迁偶极矩平方不能当 km/mol。
+
+```json mcp=visualization_molecular_analysis case=hess_raman
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"raman","path":"spectral.json","parameters":{"scale_factor":0.97,"fwhm":15,"samples":101,"laser_wavelength_nm":532,"temperature_k":298.15,"activity_convention":"static"},"plot_path":"raman-single.plot.json"}}
+```
+
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
 
 `printed_wavenumber_cm1` 保留原表的波数，可在 XLSX 的 Sticks 页与原始波长、振子强度及 eV 值交叉核对。用热化学结果加权时，程序以给定温度、简并度和 G 复核布居。Raman 展宽的强度温度须与所选布居温度一致。

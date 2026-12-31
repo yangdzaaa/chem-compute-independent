@@ -472,7 +472,10 @@ def molecular_sheets(book, document):
         return
     if "points" in document and "processing_id" in document:
         table("Spectrum", ["x", "y"], document["points"])
-        table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev"], document["sticks"])
+        table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev", "mode_index",
+                         "activity_angstrom4_dalton", "depolarization_ratio", "root", "energy_cm1",
+                         "printed_wavenumber_cm1", "wavelength_nm", "symmetry", "configuration"], document["sticks"])
+        table("Omitted", ["index", "mode_index", "frequency_cm1", "reason"], document.get("omitted", []))
         table(
             "Processing",
             ["key", "value"],
@@ -482,6 +485,11 @@ def molecular_sheets(book, document):
                     "x_unit",
                     "y_unit",
                     "fwhm_unit",
+                    "engine",
+                    "source",
+                    "stick_unit",
+                    "wavelength_view",
+                    "normalization_divisor",
                     "parameters",
                     "processing_id",
                     "analysis_id",

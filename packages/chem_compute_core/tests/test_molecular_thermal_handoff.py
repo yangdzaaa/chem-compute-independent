@@ -1102,3 +1102,48 @@ def test_large_population_xlsx_preserves_all_binding_rows(analysis):
     assert rejected["status"] == "requested_not_applied" and rejected["weight"] is None
     assert rejected["reason"] == "unavailable" and rejected["species"] == "B"
     book.close()
+
+
+def test_imported_hess_raw_ir_and_raman_are_reusable(analysis):
+    root, call = analysis
+    hess = root / "spectral.hess"
+    frequencies = [0] * 5 + [100]
+    hess.write_text("\n".join([
+        "$atoms", "2", "O 15.999 0 0 0", "H 1.008 1.8 0 0", "$vibrational_frequencies", "6",
+        *(f"{i} {f}" for i, f in enumerate(frequencies)), "$ir_spectrum", "6",
+        *(f"{f} 0 {7 if f else 0} 0 0 0" for f in frequencies),
+        "$raman_spectrum", "# Wavenumber Activity Depolarization", "6",
+        *(f"{f} {8 if f else 0} 0.34" for f in frequencies), "$end", "",
+    ]))
+    call(operation="import", engine="orca", source_path=hess.name, output_path="spectral.json")
+    tool = "visualization_scientific_plot"
+    for kind in ("ir", "raman"):
+        plot = f"{kind}-single.plot.json"
+        options = dict(scale_factor=.97, fwhm=15, samples=101)
+        if kind == "raman":
+            options.update(laser_wavelength_nm=532, temperature_k=298.15, activity_convention="static")
+            assert _example("orca", "hess_raman")["parameters"] == options
+        result = call(operation=kind, path="spectral.json", parameters=options, plot_path=plot)
+        series, = call(tool=tool, operation="load", path=plot)["document"]["datasets"]
+        assert series["source"]["source_sha256"] == hashlib.sha256(hess.read_bytes()).hexdigest()
+        assert "partial" not in series["label"]
+        assert series["sticks"][0]["point_id"] == "5" and series["sticks"][0]["x"] == 97
+        assert [p["y"] for p in series["points"]] == [p["y"] for p in result["points"]]
+        if kind == "ir":
+            assert series["raw_sticks"] == [dict(mode_index=5, frequency_cm1=100, intensity_km_mol=7)]
+            call(tool=tool, operation="process", path=plot, dataset_id=kind,
+                 processing=dict(frequency_scale=.95, samples=101, fwhm_cm1=15))
+            changed, = call(tool=tool, operation="load", path=plot)["document"]["datasets"]
+            assert changed["sticks"][0]["x"] == 95
+        else:
+            line, = series["source"]["spectrum_parameters"]["raw_sticks"]
+            assert (line["frequency_cm1"], line["activity_angstrom4_dalton"], line["depolarization_ratio"]) == (100, 8, .34)
+            assert line["weight"] != 8
+            call(operation="export_data", document=result, format="xlsx", output_path="single-raman.xlsx")
+            book = load_workbook(root / "single-raman.xlsx", read_only=True)
+            keys, values = book["Sticks"].values
+            assert dict(zip(keys, values, strict=True))["activity_angstrom4_dalton"] == 8
+            settings = dict(list(book["Processing"].values)[1:])
+            assert json.loads(settings["source"])["path"] == hess.name
+            assert settings["stick_unit"] == "relative Stokes intensity"
+            book.close()

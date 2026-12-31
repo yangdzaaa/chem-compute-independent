@@ -58,13 +58,24 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
         rows = [_ensemble_row(group, sources) for group in report["weighted"]]
     else:
         raise ValueError("plot_series_requires_sources_or_declared_weighted_spectra")
-    plot = plot_from_spectra(rows, report["analysis_id"])
+    return spectrum_plot(rows, report["analysis_id"], weighted=selection == "weighted")
+
+
+def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool = False) -> ScientificPlot:
+    plot = plot_from_spectra(rows, figure_id)
     for dataset, row in zip(plot.datasets, rows, strict=True):
         settings = row["parameters"]
-        if selection == "weighted":
+        if weighted:
             dataset.label = f"{settings['species']} · {settings['temperature_k']:g} K"
             if settings["case_id"]:
                 dataset.label += f" · {settings['case_id']}"
+        elif settings["kind"] in {"uv_vis", "raman"}:
+            dataset.source.spectrum_parameters["raw_sticks"] = row["sticks"]
+        if settings["kind"] in {"ir", "raman", "uv_vis"}:
+            missing = {"unreported_raman_activity", "missing_or_invalid_energy_or_oscillator_strength"}
+            if any(o["reason"] in missing or o.get("missing_positive_mode") for o in row["omitted"]):
+                dataset.label += " · partial"
+                dataset.source.data_status = "partial"
         if settings["kind"] == "ir":
             dataset.raw_sticks = [
                 PlotStick(mode_index=s.get("mode_index", s["index"]), frequency_cm1=s["frequency_cm1"],

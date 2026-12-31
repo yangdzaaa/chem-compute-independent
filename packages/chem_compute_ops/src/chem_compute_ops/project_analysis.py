@@ -20,7 +20,6 @@ from chem_compute_ops.project_file_store import ProjectFileError, ProjectFileSto
 from chem_compute_ops.project_plots import (
     ProjectPlotService,
     plot_from_profile,
-    plot_from_spectra,
     save_binary,
 )
 
@@ -449,9 +448,10 @@ class ProjectAnalysisService:
         elif operation in {"uv_vis", "raman","ir"}:
             result = molecular.spectrum(document, kind=operation, **parameters)
             if request.get("plot_path") and result["status"] == "available":
-                plot = plot_from_spectra([{"parser_contract": molecular.VERSION, **document["source"],
-                                           **result, "engine": document["engine"]}],
-                                         result["processing_id"])
+                from chem_compute_ops.molecular_plots import spectrum_plot
+
+                plot = spectrum_plot([{"parser_contract": molecular.VERSION, **document["source"],
+                                       **result, "engine": document["engine"]}], result["processing_id"])
                 result["plot"] = self._save_plot(request, plot)
         elif operation == "orbitals":
             result = molecular.frontier_orbitals(document)

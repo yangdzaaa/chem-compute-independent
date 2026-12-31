@@ -188,6 +188,28 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
             weight = (laser - frequency) ** 4 * activity / (frequency * thermal)
             sticks.append({"index": index, "frequency_cm1": frequency, "weight": weight})
         unit, x_unit = "relative Stokes intensity/(cm^-1)", "cm^-1"
+    if kind in {"ir", "raman"}:
+        ids = data.get("mode_indices")
+        if ids is not None:
+            if (len(ids) != len(data["vibfreqs"]) or any(type(i) is not int or i < 0 for i in ids)
+                    or len(set(ids)) != len(ids)):
+                raise ValueError("invalid_spectral_mode_indices")
+            for line in [*sticks, *omitted]:
+                line["mode_index"] = ids[line["index"]]
+        for line in omitted:
+            frequency = data["vibfreqs"][line["index"]]
+            line["frequency_cm1"] = frequency
+            if finite(frequency) and frequency > 0 and (kind == "ir" or frequency < laser):
+                line["missing_positive_mode"] = True
+        if kind == "raman":
+            ratios = data.get("raman_depolarizations", data.get("raman_depolarization"))
+            if ratios is not None and (len(ratios) != len(activities)
+                    or any(not finite(r) or not 0 <= r <= .750001 for r in ratios)):
+                raise ValueError("invalid_raman_depolarizations")
+            for line in sticks:
+                line["activity_angstrom4_dalton"] = activities[line["index"]]
+                if ratios is not None:
+                    line["depolarization_ratio"] = ratios[line["index"]]
     if not sticks:
         return {"status": "unavailable", "reason": "no_usable_spectral_data", "omitted": omitted}
     centers = [row["center"] if kind in {"nmr","epr"} else row["energy_ev"] if kind == "uv_vis" else row["frequency_cm1"] * scale_factor for row in sticks]
@@ -237,6 +259,8 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     if wavelength_density:
         parameters["wavelength_density"] = True
     return {"status": "available", "points": [{"x": float(a), "y": float(b)} for a, b in zip(x, y, strict=True)],
+        "source": document.get("source", {}), "engine": document.get("engine"),
+        "stick_unit": {"ir": "km/mol", "raman": "relative Stokes intensity", "uv_vis": "f"}.get(kind, "sites"),
         "sticks": sticks, "omitted": omitted, "x_unit": x_unit, "y_unit": "relative" if normalize else unit,
         "fwhm_unit": "eV" if kind == "uv_vis" else x_unit, "normalization_divisor": divisor,
         "wavelength_view": wavelength_view,
