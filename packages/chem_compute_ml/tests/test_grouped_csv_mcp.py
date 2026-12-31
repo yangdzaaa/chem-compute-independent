@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import sys
 from hashlib import sha256
 from pathlib import Path
 from statistics import fmean
@@ -290,7 +291,9 @@ def test_mixed_replay_checks_declared_structure_before_intervals(tmp_path: Path)
         assert audit["review"][0]["structure"] is None and audit["review_features"] == query["features"]
 
 
-def test_nitride_blind_transfer_reuses_pinned_chemistry_without_overwriting_predictions(tmp_path: Path) -> None:
+def test_nitride_blind_transfer_reuses_pinned_chemistry_without_overwriting_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Same bond length, three cases: unseen metal, independent Ti, another
     # source for an existing geometry. None of the three is a measured label.
     def key(text: str) -> str:
@@ -378,3 +381,31 @@ def test_nitride_blind_transfer_reuses_pinned_chemistry_without_overwriting_pred
         external[0]["bond_unit"] = "nm"
         _write({"rows": query["candidates"]}, external)
         assert "grouped_csv_unit_mismatch" in ml(query)["message"]
+
+    # Reuse the very same fit without the optional chemical-symbol table.
+    # The numeric report and points remain available; chemistry is not verified.
+    from chem_compute_ml.grouped_csv import CandidateCsv, expand_pool
+    from chem_compute_ml.grouped_parity import grouped_parity
+    from chem_compute_ml.grouped_regression import GroupedRegression
+    from chem_compute_ml.portable_forest import predict
+
+    monkeypatch.setitem(sys.modules, "ase.data", None)
+    monkeypatch.setitem(sys.modules, "ase.formula", None)
+    fit = stored["receipt"]
+    numeric = grouped_parity(fit, saved["expected_file_sha256"], "independent_test", {}, None)
+    assert numeric["overall"]["model"] == parity["overall"]["model"]
+    assert numeric["transfer"]["element_rows"] == dict(seen=0, unseen=0, unknown=3)
+    mixed = CandidateCsv.model_validate(dict(
+        csv_path=settings["rows"]["csv_path"], expected_file_sha256=settings["rows"]["expected_file_sha256"],
+        target=settings["target"], from_training_table=True,
+    ))
+    raw, audit = expand_pool(
+        dict(operation="predict_grouped_v1", artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
+             interval_policy="supported_only"),
+        GroupedRegression.model_validate(fit["request"]), mixed, Path(mixed.csv_path).read_bytes(), fit,
+    )
+    numeric = predict(raw, csv_records={r["sample_id"]: r for r in audit["records"]})
+    assert all(d["training_element_status"] == "unknown" for d in numeric["domain"])
+    for actual, reference in zip(numeric["predictions"], report["predictions"], strict=True):
+        assert actual["prediction"] == reference["prediction"] and "lower" not in actual
+        assert "candidate_element_support_unverified" in actual["interval_evidence"]["reasons"]

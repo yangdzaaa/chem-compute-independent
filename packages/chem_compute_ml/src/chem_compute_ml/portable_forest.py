@@ -592,6 +592,8 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
             reasons.append("replayed_sample")
         if domain.get("seen_structure"):
             reasons.append("known_structure")
+        if recorded.get("element") and recorded.get("training_element_status") == "unknown":
+            reasons.append("candidate_element_support_unverified")
         if context is None:
             reasons.append("missing_candidate_context")
         else:

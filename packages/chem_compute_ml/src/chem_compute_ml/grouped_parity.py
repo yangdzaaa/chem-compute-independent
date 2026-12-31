@@ -21,7 +21,11 @@ from chem_compute_ml.feature_explanation_statistics import (
     group_error_records,
     group_means,
 )
-from chem_compute_ml.grouped_regression import _dataset_version, select_training_columns
+from chem_compute_ml.grouped_regression import (
+    _dataset_version,
+    reporting_atomic_numbers,
+    select_training_columns,
+)
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
 
@@ -74,7 +78,8 @@ def _points(
     receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
 ) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
     import numpy as np
-    from ase.data import atomic_numbers
+
+    atomic_numbers = reporting_atomic_numbers()
 
     raw = receipt.get("request")
     if (

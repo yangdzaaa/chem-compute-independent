@@ -394,8 +394,6 @@ def candidate_metadata_matches(declared, observed):
     """Compare available identity fields and normalize tagged adsorbate symbols."""
     from collections import Counter
 
-    from ase.formula import Formula
-
     for field in ("parent_id", "material_id", "rotation_group", "element", "species"):
         claim, evidence = declared.get(field), observed.get(field)
         if claim is None or evidence is None:
@@ -403,6 +401,8 @@ def candidate_metadata_matches(declared, observed):
         if field == "species" and isinstance(evidence, list):
             if not evidence:
                 continue
+            from ase.formula import Formula
+
             try:
                 if Formula(claim, strict=True).count() == Counter(evidence):
                     continue

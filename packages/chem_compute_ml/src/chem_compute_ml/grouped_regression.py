@@ -402,6 +402,15 @@ class _GroupRow(Protocol):
     def split(self) -> str | None: ...
 
 
+def reporting_atomic_numbers() -> dict[str, int]:
+    """Optional diagnostic only. Element-based splits still require ASE."""
+    try:
+        from ase.data import atomic_numbers
+    except ImportError:
+        return {}
+    return dict(atomic_numbers)
+
+
 def _check_groups(rows: Iterable[_GroupRow], field: str | None) -> None:
     sources: dict[str, str] = {}
     owners: dict[tuple[str, str], _GroupRow] = {}

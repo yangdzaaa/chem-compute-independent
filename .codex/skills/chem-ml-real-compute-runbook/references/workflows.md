@@ -264,6 +264,8 @@ request["additional_batches"].append({**source, "labels": new_labels})
   手填与原行冲突时保留点预测、扣留该行区间，核查
   `interval_evidence.conflicting_fields`。不要为了拿区间而把未知金属改成训练集中出现过的金属。
   `training_element_status` 只看训练分区。描述符在范围内也可能是未见元素；
+  普通数值表在没有 ASE 元素表时仍可复查误差和预测，但元素状态为 unknown，
+  不为表内声明却无法核验的元素给出 supported_only 区间。
   同结构换任务号也不成为独立样本。独立候选表亦可带原声明的 `structure_sha256`；
   如还提供 POSCAR，声明键须对应核验的文件或几何键。核对导出表的元素状态和区间扣留原因。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。

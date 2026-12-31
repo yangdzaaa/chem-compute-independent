@@ -13,7 +13,12 @@ from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from chem_compute_ml.candidate_eligibility import ExactIdentifier
-from chem_compute_ml.grouped_regression import Column, GroupedRegression, Sample
+from chem_compute_ml.grouped_regression import (
+    Column,
+    GroupedRegression,
+    Sample,
+    reporting_atomic_numbers,
+)
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
 
@@ -287,11 +292,7 @@ def expand_pool(
 
 
 def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
-    # Portable numeric prediction does not require the optional structure stack.
-    try:
-        from ase.data import atomic_numbers
-    except ImportError:
-        atomic_numbers = {}
+    atomic_numbers = reporting_atomic_numbers()
 
     partitions: dict[str, set[str]] = {}
     elements = set()
