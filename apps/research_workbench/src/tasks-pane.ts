@@ -347,6 +347,8 @@ export class TasksPane {
   }
 
   private markHistorical(): void {
+    // A failed recheck cannot authorize an export, even if a queued refresh succeeds.
+    if (this.comparisonPending) this.selectionRevision++;
     this.tasks = this.tasks.map(task => ({...task, stale: true}));
     this.render();
   }
@@ -493,6 +495,7 @@ export class TasksPane {
     save.onclick = async () => {
       if (!this.compared.size || this.collection !== "已回收有分析值") return;
       if (this.loading) { this.notify("请等待任务刷新完成后再导出。", true); return; }
+      if (!this.listConfirmed) return;
       const metric = this.metricKey;
       if (metric) {
         // Reconcile the chosen analysis IDs and output identities with current receipts.
@@ -517,9 +520,22 @@ export class TasksPane {
     return update;
   }
 
+  private get comparisonPending(): boolean {
+    return this.collection === "已回收有分析值" && !this.listConfirmed;
+  }
+
   private renderComparison(rows: Task[]): void {
     this.compareTable.replaceChildren();
     if (!this.comparison.open) return;
+    if (this.comparisonPending) {
+      const note = document.createElement("p");
+      note.textContent = "已保留筛选和 " + this.compared.size + " 项选择。请刷新任务，核对来源后再导出。";
+      const clear = document.createElement("button");
+      clear.textContent = "清空选择"; clear.disabled = !this.compared.size;
+      clear.onclick = () => { this.compared.clear(); this.renderComparison(this.filtered()); };
+      this.compareTable.append(note, clear);
+      return;
+    }
     const pageSize = 50;
     const pages = Math.max(1, Math.ceil(rows.length / pageSize));
     this.page = Math.min(this.page, pages - 1);
@@ -710,14 +726,14 @@ export class TasksPane {
     // just left the pending queue.
     this.renderPreparations();
     const selected = this.tasks.find(t => this.id(t) === this.selectedId);
-    if (selected && !matchesCollection(selected, this.collection)) this.collection = "";
+    if (!this.comparisonPending && selected && !matchesCollection(selected, this.collection)) this.collection = "";
     if (this.collection !== "已回收有分析值") this.compared.clear();
     for (const [group, button] of this.collectionFilters) {
       button.textContent = group + " " + this.tasks.filter(t => matchesCollection(t, group)).length;
       button.setAttribute("aria-pressed", String(this.collection === group));
     }
     const rows = this.filtered();
-    if (this.filter.value.trim() && this.selectedId && !rows.some(t => this.id(t) === this.selectedId)) {
+    if (!this.comparisonPending && this.filter.value.trim() && this.selectedId && !rows.some(t => this.id(t) === this.selectedId)) {
       this.selectedId = null;
       this.selectResult(null);
     }
@@ -726,7 +742,7 @@ export class TasksPane {
     this.list.replaceChildren();
     if (!this.tasks.length) { const note = document.createElement("p"); note.textContent = "本项目尚无已登记任务。文件编辑不需要先创建任务。"; this.list.append(note); }
     if (this.tasks.length && !rows.length) {
-      const empty = document.createElement("p"); empty.textContent = "没有匹配的任务。"; this.list.append(empty);
+      const empty = document.createElement("p"); empty.textContent = this.comparisonPending ? "任务列表待刷新。" : "没有匹配的任务。"; this.list.append(empty);
     }
     for (const task of rows) {
       const button = document.createElement("button"); button.type = "button";

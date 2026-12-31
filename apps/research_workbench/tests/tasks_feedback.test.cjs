@@ -1622,3 +1622,72 @@ test("full task output downloads are explicit, bound and discarded after switchi
   resume(new Blob(["full"]));await saving;
   assert.equal(downloads.length,0);
 });
+
+test("failed comparison refresh suspends exports until every selected receipt is revalidated", async () => {
+  for (const outcome of ["same","partial","deleted","changed","project","clear"]) {
+    const rows=Array.from({length:51},(_,i)=>({task_id:"trial-"+i,engine:"orca",calculation_id:"c"+i,
+      analysis_id:"a"+i,output_origin:"collected",output_identity:{"o.out":{bytes:5,sha256:"f".repeat(64)}},
+      review:{analysis_id:"a"+i,observations:{energy_hartree:-i}}}));
+    const project={id:"first",root:"/one/project"};
+    let offline=false;
+    const api={project,get:async()=>{
+      if (offline && outcome==="partial") return {status:"partial",tasks:rows.slice(0,2)};
+      if (offline) throw Error("offline");
+      return {tasks:structuredClone(rows)};
+    }};
+    const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+    if (outcome==="partial") await pane.refresh(); else await pane.selectTask("trial-0");
+    pane.filter.value="trial";pane.filter.oninput();
+    pane.collectionFilters.get("已回收有分析值").onclick();
+    const named = label=>all(pane.compareTable).find(n=>n.attributes["aria-label"]===label);
+    const button = text=>all(pane.compareTable).find(n=>n.tagName==="button"&&n.textContent.startsWith(text));
+    function check(i){const box=named("选择分析 trial-"+i);box.checked=true;box.onchange();}
+    check(0);button("下一页").onclick();check(50);
+    const picker=named("对照所选指标");picker.value="energy_hartree";picker.onchange();
+    offline=true;
+    await button("导出所选指标").onclick();
+    assert.equal(downloads.length,0);
+    assert.equal(pane.collection,"已回收有分析值");
+    assert.equal(pane.compared.size,2);
+    assert.equal(pane.page,1);
+    assert.match(pane.compareTable.textContent,/保留.*2/);
+    assert.equal(button("导出"),undefined);
+    if (outcome==="clear") button("清空选择").onclick();
+    if (outcome==="project") Object.assign(project,{id:"second",root:"/two/project"});
+    if (outcome==="deleted") rows.pop();
+    if (outcome==="changed") rows[50].output_identity["o.out"].sha256="e".repeat(64);
+    offline=false;
+    await pane.refresh();
+    assert.equal(downloads.length,0);
+    if (["same","partial"].includes(outcome)) {
+      assert.equal(named("对照所选指标").value,"energy_hartree");
+      assert.equal(named("选择分析 trial-50").checked,true);
+      assert.equal(pane.page,1);
+      assert.equal(pane.filter.value,"trial");
+      await button("导出所选指标").onclick();
+      const csv=await downloads.pop().blob.text();
+      assert.equal(csv.trim().split("\r\n").length,3);
+    } else assert.equal(pane.compared.size,0,outcome);
+  }
+});
+
+test("automatic retry after a failed export check never downloads by itself", async () => {
+  const task={task_id:"sample",engine:"orca",calculation_id:"c",analysis_id:"a",output_origin:"collected",
+    output_identity:{"sample.out":{bytes:5,sha256:"a".repeat(64)}},review:{analysis_id:"a",observations:{energy_hartree:-1}}};
+  const api={project:{id:"one",root:"/one"},get:async()=>({tasks:[task]})};
+  const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.refresh();
+  pane.collectionFilters.get("已回收有分析值").onclick();
+  const named=label=>all(pane.compareTable).find(n=>n.attributes["aria-label"]===label);
+  const box=named("选择分析 sample");box.checked=true;box.onchange();
+  const picker=named("对照所选指标");picker.value="energy_hartree";picker.onchange();
+  let reject;
+  api.get=()=>new Promise((_,fail)=>{reject=fail;});
+  const exportRequest=all(pane.compareTable).find(n=>n.tagName==="button"&&n.textContent.startsWith("导出所选指标")).onclick();
+  const queued=pane.refresh();
+  api.get=async()=>({tasks:[task]});
+  reject(Error("interrupted"));
+  await Promise.all([queued,exportRequest]);
+  assert.equal(downloads.length,0);
+  assert.equal(named("选择分析 sample").checked,true);
+});
