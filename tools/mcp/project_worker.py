@@ -23,7 +23,9 @@ if __name__ == "__main__":
     _entry = Path(__file__).resolve()
     sys.path[:0] = [str(_entry.parent), *map(str, sorted(_entry.parents[2].glob("packages/*/src")))]
 
-from chem_compute_ops.task_record_storage import TASK_DIRECTORY
+# Before run() takes the lifetime lock and publishes process.json, keep the
+# detached bootstrap stdlib-only. Loading project packages here can outlast
+# the launch handshake, causing a concurrent retry to spawn a second worker.
 
 
 def atomic_json(path: Path, value: object) -> None:
@@ -76,6 +78,7 @@ def recover_project_workflows(evidence_root=None):
     from chem_compute_core.execution_mode import configured_execution_mode
     from chem_compute_ops._file_lock import project_file_lock
     from chem_compute_ops.project_authorization import configured_authorization_context
+    from chem_compute_ops.task_record_storage import TASK_DIRECTORY
 
     root = evidence_root or os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
     if not root or configured_execution_mode().value == "controlled":
@@ -399,23 +402,36 @@ def _start_workflow(directory, *, repeat_create=False):
             if os.name == "nt"
             else {"start_new_session": True}
         )
+        launch_id = uuid.uuid4().hex
         child = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), str(directory)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=directory,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, **options,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                 "CHEM_COMPUTE_WORKFLOW_LAUNCH_ID": launch_id}, **options,
         )
-    # The caller holds the control lock while the child acquires its lifetime
-    # lock and publishes its PID. A slow child still cannot dispatch twice.
+    # Only this launch's lifetime-lock holder can confirm startup. PID alone
+    # can match an earlier process.json after a crash and PID reuse.
     until = time.monotonic() + 2
+    process = directory / "process.json"
     while time.monotonic() < until:
-        process = directory / "process.json"
-        if process.is_file() and json.loads(process.read_text()).get("pid") == child.pid:
-            break
+        marker = json.loads(process.read_text()) if process.is_file() else {}
         if child.poll() is not None:
-            return {**response, "status": "blocked", "blockers": ["workflow_worker_launch_failed"]}
+            latest = json.loads((directory / "state.json").read_text())
+            if latest["status"] in {"completed", "finished_with_blocks", "stopped", "expired"}:
+                return {**response, "status": latest["status"], "side_effects_executed": True}
+            reason = "workflow_worker_launch_failed"
+            break
+        if marker.get("pid") == child.pid and marker.get("launch_id") == launch_id:
+            return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True,
+                    "side_effects_executed": True}
         time.sleep(0.02)
-    return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True,
-            "side_effects_executed": True}
+    else:
+        reason = "workflow_worker_launch_unconfirmed"
+    return {
+        **response, "status": "blocked", "blockers": [reason], "side_effects_executed": True,
+        "next_tool": "chem_compute_project_workflow",
+        "next_action": "Check this workflow with action=status before retrying; do not resubmit jobs.",
+    }
 
 
 def workflow_completion(directory: Path, state: dict[str, Any]) -> dict[str, Any] | None:
@@ -1106,7 +1122,10 @@ def stop_local_operations(directory, *, execute, executor=subprocess.run, signal
 def run(directory):
     # Internal source worker; public control is the project workflow MCP tool.
     with worker_lock(directory):
-        atomic_json(directory / "process.json", {"pid": os.getpid(), "started_at": time.time()})
+        atomic_json(directory / "process.json", {
+            "pid": os.getpid(), "started_at": time.time(),
+            "launch_id": os.environ.pop("CHEM_COMPUTE_WORKFLOW_LAUNCH_ID", None),
+        })
         _run_locked(directory)
 
 
