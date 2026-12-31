@@ -43,6 +43,8 @@ def recorded_inspection(
         raise ValueError(f"expected_recorded_{projection}_inspection")
     request = page
     if projection == "kinetic_sweep":
+        if inspect[projection].get("candidate_pages"):
+            raise ValueError("choose_one_candidate_for_sweep_artifact")
         options = dict(inspect[projection], include_plot=not table, include_table=table)
         request = {"inspect": dict(inspect, kinetic_sweep=options)}
     open_snapshot: _OpenSnapshot = Snapshot

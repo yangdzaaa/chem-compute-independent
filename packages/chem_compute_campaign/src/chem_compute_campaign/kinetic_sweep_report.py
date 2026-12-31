@@ -49,6 +49,11 @@ class RecordedSweep(SweepPlot):
     barrier_variant: BarrierVariant | None = None
     page_ids: list[Name] = Field(default_factory=list)
     task_prefix: Name | None = None
+    candidate_pages: dict[Name, list[Name]] | None = Field(
+        default=None, min_length=1,
+        description="Additional independent candidate task IDs mapped to their continuation page IDs. "
+                    "Returns a compact matrix of recorded endpoints, not a ranking or pooled grid.",
+    )
     potential_scale: Literal["SHE", "RHE"] | None = None
     overlay_products: bool = Field(
         default=False, description="Show every listed net product share as a separate series and numeric CSV column.",
@@ -57,6 +62,17 @@ class RecordedSweep(SweepPlot):
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.candidate_pages:
+            if (self.task_prefix or self.include_plot or self.overlay_products or self.barrier_variant
+                    or self.local_order_indices or self.local_activation_indices or self.compare
+                    or self.metric in CONTROL_METRICS or self.site_pool):
+                raise ValueError("candidate_pages_requires_explicit_pages_and_one_endpoint_metric")
+            selected = [anchor, *self.page_ids, *self.candidate_pages]
+            for pages in self.candidate_pages.values():
+                selected.extend(pages)
+            if len(selected) != len(set(selected)) or not set(selected) <= set(task_ids):
+                raise ValueError("candidate_pages_require_disjoint_known_tasks")
+            return set(selected)
         if self.overlay_products and self.metric != "net_product_selectivity":
             raise ValueError("overlay_products_requires_net_product_selectivity")
         if self.local_activation_indices and (
@@ -265,6 +281,8 @@ def _gaps(indices: list[int], total: int) -> list[list[int]]:
 def recorded_sweep(
     options: RecordedSweep, anchor: str, keys: set[str], records: dict[str, Any],
 ) -> dict[str, Any]:
+    if options.candidate_pages:
+        return _candidate_table(options, anchor, records)
     if options.barrier_variant:
         from .kinetic_contrast import contrast
 
@@ -535,4 +553,93 @@ def _compare(
     return dict(
         out, uncertainty_status="first_order_fixed_state_energies",
         sigma_fraction=sigma, sigma_percentage_points=100 * sigma, barrier_order=order,
+    )
+
+
+def _candidate_table(
+    options: RecordedSweep, anchor: str, records: dict[str, Any],
+) -> dict[str, Any]:
+    """Factor repeated controls out of independent task reports; never pool model evidence."""
+    fields = ["index", "status", "value", "steady_window", "reason"]
+    split_fields = []
+    if options.metric == "net_product_selectivity":
+        split_fields = ["leader", "lead_status", "sampled_endpoints_support",
+                        "denominator_per_site_s", "denominator_resolution_per_site_s"]
+    candidates: dict[str, dict[str, Any]] = {}
+    contexts: list[dict[str, Any]] = []
+    conditions: list[dict[str, Any]] = []
+    lookup: dict[str, int] = {}
+    context_lookup: dict[str, int] = {}
+    view = options.model_copy(update={"candidate_pages": None, "include_table": True})
+    for key, pages in {anchor: options.page_ids, **(options.candidate_pages or {})}.items():
+        record = records.get(key, {})
+        page = _page(record)
+        if not page:
+            candidates[key] = dict(
+                status="unavailable", reason="not_a_completed_sweep" if record else "shard_unavailable",
+                caveats=record.get("result", {}).get("caveats", []),
+            )
+            continue
+        try:
+            report = recorded_sweep(view, key, {key, *pages}, records)
+        except ValueError as exc:
+            candidates[key] = dict(status="unavailable", reason=str(exc))
+            continue
+        task = record["item"]
+        network = task["handoff"]
+        context = dict(report["condition_context"], normalization=page["normalization"])
+        digest = context.pop("source_sha256")
+        context.update({k: report[k] for k in (
+            "basis", "products", "electron_equivalents", "denominator_unit", "value_unit", "axis_unit",
+        ) if k in report})
+        # A shared voltage and pH does not imply the same gas feed or site basis.
+        if "species" in network:
+            context.update({k: network[k] for k in ("initial", "pools", "film_boundary") if k in network})
+            context["reservoirs"] = {
+                name: {k: state[k] for k in ("formula", "charge", "activity", "pressure_bar",
+                                             "standard_pressure_bar", "ideal_solution", "g_ev") if k in state}
+                for name, state in network["species"].items() if not state["sites"]
+            }
+        else:
+            context["unresolved_input_task"] = key
+        if options.metric == "coverage":
+            target = network.get("species", {}).get(options.species)
+            if target is None:
+                receipt = (page.get("periodic_state") or {}).get("free_energy", {})
+                target = next((r for r in receipt.get("rows", []) if r["state_id"] == options.species), {})
+            context["surface_species"] = {
+                k: target[k] for k in ("formula", "net_formula", "charge", "sites") if k in target
+            }
+        signature = json.dumps(context, sort_keys=True, allow_nan=False)
+        if signature not in context_lookup:
+            context_lookup[signature] = len(contexts)
+            contexts.append(context)
+        rows = []
+        for row in report["table"]:
+            controls = {k: row[k] for k in (
+                "temperature_k", "potential_scale", "potential_v", "ph", "native_potential_scale",
+                "native_potential_v", "reservoir", "activity", "activity_species", "temperature_evidence",
+            ) if k in row}
+            identity = json.dumps(controls, sort_keys=True, allow_nan=False)
+            if identity not in lookup:
+                lookup[identity] = len(conditions)
+                conditions.append(controls)
+            split = row.get("split", {})
+            rows.append([lookup[identity], *(row.get(k) for k in fields), *(split.get(k) for k in split_fields)])
+        candidate = {k: report[k] for k in (
+            "status", "grid_sha256", "source_ranges", "total_conditions", "usable_conditions", "excluded_pages",
+            "missing_ranges", "failed_indices", "conflict_indices", "duplicate_indices",
+        ) if report.get(k) or k in ("total_conditions", "usable_conditions")}
+        candidate.update(
+            system_ref=(page.get("periodic_state") or {}).get("system_ref", task.get("system_ref")),
+            parent_digests=record["parents"], source_sha256=digest, context=context_lookup[signature], rows=rows,
+        )
+        candidates[key] = candidate
+    statuses = {entry["status"] for entry in candidates.values()}
+    status = "ok" if statuses == {"ok"} else "unavailable" if statuses == {"unavailable"} else "partial"
+    return dict(
+        scope="independent_recorded_endpoints", status=status, scientific_qualification="not_evaluated",
+        note="Use context and condition together. Shared coordinates do not establish model equivalence.",
+        metric=options.metric, species=options.species, axis=options.axis,
+        columns=["condition", *fields, *split_fields], conditions=conditions, contexts=contexts, candidates=candidates,
     )

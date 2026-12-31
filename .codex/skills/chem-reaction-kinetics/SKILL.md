@@ -1103,6 +1103,34 @@ identifiers and substitute that token for `since_token` below.
   }}}}}
 ```
 
+### 多个催化剂在同一批条件下比较产物选择性
+
+**Recorded:** Compare independent recorded tasks in a single read.
+Here alpha has two pages while beta and gamma each have one.
+Use the first task and its own `page_ids`, then map every **other** task
+to its own continuation IDs. Never put different catalysts in one page list.
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-candidate-pages
+{"task":{"task_family":"bridge_batch","project_id":"kinetics","batch_ref":"candidates",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"alpha-0","kinetic_sweep":{
+   "page_ids":["alpha-4"],"candidate_pages":{"beta-0":[],"gamma-0":[]},
+   "axis":"potential_v","potential_scale":"RHE","metric":"net_product_selectivity",
+   "products":["H2","C2H6"],"species":"H2"
+ }}}}}
+```
+
+Decode `kinetic_sweep.candidates[task_id].rows` using `columns`.
+Use both zero-based references: candidate `context` indexes `contexts`
+(feed, time, reference, denominator); row `condition` indexes `conditions`
+(actual scan controls and native scale). Reservoir overrides apply to the
+recorded baseline. The same row position or voltage alone does not align
+models. Check the model inputs when a context is unresolved; no ranking,
+steady state or physical equivalence is inferred. Null values include a
+reason. For a selected candidate, omit `candidate_pages` and use its own
+task and page IDs to retrieve original controls, plot or export.
+The compact read also supports coverage, net production and gross formation.
+
 **每参考位分子数与位点占比 / site-pool accounting.** Here `coverage` is a
 species amount per reference site, not generally a fraction of a specific
 site type. Inspect `kinetic_sweep_options.metrics.site_fraction.species_by_pool`
