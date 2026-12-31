@@ -6,7 +6,7 @@ from itertools import count
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
-from test_kinetics_inference import TRUTH
+from test_kinetics_inference import TRUTH, analytic, network
 from test_kinetics_inference import problem as problem
 
 TOOL = "chem_compute_campaign_plan_followups"
@@ -17,6 +17,9 @@ def test_project_sheet_and_archived_replay(problem, tmp_path):
     project.mkdir()
     path = project / "observations.csv"
     problem["settings"].update(starts=1, cross_validate=False)
+    problem["settings"]["experiment_design"] = dict(candidates=[
+        dict(id="trial-310", training_template="low", temperature_k=310.),
+    ])
     for p in problem["parameters"]:
         p["initial_ev"] = TRUTH[p["id"]]
     channels = {}
@@ -65,6 +68,24 @@ def test_project_sheet_and_archived_replay(problem, tmp_path):
         assert held["observation_table"]["current_source"] == "matched"
         assert held["rows"][0]["observation"]["csv_record"]["record"] == 5
         assert held["rows"][1]["sigma_basis"] == "natural_log"
+        trial = dict(task_family="microkinetics", task_id="candidate", gate_status="PASS", depends_on=["fit"],
+                     handoff=dict(model="open"), fit_from_task=dict(
+                         task_id="fit", condition_id="low", design_id="trial-310", max_validation_weighted_rmse=.0001,
+                     ))
+        forward = call(dict(scope, changes=[trial], detail_ids=["candidate"]))
+        child = forward["details"]["candidate"]
+        assert child["status"] == "ok", child.get("caveats")
+        assert forward["solver_invocations"] == forward["reused"] == 1
+        output = child["required_followups"][0]
+        evidence = output["fit_evidence"]
+        assert evidence["problem_sha256"] == fit["problem_sha256"]
+        assert evidence["parameters_ev"] == fit["parameter_values_ev"]
+        assert evidence["experiment_design"]["conditions"]["temperature_k"] == 310.
+        assert evidence["experiment_design"]["validation_at_design"] is False
+        assert evidence["model_applicability"]["holdout_includes_output_endpoint"] is False
+        exact = analytic(network(.4, 310.), values=fit["parameter_values_ev"])
+        assert output["coverage"]["X*"] == pytest.approx(exact[0](1.), abs=1e-7)
+        assert output["reservoir_production_per_site_s"]["B"] == pytest.approx(exact[2](exact[0](1.))["B"])
         path.write_text(path.read_text().replace("B-flux,B-flux", "other,B-flux"))
         changed = inspect()
         assert changed["observation_table"]["current_source"] == "changed"
