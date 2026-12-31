@@ -8,12 +8,13 @@ import io
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from chem_compute_core.scientific_plot import ScientificPlot
 from chem_compute_core.scientific_plot_render import render_plot
 
-from .aimd_sampling_export import _write_new_bundle
+from .aimd_sampling_export import _write_new_bundle, static_geometry, static_order
 from .bias_report import _style
 from .interface_profile_statistics import Record, capture_profile, summarize
 
@@ -125,12 +126,16 @@ def _order_file(
 
 
 def _snapshots(
-    raw: Record, condition: int, topology: Record | None
-) -> tuple[list[tuple[str, bytes]], list[Record]]:
+    raw: Record,
+    condition: int,
+    topology: Record | None,
+    engine: str | None,
+    species: list[str] | None,
+) -> tuple[list[tuple[str, Any]], list[Record]]:
     from ase import Atoms
     from ase.io import write
 
-    files = []
+    files: list[tuple[str, Any]] = []
     index = []
     for replica, run in enumerate(raw.get("replicas", [raw])):
         frames = run.get("indexed_snapshots") or run.get("snapshots")
@@ -147,9 +152,12 @@ def _snapshots(
                 )
             names = frames[0]["atom_names"]
         else:
-            names, order, info_source = _order_file(topology, run, stem + "-order.csv")
-            files.append(order)
+            names, order_file, info_source = _order_file(topology, run, stem + "-order.csv")
+            files.append(order_file)
         digest = hashlib.sha256(" ".join(names).encode()).hexdigest()
+        if engine and len(frames) > 128:
+            raise ValueError("at most 128 static geometries per run")
+        order = static_order(names, species)
         for local, frame in enumerate(frames):
             if (
                 (
@@ -207,6 +215,24 @@ def _snapshots(
                     },
                 )
             )
+            if engine:
+                geometry, payload = static_geometry(
+                    atoms, f"{stem}-{local}", engine, species, order
+                )
+                files.append((geometry["filename"], payload))
+                if order is not None and len(names) > 128:
+                    mapping_name = stem + "-permutations.json"
+                    mapping = {
+                        k: geometry.pop(k)
+                        for k in ("label_to_source_atom_index", "source_to_label_atom_index")
+                    }
+                    if local == 0:
+                        files.append((mapping_name, json.dumps(mapping, sort_keys=True).encode()))
+                    geometry["permutation_file"] = mapping_name
+                geometry["scope"] = (
+                    "Geometry only, not an input deck, calculated label or AIMD store identity."
+                )
+                index[-1]["static_geometry"] = geometry
         files.append((filename, stream.getvalue().encode()))
     return files, index
 
@@ -427,12 +453,18 @@ def compare_profiles(
     selection: Record | None = None,
     export_snapshots: bool = False,
     snapshot_topology_data: Record | None = None,
+    static_geometry_format: str | None = None,
+    vasp_species_order: list[str] | None = None,
     msd_comparison: Record | None = None,
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
     profile_hydrogen_triple: list[int] | None = None,
     single_run_sem: str = "block",
 ) -> Record:
+    if static_geometry_format and not export_snapshots:
+        raise ValueError("static_geometry_format requires export_snapshots")
+    if bool(vasp_species_order) != (static_geometry_format == "vasp"):
+        raise ValueError("supply vasp_species_order exactly for static_geometry_format=vasp")
     labels = [s["label"].strip() for s in sources]
     if len(set(labels)) != len(labels) or not all(labels):
         raise ValueError("need distinct nonempty condition labels")
@@ -454,7 +486,7 @@ def compare_profiles(
     if motion_only and not msd_comparison:
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
-    files: list[tuple[str, bytes]] = []
+    files: list[tuple[str, Any]] = []
     for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
         try:
             profile = capture_profile(result, selection)
@@ -471,7 +503,9 @@ def compare_profiles(
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
             if export_snapshots:
-                snapshots, row["snapshot_index"] = _snapshots(result, i, snapshot_topology_data)
+                snapshots, row["snapshot_index"] = _snapshots(
+                    result, i, snapshot_topology_data, static_geometry_format, vasp_species_order
+                )
                 files.extend(snapshots)
         except (KeyError, TypeError, IndexError, AttributeError) as exc:
             raise ValueError(f"invalid saved profile or snapshot: {exc}") from exc

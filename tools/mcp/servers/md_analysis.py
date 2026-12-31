@@ -273,6 +273,8 @@ def tools() -> list[ToolSpec]:
                         "destination":{"type":"string","minLength":1},
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "export_snapshots":{"type":"boolean","default":False},
+                        "static_geometry_format":{"enum":["vasp","cp2k","qe"],"description":"With export_snapshots, also publish one geometry per selected frame (max 128 per run). Not an input deck or computed label."},
+                        "vasp_species_order":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":118,"uniqueItems":True,"description":"Required for VASP only, group sites stably in this species order and record both permutations."},
                         "snapshot_elements":{"type":"array","minItems":1,"items":object_schema({
                             "residue_name":{"type":"string","minLength":1},
                             "atom_name":{"type":"string","minLength":1},
@@ -1143,7 +1145,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     report = options.pop("profile_report", None)
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
-    comparison = {
+    comparison: JsonDict = {
         k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple")
         if k in options
     }
@@ -1165,6 +1167,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("interface destination_already_exists") from exc
         comparison["msd_comparison"] = motion
         comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
+        comparison["static_geometry_format"] = (report or {}).get("static_geometry_format")
+        comparison["vasp_species_order"] = (report or {}).get("vasp_species_order")
         if (report or {}).get("snapshot_elements") and (
             not comparison["export_snapshots"] or saved or "aimd" in options
         ):

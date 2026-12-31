@@ -21,10 +21,10 @@ def router(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     from mcp_router_call import chem_compute_call_tool
 
-    def call(options, dest=None, *, mapping=None, error=False):
+    def call(options, dest=None, *, mapping=None, error=False, **static):
         args = options.copy()
         if dest:
-            report = dict(destination=dest, label="Extract", export_snapshots=True)
+            report = dict(destination=dest, label="Extract", export_snapshots=True, **static)
             if mapping is not None:
                 report["snapshot_elements"] = mapping
             args.update(project_root=str(tmp_path), execute=True, profile_report=report)
@@ -174,3 +174,98 @@ def test_xtc_indexed_snapshot(tmp_path, router):
     rows, frames, _ = _read(tmp_path / "xtc", reply)
     assert rows[0]["source_frame"] == 2 and rows[0]["source_segment"] == 0
     np.testing.assert_allclose(frames[0].positions, XYZ[2] * 10, atol=0.006)
+
+
+@pytest.mark.parametrize("engine", ["vasp", "cp2k", "qe"])
+def test_single_point_geometry_on_resumed_extract(tmp_path, router, engine):
+    io = pytest.importorskip("ase.io")
+    args = _fixture(tmp_path)
+    prior = router(args)
+    update = args | dict(
+        extract=[2, 1], resume_state=prior["resume_state"], response_detail="compact"
+    )
+    species = dict(vasp_species_order=["O", "Na"]) if engine == "vasp" else {}
+    if engine == "vasp":
+        for bad in [{}, dict(vasp_species_order=["O"])]:
+            router(
+                update,
+                "invalid",
+                mapping=ELEMENTS,
+                error=True,
+                static_geometry_format=engine,
+                **bad,
+            )
+    reply = router(update, "geometry", mapping=ELEMENTS, static_geometry_format=engine, **species)
+    assert reply["new_frames"] == 0
+    dest = tmp_path / "geometry"
+    rows, frames, _ = _read(dest, reply)
+    for row, atoms, i in zip(rows, frames, [2, 1], strict=True):
+        handoff = row["static_geometry"]
+        assert handoff["engine"] == engine
+        path = dest / handoff["filename"]
+        assert (
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            == reply["profile_report"]["file_sha256"][path.name]
+        )
+        np.testing.assert_allclose(handoff["cell_angstrom"], CELLS[i] * 10, atol=1e-6)
+        if engine == "vasp":
+            loaded = io.read(path, format="vasp")
+            assert loaded.get_chemical_symbols() == ["O", "O", "O", "Na"]
+            np.testing.assert_allclose(loaded.cell, atoms.cell)
+            assert handoff["label_to_source_atom_index"] == [1, 2, 3, 0]
+            inverse = handoff["source_to_label_atom_index"]
+            assert inverse == [3, 0, 1, 2]
+            np.testing.assert_allclose(loaded.positions[inverse], atoms.positions)
+        elif engine == "cp2k":
+            loaded = io.read(path, format="xyz")
+            assert loaded.get_chemical_symbols() == atoms.get_chemical_symbols()
+            np.testing.assert_allclose(loaded.positions, atoms.positions)
+        else:
+            lines = path.read_text().splitlines()
+            assert (
+                lines[0] == "CELL_PARAMETERS angstrom" and lines[4] == "ATOMIC_POSITIONS angstrom"
+            )
+            np.testing.assert_allclose(np.loadtxt(lines[1:4]), atoms.cell)
+            np.testing.assert_allclose(np.loadtxt(lines[5:], usecols=(1, 2, 3)), atoms.positions)
+            assert [line.split()[0] for line in lines[5:]] == atoms.get_chemical_symbols()
+
+
+def test_long_site_permutation_written_once_per_run():
+    import json
+
+    from chem_compute_md.interface_report import _snapshots
+
+    names = ["H", "O"] * 65
+    frames = [
+        dict(
+            atom_names=names,
+            atom_indices=list(range(130)),
+            nm_to_angstrom=10,
+            seed=8,
+            xyz_nm=np.arange(390).reshape(130, 3) / 100,
+            cell_nm=5 * np.eye(3),
+            step=i,
+            time_ps=float(i),
+            source_frame=i,
+            source_path="window.extxyz",
+            joined_frame=i,
+            frame=i,
+        )
+        for i in (0, 1)
+    ]
+    run = dict(
+        source_format="extxyz",
+        ordered_symbols_sha256=hashlib.sha256(" ".join(names).encode()).hexdigest(),
+        seed=8,
+        snapshots=frames,
+    )
+    files, index = _snapshots(run, 0, None, "vasp", ["O", "H"])
+    name = index[0]["static_geometry"]["permutation_file"]
+    assert [filename for filename, _ in files].count(name) == 1
+    assert name == index[1]["static_geometry"]["permutation_file"]
+    table = json.loads(dict(files)[name])
+    forward = np.asarray(table["source_to_label_atom_index"])
+    reverse = np.asarray(table["label_to_source_atom_index"])
+    np.testing.assert_array_equal(reverse[forward], np.arange(130))
+    assert reverse[:65].tolist() == list(range(1, 130, 2))
+    assert "source_to_label_atom_index" not in index[0]["static_geometry"]

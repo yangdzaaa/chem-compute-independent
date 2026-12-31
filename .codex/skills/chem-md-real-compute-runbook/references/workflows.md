@@ -2188,6 +2188,8 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 
 经典轨迹用项目内原始文件重新请求 `extract` 和 `profile_report.export_snapshots=true`。XTC/TRR 可带同一分析的 `resume_state` 只按索引取出所选帧。XTC/TRR 及 DCD 不带完整元素，须在 `profile_report` 里附 `"snapshot_elements":[{"residue_name":"NA","atom_name":"NA","element":"Na"},{"residue_name":"HOH","atom_name":"O","element":"O"}]` 等完整映射。例子仅适用于上文仅存 Na 和水氧的示例，若有氢须分别补全实际标签。以解析后的残基名+原子名为键，每种恰好一次；只在同标签确实同元素时使用，不从力场名猜测。LAMMPS 用已核对的逐帧元素序，若另给映射则须一致。核对 `atom_order_file` 对应的 CSV、`topology_sha256` 及 ExtXYZ 逐原子 `topology_index`（零基）、`lammps_id`（如适用）。显式 `response_detail="compact"` 可只回传抽取数量及报告索引，不重复回传大坐标表。
 
+要把抽取帧接给单点准备，在 `profile_report` 内与 `export_snapshots:true` 一起加 `"static_geometry_format":"vasp","vasp_species_order":["O","Na"]`（按体系实际元素和所需顺序修改）。仅 VASP 要求明确且不重复的完整元素序。每个副本最多 128 个几何文件。读取 `snapshot_index[].static_geometry` 的文件名、胞和运行类型；POSCAR 按给定物种顺序稳定分组，标签顺序的力数组用 `source_to_label_atom_index` 重排回原拓扑序，反向用 `label_to_source_atom_index`（均零基，超过 128 个原子改见 `permutation_file` 指向的同目录 JSON）。`"static_geometry_format":"cp2k"` 为原序 Cartesian XYZ，需另取 `cell_angstrom`；`"qe"` 为原序显式胞和原子位置卡片。这些仅是几何，未带约束、电荷、自旋、基组或赝势；须核对模型与边界条件，再由相应引擎准备输入。稀疏抽帧不构成连续 AIMD，也不能作为已计算标签或 AIMD 存档的绑定凭证。
+
 按实际项目根目录及 SHA-256 替换下例占位值。每个文件最多 32 MiB，1–4 个具名条件；不要同时传轨迹。只读时移除 execute 和 profile_report。写出时用未占用目录，检查 manifest.json 中的哈希和 units 对应的 density.csv、C/N PNG、可编辑 plot.json。
 
 ```json mcp=md_analysis_interface case=compare_profiles

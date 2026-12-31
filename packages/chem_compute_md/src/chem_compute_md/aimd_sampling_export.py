@@ -12,7 +12,7 @@ from bisect import bisect_left, insort
 from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
@@ -953,14 +953,7 @@ def export_aimd_frames(
                 request.static_steps is None and event_page is None and request.minimum_spacing_fs is None
             )
         )
-        label_to_source = source_to_label = None
-        if species := request.vasp_species_order:
-            symbols = metadata["symbols"]
-            if len(set(species)) != len(species) or set(species) != set(symbols):
-                raise ValueError("vasp_species_order must list each selected element exactly once")
-            ranks = {symbol: i for i, symbol in enumerate(species)}
-            label_to_source = sorted(range(len(symbols)), key=lambda i: ranks[symbols[i]])
-            source_to_label = np.argsort(label_to_source).tolist()
+        order = static_order(metadata["symbols"], request.vasp_species_order)
         result, entries, previous = _representatives(
             connection,
             metadata,
@@ -1025,33 +1018,15 @@ def export_aimd_frames(
             atoms = _atoms(frame["geometry"], frame["frame_id"])
             files.append((frame["filename"], atoms))
             if request.static_geometry_format is not None:
-                engine = request.static_geometry_format
-                if engine in {"vasp", "qe"} and not all(atoms.pbc):
-                    raise ValueError(f"{engine.upper()} static geometry requires three periodic axes")
-                extension, run_type = {
-                    "vasp": ("vasp", "IBRION=-1, NSW=0"),
-                    "cp2k": ("xyz", "ENERGY_FORCE"),
-                    "qe": ("qe-cards", "calculation='scf', ibrav=0"),
-                }[engine]
-                name = f"{frame['frame_id']}.{extension}"
-                frame["static_geometry"] = dict(
-                    engine=engine,
-                    filename=name,
-                    atom_index_base=0,
-                    atom_order="same_as_selection",
-                    cell_angstrom=frame["geometry"]["cell_angstrom"],
-                    pbc=frame["geometry"]["pbc"],
-                    required_run_type=run_type,
+                geometry, payload = static_geometry(
+                    atoms,
+                    frame["frame_id"],
+                    request.static_geometry_format,
+                    request.vasp_species_order,
+                    order,
                 )
-                if label_to_source is not None:
-                    atoms = atoms[label_to_source]
-                    frame["static_geometry"].update(
-                        atom_order="stable_species_groups",
-                        species_order=request.vasp_species_order,
-                        label_to_source_atom_index=label_to_source,
-                        source_to_label_atom_index=source_to_label,
-                    )
-                files.append((name, _qe_geometry_cards(atoms) if engine == "qe" else atoms))
+                frame["static_geometry"] = geometry
+                files.append((geometry["filename"], payload))
         manifest["manifest_path"] = _write_new_bundle(
             Path(destination).resolve(),
             [*files, *clip_files],
@@ -1231,8 +1206,57 @@ def _atoms(geometry, frame_id):
     )
 
 
-def _qe_geometry_cards(atoms):
-    def xyz(row):
+def static_order(
+    symbols: list[str], species: list[str] | None
+) -> tuple[list[int], list[int]] | None:
+    """Both zero-based permutations for a stable grouping by the requested species."""
+    if not species:
+        return None
+    if len(set(species)) != len(species) or set(species) != set(symbols):
+        raise ValueError("vasp_species_order must list each selected element exactly once")
+    ranks = {symbol: i for i, symbol in enumerate(species)}
+    label_to_source = sorted(range(len(symbols)), key=lambda i: ranks[symbols[i]])
+    return label_to_source, np.argsort(label_to_source).tolist()
+
+
+def static_geometry(
+    atoms: Atoms,
+    stem: str,
+    engine: str,
+    species: list[str] | None,
+    order: tuple[list[int], list[int]] | None,
+) -> tuple[dict[str, Any], Atoms | str]:
+    """Return geometry only. No run settings, labels or energy are inferred."""
+    if engine in {"vasp", "qe"} and not all(atoms.pbc):
+        raise ValueError(f"{engine.upper()} static geometry requires three periodic axes")
+    extension, run_type = {
+        "vasp": ("vasp", "IBRION=-1, NSW=0"),
+        "cp2k": ("xyz", "ENERGY_FORCE"),
+        "qe": ("qe-cards", "calculation='scf', ibrav=0"),
+    }[engine]
+    metadata: dict[str, Any] = dict(
+        engine=engine,
+        filename=f"{stem}.{extension}",
+        atom_index_base=0,
+        atom_order="same_as_selection",
+        cell_angstrom=atoms.cell.array.tolist(),
+        pbc=atoms.pbc.tolist(),
+        required_run_type=run_type,
+    )
+    if order is not None:
+        label_to_source, source_to_label = order
+        atoms = atoms[label_to_source]
+        metadata.update(
+            atom_order="stable_species_groups",
+            species_order=species,
+            label_to_source_atom_index=label_to_source,
+            source_to_label_atom_index=source_to_label,
+        )
+    return metadata, _qe_geometry_cards(atoms) if engine == "qe" else atoms
+
+
+def _qe_geometry_cards(atoms: Atoms) -> str:
+    def xyz(row: Any) -> str:
         return " ".join(format(float(value), ".17g") for value in row)
 
     lines = [
