@@ -482,6 +482,8 @@ def outcar_collector(
     from chem_compute_vasp.ionic_health import IonicHealth
 
     health = IonicHealth(health_options) if health_options is not None else None
+    requested_iteration = (health_options or {}).get("_candidate_iteration")
+    selected_geometry: JsonDict = {}
     forces.track_positions = capture_relaxation_step or health is not None
     relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
     if checkpoint:
@@ -554,8 +556,15 @@ def outcar_collector(
                     health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
                                    _finite_outcar_energy_number(record[1]) if record else None,
                                    parse_outcar_loop_seconds(line))
-                    if health.bound is not None and (health_options or {}).get("_locate_force_frames"):
-                        health.bound.setdefault("force_table_line", relaxation.step.get("force_table_line"))
+                    if health.capture_identity and health.bound is not None and "force_table_line" not in health.bound:
+                        health.bound["force_table_line"] = relaxation.step.get("force_table_line")
+                        if requested_iteration and health.bound["ionic_iteration"] == requested_iteration:
+                            selected_geometry.update(
+                                step=forces.steps,
+                                positions_ang=forces.last_positions,
+                                cell_ang=relaxation.step.get("cell_ang"),
+                                cell_from_force_iteration=relaxation.step.get("cell_from_force_iteration"),
+                            )
             if (sample := parse_outcar_loop_seconds(line)) is not None:
                 tag, seconds = sample
                 loop_counts[tag] += 1
@@ -648,6 +657,8 @@ def outcar_collector(
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
             if health.capture_identity and relaxation is not None:
+                if requested_iteration:
+                    summary["_selected_geometry"] = selected_geometry
                 summary["_force_binding"] = {
                     "poscar_sha256": mask_digest, "elements": health.elements, "counts": health.counts,
                     "cell_ang": relaxation.input_cell, "positions_direct": relaxation.input_positions,

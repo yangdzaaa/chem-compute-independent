@@ -403,6 +403,14 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 前段看 `previous_run.step_review` 和 `previous_run.diagnosis.trajectory_health`，后段看顶层对应字段。步号、位移、力趋势、触顶率分别计算，不跨段相减或合并统计。`continuation_review.status="structure_matched"` 仅表示前段 CONTCAR 与后段 POSCAR 的晶胞、原子顺序、约束和周期等价坐标一致，不能证明沿用了电子参数或重启文件。`previous_terminal_force_geometry="unverified"` 时不要把前段最后一次力标在交接结构上。交接异常不改变后段单独的诊断。
 
+想回到第 2 步另作一份初始结构时，把该段目录作为 `workdir`：
+
+```json mcp=vasp_recovery_advice case=relax_frame_candidate
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/second","compact":true,"candidate_iteration":2}}
+```
+
+仅在 `geometry_candidate.status="candidate"` 时取 `preview.arguments`，原样保留内联 POSCAR、摘要与 `write=false`，补新目录 `workdir`、物理周期方向 `periodic_boundary_flags` 和核定的 `kpoints`，调用 `vasp_input_bundle_compile` 预览。坐标来自 OUTCAR 力表（有打印精度限制），原子顺序和选择性约束来自该段 POSCAR。只传几何，不传速度、磁矩、检查点或原 INCAR。该步电子收敛不是离子收敛，也不是建议改算法。核对原参数、磁态和赝势后另行决定；不覆盖原目录。变胞缺当步晶胞、电子状态不明或失败、初始原子身份不明时看 `reason`，不退回最后一帧凑数。
+
 用 `chem_compute_list_tools` 在 `server="vasp"` 下按 `query="结构优化 卡住"` 或 `query="NELM 活动力"` 可找到短报。要把吸附结构中的编号对回原始基底和分子，提供建模时的候选清单。例如：
 
 ```json mcp=vasp_recovery_advice case=relax_selected_step

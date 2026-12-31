@@ -7,6 +7,7 @@ import hashlib
 import pytest
 from jsonschema import validate
 from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
 from .test_relaxation_handoff import run_files
 from .test_relaxation_progress import POSCAR
@@ -20,7 +21,7 @@ def _run(folder, moves, forces, **options):
     (folder / "CONTCAR").write_text(POSCAR.replace("0 0 .2", f"{moves[-1]/5} 0 .2"))
     path = folder / "OUTCAR"
     header = (
-        "VRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\nNIONS = 2\n"
+        "ISIF = 2\nVRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\nNIONS = 2\n"
         "position of ions in fractional coordinates (direct lattice)\n"
         f"0 0 0\n{moves[0]/5} 0 .2\n"
     )
@@ -45,7 +46,10 @@ def test_continuation_keeps_independent_step_numbers_and_checks_the_join(tmp_pat
     # Creation order and names are deliberately unhelpful; step 2 occurs twice.
     _run(current, [-.1, .2, .25], [.18, .08, .02])
     _run(previous, [4.2, 4.6, 4.9], [.9, .5, .2], failures=(2,), stop="")
-    args = dict(workdir=str(current), previous_workdir=str(previous), compact=True, ionic_iterations=[2])
+    args = skill_example("chem-vasp-real-compute-runbook", "vasp_recovery_advice", case="relax_continuation")[
+        "arguments"
+    ]
+    args.update(workdir=str(current), previous_workdir=str(previous))
     report = _call(**args)
     prior = report["previous_run"]
     assert prior["workdir"] == str(previous)
@@ -67,3 +71,40 @@ def test_continuation_keeps_independent_step_numbers_and_checks_the_join(tmp_pat
     assert "static_input_geometry_mismatch" in broken["continuation_review"]["blockers"]
     assert broken["step_review"] == report["step_review"]
     assert _call(**dict(args, previous_workdir=str(current)))["continuation_review"]["status"] == "same_directory"
+
+
+def test_frame_candidate_goes_to_inline_preview_not_the_last_or_failed_step(tmp_path):
+    import io
+
+    from ase.io import read
+
+    source, dest = tmp_path / "run", tmp_path / "review"
+    _run(source, [0., .2, .4, .6], [.7, .5, .1, .08], failures=(3,), stop="")
+    args = dict(workdir=str(source), compact=True)
+    # A copied VASP CONTCAR can include velocities. Preserve the source verbatim
+    # but only transfer positions and flags into a geometry preview.
+    with (source / "POSCAR").open("a") as out:
+        out.write("\n 0 0 0\n 0 0 0\n")
+    original = {f.name: f.read_bytes() for f in source.iterdir()}
+    selected = skill_example("chem-vasp-real-compute-runbook", "vasp_recovery_advice", case="relax_frame_candidate")
+    selected["arguments"].update(args)
+    candidate = _call(**selected["arguments"])["geometry_candidate"]
+    assert candidate["status"] == "candidate", candidate
+    assert candidate["outcar_sha256"] == hashlib.sha256(original["OUTCAR"]).hexdigest()
+    request = candidate["preview"]
+    params = dict(request["arguments"], workdir=str(dest), kpoints=[2, 2, 1],
+                  periodic_boundary_flags=[True, True, False])
+    atoms = read(io.StringIO(params["poscar_content"]), format="vasp")
+    assert not atoms.has("momenta")
+    assert atoms.get_chemical_symbols() == ["Cu", "H"]
+    assert atoms.positions[1] == pytest.approx([.2, 0., 1.])
+    assert atoms.constraints[0].get_indices().tolist() == [0]
+    response = _call(request["tool"], **params)
+    assert response["status"] == "preview", response.get("blockers")
+    assert not dest.exists()
+    assert original == {f.name: f.read_bytes() for f in source.iterdir()}
+    assert _call(**args, candidate_iteration=3)["geometry_candidate"]["reason"] == "selected_scf_not_confirmed"
+    assert _call(**args, candidate_iteration=5)["geometry_candidate"]["reason"] == "outside_window_or_missing"
+    path = source / "OUTCAR"
+    path.write_text(path.read_text().replace("ISIF = 2", "ISIF = 3"))
+    assert _call(**args, candidate_iteration=2)["geometry_candidate"]["reason"] == "force_frame_cell_unverified"

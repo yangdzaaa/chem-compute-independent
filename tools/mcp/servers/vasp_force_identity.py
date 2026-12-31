@@ -54,7 +54,7 @@ def map_review_atoms(
         content = (workdir / "POSCAR").read_bytes()
         if hashlib.sha256(content).hexdigest() != digest or not outcar.get("source_unchanged"):
             return dict(result, reason="source_changed_during_review")
-        parsed = _parse_poscar_bytes(content)
+        parsed = _parse_poscar_bytes(content, allow_velocity_block=True)
         symbols = parsed["atom_symbols"]
         if not binding["elements"] or not binding["counts"] or not binding["positions_direct"] or not binding["cell_ang"]:
             return dict(result, reason="outcar_initial_geometry_or_species_missing")
@@ -125,3 +125,86 @@ def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         issues.append("continuation_geometry_unavailable")
     return dict(review, status="unverified" if issues else "structure_matched", blockers=issues)
+
+
+def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, iteration: int) -> JsonDict:
+    """Expose one reviewed ionic geometry as a new inline input, not a continuation."""
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    source = diagnosis.get("outcar_summary") or {}
+    data = source.pop("_selected_geometry", {}) or {}
+    mapping = review["atom_mapping"]
+    result: JsonDict = {
+        "status": "unavailable", "scope": "geometry_only", "ionic_iteration": iteration,
+        "poscar_sha256": mapping.get("poscar_sha256"), "outcar_sha256": source.get("source_sha256"),
+    }
+    frame = next((r for r in review["frames"] if r["ionic_iteration"] == iteration), None)
+    if not frame:
+        return dict(result, reason="outside_window_or_missing")
+    result.update(force_table_line=frame["force_table_line"], scf_converged=frame["scf_converged"])
+    if frame["scf_converged"] is not True:
+        return dict(result, reason="selected_scf_not_confirmed")
+    if mapping["status"] != "initial_rows_matched":
+        return dict(result, reason="original_atom_mapping_unverified")
+    segment = diagnosis["trajectory_health"]["segments"][-1]
+    params = segment["parameters"]
+    if params.get("IBRION") not in {"1", "2", "3"} or params.get("NSW") == "0":
+        return dict(result, reason="ordinary_relaxation_not_confirmed")
+    rows = segment["frames"]
+    if not data or not any(
+        row["step"] == data["step"] and row["force_table_line"] == frame["force_table_line"] for row in rows
+    ):
+        return dict(result, reason="force_frame_unverified")
+    fixed = params.get("ISIF") in {"0", "1", "2"}
+    if not data.get("cell_ang") or (not fixed and not data["cell_from_force_iteration"]):
+        return dict(result, reason="force_frame_cell_unverified")
+    try:
+        content = (workdir / "POSCAR").read_bytes()
+        if hashlib.sha256(content).hexdigest() != result["poscar_sha256"]:
+            return dict(result, reason="source_changed_during_review")
+        parsed = _parse_poscar_bytes(content, allow_velocity_block=True)
+        if fixed:
+            import numpy as np
+
+            if not np.allclose(parsed["lattice"], data["cell_ang"], atol=2e-5, rtol=0):
+                return dict(result, reason="fixed_lattice_mismatch")
+        lattice = parsed["lattice"] if fixed else data["cell_ang"]
+        flags = parsed["selective_flags"]
+        positions = data["positions_ang"]
+        if len(positions) != len(parsed["atom_symbols"]):
+            return dict(result, reason="force_frame_count_mismatch")
+        lines = [f"OUTCAR ionic iteration {iteration} (trial geometry)", "1.0"]
+        lines.extend(" ".join(map(str, row)) for row in lattice)
+        lines.extend([" ".join(parsed["symbols"]), " ".join(map(str, parsed["counts"]))])
+        if flags:
+            lines.append("Selective dynamics")
+        lines.append("Cartesian")
+        for i, xyz in enumerate(positions):
+            fields = list(map(str, xyz))
+            if flags:
+                fields.extend("T" if active else "F" for active in flags[i])
+            lines.append(" ".join(fields))
+        text = "\n".join(lines) + "\n"
+        if len(text.encode()) > 8_000_000:
+            return dict(result, reason="inline_poscar_too_large")
+        checks = compare_geometry_text(
+            content.decode(), text, {"frozen_tolerance_ang": 2e-5}, allow_cell_change=not fixed,
+        )
+        if checks["blockers"]:
+            return dict(result, reason="frame_structure_mismatch", blockers=checks["blockers"])
+    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
+        return dict(result, reason="frame_structure_unreadable")
+    return dict(
+        result, status="candidate", lattice_source="fixed_POSCAR" if fixed else "force_iteration",
+        preview={
+            "server": "vasp", "tool": "vasp_input_bundle_compile",
+            "arguments": {
+                "task_family": "relax", "write": False, "defer_potcar": True,
+                "expected_structure_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "poscar_content": text,
+            },
+            "supply": ["workdir", "periodic_boundary_flags", "kpoints"],
+        },
+    )

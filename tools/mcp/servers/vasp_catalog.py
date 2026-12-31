@@ -1971,7 +1971,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_recovery_advice",
             description="检查结构优化是否卡住: 从 OSZICAR、OUTCAR、CONTCAR 查看弛豫电子步触顶、最大活动力、位移和原子映射。"
-            "分段续跑时按用户顺序核对交接结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
+            "分段续跑时按用户顺序核对交接结构。可按离子步提取候选结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
@@ -1984,6 +1984,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "type": "string", "minLength": 1,
                     "description": "Optional native adsorption manifest for mapping verified force rows back "
                                    "to original slab and adsorbate atoms. Relative to workdir.",
+                },
+                "candidate_iteration": {
+                    "type": "integer", "minimum": 1,
+                    "description": "指定离子步提取候选结构。Preview one explicitly SCF-converged force frame "
+                                   "from workdir (not previous_workdir) as geometry only. No electronic restart.",
                 },
                 "previous_workdir": {
                     "type": "string", "minLength": 1,
@@ -2012,6 +2017,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
                 compact=arguments.get("compact", False),
+                candidate_iteration=arguments.get("candidate_iteration"),
                 previous_workdir=arguments.get("previous_workdir"),
                 ionic_iterations=arguments.get("ionic_iterations"),
                 candidate_manifest_path=arguments.get("candidate_manifest_path"),
