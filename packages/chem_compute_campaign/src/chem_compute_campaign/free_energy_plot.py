@@ -1,0 +1,133 @@
+"""Disconnected CHE plateaus: individual states or a declared stoichiometric path."""
+
+import math
+from fractions import Fraction
+from typing import Any
+
+from chem_compute_core.scientific_plot import (
+    PlotAxis,
+    PlotDataset,
+    PlotPage,
+    PlotPoint,
+    PlotSource,
+    PlotStyle,
+    ScientificPlot,
+)
+
+
+def plateaus(ids: list[str], values: list[float], index: int, count: int) -> list[PlotPoint]:
+    # Separate equal levels horizontally. A null ordinate breaks the line:
+    # no connecting segment, peak or inferred activation barrier.
+    spacing = 0.8 / count
+    points = []
+    for x, (name, energy) in enumerate(zip(ids, values, strict=True)):
+        if x:
+            points.append(PlotPoint(x=x - 0.5, y=None))
+        center = x + (index - (count - 1) / 2) * spacing
+        points.extend([
+            PlotPoint(x=center - 0.4 * spacing, y=energy, point_id=name),
+            PlotPoint(x=center + 0.4 * spacing, y=energy),
+        ])
+    return points
+
+
+def figure(
+    labels: list[str], datasets: list[PlotDataset], temperature: float, *, path_id: str | None = None,
+) -> dict[str, Any]:
+    indexed = len(labels) > 10 or any(len(s) > 12 for s in labels)
+    ticks = {float(i): str(i + 1) if indexed else s for i, s in enumerate(labels)}
+    wide = len(labels) > 5 or sum(map(len, labels)) > 25 or len(datasets) > 2
+    document = ScientificPlot(
+        figure_id="che-free-energy" if path_id is None else "che-reaction-path",
+        title=f"CHE free energy at {temperature:g} K" + (f" · {path_id}" if path_id else ""),
+        x_axis=PlotAxis(label="State index" if indexed else "Reaction state", tick_labels=ticks, minor_ticks=0),
+        y_axis=PlotAxis(label="Relative free energy" if not path_id else "Free energy from start", unit="eV"),
+        style=PlotStyle(page=PlotPage(width_mm=522.31) if wide else PlotPage()),
+        datasets=datasets,
+    )
+    return {"document": document.model_dump(mode="json"), "figure_identity": document.identity()}
+
+
+def _levels(steps: list[dict[str, Any]], rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    # Minimum initial amounts that make *all* prefixes nonnegative. This
+    # includes co-reactants consumed later, without counting CHE carriers as
+    # explicit material or inventing a composition for a transition state.
+    names = sorted({key for step in steps for key in step["stoichiometry"]})
+    prefixes = [dict.fromkeys(names, Fraction(0))]
+    for step in steps:
+        terms = step["stoichiometry"]
+        prefixes.append({k: prefixes[-1][k] + Fraction(str(terms.get(k, 0))) for k in names})
+    start = {k: -min(prefix[k] for prefix in prefixes) for k in names}
+    levels = []
+    for i, net in enumerate(prefixes):
+        amounts = {k: float(start[k] + net[k]) for k in names if start[k] + net[k]}
+        level = dict(
+            index=i, after_step=steps[i - 1]["step_id"] if i else None, amounts=amounts,
+            reference_ev=math.fsum(step["reference_delta_g_ev"] for step in steps[:i]),
+        )
+        for field in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev"):
+            level[field] = math.fsum(float(net[k]) * rows[k][field] for k in names)
+        if i:
+            level["stoichiometry"] = steps[i - 1]["stoichiometry"]
+        levels.append(level)
+    return levels
+
+
+def path_figure(
+    path_id: str, series: list[dict[str, Any]], rows: dict[str, dict[str, Any]],
+    reference: dict[str, Any], reference_ref: str, method: str, temperature: float,
+) -> dict[str, Any]:
+    selected = [next(p for p in item["pathways"] if p["path_id"] == path_id) for item in series]
+    first = selected[0]
+    steps = first["steps"]
+    if first["status"] == "unresolved":
+        return {"path_plot": dict(
+            path_id=path_id, status="unresolved", blockers=first.get("blockers", []),
+            unresolved_steps=[s["step_id"] for s in steps if s["status"] != "balanced"],
+        )}
+    levels = _levels(steps, rows)
+    ids = [str(level["index"]) for level in levels]
+    labels = [" + ".join(
+        (f"{n:g} " if n != 1 else "") + name for name, n in level["amounts"].items()
+    ) or "∅" for level in levels]
+    sources = {
+        name: {k: rows[name][k] for k in (
+            "evidence", "reference_stoichiometry", "delta_static_ev", "delta_frequency_ev",
+            "delta_reference_ev", "delta_g_ev", "energy_reference", "reference_state", "system_ref",
+        ) if k in rows[name]}
+        for name in sorted({key for s in steps for key in s["stoichiometry"]})
+    }
+    curves = []
+    for item, path in zip(series, selected, strict=True):
+        curves.append(dict(
+            condition=item["condition"],
+            **{key: [math.fsum(s[field] for s in path["steps"][:i]) for i in range(len(levels))]
+               for key, field in (("energies_ev", "delta_g_ev"), ("electron_ev", "electron_shift_ev"),
+                                  ("proton_ev", "proton_shift_ev"))},
+        ))
+    if not any(c["condition"] == reference for c in curves):
+        curves.insert(0, dict(condition=reference, energies_ev=[row["reference_ev"] for row in levels],
+                              electron_ev=[0.0] * len(levels), proton_ev=[0.0] * len(levels)))
+    datasets = []
+    for index, curve in enumerate(curves):
+        target = curve["condition"]
+        prefix = "Ref: " if target == reference else ""
+        datasets.append(PlotDataset(
+            dataset_id=f"path-{index + 1}", points=plateaus(ids, curve["energies_ev"], index, len(curves)),
+            y_unit="eV", label=f"{prefix}{target['potential_v']:g} V vs {target['scale']}, pH {target['ph']:g}",
+            source=PlotSource(
+                analysis_input_identity=sources,
+                point_sources={
+                    key: dict(level, condition=target, reference=reference, temperature_k=temperature,
+                              electron_ev=curve["electron_ev"][i], proton_ev=curve["proton_ev"][i])
+                    for i, (key, level) in enumerate(zip(ids, levels, strict=True))
+                },
+                source_ref={"reference": reference_ref, "method_profile": method, "path_id": path_id},
+                data_note="Cumulative signed step energies relative to the initial mixture, not activation barriers.",
+            ),
+        ))
+    return dict(
+        path_plot=dict(path_id=path_id, status="ok", basis="relative_to_initial_mixture",
+                       levels=levels, series=curves, unit="eV"),
+        **figure(labels, datasets, temperature, path_id=path_id),
+    )

@@ -188,6 +188,15 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 }
 ```
 
+### 用同一份热校正表画指定路径
+
+保留上述输入，只在 `che_profile` 内增加 `"plot_path_id":"peroxide"`。原 `chem_compute_project_free_energy` 入口按步的计量和方向直接出图，不必重排 `states`、手算 ΔG 或再加电位修正。不指定时，图仍按输入行显示各态自由能，并非路径累计值。
+
+- 读取 `che_profile.path_plot.levels`：初始组合为零，`after_step` 标明刚完成的步，`amounts` 是各态的量，含后续消耗、因此起点即需具备的共反应物。按每态累计计量的最大缺口确定最小起始量；这是物料记账，不是覆盖度。循环中同名态可以多次出现，按 `index` 复查。
+- 逐级相加 `delta_static_ev`、`delta_frequency_ev`、`delta_reference_ev` 得到相对起点的 `reference_ev`。在 `path_plot.series` 按 `condition` 选曲线：同下标的 `electron_ev`、`proton_ev` **已计入** `energies_ev`。图含声明的基准条件；若目标已包含该条件，不再重复。此例基准平台为 0、−0.70、−1.40 eV；0.60 V vs RHE 时为 0、−0.10、−0.20 eV。所有反应系数加倍，平台差亦加倍，限制电位不变。
+- 选 `"cleavage"` 时缺物种，查 `path_plot.unresolved_steps` 和相应步骤的 `state_issues`，不返回该路径的 `document`。参考冲突时也不画跨基准的路径。已算出的独立态和其它分支仍可查看。路径图可以显示上坡反应，是否存在可行电位另看该条件下的 `pathways[].status`。
+- 将 `che_profile.document` 交给 `visualization_scientific_plot` 的 `validate`、`save` 和 `export`，核对 `figure_identity`。点位可追溯至热校正分项及来源；横平台之间的断开不表示存在或不存在活化势垒。
+
 逐个读取 `che_profile.series[].pathways`。在 0.60 V vs RHE，pH 0 与 7 下两步均为 −0.10 eV，限制电位上界为 0.70 V，两个步骤并列。把 OOH* 的静态项分别改为 4.32、3.92 eV，保持振动项 +0.10 eV，较差步骤分别为形成、释放，均为 +0.10 eV，上界降至 0.50 V。该 0.20 eV 扰动只用于敏感性检查。
 
 复核每一步时，直接读取 `reference_delta_g_ev`（声明的基准条件，不一定是零电位）、`electron_shift_ev`、`proton_shift_ev`。三项相加就是该条件的 `delta_g_ev`，不要再对 `energies_ev` 叠加位移。以本例的第一步为例，基准为 −0.70 eV；pH 7、0.60 V vs RHE 时电子项约 +0.186 eV、质子项约 +0.414 eV。核对整条路径的 `net_electrons_consumed` 和 `net_protons_consumed`，本例均为 2；反向书写则均为 −2。若首尾采用不同的 `energy_reference`，中间态又未标注该字段，单步仍可查看，但整条路径的 `blockers` 会指出冲突，不能用它求总反应能或限制电位。按共同参考重建矛盾的能量后再计算。

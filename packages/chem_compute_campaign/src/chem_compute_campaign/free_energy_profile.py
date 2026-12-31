@@ -200,6 +200,10 @@ class CHEProfile(_ProfileInput):
     reference_ref: str = Field(min_length=1, max_length=256, pattern=r"\S")
     conditions: list[Reservoir] = Field(min_length=1, max_length=6)
     counts: dict[str, Consumption] = Field(min_length=2, max_length=24)
+    plot_path_id: _Name | None = Field(
+        default=None, description="Draw this declared path relative to its initial mixture, including the "
+        "reference and requested conditions. Unresolved paths have no figure. Omit for individual state levels.",
+    )
     pathways: list[ReactionPath] = Field(
         default_factory=list, max_length=16,
         description="Optional ordered paths. Supply net_formula, charge, sites, reference_state, "
@@ -484,15 +488,9 @@ def _path_at_condition(
 
 def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
     """Shift each declared state once. Connecting lines would imply unsupported barriers."""
-    from chem_compute_core.scientific_plot import (
-        PlotAxis,
-        PlotDataset,
-        PlotPage,
-        PlotPoint,
-        PlotSource,
-        PlotStyle,
-        ScientificPlot,
-    )
+    from chem_compute_core.scientific_plot import PlotDataset, PlotSource
+
+    from .free_energy_plot import figure, path_figure, plateaus
 
     config = CHEProfile.model_validate(profile)
     if len(set(config.conditions)) != len(config.conditions):
@@ -530,6 +528,8 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         }
     except ArithmeticError as exc:
         raise ValueError("che_nonfinite_step") from exc
+    if config.plot_path_id is not None and config.plot_path_id not in paths:
+        raise ValueError("che_plot_requires_declared_path_id")
     path_issues = {name: _path_reference_issue(steps, lookup) for name, steps in paths.items()}
     temperature = baseline["temperature_k"]
     reference = config.reference
@@ -539,11 +539,10 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         convention = ElectrochemicalReservoirConvention(
             potential_scale=target.scale, potential_reference_scale=reference.scale,
         )
-        points = []
         energies = []
         shifts = []
         sources = {}
-        for x, row in enumerate(rows):
+        for row in rows:
             name = row["state_id"]
             consumed = config.counts[name]
             try:
@@ -558,15 +557,8 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 raise ValueError("che_nonfinite_shift") from exc
             shifts.append({"state_id": name, "electron_ev": electron, "proton_ev": proton})
             energies.append(energy)
-            if x:
-                points.append(PlotPoint(x=x - 0.5, y=None))
-            # Equal energies (especially the common origin) must not hide a condition.
-            spacing = 0.8 / len(config.conditions)
-            center = x + (index - (len(config.conditions) - 1) / 2) * spacing
-            points.extend([
-                PlotPoint(x=center - 0.4 * spacing, y=energy, point_id=name),
-                PlotPoint(x=center + 0.4 * spacing, y=energy),
-            ])
+            if config.plot_path_id is not None:
+                continue
             sources[name] = {
                 "evidence": row["evidence"], "baseline_ev": row["delta_g_ev"],
                 "counts": consumed.model_dump(), "reference": reference.model_dump(),
@@ -587,8 +579,10 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 ]
             except ArithmeticError as exc:
                 raise ValueError("che_nonfinite_step") from exc
+        if config.plot_path_id is not None:
+            continue
         datasets.append(PlotDataset(
-            dataset_id=f"che-{index + 1}", points=points, y_unit="eV",
+            dataset_id=f"che-{index + 1}", points=plateaus(labels, energies, index, len(config.conditions)), y_unit="eV",
             label=f"{target.potential_v:g} V vs {target.scale}, pH {target.ph:g}",
             source=PlotSource(
                 point_sources=sources, source_ref={"reference": config.reference_ref,
@@ -596,22 +590,16 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
                 data_note="Fixed-charge CHE levels relative to one reference. No transition barriers.",
             ),
         ))
-    indexed = len(labels) > 10 or any(len(s) > 12 for s in labels)
-    ticks = {float(i): str(i + 1) if indexed else s for i, s in enumerate(labels)}
-    wide = len(labels) > 5 or sum(map(len, labels)) > 25 or len(datasets) > 2
-    document = ScientificPlot(
-        figure_id="che-free-energy", title=f"CHE free energy at {temperature:g} K",
-        x_axis=PlotAxis(label="State index" if indexed else "Reaction state", tick_labels=ticks, minor_ticks=0),
-        y_axis=PlotAxis(label="Relative free energy", unit="eV"),
-        style=PlotStyle(page=PlotPage(width_mm=522.31) if wide else PlotPage()),
-        datasets=datasets,
-    )
+    if config.plot_path_id is None:
+        chart = figure(labels, datasets, temperature)
+    else:
+        chart = path_figure(config.plot_path_id, series, lookup, reference.model_dump(),
+                            config.reference_ref, baseline["method_profile"], temperature)
     return {
         "basis": config.basis, "reference": reference.model_dump(), "reference_ref": config.reference_ref,
         **({"kinetics_evaluated": False, "selectivity_evaluated": False,
             "pathway_model": "fixed_charge_che.v1"} if paths else {}),
         **({"unshifted_states": sorted(unshifted)} if unshifted else {}),
         "state_order": labels, "series": series, "unit": "eV", "temperature_k": temperature,
-        "document": document.model_dump(mode="json"),
-        "figure_identity": document.identity(),
+        **chart,
     }

@@ -490,3 +490,121 @@ def test_intermediate_without_metadata_cannot_bridge_two_reference_scales(invoke
     recovered = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
     assert recovered[0]["net_delta_g_ev"] == pytest.approx(-0.2)
     assert recovered[2]["limiting_potential_v"] == pytest.approx(0.7)
+
+
+def test_stoichiometric_path_plateaus_are_order_independent_and_reversible(invoke, tmp_path):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["plot_path_id"] = "peroxide"
+    steps = cfg["pathways"][0]["steps"]
+    for step in steps:
+        step["stoichiometry"] = {k: 2 * n for k, n in step["stoichiometry"].items()}
+    cfg["pathways"].append(dict(path_id="back", steps=[
+        dict(s, stoichiometry={k: -v for k, v in s["stoichiometry"].items()}) for s in reversed(steps)
+    ]))
+    profile = invoke(FREE, doc)["che_profile"]
+    path = profile["path_plot"]
+    assert path["status"] == "ok" and path["unit"] == "eV"
+    assert [s["amounts"] for s in path["levels"]] == [
+        {"O2+*": 2}, {"OOH*": 2}, {"H2O2+*": 2},
+    ]
+    mid = path["levels"][1]
+    assert mid["delta_static_ev"] == pytest.approx(2 * (4.12 - 4.92))
+    assert mid["delta_frequency_ev"] == pytest.approx(0.2)
+    assert mid["reference_ev"] == pytest.approx(-1.4)
+    baseline, acidic, neutral = path["series"]
+    assert baseline["condition"] == cfg["reference"]
+    assert baseline["energies_ev"] == pytest.approx([0, -1.4, -2.8])
+    for shifted in (acidic, neutral):
+        assert shifted["energies_ev"] == pytest.approx([0, -0.2, -0.4])
+        assert shifted["electron_ev"][1] + shifted["proton_ev"][1] == pytest.approx(1.2)
+    assert neutral["proton_ev"][1] == pytest.approx(14 * Boltzmann * 298.15 * math.log(10) / elementary_charge)
+    plot = profile["document"]
+    assert plot["y_axis"]["unit"] == "eV"
+    points = plot["datasets"][1]["points"]
+    assert [p["y"] for p in points if p["point_id"]] == pytest.approx([0, -0.2, -0.4])
+    assert [i for i, p in enumerate(points) if p["y"] is None] == [2, 5]
+    assert plot["datasets"][1]["source"]["analysis_input_identity"]["OOH*"]["evidence"] == ["fixture-1"]
+    checked = invoke("chem_compute_call_tool", dict(
+        server="visualization", tool="visualization_scientific_plot",
+        arguments=dict(operation="validate", document=plot),
+    ))
+    assert checked["result"]["figure_identity"] == profile["figure_identity"]
+    for operation, arguments in (
+        ("save", dict(document=plot)), ("export", dict(output_stem="path", formats=["svg"])),
+    ):
+        saved = invoke("chem_compute_call_tool", dict(
+            server="visualization", tool="visualization_scientific_plot",
+            arguments=dict(operation=operation, path="path.plot.json", project_root=str(tmp_path), **arguments),
+        ))["result"]
+        assert saved["figure_identity"] == profile["figure_identity"], saved
+    assert b"<svg" in (tmp_path / "path.svg").read_bytes()
+    doc["states"].reverse()
+    shuffled = invoke(FREE, doc)["che_profile"]
+    assert shuffled["path_plot"] == path and shuffled["figure_identity"] == profile["figure_identity"]
+    cfg["plot_path_id"] = "back"
+    reverse = invoke(FREE, doc)["che_profile"]["path_plot"]
+    assert [s["amounts"] for s in reverse["levels"]] == [s["amounts"] for s in reversed(path["levels"])]
+    for forward, back in zip(path["series"], reverse["series"], strict=True):
+        assert back["energies_ev"] == pytest.approx([v - forward["energies_ev"][-1]
+                                                     for v in reversed(forward["energies_ev"])])
+
+
+def test_path_uses_actual_nonzero_reference_and_signed_corrections(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["reference"]["potential_v"] = 0.1
+    cfg["plot_path_id"] = "peroxide"
+    doc["states"][1]["delta_reference_ev"] = -0.05
+    profile = invoke(FREE, doc)["che_profile"]
+    baseline, acidic, neutral = profile["path_plot"]["series"]
+    assert baseline["energies_ev"] == pytest.approx([0, -0.75, -1.4])
+    for shifted in (acidic, neutral):
+        assert shifted["energies_ev"] == pytest.approx([0, -0.25, -0.4])
+    mid = profile["document"]["datasets"][2]["source"]["point_sources"]["1"]
+    assert mid["delta_reference_ev"] == -0.05
+    assert mid["electron_ev"] + mid["proton_ev"] == pytest.approx(0.5)
+
+
+def test_path_includes_late_reactants_and_loop_visits_at_distinct_positions(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    first, second = cfg["pathways"][0]["steps"]
+    second["stoichiometry"] = {"OOH*": -1.5, "H2O2+*": 1.5}
+    cfg.update(plot_path_id="peroxide", conditions=[cfg["reference"]])
+    profile = invoke(FREE, doc)["che_profile"]
+    path = profile["path_plot"]
+    assert [s["amounts"] for s in path["levels"]] == [
+        {"O2+*": 1, "OOH*": 0.5}, {"OOH*": 1.5}, {"H2O2+*": 1.5},
+    ]
+    curve, = path["series"]
+    assert curve["energies_ev"] == pytest.approx([0, -0.7, -1.75])
+    assert curve["energies_ev"][-1] == profile["series"][0]["pathways"][0]["net_delta_g_ev"]
+    cfg["pathways"][0]["steps"] = [first, dict(step_id="return", stoichiometry={"OOH*": -1, "O2+*": 1})]
+    loop = invoke(FREE, doc)["che_profile"]
+    assert loop["path_plot"]["series"][0]["energies_ev"] == pytest.approx([0, -0.7, 0])
+    assert list(loop["document"]["datasets"][0]["source"]["point_sources"]) == ["0", "1", "2"]
+
+
+def test_no_path_chart_across_a_missing_intermediate_or_incompatible_reference(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["plot_path_id"] = "cleavage"
+    missing = invoke(FREE, doc)["che_profile"]
+    assert missing["path_plot"]["unresolved_steps"] == ["split"] and "document" not in missing
+    cfg["plot_path_id"] = "peroxide"
+    doc["states"][1]["unit"] = "kJ/mol"
+    bad = invoke(FREE, doc)
+    assert bad["status"] == "partial" and "unit_mismatch" in bad["unavailable_states"]["OOH*"]
+    assert "document" not in bad["che_profile"]
+    cfg["plot_path_id"] = "concerted"
+    assert invoke(FREE, doc)["che_profile"]["path_plot"]["status"] == "ok"
+    doc["states"][1]["unit"] = "eV"
+    cfg["plot_path_id"] = "peroxide"
+    doc["states"][0]["energy_reference"] = "isolated"
+    doc["states"][2]["energy_reference"] = "solvated"
+    conflict = invoke(FREE, doc)["che_profile"]
+    assert conflict["path_plot"]["blockers"] == ["reaction_reference_mismatch:energy_reference"]
+    assert "document" not in conflict
+    doc["states"][2]["energy_reference"] = "isolated"
+    assert invoke(FREE, doc)["che_profile"]["document"]
