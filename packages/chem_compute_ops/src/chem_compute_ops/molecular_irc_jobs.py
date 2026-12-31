@@ -41,6 +41,12 @@ def prepare_irc_jobs(service, request):
     stem = request["output_stem"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,89}", stem):
         raise ValueError("irc_input_stem_must_be_a_basename")
+    if phase in {"next", "mode_seeds"}:
+        irc = settings["irc"]
+        model = settings["electronic_model"]
+        if irc.get("electronic_model", model) != model:
+            raise ValueError("irc_preparation_electronic_model_mismatch")
+        settings = {**settings, "spin_tolerance": irc.get("spin_tolerance", settings.get("spin_tolerance"))}
     if phase == "next":
         return _next_jobs(service, request, settings, stem)
     if phase == "frequency":
@@ -297,9 +303,6 @@ def _next_jobs(service, request, settings, stem):
     if not finite(limit) or limit <= 0:
         raise ValueError("positive_irc_origin_rmsd_limit_required")
     model = settings["electronic_model"]
-    if irc.get("electronic_model", model) != model:
-        raise ValueError("irc_preparation_electronic_model_mismatch")
-    settings = {**settings, "spin_tolerance": irc.get("spin_tolerance", settings.get("spin_tolerance"))}
     snapshots = {}
 
     def snapshot(path):

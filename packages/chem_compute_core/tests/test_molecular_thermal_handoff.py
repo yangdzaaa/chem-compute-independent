@@ -776,6 +776,14 @@ def _direct_mode_review(root, call, engine):
         assert solvent in text and "0 2\n" in text and job["atom_map"] == [1, 0, 2]
         x = float(next(line for line in text.splitlines() if line.strip().startswith("H ")).split()[1])
         assert x == pytest.approx(1.4 + job["sign"] * .07)
+    strict = deepcopy(request)
+    strict["output_stem"] += "-spin"
+    checks = strict["parameters"]["prepare"]["irc"]
+    checks["spin_tolerance"] = .01
+    assert call(**strict)["blockers"] == ["spin_missing_or_outside_tolerance"]
+    checks["electronic_model"] = {**options["electronic_model"], "environment": "gas"}
+    assert call(**strict)["blockers"] == ["irc_preparation_electronic_model_mismatch"]
+    assert not list(root.glob(strict["output_stem"] + "*"))
     options["mode_review"]["analysis_id"] = "analysis." + "0" * 64
     assert call(**request)["blockers"] == ["reviewed_mode_source_revision_mismatch"]
 
