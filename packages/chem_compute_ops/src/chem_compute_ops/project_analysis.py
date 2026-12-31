@@ -114,7 +114,9 @@ class ProjectAnalysisService:
                     raise ValueError("task_output_identity_mismatch")
                 outputs[name] = item["sha256"]
         if request["operation"] == "from_task":
-            segment = (parsed.get("current_segment") or parsed.get("log_scope") or {}).get("segment_index")
+            from .molecular_summaries import task_segment
+
+            segment = task_segment(parsed)
             if request.get("segment_index", segment) != segment:
                 raise ValueError("task_segment_mismatch")
             digest = parsed.get("source_sha256")
@@ -313,6 +315,8 @@ class ProjectAnalysisService:
             result = assess_paths(request.get("parameters") or {}, read)
             return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
+            from .molecular_summaries import import_task_arrays, task_segment
+
             task, record, result, parsed = self._task_source(request)
             cclib = parsed.get("cclib") or {}
             data = dict(cclib.get("data", cclib))
@@ -322,15 +326,16 @@ class ProjectAnalysisService:
             if parsed.get("printed_electronic"):
                 data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):
-                raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
-            document = molecular.result_document(data, engine=task["engine"] or "unknown",
-                source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
-                    "segment_index": (parsed.get("current_segment") or parsed.get("log_scope") or {}).get("segment_index"),
-                    "calculation_id": record.get("calculation_id"),
-                    "input_identity": result.get("input_identity") or record.get("input_identity"),
-                    "analysis_input_identity": result.get("analysis_input_identity") or record.get("analysis_input_identity"),
-                    "output_identity": result.get("output_identity") or record.get("output_identity"),
-                    "parser_contract": result.get("parser_contract"), "sha256": parsed.get("source_sha256")})
+                document = import_task_arrays(self, request, task, record, result, parsed)
+            else:
+                document = molecular.result_document(data, engine=task["engine"] or "unknown",
+                    source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
+                        "segment_index": task_segment(parsed),
+                        "calculation_id": record.get("calculation_id"),
+                        "input_identity": result.get("input_identity") or record.get("input_identity"),
+                        "analysis_input_identity": result.get("analysis_input_identity") or record.get("analysis_input_identity"),
+                        "output_identity": result.get("output_identity") or record.get("output_identity"),
+                        "parser_contract": result.get("parser_contract"), "sha256": parsed.get("source_sha256")})
             return self._finish(request, document)
         if operation == "import":
             path, engine = request["source_path"], request["engine"]

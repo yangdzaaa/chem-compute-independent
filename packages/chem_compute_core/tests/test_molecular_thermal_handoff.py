@@ -858,7 +858,10 @@ def _direct_mode_review(root, call, engine):
         assert saved["status"] == "ok", saved.get("blockers")
         assert saved["output_origin"] == "local_import"
         linked = call(operation="import", engine=engine, source_path=modes.name, task_id=task, segment_index=0)["document"]
-        linked_scene = call(operation="vibration", document=linked, parameters=dict(
+        recovered = call(operation="from_task", task_id=task)
+        assert recovered.get("analysis_id") == linked["analysis_id"], recovered.get("blockers")
+        assert recovered["data"]["vibdisps"] == linked["data"]["vibdisps"]
+        linked_scene = call(operation="vibration", document=recovered, parameters=dict(
             mode_index=options["mode_review"]["mode_index"], amplitude_angstrom=.07, frame_count=4))
         continuation = deepcopy(request)
         continuation.update(task_id=task, output_stem="reviewed-task")
@@ -1754,3 +1757,43 @@ def test_same_endpoints_with_distinct_ts_shift_only_the_barriers(analysis):
     assert comparison["skipped_barriers"] == ["transfer"]
     assert comparison["barrier_comparison_reason"] == "different_endpoint_ensembles"
     assert blocked["plot"]["status"] == "blocked" and not (root / request["plot_path"]).exists()
+
+
+def test_orca_analyzed_output_supplies_task_arrays_only_from_the_saved_revision(analysis):
+    root, call = analysis
+    engine = "orca"
+    task = "orca-task-arrays"
+    log = root / "read-oh.out"
+    raw = _outputs(engine, "a" * 64)[0][0]
+    log.write_text(raw)
+    receipt = call(tool="chem_compute_project_analyze", engine=engine, task_id=task, backend="local",
+                   log_path=str(log), workdir=str(root), analysis_kind="log", execute=True)
+    assert receipt["status"] == "ok", receipt.get("blockers")
+    args = dict(operation="from_task", task_id=task)
+    document = call(**args)
+    assert document.get("data", {}).get("atomnos") == [8, 1], document.get("blockers")
+    assert document["source"]["sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert document["source"]["task_id"] == task
+    assert call(**args, segment_index=1)["blockers"] == ["task_segment_mismatch"]
+    assert call(**args, source_path="elsewhere.out")["blockers"] == ["task_output_identity_mismatch"]
+    log.write_text(raw.replace("0.97", "1.14"))
+    assert call(**args)["blockers"] == ["task_output_identity_mismatch"]
+
+
+def test_from_task_uses_stored_arrays_but_never_guesses_between_outputs(tmp_path):
+    from types import SimpleNamespace
+
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+
+    saved = {"bytes": 11, "sha256": "a" * 64}
+    parsed = dict(segment=0)
+    record = dict(context=dict(engine="orca", workdir=str(tmp_path)), output_origin="local_import",
+                  operation_results=dict(analyze=dict(analysis_result=parsed)),
+                  output_identity={"one.out": saved, "two.out": saved})
+    service = ProjectAnalysisService(SimpleNamespace(root=tmp_path), read_task=lambda _: record)
+    request = dict(operation="from_task", task_id="reviewed")
+    with pytest.raises(ValueError, match="task_complete_scientific_arrays_unavailable"):
+        service.execute(request)
+    # Pre-existing analyzed arrays are self contained; no filesystem is needed.
+    parsed["cclib"] = {"data": {"atomcoords": [[[0., 0., 0.]]], "atomnos": [2]}}
+    assert service.execute(request)["result"]["data"]["atomnos"] == [2]

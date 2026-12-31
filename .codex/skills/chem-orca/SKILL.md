@@ -47,6 +47,8 @@ H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩�
 {"engine":"orca","task_id":"read-water","backend":"local","log_path":"water.out","analysis_kind":"log","execute":true}
 ```
 
+已有任务只保存了解析摘要时，先用 `visualization_molecular_analysis` 的 `operation:"from_task"`，给出 `project_root` 和 `task_id`。例如登记项目内 `run/ts.out` 时，用 `chem_compute_project_analyze`、`backend:"local"`，将 `workdir` 明确设为该输出所在的 `run` 目录，`log_path` 给文件的项目内绝对路径。仅当已回收或本地登记的输出清单唯一、位置、字节数、摘要和所选段可核对时，才能自动重读。多文件或登记目录与实际位置不符时不会猜测；按已核对的 `source_path`、`segment_index` 显式 `import`。回读出的数组不代表计算已收敛，也不补造缺失的位移。
+
 已有 `.out` 时优先按下方 `thermal_source` 示例只读解析。用 `rows[].energy_hartree` 读取电子能，用 `evidence.thermochemistry.sum_electronic_thermal_gibbs_hartree` 读取打印的 G，同时检查温压、对称数及 `evidence.vibrations.status`。缺频率时保留电子能和已打印的数值，不能据此确认驻点或自由能。与 Gaussian 对照时先统一参考态、对称数及低频处理。
 
 已有 ORCA 单点输入时按原引擎预览，如下例。核对 `input_audit.keywords`、电荷和多重度，避免把 Opt Freq 当作单点。只要分配内存已知，即可核查 `%maxcore` 乘进程数。超过 75% 时告警，超过分配值则阻断。分区或时限缺失见 `configuration_blockers`，`planned` 只表示已生成预览。

@@ -1,16 +1,82 @@
 """Concurrent independent output snapshots. Changed bytes always invalidate a summary."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 from chem_compute_core.molecular_analysis import identity
 
 from chem_compute_ops.molecular_polling import snapshot
+from chem_compute_ops.project_file_store import ProjectFileError
 
 EVIDENCE_ARRAYS = {
     "atomnos", "coordinates_angstrom", "isotope_masses_amu",
     "mode_indices", "frequencies_cm1", "ir_intensities_km_mol",
     "tables",
 }
+
+
+def task_segment(parsed: dict[str, Any]) -> int | None:
+    """Gaussian summaries use log_scope, ORCA summaries a zero-based segment."""
+    scope = parsed.get("current_segment")
+    if scope is None:
+        scope = parsed.get("log_scope") or {}
+    index = scope.get("segment_index", parsed.get("segment")) if isinstance(scope, dict) else scope
+    if isinstance(index, dict):
+        index = index.get("segment_index")
+    if index is not None and (type(index) is not int or index < 0):
+        raise ValueError("task_segment_mismatch")
+    return index
+
+
+def import_task_arrays(
+    service: Any, request: dict[str, Any], task: dict[str, Any], record: dict[str, Any],
+    result: dict[str, Any], parsed: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve a single registered log only. Reuse import's reader, digest check and versioned cache."""
+    missing = "task_complete_scientific_arrays_unavailable_reanalyze_or_import_output"
+    outputs = record.get("output_identity") or {}
+    context = record.get("context") or {}
+    directory = (record.get("preparation_plan") or {}).get("local_bundle_dir") or context.get("workdir")
+    if (task["engine"] not in ("gaussian", "orca") or context.get("engine") != task["engine"]
+            or record.get("output_origin") not in ("local_import", "collected") or not directory
+            or len(outputs) != 1 or (result.get("output_identity") and result["output_identity"] != outputs)):
+        raise ValueError(missing)
+    name, expected = next(iter(outputs.items()))
+    if (Path(name).name != name or Path(name).suffix.lower() not in {".out", ".log"}
+            or not isinstance(expected, dict) or not expected.get("sha256") or type(expected.get("bytes")) is not int):
+        raise ValueError(missing)
+    root = service.files.root
+    path = Path(directory) / name
+    if not path.is_relative_to(root) or ".." in path.parts:
+        raise ValueError(missing)
+    relative = path.relative_to(root).as_posix()
+    if request.get("source_path", relative) != relative:
+        raise ValueError("task_output_identity_mismatch")
+    try:
+        with service.files.open_binary(relative) as stream:
+            if os.fstat(stream.fileno()).st_size != expected["bytes"]:
+                raise ValueError("task_output_identity_mismatch")
+    except ProjectFileError as exc:
+        # An independent local analysis may have a generated working directory
+        # unrelated to the original log. Never search the project by basename.
+        if exc.code in {"parent_directory_not_found", "file_not_found"}:
+            raise ValueError(missing) from exc
+        raise
+    segment = task_segment(parsed)
+    document: dict[str, Any] = service.execute(dict(
+        operation="import", task_id=task["task_id"], engine=task["engine"], source_path=relative,
+        segment_index=segment if segment is not None else 0,
+    ))["document"]
+    source = document["source"]
+    if source["sha256"] != expected["sha256"] or any(source.get(k) != v for k, v in task.items()):
+        raise ValueError("task_output_identity_mismatch")
+    if segment is None and source.get("segment_count") != 1:
+        raise ValueError("task_segment_mismatch")
+    if not document["data"].get("atomcoords"):
+        raise ValueError(missing)
+    return document
 
 
 def compact_evidence(evidence):
