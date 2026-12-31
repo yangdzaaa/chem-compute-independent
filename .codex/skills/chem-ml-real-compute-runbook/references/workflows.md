@@ -260,6 +260,45 @@ request["additional_batches"].append({**source, "labels": new_labels})
   沿用域判断的全特征极差缩放距离。并列时报告数量和前 5 行；域不可用时不推断近邻。不是验证或选样。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。
 
+### 已保存模型的候选预测与指定复核
+
+在 `chem_compute_list_tools` 指定 `server="ml-train"`，用 `query="已保存模型 候选预测"`
+或 `query="分组留出 最差样本"` 可找到同一工具。前者不需要重新训练，后者查已留存的误差。
+例如“只复查 0499 和 0003”时，保留模型、原候选表和特征定义，直接用样本号，不必翻页。
+示例合成 CSV 表头为 `sample_id,index,index_unit,constant,constant_unit,odd,odd_unit,parent_id,material_id,rotation_group`，
+每列特征单位都是 1；特征顺序、单位、来源以及目标需换为原模型的定义。
+
+```json mcp=ml_train_evaluate_predictions case=review-saved-candidates
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"predict_grouped_v1",
+    "artifact":{"receipt_path":"<absolute project path>/forest.json","expected_file_sha256":"<training file SHA-256>"},
+    "expected_sha256":"<model SHA-256>",
+    "features":[
+      {"name":"constant","unit":"1","source":"synthetic"},
+      {"name":"index","unit":"1","source":"synthetic"},
+      {"name":"odd","unit":"1","source":"synthetic"}
+    ],
+    "candidates":{
+      "csv_path":"<absolute project path>/candidates.csv",
+      "expected_file_sha256":"<CSV SHA-256>",
+      "target":{"name":"delta_E","unit":"eV","source":"dft"},
+      "review_sample_ids":["0499","0003"],
+      "review_only":true
+    },
+    "cache_policy":"use"
+  }
+}
+```
+
+- `review_only` 代替分页。按指定顺序返回预测、域和候选来源，`candidate_table.review`
+  可对照训练近邻。加 `candidates.export_format="csv"` 只导出指定行，保留原 CSV 记录号。
+- 若先浏览分页再复查，可以把原 `page.pool_sha256` 作为 `expected_pool_sha256` 传回。
+  同进程中两次都用 `cache_policy="use"` 才可能命中缓存；以回执 `cache_status` 为准。
+  仍会核对完整 CSV、结构附件和模型文件。计数和整表摘要不因筛出两行而改写。
+  复查不是选样，不生成计算任务。
+
 ### 普通描述符 CSV 配静态吸附能（固定或成对弛豫基底）
 
 已有 electronic-post 的完整 study 时直接用 `matrix_regression_v1`。只有几何等普通

@@ -42,6 +42,7 @@ class CandidateCsv(CsvReference):
     from_training_table: bool = False
     export_format: Literal["csv"] | None = None
     review_sample_ids: list[ExactIdentifier] = Field(default_factory=list, max_length=32)
+    review_only: bool = Field(default=False, description="Return only the requested IDs, in place of paging.")
 
 
 class _Origin(BaseModel):
@@ -219,6 +220,8 @@ def expand_pool(
     """Audit the complete pool before paging. Do not treat it as an electronic matrix."""
     if request.get("acquisition") is not None or request.get("screen") is not None:
         raise ValueError("candidate_csv_prediction_only")
+    if table.review_only and (not table.review_sample_ids or request.get("page_size") is not None):
+        raise ValueError("candidate_csv_review_only_requires_ids_instead_of_paging")
     if table.export_format and request.get("compact"):
         raise ValueError("candidate_csv_export_requires_full_domain")
     if table.from_training_table and "features" not in request:
@@ -265,6 +268,8 @@ def expand_pool(
         records = _family_records(batch, list(origins), geometry=links)
     if structures:
         audit["checked_poscars"] = len(structures)
+    if table.review_only:
+        audit["review_only"] = True
     if table.review_sample_ids:
         audit["review_features"] = receipt["request"]["features"]
         audit["review"] = _review(table.review_sample_ids, batch, receipt["artifact"], samples, records, structures)
@@ -382,6 +387,31 @@ def _family_records(
     return records
 
 
+def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
+    """Project a checked full-pool result without changing the prediction or cache identity."""
+    if audit.get("review_only"):
+        ids = [item["sample_id"] for item in audit["review"]]
+        records = {row["sample_id"]: row for row in audit["records"]}
+        audit["records"] = [
+            dict(records[item["sample_id"]], csv_record_number=item["csv_record_number"])
+            for item in audit["review"]
+        ]
+        receipt = receipt.copy()
+        for key in ("predictions", "domain", "local_attribution"):
+            if key in receipt:
+                by_id = {row["sample_id"]: row for row in receipt[key]}
+                receipt[key] = [by_id[k] for k in ids if key != "local_attribution" or k in by_id]
+        audit["view_scope"] = (
+            "Only requested IDs, in requested order. Counts, domain summaries and prediction/record digests "
+            "describe the complete candidate pool, not the displayed subset."
+        )
+    else:
+        audit["records"] = audit["records"][offset:offset + len(receipt["predictions"])]
+    if audit.get("export_format"):
+        audit["export"] = candidate_export(receipt, audit, offset)
+    return dict(receipt, candidate_table=audit)
+
+
 def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
     """Export the current prediction page only. No observed labels or implicit qualification."""
     data = io.StringIO(newline="")
@@ -417,6 +447,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
         raise ValueError("candidate_export_too_large_use_smaller_page")
     return dict(
         format="csv", media_type="text/csv", content=content, sha256=hashlib.sha256(content.encode()).hexdigest(),
-        scope="Current prediction page only. Typed text prefixes protect spreadsheet identifiers. "
+        scope=("Requested review IDs only. " if audit.get("review_only") else "Current prediction page only. ")
+              + "Typed text prefixes protect spreadsheet identifiers. "
               "No observations, validation, selection or submission.",
     )

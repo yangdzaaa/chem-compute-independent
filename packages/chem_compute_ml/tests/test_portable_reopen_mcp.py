@@ -24,7 +24,7 @@ Reopened = tuple[Path, Invoke, JsonDict]
 
 
 @contextmanager
-def _server(project: Path) -> Iterator[Invoke]:
+def _server(project: Path, *, queries: tuple[str, ...] = ()) -> Iterator[Invoke]:
     process = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(project / "evidence"),
     })
@@ -49,6 +49,11 @@ def _server(project: Path) -> Iterator[Invoke]:
             "server": "ml-train", "tool": name, "detail": "full",
         }, next(seq))["tools"][0]["inputSchema"]
         assert "receipt_path" in str(schema) and "expected_file_sha256" in str(schema)
+        for query in queries:
+            rows = call_mcp_tool(process, "chem_compute_list_tools", {
+                "server": "ml-train", "query": query, "detail": "index",
+            }, next(seq))["tools"]
+            assert name in [r["name"] for r in rows]
         yield invoke
     finally:
         process.terminate()
@@ -452,3 +457,46 @@ def test_review_candidate_sources_and_training_neighbors_only(tmp_path: Path) ->
         write()
         paths[1].write_text(paths[2].read_text())
         assert "poscar_digest_mismatch" in ml(query)["message"]
+
+
+def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Path) -> None:
+    import csv
+    import io
+
+    queries = ("已保存模型 候选预测", "分组留出 最差样本", "候选 结构 复核")
+    with _server(tmp_path, queries=queries) as ml:
+        fit = ml(_training())["receipt"]
+        path = tmp_path / "forest.json"
+        path.write_text(json.dumps(fit))
+        table = tmp_path / "candidates.csv"
+        table.write_text(
+            "sample_id,index,index_unit,constant,constant_unit,odd,odd_unit,parent_id,material_id,rotation_group\n"
+            + "".join(f"{i:04d},{i*.03},1,1,1,{i%2},1,p{i},m{i},r{i}\n" for i in range(500))
+        )
+        query = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions",
+            case="review-saved-candidates", reference="workflows.md",
+        )["request"]
+        query.update(
+            expected_sha256=fit["artifact_sha256"],
+            artifact=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+        )
+        pool = query["candidates"]
+        pool.update(csv_path=str(table), expected_file_sha256=hashlib.sha256(table.read_bytes()).hexdigest())
+        default = dict(query, candidates=dict(pool, review_only=False))
+        full = ml(default)["receipt"]
+        first = ml(dict(default, page_size=2))["receipt"]
+        query["expected_pool_sha256"] = first["page"]["pool_sha256"]
+        reviewed = ml(query)
+        assert reviewed["prediction_executed"] and not reviewed["training_executed"]
+        short = reviewed["receipt"]
+        assert short["cache_status"] == "hit"
+        assert len(json.dumps(short)) * 20 < len(json.dumps(full))
+        assert [r["sample_id"] for r in short["candidate_table"]["records"]] == ["0499", "0003"]
+        for field in ("predictions", "domain"):
+            assert short[field] == [full[field][499], full[field][3]]
+        assert short["candidate_table"]["review"] == full["candidate_table"]["review"]
+        assert short["candidate_table"]["records_sha256"] == full["candidate_table"]["records_sha256"]
+        table_data = ml(dict(query, candidates=dict(pool, export_format="csv")))["receipt"]["candidate_table"]
+        records = list(csv.DictReader(io.StringIO(table_data["export"]["content"])))
+        assert [(r["sample_id"], r["csv_record_number"]) for r in records] == [("id:0499", "501"), ("id:0003", "5")]

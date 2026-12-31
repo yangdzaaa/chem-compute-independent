@@ -29,7 +29,7 @@ from chem_compute_ml.grouped_csv import (
     CandidateCsv,
     CsvReference,
     GroupedCsv,
-    candidate_export,
+    candidate_view,
     expand_csv,
 )
 from chem_compute_ml.grouped_regression import (
@@ -279,6 +279,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
+                "已保存模型的候选预测与结构复核用 predict_grouped_v1; 分组留出、最差样本与误差复核用 grouped_parity_v1。"
                 "Recompute explicit holdout MAE/RMSE from transferred predictions and frozen CSV. "
                 "Verify opaque model bytes and declared provenance without loading a model or "
                 "training/inference. CSV source_path values must be absolute project paths; "
@@ -363,6 +364,8 @@ def tools() -> list[ToolSpec]:
                 " records, target units and descriptor support under candidate_table.export. "
                 "Independent candidate CSVs may pair poscar_path with poscar_sha256 and reference with settings_hash. "
                 "candidates.review_sample_ids returns project-only lookup and training neighbors; never exports local paths. "
+                "Set candidates.review_only=true instead of paging for those IDs only; cache_policy=use "
+                "can reuse the same full pool in one running process. "
                 "Report parent and training/holdout links separately from domain; predictions only."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
                 " For exported grouped random forests, predict_grouped_v1 local_sample_ids returns"
@@ -899,11 +902,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         receipt = dict(receipt, reopened_electronic=electronic)
                     if restored is not None:
                         if table_audit := restored.pop("candidate_table", None):
-                            start = raw.get("page_offset", 0)
-                            table_audit["records"] = table_audit["records"][start:start + len(receipt["predictions"])]
-                            if table_audit.get("export_format"):
-                                table_audit["export"] = candidate_export(receipt, table_audit, start)
-                            receipt = dict(receipt, candidate_table=table_audit)
+                            receipt = candidate_view(receipt, table_audit, raw.get("page_offset", 0))
                         receipt = dict(receipt, reopened_training=restored)
                     if "selection_structures" in arguments:
                         plan = receipt.get("acquisition" if grouped else "plan")
