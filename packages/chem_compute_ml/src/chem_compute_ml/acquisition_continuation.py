@@ -63,6 +63,7 @@ def _history(
 
     selected: set[str] = set()
     protected: set[str] = set()
+    settled: dict[tuple[str, str], str] = {}
     history = []
     item: AcquisitionFeedback | MultiobjectiveFeedback | None = feedback
     while item is not None:
@@ -81,8 +82,18 @@ def _history(
         statuses = {}
         for name, outcomes in targets.items():
             statuses[name] = {row.sample_id: row.status for row in outcomes}
-            # Missing outcomes may also mean a label was appended directly.
-            protected.update(keys - {row.sample_id for row in outcomes if row.status == "failed"})
+            # Walking backwards, consume a late result at the nearest earlier
+            # attempt on this target, never at another retry or target.
+            for key, state in statuses[name].items():
+                if key not in keys:
+                    settled[name, key] = state
+            for key in keys:
+                status: str | None = statuses[name].get(key)
+                if status in ("running", "pending"):
+                    status = settled.pop((name, key), status)
+                # Missing reports can also indicate a directly appended label.
+                if status != "failed":
+                    protected.add(key)
         history.append([item.expected_plan_sha256, item.new_batches, statuses])
         item = item.previous
     return digest(history), selected, selected - protected

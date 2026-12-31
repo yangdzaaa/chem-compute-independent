@@ -301,7 +301,8 @@ def tools() -> list[ToolSpec]:
                 " Use selection.front_mode=summary for a front count and digest with per-candidate membership on detail pages. "
                 " For a late result on a continued pool, keep feedback.previous unchanged and append the"
                 " label with a completed outcome for its earlier running or pending sample and target."
-                " Verify late_from_plan against the original plan; no second selection cost is added."
+                " Report late failed/disputed outcomes without labels. Verify late_from_plan against"
+                " the original plan; no second selection cost is added until a retry is selected."
                 " Feedback can retain disputed outcomes without admitting their labels. "
                 " compact=true omits individual predictions in screening and acquisition summaries."
             ),

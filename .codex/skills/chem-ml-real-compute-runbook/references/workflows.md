@@ -76,6 +76,8 @@
 
 核对 `receipt.matrix.feedback.late_from_plan["6"]` 是第一轮计划摘要。多目标按目标填写 `outcomes` 和 `new_batches`，核对 `receipt.targets.<目标名>.feedback.late_from_plan`。只有原本明确 `running` 或 `pending` 的目标才可晚交；另一目标的状态独立。早先的费用不因回填再次计入计划。每轮须由上轮的 `next_round.parameters` 续选、保留完整记录且沿用同一计价池。未报告、失败、争议、已经回填或中途换过池的结果不能走此路径，须先核对原始作业。
 
+若早先在途的 6 最后没有成功，在本轮对应目标下把 6 标为 `failed` 或 `disputed`，不附数值。只更新状态时单目标设 `new_batches=0`，多目标不为该目标计新增批次。争议继续保留。全部目标的各次尝试均已明确失败时，才能在核实原因、余额后用 `next_round.retry_failed` 单独释放 6。旧的失败记录不能解除新尝试的在途状态。
+
 ### 多次回填同一个描述符池
 
 首次加入某池的标签时，完整保留该 `additional_batches` 项中的 `feature_matrix` 和可选 `dataset`。开启上面的 `feedback.next_round` 后，从 `receipt.matrix.feedback.descriptor_inputs` 按原 `additional_batches` 的零基下标（如 `"0"`）取对象；多目标从 `receipt.targets.<目标名>.feedback.descriptor_inputs` 取。在同一目标的后续批次复用这份矩阵时，将**该对象和新标签**合成一条追加项：

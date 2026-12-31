@@ -305,6 +305,30 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
     late["feedback"]["outcomes"]["energy"].append(report)
     assert "multiobjective_invalid_target_feedback:energy" in rpc(late)["message"]
 
+    # If the late charge calculation failed instead, both targets are now
+    # terminal failures. A fresh retry is still opt-in and incurs a new cost.
+    attempt = running["sample_id"]
+    settled = deepcopy(feedback)
+    settled["outcomes"]["charge_transfer"].append(dict(sample_id=attempt, status="disputed"))
+    settled["next_round"] = dict(retry_failed=[attempt], budget=dict(
+        total=13, spent=8, reserved=0, cost_unit=plan["cost_unit"],
+    ))
+    assert rpc(dict(fit, feedback=settled))["receipt"]["next_round"]["reason"] == "retry_requires_all_failed"
+    settled["outcomes"]["charge_transfer"][-1]["status"] = "failed"
+    recovery = rpc(dict(fit, feedback=settled))["receipt"]["next_round"]
+    assert recovery["released"] == [attempt] and recovery["remaining_budget"] == 5
+    resubmit = dict(retry, selection=dict(recovery["parameters"], rows=query["selection"]["rows"]))
+    third = rpc(resubmit)["receipt"]["plan"]
+    assert attempt in [r["sample_id"] for r in third["selected"]]
+    in_flight = dict(
+        previous=settled, plan=third, expected_plan_sha256=third["plan_sha256"],
+        outcomes={key: [dict(sample_id=attempt, status="running")] for key in third["targets"]},
+        next_round=dict(retry_failed=[attempt]),
+    )
+    protected = rpc(dict(fit, feedback=in_flight))["receipt"]["next_round"]
+    assert protected["remaining_budget"] == 5 - third["cost"]
+    assert protected["reason"] == "retry_requires_all_failed"
+
     row = second["selected"][0]
     label = dict(charge["labels"][0], **{k: row[k] for k in identity})
     rest = deepcopy(fit)

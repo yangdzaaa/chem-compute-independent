@@ -767,7 +767,7 @@ class AcquisitionFeedback(_Record):
 def feedback_choices(
     feedback: AcquisitionFeedback | MultiobjectiveFeedback, target: str | None = None,
 ) -> tuple[JsonDict, dict[str, str]]:
-    """Match explicit late completions only through the intact continuation chain."""
+    """Match late terminal outcomes only through the intact continuation chain."""
     def outcomes(item: AcquisitionFeedback | MultiobjectiveFeedback) -> list[FeedbackOutcome]:
         rows = item.outcomes
         if isinstance(rows, dict):
@@ -780,7 +780,9 @@ def feedback_choices(
     if len(selected) != len(feedback.plan["selected"]):
         raise ValueError("acquisition_feedback_duplicate_selection")
     late: dict[str, str] = {}
-    missing = {r.sample_id for r in outcomes(feedback) if r.status == "completed"} - selected.keys()
+    missing = {
+        r.sample_id for r in outcomes(feedback) if r.status in ("completed", "failed", "disputed")
+    } - selected.keys()
     current = feedback
     while missing and current.previous:
         params = current.plan.get("parameters")
@@ -797,7 +799,7 @@ def feedback_choices(
                 late[key] = current.expected_plan_sha256
             # Never skip a newer attempt to match an older one.
             missing.remove(key)
-        # A completion imported in an intervening round is terminal as well.
+        # Never reopen an attempt resolved in an intervening round.
         missing.difference_update(reports)
     return selected, late
 
