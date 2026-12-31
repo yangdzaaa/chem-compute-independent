@@ -166,7 +166,48 @@ def _scope(event: JsonDict) -> str:
     return f"{event['event_type']}|{source}|{marker}"
 
 
-def apply_notification_policy(state: JsonDict, candidates: list[JsonDict], *, now: float) -> None:
+def _recovery_sources(snapshot: JsonDict) -> dict[str, list[str]]:
+    """Bind newly observed output to a single running allocation, not just a directory."""
+    from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
+
+    jobs = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}
+    owners: dict[str, list[str]] = {}
+    for job, row in jobs.items():
+        path = (row or {}).get("WorkDir")
+        if not path:
+            continue
+        if path in owners or confirmed_slurm_state(row) != "RUNNING":
+            owners[path] = []
+        else:
+            owners[path] = [job, row.get("allocation_epoch") or row.get("StartTime") or ""]
+    observed = {}
+    for item in snapshot.get("progress") or []:
+        path = item.get("workdir")
+        if (not owners.get(path) or item.get("path_status") != "observed"
+                or (item.get("resolved_workdir") or path) != path):
+            continue
+        for field, filename in (("outcar_tail", "OUTCAR"), ("oszicar_tail", "OSZICAR"), ("vasp_err_tail", "vasp.err")):
+            if item.get(field):
+                observed[f"progress:{path}:{field}"] = owners[path]
+                observed[f"progress:{path}:{filename}"] = owners[path]
+                observed[path] = owners[path]
+    for log in snapshot.get("logs") or []:
+        path = (log.get("path_observation") or {}).get("requested_path") or ""
+        parent = path.rpartition("/")[0]
+        if log.get("tail") and log.get("source_ref") and owners.get(parent):
+            observed[log["source_ref"]] = owners[parent]
+    if len(jobs) == 1 and len(owners) == 1:
+        # Legacy single-job alerts can omit the source. A clean sample must
+        # still include new output; the scheduler state alone is insufficient.
+        owner = next(iter(owners.values()))
+        if owner and (observed or snapshot.get("fatal_markers")):
+            observed["monitor"] = owner
+    return observed
+
+
+def apply_notification_policy(
+    state: JsonDict, candidates: list[JsonDict], *, now: float, snapshot: JsonDict | None = None,
+) -> None:
     """Classify this sample; delivery receipts, rather than selection, consume notifications."""
     settings = state["settings"]
     if not settings.get("notification_policy_version"):
@@ -179,12 +220,31 @@ def apply_notification_policy(state: JsonDict, candidates: list[JsonDict], *, no
     profile = settings["effective_notification_profile"]
     terminal_jobs = {str((e.get("details") or {}).get("job_id")) for e in candidates if e["event_type"] == "terminal"}
     active_scopes = {_scope(event) for event in candidates}
-    if settings["recovery_notifications"] and state.get("last_snapshot_status") == "completed":
+    recovery = settings["recovery_notifications"] and snapshot is not None
+    observed = _recovery_sources(snapshot) if snapshot and recovery else {}
+    if (recovery and snapshot and state.get("last_snapshot_status") == "completed"
+            and (snapshot.get("transport_receipt") or {}).get("status") == "completed"):
         for scope, condition in list(conditions.items()):
-            if scope in active_scopes or condition.get("sample") != sample - 1 or not delivered.get(scope):
+            if (scope in active_scopes or condition.get("resolved") or not delivered.get(scope)
+                    or (delivered[scope].get("episode") != condition["episode"]
+                        and not condition.get("pending_recovery"))):
                 continue
-            if scope.split("|", 1)[0] not in {"abnormal", "stalled", "remote_unreachable", "monitor_observation_failed"}:
+            kind = scope.partition("|")[0]
+            if kind in {"abnormal", "stalled"}:
+                owner = condition.get("owner")
+                if not owner or observed.get(condition["source"]) != owner:
+                    continue
+                if not owner[1] and condition.get("sample") != sample - 1:
+                    continue
+                if kind == "stalled":
+                    history = (state.get("trend_history") or {}).get(condition["source"])
+                    if (not history or history[-1].get("observation_sha256") != state["last_snapshot_sha256"]
+                            or history[-1].get("progress_marker") == condition.get("progress_marker")):
+                        continue
+            elif (kind not in {"remote_unreachable", "monitor_observation_failed"}
+                  or condition.get("sample") != sample - 1):
                 continue
+            condition["resolved"] = True
             key = hashlib.sha256(f"{state['monitor_id']}|recovered|{scope}|{condition['episode']}".encode()).hexdigest()
             candidates.append({
                 "event_id": key[:32], "monitor_id": state["monitor_id"], "event_type": "recovered",
@@ -203,6 +263,19 @@ def apply_notification_policy(state: JsonDict, candidates: list[JsonDict], *, no
         conditions[scope] = {"sample": sample, "count": count, "episode": episode}
         seen.add(scope)
         details = event.get("details") or {}
+        if recovery and event_type in {"abnormal", "stalled"}:
+            source = details.get("workdir") or details.get("source_ref") or "monitor"
+            owner = observed.get(source)
+            if owner:
+                conditions[scope].update(owner=owner, source=source)
+                # A gap breaks consecutive-sample counting, not an unresolved
+                # alert for this allocation. Preserve the normal cooldown.
+                if (owner[1] and previous.get("owner") == owner and not previous.get("resolved")
+                        and (previous.get("pending_recovery")
+                             or (delivered.get(scope) or {}).get("episode") == previous["episode"])):
+                    conditions[scope]["pending_recovery"] = True
+                if event_type == "stalled" and (history := (state.get("trend_history") or {}).get(source)):
+                    conditions[scope]["progress_marker"] = history[-1]["progress_marker"]
         # Existing trend/identity classifiers already count their evidence. Do not debounce twice.
         if event_type == "stalled":
             count = max(count, int(details.get("unchanged_progress_count") or 0))
@@ -342,6 +415,12 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
                 reason = str(details.get("job_id") or "作业") + "：分配节点前已取消"
             elif details.get("scientific_converged") is not True:
                 reason += "，科学收敛尚未确认，需检查输出"
+        elif kind == "recovered":
+            alert = str(details.get("source_ref")).partition("|")[0]
+            reason = {
+                "abnormal": "本次输出未再检出此前的错误标记，请核对完整日志",
+                "stalled": "同一作业的输出已再次更新",
+            }.get(alert, "监控数据读取已恢复，不代表计算已成功")
         elif kind == "monitor_observation_failed" and details.get("source_failures") and all(
             str(item.get("source_id") or "").startswith("convergence:")
             for item in details["source_failures"]

@@ -179,7 +179,7 @@ def monitor_tick(
     else:
         state["consecutive_observation_failures"] = 0
     candidates = _candidate_events(state, snapshot, snapshot_sha256)
-    apply_notification_policy(state, candidates, now=now)
+    apply_notification_policy(state, candidates, now=now, snapshot=snapshot)
     state["last_summary"] = summary
     terminal_jobs = state.setdefault("terminal_jobs", {})
     lookup = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}

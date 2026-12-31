@@ -1065,3 +1065,62 @@ def test_nullable_and_nested_scientific_profile_refs_resolve():
     }
     Draft202012Validator(schema).validate({"monitor_options": {"scientific_profile": profile}})
 
+
+
+@pytest.mark.parametrize("ending", ["FAILED", "CANCELLED", "requeued", "advancing"])
+def test_recovery_requires_observed_output_in_same_running_allocation(tmp_path, queue_calls, ending):
+    state = quiet_state(abnormal_min_consecutive=1, recovery_notifications=True)
+    path = "/calc/sample"
+    state["settings"]["workdirs"] = [path]
+
+    def poll(label):
+        terminal = label in {"FAILED", "CANCELLED"}
+        value = snapshot(job_state=label if terminal else "RUNNING")
+        value["jobs"]["lookup_by_job"]["41544"].update(
+            WorkDir=path, allocation_epoch="next" if label == "requeued" else "first",
+        )
+        value["progress"][0].update(workdir=path, outcar_tail="DAV: 5")
+        if label == "bad" or terminal:
+            value["fatal_markers"] = [{"marker": "BRMIX", "source_refs": [f"progress:{path}:outcar_tail"]}]
+            value["progress"][0]["outcar_tail"] = "BRMIX"
+        if label == "offline":
+            value.update(status="failed", transport_receipt={"status": "failed"}, progress=[])
+            value["jobs"]["lookup_by_job"]["41544"] = None
+        if label == "missing_tail":
+            value["progress"][0].pop("outcar_tail")
+        background.monitor_tick(tmp_path, state, lambda _: value)
+
+    def recoveries():
+        return [e for e in background._load_events(tmp_path) if e["event_type"] == "recovered"]
+
+    poll("bad")
+    assert len(queue_calls) == 1
+    if ending not in {"FAILED", "CANCELLED"}:
+        poll("offline")
+        poll("missing_tail")
+        assert not recoveries() and not state.get("terminal_jobs")
+        background._atomic_json(tmp_path / "state.json", state)
+        state = background._read_state(tmp_path)
+    poll(ending)
+    if ending == "advancing":
+        poll(ending)
+        assert len(recoveries()) == 1 and len(queue_calls) == 2
+    else:
+        assert not recoveries()
+        if ending != "requeued":
+            assert state["terminal_jobs"] == {"41544": ending}
+
+
+def test_stall_recovery_waits_for_actual_progress(tmp_path, queue_calls):
+    state = quiet_state(stalled_min_consecutive=3, recovery_notifications=True)
+    for label in ("steady", "steady", "steady", "unavailable", "steady", "advanced"):
+        sample = snapshot()
+        sample["jobs"]["lookup_by_job"]["41544"]["allocation_epoch"] = "same"
+        if label == "unavailable":
+            sample["progress"] = []
+        if label == "advanced":
+            sample["progress"][0]["oszicar_tail"] = "2 F= -10.1"
+        background.monitor_tick(tmp_path, state, lambda _, sample=sample: sample)
+        events = [e for e in background._load_events(tmp_path) if e["event_type"] == "recovered"]
+        assert len(events) == int(label == "advanced")
+    assert len(queue_calls) == 2
