@@ -40,6 +40,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "other_cohort_msd_nm2",
             "mobile_selection",
             "mobile_atom_count",
+            "mobile_molecule_count",
         ]
     )
     for i, condition in enumerate(conditions):
@@ -86,6 +87,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         other[k] if other else None,
                         curve.get("mobile_selection"),
                         len(curve.get("mobile_atom_indices") or []) or None,
+                        len(curve.get("molecules") or []) or None,
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.
@@ -149,6 +151,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         title = f"{motion['basis']} {motion['component']} MSD"
         if motion.get("mobile_selection") == "explicit":
             title += f" ({len(motion['mobile_atom_indices'])} tracer atoms)"
+        if motion.get("molecules"):
+            title += f" ({len(motion['molecules'])} molecular COMs)"
         if "marker" in motion:
             lo, hi = motion["layer_nm"]
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"

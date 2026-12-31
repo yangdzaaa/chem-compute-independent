@@ -852,7 +852,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
 
 
 def density(
-    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None, msd_only=False
+    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None, msd_only=False, centers=None
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -910,6 +910,7 @@ def density(
         "residence_events",
         "msd_block_max_lag_frames",
         "msd_directional",
+        *({"molecules"} if centers is not None else set()),
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -1064,6 +1065,8 @@ def density(
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
     tracers = (direction or {}).get("mobile_atoms", [] if msd_only else c + n)
+    if centers is not None:
+        tracers = centers.indices
     drift = direction.get("drift_atoms", []) if direction is not None else []
     if direction is not None:
         if lag is None or set(direction) - {"mobile_atoms", "drift_atoms", "fit_ps"}:
@@ -1101,7 +1104,7 @@ def density(
     if elapsed_rdf:
         chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     strided_msd = lag is not None and stride > 1
-    if strided_msd:
+    if strided_msd or centers is not None:
         chunk = min(chunk, max(1, 100_000 // len(msd_ids)))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
@@ -1464,8 +1467,12 @@ def density(
         if strided_msd and skip < len(t):
             from chem_compute_md.msd_images import sample_path
 
+            path_coords = xyz[skip:, msd_ids].astype(float)
+            path_cell = box[skip:].astype(float)
+            if centers is not None:
+                path_coords = centers.sample(path_coords, path_cell, vectors)
             path_coords = sample_path(
-                msd_state, xyz[skip:, msd_ids].astype(float), box[skip:].astype(float),
+                msd_state, path_coords, path_cell,
                 raw, stride, vectors,
             )
         raw += len(t) - skip
@@ -1481,6 +1488,8 @@ def density(
 
             if not strided_msd:
                 path_coords = xyz[take][:, msd_ids].astype(float)
+                if centers is not None:
+                    path_coords = centers.sample(path_coords, cell, vectors)
                 if not np.isfinite(path_coords).all():
                     raise ValueError("invalid MSD tracer or reference coordinates")
             observe_msd(
@@ -1682,7 +1691,8 @@ def density(
         ),
         scientific_qualification_passed=False,
         limitations=(
-            "Atom self MSD, not molecular center-of-mass diffusion. Complete blocks only; SEM assumes independent blocks. Verify saved-frame crossings and the diffusive regime."
+            "Complete blocks only; SEM assumes independent blocks. Verify tracer identity, "
+            "saved-frame crossings and the diffusive regime."
             if msd_only else "Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks."
         ),
     )
@@ -1827,6 +1837,14 @@ def density(
         result["block_msd"]["mobile_selection"] = (
             "explicit" if "mobile_atoms" in (direction or {}) else "carbon_and_nitrogen"
         )
+        if centers is not None:
+            result["block_msd"].update(
+                observable="molecular_com_self_msd",
+                mobile_selection="molecule_centers",
+                molecules=options["molecules"],
+            )
+            component = result["block_msd"]["directional"]
+            component["origin_molecule_pairs_per_block"] = component.pop("origin_atom_pairs_per_block")
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

@@ -263,7 +263,9 @@ def compare_profiles(
     if motion_only:
         summary.update(
             detail="msd",
-            interpretation="Atom self MSD, not molecular COM. Hydrogen sites include rotation and vibration. Check topology identity, sampling, drift, and replica independence.",
+            interpretation="Check the observable per condition. Molecular COM uses supplied "
+            "graphs and masses; atomic hydrogen tracers include rotation and vibration. "
+            "Check topology identity, sampling, drift, and replica independence.",
         )
     if destination is not None:
         if msd_comparison:

@@ -1,6 +1,7 @@
 """Bulk oxygen tracers, periodic rotation, chunk replay and no artificial interface."""
 
 import asyncio
+import csv
 import json
 from itertools import product
 
@@ -11,9 +12,10 @@ from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_md.tests.test_aimd_mcp import _router
 
 TOOL = "md_analysis_interface"
+WATER = dict(bonds=[[0, 1], [0, 2]], masses_da=[16, 1, 1])
 
 
-def _water(tmp_path, step, segments):
+def _water(tmp_path, step, segments, *, center=False):
     md = pytest.importorskip("mdtraj")
     top = tmp_path / "water.gro"
     if not top.exists():
@@ -30,6 +32,12 @@ def _water(tmp_path, step, segments):
     xyz[:, 1, 0] += 0.09375 * signs
     xyz[:, 2, 0] -= 0.0234375 * signs
     xyz[:, 2, 1] += 0.09375 * signs
+    if center:
+        # Translate and rotate about the *mass* center. This puts a bonded
+        # hydrogen across the boundary; a wrapped-coordinate mean is wrong.
+        xyz[:, 2, 1] += (0.10546875 - 0.09375) * signs
+        xyz[:, :, 0] += 0.125 - signs[:, None] / 256
+        xyz[:, :, 1] -= 3 * signs[:, None] / 512
     parts = [ids[:61], ids[60:]] if len(segments) == 2 else [ids]
     for name, part in zip(segments, parts, strict=True):
         with md.open(str(tmp_path / name), "w") as writer:
@@ -75,6 +83,66 @@ def test_bulk_water_restarts_and_rotation(tmp_path):
         analyze_segments(
             **args, seed=11, replicas=[dict(seed=19, paths=[str(tmp_path / "copy.trr")])]
         )
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_molecular_centers_across_boundary(tmp_path, stride):
+    from chem_compute_md.msd_comparison import compare_msd
+
+    files = ["a-1.trr", "a-2.trr"]
+    _water(tmp_path, 0, files, center=True)
+    args = dict(
+        paths=[str(tmp_path / name) for name in files],
+        topology=str(tmp_path / "water.gro"),
+        detail="msd",
+        discard_ps=0,
+        stride=stride,
+        block_frames=5,
+        msd_block_max_lag_frames=3,
+        chunk_frames=11,
+    )
+    first = analyze_segments(**(args | dict(paths=args["paths"][:1])), molecules=[WATER])
+    run = analyze_segments(**args, molecules=[WATER], resume_state=first["resume_state"])
+    block = run["block_msd"]
+    assert block == analyze_segments(**args, molecules=[WATER])["block_msd"]
+    assert block["mobile_atom_indices"] == [0, 1, 2]
+    assert block["lab_msd_nm2"] == pytest.approx([0, 0, 0], abs=1e-20)
+    assert block["directional"]["origin_molecule_pairs_per_block"] == [4, 3, 2]
+    assert "origin_atom_pairs_per_block" not in block["directional"]
+    atomic = dict(msd_directional=dict(mobile_atoms=[0, 1, 2]))
+    sites = analyze_segments(**args, **atomic)
+    assert sites["block_msd"]["lab_msd_nm2"][0] > 0.001
+    heavier = [WATER | dict(masses_da=[16, 2, 2])]
+    with pytest.raises(ValueError, match="does not match"):
+        analyze_segments(**args, molecules=heavier, resume_state=first["resume_state"])
+    for other in [sites, analyze_segments(**args, molecules=heavier)]:
+        comparison = compare_msd([run, other], basis="lab", component="total")
+        assert comparison["status"] == "different_molecular_selection"
+        assert "sem_nm2" not in comparison
+    with pytest.raises(ValueError, match="not both"):
+        analyze_segments(**args, **atomic, molecules=[WATER])
+    with pytest.raises(ValueError, match="disjoint"):
+        analyze_segments(**args, molecules=[WATER], msd_directional=dict(drift_atoms=[2]))
+
+
+def test_batched_molecular_centers():
+    from chem_compute_md.interface import _molecule_graphs, _vectors
+    from chem_compute_md.msd_sites import MolecularCenters
+
+    graph = dict(bonds=[[5, 3], [1, 3]], masses_da=[1, 2, 1])
+    groups = [graph, dict(atom_index=2, masses_da=[6])]
+    centers = MolecularCenters(_molecule_graphs(groups, 6))
+    cell = np.array([[[2.0, 0.0, 0.0], [0.5, 2.0, 0.0], [0.0, 0.0, 2.0]]])
+    # Columns are packed as atoms 1,3,5,2; atom 4 is a drift reference.
+    sites = np.array(
+        [[[0.0, 1.9, 0.0], [-0.5, 0.0, 0.0], [-0.5, 0.2, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0]]]
+    )
+    expected = [[[0.0, 2.025, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0]]]
+    np.testing.assert_allclose(centers.sample(sites, cell, _vectors), expected, atol=1e-12)
+    ring = [dict(bonds=[[0, 1], [1, 2], [2, 0]], masses_da=[1] * 3)]
+    sites[0, :3] = [[0.0, 0.0, 0.0], [0.7, 0.0, 0.0], [1.4, 0.0, 0.0]]
+    with pytest.raises(ValueError, match="periodic bond cycle"):
+        MolecularCenters(_molecule_graphs(ring, 3)).sample(sites[:, :3], cell, _vectors)
 
 
 def test_bulk_tracer_stdio(tmp_path):
@@ -153,8 +221,43 @@ def test_bulk_tracer_stdio(tmp_path):
                     )
                 ],
             )
+            _water(tmp_path, 0.125, args["paths"], center=True)
+            _water(tmp_path, 0.25, args["replicas"][0]["paths"], center=True)
+            molecular = args | dict(
+                molecules=[WATER],
+                msd_directional=dict(fit_ps=[0.25, 0.75]),
+                profile_report=dict(label="Water mass centers", destination="molecular"),
+            )
+            review = await call(molecular)
+            molecular_row = review["profile_report"]["conditions"][0]
+            com = molecular_row["msd_comparison"]
+            assert com["observable"] == "molecular_com_self_msd" and com["molecules"] == [WATER]
+            assert com["msd_nm2"] == pytest.approx(expected)
+            com_fit = await call(com["fit_handoff"]["arguments"], handoff["tool"])
+            assert com_fit["msd_fit_diagnostics"]["candidate_diffusion_cm2_s"] == pytest.approx(
+                candidate
+            )
+            with (tmp_path / "molecular/msd.csv").open() as f:
+                table = list(csv.DictReader(f))
+            assert len(table) == 9
+            assert {r["mobile_molecule_count"] for r in table} == {"1"}
+            assert "molecular COMs" in (tmp_path / "molecular/msd-0.plot.json").read_text()
+            await call(molecular | dict(msd_directional=args["msd_directional"]), error=True)
             for f in [*tmp_path.glob("*.trr"), tmp_path / "water.gro"]:
                 f.unlink()
+            replay = await call(
+                frozen
+                | dict(
+                    saved_profiles=[
+                        dict(
+                            label="Water COM",
+                            path="molecular/profile-0.json",
+                            sha256=molecular_row["profile_sha256"],
+                        )
+                    ]
+                )
+            )
+            assert replay["profile_report"]["conditions"][0]["msd_comparison"] == com
             saved = await call(frozen)
             assert saved["profile_report"]["conditions"][0]["msd_comparison"] == motion
             normal = await call(frozen | dict(msd_comparison=dict(basis="lab", component="normal")))

@@ -1,10 +1,13 @@
 """Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 
 
 def _mic(d, box):
@@ -127,10 +130,12 @@ def _profile(z, edges, area, block, times=None, elapsed_times=None, *, counts):
     )
 
 
-def _molecule_graphs(specs, atoms):
+def _molecule_graphs(
+    specs: list[JsonDict], atoms: int
+) -> Iterator[tuple[list[int], NDArray[np.float64], Any]]:
     import networkx as nx
 
-    used = set()
+    used: set[int] = set()
     for spec in specs:
         graph = nx.Graph()
         if ("atom_index" in spec) == ("bonds" in spec):
@@ -718,6 +723,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "rebuild_changed",
             "msd_block_max_lag_frames",
             "msd_directional",
+            "molecules",
             "block_frames",
             "extract",
             "isolate_failures",
@@ -730,11 +736,15 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             raise ValueError(
                 f"msd detail does not use density or full options: {sorted(extra_options)}"
             )
+        direction = options.setdefault("msd_directional", {})
         if (
-            not options.get("msd_directional", {}).get("mobile_atoms")
+            ("mobile_atoms" in direction) == ("molecules" in options)
+            or not (direction.get("mobile_atoms") or options.get("molecules"))
             or "msd_block_max_lag_frames" not in options
         ):
-            raise ValueError("msd detail requires mobile_atoms and msd_block_max_lag_frames")
+            raise ValueError(
+                "msd detail requires mobile_atoms or molecules, not both, and msd_block_max_lag_frames"
+            )
     if "native" in options and "aimd" in options:
         raise ValueError("choose either native or aimd trajectory input")
     if ("native" in options or "aimd" in options) and (
@@ -1199,10 +1209,15 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             ]
         from chem_compute_md.trajectory_stream import density
 
+        centers = None
+        if msd_only and "molecules" in options:
+            from chem_compute_md.msd_sites import MolecularCenters
+
+            centers = MolecularCenters(_molecule_graphs(options["molecules"], top.n_atoms))
         result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection,
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
-            msd_only=msd_only,
+            msd_only=msd_only, centers=centers,
         )
         if msd_only:
             from collections import Counter
@@ -1219,6 +1234,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 for (residue, name, element), count in sites.items()
             ]
             block["interpretation"] = (
+                "Equal weight per molecular center of mass. Bonds use nearest images at "
+                "each saved frame before sampling. Verify whole molecules and their masses."
+                if centers is not None else
                 "Equally weighted atomic sites, not molecular centers of mass. "
                 "Hydrogen displacements include molecular rotation and internal vibrations. "
                 "Check topology names, drift and diffusion regime before interpretation."

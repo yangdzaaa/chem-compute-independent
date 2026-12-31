@@ -242,6 +242,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+要计算分子自扩散，删掉上例的 `mobile_atoms`，改在顶层传 `"molecules":[{"bonds":[[0,1],[0,2]],"masses_da":[16,1,1]}]`，另选新输出目录。示例采用合成质量；实际按拓扑中每个目标分子列出完整连通键图、按升序原子索引填写真实质量（Da），不能共享原子。每个保存帧先沿键按最短镜像重构完整分子，再求质量加权质心、跟踪跨胞路径，最后等权平均各分子的平方位移。此方法假定各键与相邻帧质心移动都可按最短镜像确定，无法恢复漏存的绕盒次数。检查 `observable="molecular_com_self_msd"` 和 `origin_molecule_pairs_per_block`，分子-时间原点对数不是独立样本数。
+
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
 
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。

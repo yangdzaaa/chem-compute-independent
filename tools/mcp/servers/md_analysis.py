@@ -292,7 +292,7 @@ def tools() -> list[ToolSpec]:
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Retain signed slopes rather than pooling positive candidates alone. Uses saved frames before stride."},
-                    "detail":{"type":"string","enum":["full","density","msd"],"description":"For XTC/TRR bulk atom self MSD use msd with msd_directional.mobile_atoms; omit surface, carbon, nitrogen and edges. No molecular COM inference. Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
+                    "detail":{"type":"string","enum":["full","density","msd"],"description":"For XTC/TRR bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
@@ -441,8 +441,12 @@ def tools() -> list[ToolSpec]:
                 },
             ) | {"anyOf": [
                 {"required": ["saved_profiles", "project_root"]},
-                {"required":["detail","paths","topology","discard_ps","stride","block_frames","msd_block_max_lag_frames","msd_directional"],
-                 "properties":{"detail":{"const":"msd"},"msd_directional":{"required":["mobile_atoms"]}}},
+                {"required":["detail","paths","topology","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
+                 "properties":{"detail":{"const":"msd"}},
+                 "oneOf":[
+                     {"required":["molecules"],"properties":{"molecules":{"minItems":1}}},
+                     {"required":["msd_directional"],"properties":{"msd_directional":{"required":["mobile_atoms"]}}},
+                 ]},
                 {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"],
                  "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
             ]},
