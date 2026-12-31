@@ -394,3 +394,98 @@ def test_short_review_locates_earlier_failure_atom_and_missing_poscar(tmp_path):
     out.write_text(text + text)
     restarted = call(request)["step_review"]
     assert restarted["frames"][0]["force_table_line"] == failed["force_table_line"] + len(text.splitlines())
+
+
+def test_step_review_binds_force_peak_to_reordered_shared_element(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from packages.chem_compute_core.tests._mcp_router_helpers import (
+        load_chem_mcp_server,
+        load_mcp_module,
+    )
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+
+    def call(tool, **arguments):
+        response = load_chem_mcp_server().chem_compute_call_tool({
+            "server": tool.split("_")[0], "tool": tool, "arguments": arguments, "execution_mode": "assist",
+        })
+        assert response["call_status"] == "ok", response.get("error")
+        return response["result"]
+
+    slab = project / "POSCAR.slab"
+    slab.write_text(
+        "O-containing support\n1\n12 0 0\n0 12 0\n2 0 24\nO Cu\n1 2\n"
+        "Selective dynamics\nCartesian\n3 3 4 T F F\n6 3 4 T T T\n2 2 2 F F F\n"
+    )
+    oh = project / "OH.xyz"
+    oh.write_text("2\nOH\nO 0 0 0\nH 0 0 1\n")
+    built = call(
+        "structure_build_adsorption_sites", slab_path=str(slab), adsorbate_path=str(oh),
+        output_dir=str(project / "poses"), height=1.8,
+        placement=dict(
+            site_indices=[0], molecule_index=0, molecule_axis=[0, 0, 1], direction="surface_normal",
+        ),
+    )
+    manifest = Path(built["manifest_path"])
+    candidate = built["candidates"][0]
+    assert candidate["adsorbate_indices"] == [1, 4]
+    content = Path(candidate["path"]).read_bytes()
+    (project / "POSCAR").write_bytes(content)
+    parsed = load_mcp_module("servers.structure_poscar")._parse_poscar_bytes(content)
+    (project / "INCAR").write_text("IBRION=2\nNSW=5\nEDIFFG=-0.01\nNELM=2\n")
+    text = "vasp.6.4\nNELM = 2\nIBRION = 2\nNSW = 5\nEDIFFG = -0.01\n"
+    text += "".join(f" VRHFIN ={symbol}:\n" for symbol in parsed["symbols"])
+    text += " ions per type = " + " ".join(map(str, parsed["counts"])) + "\n NIONS = 5\n"
+    text += "direct lattice vectors reciprocal lattice vectors\n12 0 0\n0 12 0\n2 0 24\n"
+    text += " position of ions in fractional coordinates (direct lattice)\n"
+    text += "".join(" ".join(map(str, row)) + "\n" for row in parsed["fractional"])
+    for step in (1, 2):
+        text += f" Iteration {step}( 1)\n Iteration {step}( 2)\n aborting loop because EDIFF is reached\n"
+        text += " POSITION TOTAL-FORCE\n ---\n"
+        for i, (x, y, z) in enumerate(parsed["cartesian"]):
+            shift = 0.3 if step == 2 and i == 4 else 0
+            # Row 1 is x-only, row 4 is frozen. Row 2 is the adsorbed O.
+            force = [2, .4, .2, 9, .1][i]
+            text += f" {x} {y} {z+shift} 0 0 {force}\n"
+        text += " ---\n free energy TOTEN = -3 eV\n"
+    out = project / "OUTCAR"
+    out.write_text(text)
+    name = "vasp_recovery_advice"
+    for query in ("结构优化 卡住", "弛豫 电子步", "NELM 活动力", "OSZICAR OUTCAR CONTCAR"):
+        catalog = load_chem_mcp_server().chem_compute_list_tools(
+            {"server": "vasp", "query": query, "detail": "index"}
+        )
+        assert name in {tool["name"] for tool in catalog["tools"]}
+    args = skill_example("chem-vasp-real-compute-runbook", name, case="relax_selected_step")["arguments"]
+    args["workdir"] = str(project)
+    assert project / args["candidate_manifest_path"] == manifest
+    report = call(name, **args)
+    review = report["step_review"]
+    [selected] = review["frames"]
+    assert selected["max_force_atom_1based"] == 4
+    assert selected["active_max_force_atom_1based"] == 2
+    assert selected["max_displacement_atom_1based"] == 5
+    mapping = review["atom_mapping"]
+    assert mapping["status"] == "initial_rows_matched", mapping
+    assert mapping["atom_identity_map_sha256"] == candidate["atom_identity_map_sha256"]
+    atoms = {item["poscar_row_1based"]: item for item in mapping["atoms"]}
+    assert atoms[2]["role"] == "adsorbate" and atoms[2]["source_atom_1based"] == 1
+    assert atoms[4]["role"] == "substrate" and atoms[4]["source_atom_1based"] == 3
+    assert atoms[5]["element"] == "H" and atoms[5]["source_atom_1based"] == 2
+    damaged = json.loads(manifest.read_text())
+    damaged["candidates"][0]["atom_identity_map"][1]["source_atom_index"] = 99
+    manifest.write_text(json.dumps(damaged))
+    unbound = call("vasp_recovery_advice", **args)
+    assert unbound["trajectory_advice"] == report["trajectory_advice"]
+    assert unbound["step_review"]["atom_mapping"]["candidate_mapping"] == "unverified"
+    assert all("source_atom_1based" not in row for row in unbound["step_review"]["atom_mapping"]["atoms"])
+    # The same species and atom count do not establish the same starting geometry.
+    prefix, marker, rest = text.partition("position of ions in fractional coordinates (direct lattice)\n")
+    out.write_text(prefix + marker + "0.9 0.2 0.3\n" + rest.split("\n", 1)[1])
+    mismatch = call("vasp_recovery_advice", **args)["step_review"]["atom_mapping"]
+    assert "atoms" not in mismatch and mismatch["reason"] == "outcar_poscar_initial_geometry_mismatch"

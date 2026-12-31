@@ -251,6 +251,7 @@ class IonicHealth:
         self.last_converged_geometry = None
         self.capture_geometry = options.get("capture_restart_frame") is True
         self.capture_reference = options.get("include_force_reference") is True
+        self.capture_identity = options.get("_locate_force_frames") is True
         self.elements = []
         self.counts = []
         self.force_headers = 0
@@ -295,7 +296,7 @@ class IonicHealth:
         header = self.header_settings
         if not self.frames and ("INCAR:" in line or header.in_echo):
             header.consume(line or "\n")  # A blank line ends the echoed INCAR.
-        if self.capture_reference and not self.last_step:
+        if (self.capture_reference or self.capture_identity) and not self.last_step:
             if "VRHFIN" in line and (symbol := re.search(r"VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
                 self.elements.append(symbol[1])
             if "ions per type" in line:

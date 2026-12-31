@@ -1970,7 +1970,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recovery_advice",
-            description="Review restart artifacts, force windows and declared contacts. "
+            description="检查结构优化是否卡住: 从 OSZICAR、OUTCAR、CONTCAR 查看弛豫电子步触顶、最大活动力、位移和原子映射。"
+            "Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
@@ -1979,6 +1980,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 "workdir": {"type": "string"},
                 "bonds": trajectory_bonds_schema(),
                 "compact": {"type": "boolean"},
+                "candidate_manifest_path": {
+                    "type": "string", "minLength": 1,
+                    "description": "Optional native adsorption manifest for mapping verified force rows back "
+                                   "to original slab and adsorbate atoms. Relative to workdir.",
+                },
                 "ionic_iterations": {
                     "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": True,
                     "items": {"type": "integer", "minimum": 1},
@@ -2002,6 +2008,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 Path(str(arguments["workdir"])).resolve(),
                 compact=arguments.get("compact", False),
                 ionic_iterations=arguments.get("ionic_iterations"),
+                candidate_manifest_path=arguments.get("candidate_manifest_path"),
                 include_static_recommendation=arguments.get("include_static_recommendation", False),
                 step_forecast=arguments.get("step_forecast"),
                 bonds=arguments.get("bonds"),

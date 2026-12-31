@@ -460,11 +460,16 @@ def outcar_collector(
     tail = ""
     temperatures = 0
     forces = ForceMetrics(capture_final_step=capture_relaxation_step)
+    mask_digest = None
     try:
         if structure.is_file() and project_lattice_forces:
-            forces = ForceMetrics.from_poscar(
-                structure.read_text(encoding="utf-8"), capture_final_step=capture_relaxation_step
-            )
+            if (health_options or {}).get("_locate_force_frames"):
+                data = structure.read_bytes()
+                mask_digest = hashlib.sha256(data).hexdigest()
+                structure_text = data.decode("utf-8")
+            else:
+                structure_text = structure.read_text(encoding="utf-8")
+            forces = ForceMetrics.from_poscar(structure_text, capture_final_step=capture_relaxation_step)
             if forces.lattice is not None and (
                 require_observed_lattice if require_observed_lattice is not None else _requires_frame_cell(structure)
             ):
@@ -642,6 +647,11 @@ def outcar_collector(
         summary.update(forces.result())
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
+            if health.capture_identity and relaxation is not None:
+                summary["_force_binding"] = {
+                    "poscar_sha256": mask_digest, "elements": health.elements, "counts": health.counts,
+                    "cell_ang": relaxation.input_cell, "positions_direct": relaxation.input_positions,
+                }
         if relaxation is not None and capture_relaxation_step:
             summary["force_history_scope"] = "last_complete_block"
             summary["final_ionic_step"] = relaxation.result(forces)

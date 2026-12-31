@@ -898,7 +898,7 @@ def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
     step_forecast: JsonDict | None = None, compact: bool = False, include_static_recommendation: bool = False,
-    ionic_iterations: list[int] | None = None,
+    ionic_iterations: list[int] | None = None, candidate_manifest_path: str | None = None,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -907,9 +907,10 @@ def vasp_recovery_advice(
 
     from servers.vasp_convergence import vasp_diagnose_convergence
 
+    locate = compact or bool(ionic_iterations) or bool(candidate_manifest_path)
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
-        "_locate_force_frames": compact or bool(ionic_iterations),
+        "_locate_force_frames": locate,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
     if step_forecast is None:
@@ -1080,6 +1081,17 @@ def vasp_recovery_advice(
                 "structure_path": "CONTCAR", "expected_structure_sha256": frame["contcar_sha256"],
             },
         }
+    projection = _compact_diagnosis(diagnosis) if compact else diagnosis
+    if locate:
+        from servers.vasp_force_identity import map_review_atoms
+
+        review = _step_review(diagnosis, ionic_iterations, workdir)
+        brief = projection if compact else _compact_diagnosis(diagnosis)
+        recent = brief["trajectory_health"]["recent_force_frames"]
+        review["atom_mapping"] = map_review_atoms(
+            workdir, diagnosis.get("outcar_summary") or {}, review["frames"] + recent,
+            candidate_manifest_path,
+        )
     return {
         "status": "ok",
         "workdir": str(workdir),
@@ -1093,9 +1105,8 @@ def vasp_recovery_advice(
         "missing_restart_artifacts": missing_restart_artifacts,
         "recommendations": recommendations
         or ["inspect OUTCAR/OSZICAR/vasp.err manually; no specific recovery rule matched"],
-        "diagnosis": _compact_diagnosis(diagnosis) if compact else diagnosis,
-        **({"step_review": _step_review(diagnosis, ionic_iterations, workdir)}
-           if compact or ionic_iterations else {}),
+        "diagnosis": projection,
+        **({"step_review": review} if locate else {}),
         **({"static_recommendation": static} if include_static_recommendation else {}),
     }
 
