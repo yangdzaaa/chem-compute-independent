@@ -96,7 +96,7 @@ def record_context(record, job, engine):
             for key in ("failure_class", "reason", "phase", "source_ref", "status", "signal_counts",
                         "signal_context", "first_observed_signal", "signal_count_unit", "signal_scan_complete",
                         "signal_rank_conflict", "signal_multiple_launches", "possible_mpi_cleanup", "scheduler_exit_code",
-                        "signal_mtime_ns", "signal_workdir_sha256")
+                        "signal_mtime_ns", "signal_workdir_sha256", "main_loop_observed")
             if key in diagnosis
         }
         if node := (diagnosis.get("signal_context") or diagnosis.get("startup") or {}).get("node"):

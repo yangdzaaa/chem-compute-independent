@@ -1883,9 +1883,9 @@ def _current_failure(row, issue):
     if (row.get("engine", "vasp") != "vasp" or row.get("identity", "matched") != "matched"
             or row.get("status", "failed") != "failed" or row.get("terminal_unconfirmed")
             or row.get("scheduler_terminal_confirmed") is False or row.get("binding_change") not in (None, "added")
-            or issue.get("signal_scan_complete") is not True or issue.get("signal_rank_conflict")
+            or type(issue.get("signal_scan_complete")) is not bool or issue.get("signal_rank_conflict")
             or issue.get("signal_multiple_launches")
-            or issue.get("phase") not in ("startup", "electronic", "ionic")):
+            or issue.get("phase") not in ("startup", "electronic", "ionic", "unknown")):
         return False
     counts = issue.get("signal_counts")
     first = issue.get("first_observed_signal")
@@ -1914,6 +1914,7 @@ def _current_failure(row, issue):
 def _repeated_signals(rows, default_target=None, *, page=None):
     """Compare symptoms across distinct allocations, never infer a common cause."""
     groups = {}
+    mixed = {}
     seen = {}
     conflicts = set()
     for row in rows:
@@ -1929,10 +1930,14 @@ def _repeated_signals(rows, default_target=None, *, page=None):
             conflicts.add(identity)
             continue
         version = context.get("vasp_version")
-        key = (issue["failure_class"], issue["phase"], issue["first_observed_signal"], version)
+        first, phase = issue["first_observed_signal"], issue["phase"]
+        complete = issue["signal_scan_complete"]
+        key = (issue["failure_class"], phase, first, version)
         node = row.get("node") or (row.get("resources") or {}).get("node_list") or issue.get("node")
         item = dict(target=target, job_id=job, node=node if isinstance(node, str) else None,
                     signal_counts=issue["signal_counts"], signal_count_unit=issue.get("signal_count_unit"),
+                    phase=phase, first_observed_signal=first, signal_scan_complete=complete,
+                    main_loop_observed=issue.get("main_loop_observed"),
                     scheduler_exit_code=issue.get("scheduler_exit_code"), context=context)
         binding = (key, item, row.get("workdir"), row.get("allocation_epoch"), row.get("allocation_submit_time"))
         if identity in seen:
@@ -1940,7 +1945,20 @@ def _repeated_signals(rows, default_target=None, *, page=None):
                 conflicts.add(identity)
             continue
         seen[identity] = binding
-        groups.setdefault(key, {})[identity] = item
+        if complete and phase != "unknown":
+            groups.setdefault(key, {})[identity] = item
+        # Rank order in a launcher report is not a chronology. A clipped log
+        # may still establish coexistence, never a common phase or first cause.
+        if (key[0] == "vasp_segmentation_fault" and first in (9, 11)
+                and {"9", "11"} <= issue["signal_counts"].keys()
+                and (complete or item["signal_count_unit"] == "ranks")):
+            mixed[identity] = item
+
+    mixed_keys = {seen[identity][0] for identity in mixed if identity not in conflicts}
+    if len(mixed_keys) > 1 or any(
+        not item["signal_scan_complete"] or item["phase"] == "unknown" for item in mixed.values()
+    ):
+        groups[("vasp_segmentation_fault", None, None, None)] = mixed
 
     visible = None if page is None else {
         (row.get("site") or row.get("target") or default_target, str(row["job_id"])) for row in page
@@ -1964,14 +1982,22 @@ def _repeated_signals(rows, default_target=None, *, page=None):
             unknown.append("node")
         if len(nodes) > 1:
             different.append("node")
+        for field in ("first_observed_signal", "phase", "signal_scan_complete"):
+            observed = {j[field] for j in jobs}
+            if "unknown" in observed:
+                unknown.append(field)
+            if len(observed - {"unknown"}) > 1:
+                different.append(field)
         # Aggregate over the entire cohort. Bound detailed launch context to the
         # requested page so a large failure burst cannot swamp every receipt.
-        shown = jobs if visible is None else [j for j in jobs if (j["target"], j["job_id"]) in visible]
+        shown = [dict(j) for j in jobs if visible is None or (j["target"], j["job_id"]) in visible]
         inputs = Counter(j["context"].get("input_sha256") for j in jobs)
         for j in shown:
             digest = j["context"].get("input_sha256")
             j["matching_input_fingerprint_jobs"] = inputs[digest] if digest else None
         repeated.append(dict(failure_class=code, phase=phase, first_observed_signal=first,
+                             comparison_scope="same_phase_and_first_signal" if first else "coobserved_sigsegv_sigkill",
+                             incomplete_scan_count=sum(not j["signal_scan_complete"] for j in jobs),
                              vasp_version=version, jobs=shown, job_count=len(jobs),
                              jobs_not_shown=len(jobs) - len(shown), cross_node=len(nodes) > 1,
                              different_fields=different, unknown_fields=unknown,

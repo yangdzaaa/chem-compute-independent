@@ -193,7 +193,8 @@ def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[s
                 output["failure_class"] = "vasp_segmentation_fault"
             if value.get("phase") in ("startup", "electronic", "ionic", "unknown"):
                 output["phase"] = value["phase"]
-            for key in ("signal_scan_complete", "possible_mpi_cleanup", "signal_rank_conflict", "signal_multiple_launches"):
+            for key in ("signal_scan_complete", "possible_mpi_cleanup", "signal_rank_conflict",
+                        "signal_multiple_launches", "main_loop_observed"):
                 if type(value.get(key)) is bool:
                     output[key] = value[key]
             if value.get("signal_count_unit") in ("records", "mixed", "ranks"):

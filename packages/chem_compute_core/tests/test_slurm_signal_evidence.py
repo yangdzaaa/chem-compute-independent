@@ -271,5 +271,54 @@ def test_failure_comparison_through_stdio(tmp_path):
         spec.write_text(json.dumps(payload))
         fresh = call_mcp_tool(process, tool, args, 3)
         assert {j["job_id"] for j in fresh["repeated_signals"][0]["jobs"]} == {"1", "3"}
+        (tmp_path / "slurm-3.out").write_text(
+            "entering main loop\nrank 0 KILLED BY SIGNAL: 9\nrank 1 KILLED BY SIGNAL: 11\n"
+        )
+        raw = diagnose(tmp_path, "3", transport_path="/calc/3", target="offline-fixture")
+        records[2]["last_observation"]["failure_diagnosis"] = safe_failure_diagnosis(raw, job_ids=["3"])
+        spec.write_text(json.dumps(payload))
+        compare = call_mcp_tool(process, tool, args, 4)
+        across, = compare["repeated_signals"]
+        assert across["comparison_scope"] == "coobserved_sigsegv_sigkill"
+        assert sorted(j["first_observed_signal"] for j in across["jobs"]) == [9, 11]
+        assert {"phase", "vasp_version"} <= set(across["unknown_fields"])
     finally:
         process.communicate(timeout=10)
+
+
+def test_mixed_signals_compare_fragments_without_upgrading_a_strict_group(tmp_path):
+    from chem_compute_ops.workbench_result_notes import safe_failure_diagnosis
+
+    records = load_mcp_module("project_status_overview_records")
+    overview = load_mcp_module("project_status_overview")
+    rows = []
+    for job, prefix, signals in (
+        ("1", "vasp.6.3\nDAV: 2", [11, 9, 9]),
+        ("2", "vasp.6.3\nDAV: 1", [11, 11, 9]),
+        ("3", "entering main loop", [9, 11]),
+        ("4", "vasp.6.4\nentering main loop", [9, 11, 9]),
+        ("5", "vasp.6.3\nDAV: 1", [9, 9]),
+    ):
+        text = prefix + "\n" + "".join(
+            f"rank {rank} KILLED BY SIGNAL: {signal}\n" for rank, signal in enumerate(signals)
+        )
+        if job == "3":
+            text += "rank 2 KILLED BY SIGNAL: 1"
+        (tmp_path / f"slurm-{job}.out").write_text(text)
+        saved = safe_failure_diagnosis(diagnose(tmp_path, job), job_ids=[job])
+        record = dict(last_observation=dict(job_ids=[job], failure_diagnosis=saved))
+        rows.append(dict(job_id=job, status="failed", recorded_evidence=records.record_context(record, job, "vasp")))
+    strict, comparison = overview._repeated_signals(rows)
+    assert strict["comparison_scope"] == "same_phase_and_first_signal"
+    assert [j["job_id"] for j in strict["jobs"]] == ["1", "2"]
+    assert comparison["comparison_scope"] == "coobserved_sigsegv_sigkill"
+    assert {j["job_id"] for j in comparison["jobs"]} == {"1", "2", "3", "4"}
+    assert comparison["first_observed_signal"] is None and comparison["phase"] is None
+    assert {"phase", "vasp_version"} <= set(comparison["unknown_fields"])
+    assert {"first_observed_signal", "vasp_version"} <= set(comparison["different_fields"])
+    assert comparison["incomplete_scan_count"] == 1 and not comparison["root_cause_confirmed"]
+    fragments, = overview._repeated_signals(rows[2:])
+    assert fragments["job_count"] == 2 and fragments["comparison_scope"] == "coobserved_sigsegv_sigkill"
+    assert all(j["phase"] == "unknown" and j["main_loop_observed"] for j in fragments["jobs"])
+    assert not fragments["jobs"][0]["signal_scan_complete"]
+    assert all(j["first_observed_signal"] == 9 for j in fragments["jobs"])

@@ -115,6 +115,7 @@ def _rank_signals(stream, size):
     records, counts, ranks = {}, {}, {}
     phase = first_phase = first = pending = None
     anonymous = conflict = restarted = False
+    main_loop = False
     end = min(size, 64 * 1024 * 1024)
     complete = size == end
     continuation = False
@@ -137,6 +138,8 @@ def _rank_signals(stream, size):
             phase = "ionic"
         elif stripped.rstrip().lower() == b"entering main loop":
             phase = None
+            if first is None:
+                main_loop = True
         elif stripped.startswith((b"CHEM_START", b"vasp.")) and startup.match(line):
             if first is not None or phase in ("electronic", "ionic"):
                 restarted = True
@@ -172,7 +175,7 @@ def _rank_signals(stream, size):
             ranks[rank] = number
         counts[key] = counts.get(key, 0) + 1
     return dict(records=records, counts=counts, first=first, phase=first_phase or "unknown",
-                complete=complete, conflict=conflict, restarted=restarted,
+                complete=complete, conflict=conflict, restarted=restarted, main_loop=main_loop,
                 unit="mixed" if anonymous and ranks else "records" if anonymous else "ranks")
 
 
@@ -244,6 +247,7 @@ def _signal_evidence(row, workdir, run):
                 and summary.get("records") == scan["counts"] and set(counts) == set(scan["counts"]))
     return dict(signal_counts=counts, first_observed_signal=first,
                 phase="unknown" if summary.get("restarted") else summary["phase"],
+                main_loop_observed=summary.get("main_loop") is True,
                 signal_scan_complete=complete, signal_count_unit=summary["unit"],
                 signal_multiple_launches=summary.get("restarted") is True,
                 signal_rank_conflict=summary.get("conflict") is True)
