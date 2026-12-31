@@ -117,6 +117,7 @@ def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
             "--examples", "xvg_series", "--skill", "chem-md-real-compute-runbook", "--limit", "1"
         )
         assert raw["server"] is None and raw["path"].endswith("references/workflows.md")
+        assert guide("--examples", "均方位移扩散", "--limit", "1") == [raw]
         example = guide("--example", raw["id"])
         query = example["next_call"]
         listing = call_mcp_tool(process, query["tool"], query["arguments"], 10)

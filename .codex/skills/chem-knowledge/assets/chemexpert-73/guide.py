@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import runpy
 import sys
 import unicodedata
 from pathlib import Path
@@ -32,10 +33,26 @@ def terms(query):
     return result
 
 
-def ranked(cards, query, skill="", task=""):
+def example_aliases(query):
+    """Reuse only the shipped vocabulary, never a library database or a guessed translation."""
+    vocabulary = ROOT / "integration/offline/library_store.py"
+    if not re.search(r"[\u3400-\u9fff]", query) or not vocabulary.is_file():
+        return {}
+    names = runpy.run_path(str(vocabulary))["ALIASES"]
+    hits = [term for term in names if term in query]
+    return {term: norm(names[term]) for term in hits
+            if not any(term != other and term in other for other in hits)}
+
+
+def ranked(cards, query, skill="", task="", *, examples=False):
     words = terms(query)
     if query and not words:
         return []
+    aliases = example_aliases(query) if examples else {}
+    if query.strip() in aliases:
+        # A known concept alone ("反应级数") is not a search for every
+        # generic bigram ("反应") in the catalog.
+        words = {query.strip(): 4}
     matches = []
     for code, card in cards.items():
         if (skill and card["skill"] != skill) or (task and task not in card.get("tasks", [])):
@@ -43,6 +60,14 @@ def ranked(cards, query, skill="", task=""):
         heading = norm(" ".join([code, card["title"], card["keywords"], card["field"]]))
         text = norm(card["text"])
         score = 0
+        if aliases:
+            # Keep parameter names intact for literal searches. Only alias
+            # matching treats separators inside tool/field identifiers as spaces.
+            label = re.sub(r"[_-]", " ", heading)
+            body = re.sub(r"[_-]", " ", text)
+            for phrase in set(aliases.values()):
+                pattern = r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])"
+                score += 10 if re.search(pattern, label) else 2 * int(bool(re.search(pattern, body)))
         if (
             query
             and ":" in query
@@ -361,7 +386,7 @@ def navigate(args, parser):
     target = args.example if examples else (args.read or "").upper()
     if target and target not in cards:
         parser.error("Unknown skill section: " + target)
-    keys = [target] if target else ranked(cards, " ".join(args.query), args.skill)
+    keys = [target] if target else ranked(cards, " ".join(args.query), args.skill, examples=examples)
     missing = not (ROOT / "evidence.json").is_file()
     note = "Skill 导航，非原始证据。" + (" 缺少本机资料 evidence.json。" if missing else "")
     items = []

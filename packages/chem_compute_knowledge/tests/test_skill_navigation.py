@@ -103,3 +103,19 @@ def test_reference_and_unnamed_examples_remain_distinct(guides):
     items = call("--examples", "synthetic_local")
     assert len(items) == len({row["id"] for row in items}) == 3
     assert {call("--example", row["id"])["template"]["value"] for row in items} == {1, 2, 3}
+
+
+def test_bundled_aliases_match_identifiers_only_in_example_search(guides):
+    root, call = guides
+    # Minimal installations without the optional reader still support literal lookups.
+    assert call("--examples", "虚频") == []
+    relative = Path(ASSETS) / "integration/offline/library_store.py"
+    (root / relative.parent).mkdir(parents=True)
+    shutil.copyfile(SKILLS / relative, root / relative)
+    hit, = call("--examples", "虚频", "--limit", "1", nested=True)
+    example = call("--example", hit["id"])
+    assert "imaginary" in json.dumps(example["template"]) or "imaginary" in hit["id"]
+    assert hit["source"] == "skill_example" and "非原始证据" in hit["notice"]
+    assert call("--examples", "反应级数") == []
+    assert call("--examples", "塔菲尔") == []
+    assert not (root / ASSETS / "integration/library.sqlite3").exists()
