@@ -1,6 +1,7 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { download } from "./structure-visuals";
+import { comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -51,6 +52,7 @@ function matchesCollection(task: Task, group: string): boolean {
   if (!group) return true;
   if (group === "中断与恢复") return !!interruption(task);
   const state = collectionLabel(task);
+  if (group === "已回收有分析值") return state === "已回收" && hasAnalysisValues(task);
   return state === group || (group === "待回收" && state === "待补齐");
 }
 
@@ -79,6 +81,7 @@ export class TasksPane {
   private readonly compareTable = document.createElement("div");
   private readonly count = document.createElement("span");
   private page = 0;
+  private readonly compared = new Map<string, string>();
   private playback?: { key: string; view: HTMLDetailsElement };
   private selectionRevision = 0;
   private listConfirmed = false;
@@ -116,14 +119,15 @@ export class TasksPane {
     this.filter.type = "search";
     this.filter.placeholder = "任务、作业号、标签或异常";
     this.filter.setAttribute("aria-label", "筛选任务");
-    this.filter.oninput = () => { this.page = 0; this.render(); };
+    this.filter.oninput = () => { this.compared.clear(); this.page = 0; this.render(); };
     this.count.setAttribute("aria-live", "polite");
     toolbar.append(refresh, this.filter, this.count);
-    for (const group of ["待回收", "已回收", "中断与恢复"]) {
+    for (const group of ["待回收", "已回收", "已回收有分析值", "中断与恢复"]) {
       const button = document.createElement("button");
       button.onclick = () => {
         this.collection = this.collection === group ? "" : group;
-        if (this.collection === "中断与恢复") this.comparison.open = true;
+        this.compared.clear();
+        if (this.collection === "中断与恢复" || this.collection === "已回收有分析值") this.comparison.open = true;
         this.page = 0;
         if (this.selectedId && !this.filtered().some(t => this.id(t) === this.selectedId)) {
           this.selectedId = null; this.selectResult(null);
@@ -131,7 +135,7 @@ export class TasksPane {
         this.render();
       };
       button.className = "wb-collection-filter";
-      button.title = group === "中断与恢复" ? "按已有记录核对中断原因、下一轮及恢复条件；不查询队列、不提交。" : group === "待回收" ? "包括需补齐的结果。选择一项后点击回收。再次点击取消筛选。" : "查看已回收的产物。再次点击取消筛选。";
+      button.title = group === "已回收有分析值" ? "筛选与当前回收记录绑定的分析数值，跨页勾选导出。改变筛选会清空选择。" : group === "中断与恢复" ? "按已有记录核对中断原因、下一轮及恢复条件；不查询队列、不提交。" : group === "待回收" ? "包括需补齐的结果。选择一项后点击回收。再次点击取消筛选。" : "查看已回收的产物。再次点击取消筛选。";
       this.collectionFilters.set(group, button);
       toolbar.append(button);
     }
@@ -196,6 +200,7 @@ export class TasksPane {
   async selectTask(id: string): Promise<void> {
     const revision = ++this.selectionRevision;
     this.collection = "";
+    this.compared.clear();
     this.filter.value = "";
     this.page = 0;
     await this.refresh();
@@ -353,6 +358,43 @@ export class TasksPane {
     return "可核对恢复来源 · " + (collectionLabel(task) || "先检查输入和产物");
   }
 
+  private comparisonKey(task: Task): string {
+    return JSON.stringify([this.api.project.id, this.runKey(task), task.analysis_id, task.output_identity, task.review, task.endpoint_review]);
+  }
+
+  private comparisonTools(rows: Task[]): () => void {
+    const bar = document.createElement("div"); bar.className = "wb-toolbar";
+    const save = document.createElement("button"), clear = document.createElement("button");
+    const ready = () => this.listConfirmed && !this.closed && this.api.project?.id && this.api.project.availability !== "unavailable";
+    const selection = (items: Task[]) => this.compared.size ? items.filter(t => this.compared.has(this.id(t)) && this.compared.get(this.id(t)) === this.comparisonKey(t)) : [];
+    const reset = () => {
+      this.compared.clear();
+      this.notify("分析记录或项目状态已变化，请重新勾选。", true);
+    };
+    if (this.compared.size && (!ready() || selection(rows).length !== this.compared.size)) reset();
+    clear.textContent = "清空选择";
+    const update = () => {
+      save.textContent = "导出所选 CSV（" + this.compared.size + "）";
+      save.disabled = !ready() || !this.compared.size;
+      clear.disabled = !this.compared.size;
+    };
+    update();
+    clear.onclick = () => { this.compared.clear(); this.renderComparison(this.filtered()); };
+    save.onclick = () => {
+      if (!this.compared.size || this.collection !== "已回收有分析值") return;
+      if (this.loading) { this.notify("请等待任务刷新完成后再导出。", true); return; }
+      const chosen = selection(this.filtered());
+      if (!ready() || chosen.length !== this.compared.size) {
+        reset(); this.renderComparison(this.filtered()); return;
+      }
+      const csv = comparisonCsv(this.api.project.id, chosen);
+      download(new Blob([csv], {type: "text/csv;charset=utf-8"}), "recorded-analysis.csv");
+    };
+    bar.append(save, clear);
+    this.compareTable.append(bar);
+    return update;
+  }
+
   private renderComparison(rows: Task[]): void {
     this.compareTable.replaceChildren();
     if (!this.comparison.open) return;
@@ -363,6 +405,8 @@ export class TasksPane {
     const header = table.createTHead().insertRow();
     const page = rows.slice(this.page * pageSize, (this.page + 1) * pageSize);
     const recovery = this.collection === "中断与恢复";
+    const exporting = this.collection === "已回收有分析值";
+    const update = exporting ? this.comparisonTools(rows) : undefined;
     const children = new Map<string, string[]>();
     if (recovery) {
       for (const row of this.tasks) {
@@ -386,7 +430,22 @@ export class TasksPane {
       const row = body.insertRow(), button = document.createElement("button");
       button.textContent = this.id(t);
       button.onclick = () => { this.comparison.open = false; this.choose(t); };
-      row.insertCell().append(button);
+      const cell = row.insertCell();
+      if (update) {
+        const box = document.createElement("input");
+        box.type = "checkbox"; box.setAttribute("aria-label", "选择分析 " + this.id(t));
+        box.disabled = !this.listConfirmed || !this.api.project?.id || this.api.project.availability === "unavailable";
+        if (!box.disabled) {
+          const key = this.comparisonKey(t);
+          box.checked = this.compared.get(this.id(t)) === key;
+          box.onchange = () => {
+            if (box.checked) this.compared.set(this.id(t), key); else this.compared.delete(this.id(t));
+            update();
+          };
+        }
+        cell.append(box);
+      }
+      cell.append(button);
       if (recovery) {
         const key = JSON.stringify([taskEngine(t), this.id(t), t.calculation_id]);
         for (const value of [taskEngine(t) || "—", taskStage(t), interruption(t), this.recoveryAdvice(t, children.get(key) || [])])
@@ -412,7 +471,7 @@ export class TasksPane {
         row.insertCell().textContent = value;
     }
     const note = document.createElement("p");
-    note.textContent = recovery ? "仅核对本项目记录。点击任务查看详情；未验证磁盘文件、查询队列、创建或提交任务。" : "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
+    note.textContent = exporting ? comparisonNotice + " 改变筛选会清空选择。" : recovery ? "仅核对本项目记录。点击任务查看详情；未验证磁盘文件、查询队列、创建或提交任务。" : "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
     this.compareTable.append(note);
     if (pages > 1) {
       const prev = document.createElement("button"), next = document.createElement("button"), page = document.createElement("span");
@@ -525,6 +584,7 @@ export class TasksPane {
     // just left the pending queue.
     const selected = this.tasks.find(t => this.id(t) === this.selectedId);
     if (selected && !matchesCollection(selected, this.collection)) this.collection = "";
+    if (this.collection !== "已回收有分析值") this.compared.clear();
     for (const [group, button] of this.collectionFilters) {
       button.textContent = group + " " + this.tasks.filter(t => matchesCollection(t, group)).length;
       button.setAttribute("aria-pressed", String(this.collection === group));

@@ -10,7 +10,7 @@ function compile(name, require_) {
   const source = fs.readFileSync(path.join(__dirname, `../src/${name}.ts`), "utf8");
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const exports = {};
-  vm.runInNewContext(js, { exports, require: require_, Intl, Date, TextEncoder, crypto: require("node:crypto").webcrypto, document: { createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element("text"),{textContent:text}) }, window: { addEventListener() {}, confirm: text => confirmAction(text) }, setTimeout, clearTimeout });
+  vm.runInNewContext(js, { exports, require: require_, Intl, Date, Blob, TextEncoder, crypto: require("node:crypto").webcrypto, document: { createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element("text"),{textContent:text}) }, window: { addEventListener() {}, confirm: text => confirmAction(text) }, setTimeout, clearTimeout });
   return exports;
 }
 
@@ -77,7 +77,9 @@ test("forces stay with their job, preserve measured zeros and label unresolved c
   assert.match(format({ ...task, scientific_progress: { ...row, force_mask_warning: "no_active_directions" } }), /无活动方向/);
 });
 let chooseInput = async () => ({ button: { accept: false } });
+const downloads = [];
 const { TasksPane } = compile("tasks-pane", name => {
+  if (name === "./structure-visuals") return {download: (blob, name) => downloads.push({blob, name})};
   if (name === "./task-presentation") return presentation;
   if (name === "./api") return { errorText: error => error.message || String(error) };
   if (name === "@jupyterlab/apputils") return { InputDialog: { getItem: options => chooseInput(options) } };
@@ -962,4 +964,67 @@ test("saved input preview neither renews a check nor hides configuration issues"
   assert.match(incomplete.text, /missing_resource/);
   assert.doesNotMatch(feedback({status:"prepared"}).text, /只读/);
   assert.doesNotMatch(feedback({status:"blocked"}).text, /检查完成/);
+});
+
+test("recorded analysis export is scoped to bound measurements across pages, not old parses or a new run", async () => {
+  const tasks = Array.from({length:51}, (_, i) => ({
+    task_id:"sample-"+i, engine:i ? "gaussian" : "orca", calculation_id:"calc-"+i, analysis_id:"parse-"+i,
+    output_identity:{"result.log":{sha256:"a".repeat(64), bytes:2}}, output_origin:"collected",
+    review:{analysis_id:"parse-"+i, observations:i ? {frequency_count:0,last_scf_energy_hartree:-51.123456789} :
+      {energy_hartree:-80,energy_scope:"QM",energy_label:' \t=1+2,"no"',atomcoords:["never copy"]},
+      findings:["parsed_only"]}
+  }));
+  const rows = [...tasks, ...[
+    {analysis_id:"older"}, {stale:true}, {submission_uncertain:true}, {pending_operations:{analyze:"working"}},
+    {incomplete_collection:["result.log"]}, {selected_artifacts:["result.log","missing.log"]},
+    {review:{...tasks[0].review,source_issue:"changed"}},
+    {review:{...tasks[0].review,observations:{active_max_force_ev_per_ang:10,max_force_ev_per_ang:-1}}},
+    {review:{...tasks[0].review, observations:{}}}
+  ].map((extra,i)=>({...tasks[0],task_id:"skip-"+i,...extra}))];
+  let reads=0;
+  const project={name:"sample",root:"/private/not-in-export",id:"project-a"};
+  const api={project,get:async()=>{reads++;return {tasks:rows}}};
+  const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.refresh();
+  const group=pane.collectionFilters.get("已回收有分析值");
+  assert.equal(group.textContent,"已回收有分析值 51");
+  group.onclick();
+  const find=text=>all(pane.compareTable).find(el=>el.tagName==="button"&&el.textContent===text);
+  const check=id=>{
+    const box=all(pane.compareTable).find(el=>el.attributes["aria-label"]==="选择分析 sample-"+id);
+    assert.ok(!box.disabled); box.checked=true; box.onchange();
+  };
+  assert.ok(find("导出所选 CSV（0）").disabled);
+  check(0); find("下一页").onclick();check(50);
+  find("导出所选 CSV（2）").onclick();
+  assert.equal(reads,1);
+  assert.equal(downloads.length,1);
+  const {blob,name}=downloads.pop();
+  assert.equal(name,"recorded-analysis.csv");
+  const csv=await blob.text();
+  assert.match(csv,/记录能量 \(Eh\).*末次 SCF \(Eh\).*全部最大力 \(eV\/Å\)/);
+  assert.match(csv,/project-a.*sample-0.*parse-0.*"' +=1\+2,""no""".*QM.*-80/);
+  assert.match(csv,/sample-50.*-51\.123456789.*频率数 0/);
+  assert.doesNotMatch(csv,/private|never copy|skip-|sample-1|undefined/);
+  assert.equal(csv.trim().split("\r\n").length,3);
+  find("清空选择").onclick();assert.ok(find("导出所选 CSV（0）").disabled);
+  check(50);
+  const old=find("导出所选 CSV（1）");
+  tasks[50].output_identity["result.log"].sha256="b".repeat(64);
+  old.onclick(); assert.equal(downloads.length,0);
+  check(50);
+  project.id="project-b"; await pane.refresh();
+  assert.ok(find("导出所选 CSV（0）").disabled);
+  check(50); pane.filter.oninput();
+  assert.ok(find("导出所选 CSV（0）").disabled);
+  check(0); tasks[0].analysis_id="new";await pane.refresh();
+  assert.ok(find("导出所选 CSV（0）").disabled);
+});
+
+test("comparison CSV neutralises untrusted text without escaping negative numeric measurements", () => {
+  for (const text of ["=1+1","\t-1", " +1","\n@name","\u200b＝5","＋2","－1","＠name"]) {
+    const csv=presentation.comparisonCsv("project",[{task_id:text,engine:"orca",review:{observations:{energy_ev:-1}}}]);
+    assert.ok(csv.startsWith("\ufeff"));
+    assert.match(csv.split("\r\n")[1],/^"project","'.*",-1,/);
+  }
 });

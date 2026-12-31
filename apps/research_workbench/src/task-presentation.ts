@@ -144,6 +144,55 @@ export function resultValues(obs: Record<string, any>): string {
   return parts.join(" · ");
 }
 
+// Use the same bound, compact observations as the comparison table. Keep
+// unlike energy definitions in separate columns and never fill gaps with zero.
+const comparisonFields: [string, string][] = [
+  ["能量 (eV)", "energy_ev"], ["记录能量 (Eh)", "energy_hartree"],
+  ["末次 SCF (Eh)", "last_scf_energy_hartree"], ["记录 G (Eh)", "sum_electronic_thermal_gibbs_hartree"],
+  ["温度 (K)", "temperature_kelvin"], ["压力 (atm)", "pressure_atm"],
+  ["频率数", "frequency_count"], ["虚频数", "imaginary_frequency_count"],
+  ["全部最大力 (eV/Å)", "max_force_ev_per_ang"], ["活动最大力 (eV/Å)", "active_max_force_ev_per_ang"],
+  ["完整帧", "complete_steps"], ["SCF 失败帧", "nonconverged_steps"], ["SCF 未确认帧", "unknown_scf_steps"],
+];
+
+function comparisonNumber(obs: Record<string, any>, name: string): number | undefined {
+  const value = obs[name];
+  if (name === "active_max_force_ev_per_ang") return activeReading(obs);
+  if (name === "max_force_ev_per_ang" && !magnitude(value)) return;
+  if (name === "imaginary_frequency_count" && obs.frequency_count === 0) return;
+  return Number.isFinite(value) ? value : undefined;
+}
+
+export function hasAnalysisValues(task: Record<string, any>): boolean {
+  const review = task.review;
+  if (!task.analysis_id || !task.calculation_id || task.analysis_id !== review?.analysis_id || !review.observations ||
+      review.source_issue || task.stale || task.submission_uncertain || task.pending_operations?.analyze ||
+      review.findings?.includes("no_bound_analysis")) return false;
+  return comparisonFields.some(([, key]) => comparisonNumber(review.observations, key) !== undefined);
+}
+
+function csvCell(value: unknown): string {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+  // CSV quoting alone does not prevent formulas in spreadsheet applications.
+  const safe = /^[\s\p{Cf}]*[=+@＝＋－＠-]/u.test(text) ? "'" + text : text;
+  return '"' + safe.replace(/"/g, '""') + '"';
+}
+
+export const comparisonNotice = "仅导出已记录的分析值，未重读文件。空白表示缺测或不适用。不同方法、约束、能量定义或热力学条件不能直接比较。";
+
+export function comparisonCsv(project: string, tasks: Record<string, any>[]): string {
+  const headers = ["项目 ID", "任务 ID", "引擎", "计算 ID", "分析 ID", "能量定义", "能量范围",
+    ...comparisonFields.map(([label]) => label), "记录摘要", "标签与复核项", "说明"];
+  const rows = tasks.map(task => {
+    const obs = task.review.observations;
+    return [project, task.task_id, taskEngine(task), task.calculation_id, task.analysis_id, obs.energy_label, obs.energy_scope,
+      ...comparisonFields.map(([, key]) => comparisonNumber(obs, key)), resultValues(obs),
+      [reviewNotes(task.review), formatEndpointReview(task, true)].filter(Boolean).join(" · "), comparisonNotice];
+  });
+  return "\ufeff" + [headers, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
 export function measurement(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? String(Number(value.toPrecision(6))) : "—";
 }
