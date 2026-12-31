@@ -5,6 +5,7 @@ import json
 import re
 import zlib
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from itertools import batched
 from pathlib import PurePosixPath
 from typing import Protocol
@@ -883,7 +884,63 @@ def _historical_report(spec):
     )
 
 
-def recoveries(rows):
+def parameter_intervention(row: Mapping[str, object]) -> dict[str, object] | None:
+    """Describe reported INCAR changes, never infer the effect of a repair."""
+    lineage = row.get("lineage")
+    if lineage is None:
+        if "incar_changes" not in row and "recovery_report" not in row:
+            return None
+        lineage = {}
+    if not isinstance(lineage, dict):
+        raise ValueError("recovery_lineage_mismatch")
+    reports: list[Mapping[str, object]] = []
+    for item in (row, lineage):
+        current = item.get("recovery_report")
+        if current is not None:
+            if not isinstance(current, dict) or (reports and not same_evidence_value(current, reports[0])):
+                raise ValueError("recovery_lineage_mismatch")
+            reports.append(current)
+    observations = [r["incar_changes"] for r in (row, *reports) if "incar_changes" in r]
+    if not observations:
+        return {"kind": "unresolved", "incar_changes": None} if reports else None
+    changes = observations[0]
+    if not isinstance(changes, dict) or any(
+        not same_evidence_value(changes, value) for value in observations[1:]
+    ):
+        raise ValueError("conflicting_incar_changes")
+    if any(
+        not isinstance(key, str) or not key.strip() or not isinstance(change, dict)
+        for key, change in changes.items()
+    ):
+        raise ValueError("invalid_incar_changes")
+    if not changes:
+        if not reports:
+            return None
+        report = reports[0]
+        parent, child = report.get("parent_sha256"), report.get("child_sha256")
+        before = parent.get("INCAR") if isinstance(parent, dict) else None
+        after = child.get("INCAR") if isinstance(child, dict) else None
+        if (
+            isinstance(before, str) and _SHA256.fullmatch(before) and before == after
+            and report.get("readback_verified") is True
+            and lineage.get("recovery_mode") == "final_geometry"
+        ):
+            return {"kind": "unchanged_incar", "incar_changes": {}}
+        kind = "unresolved"
+    elif len(changes) > 1:
+        kind = "multi_parameter_rescue"
+    else:
+        change = next(iter(changes.values()))
+        kind = (
+            "single_parameter"
+            if {"before", "after"} <= change.keys()
+            and not same_evidence_value(change["before"], change["after"])
+            else "unresolved"
+        )
+    return {"kind": kind, "incar_changes": changes}
+
+
+def recoveries(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
     """Check parent/child identity before counting continuation costs."""
     index = {(r["system_id"], r["attempt"]): r for r in rows}
     results = []
@@ -896,7 +953,10 @@ def recoveries(rows):
         report = lin.get("recovery_report")
         if report is None:
             continue
-        parent = index.get((child["system_id"], child["attempt"] - 1))
+        attempt = child["attempt"]
+        if type(attempt) is not int:
+            raise ValueError("invalid_attempt_number")
+        parent = index.get((child["system_id"], attempt - 1))
         source = lin.get("source_artifact")
         if (
             not isinstance(report, dict) or not report or not isinstance(source, dict)
@@ -943,6 +1003,8 @@ def recoveries(rows):
                 geometry_readback=report["readback_verified"] is True,
                 source_contcar_sha256=source["sha256"],
                 incar_changes=report["incar_changes"],
+                parameter_intervention=parameter_intervention(child),
+                causal_effect=None,
                 retry_core_hours=child.get("dft_core_hours"),
                 checkpoint_reuse=None,
                 avoided_core_hours=None,

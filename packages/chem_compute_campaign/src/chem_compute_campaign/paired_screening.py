@@ -2,14 +2,18 @@
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from math import fsum, isclose, isfinite, sqrt
 from random import Random
 from statistics import mean, variance
 
 from chem_compute_core.energy_evidence import same_evidence_value
+from chem_compute_core.runtime_support import JsonDict
 
+from .historical_cost import parameter_intervention, recoveries
 from .result_cost import (
     _OPEN_ACCOUNTING_STATES,
     FAILED_STATES,
@@ -43,13 +47,17 @@ MATCH = (
     "acceptance_rule",
     "environment",
 )
-METRICS = (
+_OBSERVATIONS = (
     "first_force",
     "scf_iterations",
     "ionic_steps",
-    "dft_core_hours",
     "wall_s",
     "human_interventions",
+    "human_s",
+)
+METRICS = (
+    *_OBSERVATIONS,
+    "dft_core_hours",
     "accepted",
     "identity_retained",
     "top_k_recall",
@@ -63,14 +71,20 @@ _RETRY_COSTS = (
     "scf_iterations",
     "ionic_steps",
     "human_interventions",
+    "human_s",
 )
 _TASK_COST_FIELDS = (*_RETRY_COSTS, *(key + "_lower" for key in _RETRY_COSTS), "observed_core_hours")
 _BINARY_METRICS = ("accepted", "identity_retained")
-_OPTIONAL_MATCH = ("clean_reference_sha256", "dft_resource_profile")
+_OPTIONAL_MATCH = ("clean_reference_sha256", "dft_resource_profile", "source_sha256")
 _DECISION_METRICS = (*_BINARY_METRICS, "dft_core_hours")
 _SCREEN_METRICS = ("top_k_recall", "false_elimination_rate")
 _TIMING_FIELDS = frozenset(
     ("execution_started_s", "execution_stopped_s", "execution_skipped", "prepared_s", "accepted_s")
+)
+_TASK_EVIDENCE = (
+    "state", "scheduler_state", "accepted", "result_id", "job_id", "scheduler_receipt",
+    "identity_retained", "first_force", "incar_changes", "lineage", "recovery_report",
+    *_TIMING_FIELDS, *_TASK_COST_FIELDS,
 )
 _RELIABILITY_LIMITS = (
     "min_recall",
@@ -91,6 +105,61 @@ PAIR_STRATA = (
     "environment",
     "hardware",
 )
+
+
+# Preserve literal identifiers (including Na). Reject hidden group suffixes
+# consistently with the ML exporter without importing an engine package.
+_INVISIBLE_MARKS = re.compile("[\u034f\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
+def _identity_label(value: object) -> bool:
+    return (
+        isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
+        and (value.isascii() or _INVISIBLE_MARKS.search(value) is None)
+    )
+
+
+def _group_id(value: object) -> bool:
+    return isinstance(value, str) and _identity_label(value) and value.casefold() not in {
+        "?", "unknown", "n/a", "none", "nan", "null", "<na>"
+    }
+
+
+def _paired_attempt(raw: dict[str, object], row: dict[str, object]) -> dict[str, object]:
+    """A screen may add screening evidence, never supply a missing DFT identity."""
+    if "task_record" in raw:
+        task = raw["task_record"]
+        if not isinstance(task, dict):
+            raise ValueError("invalid_task_record")
+        for field in (
+            *MATCH, *_OPTIONAL_MATCH, "hardware", "rotation_group", "pair_id", "arm",
+            "lineage", "recovery_report", "incar_changes",
+        ):
+            if field in task:
+                if field in row and not same_evidence_value(task[field], row[field]):
+                    raise ValueError("unmatched_pair")
+                row[field] = task[field]
+    for field in _OBSERVATIONS:
+        value = row.get(field)
+        if value is not None and (
+            not _number(value) or value < 0 or (
+                field in {"human_interventions", "ionic_steps", "scf_iterations"}
+                and value % 1
+            )
+        ):
+            raise ValueError(f"invalid_cost_or_count: {field}")
+    if "wall_s_basis" in row and not _identity_label(row["wall_s_basis"]):
+        raise ValueError("invalid_wall_s_basis")
+    if row.get("wall_s") is None and "scheduler_receipt" in raw and row.get("elapsed_s") is not None:
+        row.update(wall_s=row["elapsed_s"], wall_s_basis="scheduler_elapsed")
+    return row
+
+
+def _attempt_changes(group: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    return [
+        dict(change, attempt=row.get("attempt", 1))
+        for row in group if (change := parameter_intervention(row)) is not None
+    ]
 
 
 def _pair_difference(a, b, field):
@@ -230,6 +299,23 @@ def _arm_summary(rows, closed, population, attempt_groups):
             summary["roster_unique_valid_bounds"],
         )
     attempts = [row for group in attempt_groups for row in group]
+    summary["attempt_states"] = dict(Counter(
+        _state_label(row.get("scheduler_state") or row.get("state")) or "UNKNOWN"
+        for row in attempts
+    ))
+    observations = {field: _stats(rows, field) for field in _OBSERVATIONS}
+    wall_bases = {
+        row.get("wall_s_basis", "declared") for row in rows if row.get("wall_s") is not None
+    }
+    if len(wall_bases) > 1:
+        observations["wall_s"]["mean"] = None
+        observations["wall_s"]["sum"] = None
+    summary["wall_s_bases"] = sorted(wall_bases)
+    summary["observations"] = observations
+    summary["human_seconds_bounds"] = _cost_bounds(rows, "human_s", closed and population == len(rows))
+    summary["parameter_interventions"] = dict(Counter(
+        change["kind"] for row in rows for change in row.get("parameter_interventions", ())
+    ))
     if any(_TIMING_FIELDS & row.keys() for row in attempts):
         covered = closed and len(attempt_groups) == population
         summary["execution_wall_time"] = execution_wall_time(
@@ -263,7 +349,7 @@ def _difference_bounds(direct, alternative):
     ]
 
 
-def _active(row):
+def _active(row: Mapping[str, object]) -> bool:
     state = row.get("scheduler_state") or row.get("state") or ""
     return str(state).strip().upper() in _OPEN_ACCOUNTING_STATES
 
@@ -481,13 +567,15 @@ def _join_tasks(plan, tasks):
         metadata[key] = run
     attempts = _unique(
         (
-            observed_attempt(r)
+            _paired_attempt(r, observed_attempt(r))
             for r in tasks
             if not _is_preview(r) and (r.get("pair_id") is not None or r.get("system_id") in overhead_index)
         ),
         ("system_id", "attempt"),
     )
     check_distinct_allocations(attempts)
+    if any(row.get("lineage") is not None for row in attempts):
+        recoveries(attempts)
     for row in attempts:
         _screened_out_attempt(row)
         if row["system_id"] in overhead_index:
@@ -514,16 +602,20 @@ def _join_tasks(plan, tasks):
             ):
                 raise ValueError("unmatched_or_incomplete_attempt_history")
         screen = metadata.pop(key, {})
+        if not all(_text(last.get(field)) for field in MATCH):
+            raise ValueError("incomplete_matching_fields")
         if screen.get("observed_core_hours") is not None:
             observed = screen["observed_core_hours"]
             if not _number(observed) or observed != last.get("dft_core_hours_lower"):
                 raise ValueError("unbound_paired_task_evidence")
             screen = {k: v for k, v in screen.items() if k != "observed_core_hours"}
-        # Screen metadata cannot establish measured spending on a task
-        # that has no corresponding receipt for that resource.
-        if any(screen.get(k) is not None and last.get(k) is None for k in _TASK_COST_FIELDS):
+        # Screening metadata cannot supply missing DFT evidence.
+        if screen and any(
+            screen.get(k) is not None and last.get(k) is None
+            for k in ("hardware", *_OPTIONAL_MATCH, *_TASK_EVIDENCE)
+        ):
             raise ValueError("unbound_paired_task_evidence")
-        if any(k in last and not same_evidence_value(last[k], v) for k, v in screen.items()):
+        if screen and any(k in last and not same_evidence_value(last[k], v) for k, v in screen.items()):
             raise ValueError("conflicting_screen_and_task")
         accepted, evidence = _outcome_for_attempts(group)
         result = {
@@ -539,6 +631,7 @@ def _join_tasks(plan, tasks):
             ),
             "first_force": group[0].get("first_force"),
             "attempt_count": len(group),
+            "parameter_interventions": _attempt_changes(group),
         }
         if accepted is True:
             result.pop("acceptance_withdrawn", None)
@@ -562,13 +655,6 @@ def _join_tasks(plan, tasks):
                 result.pop(lower_field, None)
         if len({r.get("wall_s_basis") for r in group if r.get("wall_s") is not None}) > 1:
             result["wall_s"] = result["wall_s_lower"] = None
-        if any(
-            {"execution_started_s", "execution_stopped_s", "execution_skipped"} & row.keys()
-            for row in group
-        ):
-            bounds = execution_wall_time(group, window_complete=plan["closed"])
-            result["wall_s_lower"], result["wall_s"] = bounds["busy_union_s_bounds"]
-            result["wall_s_basis"] = "observed_execution_union"
         merged.append(result)
     overhead = _summarize_overhead(overhead_rows, overhead_index, plan["closed"])
     return merged + list(metadata.values()), overhead, groups, reused_allocation_costs(attempts)
@@ -631,7 +717,7 @@ def _binary_roster_bounds(ids, runs, arm, field, parent_by_pair, parent_sizes, p
     }
 
 
-def _receipt_digest(receipt):
+def _receipt_digest(receipt: object) -> str:
     return hashlib.sha256(json.dumps(receipt, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -651,9 +737,10 @@ def _finite_pool_bounds(summary):
             endpoints = [point, point]
         else:
             continue
-        if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in endpoints):
+        lower, upper = endpoints
+        if not _number(lower) or not _number(upper) or not 0 <= lower <= upper <= 1:
             raise ValueError("invalid_paired_screen_bounds")
-        if endpoints[0] > endpoints[1]:
+        if point is not None and (not _number(point) or not lower <= point <= upper):
             raise ValueError("invalid_paired_screen_bounds")
         bounds[metric] = endpoints
     return bounds
@@ -738,7 +825,10 @@ def _screening_decision_evidence(pairs, screens, members, limits):
         return False, []
     by_screen = defaultdict(set)
     for _, alternative in pairs:
-        by_screen[alternative.get("screen_sha256")].add(alternative["pair_id"])
+        screen = alternative.get("screen_sha256")
+        if screen is not None and screens.get(screen, {}).get("arm") != alternative["arm"]:
+            return True, ["screening_pool_scope_unresolved"]
+        by_screen[screen].add(alternative["pair_id"])
     observed = set(by_screen) - {None}
     if not observed:
         return False, []
@@ -823,7 +913,7 @@ def _trial_decision(pairs, metrics, summaries, costs, arm, limits, blockers, poo
     return decision, []
 
 
-def evaluate_pairs(plan, tasks=()):
+def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
     if "paired" in plan:
         exported = plan["paired"]
         digest = _receipt_digest(exported)
@@ -845,7 +935,8 @@ def evaluate_pairs(plan, tasks=()):
         }
     if any(type(plan.get(key, False)) is not bool for key in ("closed", "from_tasks")):
         raise ValueError("invalid_paired_window")
-    screening, screen_members = _screen_receipts(plan.get("runs", []))
+    plan = dict(plan, runs=[row for row in plan.get("runs", []) if not _is_preview(row)])
+    screening, screen_members = _screen_receipts(plan["runs"])
     overhead = {}
     overhead_sensitivity = {}
     overhead_allocation_complete = True
@@ -862,8 +953,11 @@ def evaluate_pairs(plan, tasks=()):
     limits = plan.get("limits", {})
     if any(not _number(v) or not 0 <= v <= 1 for v in limits.values()):
         raise ValueError("invalid_reliability_limits")
-    held = set(plan["holdout_metals"])
-    splits = {}
+    metals = plan["holdout_metals"]
+    if not isinstance(metals, (list, tuple)) or not all(map(_group_id, metals)):
+        raise ValueError("invalid_holdout_metals")
+    held = set(metals)
+    metal_by_group: dict[tuple[str, str], str] = {}
     parent_by_origin = {}
     parent_units = {}
 
@@ -889,19 +983,27 @@ def evaluate_pairs(plan, tasks=()):
     dimensions = tuple(dict.fromkeys((*dimensions, *_BASE_STRATA)))
     stratum_by_pair = {}
     for row in plan["origins"]:
-        if not all(_text(row.get(k)) for k in (*MATCH, "pair_id")):
+        if not all(
+            _group_id(row.get(k)) if k in {"pair_id", "parent_id", "metal", "initial_hash"}
+            else _identity_label(row.get(k)) for k in (*MATCH, "pair_id")
+        ):
             raise ValueError("incomplete_matching_fields")
+        if "source_sha256" in row and not re.fullmatch("[a-f0-9]{64}", row["source_sha256"]):
+            raise ValueError("invalid_origin_source")
         if any(not isinstance(row.get(key), str) or not row[key].strip() for key in dimensions):
             raise ValueError("missing_pair_stratum")
         split = "test" if row["metal"] in held else "development"
-        isolation = [("parent", row["parent_id"]), ("geometry", row["initial_hash"])]
+        geometry = row["initial_hash"]
+        if re.fullmatch("[0-9a-fA-F]{64}", geometry):
+            geometry = geometry.lower()
+        isolation = [("parent", row["parent_id"]), ("geometry", geometry)]
         if "rotation_group" in row:
             rotation = row["rotation_group"]
-            if not isinstance(rotation, str) or not rotation.strip():
+            if not _group_id(rotation):
                 raise ValueError("invalid_rotation_group")
             isolation.append(("rotation_group", rotation))
         for group in isolation:
-            if splits.setdefault(group, split) != split:
+            if metal_by_group.setdefault(group, row["metal"]) != row["metal"]:
                 raise ValueError("parent_or_geometry_leakage")
             other = parent_by_origin.setdefault(group, row["parent_id"])
             left, right = sorted((parent_unit(row["parent_id"]), parent_unit(other)))
@@ -935,32 +1037,35 @@ def evaluate_pairs(plan, tasks=()):
     for raw in plan.get("runs", []):
         pid, arm = raw["pair_id"], raw["arm"]
         joined_attempt = (pid, arm) in joined
-        run = raw if joined_attempt else observed_attempt(raw)
+        run = raw if joined_attempt else _paired_attempt(raw, observed_attempt(raw))
         if arm not in ("A", "B", "C") or pid not in selected or (pid, arm) in runs:
             raise ValueError("unknown_or_duplicate_pair_arm")
         origin = selected[pid]
         if (
             plan.get("from_tasks")
             and not joined_attempt
-            and any(
-                run.get(key) is not None
-                for key in (
-                    "state",
-                    "accepted",
-                    "result_id",
-                    "job_id",
-                    "scheduler_receipt",
-                    *_TASK_COST_FIELDS,
-                )
-            )
+            and any(run.get(key) is not None for key in _TASK_EVIDENCE)
         ):
             raise ValueError("unbound_paired_task_evidence")
         if any(run.get(k) != origin[k] for k in MATCH) or run.get(
             "rotation_group", origin.get("rotation_group")
         ) != origin.get("rotation_group"):
             raise ValueError("unmatched_pair")
+        if "source_sha256" in run and run["source_sha256"] != origin.get("source_sha256"):
+            raise ValueError("unmatched_pair")
         if not joined_attempt:
             _screened_out_attempt(run)
+            run["parameter_interventions"] = _attempt_changes([run])
+        group = joined.get((pid, arm), [run])
+        if any(
+            {"execution_started_s", "execution_stopped_s", "execution_skipped"} & row.keys()
+            for row in group
+        ):
+            bounds = execution_wall_time(
+                group, window_complete=plan.get("closed", True) and not _active(run)
+            )
+            run["wall_s_lower"], run["wall_s"] = bounds["busy_union_s_bounds"]
+            run["wall_s_basis"] = "observed_execution_union"
         screened_out = run.get("state") == "SCREENED_OUT"
         if not screened_out and (run.get("state") or run.get("dft_core_hours") is not None):
             for field, reason in (
@@ -980,7 +1085,8 @@ def evaluate_pairs(plan, tasks=()):
             if run.get(field) is not None and type(run[field]) is not bool:
                 raise ValueError("expected_boolean_outcome")
         for field in ("top_k_recall", "false_elimination_rate"):
-            if run.get(field) is not None and (not _number(run[field]) or not 0 <= run[field] <= 1):
+            fraction = run.get(field)
+            if fraction is not None and (not _number(fraction) or not 0 <= fraction <= 1):
                 raise ValueError("invalid_screening_fraction")
         if not joined_attempt:
             run["accepted"] = _decision(run, default_state="done")
@@ -988,7 +1094,7 @@ def evaluate_pairs(plan, tasks=()):
                 run["identity_retained"] = None
                 run["result_id"] = None
             if _active(run):
-                for field in _RESOURCE_METRICS:
+                for field in _RETRY_COSTS:
                     if run.get(field) is not None:
                         lower, _ = _cost_bounds([run], field, False)
                         run[field + "_lower"] = lower
@@ -1062,11 +1168,19 @@ def evaluate_pairs(plan, tasks=()):
                     ),
                     ("missing_arm_runs", len(pairs) != len(ids)),
                     (
+                        "uncontrolled_parameter_change",
+                        any(
+                            set(summaries[key]["parameter_interventions"]) - {"unchanged_incar"}
+                            for key in ("A", arm)
+                        ),
+                    ),
+                    (
                         "mixed_dft_cost_basis",
                         len(
                             {
                                 (
                                     a["dft_settings_hash"],
+                                    a["acceptance_rule"],
                                     a["environment"],
                                     a.get("hardware"),
                                     a.get("dft_resource_profile"),
@@ -1078,10 +1192,9 @@ def evaluate_pairs(plan, tasks=()):
                     ),
                     (
                         "missing_hardware_receipts",
-                        plan.get("from_tasks")
-                        and any(
-                            not a.get("hardware")
-                            or (b.get("state") != "SCREENED_OUT" and not b.get("hardware"))
+                        any(
+                            not _group_id(a.get("hardware"))
+                            or (b.get("state") != "SCREENED_OUT" and not _group_id(b.get("hardware")))
                             for a, b in pairs
                         ),
                     ),
@@ -1134,6 +1247,7 @@ def evaluate_pairs(plan, tasks=()):
         "version": "paired-dft.v2",
         "comparison_basis": "observational_matched_pairs",
         "causal_savings": None,
+        "decision_scope": "DFT core hours per valid result; trial priority only",
         "closed": plan.get("closed", True),
         "units": dict(
             first_force="eV/angstrom",
@@ -1145,6 +1259,7 @@ def evaluate_pairs(plan, tasks=()):
             scf_iterations="count",
             ionic_steps="count",
             human_interventions="count",
+            human_s="s",
             accepted="fraction",
             identity_retained="fraction",
             top_k_recall="fraction",
