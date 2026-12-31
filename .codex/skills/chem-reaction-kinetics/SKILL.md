@@ -537,6 +537,17 @@ Check `paired_flux_uncertainty` for the approximate Fieller interval and paired 
 
 For a controlled synthetic lattice with no MD or representative periodic-frame parent, bind an open MKM task using `spatial_from_task`, its exact system reference and named reservoir products. Supply an explicit lattice with matching source, `network.evidence_kind="synthetic"` and a complete map of lattice site types to MKM site pools. Complete the example with the site states in `site_types` and the elementary-step mappings in `rules`. The bridge restores the standard-state rates and applies reservoir activities once. This route tests kinetic agreement on caller-defined sites. An MD-linked geometry still requires its verified frame and particle map.
 
+To compare a **saved sweep point**, use that page's task ID in both
+`depends_on` and `spatial_from_task.task_id`. Add the zero-based absolute
+grid `condition_index` to `spatial_from_task`, e.g. 3 for the page
+`{"offset":3,"limit":1,"detail":"full"}`. Append the spatial child alone
+via `since_token` and `changes`. A summary or an adjacent page cannot supply
+time-integrated production: the selected full prediction must contain the
+window-start sample if equilibration is nonzero, and the same end time.
+Read `mean_field_comparison.condition` for the selected grid, potential scale,
+pH and temperature. Compare window means, not the instantaneous flux shown
+in a sweep plot. Different conditions have separate spatial design digests.
+
 ```json mcp=chem_compute_campaign_plan_followups case=synthetic-sites-from-mkm
 {
   "task": {

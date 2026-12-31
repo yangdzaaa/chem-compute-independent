@@ -40,8 +40,38 @@ def _spatial_network(prediction: dict[str, Any]) -> dict[str, Any]:
     return binding
 
 
+def _recorded_condition(
+    page: dict[str, Any], index: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A spatial comparison needs integrated yields, not just endpoint fluxes."""
+    if type(index) is not int or page.get("type") != "open_condition_sweep":
+        raise ValueError("spatial_condition_requires_recorded_grid_index")
+    row = next((r for r in page["conditions"] if r["index"] == index), None)
+    if not row:
+        raise ValueError("spatial_condition_not_on_recorded_page")
+    if row["status"] != "evaluated":
+        raise ValueError("spatial_condition_failed")
+    prediction = row["prediction"]
+    if "yield_per_site" not in prediction or "history" not in prediction:
+        raise ValueError("spatial_condition_requires_full_window_history")
+    # Do not lose outer source evidence and accidentally accept a synthetic
+    # lattice for a frame-bound network.
+    bound = {key: page[key] for key in ("periodic_state", "md_source") if key in page}
+    condition = {
+        key: row[key] for key in (
+            "temperature_k", "temperature_evidence", "potential_v", "potential_scale", "ph", "reservoir",
+        ) if key in row
+    }
+    condition.update(grid_sha256=page["grid_sha256"], condition_index=index)
+    return dict(prediction, **bound), condition
+
+
 def bind_spatial(item, prediction):
     binding = item["spatial_from_task"]
+    condition = None
+    if "condition_index" in binding:
+        binding = dict(binding)
+        prediction, condition = _recorded_condition(prediction, binding.pop("condition_index"))
     source = prediction.get("md_source") or {}
     periodic = prediction.get("periodic_state") or {}
     frame = periodic.get("observation", {}).get("frame_ref")
@@ -197,6 +227,11 @@ def bind_spatial(item, prediction):
             None,
         ),
     )
+    if condition is not None:
+        evidence["condition"] = condition
+        evidence["spatial_design_sha256"] = _digest(
+            _encode([evidence["spatial_design_sha256"], condition], sort_keys=True)
+        )
     if not source:
         evidence["geometry_basis"] = "caller_synthetic_sites"
     if film_replay is not None:

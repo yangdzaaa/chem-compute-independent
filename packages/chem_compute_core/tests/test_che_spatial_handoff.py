@@ -506,29 +506,30 @@ def test_grid_reference_and_per_rule_stage_balance(invoke):
     assert [row["delta_omega_ev"] for row in balances] == pytest.approx([-0.06, 0.06])
 
 
+def mapped(case, field):
+    handoff = skill_example("chem-reaction-kinetics", TOOL, case=case)["task"]["handoff"]
+    doc = handoff["document"]
+    source = doc["network"].pop("document")
+    source[field] = doc["network"].pop(field)
+    source["sample_times_s"] = [doc["equilibration_s"]]
+    doc["network"].pop("potential_protocol", None)
+    label = doc["network"].pop("source")
+    doc["lattice"] = dict(mode="explicit", source=label, sites=[
+        dict(id=f"s{i}", site_type="A", initial="*") for i in range(4)
+    ])
+    doc["rules"][0].pop("local_balance", None)
+    handoff["options"].update(event_budget=1000, detail="replicas")
+    parent = dict(task_id="mean", task_family="microkinetics", gate_status="PASS", handoff=source)
+    gas = "H+" if field == "che" else "C(g)"
+    child = dict(task_id="sites", task_family="microkinetics", gate_status="PASS", handoff=handoff,
+                 depends_on=["mean"], spatial_from_task=dict(task_id="mean", mapping_ref=label, products=[gas]))
+    return parent, child
+
+
 def test_linked_spatial_conditions_replay_unshifted_model_and_protect_reservoirs(invoke):
     from chem_compute_core.electrochemistry import nernst_ev_per_ph
 
     serial = iter(range(5, 80))
-
-    def mapped(case, field):
-        handoff = skill_example("chem-reaction-kinetics", TOOL, case=case)["task"]["handoff"]
-        doc = handoff["document"]
-        source = doc["network"].pop("document")
-        source[field] = doc["network"].pop(field)
-        source["sample_times_s"] = [doc["equilibration_s"]]
-        doc["network"].pop("potential_protocol", None)
-        label = doc["network"].pop("source")
-        doc["lattice"] = dict(mode="explicit", source=label, sites=[
-            dict(id=f"s{i}", site_type="A", initial="*") for i in range(4)
-        ])
-        doc["rules"][0].pop("local_balance", None)
-        handoff["options"].update(event_budget=1000, detail="replicas")
-        parent = dict(task_id="mean", task_family="microkinetics", gate_status="PASS", handoff=source)
-        gas = "H+" if field == "che" else "C(g)"
-        child = dict(task_id="sites", task_family="microkinetics", gate_status="PASS", handoff=handoff,
-                     depends_on=["mean"], spatial_from_task=dict(task_id="mean", mapping_ref=label, products=[gas]))
-        return parent, child
 
     def batch(parent, child):
         task = dict(task_family="bridge_batch", items=[child, parent], detail_ids=["sites", "mean"])
@@ -582,3 +583,55 @@ def test_linked_spatial_conditions_replay_unshifted_model_and_protect_reservoirs
     grid, model = evaluate(parent, child, "potential_response")
     assert grid["interpolation_bracket_v"] == [0.0, 0.2]
     assert model["rates"][0]["forward_s_inv"] == pytest.approx(0.810147, rel=2e-6)
+
+
+def test_spatial_from_saved_full_sweep_without_resolving_parent(invoke):
+    parent, child = mapped("spatial_che_protocol", "che")
+    parent["handoff"].update(
+        condition_sweep=dict(potentials_v=[0, 0.04], ph_values=[6, 7]),
+        page=dict(offset=2, limit=1, detail="full"),
+    )
+    second = deepcopy(parent)
+    second["task_id"] = "second"
+    second["handoff"]["page"]["offset"] = 3
+    compact = deepcopy(parent)
+    compact["task_id"] = "compact"
+    compact["handoff"]["page"]["detail"] = "summary"
+    scope = dict(task_family="bridge_batch", batch_ref="spatial", project_id="test",
+                 source_ref="synthetic", changes_only=True)
+    initial = invoke(dict(task=dict(scope, items=[parent, second, compact], detail_ids=["mean", "second"])), 4)
+    assert initial["status"] == "ok", initial
+    page, = initial["details"]["mean"]["required_followups"]
+    later, = initial["details"]["second"]["required_followups"]
+
+    def select(index, source="mean"):
+        link = dict(child["spatial_from_task"], condition_index=index, task_id=source)
+        return dict(child, task_id=f"site-{index}", depends_on=[source], spatial_from_task=link)
+
+    def add(token, changes, serial):
+        return invoke(dict(task=dict(scope, since_token=token, changes=changes,
+                                    detail_ids=[row["task_id"] for row in changes])), serial)
+
+    failed = add(initial["snapshot_token"], [select(1), select(2, "compact")], 5)
+    assert "spatial_condition_not_on_recorded_page" in str(failed["details"]["site-1"]["caveats"])
+    assert "spatial_condition_requires_full_window_history" in str(failed["details"]["site-2"]["caveats"])
+    corrected = select(3, "second")
+    corrected["task_id"] = "site-1"
+    good = add(failed["snapshot_token"], [corrected, select(2)], 6)
+    assert good["status"] == "ok", good["rows"]
+    assert (good["reused"], good["solver_invocations"]) == (3, 2)
+    designs = set()
+    points = page["conditions"] + later["conditions"]
+    for key, point in zip(["site-2", "site-1"], points, strict=True):
+        output, = good["details"][key]["required_followups"]
+        comparison = output["mean_field_comparison"]
+        condition = comparison["condition"]
+        assert condition["condition_index"] == point["index"]
+        assert condition["grid_sha256"] == page["grid_sha256"]
+        assert (condition["potential_v"], condition["potential_scale"]) == (0.04, "RHE")
+        assert condition["ph"] == point["ph"]
+        rate, = output["rates"]
+        assert rate["provenance"]["che"]["ph"] == point["ph"]
+        assert rate["provenance"]["upstream_rate"]["forward_s_inv"] == point["prediction"]["rates"][0]["forward_s_inv"]
+        designs.add(comparison["spatial_design_sha256"])
+    assert len(designs) == 2
