@@ -173,6 +173,12 @@ def test_reopen_gk_router(tmp_path, monkeypatch):
     assert summary["running"]["lag_ps"] == [0]
     np.testing.assert_allclose(summary["mean"], np.mean(expected, axis=0))
     np.testing.assert_allclose(summary["sem"], np.abs(expected[1] - expected[0]) / 2)
+    again = call(
+        gk_saved=result["report"]["gk_saved"] | dict(independent_replicas=True),
+        plateau_window_ps=[0.75, 1.5],
+    )
+    np.testing.assert_allclose(again["replica_summary"]["mean"], summary["mean"])
+    assert again["samples_appended"] == 0
     bundle = tmp_path / "review"
     saved = json.loads((bundle / "analysis.json").read_text())["result"]
     row = saved["replicas"][0]
@@ -190,3 +196,88 @@ def test_reopen_gk_router(tmp_path, monkeypatch):
         ]
     assert len(rows) == 4
     assert np.mean([float(r["coefficient"]) for r in rows]) == pytest.approx(summary["mean"][0])
+
+
+def test_reopen_segmented_pressure_ensemble_without_files(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(*, error=False, **options):
+        reply = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool=TOOL,
+                arguments=dict(
+                    method="green_kubo", property="viscosity", project_root=str(tmp_path), **options
+                ),
+            )
+        )
+        assert reply["status"] == ("error" if error else "ok"), str(reply)[:600]
+        return reply.get("result")
+
+    raw = []
+    expected = []
+    for i in range(2):
+        values = np.random.default_rng(46 + i).normal(size=(64, 3))
+        time = np.arange(64) * 0.25
+        files = []
+        for j, span in enumerate((slice(None, 32), slice(31, None))):
+            path = tmp_path / f"{i}-{j}.xvg"
+            _write(path, time[span], values[span], [2, 0, 1], "ps")
+            files.append(dict(path=path.name))
+        raw.append(dict(replica_id=f"run-{i}", trajectory_ref=f"parent-{i}", segments=files))
+        y = values - values.mean(axis=0)
+        corr = np.array([(y[k:] * y[: 64 - k]).mean(axis=0) for k in range(9)])
+        integral = np.cumsum((corr[:-1] + corr[1:]) * 0.125, axis=0)
+        expected.append(integral[2:6].mean(axis=0) * 8e-26 / (300 * Boltzmann))
+    common = dict(
+        temperature_k=300,
+        volume_nm3=8,
+        max_lag=8,
+        execute=True,
+        curve_page=dict(limit=0),
+        plateau_window_ps=[0.25, 0.75],
+    )
+    first = call(**common, shear_xvg=dict(runs=raw), gk_report=dict(destination="runs"))
+    single = call(**common, shear_xvg=dict(runs=raw[:1]), gk_report=dict(destination="one"))
+    assert first["replicas"][0]["result"]["lag_ps"] == []
+    for path in tmp_path.glob("*.xvg"):
+        path.unlink()
+
+    new = dict(plateau_window_ps=[0.75, 1.5])
+    single_ref = dict(
+        path="one/analysis.json",
+        replica_id="first",
+        sha256=single["report"]["file_sha256"]["analysis.json"],
+    )
+    replay = call(**new, gk_saved=dict(runs=[single_ref]))
+    np.testing.assert_allclose(replay["replicas"][0]["result"]["plateau"]["mean"], expected[0])
+    ref = dict(path="runs/analysis.json", sha256=first["report"]["file_sha256"]["analysis.json"])
+    assert first["report"]["gk_saved"] == dict(ensemble=ref)
+    replay = call(**new, gk_saved=first["report"]["gk_saved"])
+    assert replay["replica_summary_status"] == "independence_not_declared"
+    replay = call(**new, gk_saved=dict(ensemble=ref, independent_replicas=True))
+    assert replay["samples_appended"] == 0
+    np.testing.assert_allclose(replay["replica_summary"]["mean"], np.mean(expected, axis=0))
+    np.testing.assert_allclose(replay["replica_summary"]["sem"], abs(expected[0] - expected[1]) / 2)
+    row = replay["replicas"][1]
+    assert row["id"] == "run-1" and row["trajectory_ref"] == "parent-1"
+    assert row["recorded_statistics"]["plateau"]["lag_bounds_ps"] == [0.25, 0.75]
+    assert row["result"]["shear_source"]["selected_rows"] == 64
+    assert row["result"]["shear_source"]["segments"][1]["boundary_duplicates"] == 1
+    original = json.loads((tmp_path / ref["path"]).read_text())
+    rows = original["result"]["replicas"]
+    rows[1]["segments"][0]["shear_history_sha256"] = rows[0]["segments"][0]["shear_history_sha256"]
+
+    def checked():
+        data = json.dumps(original).encode()
+        (tmp_path / "modified.json").write_bytes(data)
+        return dict(
+            ensemble=dict(path="modified.json", sha256=hashlib.sha256(data).hexdigest()),
+            independent_replicas=True,
+        )
+
+    assert call(**new, gk_saved=checked())["replica_summary_status"] == "reused_signal"
+    rows[1]["segments"][0]["total"] += 1
+    call(**new, gk_saved=checked(), error=True)

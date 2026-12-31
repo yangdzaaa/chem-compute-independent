@@ -826,9 +826,10 @@ def tools() -> list[ToolSpec]:
                         "replica_id":{"type":"string","minLength":1,"maxLength":96,"pattern":r"\S"},
                         "trajectory_ref":{"type":"string","minLength":1,"pattern":r"\S"},
                     },required=["path","sha256","replica_id"])},
+                    "ensemble":object_schema({"path":{"type":"string","minLength":1},"sha256":digest},required=["path","sha256"]),
                     "independent_replicas":{"type":"boolean"},
-                },required=["runs"]) | {
-                    "description":"Review complete single-run analysis.json files from gk_report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
+                }) | {"oneOf":[{"required":["runs"]},{"required":["ensemble"]}],
+                    "description":"Review complete single-run analysis.json files or one ensemble from a multi-run shear_xvg or gk_saved report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
                 },
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
@@ -1878,6 +1879,13 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         from chem_compute_md.gk_report import write_gk_report
 
         write_gk_report(destination,result,readiness,page)
+        if paths is not None and result.get("replicas") and (saved or (spec and "runs" in spec)):
+            archive = destination / "analysis.json"
+            if archive.stat().st_size <= 32 * 1024**2:
+                result["report"]["gk_saved"] = dict(ensemble=dict(
+                    path=archive.relative_to(paths.root).as_posix(),
+                    sha256=result["report"]["file_sha256"]["analysis.json"],
+                ))
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 

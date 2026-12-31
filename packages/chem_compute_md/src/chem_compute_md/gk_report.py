@@ -53,8 +53,10 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
         tag = "mean" if mean else str(i + 1)
         window = common if mean else bounds[i]
         label = "Mean (replica SEM)" if mean else f"Run {tag}"
-        if not mean and result.get("replicas") and result["replicas"][i].get("archive_sha256"):
-            label += ": " + result["replicas"][i]["id"]
+        if not mean and result.get("replicas"):
+            member = result["replicas"][i]
+            if member.get("archive_sha256") and member.get("id"):
+                label += ": " + member["id"]
         for j, component in enumerate(curve["components"]):
             column = 0 if mean else curve["correlation_components"].index(component)
             points = []

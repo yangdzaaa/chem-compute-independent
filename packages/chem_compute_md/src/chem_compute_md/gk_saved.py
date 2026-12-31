@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -79,7 +79,9 @@ def _identities(source: Record) -> set[str]:
         source.get(key)
         for key in ("source_sha256", "shear_history_sha256", "current_history_sha256")
     }
-    keys.update(s["source_sha256"] for s in source.get("segments", []))
+    for segment in source.get("segments", []):
+        keys.add(segment["source_sha256"])
+        keys.add(segment.get("shear_history_sha256"))
     keys.update(s["log_sha256"] for s in source.get("lammps_runs", []))
     keys.discard(None)
     if not keys:
@@ -147,6 +149,75 @@ def _paired_summary(rows: list[Record]) -> Record:
     return summary
 
 
+def _segmented_source(row: Record) -> Record:
+    """Recover the measured clock and original file identities from shear_xvg.runs."""
+    segments = row["segments"]
+    count = 0
+    for segment in segments:
+        overlap = segment["boundary_duplicates"]
+        count += segment["appended"]
+        if (
+            overlap not in (0, 1)
+            or segment["appended"] + overlap != segment["selected_rows"]
+            or segment["total"] != count
+        ):
+            raise ValueError("inconsistent stored GK segment counts")
+    if not segments or count != row["samples"]:
+        raise ValueError("missing or inconsistent stored shear segments")
+    return dict(
+        observed_window_ps=[
+            segments[0]["observed_window_ps"][0],
+            segments[-1]["observed_window_ps"][1],
+        ],
+        selected_rows=count,
+        segments=segments,
+    )
+
+
+def _archived_runs(
+    resolve: Callable[[str], Path], saved: Record, kind: str
+) -> Iterator[tuple[Record, Record, Record]]:
+    """Open a report once, retaining per-run identities rather than its displayed mean."""
+    budget = 32 * 1024**2
+    batch = "ensemble" in saved
+    for spec in [saved["ensemble"]] if batch else saved["runs"]:
+        with resolve(spec["path"]).open("rb") as handle:
+            data = handle.read(budget + 1)
+        budget -= len(data)
+        if budget < 0 or hashlib.sha256(data).hexdigest() != spec["sha256"]:
+            raise ValueError("saved GK SHA-256 mismatch or combined archives exceed 32 MiB")
+        try:
+            archive = json.loads(data)
+            parent = archive["result"]
+            refs = archive["readiness"]
+            if not batch:
+                if kind == "viscosity" and "segments" in parent:
+                    parent["shear_source"] = _segmented_source(parent)
+                yield spec, parent, refs
+                continue
+            rows = parent["replicas"]
+            if (
+                parent["method"] != "green_kubo"
+                or parent["property"] != kind
+                or not 1 <= len(rows) <= 16
+                or len(rows) != parent["replica_count"]
+                or len(rows) != parent["evaluated_replicas"]
+            ):
+                raise ValueError("require a complete GK ensemble of the requested property")
+            for row in rows:
+                if row["status"] != "ok":
+                    raise ValueError("incomplete GK ensemble member")
+                curve = row["result"]
+                if "segments" in row and kind == "viscosity":
+                    curve["shear_source"] = _segmented_source(row)
+                identity = dict(spec, replica_id=row["id"], trajectory_ref=row["trajectory_ref"])
+                if parent.get("replica_summary_status") in {"reused_signal", "reused_shear_source"}:
+                    identity["source_reused"] = True
+                yield identity, curve, row.get("recorded_references", refs)
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise ValueError("expected complete file-based GK analysis.json") from exc
+
+
 def review_archives(
     resolve: Callable[[str], Path], saved: Record, options: Record, *, paired: bool = False
 ) -> Record:
@@ -171,22 +242,17 @@ def review_archives(
     conditions = set()
     histories: dict[str, str] = {}
     repeated = []
-    remaining = 32 * 1024**2
-    for spec in saved["runs"]:
-        with resolve(spec["path"]).open("rb") as handle:
-            data = handle.read(remaining + 1)
-        remaining -= len(data)
-        if remaining < 0 or hashlib.sha256(data).hexdigest() != spec["sha256"]:
-            raise ValueError("saved GK SHA-256 mismatch or combined archives exceed 32 MiB")
+    source_reused = False
+    for spec, curve, refs in _archived_runs(resolve, saved, kind):
+        source_reused |= spec.get("source_reused", False)
         try:
-            archive = json.loads(data)
-            curve = archive["result"]
             t, running = _validate_curve(curve, kind)
             source = curve["current_source" if kind == "conductivity" else "shear_source"]
             digests = _identities(source)
-            refs = archive["readiness"]
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
-            raise ValueError("expected a complete single-file GK analysis.json") from exc
+            raise ValueError(
+                "expected full measured GK curves with original file provenance"
+            ) from exc
         identity = spec["replica_id"]
         conditions.add(
             (
@@ -279,7 +345,7 @@ def review_archives(
             return dict(result, replica_summary_status="missing_" + field)
         if len(set(names)) != len(rows):
             return dict(result, replica_summary_status="reused_" + field)
-    if repeated:
+    if repeated or source_reused:
         return dict(result, replica_summary_status="reused_signal", repeated_replica_ids=repeated)
     if len(conditions) != 1:
         return dict(result, replica_summary_status="different_recorded_conditions")
