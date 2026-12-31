@@ -341,6 +341,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 
 核对 UV-Vis 时在 `spectra_batch` 选择 `kind:"uv_vis"`。振动频率的 `scale_factor` 不适用，请省略。FWHM 始终以 eV 指定；`options.axis:"nm"` 默认仍显示 f/eV，只有 `wavelength_density:true` 才用雅可比转为 f/nm。离散跃迁的振子强度不乘雅可比。图稿 `source.spectrum_parameters.raw_sticks` 留有原根编号、能量和强度；`printed_wavenumber_cm1` 仅在确有打印值时提供。导入的 cclib 文档没有打印根编号时，使用数组索引并保留输入 `energy_cm1`。
 
+重画已保存的 `spectra_batch` 时，`load` 原报告，取回执 `uv_template`，按原始零基 `case` 选取 `parameters.cases`，补上 `axis`（eV 或 nm）、`fwhm`（eV）、可选的 `bounds`、`samples`、`wavelength_density`，另给新 `plot_path` 和 `output_path`。由存档跃迁按统一设置重新展宽，支持 compact 和原先不同坐标轴的行。不重读日志，不对原归一化曲线插值。原始 UV 表使用电偶极振子强度，显示归一化不改变棒线的 f。
+
+跨条件比较在 `parameters.comparisons` 给如 `[{"left":0,"right":1,"root_pairs":[[2,1]],"assignment_evidence":"填实际独立指认证据"}]`。这里指定**打印根编号**，不是旧 `pairs` 的列表索引；不按编号推断同一激发态。导出 XLSX 后看 `Aligned lines` 的右减左能量、计算波长及 f 差。新解析的 `UV components` 保留打印轨道标签、方向及带符号系数；ORCA 若可唯一匹配同一步的态还列出打印权重。只展示有证据的行，不把系数当百分比，不从旧存档的单一主组态反推。
+
 **从频率清单查看虚频。** 在 `output_summaries.parameters` 加 `"imaginary_review":true`。在 `rows[].imaginary_review.modes` 或 XLSX 的 Imaginary review 页选择负频对应的 `vibration_request`。若 ORCA 日志没有位移表，可在来源项给配套 `mode_source:{path,expected_sha256}`（.hess）；不猜文件。各模式按最大原子笛卡尔位移归一化，`leading_atoms` 同时列场景与原日志的零基索引。动画默认最大位移 0.1 Å，不是动力学轨迹，也不证明得到过渡态。没有可读位移不能当成没有负频。
 
 要从复查过的场景试调结构，保持正振幅、帧数为 4 的倍数，`export_data` 指定 `format:"xyz"`、`parameters:{"mode_extrema":true}`，生成正负两个试探构型。沿用回包的 `candidate_preview_template`，补充引擎、结构 SMILES 和 RMSD 阈值，复查连接关系和电子态后再选帧准备独立优化。不自动运行或计入热力学集合。

@@ -5204,3 +5204,128 @@ def test_reopen_frequency_only_summary_for_selected_sp(analysis, engine):
     target.write_text(target.read_text() + "\n")
     blocked = call(**request)["followup_review"]
     assert blocked["status"] == "blocked" and "conformers" not in blocked
+
+
+def test_uv_archived_mixed_axes_replay_printed_roots_and_components(analysis):
+    from chem_compute_core.molecular_analysis import EV_NM
+    from test_molecular_spectra import GAUSS, ORCA_UV
+
+    root, call = analysis
+    gaussian = GAUSS.replace("  4 -> 5 0.700", "  4 -> 5 -0.600\n  3 -> 6 0.250\n  4 <- 5 -0.010")
+    state = (
+        " TD-DFT/TDA EXCITED STATES (SINGLETS)\n STATE 1: E= 0.110248 au 3.0000 eV\n"
+        "  3a -> 4a : 0.810000 (c= -0.900000)\n  2a -> 5a : 0.090000 (c= 0.300000)\n\n"
+    )
+    orca = ORCA_UV.replace("TDDFT\n", "TDDFT\n" + state)
+    sources = []
+    for engine, body, axis in [("gaussian", gaussian, "eV"), ("orca", orca, "nm")]:
+        path = root / (engine + "-uv-archive.out")
+        path.write_text(body)
+        sources.append(
+            dict(
+                path=path.name,
+                engine=engine,
+                method="B3LYP",
+                basis="def2-SVP",
+                kind="uv_vis",
+                fwhm=0.22,
+                options=dict(axis=axis, samples=201, normalize=True),
+            )
+        )
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, detail="compact"),
+        output_path="archived-uv.json",
+        plot_path="unmatched-axes.plot.json",
+    )
+    assert saved["plot"]["status"] == "blocked"
+    template = call(operation="load", path=saved["path"])["uv_template"]
+    assert template["parameters"] == {"expected_sha256": saved["sha256"], "cases": [0, 1]}
+    archive = root / saved["path"]
+    original = archive.read_bytes()
+    old = json.loads(original)
+    assert all("points" not in row for row in old["rows"])
+    for source in sources:
+        path = root / source["path"]
+        path.rename(path.with_suffix(".moved"))
+    options = dict(
+        expected_sha256=saved["sha256"],
+        cases=[1, 0],
+        axis="nm",
+        fwhm=0.18,
+        bounds=[270.0, 510.0],
+        samples=121,
+    )
+    assign = dict(
+        left=0, right=1, root_pairs=[[2, 2]], assignment_evidence="synthetic assigned pair"
+    )
+    args = dict(template, parameters=options)
+    view = call(**args)
+    options.update(wavelength_density=True, comparisons=[assign, dict(assign, root_pairs=[[1, 2]])])
+    chart = "replayed-uv.plot.json"
+    receipt = call(**args, output_path="replayed-uv.json", plot_path=chart)
+    assert receipt["plot"]["status"] == "saved", receipt
+    replay = call(operation="load", path=receipt["path"])["document"]
+    assert replay["parsed_segments"] == 0 and archive.read_bytes() == original
+    assert replay["archive_source"]["sha256"] == saved["sha256"]
+    checked, wrong = replay["comparisons"]
+    assert wrong["reason"] == "two_available_printed_uv_roots_required"
+    (line,) = checked["lines"]
+    assert (line["left_root"], line["right_root"]) == (2, 2)
+    assert (line["left_index"], line["right_index"]) == (0, 1)
+    assert line["delta_x"] == pytest.approx(EV_NM / 4 - EV_NM / 3)
+    assert line["delta_energy_ev"] == pytest.approx(1)
+    assert line["delta_oscillator_strength"] == pytest.approx(-0.1234)
+    tool = "visualization_scientific_plot"
+    plot = call(tool=tool, operation="load", path=chart)["document"]
+    for row, data, previous in zip(replay["rows"], plot["datasets"], view["rows"], strict=True):
+        source = old["rows"][row["case"]]
+        assert data["y_unit"] == "f/nm" and data["stick_unit"] == "f"
+        assert row["fwhm_unit"] == "eV" and row["normalization_divisor"] == 1
+        assert (
+            row["sha256"] == source["sha256"]
+            and row["archive_source"]["processing_id"] == source["processing_id"]
+        )
+        assert data["source"]["spectrum_parameters"]["archive_source"] == row["archive_source"]
+        assert data["source"]["spectrum_parameters"]["raw_sticks"] == row["sticks"]
+        assert [v["point_id"] for v in data["sticks"]] == [str(v["root"]) for v in source["sticks"]]
+        for point, prior in zip(data["points"], previous["points"], strict=True):
+            assert point["y"] == pytest.approx(prior["y"] * EV_NM / point["x"] ** 2)
+    orca_row, gau_row = replay["rows"]
+    assert orca_row["sticks"][1]["weight"] == 0
+    orb = orca_row["sticks"][0]["orbital_components"][0]
+    assert (
+        orb["printed_weight"] == 0.81 and orb["coefficient"] == -0.9 and orb["from_orbital"] == "3a"
+    )
+    printed = gau_row["sticks"][0]["orbital_components"]
+    assert [s["coefficient"] for s in printed] == [-0.6, 0.25, -0.01] and printed[-1][
+        "direction"
+    ] == "<-"
+    assert "printed_weight" not in printed[0]
+    call(operation="export_data", format="xlsx", path=receipt["path"], output_path="uv-pairs.xlsx")
+    book = load_workbook(root / "uv-pairs.xlsx", read_only=True)
+    headings, first, *_ = book["UV components"].values
+    assert (
+        first[headings.index("coefficient")] == -0.9
+        and first[headings.index("printed_weight")] == 0.81
+    )
+    assert "3a -> 4a" in orca.splitlines()[first[headings.index("file_line")] - 1]
+    headings, entry = book["Aligned lines"].values
+    assert entry[headings.index("delta_calculated_wavelength_nm")] == pytest.approx(line["delta_x"])
+    book.close()
+    old["rows"][0]["sticks"][0]["weight"] = 0.5
+    archive.write_text(json.dumps(old))
+    assert call(**args)["blockers"] == ["pinned_spectra_batch_required"]
+    options["expected_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert call(**args)["blockers"] == ["archived_uv_line_identity_mismatch"]
+
+
+def test_uv_archived_orca_ambiguous_configuration_does_not_hide_absorption():
+    from chem_compute_core.molecular_spectra import transitions
+    from test_molecular_spectra import ORCA_UV
+
+    one = " TD-DFT/TDA EXCITED STATES (SINGLETS)\n STATE 1: E= 0.110248 au 3.0000 eV\n  3a -> 4a : 0.810000 (c= -0.900000)\n\n"
+    for text in (one + one, one.replace("0.110248 au 3.0000", "0.100000 au 2.72114")):
+        root = transitions(ORCA_UV.replace("TDDFT\n", "TDDFT\n" + text), False)[0]
+        assert root["f"] == 0.1234 and "orbital_components" not in root
+        assert root["component_status"] in {"state_energy_mismatch", "state_not_uniquely_assigned"}

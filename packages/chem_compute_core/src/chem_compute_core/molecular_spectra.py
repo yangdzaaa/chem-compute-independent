@@ -217,6 +217,45 @@ def compare_magnetic(lines: list[dict[str, Any]], s: dict[str, Any]) -> None:
         line.update(experimental=ref, residual=line["x"] - ref["value"])
 
 
+
+def _orca_components(text: str, rows: list[dict[str, Any]], tokens: dict[int, str]) -> None:
+    """Keep raw printed weights and c values, not the wavefunction adapter's normalized amplitudes."""
+    if not tokens or not re.search(r"(?im)^\s*STATE\s+\d+:\s*E=", text):
+        return
+    from ._ester.orbitals import OrbitalError
+    from ._ester.orca_excitation import parse_orca_output, rounding
+
+    # The optional wavefunction adapter is untyped. Its parser returns all states and the final batch.
+    parse_states: Callable[[str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = parse_orca_output
+    half_unit: Callable[[str], float] = rounding
+    try:
+        states, selected = parse_states(text)
+    except OrbitalError as exc:
+        for row in rows:
+            row["component_status"] = exc.code
+        return
+    for row in rows:
+        state_id = row["root"]
+        matches = [state for state in selected if state["index"] == state_id]
+        spin = re.match(r"-(\d+)", row.get("symmetry") or "")
+        if (len(states) != len(selected) or len(matches) != 1 or not spin
+                or not re.fullmatch(r"0-\d+\S*", row["initial_state"])
+                or matches[0].get("multiplicity") != int(spin[1])):
+            row["component_status"] = "state_not_uniquely_assigned"
+            continue
+        state = matches[0]
+        # Account for the precision actually printed in each of the two eV columns.
+        if abs(state["energyEv"] - row["energy_ev"]) > half_unit(state["energyToken"]) + half_unit(tokens[state_id]):
+            row["component_status"] = "state_energy_mismatch"
+            continue
+        if state["weights"]:
+            row["orbital_components"] = [{
+                "from_orbital": str(w["fromIndex"]) + w["fromSpin"], "direction": "->",
+                "to_orbital": str(w["toIndex"]) + w["toSpin"], "sample_line": w["sourceLine"],
+                "printed_weight": w["weight"], "coefficient": w["amplitude"],
+            } for w in state["weights"]]
+
+
 def _orca_transitions(text):
     tables = re.split(ORCA_ABSORPTION, text)
     if len(tables) != 2:
@@ -240,12 +279,14 @@ def _orca_transitions(text):
     legacy_row = re.compile(rf"\s*(\d+)\s+({N})\s+({N})\s+({N})(?=\s|$)")
     modern_row = re.compile(rf"\s*(\S+)\s*->\s*(\d+)(\S*)\s+({N})\s+({N})\s+({N})\s+({N})(?=\s|$)")
     rows = []
+    energy_tokens = {}
     for line in lines[header + 2 :]:
         if re.fullmatch(r"\s*-+\s*", line):
             continue
         if modern and (match := modern_row.match(line)):
             initial, root, symmetry, ev, wavenumber, nm, intensity = match.groups()
             energy = num(ev)
+            energy_tokens[int(root)] = ev
             if abs(energy - num(wavenumber) * WAVENUMBER_EV) >= 0.002:
                 raise ValueError("inconsistent_orca_transition_energy_columns")
             rows.append(
@@ -289,6 +330,7 @@ def _orca_transitions(text):
                 )
             else:
                 raise ValueError("unverified_orca_transition_row")
+    _orca_components(tables[0], rows, energy_tokens)
     return rows
 
 
@@ -296,13 +338,18 @@ def transitions(text, gaussian):
     rows: list[dict[str, Any]] = []
     if gaussian:
         pattern = rf"(?m)^\s*Excited State\s+(\d+):\s+(\S+)\s+({N})\s+eV\s+({N})\s+nm\s+f=\s*({N})"
-        configuration = re.compile(rf"[ \t]*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})")
+        configuration = re.compile(rf"[ \t]*(\d+[AB]?)[ \t]*(->|<-)[ \t]*(\d+[AB]?)[ \t]+({N})")
         for hit in re.finditer(pattern, text):
             root, sym, e, nm, f = hit.groups()
             configs = []
+            components = []
             newline = text.find("\n", hit.end())
             while newline >= 0 and (m := configuration.match(text, newline + 1)):
-                configs.append((abs(num(m[3])), m[1] + "->" + m[2]))
+                value = num(m[4])
+                components.append(dict(from_orbital=m[1], direction=m[2], to_orbital=m[3],
+                                       coefficient=value, sample_line=text.count("\n", 0, newline) + 2))
+                if m[2] == "->":
+                    configs.append((abs(value), m[1] + "->" + m[3]))
                 newline = text.find("\n", m.end())
             configs.sort(reverse=True)
             dominant = (
@@ -315,6 +362,7 @@ def transitions(text, gaussian):
                     root=int(root),
                     symmetry=sym,
                     configuration=dominant,
+                    **({"orbital_components": components} if components else {}),
                     energy_ev=num(e),
                     wavelength_nm=num(nm),
                     f=num(f),
@@ -493,9 +541,83 @@ def printed_summary(segment, source, engine, printed, geometry_reader, *, observ
     return result
 
 
-def compare_sticks(request, rows):
+
+def archived_uv(
+    report: dict[str, Any], path: str, digest: str, selection: dict[str, Any],
+) -> dict[str, Any]:
+    """Rebroaden selected printed lines, never resample a displayed or normalized curve."""
+    if (not isinstance(report, dict) or report.get("schema_version") != "molecular.spectra.v1"
+            or selection.get("expected_sha256") != digest):
+        raise ValueError("pinned_spectra_batch_required")
+    options = {k: v for k, v in selection.items() if k not in ("expected_sha256", "cases", "comparisons")}
+    if ("fwhm" not in options or "axis" not in options
+            or options.keys() - {"fwhm", "axis", "peak_shape", "samples", "bounds", "normalize", "wavelength_density"}):
+        raise ValueError("explicit_uv_axis_and_fwhm_ev_required")
+    chosen = selection.get("cases")
+    if (not isinstance(chosen, list) or not chosen or any(type(i) is not int or i < 0 for i in chosen)
+            or len(set(chosen)) != len(chosen)):
+        raise ValueError("explicit_distinct_uv_case_ids_required")
+    origin = {"path": path, "sha256": digest, "analysis_id": report["analysis_id"]}
+    rows: list[dict[str, Any]] = []
+    for case in chosen:
+        candidates = [r for r in report["rows"] if r["case"] == case]
+        if len(candidates) != 1:
+            raise ValueError("unique_archived_uv_case_required")
+        old = candidates[0]
+        if (old["status"] != "available" or old["kind"] != "uv_vis" or old["parameters"]["kind"] != "uv_vis"
+                or not old["sticks"] or old.get("omitted") or old["x_unit"] not in ("eV", "nm")
+                or not old.get("sha256") or not old.get("path")):
+            raise ValueError("complete_archived_uv_transitions_required")
+        if (not isinstance(old.get("source"), dict) or old["parameters"]["axis"] != old["x_unit"]
+                or any(old["source"].get(k) != old.get(k) for k in ("path", "sha256", "segment", "sample_index", "reader"))):
+            raise ValueError("archived_uv_source_mismatch")
+        lines = old["sticks"]
+        roots = set()
+        for j, line in enumerate(lines):
+            ev, strength = line["energy_ev"], line["f"]
+            if (not finite(ev) or ev <= 0 or not finite(strength) or strength < 0
+                    or line["weight"] != strength or line["index"] != j
+                    or type(line.get("root")) is not int or line["root"] in roots
+                    or not math.isclose(line["x"], ev if old["x_unit"] == "eV" else EV_NM / ev, rel_tol=1e-12)):
+                raise ValueError("archived_uv_line_identity_mismatch")
+            if (not finite(line["wavelength_nm"]) or abs(EV_NM / ev - line["wavelength_nm"]) > 0.6
+                    or not finite(line["energy_cm1"]) or abs(line["energy_cm1"] * WAVENUMBER_EV - ev) >= 0.002
+                    or line.get("printed_wavenumber_cm1", line["energy_cm1"]) != line["energy_cm1"]):
+                raise ValueError("archived_uv_energy_columns_mismatch")
+            roots.add(line["root"])
+        binding = {**origin, "case": case, "processing_id": old["processing_id"], "parameters": old["parameters"]}
+        data = {"etenergies": [s["energy_ev"] / WAVENUMBER_EV for s in lines], "etoscs": [s["f"] for s in lines]}
+        curve = spectrum({"data": data, "analysis_id": old["analysis_id"], "engine": old["engine"]},
+                         kind="uv_vis", **options)
+        # Preserve the printed wavenumber, wavelength and raw oscillator separately from x and y.
+        for line, source in zip(curve["sticks"], lines, strict=True):
+            line.update({k: v for k, v in source.items() if k != "x"})
+            if "orbital_components" not in source:
+                line.setdefault("component_status", "not_recorded_in_archive")
+            if source.get("previous_case") not in chosen:
+                line.pop("previous_candidate_root", None)
+                line.pop("previous_case", None)
+        curve["processing_id"] = identity([VERSION, binding, curve["parameters"]])
+        current = {**old["request"], "fwhm": options["fwhm"], "options": {k: v for k, v in options.items() if k != "fwhm"}}
+        rows.append({**old, **curve, "request": current, "source": old["source"], "archive_source": binding})
+    compared = []
+    for request in selection.get("comparisons", []):
+        left, right = request["left"], request["right"]
+        if any(type(x) is not int or x not in chosen for x in (left, right)):
+            raise ValueError("comparison_requires_selected_archive_cases")
+        result = compare_sticks({**request, "left": chosen.index(left), "right": chosen.index(right)}, rows)
+        result.update(request=request, left=left, right=right)
+        compared.append(result)
+    return dict(
+        schema_version="molecular.spectra.v1", parsed_segments=0, processed_spectra=len(rows),
+        detail="full", rows=rows, comparisons=compared, weighted=[], scientifically_qualified=False,
+        archive_source=origin, analysis_id=identity([origin, rows, compared]),
+    )
+
+
+def compare_sticks(request: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Compare explicitly assigned lines in the physical axis reported by both spectra."""
-    result = {"request": request, "status": "blocked"}
+    result: dict[str, Any] = {"request": request, "status": "blocked"}
     try:
         left, right = request["left"], request["right"]
         if (
@@ -514,7 +636,16 @@ def compare_sticks(request, rows):
         evidence = request["assignment_evidence"]
         if not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("spectral_assignment_evidence_required")
-        pairs = request["pairs"]
+        pairs = request.get("pairs")
+        if "root_pairs" in request:
+            if a["kind"] != "uv_vis" or "pairs" in request:
+                raise ValueError("choose_printed_uv_roots_or_stick_indices")
+            maps = [{s["root"]: s["index"] for s in row["sticks"]} for row in (a, b)]
+            pairs = []
+            for pair in request["root_pairs"]:
+                if len(pair) != 2 or any(type(x) is not int or x not in d for x, d in zip(pair, maps, strict=True)):
+                    raise ValueError("two_available_printed_uv_roots_required")
+                pairs.append([maps[0][pair[0]], maps[1][pair[1]]])
         if not pairs:
             raise ValueError("spectral_line_pairs_required")
         limit = request.get("max_abs_delta")
@@ -545,8 +676,17 @@ def compare_sticks(request, rows):
             ):
                 raise ValueError("epr_frequency_or_direction_mismatch")
             delta = target["x"] - source["x"]
+            differences = {}
+            if a["kind"] == "uv_vis":
+                differences = dict(
+                    left_root=source["root"], right_root=target["root"],
+                    delta_energy_ev=target["energy_ev"] - source["energy_ev"],
+                    delta_calculated_wavelength_nm=EV_NM / target["energy_ev"] - EV_NM / source["energy_ev"],
+                    delta_oscillator_strength=target["weight"] - source["weight"],
+                )
             lines.append(
                 dict(
+                    **differences,
                     left_index=i,
                     right_index=j,
                     left_x=source["x"],

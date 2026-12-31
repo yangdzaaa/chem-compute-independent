@@ -526,6 +526,14 @@ class ProjectAnalysisService:
                 actions = ensemble_actions(document, request["path"], digest)
                 if actions:
                     loaded["ensemble_actions"] = actions
+            if (isinstance(document, dict) and document.get("schema_version") == "molecular.spectra.v1"
+                    and isinstance(document.get("rows"), list)):
+                cases = [row["case"] for row in document["rows"] if isinstance(row, dict)
+                         and row.get("kind") == "uv_vis" and row.get("status") == "available"
+                         and type(row.get("case")) is int and row["case"] >= 0 and row.get("sticks") and not row.get("omitted")]
+                if cases and len(set(cases)) == len(cases):
+                    loaded["uv_template"] = {"operation": "uv_vis", "path": request["path"],
+                                             "parameters": {"expected_sha256": digest, "cases": cases}}
             return loaded
         if operation == "save":
             document = request["document"]
@@ -611,6 +619,20 @@ class ProjectAnalysisService:
                 source={**animation, "mode_binding": binding, "frames": None},
             )
             return self._finish(request, scene.model_dump(mode="json"))
+        if operation == "uv_vis" and "cases" in (request.get("parameters") or {}):
+            from chem_compute_core.molecular_spectra import archived_uv
+
+            from chem_compute_ops.molecular_plots import batch_plot
+
+            if "document" in request or not request.get("path") or any(
+                request.get(key) and Path(request[key]) == Path(request["path"]) for key in ("output_path", "plot_path")
+            ):
+                raise ValueError("uv_archive_requires_saved_source_and_new_destinations")
+            raw, digest = self._source(request["path"])
+            replay = archived_uv(json.loads(raw), request["path"], digest, request["parameters"])
+            if request.get("plot_path"):
+                replay["plot"] = self._save_plot(request, batch_plot(replay, "sources"))
+            return self._finish(request, replay)
         paired_plot: ScientificPlot | None = None
         if operation == "export_data" and "plot_ensemble" in (request.get("parameters") or {}):
             from chem_compute_core.molecular_cycles import archived_populations

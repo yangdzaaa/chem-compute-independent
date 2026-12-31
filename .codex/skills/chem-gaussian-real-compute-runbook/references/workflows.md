@@ -430,6 +430,10 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 
 核对 UV-Vis 时在 `spectra_batch` 选择 `kind:"uv_vis"`。振动频率的 `scale_factor` 不适用，请省略。FWHM 始终以 eV 指定；`options.axis:"nm"` 默认仍显示 f/eV，只有 `wavelength_density:true` 才用雅可比转为 f/nm。离散跃迁的振子强度不乘雅可比。图稿 `source.spectrum_parameters.raw_sticks` 留有原根编号、能量和强度；`printed_wavenumber_cm1` 仅在确有打印值时提供。导入的 cclib 文档没有打印根编号时，使用数组索引并保留输入 `energy_cm1`。
 
+重画已保存的 `spectra_batch` 时，`load` 原报告，取回执 `uv_template`，按原始零基 `case` 选取 `parameters.cases`，补上 `axis`（eV 或 nm）、`fwhm`（eV）、可选的 `bounds`、`samples`、`wavelength_density`，另给新 `plot_path` 和 `output_path`。由存档跃迁按统一设置重新展宽，支持 compact 和原先不同坐标轴的行。不重读日志，不对原归一化曲线插值。原始 UV 表使用电偶极振子强度，显示归一化不改变棒线的 f。
+
+跨条件比较在 `parameters.comparisons` 给如 `[{"left":0,"right":1,"root_pairs":[[2,1]],"assignment_evidence":"填实际独立指认证据"}]`。这里指定**打印根编号**，不是旧 `pairs` 的列表索引；不按编号推断同一激发态。导出 XLSX 后看 `Aligned lines` 的右减左能量、计算波长及 f 差。新解析的 `UV components` 保留打印轨道标签、方向及带符号系数；ORCA 若可唯一匹配同一步的态还列出打印权重。只展示有证据的行，不把系数当百分比，不从旧存档的单一主组态反推。
+
 若要对照两个温度，请把两处 reaction_sha256 换为同一份温度表的实际摘要。提供 weighted 和 plot_path 时，图中每条曲线对应一个布居条件，不再默认画单个构象；任何一组不可用时不生成该图。若要单独核查原构象，指定 parameters.plot_series="sources" 并换一个图稿路径。图稿保留未缩放频率、构象来源和权重；0.97 仅用于频率轴，不改变强度权重。用 visualization_scientific_plot 的 load 打开图稿，export 输出 SVG；同一分析的 export_data 可在 XLSX 的 Weighted curves 按组、按点对账。Weighted members 每个构象一行，可用同组的 g_hartree、简并度与温度复算布居并区分热表路径与谱来源路径；requested_not_applied 只表示请求过该构象，未计入曲线。
 
 ```json mcp=visualization_molecular_analysis case=temperature_ir_plot

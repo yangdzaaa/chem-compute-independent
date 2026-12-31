@@ -90,6 +90,9 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
                 dataset.label += f" · {settings['case_id']}"
         elif settings["kind"] in {"uv_vis", "raman"}:
             dataset.source.spectrum_parameters["raw_sticks"] = row["sticks"]
+            if "archive_source" in row:
+                dataset.label = f"{row['engine'].upper()} · case {row['case']}"
+                dataset.source.spectrum_parameters["archive_source"] = row["archive_source"]
         if settings["kind"] == "nmr":
             evidence = dataset.source.spectrum_parameters
             if "isotope" in row["request"]:

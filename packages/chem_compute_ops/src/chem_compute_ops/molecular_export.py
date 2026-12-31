@@ -402,12 +402,22 @@ def molecular_sheets(book, document):
                 "unexpected_roots",
                 "observed_stick_count",
                 "processing_id",
+                *(["archive_source"] if "archive_source" in document else []),
                 *(["nmr_followup"] if any("nmr_followup" in row for row in rows) else []),
                 *(["task_id", "task_analysis_id", "calculation_id"]
                   if any("task_id" in row for row in rows) else []),
             ],
             rows,
         )
+        if any("orbital_components" in line for row in rows for line in row.get("sticks", [])):
+            table(
+                "UV components",
+                ["case", "engine", "root", "from_orbital", "direction", "to_orbital", "coefficient",
+                 "printed_weight", "sample_line", "file_line", "path", "sha256", "segment", "sample_index"],
+                ({**row, "root": line["root"], **part,
+                  "file_line": row["sample_start_line"] + part["sample_line"] - 1}
+                 for row in rows for line in row.get("sticks", []) for part in line.get("orbital_components", [])),
+            )
         if any("sample_shieldings" in row for row in rows):
             table(
                 "NMR shielding",
@@ -440,6 +450,7 @@ def molecular_sheets(book, document):
                     "wavelength_nm",
                     "symmetry",
                     "configuration",
+                    *(["component_status"] if any("component_status" in line for row in rows for line in row.get("sticks", [])) else []),
                     "previous_candidate_root",
                     "previous_case",
                     "atom_index",
@@ -498,6 +509,8 @@ def molecular_sheets(book, document):
                     "right_x",
                     "delta_x",
                     "within_limit",
+                    *(["left_root", "right_root", "delta_energy_ev", "delta_calculated_wavelength_nm",
+                       "delta_oscillator_strength"] if any(row.get("kind") == "uv_vis" for row in comparisons) else []),
                 ],
                 (
                     {"comparison": i, **line}
