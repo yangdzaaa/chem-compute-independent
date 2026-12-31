@@ -328,6 +328,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         ):
             raise ValueError("independent_molecular_single_point_required")
         return {**record, "route": route}
+    if role in {"stationary", "frequency", "optimization"} and _CONSTRAINTS.search(segment):
+        record["geometry_constraints"] = True
     if role in ("optimization", "frequency"):
         if (
             not frames
@@ -342,8 +344,6 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             energies = list(final_energy_records(segment))
             if energies:
                 check_optimization_tail(frames, [header.start() for header in headers], energies[-1][0])
-            if _CONSTRAINTS.search(segment):
-                record["geometry_constraints"] = True
             return {**record, "route": route}
         if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
             raise ValueError("independent_orca_frequency_required")

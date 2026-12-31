@@ -14,7 +14,7 @@ import numpy as np
 from scipy.constants import Avogadro, Boltzmann, R, atm
 from scipy.special import logsumexp
 
-from .molecular_analysis import finite, identity
+from .molecular_analysis import finite, identity, mode_identity
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import (
     _rmsd,
@@ -408,6 +408,8 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
             raise ValueError("printed_rotational_symmetry_number_missing")
         if row["rotational_symmetry_number"] != expected:
             raise ValueError("rotational_symmetry_number_mismatch")
+    if ts and record.get("geometry_constraints"):
+        raise ValueError("unconstrained_transition_state_required")
     if ts and (minimum := p.get("ts_min_abs_imaginary_cm1")) is not None:
         if not finite(minimum) or minimum <= 0:
             raise ValueError("positive_ts_imaginary_frequency_threshold_required")
@@ -757,6 +759,7 @@ def _paired_hess(record: dict[str, Any], parsed: dict[str, Any]) -> dict[str, An
     modes = data.get("vibfreqs", [])
     removed = len(modes) - len(printed)
     if (removed not in (5, 6) or any(abs(f) > 0.05 for f in modes[:removed])
+            or any(a * b <= 0 for a, b in zip(modes[removed:], printed, strict=True))
             or not np.allclose(modes[removed:], printed, rtol=0, atol=0.05)):
         raise ValueError("orca_hess_frequency_inventory_mismatch")
     for key, reference, limit in (
@@ -767,6 +770,29 @@ def _paired_hess(record: dict[str, Any], parsed: dict[str, Any]) -> dict[str, An
     # Atom ordering and coordinates are checked against the mapped TS by
     # check_initial_direction before projecting either IRC displacement.
     return data
+
+
+def _vibration_request(
+    engine: str, row: dict[str, Any], data: dict[str, Any], order: list[int],
+) -> dict[str, Any]:
+    match = row["irc_mode_alignment"]
+    source = row.get("irc_mode_source", row)
+    witnesses: dict[str, str] = {}
+    for record in [row, *row["irc"]["records"].values()]:
+        for file in (record, record.get("optimization"), record.get("trajectory")):
+            if file:
+                witnesses[file["path"]] = file["sha256"]
+    binding = dict(
+        engine=engine, path=source["path"], sha256=source["sha256"], segment_index=source.get("segment_index", 0),
+        mode_index=match["source_mode_index"], frequency_cm1=match["source_frequency_cm1"],
+        thermal_mode_index=row["imaginary_modes"][0]["mode_index"], thermal_segment_index=row["segment_index"],
+        thermal_path=row["path"], atom_map=order, witnesses=witnesses,
+    )
+    binding["displacement_digest"] = mode_identity(data, binding)
+    return dict(
+        operation="vibration", engine=engine, source_path=source["path"], segment_index=binding["segment_index"],
+        parameters=dict(mode_index=match["source_mode_index"], amplitude_angstrom=.1, mode_binding=binding),
+    )
 
 
 def reaction_batch(engine, version, p, source, reader):
@@ -866,6 +892,8 @@ def reaction_batch(engine, version, p, source, reader):
                 if "candidate_id" in reference:
                     binding["candidate_id"] = reference["candidate_id"]
             record["optimization"] = binding
+            if optimized.get("geometry_constraints"):
+                record["geometry_constraints"] = True
         return record
 
     conformers = []
@@ -1185,6 +1213,7 @@ def reaction_batch(engine, version, p, source, reader):
                             row["irc_mode_alignment"] = check_initial_direction(
                                 data, row["imaginary_cm1"][0], frame, order, path, overlap_limit
                             )
+                            row["vibration_request"] = _vibration_request(engine, row, data, order)
                         except ValueError as exc:
                             row["irc_mode_recovery"] = mode_recovery(str(exc))
                             raise

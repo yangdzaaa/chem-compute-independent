@@ -367,6 +367,8 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         role in {"stationary", "optimization"} and re.search(r"(?i)\b(?:TS|QST[23])\b", route)
     ):
         review_saddle_forces(segment)
+    if role in {"stationary", "frequency", "optimization"} and _CONSTRAINT_OPTIONS.search(route):
+        record["geometry_constraints"] = True
     if role in ("optimization", "frequency"):
         if (
             not frames
@@ -380,8 +382,6 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
                 raise ValueError("gaussian_optimized_reference_unavailable")
             if (energy := segment.rfind("SCF Done:")) >= 0:
                 check_optimization_tail(frames, [header.start() for header in headers], energy)
-            if _CONSTRAINT_OPTIONS.search(route):
-                record["geometry_constraints"] = True
             return {**record, "route": route}
         # G16 may repeat the stationarity message after its frequency table
         # even for an explicit Freq Geom=AllCheck step with no optimization.

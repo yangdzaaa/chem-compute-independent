@@ -274,6 +274,43 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
         "parameters": parameters, "analysis_id":document["analysis_id"], "processing_id": identity([VERSION, document["analysis_id"], parameters])}
 
 
+def mode_identity(data: dict[str, Any], binding: dict[str, Any]) -> str:
+    """Bind the displayed eigenvector to the reviewed final geometry and source ordering."""
+    index = binding["mode_index"]
+    return identity(scientific_json([
+        binding, data["atomnos"], data["atomcoords"][-1], data["vibfreqs"], data["vibdisps"][index],
+    ]))
+
+
+def checked_mode_document(document: dict[str, Any], parameters: dict[str, Any]) -> dict[str, Any]:
+    """Only the display amplitude and animation length are editable in a pinned request."""
+    binding = dict(parameters["mode_binding"])
+    digest = binding.pop("displacement_digest")
+    data = document["data"]
+    index = binding["mode_index"]
+    mapping = binding["atom_map"]
+    source = document["source"]
+    if (
+        set(parameters) - {"mode_binding", "mode_index", "amplitude_angstrom", "frame_count"}
+        or type(index) is not int or index != parameters["mode_index"]
+        or not 0 <= index < len(data.get("vibfreqs", []))
+        or len(data.get("vibdisps", [])) != len(data["vibfreqs"])
+        or not data["vibfreqs"][index] == binding["frequency_cm1"] < 0
+        or document["engine"] != binding["engine"]
+        or any(binding[key] != source.get(key) for key in ("sha256", "path", "segment_index"))
+        or any(type(i) is not int for i in mapping)
+        or sorted(mapping) != list(range(len(data["atomnos"])))
+        or digest != mode_identity(data, binding)
+    ):
+        raise ValueError("vibration_source_or_mode_mismatch")
+    # Never mutate the cached source. The frame and displacement are mapped together.
+    mapped = {**data, "atomnos": [data["atomnos"][i] for i in mapping],
+              "atomcoords": [[data["atomcoords"][-1][i] for i in mapping]],
+              "vibdisps": list(data["vibdisps"])}
+    mapped["vibdisps"][index] = [data["vibdisps"][index][i] for i in mapping]
+    return {**document, "data": mapped}
+
+
 def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_angstrom: float,
     frame_count: int = 24, frame_index: int = -1, displacement_convention: str = "cartesian",
 ) -> dict[str, Any]:

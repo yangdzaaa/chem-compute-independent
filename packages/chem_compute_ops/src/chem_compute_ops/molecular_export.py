@@ -150,7 +150,7 @@ def molecular_sheets(book, document):
              "external_rotor", "integrated_rotor", "lower_bound_kj_mol", "imaginary_cm1", "expected_mode_count",
              "spin_check", "state", "route", "optimization", "single_point", "single_point_rmsd_angstrom",
              "energy_scope", "layer_model", "segment", "analysis_id", "stationary_identity",
-             "irc_mode_source", "irc_mode_alignment"],
+             "irc_mode_source", "irc_mode_alignment", "vibration_request"],
             ({**row, **context(run)} for run in runs for row in run.get("conformers", [])),
         )
         table(
@@ -764,6 +764,7 @@ def molecular_sheets(book, document):
             "imaginary_cm1",
             "imaginary_modes",
             "irc_mode_alignment",
+            "vibration_request",
             "isotope_masses_amu",
             "expected_mode_count",
             "spin_check",

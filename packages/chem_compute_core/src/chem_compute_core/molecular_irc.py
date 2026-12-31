@@ -479,10 +479,10 @@ def check_initial_direction(
     """Compare the signed change in pair distances, independent of rigid orientation."""
     if not finite(limit) or not 0 < limit <= 1:
         raise ValueError("invalid_irc_mode_overlap_threshold")
-    matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if abs(f - mode_cm1) <= 0.1]
+    matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if finite(f) and f < 0 and abs(f - mode_cm1) <= 0.1]
     displacements = data.get("vibdisps") or []
     coordinates = data.get("atomcoords") or []
-    if len(matches) != 1 or matches[0] >= len(displacements) or not coordinates:
+    if len(matches) != 1 or len(displacements) != len(data.get("vibfreqs", [])) or not coordinates:
         raise ValueError("printed_imaginary_displacement_unavailable")
     numbers, xyz = frame
     parsed = np.asarray(coordinates[-1], dtype=float)
@@ -512,4 +512,5 @@ def check_initial_direction(
     if overlap["forward"] * overlap["reverse"] > -(limit * limit) or min(map(abs, overlap.values())) < limit:
         raise ValueError("irc_initial_displacements_off_imaginary_mode")
     return {"signed_overlap": overlap, "min_abs_overlap": limit, "coordinates": "pair_distances",
-            "frequency_cm1": mode_cm1}
+            "frequency_cm1": mode_cm1, "source_mode_index": matches[0],
+            "source_frequency_cm1": data["vibfreqs"][matches[0]]}

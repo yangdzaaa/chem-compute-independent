@@ -729,6 +729,12 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     assert "1.860000" in (root / gate["structures"]["product"]["path"]).read_text()
     report = call(**gate["reaction_request"])
     assert report["status"] == "complete", report["conformers"][-1]
+    vibration = report["conformers"][-1]["vibration_request"]
+    assert vibration["parameters"]["mode_index"] == 0
+    vibration["parameters"]["frame_count"] = 4
+    movie = call(**vibration)
+    assert movie["source"]["frequency_cm1"] == -100
+    assert [frame[2][0] for frame in movie["frames"]] == pytest.approx([1.4, 1.5, 1.4, 1.3])
     overlap = report["conformers"][-1]["irc_mode_alignment"]["signed_overlap"]
     assert overlap == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
     reverse = root / "reverse.out"
@@ -738,7 +744,8 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     assert "forward_barrier_kj_mol" not in wrong["reactions"][0]
 
 
-def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
+@pytest.mark.parametrize("linear", [True, False])
+def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear):
     from ase.units import Bohr
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
 
@@ -750,18 +757,26 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
     masses = (" NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.011 0 0 0\n"
               " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 1.008 0 0 0\n\n")
     output.write_text(masses + output.read_text())
+    mode = 5 if linear else 6
+    y = 0 if linear else .2
+    if not linear:
+        for path in (output, reverse, root / "forward.out"):
+            text = path.read_text().replace("5: -100", "5: 0").replace("6: 200", "6: -100")
+            for x in ("1.3", "1.4", "1.5"):
+                text = text.replace(f"H {x} 0 0", f"H {x} 0.2 0")
+            path.write_text(text)
     lines = [
         "$charge", "0", "$multiplicity", "2", "$act_energy", "-112.5", "$actual_temperature", "298.15",
-        "$atoms", "3", "C 12.011 0 0 0", f"O 15.999 {2.8 / Bohr:.10f} 0 0", f"H 1.008 {1.4 / Bohr:.10f} 0 0",
+        "$atoms", "3", "C 12.011 0 0 0", f"O 15.999 {2.8 / Bohr:.10f} 0 0", f"H 1.008 {1.4 / Bohr:.10f} {y / Bohr:.10f} 0",
         "$vibrational_frequencies", "9",
     ]
-    lines.extend(f"{i} {f}" for i, f in enumerate([0] * 5 + [-100, 200, 300, 400]))
+    lines.extend(f"{i} {f}" for i, f in enumerate([0] * mode + [-100] + ([200] if linear else []) + [300, 400]))
     lines.extend(["$normal_modes", "9 9"])
     for block in (range(5), range(5, 9)):
         lines.append(" ".join(map(str, block)))
         for i in range(9):
-            # Synthetic coordinate basis: mode 5 points along the transferring H's x axis.
-            row = [int(i == {5: 6, 6: 5}.get(j, j)) for j in block]
+            # Synthetic coordinate basis: the negative mode points along the transferring H's x axis.
+            row = [int(i == {mode: 6, 6: mode}.get(j, j)) for j in block]
             lines.append(" ".join(map(str, [i, *row])))
     original = "\n".join([*lines, "$end", ""])
     hess = root / "ts.hess"
@@ -771,6 +786,11 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
     request = _example("orca", "irc_barrier")
     prepare = request["parameters"]["prepare"]
     prepare["write_stationary_xyz"] = False
+    if not linear:
+        prepare["parent_atom_map"] = [1, 0, 2]
+        prepare["irc"].update(atomnos=[8, 6, 1], expected_bonds={"reactant": [[1, 2]], "product": [[0, 2]]})
+        for item in (*prepare["paths"].values(), *prepare["minima"].values()):
+            item["atom_map"] = [1, 0, 2]
     prepare["thermal"].update(irc_min_abs_mode_overlap=0.9,
                               irc_mode_source={"path": hess.name, "expected_sha256": digest})
     bound = call(**request)["reaction_request"]
@@ -778,17 +798,42 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
     ts = report["conformers"][-1]
     assert report["status"] == "complete", ts
     assert ts["irc_mode_source"] == dict(path=hess.name, sha256=digest, role="displacements_only")
-    assert ts["irc_mode_alignment"]["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1})
+    assert ts["irc_mode_alignment"]["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1}, abs=.001)
     assert ts["printed_g_hartree"] == -112.44 and ts["electronic_hartree"] == -112.5
-    call(operation="export_data", document=report, format="xlsx", output_path="orca-mode.xlsx")
-    book = load_workbook(root / "orca-mode.xlsx", read_only=True)
+    workbook = f"orca-mode-{mode}.xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=workbook)
+    book = load_workbook(root / workbook, read_only=True)
     headings, _, _, values = book["Conformers"].values
     exported = dict(zip(headings, values, strict=True))
     assert json.loads(exported["irc_mode_source"]) == ts["irc_mode_source"]
+    vibration = json.loads(exported["vibration_request"])
     book.close()
-    hess.write_text(original + "\n")
-    assert call(**bound)["conformers"][-1]["reason"] == "orca_hess_source_revision_mismatch"
+    assert ts["imaginary_modes"][0]["mode_index"] == 0 and vibration["parameters"]["mode_index"] == mode
+    vibration["parameters"]["frame_count"] = 4
+    scene = call(**vibration)
+    assert scene["source"]["frequency_cm1"] == -100
+    assert scene["atomnos"] == prepare["irc"]["atomnos"]
+    assert [frame[2][0] for frame in scene["frames"]] == pytest.approx([1.4, 1.5, 1.4, 1.3])
+    assert all(frame[:2] == scene["frames"][0][:2] for frame in scene["frames"])
+    direct = call(operation="vibration", document=imported["document"],
+                  parameters=dict(mode_index=0, amplitude_angstrom=.1, frame_count=4))
+    assert direct["source"]["frequency_cm1"] == 0
+    changed = deepcopy(vibration)
+    changed["parameters"]["mode_index"] = 0
+    assert call(**changed)["reason"] == "vibration_source_or_mode_mismatch"
     member = bound["parameters"]["species"]["ts"]["conformers"][0]
+    text = output.read_text()
+    output.write_text("Number of active constraints ... 1\n" + text)
+    assert call(**vibration)["reason"] == "vibration_witness_revision_mismatch"
+    revised = deepcopy(bound)
+    revised["parameters"]["species"]["ts"]["conformers"][0]["expected_sha256"] = hashlib.sha256(
+        output.read_bytes()).hexdigest()
+    constrained = call(**revised)["conformers"][-1]
+    assert constrained["reason"] == "unconstrained_transition_state_required" and "vibration_request" not in constrained
+    output.write_text(text)
+    hess.write_text(original + "\n")
+    assert call(**vibration)["reason"] == "vibration_source_or_mode_mismatch"
+    assert call(**bound)["conformers"][-1]["reason"] == "orca_hess_source_revision_mismatch"
     for old, new, reason in [
         ("$multiplicity\n2", "$multiplicity\n4", "orca_hess_electronic_state_unconfirmed"),
         ("C 12.011", "C 13.011", "orca_hess_masses_unconfirmed"),

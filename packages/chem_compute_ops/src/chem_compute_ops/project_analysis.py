@@ -78,7 +78,7 @@ class ProjectAnalysisService:
         return {"status": "saved", "path": path, "sha256": saved["hash"],
             "analysis_id": document.get("analysis_id"), "schema_version": document.get("schema_version")}
 
-    def _source(self, path):
+    def _source(self, path: str) -> tuple[bytes, str]:
         with self.files.open_binary(path) as stream:
             before = os.fstat(stream.fileno())
             raw = stream.read()
@@ -404,6 +404,28 @@ class ProjectAnalysisService:
             return self._finish(request,batch(self,request))
         if operation in {"wavefunction", "multiwfn"}:
             return self._wavefunction(request)
+        if operation == "vibration" and request.get("source_path"):
+            parameters = dict(request.get("parameters") or {})
+            binding = parameters.get("mode_binding")
+            if not isinstance(binding, dict) or any(k in request for k in ("path", "document", "task_id")):
+                raise ValueError("vibration_requires_one_bound_mode_source")
+            try:
+                for filename, digest in binding["witnesses"].items():
+                    if filename != request["source_path"] and self._source(filename)[1] != digest:
+                        raise ValueError("vibration_witness_revision_mismatch")
+                imported = self.execute(dict(operation="import", engine=request["engine"],
+                                             source_path=request["source_path"], segment_index=request["segment_index"]))
+                mapped = molecular.checked_mode_document(imported["document"], parameters)
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, ProjectFileError) as exc:
+                return {"status": "blocked", "reason": str(exc)}
+            parameters.pop("mode_binding")
+            animation = molecular.vibration_frames(mapped, **parameters)
+            scene = MolecularScene(
+                scene_id=mapped["analysis_id"] + ".mode." + str(parameters["mode_index"]),
+                atomnos=animation["atomnos"], frames=animation["frames"],
+                source={**animation, "mode_binding": binding, "frames": None},
+            )
+            return self._finish(request, scene.model_dump(mode="json"))
         document = request.get("document") or self._load(request["path"])
         if document.get("schema_version") == molecular.VERSION:
             expected = "analysis." + molecular.identity({key: value for key, value in document.items() if key != "analysis_id"})

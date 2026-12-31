@@ -48,7 +48,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v47"
+VERSION = "orca.scientific-reader.v48"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
