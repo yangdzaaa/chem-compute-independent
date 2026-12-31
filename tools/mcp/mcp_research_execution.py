@@ -184,7 +184,8 @@ def _run_queued_research(
 
 
 def _run_persisted_research(
-    store, plan: JsonDict, request, *, previous=None, dispatch_limit: int = 1
+    store, plan: JsonDict, request, *, previous=None, dispatch_limit: int = 1,
+    reused_analyses=(),
 ) -> JsonDict:
     if plan.get("execution_backend") == "queue":
         return _run_queued_research(store, plan, dispatch_limit=dispatch_limit)
@@ -205,7 +206,7 @@ def _run_persisted_research(
         "plan_id": plan_id,
         "completed_steps": [step.model_dump(mode="json") for step in previous.completed_steps]
         if previous
-        else [],
+        else [step.model_dump(mode="json") for step in reused_analyses],
         "current_stage": previous.current_stage if previous else None,
         "next_action": "正在推进;进程中断后先对账,禁止自动重放。",
     }
@@ -255,6 +256,7 @@ def _run_persisted_research(
             request,
             invoke_project_tool,
             plan_id=plan_id,
+            initial_completed_steps=reused_analyses,
             recipe_registry=recipe_registry,
         )
     )
@@ -264,6 +266,12 @@ def _run_persisted_research(
         "can_promote_to_success": False,
         "publication_ready": False,
     }
+    if reused_analyses:
+        # Seeding the executor with a subset must not reorder the returned batch.
+        from chem_compute_campaign.autonomous_orchestration import _topological_order
+
+        order = {step.step_id: i for i, step in enumerate(_topological_order(request.steps))}
+        compact["completed_steps"].sort(key=lambda row: order[row["step_id"]])
     payload = {**compact, "plan": _research_plan_view(plan)}
     try:
         store.write_receipt(plan_id, compact)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 
 from chem_mcp_shared import JsonDict
 from mcp_profiles import REGISTERED_RECIPE_IDS as REGISTERED_RECIPE_IDS
@@ -20,6 +21,10 @@ from mcp_research_context import (
     _revised_research_scope,
 )
 from mcp_research_execution import _run_persisted_research, _run_queued_research
+
+if TYPE_CHECKING:
+    from chem_compute_campaign.autonomous_models import AutonomousStepResult, AutonomousToolStep
+    from chem_compute_ops.research_plan_store import ResearchPlanStore
 
 
 def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
@@ -244,6 +249,14 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 latest = saved.get("latest_receipt")
                 reuse_screening = False
                 execution_request = request.model_copy(update={"steps": plan.steps})
+                reused_analyses: tuple[AutonomousStepResult, ...] = ()
+                if (latest and latest.get("status") in {"completed", "partial_failed", "blocked", "failed"}
+                        and request.steps and not recipe_id and execution_backend != "queue"
+                        and len(plan.steps) > 1 and all(_local_analysis(step) for step in plan.steps)):
+                    plan_payload, saved, reused_analyses = _reopen_local_batch(
+                        store, plan_payload, saved, plan.steps, objective.get("active_plan_id")
+                    )
+                    latest = saved.get("latest_receipt")
                 if latest and not recipe_id and len(plan.steps) == 1:
                     step = plan.steps[0]
                     if step.tool_name == "chem_compute_project_status" or (
@@ -322,7 +335,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                         "plan_persistence": {"status": "saved", "recoverable": True},
                     }
                 return _run_persisted_research(
-                    store, plan_payload, execution_request, dispatch_limit=dispatch_limit
+                    store, plan_payload, execution_request, dispatch_limit=dispatch_limit,
+                    reused_analyses=reused_analyses,
                 )
     except (ValueError, OSError, TypeError) as exc:
         persistence = _research_persistence_error(exc)
@@ -359,7 +373,11 @@ def _same_analysis(receipt: JsonDict, identity: JsonDict, engine: str) -> bool:
     if (receipt.get("status") != "completed" or len(steps) != 1
             or steps[0].get("tool_name") != "chem_compute_project_analyze"):
         return False
-    result = steps[0].get("result") or {}
+    return _matches_source(steps[0], identity, engine)
+
+
+def _matches_source(record: JsonDict, identity: JsonDict, engine: str) -> bool:
+    result = record.get("result") or {}
     if result.get("engine") != engine or result.get("output_identity") != identity:
         return False
     if engine == "orca":
@@ -367,6 +385,92 @@ def _same_analysis(receipt: JsonDict, identity: JsonDict, engine: str) -> bool:
 
         return bool(result.get("parser_contract") == VERSION)
     return True
+
+
+def _local_analysis(step: AutonomousToolStep) -> bool:
+    args = step.arguments
+    engine = args.get("engine")
+    return bool(
+        step.tool_name == "chem_compute_project_analyze" and step.stage_kind in {"analyze", "operation"}
+        and args.get("backend") == "local" and args.get("execute") is True
+        and engine in {"gaussian", "orca", "vasp"}
+        and args.get("vasp_output_dir" if engine == "vasp" else "log_path")
+    )
+
+
+def _reopen_local_batch(
+    store: ResearchPlanStore, plan: JsonDict, saved: JsonDict,
+    steps: list[AutonomousToolStep], active_id: str | None,
+) -> tuple[JsonDict, JsonDict, tuple[AutonomousStepResult, ...]]:
+    """Revalidate parser inputs under the original plan lock, never replay job tools."""
+    from chem_compute_campaign.autonomous_orchestration import (
+        AutonomousStepResult,
+        _step_succeeded,
+        _topological_order,
+    )
+
+    ordered = _topological_order(steps)
+    identities: JsonDict = {}
+    contracts = {}
+    for step in ordered:
+        if step.arguments["engine"] == "orca":
+            from chem_compute_orca.scientific_reader import VERSION
+
+            contracts["orca"] = VERSION
+        try:
+            identities[step.step_id] = _research_local_output_identity(step.arguments, store.project_root)
+        except (ValueError, OSError):
+            # Leave this branch to the scoped parser; unrelated outputs remain usable.
+            identities[step.step_id] = None
+
+    def reusable(source: JsonDict) -> tuple[AutonomousStepResult, ...]:
+        receipt = source.get("latest_receipt") or {}
+        records = {r["step_id"]: r for r in receipt.get("completed_steps", [])}
+        valid: dict[str, AutonomousStepResult] = {}
+        for step in ordered:
+            key = step.step_id
+            record = records.get(key)
+            if (record and record["tool_name"] == step.tool_name and identities[key]
+                    and all(parent in valid for parent in step.depends_on + step.after_terminal)
+                    and _matches_source(record, identities[key], step.arguments["engine"])):
+                parsed = AutonomousStepResult.model_validate(record)
+                if _step_succeeded(step, parsed):
+                    valid[key] = parsed
+        return tuple(valid.values())
+
+    prior = reusable(saved)
+    receipt = saved["latest_receipt"]
+    missing = {key for key in receipt.get("failed_steps", []) if identities.get(key) is None}
+    if (receipt["status"] in {"completed", "partial_failed"}
+            and len(prior) + len(missing) + len(receipt.get("skipped_steps", [])) == len(ordered)):
+        return plan, saved, ()
+    parent = plan["plan_id"]
+    digest = hashlib.sha256(json.dumps([parent, identities, contracts], sort_keys=True).encode())
+    while True:
+        child = {**plan, "parent_plan_id": parent, "plan_id": "research-plan." + digest.hexdigest()[:24]}
+        store.write(child)
+        revision = store.read(child["plan_id"])
+        if revision is None:
+            raise ValueError("research_plan_missing")
+        existing = revision.get("latest_receipt")
+        if not existing:
+            break
+        if existing.get("status") not in {"completed", "partial_failed"}:
+            return child, revision, ()
+        expected = len(ordered) - len(existing["failed_steps"]) - len(existing["skipped_steps"])
+        if len(reusable(revision)) == expected:
+            return child, revision, ()
+        # A replacement between fingerprinting and parsing can leave an unrelated
+        # result under this key. Keep it as history and address the next revision.
+        digest.update(child["plan_id"].encode())
+    # The active sibling can contain a repaired branch absent from the original receipt.
+    if active_id and active_id != parent:
+        active = store.read(active_id)
+        if (active and active.get("parent_plan_id") == parent and active["steps"] == saved["steps"]
+                and (active.get("latest_receipt") or {}).get("status")
+                in {"completed", "partial_failed", "failed", "blocked"}):
+            prior = reusable(active)
+    return child, revision, prior
 
 
 def chem_compute_research_replan(arguments: JsonDict) -> JsonDict:
