@@ -632,6 +632,36 @@ def test_matched_irc_to_openable_structures_and_pinned_barrier(analysis, engine)
         content = (root / job["input"]["path"]).read_text()
         assert "Opt Freq" in content
         assert ("1.850000" if job["expected_endpoint"] == "product" else "1.080000") in content
+    # The user declared forward=product, but this branch returned to the reactant.
+    # A trajectory label must not turn a second reactant into a product input.
+    duplicate = root / "forward.out"
+    original = duplicate.read_text()
+    duplicate.write_text(original.replace("1.85", "1.08"))
+    repeated = deepcopy(request)
+    repeated["output_stem"] = "same-end-" + engine
+    bad_end = call(**repeated)
+    assert [j["direction"] for j in bad_end["jobs"]] == ["reverse"]
+    assert bad_end["directions"]["forward"]["reason"] == "irc_terminal_connectivity_mismatch"
+    assert bad_end["directions"]["forward"]["terminal_bonds"] == settings["irc"]["expected_bonds"]["reactant"]
+    assert not list(root.glob(repeated["output_stem"] + "-forward*"))
+    assert "assignment_candidate" not in bad_end
+    reverse = root / "reverse.out"
+    before = reverse.read_text()
+    reverse.write_text(before.replace("1.08", "1.85"))
+    repeated["output_stem"] = "swapped-" + engine
+    swapped = call(**repeated)
+    assert swapped["jobs"] == [] and not list(root.glob(repeated["output_stem"] + "*"))
+    assert swapped["assignment_candidate"] == {"forward": "reactant", "reverse": "product"}
+    revised = repeated["parameters"]["prepare"]
+    revised["irc"]["expected_assignment"] = swapped["assignment_candidate"]
+    resumed = call(**repeated)
+    assert {j["direction"]: j["expected_endpoint"] for j in resumed["jobs"]} == swapped["assignment_candidate"]
+    revised["minima"] = minima
+    reviewed = call(**repeated)
+    assert reviewed["endpoint_check"]["assignment"] == swapped["assignment_candidate"]
+    assert call(**reviewed["reaction_request"])["status"] == "complete"
+    reverse.write_text(before)
+    duplicate.write_text(original)
     settings["minima"] = minima
     done = call(**request)
     assert done["status"] == "endpoints_matched" and done["jobs"] == []

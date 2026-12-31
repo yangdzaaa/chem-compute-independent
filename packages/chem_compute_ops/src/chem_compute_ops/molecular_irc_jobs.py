@@ -16,6 +16,7 @@ from chem_compute_core.molecular_irc import (
     check_minimum_modes,
     check_model,
     check_spin,
+    expected_bonds,
     mapped_frames,
     mode_recovery,
     molecular_bonds,
@@ -450,6 +451,32 @@ def _next_jobs(service, request, settings, stem):
                 rows[direction].update(status=status, reason=result["mode_check"].get("reason", status))
                 plans.pop(direction, None)
             frequency_seeds.clear()
+    if "expected_bonds" in irc:
+        # A direction label is not an endpoint identity. Use exactly the same
+        # mapped terminal connectivity that the final assignment will require.
+        observed = {}
+        for direction in directions:
+            if direction not in frequency_seeds and plans.get(direction, (None,))[0] != "endpoint":
+                continue
+            side = assignment[direction]
+            try:
+                scale = irc["bond_scale"]
+                if not finite(scale) or scale <= 0:
+                    raise ValueError("positive_irc_bond_scale_required")
+                bonds = molecular_bonds(numbers, path_geometry[direction][-1], scale)
+                wanted = expected_bonds(irc, side)
+                observed[direction] = (bonds, wanted)
+                rows[direction].update(terminal_bonds=bonds, expected_bonds=wanted)
+                if bonds != wanted:
+                    raise ValueError("irc_terminal_connectivity_mismatch")
+            except _OUTPUT_ERRORS as exc:
+                rows[direction].update(status="blocked", reason=str(exc))
+                plans.pop(direction, None)
+                frequency_seeds.pop(direction, None)
+        if len(observed) == 2:
+            forward, reverse = observed["forward"], observed["reverse"]
+            if forward[0] != reverse[0] and forward == (reverse[1], reverse[0]):
+                result["assignment_candidate"] = {"forward": assignment["reverse"], "reverse": assignment["forward"]}
     for direction, (optimization, mapping) in frequency_seeds.items():
         side, row = assignment[direction], rows[direction]
         try:
@@ -550,10 +577,8 @@ def _frequency_job(
         scale = irc["bond_scale"]
         if not finite(scale) or scale <= 0:
             raise ValueError("positive_irc_bond_scale_required")
-        bonds = molecular_bonds(numbers, frame, scale)
         if (_rmsd(numbers, endpoint, frame) > irc["max_rmsd_angstrom"]
-                or bonds != molecular_bonds(numbers, endpoint, scale)
-                or bonds != sorted(sorted(b) for b in irc["expected_bonds"][role])):
+                or molecular_bonds(numbers, frame, scale) != molecular_bonds(numbers, endpoint, scale)):
             raise ValueError("optimized_geometry_does_not_match_irc_endpoint")
     text = record["inputs"]["frequency"]
     name = f"{stem}-{role}-freq-{tag[:10]}"

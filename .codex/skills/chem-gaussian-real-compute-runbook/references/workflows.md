@@ -130,6 +130,8 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 
 检查 `single_points.status` 与 `jobs`。回收后，把每项 `review_source` 加入 `output_summaries.parameters.sources`，补上实际 `path` 和所选 `segment_index`，设 `include_thermal_sources:true`。将各行 `thermal_source` 按 job 的 `role` 填回上例的 `prepare.single_points`（`reactant`、`ts`、`product`），不手抄能量。仅缺项会再次给出输入，混用标题或来源应重审。齐全后用返回的 `comparison_request` 调用本工具。基准 `thermal` 与校正 `corrected` 各自计算；只对完全相同的热源、路径与条件，按 G + E(SP) − E(原) 比较。XLSX 的 Comparisons 页和 `comparisons` 返回反应差值变化与正、逆势垒变化，均为校正减基准，单位 kJ/mol。核对 `runs` 各项状态，`ready_for_comparison` 本身不是计算结果。
 
+若 `phase:"next"` 的方向行出现 `irc_terminal_connectivity_mismatch`，按公共原子序检查 `terminal_bonds` 与 `expected_bonds`。方向标签不代表反应物或产物。两端恰好对调时只建议 `assignment_candidate`，不会交换方向或写错误的优化输入。确认编号、成键阈值和反应定义后才用该建议更新 `prepare.irc.expected_assignment` 并重新调用；两向回到同一侧时不推断分配。此筛查不替代最终优化、频率、立体化学与 RMSD 复核。
+
 若希望在端点优化前核对方向，沿用上例 `phase:"next"`，去掉未回收的 `minima` 项并显式给出 `thermal.irc_min_abs_mode_overlap`（例如 0.90）。单侧路径尚缺时只准备缺的 IRC，另一侧显示 `awaiting_opposite_irc`。两向均有时，先核对首步沿虚频位移引起的原子对距离变化是否反向。成功后在 `mode_check.signed_overlap` 查看有符号重叠，并用顶层 `vibration_request` 回看位移；同向或位移来源无法确认时不会生成端点优化或频率输入。正负号取决于本征向量约定，不能代替最终端点匹配。未声明重叠阈值仍按独立分支接续。
 
 在 `thermal` 明确设 `irc_min_abs_mode_overlap` 并通过两向首步核对后，可将热表 TS 构象行的 `vibration_request`（XLSX 的 Conformers 页同名 JSON）作为本工具参数直接回读位移动画，仅按需改 `parameters.amplitude_angstrom` 和 `frame_count`。热表 `imaginary_modes.mode_index` 索引已去掉刚体模式的频率表，**不是**原文件的位移列号。以 `irc_mode_alignment.source_mode_index` 和场景 `source.mode_binding` 复核实际模式、排序和来源；正负位移本身不定义反应方向。无唯一位移、受限 TS、缺模式时不生成对应请求；来源变更需重做热表。原 `document`/`path` 入口仍按文件数组零基取模式。

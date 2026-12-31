@@ -147,6 +147,13 @@ def molecular_bonds(numbers: list[int], xyz: ArrayLike, scale: float) -> list[li
     return [[int(i), int(j)] for i, j in zip(pairs[0][mask], pairs[1][mask], strict=True)]
 
 
+def expected_bonds(params: dict[str, Any], role: str) -> list[list[int]]:
+    edges = params["expected_bonds"][role]
+    if any(len(edge) != 2 or any(type(i) is not int for i in edge) for edge in edges):
+        raise ValueError(role + "_invalid_expected_bonds")
+    return sorted(sorted(edge) for edge in edges)
+
+
 def species_changes(
     numbers: list[int], expected: list[list[int]], observed_numbers: list[int], observed: list[list[int]],
 ) -> dict[str, object]:
@@ -399,10 +406,8 @@ def _match(params, read, result):
                 records[role]["second_angstrom"] = xyz[1].tolist()
         else:
             check_minimum_modes(data, last, role)
-            edges = params["expected_bonds"][role]
-            if any(len(edge) != 2 or any(type(i) is not int for i in edge) for edge in edges):
-                raise ValueError(role + "_invalid_expected_bonds")
-            if sorted(sorted(edge) for edge in edges) != records[role]["bonds"]:
+            edges = expected_bonds(params, role)
+            if edges != records[role]["bonds"]:
                 records[role]["connectivity_change"] = species_changes(
                     numbers, edges, numbers, records[role]["bonds"],
                 )
