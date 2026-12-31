@@ -25,19 +25,21 @@ from chem_compute_ml.mlp_fitting_data import (
 if TYPE_CHECKING:
     from ase import Atoms
 
+    from chem_compute_ml.mlp_workflow import ExtxyzPredictionFile
 
-def _read(raw: bytes, count: int) -> list[Atoms]:
+
+def _read(raw: bytes, count: int, *, batch: bool = False) -> list[Atoms]:
     from ase.io.extxyz import XYZError, read_extxyz
 
     parse: Callable[..., Any] = read_extxyz
-    text = _extxyz_selection(raw.decode("utf-8"), count, None)
+    text, actual = _extxyz_selection(raw.decode("utf-8"), count, None, allow_short=batch)
     try:
         images = list(parse(io.StringIO(text), index=slice(None), properties_parser=_ase_label_properties))
     except MlpError:
         raise
     except (XYZError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise MlpError("invalid_extxyz", str(exc)) from exc
-    if len(images) != count:
+    if len(images) != actual:
         raise MlpError("extxyz_frame_count_mismatch")
     return images
 
@@ -82,14 +84,67 @@ def _prediction(atoms: Atoms, columns: str, frame_id: str) -> JsonDict:
 
 def prediction_report(items: list[JsonDict], source: JsonDict, raw: bytes) -> JsonDict:
     """Rejoin by immutable label digest. No minimum-image or atom order guessing."""
-    import numpy as np
-
     images = _read(raw, len(items))
     if any(not isinstance(image.info.get("label_digest"), str) for image in images):
         raise MlpError("prediction_page_label_mismatch")
     by_id = {image.info["label_digest"]: image for image in images}
     if len(by_id) != len(items) or set(by_id) != {"sha256:" + item["label_sha256"] for item in items}:
         raise MlpError("prediction_page_label_mismatch")
+    return _joined_report(items, source, by_id)
+
+
+def prediction_files_report(
+    items: list[JsonDict], role: str, files: tuple[ExtxyzPredictionFile, ...],
+    load: Callable[[ExtxyzPredictionFile, int], bytes],
+) -> JsonDict:
+    """Join complete, independently pinned files without assuming page order or stitching partial frames."""
+    expected = {"sha256:" + row["label_sha256"] for row in items}
+    by_id: dict[str, Atoms] = {}
+    locations: dict[str, JsonDict] = {}
+    context = files[0].model_dump(exclude={"path", "sha256"})
+    remaining = 8_000_000
+    for index, ref in enumerate(files):
+        where = dict(role=role, file_index=index, file_sha256=ref.sha256)
+        if ref.model_dump(exclude={"path", "sha256"}) != context:
+            raise MlpError("prediction_file_context_mismatch", where)
+        if remaining <= 0:
+            raise MlpError("prediction_file_budget_exceeded", where)
+        try:
+            raw = load(ref, remaining)
+            images = _read(raw, 512, batch=True)
+        except MlpError as exc:
+            raise MlpError(exc.code, where) from exc
+        remaining -= len(raw)
+        for offset, image in enumerate(images):
+            key = image.info.get("label_digest")
+            location = dict(where, file_frame_index=offset)
+            if not isinstance(key, str) or key not in expected or (
+                "split" in image.info and str(image.info["split"]) != items[0]["split"]
+            ):
+                raise MlpError("prediction_label_outside_split", dict(
+                    location, expected_split=items[0]["split"],
+                    label_digest=key[:80] if isinstance(key, str) else None,
+                ))
+            if key in locations:
+                raise MlpError("duplicate_prediction_label", dict(location, label_digest=key, first=locations[key]))
+            locations[key] = location
+            by_id[key] = image
+    if len(by_id) != len(items):
+        missing = [
+            dict(split_index=i, frame_id=row["frame_id"], label_sha256=row["label_sha256"])
+            for i, row in enumerate(items) if "sha256:" + row["label_sha256"] not in by_id
+        ]
+        raise MlpError("missing_prediction_labels", dict(role=role, count=len(missing), examples=missing[:8]))
+    result = _joined_report(items, context, by_id)
+    result["prediction_file_sha256s"] = [ref.sha256 for ref in files]
+    for row in result["records"]:
+        row["prediction_location"] = locations["sha256:" + row["label_sha256"]]
+    return result
+
+
+def _joined_report(items: list[JsonDict], source: JsonDict, by_id: dict[str, Atoms]) -> JsonDict:
+    import numpy as np
+
     labels: Callable[..., Any] = canonical_labels
     evaluate: Callable[..., JsonDict] = _evaluate
     components: Callable[..., Any] = _independent_blocks
@@ -135,7 +190,7 @@ def prediction_report(items: list[JsonDict], source: JsonDict, raw: bytes) -> Js
         if not math.isfinite(record["force_rmse_ev_per_angstrom"]):
             raise MlpError("nonfinite_prediction_error", record["frame_id"])
     return dict(
-        **result, prediction_sha256=source["sha256"], model_sha256=source["model_sha256"],
+        **result, prediction_sha256=source.get("sha256"), model_sha256=source["model_sha256"],
         model_digest_verified=False, energy_reference=source["energy_reference"], energy_kind=source["energy_kind"],
         groups=groups, scope_status="single_group_descriptive_only" if groups == 1 else "descriptive",
         stress_reference_frames=sum(values[3] is not None for _, values in rows),
@@ -174,4 +229,6 @@ def compact_errors(report: JsonDict, split: str) -> None:
                 frame_id=row["frame_id"], label_sha256=row["label_sha256"], split_index=index,
                 parent_id=row["parent_id"], trajectory_id=row["trajectory_id"], value=row[metric],
             )
+            if "prediction_location" in row:
+                worst[metric]["prediction_location"] = row["prediction_location"]
     report["largest_absolute_errors"] = worst

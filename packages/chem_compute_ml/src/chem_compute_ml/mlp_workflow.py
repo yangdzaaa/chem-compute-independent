@@ -364,6 +364,11 @@ class ExtxyzPredictionFile(FileRef):
     columns: Literal["ase", "MACE"]
 
 
+PredictionInput = ExtxyzPredictionFile | Annotated[
+    tuple[ExtxyzPredictionFile, ...], Field(min_length=1, max_length=64)
+]
+
+
 class InspectOperation(MlpInput):
     operation: Literal["inspect"]
     receipt: FileRef
@@ -409,8 +414,8 @@ class InspectOperation(MlpInput):
         description="Unique active IDs in export order. Requires an explicit split and JSON or labelled ExtXYZ export.",
     )
     seed_preview: SeedPreview | None = None
-    predictions: ExtxyzPredictionFile | None = None
-    baseline: ExtxyzPredictionFile | None = None
+    predictions: PredictionInput | None = None
+    baseline: PredictionInput | None = None
 
     @model_validator(mode="after")
     def _dataset_options(self):
@@ -430,6 +435,10 @@ class InspectOperation(MlpInput):
             self.baseline is not None and self.predictions is None
         ):
             raise ValueError("predictions are required only for prediction errors or summary")
+        if self.section != "dataset_prediction_summary" and (
+            isinstance(self.predictions, tuple) or isinstance(self.baseline, tuple)
+        ):
+            raise ValueError("multiple prediction files require dataset_prediction_summary")
         if self.section == "dataset_prediction_summary" and self.offset:
             raise ValueError("prediction summary requires the entire split, not a page")
         if score or self.section == "dataset_prediction_extxyz":
@@ -1512,6 +1521,7 @@ def _dataset_detail(project, scope, request, revision):
                 from chem_compute_ml.mlp_prediction_report import (
                     compact_errors,
                     paired_errors,
+                    prediction_files_report,
                     prediction_report,
                 )
 
@@ -1521,7 +1531,13 @@ def _dataset_detail(project, scope, request, revision):
                 reports = {}
                 for role in ("predictions", "baseline"):
                     ref = getattr(request, role)
-                    if ref:
+                    if isinstance(ref, tuple):
+                        def load(part: ExtxyzPredictionFile, remaining: int) -> bytes:
+                            read: Callable[..., bytes] = _read_ref
+                            return read(project, scope, part, max_bytes=remaining)
+
+                        reports[role] = prediction_files_report(page["items"], role, ref, load)
+                    elif ref:
                         raw = _read_ref(project, scope, ref, max_bytes=8_000_000)
                         reports[role] = prediction_report(page["items"], ref.model_dump(), raw)
                 if request.baseline:

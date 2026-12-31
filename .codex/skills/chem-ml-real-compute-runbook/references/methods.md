@@ -411,7 +411,7 @@ and label-free pages carry the bound charge and multiplicity when known.
 Confirm the predictor supports this state; returning a header does not establish
 that a model actually used it.
 Run the intended predictor separately, preserving `label_digest` and the exact ordered
-geometry on every frame. Frame order may change. Keep one prediction file per page
+geometry on every frame. Frame order may change. For page errors keep one prediction file per page
 (up to 16 frames); preserve the page offset, limit and dataset receipt.
 
 ```json mcp=mlp_read_receipt case=transferred-holdout
@@ -447,11 +447,38 @@ group counts apply only to this page. Do not average page RMSEs or count a traje
 as independent across pages. Model origin, support and training independence cannot
 be verified from transferred predictions alone. Do not tune on test labels.
 
-For a **pooled** report, append all label-free pages from one pinned split in
-offset order. Score the concatenated file or concatenate all its prediction files
-(one file per model, up to 8 MB each). With the same request above change only
-`section` to `"dataset_prediction_summary"`. This requires every frame of the
-selected validation or test split (up to 512 frames; offset 0, limit ignored).
+For a **pooled** report set `section="dataset_prediction_summary"` and keep
+the same receipt and named split (up to 512 frames; offset 0, limit ignored).
+Pass the original single file or a list of 1–64 pinned files for each role
+(`predictions`, optional `baseline`, up to 8 MB total per role). No concatenation
+or page ordering is needed. Within one role repeat the same declared model,
+columns, energy kind and reference on each file. Cover the selected split
+exactly once per role. The two roles can partition their files differently.
+A duplicate, missing frame or foreign digest blocks the summary, not just that
+frame. For lists, inspect `detail.role`, zero-based `file_index` and
+`file_frame_index` for duplicate or foreign rows, or `detail.examples` for
+missing rows. File SHA-256s pin outputs, not the origin of a model.
+
+```json mcp=mlp_read_receipt case=pooled-holdout
+{
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "request": {
+    "operation": "inspect",
+    "receipt": {"path": "<dataset revision receipt>", "sha256": "<revision SHA-256>"},
+    "section": "dataset_prediction_summary",
+    "dataset_split": "test",
+    "predictions": [
+      {"path": "<part-b.extxyz>", "sha256": "<part B SHA-256>", "model_sha256": "<model SHA-256>",
+       "columns": "MACE", "energy_kind": "total_energy", "energy_reference": "<same reference>"},
+      {"path": "<part-a.extxyz>", "sha256": "<part A SHA-256>", "model_sha256": "<model SHA-256>",
+       "columns": "MACE", "energy_kind": "total_energy", "energy_reference": "<same reference>"}
+    ]
+  }
+}
+```
+
+With a list, `prediction_location` on each extreme points back into the input files.
 Inspect `reports.predictions.largest_absolute_errors`: `split_index` is zero-based
 in export order, not prediction file order. Use it as the offset with limit 1
 for `dataset_export` on that same split and receipt. The reported energy residual

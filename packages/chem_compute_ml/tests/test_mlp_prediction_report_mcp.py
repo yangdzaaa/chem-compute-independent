@@ -209,6 +209,65 @@ def test_entire_split_report_rejoins_mother_trajectory(tmp_path: Path) -> None:
         assert page["items"][0]["frame_id"] == worst["frame_id"] == f"step-{indices[index]}"
         assert page["items"][0]["label_sha256"] == worst["label_sha256"]
         assert value["rmse_delta"]["stress_complete"]
+        def partition(source: JsonDict, count: int) -> list[JsonDict]:
+            # Independently returned files: neither the original export pages nor adjacent rows.
+            rows = read(source["path"], index=":")
+            parts = []
+            for j in range(count):
+                piece = tmp_path / f"{source['columns']}-{j}.extxyz"
+                write(piece, rows[j::count], format="extxyz")
+                parts.append(dict(source, path=str(piece), sha256=sha256(piece.read_bytes()).hexdigest()))
+            return parts[::-1]
+
+        pieces = partition(query["predictions"], 9)
+        bases = partition(query["baseline"], 3)
+        batched = skill_example(
+            "chem-ml-real-compute-runbook", "mlp_read_receipt", case="pooled-holdout", reference="methods.md",
+        )["request"]
+        batched.update(receipt=dataset["receipt"], predictions=pieces, baseline=bases)
+        joined = ml(batched)
+        assert "value" in joined, str(joined)[:500]
+        pooled_report = joined["value"]["reports"]["predictions"]
+        assert pooled_report["groups"] == 1 and pooled_report["metrics"] == report["metrics"]
+        assert joined["value"]["rmse_delta"] == value["rmse_delta"]
+        assert pooled_report["prediction_file_sha256s"] == [piece["sha256"] for piece in pieces]
+        origin = pooled_report["largest_absolute_errors"]["energy_error_ev_per_atom"]["prediction_location"]
+        assert origin["file_index"] == 8 - index % 9 and origin["file_frame_index"] == index // 9
+        missing = ml(dict(batched, predictions=pieces[:-1]))
+        assert missing["code"] == "missing_prediction_labels" and "value" not in missing
+        assert missing["detail"]["count"] == 16 and missing["detail"]["examples"][0]["frame_id"] == ids[5]
+        repeated = ml(dict(batched, baseline=[*bases, bases[0]]))
+        assert repeated["code"] == "duplicate_prediction_label"
+        assert repeated["detail"]["role"] == "baseline" and repeated["detail"]["file_index"] == 3
+        assert repeated["detail"]["first"]["file_index"] == 0
+        mixed = [dict(pieces[0], model_sha256="a" * 64), *pieces[1:]]
+        assert ml(dict(batched, predictions=mixed))["code"] == "prediction_file_context_mismatch"
+        piece = Path(pieces[0]["path"])
+        images = read(piece, index=":")
+        assert isinstance(images, list)
+        images[2].info["split"] = "validation"
+        write(piece, images, format="extxyz")
+        pieces[0]["sha256"] = sha256(piece.read_bytes()).hexdigest()
+        wrong_partition = ml(batched)
+        assert wrong_partition["code"] == "prediction_label_outside_split"
+        assert wrong_partition["detail"]["file_frame_index"] == 2
+        del images[2].info["split"]
+        images[2].info["label_digest"] = "sha256:" + "a" * 64
+        write(piece, images, format="extxyz")
+        assert ml(batched)["code"] == "mlp_source_digest_mismatch"
+        pieces[0]["sha256"] = sha256(piece.read_bytes()).hexdigest()
+        misplaced = ml(batched)
+        assert misplaced["code"] == "prediction_label_outside_split"
+        assert misplaced["detail"]["file_index"] == 0 and misplaced["detail"]["file_frame_index"] == 2
+        # An otherwise valid stream split inside one frame must not be stitched together.
+        first, tail = path.read_bytes().rstrip().rsplit(b"\n", 1)
+        torn = []
+        for i, chunk in enumerate((first + b"\n", tail + b"\n")):
+            path_part = tmp_path / f"partial-{i}.extxyz"
+            path_part.write_bytes(chunk)
+            torn.append(dict(query["predictions"], path=str(path_part), sha256=sha256(chunk).hexdigest()))
+        broken = ml(dict(query, predictions=torn))
+        assert broken["code"] == "truncated_extxyz_frame" and broken["detail"]["file_index"] == 0
         assert ml(dict(query, offset=16))["status"] == "blocked"
         assert ml(dict(query, section="dataset_prediction_errors"))["code"] == "extxyz_frame_count_mismatch"
         short = dict(_score(path, chunks[0], .09, "MACE"), energy_reference="zero")

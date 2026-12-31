@@ -462,7 +462,7 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_sou
     indices = [row.source.source_frame_index for row in metadata]
     if select_by_source_index and indices != sorted(set(indices)):
         raise MlpError("extxyz_indices_must_be_unique_and_increasing")
-    text = _extxyz_selection(text, len(metadata), set(indices) if select_by_source_index else None)
+    text, _ = _extxyz_selection(text, len(metadata), set(indices) if select_by_source_index else None)
     try:
         parsed = list(read_extxyz(
             io.StringIO(text), index=slice(None), properties_parser=_ase_label_properties
@@ -515,7 +515,9 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_sou
     return frames
 
 
-def _extxyz_selection(text: str, expected_frames: int, indices: set[int] | None) -> str:
+def _extxyz_selection(
+    text: str, expected_frames: int, indices: set[int] | None, *, allow_short: bool = False,
+) -> tuple[str, int]:
     """Bound allocations for every frame and pass only complete requested blocks to ASE."""
     selected: list[str] = []
     stream = io.StringIO(text)
@@ -541,10 +543,10 @@ def _extxyz_selection(text: str, expected_frames: int, indices: set[int] | None)
     if indices is not None:
         if len(selected) != expected_frames:
             raise MlpError("extxyz_source_frame_index_out_of_range")
-        return "".join(selected)
-    if frame_count != expected_frames:
+        return "".join(selected), len(selected)
+    if frame_count != expected_frames and not (allow_short and frame_count):
         raise MlpError("extxyz_frame_count_mismatch")
-    return text
+    return text, frame_count
 
 
 def canonical_labels(frame):
