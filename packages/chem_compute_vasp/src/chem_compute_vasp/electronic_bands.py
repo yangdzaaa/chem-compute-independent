@@ -658,6 +658,47 @@ def degenerate_states(channel, tolerance):
     return groups
 
 
+def _crossing_occupation_review(run: Any, data: Any, *, external: bool) -> dict[str, Any]:
+    """Test only definite occupation contradictions at a sampled Fermi crossing."""
+    import numpy as np
+
+    params = run.parameters
+    requested = getattr(run, "incar", {})
+    skipped = {"status": "not_checked", "sampled_crossing": True}
+    if external or params.get("ICHARG", 11) >= 10 or params.get("NSW") != 0:
+        return {**skipped, "reason": "occupations_not_bound_to_static_fermi"}
+    if (params.get("ISMEAR") not in (-1, 0)
+            or params.get("NUPDOWN", requested.get("NUPDOWN", -1)) != -1
+            or any(key in requested for key in ("FERWE", "FERDO"))):
+        return {**skipped, "reason": "occupation_constraint_or_other_smearing"}
+    weights = np.asarray(run.actual_kpoints_weights, float)
+    if (weights.shape != (len(data),) or not np.all(weights > 0)
+            or not math.isclose(float(weights.sum()), 1., abs_tol=1e-5)):
+        return {**skipped, "reason": "positive_integration_weights_required"}
+    occ = data[:, :, 1]
+    if params.get("ISPIN") == 1 and not (params.get("LSORBIT") or params.get("LNONCOLLINEAR")):
+        # Scalar XML fillings are per spin, unlike PROCAR populations. Do not
+        # interpret 1 as full unless doubling the weighted sum recovers NELECT.
+        electrons = params.get("NELECT")
+        if (not electrons or not math.isclose(2 * float(weights @ occ.sum(axis=1)),
+                                                electrons, abs_tol=1e-5, rel_tol=1e-5)):
+            return {**skipped, "reason": "scalar_filling_normalization_unverified"}
+    e = data[:, :, 0] - run.efermi
+    # XML rows may round to four decimals. Ignore borderline states and
+    # ordinary partial occupations. Restrict the check to crossing bands.
+    above, below = e > 1e-4, e < -1e-4
+    crossing = above.any(axis=0) & below.any(axis=0)
+    conflict = crossing & ((above & (occ == 1.)) | (below & (occ == 0.)))
+    if not conflict.any():
+        return {"status": "no_definite_conflict", "sampled_crossing": True}
+    k, band = np.unravel_index(conflict.argmax(), conflict.shape)
+    return {
+        "status": "conflict", "sampled_crossing": True, "conflict_count": int(conflict.sum()),
+        "kpoint_1based": int(k + 1), "band_1based": int(band + 1),
+        "energy_minus_fermi_ev": float(e[k, band]), "occupation_as_stored": float(occ[k, band]),
+    }
+
+
 def bands(path, item):
     import numpy as np
 
@@ -774,6 +815,11 @@ def bands(path, item):
             if run.converged_electronic
             else unknown("scf_not_converged")
         }
+        if channel["edges"]["type"] == "metal":
+            review = _crossing_occupation_review(run, data, external="scf" in item)
+            channel["occupation_review"] = review
+            if review["status"] == "conflict":
+                channel["edges"] = unknown("crossing_occupation_conflict")
         if weights:
             channel["projection"] = [
                 [weights[len(tables), i + 1, j + 1] for j in range(count)] for i in range(len(kp))
@@ -791,6 +837,9 @@ def bands(path, item):
     if "reference_warning" in result:
         for entry in [result, *result["channels"].values()]:
             entry["edges"] = unknown(result["reference_warning"])
+    elif any(c.get("occupation_review", {}).get("status") == "conflict"
+             for c in result["channels"].values()):
+        result["edges"] = unknown("crossing_occupation_conflict")
     elif spin_count == 2:
         kinds = {v["edges"]["type"] for v in result["channels"].values()}
         if "metal" in kinds and kinds.intersection({"direct", "indirect"}):
@@ -938,7 +987,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v13"
+                version = "analysis_bands.v14"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

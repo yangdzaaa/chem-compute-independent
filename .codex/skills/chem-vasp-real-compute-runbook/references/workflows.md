@@ -544,6 +544,8 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"electronic-post","tool":"sumo_band_dos_render","arguments":{"workdir":"/path/to/project","parse_only":true,"analysis_batch":{"detail":true,"samples":[{"id":"bands","path":"bands/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","kpath":"line\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","scf":{"id":"static","path":"scf/vasprun.xml","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}]}}}
 ```
 
+若 `analysis_batch` 的能带记录为 `crossing_occupation_conflict`，先查各通道的 `occupation_review`。同一静态自洽 XML 在正权重网格、普通高斯或费米展宽下，穿越费米能的能带若在上方明确满占或下方明确全空，保留采样穿越和首个冲突点，不据此判金属或半金属。用 `detail=true` 核对原始占据、k 点和能带序号。标量 XML 需按权重与 NELECT 核实每自旋填充，不套用 EIGENVAL 的占据上限。若使用外部自洽参考、固定占据、自旋数约束或含零权重点，`not_checked` 仅说明未用本判据核对，不保证采样分类成立。
+
 使用外场或偶极修正时，还要对照母计算和能带的 `EFIELD`、`LDIPOL`、`IDIPOL`、`DIPOL`，包括仅记录在 XML 的 INCAR 段中的值。场强相同而方向不同也不能共用母计算的费米能量。若是有意改变电场，分开读取各自 DOS，查看 `compatibility.mismatches`；各自 `E-E_F` 的变化不能直接解释为相对于共同真空的能级移动。
 
 物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。本地固定密度（ICHARG=11）预检另查 `details.fixed_density_geometry`。它比较 CHGCAR 结构头与 POSCAR 的晶胞、逐行元素和坐标，允许周期等价位置，不把同种原子互换当作相同顺序。若不符，重新选择对应静态密度，不要单独重排 POSCAR。无法解析或远端仅有文件元数据时为 `unverified`，须另核对。即使 `matched` 也只代表几何相符，不验证密度网格内容、自旋通道、方法、来源或自洽收敛。ICHARG=1 只用作初始密度，不沿用这一固定几何判据。
