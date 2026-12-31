@@ -14,6 +14,7 @@ function hasSchedulerEvidence(task: HubTask): boolean {
     || known(record.state || record.scheduler_state);
 }
 function submissionLabel(task: HubTask, group: ReturnType<typeof jobGroup>): string {
+  if (!group && task.backend !== "local" && observation(task).query_status === "unverified") return "记录身份待核对";
   if (task.submission_uncertain) return "提交待核对";
   if (snapshotOnly(task) || task.backend === "local" && (task.local_run_id || task.local_process_status)) return "";
   if (!hasSchedulerEvidence(task))
@@ -29,13 +30,16 @@ export function categories(task: HubTask): Filter[] {
   const state = String(task.backend === "local" ? task.local_process_status || task.stage || task.status :
     schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "").split("+")[0].toLowerCase();
   const group = jobGroup(task);
-  const states = group ? group.members.map(item => item.state.toLowerCase()) : [state];
+  const label = submissionLabel(task, group);
+  // An observed scheduler row is still useful for lookup. It is not a
+  // confirmed failure, pending or running state of the selected task.
+  const states = group ? group.members.map(item => item.state.toLowerCase()) : label === "记录身份待核对" ? [] : [state];
   const result: Filter[] = [];
   if (states.some(state => ["running", "completing", "r", "cg"].includes(state))) result.push("running");
   if (states.some(state => ["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state))) result.push("pending");
-  if (group ? group.failures.length : ["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(state)) result.push("failed");
+  if (group ? group.failures.length : states.some(value => ["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(value))) result.push("failed");
   if (task.review?.findings?.includes("not_converged")) result.push("unconverged");
-  if (analysisAlert(task) || submissionLabel(task, group) === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (analysisAlert(task) || label === "记录身份待核对" || label === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -272,7 +276,7 @@ export class HubPane {
     }
     const alert = analysisAlert(task);
     if (alert) values.push(["已存分析 · 待复核", alert]);
-    if (label === "调度状态未知") values.push(["调度核对", label]);
+    if (label === "调度状态未知" || label === "记录身份待核对") values.push(["调度核对", label]);
     const progress = progressReading(task);
     if (progress) values.push([progress.images ? "逐图像进度" : "OUTCAR 受力", progress.text, task.scientific_progress ?? task.progress]);
     const endpoint = formatEndpointReview(task);

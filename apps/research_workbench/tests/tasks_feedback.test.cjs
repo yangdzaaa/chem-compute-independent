@@ -454,6 +454,7 @@ test("task list shows an observed scheduler failure while identity remains unver
   await pane.selectTask("legacy");
   const button = pane.list.children.find(node => node.dataset.taskId === "legacy");
   assert.match(button.textContent, /内存不足/);
+  assert.match(button.textContent, /记录身份待核对/);
   assert.doesNotMatch(button.textContent, /状态未知/);
   assert.match(pane.detail.textContent, /记录身份待核对/);
   assert.match(pane.detail.textContent, /回收、取消等操作仍按原任务条件限制/);
@@ -1300,4 +1301,23 @@ test("hub and task list distinguish a completed allocation from a negative or mi
   assert.match(all(pane.detail).find(el=>el.className==="wb-task-headline").textContent,/已完成.*未收敛/);
   await pane.selectTask("unchecked");
   assert.doesNotMatch(pane.detail.textContent,/未收敛/);
+});
+
+test("a single unverified observation remains searchable without claiming a task failure", () => {
+  const {categories,HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const project={id:"a",name:"sample",root:"/project"};
+  const row={project_id:project.id,project_root:project.root,task_id:"check",stage:"submitted",job_id:"990021",
+    scheduler:{state:"OUT_OF_MEMORY",query_status:"unverified"}};
+  const bound={...row,task_id:"bound",scheduler:{state:"OUT_OF_MEMORY",query_status:"available"}};
+  assert.deepEqual([...categories(row)],["attention"]);
+  assert.deepEqual([...categories(bound)],["failed"]);
+  const hub=new HubPane(()=>{},()=>{},()=>{});
+  hub.update([project],{tasks:[row,bound]});
+  assert.equal(hub.filters.get("failed").textContent,"记录为失败 1");
+  hub.search.value="内存不足 记录身份待核对";hub.search.oninput();
+  assert.equal(hub.filters.get("all").textContent,"全部任务 1");
+  assert.match(hub.tasksNode.textContent,/内存不足.*记录身份待核对/);
+  assert.doesNotMatch(hub.tasksNode.textContent,/bound/);
+  assert.deepEqual([...categories({...row,scheduler:{state:"RUNNING",query_status:"unverified"}})],["attention"]);
+  assert.deepEqual([...categories({...row,backend:"local",local_process_status:"running"})],["running"]);
 });

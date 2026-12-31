@@ -671,3 +671,37 @@ def test_warning_only_receipts_require_matching_source_on_both_task_lists(hub, t
             assert rows["different"]["source_issue"] == "OUTCAR 来源不一致。"
             if url != "/api/tasks":
                 assert rows["different"]["labels"] == {"series": "water"}
+
+
+def test_single_job_identity_is_visible_on_hub_and_task_lists(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "sample"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    monkeypatch.setattr(service, "start", lambda: None)
+    for name, verified in (("conflict", False), ("bound", True), ("legacy", None), ("job-error", True)):
+        job = "990021"
+        snapshot = {"lookup_by_job": {job: {"JobId": job, "JobState": "OUT_OF_MEMORY"}}}
+        if name in {"conflict", "job-error"}:
+            snapshot["errors_by_job"] = {job: {
+                "failure_class": "scheduler_job_identity_mismatch", "stderr": "private diagnostic",
+            }}
+        sample = {"job_ids": [job], "observed_at": datetime.now(UTC).isoformat(),
+                  "scheduler": {"jobs": snapshot}}
+        if verified is not None:
+            sample["scheduler_identity_verified"] = verified
+        _seed_record(project, target="offline", cpu=1, task_id=name, extra={
+            "job_ids": [job], "status": "submitted", "lifecycle_stage": "submitted",
+            "last_observation": sample,
+        })
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        for url in (f"/api/projects/{project.id}/tasks/", "/api/tasks"):
+            response = client.get(url)
+            assert response.status_code == 200
+            rows = {task["task_id"]: task["scheduler"] for task in response.json()["tasks"]}
+            for name in ("conflict", "legacy", "job-error"):
+                assert rows[name]["query_status"] == "unverified"
+                assert rows[name]["state"] == "OUT_OF_MEMORY"
+            assert rows["bound"]["query_status"] == "available"
+            if url == "/api/tasks":
+                assert "private diagnostic" not in response.text

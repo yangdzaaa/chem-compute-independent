@@ -1123,7 +1123,8 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
     observation = record.get("last_observation") or {}
     jobs = record.get("job_ids") or []
     first = str(jobs[0]) if jobs else None
-    raw_job = (observation.get("scheduler") or {}).get("jobs", {}).get("lookup_by_job", {}).get(first) or {}
+    snapshot = (observation.get("scheduler") or {}).get("jobs") or {}
+    raw_job = (snapshot.get("lookup_by_job") or {}).get(first) or {}
     resources = (observation.get("scheduler_resources") or record.get("scheduler_resources") or {}).get(first) or {}
     times = resources.get("time") or {}
     observed_at = observation.get("observed_at")
@@ -1135,6 +1136,13 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
     stale = failed or observation_is_stale(observed_at, monitor_seconds)
     stage = record.get("lifecycle_stage") or record.get("stage") or record.get("status") or "unknown"
     state = raw_job.get("JobState") or "Not provided"
+    provenance = {}
+    if len(jobs) == 1 and raw_job:
+        # Match the project task list: display legacy observations but don't
+        # silently count another attempt's state as the current task's.
+        error = (snapshot.get("errors_by_job") or {}).get(first)
+        verified = observation.get("scheduler_identity_verified") is True and not error
+        provenance["query_status"] = "unverified" if not verified else "failed" if failed else "available"
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
             **endpoint_fields(record), **_overview_review(record),
             "engine": context.get("engine") or record.get("engine"), "backend": context.get("backend"),
@@ -1151,7 +1159,7 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
             "scientific_qualification": record.get("qualification_ceiling") or "not_qualified",
             "blockers": list(record.get("blockers") or []),
             "scheduler": {"state": state, "job_id": first, "cluster": context.get("target"),
-                **scheduler_member_fields(jobs, observation),
+                **provenance, **scheduler_member_fields(jobs, observation),
                 "observed_at": observed_at, "stale": stale, "source": "recorded_observation",
                 "partition": raw_job.get("Partition") or "Not provided", "nodes": raw_job.get("NodeList") or "Not provided",
                 "requested": resources.get("requested") or context.get("resources") or "Not provided",

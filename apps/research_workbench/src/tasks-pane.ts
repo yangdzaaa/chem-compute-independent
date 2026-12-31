@@ -641,6 +641,8 @@ export class TasksPane {
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState)}`;
+      if (task.backend !== "local" && task.scheduler?.query_status === "unverified" && !jobGroup(task))
+        button.textContent += " · 记录身份待核对";
       const alert = analysisAlert(task);
       if (alert) button.textContent += " · 已存分析：" + alert;
       if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
