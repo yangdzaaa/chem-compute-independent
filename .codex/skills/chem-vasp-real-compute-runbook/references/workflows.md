@@ -594,6 +594,14 @@ For NEB, require these before submit:
 - `LCLIMB`, `SPRING`, and VTST optimizer settings are explicit or recorded as warnings.
 - NEB output parsing never substitutes for NEB input validation.
 
+用已有的两个 CONTCAR 时，先按初态行序核实终态零基行号。下面仅交换终态前两个同种原子的对应；不按最近距离猜测。两端晶胞及元素块顺序须相同，约束按给定对应逐轴核对。仅声明的周期轴允许等价晶格平移。全固定原子保持初态表示，部分轴固定暂不生成本地插值，避免丢失这些约束。
+
+```json mcp=vasp_neb_input_consistency_gate case=relaxed_endpoints
+{"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/project/03_计算/initial/CONTCAR","final_poscar":"/project/03_计算/final/CONTCAR","neb_images":2,"incar":{"IMAGES":2,"ISIF":2},"interpolation":{"request_id":"h-hop","periodic_boundary_flags":[true,true,true],"final_indices_for_initial_zero_based":[1,0,2],"shortest_cartesian":true}}}
+```
+
+核对两端 `source_sha256` 与原任务以及显式映射，确认采用最短周期笛卡尔位移或改为 `shortest_cartesian=false` 沿未包裹坐标直接连接。将返回的 `interpolation_call` 原样交给 `chem_compute_call_tool`，检查 `neb_path` 的端点、候选及固定组，再将完整路径交给项目准备预览。首轮路径传 `neb_path`，不同时传 `neb_restart`。显式指定本地授权的 `input_bundle_arguments.potcar_path` 和赝势族；仅远端有库时，远端只预览须显式 `defer_potcar=true`，不能与本地来源并用。此调用使用已读取的快照；端点若变更须重新核对。仅做原文件核查时省略 `interpolation`，同序同元素不证明身份正确。
+
 The registered `vasp_neb_input_consistency_gate` checks the endpoint atom counts and species order. Supply one `IMAGES` integer from 1 through 32, excluding both endpoints. This is the supported Chem Compute path size. Duplicate keys after case normalization, invalid counts and disagreement with `neb_images` block the check. Match the directory sequence to the original input before retrying. Review warnings for non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT`.
 
 项目准备、暂存及提交复核均使用上述 1–32 张中间图像的范围。本地建模仍可保留更长路径。上传前核对路径中的图像数和最终 INCAR 唯一的 `IMAGES` 声明。遇到 `neb_candidate_invalid` 先核查所选路径与本地 `neb-path.json`。遇到 `neb_input_tree_read_failed` 或 `neb_input_tree_truncated` 时重新读取原目录，核对每张图像及回执，切勿凭残缺输出重投。

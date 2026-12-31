@@ -854,6 +854,22 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                     "incar": {"type": "object"},
                     "neb_images": {"type": "integer", "minimum": 1, "maximum": 32,
                                    "description": "Intermediate images only. Both endpoints are additional."},
+                    "interpolation": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Prepare a read-only interpolation call with an explicit initial-to-final mapping.",
+                        "properties": {
+                            "request_id": {"type": "string", "minLength": 1},
+                            "periodic_boundary_flags": {
+                                "type": "array", "items": {"type": "boolean"}, "minItems": 3, "maxItems": 3,
+                            },
+                            "shortest_cartesian": {"type": "boolean"},
+                            "final_indices_for_initial_zero_based": {
+                                "type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1,
+                            },
+                        },
+                        "required": ["request_id", "periodic_boundary_flags", "shortest_cartesian",
+                                     "final_indices_for_initial_zero_based"],
+                    },
                     "recovery_source_dir": {"type": "string", "description":
                         "Original local NEB input root. Compare against the candidate under 00/POSCAR and NN/POSCAR. Read only."},
                 },

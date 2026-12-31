@@ -2,24 +2,110 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
 
 
+def _endpoint(path: Path) -> JsonDict:
+    from servers.vasp_compute_audit import load_vasp_audit_utils_module
+
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return {"parseable": False, "path": str(path)}
+    parsed: JsonDict = load_vasp_audit_utils_module().parse_poscar(path, text=raw.decode("utf-8", "replace"))
+    if parsed.get("parseable"):
+        parsed["source_sha256"] = hashlib.sha256(raw).hexdigest()
+    return parsed
+
+
+def _endpoint_review(
+    first: JsonDict, last: JsonDict, settings: JsonDict | None, count: int | None,
+) -> JsonDict:
+    """Keep the initial order. Never infer a permutation from proximity."""
+    size = first["atom_count"]
+    order = list(range(size))
+    pbc = [True, True, True]
+    if settings is not None:
+        order = settings["final_indices_for_initial_zero_based"]
+        pbc = settings["periodic_boundary_flags"]
+        if not count:
+            raise ValueError("neb_interpolation_image_count_required")
+        if (not isinstance(order, list) or len(order) != size or any(type(i) is not int for i in order)
+                or sorted(order) != list(range(size))):
+            raise ValueError("neb_endpoint_mapping_must_be_permutation")
+        if not isinstance(pbc, list) or len(pbc) != 3 or any(type(flag) is not bool for flag in pbc):
+            raise ValueError("neb_interpolation_periodic_boundary_flags_required")
+        if first["atom_symbols"] != [last["atom_symbols"][i] for i in order]:
+            raise ValueError("neb_endpoint_mapping_species_mismatch")
+    cell = first["lattice"]
+    if any(math.dist(a, b) > 1e-8 for a, b in zip(cell, last["lattice"], strict=True)):
+        raise ValueError("neb_endpoint_cell_mismatch")
+    flags = first["selective_flags"] or [[True] * 3] * size
+    terminal_flags = last["selective_flags"] or [[True] * 3] * size
+    if flags != [terminal_flags[i] for i in order]:
+        raise ValueError("neb_endpoint_constraint_mismatch")
+    final = [list(last["fractional"][i]) for i in order]
+    fixed = []
+    for i, row in enumerate(flags):
+        if not any(row):
+            fixed.append(i)
+        for axis, mobile in enumerate(row):
+            if mobile:
+                continue
+            initial = first["fractional"][i][axis]
+            delta = final[i][axis] - initial
+            offset = round(delta) if pbc[axis] else 0
+            if abs(delta - offset) * math.hypot(*cell[axis]) > 1e-7:
+                raise ValueError("neb_endpoint_fixed_coordinate_moved")
+            final[i][axis] = initial
+    if settings is None:
+        return {"atom_mapping_basis": "raw_file_order_only"}
+    if any(0 < sum(row) < 3 for row in flags):
+        raise ValueError("neb_interpolation_partial_axis_constraints_unsupported")
+    if len(fixed) == size:
+        raise ValueError("neb_interpolation_no_mobile_atoms")
+    from chem_compute_vasp.modeling import LocalStructureSnapshot
+
+    def snapshot(label: str, source: JsonDict, coordinates: list[list[float]]) -> JsonDict:
+        return LocalStructureSnapshot.from_payload(
+            structure_id=label + "-" + source["source_sha256"],
+            species=first["atom_symbols"], lattice_angstrom=cell,
+            fractional_coordinates=coordinates, pbc=tuple(pbc), constraints=[fixed] if fixed else [],
+        ).model_dump(mode="json")
+
+    return {
+        "atom_mapping_basis": "explicit_for_interpolation_only",
+        "final_indices_for_initial_zero_based": order,
+        "interpolation_call": {
+            "server": "vasp", "tool": "vasp_modeling_neb_interpolate",
+            "arguments": {
+                "request_id": settings["request_id"],
+                "initial_structure": snapshot("initial", first, first["fractional"]),
+                "final_structure": snapshot("final", last, final),
+                "intermediate_image_count": count,
+                "shortest_cartesian": settings["shortest_cartesian"],
+            },
+        },
+    }
+
+
 def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
     from chem_compute_vasp.neb_band_reader import image_count
 
-    from servers.vasp_compute_audit import parse_vasp_audit_poscar
     from servers.vasp_input_contracts import normalize_incar_mapping
 
-    initial = parse_vasp_audit_poscar(Path(str(arguments["initial_poscar"])).resolve())
-    final = parse_vasp_audit_poscar(Path(str(arguments["final_poscar"])).resolve())
+    initial = _endpoint(Path(str(arguments["initial_poscar"])).resolve())
+    final = _endpoint(Path(str(arguments["final_poscar"])).resolve())
     raw = arguments.get("incar") or {}
     incar = normalize_incar_mapping(raw)
     blockers = []
     warnings = []
     recovery = {}
+    declared = requested = None
     try:
         if sum(str(key).strip().upper() == "IMAGES" for key in raw) > 1:
             raise ValueError("neb_images_invalid")
@@ -50,6 +136,14 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
         blockers.append("neb_endpoint_species_order_mismatch")
     if initial.get("counts") != final.get("counts"):
         blockers.append("neb_endpoint_species_count_mismatch")
+    handoff = {}
+    if arguments.get("recovery_source_dir") and "interpolation" in arguments:
+        blockers.append("neb_interpolation_not_recovery")
+    if not blockers:
+        try:
+            handoff = _endpoint_review(initial, final, arguments.get("interpolation"), requested or declared)
+        except (ValueError, TypeError, KeyError, ImportError) as exc:
+            blockers.append(str(exc) if str(exc).startswith("neb_") else "neb_endpoint_review_unavailable")
     if incar.get("ISIF") and str(incar["ISIF"]) != "2":
         warnings.append("neb_usually_requires_fixed_cell_isif_2")
     if "LCLIMB" not in incar:
@@ -59,11 +153,13 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
     return {
         "schema_version": "chem_compute_vasp_neb_input_consistency_gate.v1",
         "gate_status": "PASS" if not blockers else "BLOCK",
+        **handoff,
         **({"recovery_comparison": recovery} if recovery else {}),
         "blockers": sorted(set(blockers)),
         "warnings": sorted(set(warnings)),
         "initial_endpoint": {
             "path": initial.get("path"),
+            "source_sha256": initial.get("source_sha256"),
             "parseable": initial.get("parseable"),
             "symbols": initial.get("symbols"),
             "counts": initial.get("counts"),
@@ -71,6 +167,7 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
         },
         "final_endpoint": {
             "path": final.get("path"),
+            "source_sha256": final.get("source_sha256"),
             "parseable": final.get("parseable"),
             "symbols": final.get("symbols"),
             "counts": final.get("counts"),
