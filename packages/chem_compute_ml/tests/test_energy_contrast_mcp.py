@@ -99,3 +99,39 @@ def test_incompatible_reference_and_incomplete_context_cannot_pair(
                            ["missing_reaction_context", "stoichiometric_basis_mismatch", "conditions_mismatch"],
                            strict=True):
         assert result["excluded"][key] == [reason] and key not in result["rows"]
+
+
+def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    _, ml, _, _ = workflow
+    panel = _panel()
+    panel["energy_contrast"]["include_ridge_equations"] = True
+    # Only one side sees s00. Its centering and scale must not be reused on side B.
+    panel["layers"][1]["observations"].pop()
+    result = ml(panel)["receipt"]
+    contrast = result["energy_contrast"]
+    formulas = contrast["ridge_equations"]
+    assert formulas["columns"] == [dict(name="site_distance", input_unit="Å", slope_unit="eV/(Å)")]
+    values = {s["sample_id"]: s["values"][0] for s in panel["subjects"]}
+    for key, equation in formulas["partitions"].items():
+        assert equation["status"] == "checked"
+        for name in ("A", "B"):
+            layer = result["layers"][name]
+            fit = layer["ridge_equations"][key]
+            pts = [r for r in layer["oof_predictions"] if key != f"fold:{r['fold']}"]
+            assert fit["training_count"] == len(pts)
+            x = [values[r["sample_id"]] for r in pts]
+            avg_x, avg_y = fmean(x), fmean(r["label"] for r in pts)
+            # Closed-form ridge with one standardized column and alpha=1.
+            cov = sum((v - avg_x) * (r["label"] - avg_y) for v, r in zip(x, pts, strict=True))
+            expected = cov / (sum((v - avg_x)**2 for v in x) * (1 + 1 / len(x)))
+            assert fit["slopes"][0] == pytest.approx(expected)
+            assert fit["intercept"] == pytest.approx(avg_y - avg_x * expected)
+    assert set(formulas["partitions"]) == {"fold:0", "fold:1", "fold:2", "test"}
+    for sid, point in contrast["rows"].items():
+        if "ridge_prediction" in point:
+            key = f"fold:{point['fold']}" if point["split"] == "train" else "test"
+            equation = formulas["partitions"][key]
+            value = equation["intercept"] + equation["slopes"][0] * values[sid]
+            assert point["ridge_prediction"] == pytest.approx(value)

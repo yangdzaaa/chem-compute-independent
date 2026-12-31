@@ -7,7 +7,7 @@ from collections.abc import Callable
 from math import sqrt
 from statistics import fmean, median
 from sys import float_info
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field
@@ -53,6 +53,7 @@ class EnergyContrast(_Record):
     left: ExactIdentifier
     right: ExactIdentifier
     degeneracy_ev: float = Field(ge=0)
+    include_ridge_equations: bool = False
 
 
 class SparseObservation(_Record):
@@ -291,6 +292,20 @@ class _PanelFit(Protocol):
     ) -> JsonDict: ...
 
 
+def _ridge_equation(model: Any, inputs: Any, predicted: Any) -> JsonDict:
+    """Recover native slopes and intercept from this fold's already fitted pipeline."""
+    import numpy as np
+
+    scaler, ridge = model.steps[0][1], model.steps[1][1]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        slopes = ridge.coef_ / scaler.scale_
+        intercept = float(ridge.intercept_ - np.dot(scaler.mean_, slopes))
+        replay = inputs @ slopes + intercept
+    if not np.isfinite(replay).all() or not np.allclose(replay, predicted, rtol=1e-10, atol=1e-12):
+        return {"status": "unstable_raw_basis"}
+    return dict(status="checked", intercept=intercept, slopes=slopes.tolist())
+
+
 def _evaluate(
     panel: SparseMultiobjective, layer: SparseLayer, subjects: list[SparseSubject],
     features: list[JsonDict], vectors: dict[str, list[float]], spec: JsonDict | None,
@@ -368,21 +383,33 @@ def _evaluate(
     for index, pred in enumerate(predictions):
         pred.update(group=groups[pred["sample_id"]], fold=folds[pred["sample_id"]])
         by_group[pred["group"]].append(index)
+    contrast = panel.energy_contrast
+    show = contrast and contrast.include_ridge_equations and layer.key in (contrast.left, contrast.right)
+    equations: dict[str, JsonDict] = {}
     for indices in by_group.values():
         mask = np.ones(len(train), dtype=bool)
         mask[indices] = False
         model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x[mask], y[mask])
-        for i, value in zip(indices, model.predict(x[indices]), strict=True):
+        values = model.predict(x[indices])
+        if show:
+            partition = f"fold:{predictions[indices[0]]['fold']}"
+            equations[partition] = dict(_ridge_equation(model, x[indices], values), training_count=int(mask.sum()))
+        for i, value in zip(indices, values, strict=True):
             predictions[i]["ridge_prediction"] = float(value)
     if held:
         model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x, y)
-        values = model.predict([vectors[s.sample_id] for s in test])
+        held_x = np.asarray([vectors[s.sample_id] for s in test])
+        values = model.predict(held_x)
+        if show:
+            equations["test"] = dict(_ridge_equation(model, held_x, values), training_count=len(train))
         for r, value in zip(held, values, strict=True):
             sid = r["sample_id"]
             r.update(
                 group=groups[sid], label=obs[sid].label, baseline_prediction=median(y),
                 ridge_prediction=float(value),
             )
+    if show:
+        report["ridge_equations"] = equations
     for r in predictions + held:
         sid = r["sample_id"]
         if sid in low:
@@ -500,7 +527,11 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         scope="Shared family leave-one-out. Only measured training labels enter ranks. "
               "Fold-local median and standardized ridge (alpha=1). Sources declared, not reread.",
     )
-    if comparison:
+    if contrast and comparison:
+        if contrast.include_ridge_equations:
+            comparison["ridge_equations"] = _contrast_equations(
+                comparison, layers[contrast.left], layers[contrast.right], features, vectors,
+            )
         result["energy_contrast"] = comparison
     return dict(result, receipt_sha256=digest(result))
 
@@ -592,4 +623,36 @@ def _energy_contrast(
         rows=observations, excluded=excluded, oof=summary(paired["train"]), test=summary(paired["test"]),
         scope="Differences of separately fitted layer predictions, training medians and ridge baselines. "
               "Shared declared context only; balance not verified. Not rates, activity or selectivity.",
+    )
+
+
+def _contrast_equations(
+    comparison: JsonDict, left: JsonDict, right: JsonDict, features: list[JsonDict], vectors: dict[str, list[float]],
+) -> JsonDict:
+    """Subtract raw-unit coefficients only after each layer has removed its own training-fold scaling."""
+    import numpy as np
+
+    grouped: dict[str, list[JsonDict]] = defaultdict(list)
+    for row in comparison["rows"].values():
+        if "ridge_prediction" in row:
+            partition = f"fold:{row['fold']}" if row["split"] == "train" else "test"
+            grouped[partition].append(row)
+    partitions: dict[str, JsonDict] = {}
+    for partition, records in grouped.items():
+        a, b = left["ridge_equations"][partition], right["ridge_equations"][partition]
+        partitions[partition] = {"status": "unstable_raw_basis"}
+        if a["status"] != "checked" or b["status"] != "checked":
+            continue
+        with np.errstate(over="ignore", invalid="ignore"):
+            slopes = np.asarray(a["slopes"]) - b["slopes"]
+            intercept = a["intercept"] - b["intercept"]
+            replay = np.asarray([vectors[r["sample_id"]] for r in records]) @ slopes + intercept
+        expected = [r["ridge_prediction"] for r in records]
+        if np.isfinite(replay).all() and np.allclose(replay, expected, rtol=1e-10, atol=1e-12):
+            partitions[partition] = dict(status="checked", intercept=intercept, slopes=slopes.tolist(),
+                                         checked_rows=len(records))
+    return dict(
+        partitions=partitions, intercept_unit="eV",
+        columns=[dict(name=f["name"], input_unit=f["unit"], slope_unit=f"eV/({f['unit']})") for f in features],
+        scope="Ridge difference only: intercept + sum(slopes * raw features). Not forest attributions or causal effects.",
     )
