@@ -770,3 +770,28 @@ def test_overview_proposes_only_pending_outputs_for_one_confirmed_terminal_run(h
         assert refreshed.status_code == 200
         steps = {row["task_id"]: row.get("result_step") for row in refreshed.json()["tasks"]}
         assert steps["busy"] == "collect" and steps["parsing"] == "analyze"
+
+
+def test_project_task_list_never_reuses_another_root_or_an_incomplete_monitor_read(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    monkeypatch.setattr(service, "start", lambda: None)
+    projects = []
+    for name in ("left", "right"):
+        root = tmp_path / name / "same"
+        root.mkdir(parents=True)
+        projects.append(service.add_project(str(root))["project_id"])
+    first, second = [f"/api/projects/{pid}/tasks/" for pid in projects]
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        left = client.get(first)
+        headers = {"If-None-Match": left.headers["etag"]}
+        right = client.get(second, headers=headers)
+        assert right.status_code == 200 and right.headers["etag"] != left.headers["etag"]
+        assert right.json()["tasks"] == left.json()["tasks"] == []
+
+        def unavailable(_):
+            raise OSError("unavailable")
+
+        monkeypatch.setattr(service.operations[projects[0]], "monitor_records", unavailable)
+        incomplete = client.get(first, headers=headers)
+        assert incomplete.status_code == 200 and incomplete.json()["monitor_error"] == "OSError"
+        assert "etag" not in incomplete.headers

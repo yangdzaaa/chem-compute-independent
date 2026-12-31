@@ -98,8 +98,34 @@ export class WorkbenchApi {
     return requestJson<T>(url, method, body);
   }
 
+  // Keep an immutable response only in this project's open workspace. Never
+  // use it on transport failure, or without the server rechecking the list.
+  private taskSnapshot?: { scope: string; tag: string; text: string };
+
+  private async taskList<T>(url: string): Promise<T> {
+    const scope = JSON.stringify([url, this.project.root]);
+    const previous = this.taskSnapshot?.scope === scope ? this.taskSnapshot : undefined;
+    this.taskSnapshot = undefined;
+    const response = await fetch(url, {
+      cache:"no-store", credentials:"same-origin",
+      headers: previous ? { "If-None-Match": previous.tag } : undefined
+    });
+    const tag = response.headers.get("ETag");
+    if (response.status === 304 && previous && previous.tag === tag) {
+      this.taskSnapshot = previous;
+      return JSON.parse(previous.text);
+    }
+    if (!response.ok || !tag) return responseJson<T>(response);
+    const text = await response.text();
+    const data = JSON.parse(text);
+    if (data?.status === "ok" && !data.has_more && Array.isArray(data.tasks))
+      this.taskSnapshot = {scope, tag, text};
+    return data;
+  }
+
   get<T>(resource: string, path = ""): Promise<T> {
-    return this.request<T>(this.url(resource, path));
+    const url = this.url(resource, path);
+    return resource === "tasks" && !path ? this.taskList<T>(url) : this.request<T>(url);
   }
 }
 

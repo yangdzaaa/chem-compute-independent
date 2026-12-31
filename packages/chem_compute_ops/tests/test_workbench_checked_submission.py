@@ -146,3 +146,31 @@ def test_recheck_after_hydration_cannot_cross_the_submission_intent_lock(applica
     result = app.call("submit", {"task_id": "water", "expected_check_id": first, "execute": True})
     assert "task_context_changed_during_operation" in result["blockers"]
     assert not app.task("water").get("submission_uncertain")
+
+
+def test_task_list_conditional_read_rechecks_files_and_preserves_detail_scope(checked_workbench):
+    app, client, base, queue, _ = checked_workbench
+    version = _prepare(app, 1)
+    source = app.project_root / "inputs/water.gjf"
+    original = source.read_bytes()
+    first = client.get(base)
+    assert first.json()["tasks"][0]["can_submit"]
+    assert "no-store" in first.headers["cache-control"]
+    headers = {"If-None-Match": first.headers["etag"]}
+    unchanged = client.get(base, headers=headers)
+    assert unchanged.status_code == 304 and not unchanged.content
+    assert unchanged.headers["etag"] == headers["If-None-Match"]
+    assert client.get(base + "water", headers=headers).status_code == 200
+    assert client.get(base + "?engine=gaussian", headers=headers).status_code == 200
+    alternate = client.get(base, headers={**headers, "Cookie": "profile=another"})
+    assert alternate.status_code == 200 and "etag" not in alternate.headers
+
+    source.write_bytes(original.replace(b"0.95", b"1.05"))
+    assert original != source.read_bytes() and len(original) == source.stat().st_size
+    changed = client.get(base, headers=headers)
+    assert changed.status_code == 200
+    row = changed.json()["tasks"][0]
+    assert row["check_stale"] and not row["can_submit"]
+    assert row["checked_version"] == version
+    assert changed.headers["etag"] != headers["If-None-Match"]
+    assert not queue

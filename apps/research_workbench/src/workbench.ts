@@ -114,9 +114,9 @@ class Workbench {
       }
     }
     this.hub.update(this.catalog, this.overview); this.hub.connection(initialError);
-    this.connectEvents();
+    this.connectEvents(this.view === "hub");
     const pollHub = () => { if (!this.refreshing) void this.refreshHub(); };
-    pollHub(); this.refreshTimer = setInterval(pollHub, 4000);
+    this.refreshTimer = setInterval(pollHub, 4000);
     window.addEventListener("pagehide", () => {
       clearInterval(this.refreshTimer);
       this.eventStream?.close(); this.eventStream = null;
@@ -460,7 +460,7 @@ class Workbench {
       void workspace.tasks.refresh();
   }
 
-  private connectEvents(): void {
+  private connectEvents(initialHub = false): void {
     const stream = new EventSource("/api/events"); this.eventStream = stream;
     const resync = () => {
       if (this.eventStream !== stream) return;
@@ -472,11 +472,21 @@ class Workbench {
         void workspace.files.drive.refreshDocumentMetadata([workspace.structure, workspace.parameters]);
       }
     };
+    // On first entry, read once *after* the stream has established its
+    // snapshot cursor. A stalled stream must not block the local task list.
+    if (initialHub) window.setTimeout(() => {
+      if (initialHub && this.eventStream === stream && !this.refreshing) void this.refreshHub();
+    }, 300);
     let justOpened = false;
-    stream.onopen = () => { justOpened = true; resync(); };
+    stream.onopen = () => {
+      justOpened = true;
+      if (initialHub && this.eventStream === stream) this.connection.textContent = "本地服务已连接";
+      else resync();
+    };
     stream.addEventListener("snapshot", () => {
       // The first snapshot accompanies onopen. Later ones signal a cursor gap.
-      if (!justOpened) resync();
+      if (initialHub || !justOpened) resync();
+      initialHub = false;
       justOpened = false;
     });
     // Coalesce event bursts without delaying per-file conflict notifications.
@@ -510,7 +520,12 @@ class Workbench {
     };
     stream.onmessage = event => dispatch(event);
     for (const name of ["projects.updated", "file.changed", "task.updated", "operation.updated", "monitor.error"]) stream.addEventListener(name, event => dispatch(event as MessageEvent, name));
-    stream.onerror = () => { if (this.eventStream === stream) this.connection.textContent = `连接中断 / 数据可能过期 · ${new Date().toLocaleTimeString()}`; };
+    stream.onerror = () => {
+      if (this.eventStream !== stream) return;
+      this.connection.textContent = `连接中断 / 数据可能过期 · ${new Date().toLocaleTimeString()}`;
+      if (initialHub && !this.refreshing) void this.refreshHub();
+      initialHub = false;
+    };
   }
 }
 

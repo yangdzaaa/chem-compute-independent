@@ -32,3 +32,64 @@ test("overview reuses only complete, explicitly revalidated page snapshots", asy
   await assert.rejects(read(), /304/);
   assert.deepEqual(requests, [undefined, tag, tag, tag, undefined]);
 });
+
+test("project task lists require live scoped validation and cannot replay edited or partial rows", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../src/api.ts"), "utf8");
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  const exports = {}, requests = [];
+  let response;
+  vm.runInNewContext(js, { exports, fetch: async (url, options) => {
+    assert.equal(options.cache,"no-store");
+    requests.push([url,options.headers?.["If-None-Match"]]);
+    return response;
+  } });
+  const project = {id:"first",root:"a"}, api = new exports.WorkbenchApi(project);
+  const url = "/api/projects/first/tasks/", tag = 'W/"list"';
+  const data = {status:"ok",tasks:[{task_id:"same",review:{value:1}}]};
+  response = Response.json(data,{headers:{ETag:tag}});
+  (await api.get("tasks")).tasks[0].review.value=999;
+  response = new Response(null,{status:304,headers:{ETag:tag}});
+  assert.equal((await api.get("tasks")).tasks[0].review.value,1);
+  await assert.rejects(api.get("tasks","same"),/304/);
+  project.root="replacement";
+  await assert.rejects(api.get("tasks"),/304/);
+  response=Response.json({...data,status:"partial"},{headers:{ETag:tag}});
+  await api.get("tasks");
+  response=new Response(null,{status:304,headers:{ETag:tag}});
+  await assert.rejects(api.get("tasks"),/304/);
+  assert.deepEqual(requests,[[url,undefined],[url,tag],[url+"same",undefined],[url,undefined],[url,undefined],[url,undefined]]);
+});
+
+test("hub reads once at the initial SSE cursor, refreshes across gaps, and tolerates a stalled stream", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../src/workbench.ts"), "utf8")
+    .replace("void main();", "export {Workbench};");
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  const exports = {}, timers = [];
+  class EventSource {
+    addEventListener(name, fn) { this[name] = fn; }
+  }
+  vm.runInNewContext(js, { exports, EventSource, require: () => ({}), window:{setTimeout: f=>timers.push(f)} });
+  const hub = Object.create(exports.Workbench.prototype);
+  let calls=0;
+  Object.assign(hub,{workspaces:new Map(),connection:{},refreshHub:()=>calls++});
+  hub.connectEvents(true);
+  const events = hub.eventStream;
+  events.onopen();
+  assert.equal(calls,0);
+  events.snapshot();
+  timers.shift()();
+  assert.equal(calls,1);
+  events.snapshot(); // cursor gap
+  assert.equal(calls,2);
+  events.onerror(); events.onopen(); events.snapshot();
+  assert.equal(calls,3);
+  events["task.updated"]({data:"{}"});timers.shift()();
+  assert.equal(calls,4);
+  hub.connectEvents(true);
+  timers.shift()(); // fallback while no snapshot
+  assert.equal(calls,5);
+  hub.eventStream.onopen();hub.eventStream.snapshot();
+  assert.equal(calls,6); // include changes between fallback and cursor
+  events.onopen();events.snapshot();
+  assert.equal(calls,6); // abandoned connection
+});

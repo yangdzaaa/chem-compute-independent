@@ -510,7 +510,29 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
                         "last_success_at": record.payload.get("last_success_at"),
                     }
                 )
-        return JSONResponse(result)
+        if task_id:
+            return JSONResponse(result)
+        # A validator saves transport only. Rebuild the complete list above,
+        # including current file checks, monitor age, and operation receipts.
+        def list_response() -> Response:
+            headers = {"Cache-Control": "private, no-store"}
+            response = JSONResponse(result, headers=headers)
+            if (
+                result.get("status") != "ok" or result.get("has_more")
+                or any(result.get(key) for key in ("monitor_error", "operation_read_error", "recovery_read_error"))
+                or "authorization" in request.headers or "cookie" in request.headers
+            ):
+                return response
+            scope = (service.instance_id, project.id, str(project.root), request.url.query)
+            digest = hashlib.sha256(json.dumps(scope).encode())
+            digest.update(response.body)
+            tag = f'W/"{digest.hexdigest()}"'
+            if request.headers.get("if-none-match") == tag:
+                return Response(status_code=304, headers={**headers, "ETag": tag})
+            response.headers["ETag"] = tag
+            return response
+
+        return await run_in_threadpool(list_response)
 
     async def task_output(request: Request) -> Response:
         params = request.path_params
