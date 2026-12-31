@@ -515,7 +515,7 @@ def _preview_scene(
 
 
 def conformer_scene_xyz(
-    document: dict[str, Any], indices: list[int], *, extended: bool,
+    document: dict[str, Any], indices: list[int], *, extended: bool, mode_extrema: bool = False,
 ) -> tuple[bytes, list[dict[str, Any]], dict[str, Any]]:
     """Keep displayed coordinates, state, and parent order; never apply an atom map twice."""
     from ase.data import chemical_symbols
@@ -525,6 +525,12 @@ def conformer_scene_xyz(
 
     scene = MolecularScene.model_validate(document)
     origin = scene.source
+    if mode_extrema:
+        binding = origin["mode_binding"]
+        charge, multiplicity = binding["state"]
+        frame_record = {"atom_map": binding["atom_map"], "frame_index": origin["frame_index"]}
+        origin = {**origin, "source_sha256": binding["sha256"], "charge": charge, "multiplicity": multiplicity,
+                  "frame_sources": [frame_record] * len(scene.frames)}
     records = origin["frame_sources"]
     charge, multiplicity = origin["charge"], origin["multiplicity"]
     digest = origin["source_sha256"]
@@ -549,6 +555,15 @@ def conformer_scene_xyz(
             f'cc_scene_sha256=sha256:{scene_digest} cc_scene_index={index} '
             f'cc_parent_sha256=sha256:{digest} cc_parent_frame_index={frame}'
         )
+        displacement = {}
+        if mode_extrema:
+            signed = origin["amplitude_angstrom"] * (1 if index == indices[0] else -1)
+            displacement = {
+                "mode_index": origin["mode_index"], "frequency_cm1": origin["frequency_cm1"],
+                "signed_amplitude_angstrom": signed, "interpretation": "trial_displacement_not_trajectory",
+                "mode_binding": binding,
+            }
+            header += f' cc_mode_index={origin["mode_index"]} cc_signed_amplitude_angstrom={signed}'
         if not extended:
             header += ' cc_parent_indices="' + " ".join(map(str, order)) + '"'
         if "declared_native_frame" in record:
@@ -571,7 +586,7 @@ def conformer_scene_xyz(
         images.append(image)
         origins.append({
             "scene_sha256": scene_digest, "scene_index": index, "frame_index": frame, "atom_map": order,
-            "source_sha256": digest, **{k: origin[k] for k in (
+            "source_sha256": digest, **displacement, **{k: origin[k] for k in (
                 "analysis_id", "case_id", "species", "temperature_k"
             ) if k in origin},
         })

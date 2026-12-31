@@ -248,6 +248,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
+**从频率清单查看虚频。** 在 `output_summaries.parameters` 加 `"imaginary_review":true`。在 `rows[].imaginary_review.modes` 或 XLSX 的 Imaginary review 页选择负频对应的 `vibration_request`。若 ORCA 日志没有位移表，可在来源项给配套 `mode_source:{path,expected_sha256}`（.hess）；不猜文件。各模式按最大原子笛卡尔位移归一化，`leading_atoms` 同时列场景与原日志的零基索引。动画默认最大位移 0.1 Å，不是动力学轨迹，也不证明得到过渡态。没有可读位移不能当成没有负频。
+
+要从复查过的场景试调结构，保持正振幅、帧数为 4 的倍数，`export_data` 指定 `format:"xyz"`、`parameters:{"mode_extrema":true}`，生成正负两个试探构型。沿用回包的 `candidate_preview_template`，补充引擎、结构 SMILES 和 RMSD 阈值，复查连接关系和电子态后再选帧准备独立优化。不自动运行或计入热力学集合。
+
 **只需从优化后的代表结构写 NMR 输入？** 在 `optimization_review` 对应引擎的选项（或直接给 `conformer_inputs` 的 `optimization_source` 同级参数）声明 `"followup_kind":"nmr"`、电荷 `charge` 和多重度 `multiplicity`，删除 `single_point_model`。核对选定构象后仍按原方法传 `optimization_selection`。只写同层级的独立 NMR 输入，不重复生成频率或高层级单点文件，不投递。拿到输出后，将候选的 `review_sources.nmr` 作为 `spectra_batch` 的来源项，补入结果文件或任务、明确允许的 `max_rmsd_angstrom`、元素、展宽及参考物。保留原优化日志和输入；会复核摘要、标题、路由、电子态和坐标。普通谱线的 `atom_index` 对应 NMR 输出，`optimization_atom_index` 对应原优化日志，均从零计。该检查不代替核种、电子结构及参考物适用性判断，尤其开壳层体系不能仅凭屏蔽差作实验位移指认。
 
 **从任务列表直接读谱。** 对 `chem_compute_project_tasks(view="results")` 中已分析、只有一份登记日志的任务，在 `spectra_batch.parameters.sources` 的该项用 `task_id` 和该行的 `analysis_id` 代替手填引擎、路径和作业段。仍须给出 `kind`、`method`、`basis`、`fwhm` 及相应谱种参数。例如手填参考的 NMR 需指定 `element` 和同层级的 `reference_name`、`reference_ppm`、`reference_method`、`reference_basis`。核对结果行及 XLSX 的 Spectra 页中任务、实际日志摘要和作业段；来源冲突或日志改变时该行会被阻止，不改读手填路径。独立手动来源不要附任务号。此步骤不把独立谱线作业认作频率作业，也不自动分配热权重。

@@ -962,27 +962,11 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     assert "forward_barrier_kj_mol" not in wrong["reactions"][0]
 
 
-@pytest.mark.parametrize("linear", [True, False])
-def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear):
+def _mode_hess(linear):
     from ase.units import Bohr
-    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
 
-    root, call = analysis
-    batch(root, "orca")
-    reverse = root / "reverse.out"
-    reverse.write_text(reverse.read_text().replace("1.5", "1.3"))
-    output = root / "ts.out"
-    masses = (" NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.011 0 0 0\n"
-              " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 1.008 0 0 0\n\n")
-    output.write_text(masses + output.read_text())
     mode = 5 if linear else 6
     y = 0 if linear else .2
-    if not linear:
-        for path in (output, reverse, root / "forward.out"):
-            text = path.read_text().replace("5: -100", "5: 0").replace("6: 200", "6: -100")
-            for x in ("1.3", "1.4", "1.5"):
-                text = text.replace(f"H {x} 0 0", f"H {x} 0.2 0")
-            path.write_text(text)
     lines = [
         "$charge", "0", "$multiplicity", "2", "$act_energy", "-112.5", "$actual_temperature", "298.15",
         "$atoms", "3", "C 12.011 0 0 0", f"O 15.999 {2.8 / Bohr:.10f} 0 0", f"H 1.008 {1.4 / Bohr:.10f} {y / Bohr:.10f} 0",
@@ -996,7 +980,29 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear)
             # Synthetic coordinate basis: the negative mode points along the transferring H's x axis.
             row = [int(i == {mode: 6, 6: mode}.get(j, j)) for j in block]
             lines.append(" ".join(map(str, [i, *row])))
-    original = "\n".join([*lines, "$end", ""])
+    return "\n".join([*lines, "$end", ""])
+
+
+@pytest.mark.parametrize("linear", [True, False])
+def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "orca")
+    reverse = root / "reverse.out"
+    reverse.write_text(reverse.read_text().replace("1.5", "1.3"))
+    output = root / "ts.out"
+    masses = (" NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.011 0 0 0\n"
+              " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 1.008 0 0 0\n\n")
+    output.write_text(masses + output.read_text())
+    mode = 5 if linear else 6
+    if not linear:
+        for path in (output, reverse, root / "forward.out"):
+            text = path.read_text().replace("5: -100", "5: 0").replace("6: 200", "6: -100")
+            for x in ("1.3", "1.4", "1.5"):
+                text = text.replace(f"H {x} 0 0", f"H {x} 0.2 0")
+            path.write_text(text)
+    original = _mode_hess(linear)
     hess = root / "ts.hess"
     hess.write_text(original)
     imported = call(operation="import", engine="orca", source_path=hess.name)
@@ -4242,3 +4248,208 @@ def test_representative_to_nmr_input_then_recover_selected_spectrum(analysis, en
     assert reread()["reason"] == "nmr_followup_input_revision_mismatch"
     assert "path_conflict" in call(**prepare)["blockers"][0]
     assert deck.read_text() == "different"
+
+
+def test_imaginary_review_opens_both_negative_modes_from_compact_summary(analysis):
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        frame,
+    )
+
+    root, call = analysis
+    text = (
+        " #p HF/STO-3G Freq\n -----\n"
+        + STATE
+        + frame(1.4)
+        + ENERGY
+        + MODES.replace("200.00", "-20.00")
+        + END
+    )
+    logs = ["negative.log", "positive.log", "uncertain.log", "duplicate-mode.log"]
+    for name, data in zip(
+        logs,
+        (
+            text,
+            text.replace("-100.00", "100.00").replace("-20.00", "20.00"),
+            text.replace(END, ""),
+            text.replace("-20.00", "-100.00"),
+        ),
+        strict=True,
+    ):
+        (root / name).write_text(data)
+    specs = [dict(path=path, engine="gaussian", level="SCF", atom_map=[2, 0, 1]) for path in logs]
+    receipt = call(
+        operation="output_summaries",
+        output_path="reviewed-modes.json",
+        parameters=dict(imaginary_review=True, sources=specs, detail="compact"),
+    )
+    assert receipt["imaginary_review_counts"] == dict(
+        available=1, none_printed=1, partial=0, blocked=2
+    ), receipt
+    report = call(operation="load", path=receipt["path"])["document"]
+    matched, none, missing, ambiguous = [r["imaginary_review"] for r in report["rows"]]
+    assert none["negative_count"] == 0 and "negative_count" not in missing
+    assert ambiguous["negative_count"] == 2
+    assert all("vibration_request" not in row for row in ambiguous["modes"])
+    assert "frequencies_cm1" not in report["rows"][0]["evidence"]["vibrations"]
+    first, second = matched["modes"]
+    assert first["leading_atoms"] == [
+        dict(atom_index=0, source_atom_index=2, element="H", relative_motion=1)
+    ]
+    assert second["leading_atoms"][0]["source_atom_index"] == 0
+    book_name = "mode-review.xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=book_name)
+    book = load_workbook(root / book_name, read_only=True)
+    headers, *rows = book["Imaginary review"].values
+    book.close()
+    assert [row[headers.index("status")] for row in rows] == [
+        "available",
+        "available",
+        "none_printed",
+        "blocked",
+        "blocked",
+        "blocked",
+    ]
+    for mode, line, atom in zip([first, second], rows[:2], [0, 1], strict=True):
+        request = json.loads(line[headers.index("vibration_request")])
+        assert request == mode["vibration_request"]
+        request["parameters"].update(frame_count=4, amplitude_angstrom=0.2)
+        scene = call(**request)
+        assert (
+            scene["atomnos"] == [1, 6, 7]
+            and scene["source"]["frequency_cm1"] == mode["frequency_cm1"]
+        )
+        assert scene["frames"][1][atom][0] - scene["frames"][3][atom][0] == pytest.approx(0.4)
+    changed = deepcopy(first["vibration_request"])
+    changed["parameters"]["mode_index"] = 1
+    assert call(**changed)["reason"] == "vibration_source_or_mode_mismatch"
+    (root / logs[0]).write_text(text + "\n")
+    assert call(**first["vibration_request"])["reason"] == "vibration_source_or_mode_mismatch"
+
+
+def test_imaginary_review_uses_only_paired_orca_displacements(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "orca")
+    masses = (
+        " NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.011 0 0 0\n"
+        " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 1.008 0 0 0\n\n"
+    )
+    output = root / "ordinary-frequency.out"
+    output.write_text(
+        masses
+        + (root / "ts.out")
+        .read_text()
+        .replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+        .replace("def2-SVP", "def2-SVP Freq")
+    )
+    mode = root / "ordinary.hess"
+    mode.write_text(_mode_hess(True))
+    wrong = root / "different.hess"
+    wrong.write_text(_mode_hess(True).replace("12.011", "13.003"))
+
+    def pinned(path):
+        return dict(path=path.name, expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    spec = dict(engine="orca", path=output.name, level="FINAL")
+    companion = pinned(mode)
+    sources = [
+        spec,
+        dict(spec, mode_source=companion),
+        dict(spec, mode_source=pinned(wrong)),
+        dict(spec, mode_source=dict(companion, expected_sha256="0" * 64)),
+    ]
+    result = call(
+        operation="output_summaries", parameters=dict(imaginary_review=True, sources=sources)
+    )
+    assert result["parsed_source_count"] == 1
+    missing, paired, mismatch, stale = [r["imaginary_review"] for r in result["rows"]]
+    assert missing["negative_count"] == 1 and "vibration_request" not in missing["modes"][0]
+    assert missing["recovery"] == "supply_paired_mode_source_path_and_expected_sha256"
+    assert mismatch["reason"] == "orca_hess_masses_unconfirmed"
+    assert stale["reason"] == "orca_hess_source_revision_mismatch"
+    assert paired["status"] == "available", paired
+    (observation,) = paired["modes"]
+    request = observation["vibration_request"]
+    assert observation["native_index"] == request["parameters"]["mode_index"] == 5
+    assert observation["frequency_index"] == 0
+    scene = call(**request)
+    assert scene["frames"][6][2][0] == pytest.approx(1.5)
+    assert scene["source"]["mode_binding"]["thermal_path"] == output.name
+    output.write_text(output.read_text() + "\n")
+    assert call(**request)["reason"] == "vibration_witness_revision_mismatch"
+
+
+def test_imaginary_review_task_scene_to_two_adjustable_optimization_candidates(analysis):
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        frame,
+    )
+
+    root, call = analysis
+    path = root / "distorted-water.log"
+    geometry = (
+        frame(-0.24)
+        .replace("1 6 0 0 0 0", "1 1 0 0.96 0 0")
+        .replace("2 7 0 2.8", "2 8 0 0")
+        .replace("0.2 0", "0.93 0")
+    )
+    modes = MODES.replace("1   6 ", "1   1 ").replace("2   7 ", "2   8 ")
+    text = " #p HF/STO-3G Freq\n -----\n" + STATE + geometry + ENERGY + modes + END
+    path.write_text(text)
+    task = "water-review"
+    analyzed = call(
+        tool="chem_compute_project_analyze",
+        engine="gaussian",
+        backend="local",
+        local_outputs={task: path.name},
+        analysis_kind="log",
+        execute=True,
+    )
+    assert analyzed["status"] == "ok", analyzed
+    (task_row,) = call(tool="chem_compute_project_tasks", view="results", task_ids=[task])["tasks"]
+    spec = dict(task_id=task, analysis_id=task_row["analysis_id"], level="SCF", atom_map=[1, 0, 2])
+    result = call(
+        operation="output_summaries", parameters=dict(sources=[spec], imaginary_review=True)
+    )
+    review = result["rows"][0]["imaginary_review"]
+    assert review["status"] == "available", review
+    request = review["modes"][0]["vibration_request"]
+    request["parameters"].update(amplitude_angstrom=0.08)
+    saved = call(**request, output_path="water-mode.json")
+    scene = call(operation="load", path=saved["path"])["document"]
+    assert scene["source"]["extrema_indices"] == [6, 18]
+    assert (
+        scene["source"]["mode_binding"]["summary_task"]["task_analysis_id"] == spec["analysis_id"]
+    )
+    export = dict(operation="export_data", format="xyz", parameters=dict(mode_extrema=True))
+    xyz = call(**export, path=saved["path"], output_path="water-trials.extxyz")
+    assert [item["signed_amplitude_angstrom"] for item in xyz["frame_origins"]] == [0.08, -0.08]
+    params = xyz["candidate_preview_template"]["parameters"]
+    assert params["charge"] == 0 and params["multiplicity"] == 1 and "atom_maps" not in params
+    params.update(smiles="O", rmsd_angstrom=0.001)
+    prepare = dict(xyz["candidate_preview_template"], engine="orca", output_stem="water-adjust")
+    preview = call(**prepare)
+    assert len(preview["candidates"]) == 2, preview
+    selection = dict(preview["selection"], frame_indices=[1])
+    params.update(
+        review_only=False, selection=selection, nprocs=1, maxcore_mb=512, keywords="HF STO-3G Opt"
+    )
+    chosen = call(**prepare)
+    assert chosen["status"] == "complete", chosen
+    (candidate,) = chosen["candidates"]
+    assert candidate["frame_index"] == 1
+    assert "-0.320000" in (root / candidate["artifact"]["path"]).read_text()
+    changed = deepcopy(scene)
+    changed["frames"][6][0][0] += 0.1
+    assert call(**export, document=changed, output_path="wrong.xyz")["status"] == "blocked"
+    path.write_text(text + "\n")
+    assert call(**export, path=saved["path"], output_path="old.xyz")["status"] == "blocked"
+    assert not (root / "wrong.xyz").exists() and not (root / "old.xyz").exists()

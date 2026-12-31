@@ -326,6 +326,8 @@ class ProjectAnalysisService:
             receipt = self._finish(request, summary)
             if receipt["status"] == "saved":
                 receipt["source_counts"] = summary["source_counts"]
+                if "imaginary_review_counts" in summary:
+                    receipt["imaginary_review_counts"] = summary["imaginary_review_counts"]
                 if "optimization_counts" in summary:
                     receipt["optimization_counts"] = summary["optimization_counts"]
                 if "followup_review" in summary:
@@ -558,6 +560,14 @@ class ProjectAnalysisService:
             if not isinstance(binding, dict) or any(k in request for k in ("path", "document", "task_id")):
                 raise ValueError("vibration_requires_one_bound_mode_source")
             try:
+                if "summary_task" in binding:
+                    from chem_compute_ops.molecular_summaries import _summary_task_source
+
+                    _summary_task_source(self, {
+                        **binding["summary_task"], "engine": request["engine"], "path": binding["thermal_path"],
+                        "expected_sha256": binding["witnesses"][binding["thermal_path"]],
+                        "segment_index": binding["thermal_segment_index"],
+                    })
                 for filename, digest in binding["witnesses"].items():
                     if filename != request["source_path"] and self._source(filename)[1] != digest:
                         raise ValueError("vibration_witness_revision_mismatch")
@@ -568,6 +578,11 @@ class ProjectAnalysisService:
                 return {"status": "blocked", "reason": str(exc)}
             parameters.pop("mode_binding")
             animation = molecular.vibration_frames(mapped, **parameters)
+            if binding.get("observation") == "printed_negative_mode":
+                animation["interpretation"] = "normal_mode_visualization_not_trajectory_or_ts_assignment"
+                count = len(animation["frames"])
+                if count % 4 == 0 and animation["amplitude_angstrom"] > 0:
+                    animation["extrema_indices"] = [count // 4, 3 * count // 4]
             scene = MolecularScene(
                 scene_id=mapped["analysis_id"] + ".mode." + str(parameters["mode_index"]),
                 atomnos=animation["atomnos"], frames=animation["frames"],
@@ -968,14 +983,37 @@ class ProjectAnalysisService:
                     raise ValueError("xyz_frame_index_out_of_range")
                 frames = [frames[index]]
             origin = document.get("source")
-            if (document.get("schema_version") == "chem.compute.molecular-scene.v1"
+            extrema = parameters.get("mode_extrema", False)
+            if type(extrema) is not bool:
+                raise ValueError("mode_extrema_requires_boolean")
+            if extrema:
+                if set(parameters) != {"mode_extrema"} or not isinstance(origin, dict):
+                    raise ValueError("choose_reviewed_mode_extrema_only")
+                binding = origin.get("mode_binding", {})
+                if binding.get("observation") != "printed_negative_mode" or not origin.get("extrema_indices"):
+                    raise ValueError("reviewed_negative_mode_with_two_extrema_required")
+                # Regenerate the displayed extrema from the pinned source, not editable scene metadata.
+                replay = self.execute(dict(
+                    operation="vibration", engine=binding["engine"], source_path=binding["path"],
+                    segment_index=binding["segment_index"],
+                    parameters=dict(mode_binding=binding, mode_index=binding["mode_index"],
+                                    frame_count=len(frames), amplitude_angstrom=origin["amplitude_angstrom"]),
+                ))
+                if replay["status"] != "ok":
+                    return replay
+                current = replay["result"]
+                if any(current[k] != document.get(k) for k in ("atomnos", "frames", "source")):
+                    raise ValueError("reviewed_mode_scene_mismatch")
+                indices = current["source"]["extrema_indices"]
+            if extrema or (document.get("schema_version") == "chem.compute.molecular-scene.v1"
                     and isinstance(origin, dict) and "review_sha256" in origin and "frame_sources" in origin):
                 from chem_compute_core.molecular_candidates import conformer_scene_xyz
 
-                indices = [parameters["frame_index"]] if "frame_index" in parameters else list(range(len(frames)))
+                if not extrema:
+                    indices = [parameters["frame_index"]] if "frame_index" in parameters else list(range(len(frames)))
                 target = request["output_path"]
                 content, origins, settings = conformer_scene_xyz(
-                    document, indices, extended=Path(target).suffix.lower() == ".extxyz",
+                    document, indices, extended=Path(target).suffix.lower() == ".extxyz", mode_extrema=extrema,
                 )
                 receipt = self._binary(target, content)
                 return {**receipt, "frame_origins": origins, "candidate_preview_template": {

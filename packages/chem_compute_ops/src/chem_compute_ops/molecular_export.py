@@ -616,6 +616,7 @@ def molecular_sheets(book, document):
 
         output_rows = []
         reviews = []
+        imaginary_modes = []
         differences = {item["output"]: item for item in document.get("optimization_comparisons", [])}
         geometry_matches = {
             item["output"]: {**item, "rmsd_threshold_angstrom": group["rmsd_threshold_angstrom"],
@@ -660,6 +661,15 @@ def molecular_sheets(book, document):
                     x_angstrom=x, y_angstrom=y, z_angstrom=z,
                     mass_amu=masses[atom - 1] if atom <= len(masses) else None,
                 ))
+            if "imaginary_review" in row:
+                report = row["imaginary_review"]
+                for mode in report["modes"] or [{}]:
+                    imaginary_modes.append({
+                        **{k: row.get(k) for k in ("engine", "path", "segment", "sha256", "task_id", "task_analysis_id")},
+                        "output": index, "negative_count": report.get("negative_count"),
+                        "status": report["status"], "reason": report.get("reason"),
+                        "recovery": report.get("recovery"), **mode,
+                    })
             vibration = evidence.get("vibrations", {})
             native_indices = vibration.get("mode_indices", [])
             strengths = vibration.get("ir_intensities_km_mol", [])
@@ -730,6 +740,14 @@ def molecular_sheets(book, document):
             )
         if atoms:
             table("Geometry", ["output", "atom", "atomic_number", "x_angstrom", "y_angstrom", "z_angstrom", "mass_amu"], atoms)
+        if imaginary_modes:
+            table(
+                "Imaginary review",
+                ["output", "engine", "path", "segment", "negative_count", "frequency_index", "native_index",
+                 "frequency_cm1", "status", "reason", "recovery", "leading_atoms", "vibration_request",
+                 "task_id", "task_analysis_id", "sha256"],
+                imaginary_modes,
+            )
         if modes:
             table("Vibrations", ["output", "mode", "native_index", "frequency_cm1", "ir_intensity_km_mol"], modes)
         if scan_points:

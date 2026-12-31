@@ -637,6 +637,130 @@ def ensemble_actions(document: dict[str, Any], path: str, digest: str) -> list[d
     return actions
 
 
+def _mode_document(service: Any, spec: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Only a pinned ORCA Hessian can supply missing vectors from a separate file."""
+    from chem_compute_core.molecular_reactions import _paired_hess
+
+    path, engine, segment = row["path"], row["engine"], row["segment"]
+    companion = spec.get("mode_source")
+    try:
+        document = service.execute(dict(
+            operation="import", engine=engine, source_path=path, segment_index=segment,
+        ))["document"]
+        if document["source"]["sha256"] != row["sha256"]:
+            raise ValueError("reviewed_source_revision_mismatch")
+        if companion is None:
+            return dict(document)
+        if document["data"].get("vibdisps"):
+            raise ValueError("review_printed_modes_before_using_companion")
+    except ValueError as exc:
+        if companion is None or not str(exc).startswith("orca_scientific_data_unavailable:"):
+            raise
+        if service._source(path)[1] != row["sha256"]:
+            raise ValueError("reviewed_source_revision_mismatch") from exc
+    if (engine != "orca" or row["level"] != "FINAL" or not isinstance(companion, dict)
+            or set(companion) != {"path", "expected_sha256"} or not companion["path"].lower().endswith(".hess")):
+        raise ValueError("pinned_orca_hess_displacements_required")
+    hess = service.execute(dict(
+        operation="import", engine=engine, source_path=companion["path"], segment_index=0,
+    ))["document"]
+    if hess["source"]["sha256"] != companion["expected_sha256"]:
+        raise ValueError("orca_hess_source_revision_mismatch")
+    evidence = row["evidence"]
+    geometry = evidence["geometry"]
+    temperature = evidence.get("thermochemistry", {}).get("temperature_kelvin")
+    if "temperature" in hess["data"] and temperature is None:
+        raise ValueError("orca_hess_temperature_unconfirmed")
+    _paired_hess({
+        "state": geometry["state"], "isotope_masses_amu": geometry.get("isotope_masses_amu"),
+        "frequencies_cm1": evidence["vibrations"]["frequencies_cm1"],
+        "electronic": row["energy_hartree"], "temperature": temperature,
+    }, hess)
+    return dict(hess)
+
+
+def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Explore negative directions without claiming an unconstrained stationary point or TS."""
+    import numpy as np
+    from ase.data import chemical_symbols
+    from chem_compute_core.molecular_analysis import mode_identity
+    from chem_compute_core.molecular_irc import cartesian_imaginary_mode
+
+    review: dict[str, Any] = {"status": "blocked", "modes": [], "scientifically_qualified": False}
+    if row.get("status") != "available":
+        return {**review, "reason": row.get("reason", "accepted_source_required")}
+    vibration = row.get("evidence", {}).get("vibrations", {})
+    if vibration.get("status") != "available":
+        return {**review, "reason": vibration.get("reason", "printed_frequencies_required")}
+    printed = vibration["frequencies_cm1"]
+    native = vibration.get("mode_indices", [])
+    modes = [
+        {"frequency_index": i, "frequency_cm1": value, **({"native_index": native[i]} if i < len(native) else {})}
+        for i, value in enumerate(printed) if value < 0
+    ]
+    review.update(modes=modes, negative_count=len(modes),
+                  motion_normalization="Cartesian atom displacement divided by largest atom displacement")
+    if not modes:
+        return {**review, "status": "none_printed"}
+    if "read_budget_bytes" in spec or "sha256" not in row:
+        return {**review, "reason": "mode_review_requires_unbudgeted_single_output"}
+    geometry = row["evidence"].get("geometry", {})
+    if geometry.get("status") != "available" or vibration["sample_count"] != 1:
+        return {**review, "reason": "one_frequency_sample_and_final_geometry_required"}
+    try:
+        numbers = geometry["atomnos"]
+        order = spec.get("atom_map", list(range(len(numbers))))
+        if (not isinstance(order, list) or any(type(i) is not int for i in order)
+                or sorted(order) != list(range(len(numbers)))):
+            raise ValueError("mode_atom_map_not_bijective")
+        frame = [numbers[i] for i in order], [geometry["coordinates_angstrom"][i] for i in order]
+        document = _mode_document(service, spec, row)
+        data, source = document["data"], document["source"]
+        if not data.get("vibdisps"):
+            raise ValueError("printed_imaginary_displacement_unavailable")
+        observed = [f for f in data["vibfreqs"] if f != 0]
+        expected = [f for f in printed if f != 0]
+        if len(observed) != len(expected) or not np.allclose(observed, expected, atol=0.1, rtol=0):
+            raise ValueError("displacement_frequency_inventory_mismatch")
+        for mode in modes:
+            try:
+                index, _, vector = cartesian_imaginary_mode(data, mode["frequency_cm1"], frame, order)
+                magnitudes = np.linalg.norm(vector[order], axis=1)
+                peak = float(max(magnitudes))
+                active = [{"atom_index": int(i), "source_atom_index": order[i],
+                           "element": chemical_symbols[frame[0][i]], "relative_motion": float(magnitudes[i]) / peak}
+                          for i in np.argsort(-magnitudes, kind="stable")[:5] if magnitudes[i] > 0]
+                binding = dict(
+                    engine=row["engine"], path=source["path"], sha256=source["sha256"],
+                    segment_index=source["segment_index"], mode_index=index, frequency_cm1=data["vibfreqs"][index],
+                    thermal_mode_index=mode["frequency_index"], thermal_segment_index=row["segment"],
+                    thermal_path=row["path"], atom_map=order, witnesses={row["path"]: row["sha256"]},
+                    observation="printed_negative_mode", state=geometry["state"],
+                )
+                if "task_id" in row:
+                    binding["summary_task"] = {k: row[k] for k in (
+                        "task_id", "task_analysis_id", "calculation_id",
+                    ) if row.get(k)}
+                binding["displacement_digest"] = mode_identity(data, binding)
+                mode.update(status="available", leading_atoms=active, vibration_request=dict(
+                    operation="vibration", engine=row["engine"], source_path=source["path"],
+                    segment_index=source["segment_index"],
+                    parameters=dict(mode_index=index, amplitude_angstrom=.1, mode_binding=binding),
+                ))
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                mode.update(status="blocked", reason=str(exc))
+        ready = sum("vibration_request" in item for item in modes)
+        review.update(status="available" if ready == len(modes) else "partial" if ready else "blocked",
+                      preview_count=ready)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError, OverflowError) as exc:
+        review["reason"] = str(exc)
+        if row["engine"] == "orca" and "mode_source" not in spec and (
+                str(exc).startswith("orca_scientific_data_unavailable:")
+                or str(exc) == "printed_imaginary_displacement_unavailable"):
+            review["recovery"] = "supply_paired_mode_source_path_and_expected_sha256"
+    return review
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
@@ -644,6 +768,9 @@ def summaries(service, request):
     handoff = p.get("include_thermal_sources", False)
     if type(handoff) is not bool:
         raise ValueError("include_thermal_sources_requires_boolean")
+    imaginary = p.get("imaginary_review", False)
+    if type(imaginary) is not bool:
+        raise ValueError("imaginary_review_requires_boolean")
     reviewing = "optimization_review" in p
     if reviewing and not isinstance(p["optimization_review"], dict):
         raise ValueError("engine_followup_settings_required")
@@ -726,6 +853,8 @@ def summaries(service, request):
                 row["thermal_source"] = ref
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
+        if imaginary:
+            row["imaginary_review"] = _imaginary_review(service, spec, row)
         if reviewing:
             row["optimization"] = _review_optimization(service, request, spec, row, geometries)
             _prior_review(request, spec, row)
@@ -758,6 +887,9 @@ def summaries(service, request):
             if isinstance(spec, dict)
             else spec
         )
+        if imaginary and isinstance(parsing_spec, dict):
+            parsing_spec.pop("mode_source", None)
+            parsing_spec.setdefault("include_evidence", True)
         if (isinstance(parsing_spec, dict) and ("followup_review" in p or (reviewing and "atom_map" in spec))
                 and parsing_spec.get("level") in ("SCF", "FINAL")):
             parsing_spec.setdefault("include_evidence", True)
@@ -772,6 +904,11 @@ def summaries(service, request):
     # Count requested entries on this page, before changed_only hides unchanged failures.
     available = sum(row["status"] == "available" for row in rows)
     source_counts = {"available": available, "blocked": len(rows) - available}
+    if imaginary:
+        mode_counts = {
+            state: sum(row["imaginary_review"]["status"] == state for row in rows)
+            for state in ("none_printed", "available", "partial", "blocked")
+        }
     if reviewing:
         ready = sum(row["optimization"]["status"] == "ready" for row in rows)
         counts = {"ready": ready, "blocked": len(rows) - ready}
@@ -818,6 +955,8 @@ def summaries(service, request):
         "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }
+    if imaginary:
+        result["imaginary_review_counts"] = mode_counts
     if reviewing:
         result["optimization_counts"] = counts
         if page is None and prior is None:
