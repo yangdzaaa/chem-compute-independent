@@ -345,6 +345,15 @@ class AimdOperation(MlpInput):
         return self
 
 
+class ExtxyzPredictionFile(FileRef):
+    """Transferred predictions. The model digest is a declaration, not a model load."""
+
+    model_sha256: SHA256
+    energy_reference: GroupName
+    energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
+    columns: Literal["ase", "MACE"]
+
+
 class InspectOperation(MlpInput):
     operation: Literal["inspect"]
     receipt: FileRef
@@ -365,6 +374,8 @@ class InspectOperation(MlpInput):
         "dataset_diff",
         "dataset_export",
         "dataset_mace_extxyz",
+        "dataset_prediction_extxyz",
+        "dataset_prediction_errors",
         "force_calibration_strata",
         "calibration_stratum_coverage",
         "manifest",
@@ -380,11 +391,21 @@ class InspectOperation(MlpInput):
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
     dataset_split: Literal["train", "validation", "test"] | None = None
     compare_dataset: FileRef | None = None
+    predictions: ExtxyzPredictionFile | None = None
+    baseline: ExtxyzPredictionFile | None = None
 
     @model_validator(mode="after")
     def _dataset_options(self):
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
+        if (self.predictions is not None) != (self.section == "dataset_prediction_errors") or (
+            self.baseline is not None and self.predictions is None
+        ):
+            raise ValueError("predictions are required only for dataset_prediction_errors")
+        if self.section in {"dataset_prediction_extxyz", "dataset_prediction_errors"}:
+            if self.dataset_split not in ("validation", "test"):
+                raise ValueError("prediction comparison requires validation or test")
+            return self
         if self.dataset_split is not None and self.section not in {
             "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz"
         }:
@@ -1235,8 +1256,8 @@ def _dataset_rows(entries, split):
 
 
 def _dataset_page(request, revision, directory):
-    export = request.section == "dataset_export"
-    mace_export = request.section == "dataset_mace_extxyz"
+    export = request.section in {"dataset_export", "dataset_prediction_errors"}
+    mace_export = request.section in {"dataset_mace_extxyz", "dataset_prediction_extxyz"}
     limit = min(request.limit, 16) if export or mace_export else request.limit
     page_end = request.offset + limit
     preceding, slices = 0, {}
@@ -1269,7 +1290,10 @@ def _dataset_page(request, revision, directory):
         ],
     }
     if mace_export:
-        extxyz, missing_stress = mace_label_extxyz(entries[frame_id] for frame_id in frame_ids)
+        blind = request.section == "dataset_prediction_extxyz"
+        extxyz, missing_stress = mace_label_extxyz(
+            (entries[frame_id] for frame_id in frame_ids), omit_labels=blind,
+        )
         result.update(
             split=request.dataset_split,
             extxyz=extxyz,
@@ -1279,6 +1303,9 @@ def _dataset_page(request, revision, directory):
             stress_sign="tensile_positive",
             stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
         )
+        if blind:
+            result.pop("missing_stress_frames")
+            result["labels_included"] = False
     return result
 
 
@@ -1332,7 +1359,31 @@ def _dataset_detail(project, scope, request, revision):
     path = worker_local_input(request.receipt.path, project_root=project, artifact_read_root=scope)
     with PinnedOutputDirectory(path.parent) as directory:
         if request.compare_dataset is None:
-            return _dataset_page(request, revision, directory)
+            page = _dataset_page(request, revision, directory)
+            if request.predictions:
+                from chem_compute_ml.mlp_prediction_report import paired_errors, prediction_report
+
+                if not page["items"]:
+                    raise MlpError("empty_prediction_page")
+                reports = {}
+                for role in ("predictions", "baseline"):
+                    ref = getattr(request, role)
+                    if ref:
+                        raw = _read_ref(project, scope, ref, max_bytes=8_000_000)
+                        reports[role] = prediction_report(page["items"], ref.model_dump(), raw)
+                if request.baseline:
+                    page["rmse_delta"] = paired_errors(
+                        reports["predictions"], reports["baseline"], request.dataset_split,
+                    )
+                for item in page["items"]:
+                    item.pop("frame")
+                page.update(
+                    split=request.dataset_split, reports=reports,
+                    scope="selected_page", independent_validation=False, model_executed=False,
+                    limitation="Declared models and held-out split only; training independence, support "
+                               "and estimator origin are not verified. No model selection.",
+                )
+            return page
         ref = request.compare_dataset
         before = _result_envelope(_decode(_read_ref(project, scope, ref)), "revise_dataset")
         old_path = worker_local_input(ref.path, project_root=project, artifact_read_root=scope)
@@ -1944,7 +1995,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
             elif section in {
-                "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz"
+                "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz",
+                "dataset_prediction_extxyz", "dataset_prediction_errors",
             } and "shards" in result:
                 value = _dataset_detail(project, scope, request, result)
             elif section == "force_calibration_strata":

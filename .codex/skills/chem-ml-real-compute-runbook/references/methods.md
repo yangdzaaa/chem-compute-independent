@@ -402,6 +402,46 @@ and pass their receipt as `previous_import` when remaining labels arrive.
 }
 ```
 
+For a **label-free evaluation page**, use the MACE partition example below with
+`section="dataset_prediction_extxyz"` and `dataset_split="test"` or `"validation"`.
+Save the returned text verbatim and verify `extxyz_sha256`. This omits all REF labels.
+Run the intended predictor separately, preserving `label_digest` and the exact ordered
+geometry on every frame. Frame order may change. Keep one prediction file per page
+(up to 16 frames); preserve the page offset, limit and dataset receipt.
+
+```json mcp=mlp_read_receipt case=transferred-holdout
+{
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "request": {
+    "operation": "inspect",
+    "receipt": {"path": "<dataset revision receipt>", "sha256": "<revision SHA-256>"},
+    "section": "dataset_prediction_errors",
+    "dataset_split": "test",
+    "offset": 0,
+    "limit": 16,
+    "predictions": {
+      "path": "<predictions.extxyz>", "sha256": "<prediction file SHA-256>",
+      "model_sha256": "<declared model SHA-256>",
+      "columns": "MACE", "energy_kind": "total_energy", "energy_reference": "<same reference>"
+    }
+  }
+}
+```
+
+Use `columns="MACE"` for `MACE_energy`, `MACE_forces` and optional `MACE_stress`, or
+`"ase"` for calculator results `energy`, `forces` and optional `stress`. Use eV, raw
+eV/Å and tensile-positive eV/Å³. Preserve the reference energy kind and zero.
+For a paired comparison supply `baseline` with the same fields. Reject stale files,
+missing frames or changed atom order; do not replace predictions with REF columns.
+Inspect `reports.predictions.metrics.test.overall` and the per-frame records.
+Energy residuals are prediction minus reference per atom. Each force component has
+one vote. Negative `rmse_delta` favors predictions over baseline; stress comparison
+requires complete paired stress coverage on the stress-labelled rows. Scores and
+group counts apply only to this page. Do not average page RMSEs or count a trajectory
+as independent across pages. Model origin, support and training independence cannot
+be verified from transferred predictions alone. Do not tune on test labels.
+
 For an external MACE comparison, first use `revise_dataset` to publish the
 common, leakage-checked split. Read one split at a time from the revision
 receipt with `mlp_read_receipt`. Verify each `extxyz_sha256` and append pages

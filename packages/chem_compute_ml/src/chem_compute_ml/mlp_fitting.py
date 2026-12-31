@@ -1090,7 +1090,7 @@ def _outside_support(code):
     }
 
 
-def _evaluate(calculator, rows):
+def _evaluate(calculator, rows, *, transferred=None):
     import numpy as np
     from ase.stress import full_3x3_to_voigt_6_stress
 
@@ -1117,7 +1117,7 @@ def _evaluate(calculator, rows):
         for stratum in strata:
             coverage[row.split][stratum]["attempted"] += 1
         try:
-            pred = _prediction(atoms, calculator)
+            pred = _prediction(atoms, calculator) if transferred is None else transferred[row.frame_id]
         except (ValueError, RuntimeError, OverflowError) as exc:
             failure = _failure(exc, "predict")
             category = "outside_support" if _outside_support(failure["code"]) else "failed"
@@ -1129,7 +1129,7 @@ def _evaluate(calculator, rows):
         f = np.asarray(pred["forces_ev_per_angstrom"]) - forces
         s = (
             None
-            if stress is None
+            if stress is None or pred.get("stress_ev_per_angstrom3") is None
             else (np.asarray(pred["stress_ev_per_angstrom3"]) - full_3x3_to_voigt_6_stress(stress))
         )
         values = (e, f.ravel(), s)
@@ -1141,7 +1141,7 @@ def _evaluate(calculator, rows):
                 **record,
                 **pred,
                 "status": "ok",
-                "support": "within_support",
+                "support": "within_support" if transferred is None else "unverified",
                 "energy_error_ev_per_atom": e,
                 "force_rmse_ev_per_angstrom": float(np.sqrt(np.mean(f * f))),
                 "stress_rmse_ev_per_angstrom3": None

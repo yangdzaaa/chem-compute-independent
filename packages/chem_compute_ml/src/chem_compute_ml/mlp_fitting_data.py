@@ -365,7 +365,7 @@ def _ase_label_properties(line):
         "force_unit": {"ev/angstrom", "ev/a", "ev/ang", "evangstrom^-1"},
         "force_basis": {"raw"},
     }
-    if "stress" in info:
+    if "stress" in info or "MACE_stress" in info:
         conventions.update(
             stress_unit={"ev/angstrom^3", "ev/a^3", "ev/ang^3", "evangstrom^-3"},
             stress_sign={"tensile_positive"},
@@ -575,7 +575,7 @@ def canonical_labels(frame):
     return atoms, energy, forces, stress
 
 
-def mace_label_extxyz(entries):
+def mace_label_extxyz(entries, *, omit_labels=False):
     """Write one bounded partition page in the MACE 0.3.16 label convention."""
     from ase.io.extxyz import write_xyz
     from ase.stress import full_3x3_to_voigt_6_stress
@@ -584,6 +584,10 @@ def mace_label_extxyz(entries):
     for entry in entries:
         frame = MlpLabeledFrame.model_validate(entry["frame"])
         atoms, energy, forces, stress = canonical_labels(frame)
+        if omit_labels:
+            atoms.info["label_digest"] = f"sha256:{entry['label_sha256']}"
+            images.append(atoms)
+            continue
         atoms.info.update(
             REF_energy=energy,
             config_weight=frame.sample_weight,
