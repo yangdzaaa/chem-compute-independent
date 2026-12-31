@@ -640,6 +640,23 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 }
 ```
 
+**用 GROMACS 速度轨迹计算电导率。** `trr_current` 逐帧读取周期 TRR 的原始速度（nm/ps），从对应 GRO 和已预处理的独立 TOP 复核原子顺序、逐粒子电荷及整体电中性。TRR 没有元素或原子名；仅当你确认它与这份拓扑同序且为全体系时传 `same_atom_order=true`。不要求坐标块，不从坐标差分猜速度；仅含坐标的 XTC、TRR 均不适用。下例是两段合成数据，每 5 步存一次速度，步长 0.002 ps，首尾有一处重合；短窗仅供单位核对。
+
+```json mcp=md_analysis_transport_properties case=trr_current
+{
+  "project_root":".","method":"green_kubo","property":"conductivity","temperature_k":300,
+  "trr_current":{
+    "coordinate":"ions.gro","topology":"ions.top","paths":["first.trr","second.trr"],
+    "same_atom_order":true,"production_start_ps":0.08,"expected_last_step":315,
+    "step_clock":{"dt_ps":0.002,"origin_ps":0,"max_step_gap":5,"first_step":0}
+  },
+  "max_lag":8,"curve_page":{"limit":0},
+  "execute":true,"gk_report":{"destination":"review"}
+}
+```
+
+最多 32 个分段、合并后 25 万条速度记录，边界允许一行步数、时间、速度及所存坐标一致的重叠。要求恒定盒和等间隔；TOP 不含 include、宏、虚拟点或扰动电荷。由所有粒子的实际部分电荷计算 Σqᵢvᵢ，不是除以体积后的电流密度，也不是仅对游离离子或分子质心求和。核对 `current_source` 的盒体积、步号范围、时钟、各段摘要和分子电荷。输出按 x、y、z 给出 S/m，温度由调用方确认；复核积分器的速度半步定义、采样频率、平衡与平台。只读检查时去掉 `execute` 和 `gk_report`。
+
 Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
 
 建议从第一段起携带稳定的 `topology_ref`、`force_field_ref`、`method_profile_ref`、`sampling_ref`，并为每个流设置独立的 `trajectory_ref` 和字符串 `replica_id`。后两项绑定单条 Green–Kubo 流，后续也用于比较流式回执。以下示例可先原样运行，再从空状态加入这些标识重跑。续接时标识的值和是否提供都要保持一致。拒绝后改回原声明及对应信号，重用上一次成功的回执。版本 1 只记录了采样来源，可以按原有字段续读。需要补充其他来源时从首行重建。标识只核对调用方的声明，无法证明原始信号确实来自该组文件。

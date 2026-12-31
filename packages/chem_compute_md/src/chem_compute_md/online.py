@@ -7,7 +7,7 @@ from fractions import Fraction
 from functools import lru_cache
 from math import ceil, lcm
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 from numpy.typing import NDArray
@@ -27,7 +27,9 @@ def advance_digest(raw, digest, stop):
         digest.update(part)
 
 
-def xdr_record_end(raw, pos, suffix, remaining, atoms):
+def xdr_record_end(
+    raw: BinaryIO, pos: int, suffix: str, remaining: int, atoms: int, *, velocity: bool = False
+) -> int | None:
     """Validate the size and coordinate layout before decoding a growing record."""
     raw.seek(pos)
     header = raw.read(min(remaining, 92))
@@ -58,6 +60,7 @@ def xdr_record_end(raw, pos, suffix, remaining, atoms):
             TRR_LAYOUT.unpack_from(header, 24)
         )
         precision = box // 9
+        size_vector = 3 * atoms * precision
         if natoms != atoms:
             raise ValueError(f"TRR atom count changed at byte {pos}")
         if (
@@ -67,17 +70,25 @@ def xdr_record_end(raw, pos, suffix, remaining, atoms):
             or energy
             or topology
             or sym
-            or coords != 3 * atoms * precision
+            or (vel if velocity else coords) != size_vector
             or any(value not in (0, box) for value in (virial, pressure))
-            or any(value not in (0, coords) for value in (vel, force))
+            or any(value not in (0, size_vector) for value in (coords, vel, force))
         ):
-            raise ValueError(f"invalid TRR coordinate record at byte {pos}")
+            kind = "velocity" if velocity else "coordinate"
+            raise ValueError(f"invalid TRR {kind} record at byte {pos}")
         size = 76 + 2 * precision + box + virial + pressure + coords + vel + force
     return pos + size if size <= remaining else None
 
 
-def check_trr_records(path, atoms, *, first_only=False, allow_partial=False):
-    """Check coordinate presence before handing a TRR to a coordinate-only reader.
+def check_trr_records(
+    path: str | Path,
+    atoms: int,
+    *,
+    first_only: bool = False,
+    allow_partial: bool = False,
+    velocity: bool = False,
+) -> int:
+    """Require coordinates by default; velocity mode instead requires measured velocities.
 
     A velocity-only frame can be exactly as long as a position-only frame.
     MDTraj does not expose hasx, and its coordinate buffer can be undefined
@@ -95,7 +106,7 @@ def check_trr_records(path, atoms, *, first_only=False, allow_partial=False):
             raw.seek(pos)
             header = raw.read(header_size)
             if header != layout:
-                end = xdr_record_end(raw, pos, ".trr", limit - pos, atoms)
+                end = xdr_record_end(raw, pos, ".trr", limit - pos, atoms, velocity=velocity)
                 if end is None:
                     if allow_partial:
                         break

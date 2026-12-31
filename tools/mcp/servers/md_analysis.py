@@ -752,7 +752,17 @@ def tools() -> list[ToolSpec]:
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg or lammps_shear (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg, lammps_shear or trr_current (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                },
+                "trr_current":object_schema({
+                    "coordinate":{"type":"string"}, "topology":{"type":"string"},
+                    "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+                    "step_clock":step_clock,
+                    "same_atom_order":{"const":True},
+                    "expected_last_step":{"type":"integer"},
+                    "production_start_ps":{"type":"number","minimum":0},
+                },required=["coordinate","topology","paths","step_clock","same_atom_order"]) | {
+                    "description":"Conductivity from all fixed atomic charges and measured periodic TRR velocities. Confirm full-system GRO and preprocessed TOP order. Uniform steps, fixed box, up to 250000 unique observations and one matching overlap per boundary."
                 },
                 "lammps_shear":object_schema({
                     **lammps_receipt, "lammps_restarts":lammps_restarts,
@@ -818,6 +828,8 @@ def tools() -> list[ToolSpec]:
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
+                {"properties":{"property":{"const":"conductivity"},"method":{"const":"green_kubo"}},
+                 "required":["project_root","trr_current","max_lag"]},
                 {"properties":{"property":{"const":"viscosity"},"method":{"const":"green_kubo"}},
                  "required":["project_root","lammps_shear","max_lag"]},
                 {"properties":{"property":{"const":"viscosity"}}, "required":["project_root","shear_xvg","volume_nm3"],
@@ -1590,26 +1602,28 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     project = options.pop("project_root", None)
     spec = options.pop("shear_xvg", None)
     lammps = options.pop("lammps_shear", None)
-    if lammps and (
-        spec or options.get("property") != "viscosity" or method != "green_kubo"
+    trr = options.pop("trr_current", None)
+    if (lammps or trr) and (
+        spec or (lammps and trr) or method != "green_kubo"
+        or options.get("property") != ("viscosity" if lammps else "conductivity")
         or not 1 <= options.get("max_lag",0) <= 1024
         or options.get("variable_volume")
         or {"volume_nm3","observable","time_ps","flux","replicas","gk_stream_state","gk_stream_states",
             "current_contributors","observable_unit","flux_unit"}.intersection(options)
     ):
-        raise ValueError("lammps_shear requires standalone fixed-volume Green-Kubo viscosity, max_lag <= 1024")
-    supplied = bool(spec or lammps)
+        raise ValueError("native logs or TRR require standalone fixed-volume Green-Kubo, max_lag <= 1024")
+    supplied = bool(spec or lammps or trr)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
     if bool(project) != bool(report or supplied):
-        raise ValueError("project_root is required with a shear file or gk_report")
+        raise ValueError("project_root is required with a transport file or gk_report")
     paths = _project_paths(project) if project else None
     destination = None
     if report and paths is not None:
         if method!="green_kubo" or not (supplied or "gk_stream_states" in options) or (
             spec and (not 1<=options.get("max_lag",0)<=1024 or "gk_stream_state" in options)
         ):
-            raise ValueError("gk_report requires complete gk_stream_states or standalone shear source with explicit max_lag <=1024")
+            raise ValueError("gk_report requires complete gk_stream_states or standalone file source with explicit max_lag <=1024")
         try:
             destination = paths.destination(report["destination"])
         except FileExistsError as exc:
@@ -1622,7 +1636,13 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
     else:
         source = None
-        if lammps and paths is not None:
+        if trr and paths is not None:
+            from chem_compute_md.trr_current import current_inputs
+
+            series, source = current_inputs(paths.file, trr)
+            options.update(series)
+            options.setdefault("curve_page", {"limit": 128})
+        elif lammps and paths is not None:
             from chem_compute_md.lammps_thermo import shear_inputs
 
             series, source = shear_inputs(
@@ -1636,7 +1656,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             options, source = load_shear(paths.file(spec["path"]), spec, method, options)
         result = analyze_transport(method, options)
         if source:
-            result["shear_source"] = source
+            result["current_source" if trr else "shear_source"] = source
     if destination is not None:
         from chem_compute_md.gk_report import write_gk_report
 

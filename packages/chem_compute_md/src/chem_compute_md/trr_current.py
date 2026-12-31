@@ -1,0 +1,161 @@
+"""Reduce measured TRR velocities to the collective GROMACS charge current."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
+
+from .online import check_step_clock, check_trr_records, validate_step_clock
+from .trajectory_stream import _identity
+
+
+def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
+    from openmm import NonbondedForce, XmlSerializer, unit  # type: ignore[import-untyped]
+
+    from .solution import _inspect_topology
+
+    if gro.suffix.lower() != ".gro" or top.suffix.lower() != ".top":
+        raise ValueError("require a GRO and a self-contained preprocessed TOP")
+    # The analysis route resolves just these files, not an include tree.
+    with top.open() as handle:
+        if any(line.lstrip().startswith("#") for line in handle):
+            raise ValueError("supply a preprocessed TOP without include or conditional directives")
+    inspect: Callable[..., tuple[JsonDict, tuple[Any, Any, str]]] = _inspect_topology
+    info, (_, parsed, xml) = inspect(str(gro), str(top))
+    system = XmlSerializer.deserialize(xml)
+    (force,) = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
+    if (
+        force.getNumParticleParameterOffsets()
+        or any(system.isVirtualSite(i) for i in range(info["particles"]))
+        or any(
+            len(row) > 8
+            for name, _ in parsed._molecules
+            for row in parsed._moleculeTypes[name].atoms
+        )
+    ):
+        raise ValueError("current requires fixed unperturbed charges without virtual sites")
+    q = np.array(
+        [
+            force.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+            for i in range(info["particles"])
+        ]
+    )
+    if not np.any(q) or abs(math.fsum(q)) > 1e-6:
+        raise ValueError("require a neutral system with nonzero charges")
+    evidence = {
+        k: info[k]
+        for k in (
+            "coordinate_sha256",
+            "topology_sha256",
+            "system_sha256",
+            "particles",
+            "net_charge_e",
+            "molecule_counts",
+            "molecule_charges_e",
+        )
+    }
+    return q, evidence
+
+
+def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Read one frame at a time. Never infer velocities by differencing images."""
+    from MDAnalysis.lib.formats.libmdaxdr import TRRFile  # type: ignore[import-untyped]
+
+    if source.get("same_atom_order") is not True:
+        raise ValueError("TRR has no atom labels; confirm full-system GRO/TOP order")
+    clock = source["step_clock"]
+    validate_step_clock(clock)
+    charges, info = _charges(file(source["coordinate"]), file(source["topology"]))
+    particles = len(charges)
+    paths = [file(value) for value in source["paths"]]
+    stamps = [_identity(path) for path in paths]
+    measured: list[tuple[float, ...]] = []
+    segments = []
+    cell = None
+    previous = None
+    for path, stamp in zip(paths, stamps, strict=True):
+        if path.suffix.lower() != ".trr":
+            raise ValueError("current requires velocity TRR files")
+        count = check_trr_records(path, particles, velocity=True)
+        if not count or count + len(measured) > 250001:
+            raise ValueError("require nonempty segments and at most 250000 current samples")
+        shared = False
+        with TRRFile(str(path)) as reader:
+            for index in range(count):
+                frame = reader.read()
+                if not frame.hasv or not np.isfinite(frame.v).all() or frame.lmbda != 0:
+                    raise ValueError("require measured finite TRR velocities with zero lambda")
+                if cell is None:
+                    cell = frame.box.astype(float)
+                    if not np.isfinite(cell).all() or np.linalg.det(cell) <= 0:
+                        raise ValueError("current requires a positive periodic box")
+                if not np.array_equal(frame.box, cell):
+                    raise ValueError("current requires a constant TRR box")
+                # The shared restart row must agree at the particle level,
+                # even when opposite changes cancel in the total current.
+                if index in (0, count - 1):
+                    digest = hashlib.sha256(frame.v)
+                    if frame.hasx:
+                        digest.update(frame.x)
+                    identity = frame.step, frame.time, digest.digest()
+                    if not index and previous and frame.step == previous[0]:
+                        if previous != identity:
+                            raise ValueError("inconsistent TRR restart boundary")
+                        shared = True
+                        continue
+                    if index == count - 1:
+                        previous = identity
+                measured.append((frame.step, frame.time, *(charges @ frame.v)))
+            if reader._bytes_tell() != stamp[1] or count == int(shared):
+                raise ValueError("incomplete or repeated TRR segment")
+        with path.open("rb") as handle:
+            sha = hashlib.file_digest(handle, "sha256").hexdigest()
+        segments.append(dict(source_sha256=sha, records=count, shared_boundary=shared))
+    if stamps != [_identity(path) for path in paths]:
+        raise ValueError("TRR changed during current analysis")
+    if cell is None or not 2 <= len(measured) <= 250000:
+        raise ValueError("require 2 to 250000 measured current samples")
+    data = np.asarray(measured, dtype=float)
+    steps = data[:, 0].astype(np.int64)
+    if source.get("expected_last_step", steps[-1]) != steps[-1]:
+        raise ValueError("unexpected final TRR step")
+    time = check_step_clock(data[:, 1], steps, None, clock)
+    gaps = np.diff(steps)
+    if not np.isfinite(data).all() or np.any(gaps != gaps[0]) or np.any(np.diff(data[:, 1]) <= 0):
+        raise ValueError("require a complete uniform measured TRR clock")
+    first = int(
+        np.searchsorted(time, math.nextafter(source.get("production_start_ps", time[0]), -math.inf))
+    )
+    if first >= len(time):
+        raise ValueError("start time excludes all current samples")
+    volume = float(np.linalg.det(cell))
+    evidence = dict(
+        **info,
+        step_clock=clock,
+        ordered_charges_sha256=hashlib.sha256(charges.astype("<f8")).hexdigest(),
+        segments=segments,
+        volume_nm3=volume,
+        cell_nm=cell.tolist(),
+        step_range=[int(steps[first]), int(steps[-1])],
+        selected_rows=len(time) - first,
+        observed_window_ps=[float(time[first]), float(time[-1])],
+        row_count=len(time),
+        sample_interval_ps=float(gaps[0]) * clock["dt_ps"],
+        velocity_unit="nm/ps",
+        charge_unit="e",
+        current_unit="e nm/ps",
+        scope="All particle partial charges times recorded velocities, not a current density or an ion COM tracer. TRR atom order is caller-confirmed. Check velocity time staggering, sampling, ensemble and equilibrium before interpretation.",
+    )
+    return dict(
+        time_ps=time[first:],
+        observable=data[first:, 2:],
+        observable_unit="e_nm_ps",
+        volume_nm3=volume,
+    ), evidence
