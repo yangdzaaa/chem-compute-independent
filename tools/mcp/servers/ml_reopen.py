@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, CandidateCsv, CsvReference, expand_pool
 from chem_compute_ml.grouped_parity import grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
 from chem_compute_ml.json_records import parse_json_record
@@ -72,6 +73,15 @@ def _read(project: Path, source: SavedRegression) -> JsonDict:
     return data
 
 
+def read_table(project: Path, table: CsvReference) -> bytes:
+    _check_dataset_paths(project, {table.csv_path})
+    path = Path(table.csv_path)
+    if path.suffix.lower() != ".csv":
+        raise ValueError("grouped_csv_requires_project_csv")
+    with path.open("rb") as stream:
+        return stream.read(MAX_TABLE_BYTES + 1)
+
+
 def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
     """Recheck stored row/partition bindings without constructing or fitting an estimator."""
     source = SavedRegression.model_validate(request["artifact"])
@@ -99,7 +109,13 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
         or any(receipt.get(k) != artifact.get(k) for k in ("selected_features", "label_context", "training_bounds"))
     ):
         raise ValueError("saved_regression_training_evidence_mismatch")
+    extra = {}
+    if isinstance(request.get("candidates"), dict):
+        pool = CandidateCsv.model_validate(request["candidates"])
+        request, audit = expand_pool(request, batch, pool, read_table(project, pool))
+        extra["candidate_table"] = audit
     return dict(request, artifact=artifact), dict(
+        **extra,
         file_sha256=source.expected_file_sha256, training_request_sha256=artifact["request_sha256"],
         dataset_sha256=version["sha256"], partitions=version["partitions"],
         label_context=artifact.get("label_context"), label_provenance=labels,

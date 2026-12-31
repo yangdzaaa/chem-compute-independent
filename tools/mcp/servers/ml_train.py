@@ -24,7 +24,7 @@ from chem_compute_ml.candidate_predictions import (
     import_ml_candidate_predictions,
 )
 from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
-from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, GroupedCsv, expand_csv
+from chem_compute_ml.grouped_csv import CandidateCsv, GroupedCsv, expand_csv
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     TuningInterrupted,
@@ -71,7 +71,13 @@ from servers.ml_feedback import tools as feedback_tools
 from servers.ml_materialized_state_collection import tools as materialized_state_collection_tools
 from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
-from servers.ml_reopen import GroupedParity, SavedRegression, parity_report, reopen_regression
+from servers.ml_reopen import (
+    GroupedParity,
+    SavedRegression,
+    parity_report,
+    read_table,
+    reopen_regression,
+)
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
@@ -283,6 +289,9 @@ def tools() -> list[ToolSpec]:
                 "using the training mean on constant features. The stored estimator is never refitted."
                 " For predict_grouped_v1 artifact may instead be {receipt_path, expected_file_sha256}:"
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
+                " With that receipt candidates may be {csv_path, expected_file_sha256, target} plus "
+                "the original features. Include sample_id and a <name>_unit column per descriptor. "
+                "Report parent and training/holdout links separately from domain; predictions only."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
                 " For exported grouped random forests, predict_grouped_v1 local_sample_ids returns"
                 " additive tree_path contributions, model and label context, and descriptor support without refitting."
@@ -501,11 +510,12 @@ def _evaluation_schema() -> JsonDict:
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
-        if model is GroupedRegression:
+        if model in (GroupedRegression, PredictGrouped):
             grouped_props = regression["properties"]["request"]["properties"]
-            table = _dataset_schema("request", GroupedCsv)
+            key = "rows" if model is GroupedRegression else "candidates"
+            table = _dataset_schema("request", GroupedCsv if model is GroupedRegression else CandidateCsv)
             regression["$defs"].update(table["$defs"])
-            grouped_props["rows"] = {"oneOf": [grouped_props["rows"], table["properties"]["request"]]}
+            grouped_props[key] = {"oneOf": [grouped_props[key], table["properties"]["request"]]}
         if model is PredictGrouped:
             artifact = regression["properties"]["request"]["properties"]["artifact"]
             artifact["oneOf"] = [
@@ -726,8 +736,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     return _preview_result(
                         operation, mode, receipt=explain_grouped_regression(raw),
                         evaluation_executed=True, independent_validation=False,
-                        metric_origin=raw["scope"], training_executed=raw.get("linear_feature") is not None,
-                        training_backend_available=raw.get("linear_feature") is not None,
+                        metric_origin=raw["scope"],
                     )
                 if operation in ("predict_grouped_v1", "predict_multiobjective_v1"):
                     grouped = operation == "predict_grouped_v1"
@@ -735,8 +744,14 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     restored = None
                     if grouped and isinstance(raw.get("artifact"), dict) and "receipt_path" in raw["artifact"]:
                         raw, restored = reopen_regression(project, raw)
+                    elif grouped and isinstance(raw.get("candidates"), dict):
+                        raise ValueError("candidate_csv_requires_saved_regression")
                     receipt = predictor(raw)
                     if restored is not None:
+                        if table_audit := restored.pop("candidate_table", None):
+                            start = raw.get("page_offset", 0)
+                            table_audit["records"] = table_audit["records"][start:start + len(receipt["predictions"])]
+                            receipt = dict(receipt, candidate_table=table_audit)
                         receipt = dict(receipt, reopened_training=restored)
                     if "selection_structures" in arguments:
                         plan = receipt.get("acquisition" if grouped else "plan")
@@ -775,12 +790,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     audit = None
                     if isinstance(raw.get("rows"), dict):
                         table = GroupedCsv.model_validate(raw["rows"])
-                        _check_dataset_paths(project, {table.csv_path})
-                        path = Path(table.csv_path)
-                        if path.suffix.lower() != ".csv":
-                            raise ValueError("grouped_csv_requires_project_csv")
-                        with path.open("rb") as stream:
-                            raw, audit = expand_csv(raw, table, stream.read(MAX_TABLE_BYTES + 1))
+                        raw, audit = expand_csv(raw, table, read_table(project, table))
                     receipt = grouped_regression(raw)
                     if audit is not None:
                         receipt = dict(receipt, table_audit=audit)

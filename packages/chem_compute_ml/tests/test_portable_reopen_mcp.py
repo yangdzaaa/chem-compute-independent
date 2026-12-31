@@ -225,3 +225,75 @@ def test_reopen_after_partial_matrix_feedback_preserves_selected_and_held_out(re
     path.write_text(json.dumps(result))
     request["artifact"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert "saved_regression_dataset_version_mismatch" in ml(request)["message"]
+
+
+def test_project_candidate_table_checks_complete_pool_before_paging(reopened: Reopened) -> None:
+    import csv
+
+    project, ml, fit = reopened
+    original = _query(fit)
+    training = fit["request"]["rows"]
+    parent = next(r["parent_id"] for r in training if r["split"] == "train")
+    test = next(r["parent_id"] for r in training if r["split"] == "test")
+    rows = [
+        dict(sample_id=key, parent_id=p, material_id=material, rotation_group=f"new-rot-{i}",
+             constant=1., index=value, odd=1., constant_unit="1", index_unit="1", odd_unit="1")
+        for i, (key, p, material, value) in enumerate((
+            ("near", parent, "material-near", 1.),
+            ("far", "new-parent", "material-far", 32.),
+            ("unknown-origin", "", "", 2.),
+            ("bridged", "new-bridge", "material-near", 3.),
+            ("test-relative", test, "material-test", 1.),
+        ))
+    ]
+    saved = project / "candidate-model.json"
+    saved.write_text(json.dumps(fit))
+    path = project / "pool.csv"
+    query = dict(
+        original, page_size=3, cache_policy="use",
+        artifact=dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest()),
+        candidates=dict(csv_path=str(path), target=fit["request"]["target"]),
+    )
+
+    def write() -> None:
+        with path.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=sorted(rows[0], reverse=True))
+            writer.writeheader()
+            writer.writerows(rows)
+        query["candidates"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    write()
+    direct = ml(dict(original, candidates=[
+        dict(sample_id=row["sample_id"], values=[row["constant"], row["index"], row["odd"]]) for row in rows
+    ]))["receipt"]
+    result = ml(query)
+    assert "receipt" in result, str(result)[:500]
+    assert result["prediction_executed"] and not result["training_executed"]
+    report = result["receipt"]
+    assert report["predictions"] == direct["predictions"][:3]
+    assert report["domain"] == direct["domain"][:3]
+    assert report["local_attribution"] == direct["local_attribution"]
+    first, second, unknown = report["candidate_table"]["records"]
+    assert first["parent_scope"] == "training_parent" and first["training_family_overlap"]
+    assert second["parent_scope"] == "unseen_parent" and second["training_family_overlap"] is False
+    assert unknown["parent_scope"] == "unknown" and unknown["training_family_overlap"] is None
+    tail = ml(dict(query, page_offset=3, expected_pool_sha256=report["page"]["pool_sha256"]))["receipt"]
+    assert tail["predictions"] == direct["predictions"][3:]
+    bridged, held = tail["candidate_table"]["records"]
+    assert bridged["parent_scope"] == "unseen_parent" and bridged["training_family_overlap"]
+    assert held["parent_scope"] == "held_out_parent" and held["linked_partitions"] == ["test"]
+    assert report["candidate_table"]["records_sha256"] == digest([first, second, unknown, bridged, held])
+    bad = deepcopy(query)
+    bad["candidates"]["target"]["unit"] = "kJ/mol"
+    assert "candidate_csv_feature_or_target_mismatch" in ml(bad)["message"]
+    bad = deepcopy(query)
+    bad["features"][0]["source"] = "other"
+    assert "candidate_csv_feature_or_target_mismatch" in ml(bad)["message"]
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert "grouped_csv_digest_mismatch" in ml(query)["message"]
+    rows[-1]["index_unit"] = "eV"
+    write()
+    assert "grouped_csv_unit_mismatch" in ml(query)["message"]
+    rows[-1].update(index_unit="1", sample_id=training[0]["sample_id"])
+    write()
+    assert "candidate_csv_repeated_identity" in ml(query)["message"]

@@ -1213,6 +1213,25 @@ Replace the empty `rows` with independent groups and aligned labels. The energy 
 ```
 
 - To [reopen a saved single-target forest receipt](references/workflows.md#从项目内训练回执重开) after a restart, use `artifact.receipt_path` and `artifact.expected_file_sha256` instead of resending the full model. Keep the independent model and dataset pins and check `reopened_training`.
+- With that saved numeric forest, replace `candidates` by a separate **unlabeled**
+  project table: `{"csv_path":"<absolute project CSV>","expected_file_sha256":"<file SHA-256>","target":{"name":"activity","unit":"eV","source":"synthetic"}}`.
+  Keep the original ordered `features` declarations and exact target identity.
+  Each feature requires a named column and a `<name>_unit` column; file order
+  can differ. For the grouped CSV example the header can be
+  `sample_id,parent_id,material_id,rotation_group,width,width_unit,strain,strain_unit`.
+  Optional `source_sha256` and `task_id` identify the individual observation.
+  Use unique new IDs, not existing samples, tasks or source digests. Use the
+  inline route to reproduce an old numerical prediction. Same 4 MiB / 4096
+  row limit. Do not include labels or request acquisition or selection.
+- Inspect `candidate_table.records` alongside `domain` by sample ID. A
+  `training_parent` is related to training data; this alone does not establish
+  interpolation in feature space. An `unseen_parent` may still share a material
+  or rotation group, including via a candidate on another page. Check
+  `linked_partitions` for calibration/test contact. Missing parent information
+  gives `unknown`, and unresolved family overlap is null. Links refer only to
+  declared identities; they do not establish independent evidence. Keep the
+  candidate file pin unchanged while paging. `records_sha256` covers all family
+  records separately from the numerical pool digest.
 - For exported random forests, the same `predict_grouped_v1` request accepts up to 32 `local_sample_ids` without refitting. Inspect [model replay, support and local contributions](references/workflows.md#重开随机森林并解释新增候选). The method is `tree_path`, not SHAP.
 - Native Tree SHAP reports the model baseline, per-column contributions in target units, and the checked additivity residual. Review each candidate's training support before interpreting the contributions. Values outside the domain and the descriptive baseline give no causal or independent error evidence. For the next page keep the complete ordered input, use `page.next_offset` and pin `expected_pool_sha256` to `page.pool_sha256`. Screening and acquisition still see the whole candidate pool. Set `cache_policy="use"` to reuse a checked analysis in the same process. After restart, submit the same inputs and digest to recover the page. Use `refresh` to recompute or `discard` to evict. Recover a digest mismatch using the original input and independently retained artifact digest.
 
