@@ -6,8 +6,10 @@ from functools import lru_cache
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
+from chem_compute_vasp.band_path import read_line_path
 from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
 from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
+from chem_compute_vasp.periodic_sampling import grid_problems, periodic_flags
 
 
 def unknown(reason):
@@ -210,6 +212,7 @@ def _is_aimd(parameters):
 
 
 def preview(run, request):
+    import numpy as np
     from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
     limits = []
@@ -230,21 +233,30 @@ def preview(run, request):
         structure = run.ionic_steps[-1].get("structure") if run.ionic_steps else None
         if structure is None or structure.species != run.final_structure.species:
             limits.append("aimd_last_calculation_structure_unavailable")
-        elif "selective_dynamics" in run.final_structure.site_properties:
-            structure = structure.copy(site_properties={
-                "selective_dynamics": run.final_structure.site_properties["selective_dynamics"],
-            })
         for key in (
             "TEBEG", "TEEND", "SMASS", "MDALGO", "NBLOCK", "KBLOCK", "PMASS",
             "LANGEVIN_GAMMA", "LANGEVIN_GAMMA_L", "ANDERSEN_PROB", "RANDOM_SEED",
             "NHC_NCHAINS", "NHC_PERIOD", "NHC_NRESPA", "NHC_NS",
         ):
             incar.pop(key, None)
+    # The XML can declare constraints only in initialpos. Keep them attached
+    # to the same ions, but never substitute initial coordinates for the result.
+    if structure is not None:
+        for source in (run.final_structure, getattr(run, "initial_structure", None)):
+            if source is None or "selective_dynamics" not in source.site_properties:
+                continue
+            mask = source.site_properties["selective_dynamics"]
+            existing = structure.site_properties.get("selective_dynamics")
+            if structure.species != source.species or (existing is not None and not np.array_equal(existing, mask)):
+                limits.append("parent_selective_dynamics_mismatch")
+                break
+            if existing is None:
+                structure = structure.copy(site_properties={"selective_dynamics": mask})
     # VASP writes the active plane-wave cutoff as ENMAX in many XML versions.
     cutoff = params.get("ENCUT") or params.get("ENMAX") or incar.get("ENCUT")
     if cutoff is not None and math.isfinite(cutoff) and cutoff > 0:
         incar["ENCUT"] = cutoff
-    for key in ("EDIFF", "NELECT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "ISMEAR", "SIGMA", "LMAXMIX"):
+    for key in ("EDIFF", "NELECT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "ISMEAR", "SIGMA", "LMAXMIX", "IVDW"):
         if key in params:
             incar[key] = params[key]
     for key in (
@@ -281,27 +293,29 @@ def preview(run, request):
         if "lobster" in requested:
             incar["LWAVE"] = True
             outputs.append("WAVECAR")
+    flags = periodic_flags(request.get("periodic_boundary_flags"))
     if target == "bands":
+        info, errors = read_line_path(request["kpath"], flags)
+        endpoints = info.get("line_path")
         kp = Kpoints.from_str(request["kpath"])
         if (
-            kp.style.name != "Line_mode"
-            or kp.num_kpts < 2
-            or len(kp.kpts) % 2
-            or len(kp.kpts) < 2
-            or not str(kp.coord_type).lower().startswith("r")
+            kp.style.name != "Line_mode" or info.get("coordinate_system") != "reciprocal"
+            or not isinstance(endpoints, list) or len(endpoints) != len(kp.kpts)
         ):
             raise ValueError("reciprocal_line_mode_pairs_required")
-        if any(a == b for a, b in zip(kp.kpts[::2], kp.kpts[1::2], strict=True)):
-            raise ValueError("zero_length_segment")
+        limits.extend(errors)
         incar.update(ISMEAR=0, LORBIT=11)
         outputs.append("PROCAR")
     else:
+        if flags is not None:
+            limits.extend(grid_problems(flags, request["mesh"], [0, 0, 0]))
         kp = Kpoints.gamma_automatic(request["mesh"])
         if target == "dos":
             incar.update(LORBIT=11, NEDOS=request["nedos"])
             outputs.append("DOSCAR")
     return {
         "target": target,
+        **({"periodic_boundary_flags": flags} if flags is not None else {}),
         "blockers": limits,
         "requires_matching_chgcar": target == "bands",
         "expected_artifacts": outputs,
@@ -849,7 +863,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v8"
+                version = "analysis_bands.v9"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

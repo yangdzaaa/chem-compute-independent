@@ -122,7 +122,7 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
     import hashlib
     from concurrent.futures import ThreadPoolExecutor
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from pymatgen.io.vasp.inputs import Incar, Kpoints
     from test_electronic_adsorption import xml
 
@@ -135,11 +135,17 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
             "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         }
 
+    evidence = tmp_path / "evidence"
+    tmp_path = tmp_path / "project"
+    tmp_path.mkdir()
     parent = source("parent.xml", xml(["H"], -2, 1))
     potential = source("POTCAR", "TITEL = PAW_PBE H 2005\nVRHFIN = H: s1\nEnd of Dataset\n")
     charge = source("CHGCAR", "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
     charge.pop("id")
-    band_path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    sample = skill_example("chem-vasp-real-compute-runbook", "electronic_prepare_followup", case="band_from_scf")
+    band = sample["arguments"]["analysis_batch"]["samples"][0]
+    band.update(path=parent["path"], source_sha256=parent["source_sha256"])
+    band["next"].update(potcar=potential, charge=charge)
     calculations = tmp_path / "03_计算"
     items = [
         dict(
@@ -153,13 +159,7 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
                 scf_outputs=["all_electron_density", "local_potential", "elf", "lobster"],
             ),
         ),
-        dict(
-            parent,
-            id="bands",
-            next=dict(
-                target="bands", kpath=band_path, directory="03_计算/bands", potcar=potential, charge=charge
-            ),
-        ),
+        band,
         dict(
             parent,
             id="dos",
@@ -220,27 +220,30 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
     assert Incar.from_file(calculations / "bands" / "INCAR")["ICHARG"] == 11
     assert Kpoints.from_file(calculations / "bands" / "KPOINTS").kpts == [(0, 0, 0), (0.5, 0, 0)]
     assert first["bands"]["additional_project_inputs"] == ["CHGCAR"]
+    assert first["bands"]["arguments"]["periodic_boundary_flags"] == [True, True, False]
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)}
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        for i, (item, family) in enumerate((("scf", "static"), ("dos", "dos"), ("bands", "band")), 2):
+            handoff = first[item]["project_prepare"]
+            request = dict(handoff, project_root=str(tmp_path), task_id=f"{item}-readback")
+            project = call_mcp_tool(server, "chem_compute_project_prepare", request, i)
+            assert project["status"] in {"ok", "planned"}, repr(project)[:3500]
+            assert project["execute_requested"] is False
+            assert project["prepared_task_family"] == family
+            if item == "bands":
+                assert project["parent_artifact_inputs"]["CHGCAR"]["sha256"] == charge["source_sha256"]
+                assert not first[item]["charge"]["same_run_verified"]
+                (calculations / item / "CHGCAR").write_bytes(b"replaced")
+                refused = call_mcp_tool(server, "chem_compute_project_prepare", request, 5)
+                assert "vasp_parent_artifact_hash_mismatch:CHGCAR" in refused["blockers"]
+                (calculations / item / "CHGCAR").write_bytes((tmp_path / "CHGCAR").read_bytes())
     (calculations / "scf" / "INCAR").unlink()
     (calculations / "dos" / "INCAR").write_text("conflict\n")
     recovered = invoke(True)
     assert recovered["scf"]["publication"]["written_files"] == ["INCAR"]
     assert recovered["dos"]["blockers"] == ["destination_input_conflict"]
     assert (calculations / "dos" / "INCAR").read_text() == "conflict\n"
-    handoff = first["scf"]["project_prepare"]
-    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
-    try:
-        initialize_mcp(server)
-        project = call_mcp_tool(
-            server,
-            "chem_compute_project_prepare",
-            {**handoff, "project_root": str(tmp_path), "task_id": "scf-readback"},
-            2,
-        )
-        assert project["status"] in {"ok", "planned"}, repr(project)[:3500]
-        assert project["execute_requested"] is False
-    finally:
-        server.kill()
-        server.wait()
 
 
 def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
@@ -1625,3 +1628,66 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_spin_constraints_and_mesh_from_xml_followup(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
+    from test_electronic_adsorption import xml
+
+    def source(name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        return dict(id=name, path=name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    spin = (
+        '<incar><v name="MAGMOM">4 -1</v><v type="int" name="LDAUL">2 -1</v>'
+        '<v name="LDAUU">4.0 0.0</v><v name="LDAUJ">0.0 0.0</v>'
+        '<i type="logical" name="LDAU">T</i></incar>'
+    )
+    selective = '<varray type="logical" name="selective"><v>F T F</v><v>T T T</v></varray>'
+    raw = (
+        xml(["Fe", "O"], -3, 1)
+        .replace("<incar/>", spin)
+        .replace('name="ISPIN">1', 'name="ISPIN">2')
+        .replace('name="LDAU">F', 'name="LDAU">T')
+        .replace("</structure>", selective + "</structure>", 1)
+        .replace("<v>.5 .5 .5</v>", "<v>.5 .2 .5</v>", 1)
+    )
+    parent = source("relaxed.xml", raw)
+    potential = source(
+        "POTCAR",
+        "".join(f"TITEL = PAW_PBE {s} 2005\nVRHFIN = {s}: s1\nEnd of Dataset\n" for s in ["Fe", "O"]),
+    )
+    request = dict(
+        target="scf", mesh=[1, 4, 4], directory="03_计算/spin",
+        periodic_boundary_flags=[False, True, True], potcar=potential,
+    )
+    samples = [
+        dict(parent, next=request),
+        dict(parent, id="bad-mesh", next=dict(request, directory="03_计算/bad", mesh=[4, 4, 1])),
+    ]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as server:
+        initialize_mcp(server)
+        response = call_mcp_tool(
+            server, "chem_compute_call_tool",
+            dict(server="electronic-post", tool="electronic_prepare_followup",
+                 arguments=dict(workdir=str(tmp_path), execute=True, analysis_batch=dict(samples=samples))),
+            3,
+        )["result"]
+    assert response["ready_inputs"] == 1, response
+    records = {row["id"]: row["preparation"] for row in response["records"]}
+    assert "vacuum_axis_a_requires_one_point_zero_shift" in records["bad-mesh"]["blockers"]
+    assert not (tmp_path / "03_计算/bad").exists()
+    dest = tmp_path / request["directory"]
+    structure = Poscar.from_file(dest / "POSCAR", check_for_potcar=False)
+    assert structure.site_symbols == ["Fe", "O"]
+    assert [list(row) for row in structure.selective_dynamics] == [[False, True, False], [True] * 3]
+    assert structure.structure.frac_coords[1].tolist() == [.5, .5, .5]
+    assert Kpoints.from_file(dest / "KPOINTS").kpts == [(1, 4, 4)]
+    incar = Incar.from_file(dest / "INCAR")
+    assert incar["MAGMOM"] == [4, -1] and incar["ISPIN"] == 2
+    assert incar["LDAUU"] == [4, 0] and incar["LDAUL"] == [2, -1]
+    assert incar["IVDW"] == 11

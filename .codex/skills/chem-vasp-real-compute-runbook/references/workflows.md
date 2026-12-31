@@ -322,6 +322,14 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## 电子结构与谱线来源
 
+先用 `electronic_prepare_followup` 预览。母任务是已收敛的弛豫时，选 `next.target=scf`，给定已核对的 `mesh`、`potcar` 和新目录。核对最终几何、元素顺序、约束、磁矩和 U 参数。只有初始结构记载选择性约束时按相同原子顺序继承，位置仍取末态。从建模记录传入 `next.periodic_boundary_flags`，分子、链、单层的非周期方向网格取 1。拿到自洽输出后，可选 `target=dos`（重新自洽，给定 `mesh` 和 `nedos`）或 `target=bands`（下例固定密度）。将 `vasp_kpoints_plan` 的 `content` 原样传入 `kpath`。替换下例路径与 SHA-256，核实 XML 和 CHGCAR 来自同一自洽任务。几何和电子数相符并不能证明同源。
+
+```json mcp=electronic_prepare_followup case=band_from_scf
+{"server":"electronic-post","tool":"electronic_prepare_followup","arguments":{"workdir":"/path/to/project","execute":false,"analysis_batch":{"samples":[{"id":"bands","path":"scf/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","next":{"target":"bands","periodic_boundary_flags":[true,true,false],"directory":"03_计算/bands","kpath":"line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","potcar":{"id":"parent-potentials","path":"scf/POTCAR","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"charge":{"path":"scf/CHGCAR","source_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}}]}}}
+```
+
+复核后 `execute=true` 只写本地输入。确认 `preparation.blockers` 和 `project_prepare_blockers` 为空，给 `preparation.project_prepare` 补上 `project_root` 和新 `task_id` 调 `chem_compute_project_prepare` 预览。不要删除 `source_directory`、能带的 `input_paths` 或 `scientific_spec.vasp_parent_artifacts`。核对 `prepared_task_family` 及 `parent_artifact_inputs.CHGCAR.sha256`。计划状态不等于允许提交。
+
 对回收的非自洽 DOS 任务，先核对输入、显式 NEDOS 与 DOSCAR 声明值和两份原生表的完整性。若只保留了 XML，`xml_spectral_rows` 统计最后一个计算步骤中数值可读的本征值与总 DOS 记录。空表、坏数值或截断时，恢复同一次计算的文件。即使存在数值行，也需要用相应的 DOS 或能带解析核实网格、占据和归一化。下例只适用于非自洽 DOS 方案，自洽静态单点使用下文的静态验收。
 
 ```json mcp=vasp_dos_band_check case=collected_dos

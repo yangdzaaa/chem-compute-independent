@@ -377,6 +377,10 @@ def analysis_schema():
                     "minItems": 3,
                     "maxItems": 3,
                 },
+                "periodic_boundary_flags": {
+                    "type": "array", "items": {"type": "boolean"}, "minItems": 3, "maxItems": 3,
+                    "description": "Physical periodic axes a, b, c. Do not infer from the VASP supercell.",
+                },
                 "kpath": {"type": "string", "description": "Reciprocal line-mode KPOINTS text."},
                 "nedos": {"type": "integer", "minimum": 2},
                 "directory": {
@@ -1577,6 +1581,8 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def prepare_followup(root, record, *, handoff=False, write=False):
     import numpy as np
+    from chem_compute_vasp.band_path import read_line_path
+    from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.electronic_descriptors import checked_path
     from pymatgen.io.vasp.inputs import Incar, Poscar
     from pymatgen.io.vasp.outputs import Chgcar
@@ -1621,7 +1627,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
         b = charge.structure
         if (
             a.species != b.species
-            or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-5, rtol=0)
+            or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-6, rtol=0)
             or any(
                 a.lattice.get_distance_and_image(x, y)[0] > 1e-5
                 for x, y in zip(a.frac_coords, b.frac_coords, strict=True)
@@ -1643,25 +1649,24 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             return result
     args = dict(
         workdir=str(dest),
-        task_family="dos_band" if band else "static",
+        task_family={"bands": "band", "dos": "dos", "scf": "static"}[request["target"]],
         poscar_content=files["POSCAR"],
         prefer_vaspkit=False,
         write=False,
         defer_potcar=True,
-        incar_overrides={k: str(v) for k, v in incar.items()},
+        incar_overrides=incar_values(files["INCAR"]),
     )
+    if "periodic_boundary_flags" in request:
+        args["periodic_boundary_flags"] = request["periodic_boundary_flags"]
     if band:
-        lines = []
-        for i, s in enumerate(files["KPOINTS"].splitlines()[4:]):
-            if not s.strip():
-                lines.append("")
-                continue
-            coords, _, label = s.partition("!")
-            lines.append(f"{label.strip() or 'K' + str(i)} {coords.strip()}")
+        path_info, errors = read_line_path(files["KPOINTS"], request.get("periodic_boundary_flags"))
+        if errors or path_info.get("coordinate_system") != "reciprocal":
+            blockers.extend(errors or ["reciprocal_line_mode_pairs_required"])
+            return result
         args.update(
             kpoints_strategy="line",
-            points_per_segment=int(files["KPOINTS"].splitlines()[1]),
-            line_path=lines,
+            points_per_segment=path_info["points_per_segment"],
+            line_path=path_info["line_path"],
         )
     else:
         args.update(kpoints_strategy="gamma", kpoints=request["mesh"])
@@ -1686,20 +1691,11 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             same = (
                 expected.style == observed.style
                 and expected.num_kpts == observed.num_kpts
-                and np.allclose(expected.kpts, observed.kpts)
+                and len(expected.kpts) == len(observed.kpts)
+                and np.allclose(expected.kpts, observed.kpts, atol=1e-12, rtol=0)
             )
         except (ValueError, TypeError, IndexError):
             same = False
-        if not same and band:
-            # The shared line planner emits label-first points. Only translate
-            # when the planner preserved every requested endpoint.
-            text = generated["KPOINTS"]["content"].splitlines()
-            if [s.strip() for s in text[4:] if s.strip()] == [
-                s.strip() for s in lines if s.strip()
-            ] and int(text[1]) == expected.num_kpts:
-                result["kpoints_source"] = "verified_coordinate_first_preview"
-                result["KPOINTS"] = files["KPOINTS"]
-                same = True
         if not same:
             blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
         result["kpoints_verified"] = bool(same)
@@ -1734,7 +1730,7 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
     inputs = {
         "POSCAR": record["preview"]["inputs"]["POSCAR"].encode(),
         "INCAR": compiled["files"]["INCAR"]["content"].encode(),
-        "KPOINTS": preparation.get("KPOINTS", compiled["files"]["KPOINTS"]["content"]).encode(),
+        "KPOINTS": compiled["files"]["KPOINTS"]["content"].encode(),
         "POTCAR": potcar_raw,
     }
     stamps = [parent, (potcar, stamp)]
@@ -1757,6 +1753,7 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
             publication = _publish_vasp_compiled_inputs(dest, inputs)
         except FileExistsError:
             return {"blockers": ["destination_input_conflict"]}
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()}
     project_prepare = None
     project_blockers = []
     try:
@@ -1765,15 +1762,18 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
             raise ValueError("local_bundle_dir_layout_directory_role_invalid")
         project_prepare = {
             "engine": "vasp", "backend": "local", "execute": False,
-            "task_family": preparation["arguments"]["task_family"], "local_bundle_dir": str(dest),
+            "task_family": preparation["arguments"]["task_family"], "source_directory": str(dest),
         }
+        if "CHGCAR" in inputs:
+            project_prepare["input_paths"] = [str(dest / "CHGCAR")]
+            project_prepare["scientific_spec"] = {"vasp_parent_artifacts": {"CHGCAR": hashes["CHGCAR"]}}
     except ValueError as exc:
         project_blockers.append(str(exc))
     return {
         "written": bool(publication and publication["written_files"]),
         "publication": publication,
         "deferred": [],
-        "input_sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()},
+        "input_sha256": hashes,
         "expected_artifacts": record["preview"]["expected_artifacts"],
         "potcar_identity": "declared_sha256_and_xml_titles_checked",
         "additional_project_inputs": ["CHGCAR"] if "CHGCAR" in inputs else [],
