@@ -140,6 +140,8 @@ def tools() -> list[ToolSpec]:
                 "Use distinct parent and trajectory groups across splits. Never train on held-out or "
                 "failed labels. plan_relabel checks family restrictions before charging per-label costs. "
                 "Use revise_dataset to append, correct or withdraw digest-pinned labels in immutable shards. "
+                "For large ExtXYZ inputs, frames.ase_labels[].select_by_source_index=true reads only"
+                " the binding source_frame_index values, strictly increasing and zero-based in the same pinned file. "
                 "Revisions validate affected keys against immutable split and source indexes. "
                 "Retry the same revision to restore missing shards or indexes created by that request. "
                 "Fit and validate select explicit frame IDs and fit protects declared holdout groups. "

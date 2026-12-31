@@ -1,0 +1,170 @@
+"""Disjoint revisions from one pinned ASE file preserve original frame indices."""
+
+import hashlib
+import io
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from copy import deepcopy
+from itertools import count
+from pathlib import Path
+
+import numpy as np
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.io import read, write
+from chem_compute_core.runtime_support import JsonDict
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
+
+Invoke = Callable[[JsonDict], JsonDict]
+
+
+@contextmanager
+def _server(project: Path) -> Iterator[Invoke]:
+    evidence = project / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+    })
+    seq = count(2)
+
+    def invoke(request: JsonDict) -> JsonDict:
+        args = dict(project_root=str(project), artifact_read_root=str(evidence), request=request)
+        inspect = request["operation"] == "inspect"
+        if not inspect:
+            args["output_dir"] = str(evidence)
+        result = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": "mlp_read_receipt" if inspect else "ml_train_mlp",
+            "execution_mode": "assist", "arguments": args,
+        }, next(seq))
+        assert "result" in result, str(result)[:500]
+        response = result["result"]
+        assert isinstance(response, dict)
+        return response
+
+    try:
+        initialize_mcp(process)
+        assert "ml-train" in call_mcp_tool(
+            process, "chem_compute_list_servers", {"compact": True}, next(seq),
+        )["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": "ml_train_mlp", "detail": "full",
+        }, next(seq))["tools"][0]["inputSchema"]
+        assert "select_by_source_index" in schema["$defs"]["AseLabelFile"]["properties"]
+        yield invoke
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def _trajectory(path: Path, frames: int = 141) -> JsonDict:
+    images = []
+    single_point: Callable[..., SinglePointCalculator] = SinglePointCalculator
+    for index in range(frames):
+        atoms = Atoms("NaCl", positions=[[0, 0, 0], [2 + index * 0.001, 0, 0]], pbc=True, cell=[9]*3)
+        atoms.info.update(aimd_frame_id=f"step-{index}", trajectory_id="mother-a", split="train")
+        force = (index - 40) * 0.001
+        atoms.calc = single_point(
+            atoms, energy=-index * .02, forces=[[force, 0, 0], [-force, 0, 0]], stress=np.arange(6) * force,
+        )
+        images.append(atoms)
+    write(path, images, format="extxyz")
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return dict(path=str(path), sha256=sha, bindings=[
+        dict(
+            frame_id=f"step-{i}", parent_id="parent-a", trajectory_id="mother-a", split="train",
+            source=dict(
+                evidence_kind="synthetic", source_ref=path.name, source_sha256=sha,
+                source_frame_index=i, source_version="synthetic.v1", method_ref="analytic",
+                energy_reference="zero", energy_kind="total_energy", electronic_converged=True,
+                origin_trajectory_ref="mother-a",
+            ),
+        ) for i in range(frames)
+    ])
+
+
+def _revision(file: JsonDict, **kwargs: object) -> JsonDict:
+    return dict(operation="revise_dataset", frames=dict(ase_labels=[file]), **kwargs)
+
+
+def test_indexed_extxyz(tmp_path: Path) -> None:
+    file = _trajectory(tmp_path / "sample.extxyz")
+    with _server(tmp_path) as ml:
+        part = dict(file, bindings=file["bindings"][:128])
+        refused = ml(_revision(part))
+        assert refused["code"] == "extxyz_frame_count_mismatch", refused
+
+        template = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="indexed-extxyz",
+        )["request"]
+        first = template["frames"]["ase_labels"][0]
+        first.update(path=file["path"], sha256=file["sha256"])
+        first["bindings"][0]["source"]["source_sha256"] = file["sha256"]
+        assert first["bindings"] == file["bindings"][-1:]
+        result = ml(template)
+        assert result.get("status") == "ok" and not result["execution_performed"], str(result)[:500]
+        assert ml(template)["reused"]
+        for bindings in (file["bindings"][:-1:2], file["bindings"][1:-1:2]):
+            request = _revision(dict(first, bindings=bindings), previous=result["receipt"])
+            result = ml(request)
+            assert result.get("status") == "ok", str(result)[:500]
+        reference = read(file["path"], index=":")
+        exported: dict[str, JsonDict] = {}
+        offset = 0
+        while True:
+            page = ml(dict(operation="inspect", receipt=result["receipt"], section="dataset_export",
+                           dataset_split="train", offset=offset, limit=16))["value"]
+            assert page["total"] == len(reference) == 141
+            for item in page["items"]:
+                row = item["frame"]
+                index = row["source"]["source_frame_index"]
+                assert row["frame_id"] == f"step-{index}"
+                assert row["source"]["source_sha256"] == file["sha256"]
+                assert row["source"]["origin_trajectory_ref"] == row["trajectory_id"] == "mother-a"
+                assert row["energy"] == reference[index].get_potential_energy()
+                assert row["geometry"]["positions_angstrom"] == reference[index].positions.tolist()
+                assert row["forces"] == reference[index].get_forces().tolist()
+                assert row["stress"] == reference[index].get_stress().tolist()
+                exported[row["frame_id"]] = row
+            if page["next_offset"] is None:
+                break
+            offset = page["next_offset"]
+        assert len(exported) == len(reference)
+        mace = skill_example(
+            "chem-ml-real-compute-runbook", "mlp_read_receipt", case="mace_dataset_partition", reference="methods.md",
+        )["request"]
+        mace["receipt"] = result["receipt"]
+        payload = ml(mace)["value"]
+        assert payload["extxyz_sha256"] == hashlib.sha256(payload["extxyz"].encode()).hexdigest()
+        labels = read(io.StringIO(payload["extxyz"]), format="extxyz", index=":")
+        assert len(labels) == 16
+        for item, atoms in zip(payload["items"], labels, strict=True):
+            row = exported[item["frame_id"]]
+            assert atoms.info["REF_energy"] == row["energy"]
+            np.testing.assert_allclose(atoms.arrays["REF_forces"], row["forces"])
+            np.testing.assert_allclose(atoms.info["REF_stress"], row["stress"])
+        for indices, code in (
+            ([2, 2], "extxyz_indices_must_be_unique_and_increasing"),
+            ([4, 1], "extxyz_indices_must_be_unique_and_increasing"),
+            ([141], "extxyz_source_frame_index_out_of_range"),
+            ([139], "extxyz_label_provenance_mismatch"),
+        ):
+            bad = [deepcopy(first["bindings"][0]) for i in indices]
+            for binding, i in zip(bad, indices, strict=True):
+                binding["source"]["source_frame_index"] = i
+            assert ml(_revision(dict(first, bindings=bad)))["code"] == code
+        held = deepcopy(exported["step-140"])
+        held.update(frame_id="held", parent_id="other", trajectory_id="other", split="test")
+        held["source"]["source_sha256"] = "b" * 64
+        held["geometry"]["positions_angstrom"][1][0] = 3.
+        request = dict(operation="revise_dataset", previous=result["receipt"], frames=dict(inline=[held]))
+        blocked = ml(request)
+        assert blocked.get("code") == "cross_split_origin_trajectory_leakage", blocked
+        held["source"]["origin_trajectory_ref"] = "other"
+        assert ml(request)["status"] == "ok"
+        Path(file["path"]).write_bytes(Path(file["path"]).read_bytes() + b"\n")
+        assert ml(template)["code"] == "mlp_source_digest_mismatch"

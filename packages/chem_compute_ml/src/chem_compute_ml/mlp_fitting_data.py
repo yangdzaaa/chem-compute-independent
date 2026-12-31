@@ -390,7 +390,7 @@ def _check_extxyz_provenance(info, binding):
             raise MlpError("extxyz_label_provenance_mismatch", key)
 
 
-def labeled_frames_from_extxyz(text, expected_sha256, bindings):
+def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_source_index=False):
     """Read ASE extxyz labels with explicit per-frame provenance and canonical ASE units.
 
     The source digest binds the UTF-8 document. Energy must be stored as energy,
@@ -409,7 +409,10 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
     metadata = [FrameBinding.model_validate(binding) for binding in bindings]
     if len({binding.split for binding in metadata}) != 1:
         raise MlpError("cross_split_source_leakage")
-    _check_extxyz_headers(text, len(metadata))
+    indices = [row.source.source_frame_index for row in metadata]
+    if select_by_source_index and indices != sorted(set(indices)):
+        raise MlpError("extxyz_indices_must_be_unique_and_increasing")
+    text = _extxyz_selection(text, len(metadata), set(indices) if select_by_source_index else None)
     try:
         parsed = list(read_extxyz(
             io.StringIO(text), index=slice(None), properties_parser=_ase_label_properties
@@ -423,7 +426,7 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
     frames = []
     for index, (atoms, binding) in enumerate(zip(parsed, metadata, strict=True)):
         if (
-            binding.source.source_frame_index != index
+            (not select_by_source_index and binding.source.source_frame_index != index)
             or binding.source.source_sha256 != expected_sha256
         ):
             raise MlpError("extxyz_frame_provenance_mismatch", binding.frame_id)
@@ -462,8 +465,9 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
     return frames
 
 
-def _check_extxyz_headers(text, expected_frames):
-    """Bound atom allocations before invoking the ASE reader."""
+def _extxyz_selection(text: str, expected_frames: int, indices: set[int] | None) -> str:
+    """Bound allocations for every frame and pass only complete requested blocks to ASE."""
+    selected: list[str] = []
     stream = io.StringIO(text)
     frame_count = 0
     for header in stream:
@@ -475,14 +479,22 @@ def _check_extxyz_headers(text, expected_frames):
             raise MlpError("invalid_extxyz_atom_count") from exc
         if not 1 <= n <= 128:
             raise MlpError("extxyz_atom_count_out_of_range")
+        start = stream.tell() - len(header)
         for _ in range(n + 1):  # comment and Cartesian atom rows
             if not stream.readline():
                 raise MlpError("truncated_extxyz_frame")
+        if indices is not None and frame_count in indices:
+            selected.append(text[start:stream.tell()])
         frame_count += 1
-        if frame_count > expected_frames:
+        if indices is None and frame_count > expected_frames:
             raise MlpError("extxyz_frame_count_mismatch")
+    if indices is not None:
+        if len(selected) != expected_frames:
+            raise MlpError("extxyz_source_frame_index_out_of_range")
+        return "".join(selected)
     if frame_count != expected_frames:
         raise MlpError("extxyz_frame_count_mismatch")
+    return text
 
 
 def canonical_labels(frame):

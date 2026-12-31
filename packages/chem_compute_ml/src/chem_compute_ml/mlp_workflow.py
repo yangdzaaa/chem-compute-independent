@@ -133,6 +133,10 @@ class ImportRef(FileRef):
 
 
 class AseLabelFile(FileRef):
+    select_by_source_index: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description="Read only the bound, strictly increasing zero-based source_frame_index values from the pinned file.",
+    )
     bindings: tuple[FrameBinding, ...] = Field(min_length=1, max_length=128)
 
     def file_ref(self):
@@ -711,6 +715,7 @@ def _frames(source, receipts, *, minimum=1, maximum=128, dataset_loader=None):
         raw = receipts[reference.file_ref()]
         for row in labeled_frames_from_extxyz(
             raw.decode("utf-8"), reference.sha256, reference.bindings,
+            select_by_source_index=reference.select_by_source_index,
         ):
             keep(row)
     if not minimum <= len(frames) <= maximum:
