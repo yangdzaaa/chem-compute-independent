@@ -8,7 +8,7 @@ from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_md.tests.test_aimd_mcp import _router
 
 
-def _segments(tmp_path, *, dx=0.625, prefix="a", varying=False):
+def _segments(tmp_path, *, dx=0.625, prefix="a", varying=False, excursions=False):
     md = pytest.importorskip("mdtraj")
     top = tmp_path / "top.gro"
     top.write_text(
@@ -21,6 +21,9 @@ def _segments(tmp_path, *, dx=0.625, prefix="a", varying=False):
         box[:, 1, 0] = 0.375
     frac = np.tile([[0.0, 0.0, 0.0], [0.125, 0.0, 0.125], [0.25, 0.0, 0.125]], (len(steps), 1, 1))
     frac[:, 1:, 0] += steps[:, None] * dx / 2
+    if excursions:
+        frac[[16, 17], 1, 2] = 0.375
+        frac[29, 2, 2] = 0.375
     xyz = (frac % 1) @ box
     paths = []
     for i, ids in enumerate((steps[:18], steps[17:])):
@@ -131,3 +134,47 @@ def test_changing_box_strided_msd_replay(tmp_path):
     replay = analyze_segments(paths, resume_state=state, **args)
     assert replay["recovery"]["reason"] == "msd_images_before_stride"
     assert replay["block_msd"] == block
+
+
+def test_retained_origins_still_check_intermediate_frames(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    paths, _, _ = _segments(tmp_path, varying=True, excursions=True)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = dict(
+        topology=str(tmp_path / "top.gro"),
+        paths=paths,
+        stride=3,
+        discard_ps=0,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.5],
+        block_frames=5,
+        max_lag_frames=9,
+    )
+    for opts in [args, args | dict(transport_fit_ps=[0, 0.75])]:
+        reply = chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_interface", arguments=opts)
+        )
+        assert reply["status"] == "ok", str(reply)[:450]
+        result = reply["result"]
+        assert result["duplicates_removed"] == 1
+        assert result["survival_sampling"]["maximum_observed_gap_ps"] == 0.25
+        assert result["survival_sampling"]["observed_frames"] == 28
+        assert result["origin_lags_ps"] == [i * 0.75 for i in range(10)]
+        assert result["C"]["continuous_survival"] == [1] * 6 + [0] * 4
+        assert result["N"]["continuous_survival"] == [1] * 10
+        expected = []
+        for k in range(10):
+            observed = [
+                not any(a <= frame <= a + k * 3 for frame in (16, 17))
+                for a in range(0, 28 - k * 3, 3)
+            ]
+            expected.append(sum(observed) / len(observed))
+        assert result["C"]["occupied_origins"] == list(range(10, 0, -1))
+        assert result["C"]["survival_all_origins"] == pytest.approx(expected)
+        assert result["C"]["intermittent_all_origins"] == [1] * 10

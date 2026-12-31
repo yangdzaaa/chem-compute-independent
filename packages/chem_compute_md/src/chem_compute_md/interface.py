@@ -9,8 +9,10 @@ import numpy as np
 from chem_compute_core.runtime_support import JsonDict
 from numpy.typing import NDArray
 
+_FloatArray = NDArray[np.float64]
 
-def _mic(d, box):
+
+def _mic(d: _FloatArray, box: _FloatArray) -> _FloatArray:
     return d - box * np.rint(d / box)
 
 
@@ -56,7 +58,7 @@ def _unwrap(x, cell):
     return disp, unfolded
 
 
-def _bins(edges, limit):
+def _bins(edges: Any, limit: float) -> _FloatArray:
     e = np.asarray(edges, float)
     if (
         e.ndim != 1
@@ -69,7 +71,9 @@ def _bins(edges, limit):
     return e
 
 
-def _projection(x, box, surface, edges_nm):
+def _projection(
+    x: _FloatArray, box: _FloatArray, surface: list[int], edges_nm: Any
+) -> tuple[_FloatArray, _FloatArray, _FloatArray, _FloatArray, _FloatArray, _FloatArray]:
     area_vector = np.cross(box[:, 0], box[:, 1])
     area = np.linalg.norm(area_vector, axis=1)
     normal = area_vector / area[:, None]
@@ -87,11 +91,44 @@ def _projection(x, box, surface, edges_nm):
     return z, edges, area, normal, period, volume
 
 
-def _profile(z, edges, area, block, times=None, elapsed_times=None, *, counts):
+def _intermediate_occupancy(
+    x: _FloatArray,
+    box: _FloatArray,
+    surface: list[int],
+    mobile: list[int],
+    frames_kept: int,
+    edges: _FloatArray,
+    stride: int,
+    raw_z: _FloatArray | None,
+) -> NDArray[np.bool_]:
+    """For each retained endpoint check all skipped frames since its predecessor."""
+    incoming = np.ones((frames_kept, len(mobile)), dtype=bool)
+    # Scan already decoded coordinates, not the trajectory. Only surface
+    # and marker projections in this chunk are needed for intermediate frames.
+    sites = surface + mobile
+    chunk = min(4096, max(1, 250_000 // len(sites)))
+    last = (frames_kept - 1) * stride
+    for start in range(1, last, chunk):
+        frames = np.arange(start, min(start + chunk, last))
+        frames = frames[frames % stride != 0]
+        if not len(frames):
+            continue
+        if raw_z is None:
+            xyz = x[frames[:, None], sites]
+            heights = _projection(xyz, box[frames], list(range(len(surface))), edges)[0][
+                :, len(surface) :
+            ]
+        else:
+            heights = raw_z[frames[:, None], mobile]
+        present = (heights >= edges[0]) & (heights <= edges[-1])
+        np.logical_and.at(incoming, frames // stride + 1, present)
+    return incoming
+
+
+def _profile(incoming, edges, area, block, times=None, elapsed_times=None, *, counts):
     density = counts / (area[:, None] * np.diff(edges))
     blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
-    inside = (z >= edges[0]) & (z <= edges[-1])
-    alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
+    alive = np.logical_and.accumulate(incoming, axis=0).sum(axis=1)
     extra = {}
     if elapsed_times is not None:
         from chem_compute_md.time_statistics import elapsed_blocks
@@ -288,8 +325,9 @@ def analyze_frames(
         disp, unfolded = explicit_displacements(_lammps_lab_nm, box, _lammps_origins_nm)
     else:
         disp, unfolded = _unwrap(x, box)
+    raw_x, raw_box = x, box
     if transport_fit_ps is not None:
-        raw_t, raw_x, raw_box, raw_disp = lags, x, box, disp
+        raw_t, raw_disp = lags, disp
     molecular, continuous = (
         _molecules(molecules, x, box, unfolded, stride, _lammps_origins_nm)
         if molecules else ([], unfolded[::stride])
@@ -326,17 +364,37 @@ def analyze_frames(
     from chem_compute_md.double_layer import _bins as layer_bins
     from chem_compute_md.layer_pairs import layer_populations
 
+    rz = None
+    if transport_fit_ps is not None:
+        rz, _, _, rn, _, _ = _projection(raw_x, raw_box, surface, edges_nm)
+    intervals = {}
+    if stride > 1:
+        incoming = _intermediate_occupancy(raw_x, raw_box, surface, mobile, n, edges, stride, rz)
+        intervals = {"C": incoming[:, : len(carbon)], "N": incoming[:, len(carbon) :]}
+        del incoming
     profiles, populations = {}, []
     for label, sites in (("C", carbon), ("N", nitrogen)):
         heights = z[:, sites]
         counts = layer_populations(layer_bins(heights, edges), len(edges) - 1)
+        occupied = (heights >= edges[0]) & (heights <= edges[-1])
+        if stride > 1:
+            intervals[label] &= occupied
+        else:
+            intervals[label] = occupied
         profiles[label] = _profile(
-            heights, edges, area, block_frames, t if sampling_diagnostics else None,
-            elapsed_times=t if tick else None, counts=counts,
+            intervals[label],
+            edges,
+            area,
+            block_frames,
+            t if sampling_diagnostics else None,
+            elapsed_times=t if tick else None,
+            counts=counts,
         )
         if joint_blocks:
             populations.append(counts)
-        del heights, counts
+        del heights, counts, occupied
+        if max_lag_frames is None:
+            del intervals[label]
     result = dict(
         frames=n,
         sampled_geometry_sha256=sampled_geometry_digest("", x, box),
@@ -354,6 +412,12 @@ def analyze_frames(
         lag_ps=lags[::stride].tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
+        survival_sampling=dict(
+            retained_stride=stride,
+            observed_frames=(n - 1) * stride + 1,
+            maximum_observed_gap_ps=float(np.diff(lags[: (n - 1) * stride + 1]).max()),
+            definition="C/N within outer edges. Continuous requires every recorded frame between retained endpoints. Intermittent tests endpoints only. Origins and reported lags use retained frames; unrecorded transitions are unresolved.",
+        ),
         **profiles,
         scientific_qualification_passed=False,
         limitations=[
@@ -380,7 +444,6 @@ def analyze_frames(
     if transport_fit_ps is not None:
         from chem_compute_md.region_transport import transport
 
-        rz, _, _, rn, _, _ = _projection(raw_x, raw_box, surface, edges_nm)
         if len(raw_t) % (block_frames * stride):
             raise ValueError("transport requires complete pre-stride blocks")
         result["transport"] = transport(
@@ -425,20 +488,30 @@ def analyze_frames(
             inside = (z[:, ids] >= edges[0]) & (z[:, ids] <= edges[-1])
             alive = inside.copy()
             survival = []
+            intermittent = []
             origins = []
             msd = []
             xy = disp[:, ids]
             for lag in range(max_lag_frames + 1):
                 if lag:
-                    alive = alive[:-1] & inside[lag:]
-                count = int(inside[: n - lag].sum())
-                origins.append(count)
-                survival.append(float(alive.sum() / count) if count else None)
+                    alive = alive[:-1] & intervals[label][lag:]
+                n_origins = int(inside[: n - lag].sum())
+                origins.append(n_origins)
+                survival.append(float(alive.sum() / n_origins) if n_origins else None)
+                intermittent.append(
+                    float((inside[: n - lag] & inside[lag:]).sum() / n_origins)
+                    if n_origins
+                    else None
+                )
                 delta = xy[lag:] - xy[: n - lag]
                 msd.append(
                     float((np.cross(delta, normal[: n - lag, None]) ** 2).sum(axis=2).mean())
                 )
-            result[label].update(survival_all_origins=survival, occupied_origins=origins)
+            result[label].update(
+                survival_all_origins=survival,
+                intermittent_all_origins=intermittent,
+                occupied_origins=origins,
+            )
             result[label]["lateral_msd_nm2"] = msd
     if joint_blocks:
         from chem_compute_md.joint_blocks import exposure_blocks
