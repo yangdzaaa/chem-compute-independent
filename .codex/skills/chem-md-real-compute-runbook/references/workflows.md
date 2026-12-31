@@ -1618,6 +1618,25 @@ In this synthetic check, two CP2K segments each save steps 0–5 at 0.1 fs, with
 }
 ```
 
+**Pass measured lags to a descriptive fit.** In `displacement`, choose one active element and a contiguous range of at least three zero-based bins after inspecting the MSD. `last_bin` is inclusive. With `lag_msd.fit_handoff.status="prepared"`, pass its `arguments` unchanged to `md_analysis_diffusion_from_msd` on `md-analysis`. Supply the required evidence references in controlled mode. Empty selected bins return `empty_bins` without fit inputs; revisit the time window or binning rather than inserting zeros. A fit uses each selected bin once, at its observed mean lag in fs, not the midpoint. `pairs_per_bin` is not an independent sample count.
+
+This uses the total xyz MSD in Å², hence three dimensions even for slabs. Do not use it for in-plane diffusion. Check the reference motion, stationarity, pair support, fit-window sensitivity and finite-size effects separately. The synthetic check uses three mutually perpendicular 0.1 Å steps saved 1 fs apart, with a periodic crossing. Its slope of 0.01 Å²/fs checks unit conversion only; four positions cannot establish diffusion.
+
+```json mcp=md_analysis_aimd case=msd-fit-handoff
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "displacement", "store_path": "orthogonal.db",
+    "options": {
+      "atoms": [1], "drift_reference_atoms": [0],
+      "max_interval_fs": 1, "max_displacement_angstrom": 0.2,
+      "msd_lag_edges_fs": [0, 0.5, 1.2, 2.5, 3.6, 5],
+      "msd_fit_handoff": {"element": "O", "first_bin": 1, "last_bin": 3}
+    }
+  }
+}
+```
+
 ```json mcp=md_analysis_aimd case=hydrogen-bond-neighborhood
 {
   "project_root": "/absolute/project",

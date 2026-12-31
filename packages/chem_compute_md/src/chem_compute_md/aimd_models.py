@@ -460,6 +460,15 @@ class VibrationOptions(SamplingWindow):
         return self
 
 
+class MsdFitHandoff(BaseModel):
+    """Explicit inclusive bin range for an elemental, three-coordinate MSD."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    element: str = Field(min_length=1, max_length=3)
+    first_bin: int = Field(ge=0, description="First selected MSD bin, zero based.")
+    last_bin: int = Field(ge=2, description="Last selected MSD bin, inclusive.")
+
+
 class DisplacementOptions(SamplingWindow):
     max_displacement_angstrom: float = Field(
         gt=0, description="Physical upper bound per saved interval."
@@ -481,6 +490,12 @@ class DisplacementOptions(SamplingWindow):
         max_length=33,
         description="Physical lag bin edges in fs for in-block elemental MSD from stored frame pairs.",
     )
+    msd_fit_handoff: MsdFitHandoff | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Prepare md_analysis_diffusion_from_msd inputs from at least three occupied "
+        "lag bins for one active element. No automatic fit or qualification.",
+    )
     surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
     surface_cutoff_angstrom: float | None = Field(default=None, gt=0)
     converged_only: bool = False
@@ -494,6 +509,9 @@ class DisplacementOptions(SamplingWindow):
         if self.surface_atoms and not self.molecules:
             raise ValueError("surface identity requires explicit molecules and anchor atoms")
         _check_lag_edges(self.msd_lag_edges_fs)
+        fit = self.msd_fit_handoff
+        if fit and (fit.last_bin < fit.first_bin + 2 or fit.last_bin >= len(self.msd_lag_edges_fs) - 1):
+            raise ValueError("msd_fit_handoff requires at least three consecutive declared bins")
         return self
 
 

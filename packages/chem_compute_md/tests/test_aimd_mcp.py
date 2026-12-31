@@ -4358,3 +4358,66 @@ def test_slab_motion_and_interface_ignore_tilt_of_nonperiodic_vector(tmp_path):
                 )
 
     asyncio.run(run())
+
+
+def test_aimd_observed_lag_handoff_to_diffusion_diagnostics(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    xyz = tmp_path / "orthogonal.xyz"
+    points = ((5.95, 0, 2), (0.05, 0, 2), (0.05, 0.1, 2), (0.05, 0.1, 2.1))
+    xyz.write_text("".join(
+        f"2\ni={i}, time={10 + i}\nPt 0 0 0\nO {x} {y} {z}\n"
+        for i, (x, y, z) in enumerate(points)
+    ))
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="msd-fit-handoff")
+    example["project_root"] = str(tmp_path)
+    request = example["request"]
+    options = request["options"]
+    downstream = "md_analysis_diffusion_from_msd"
+
+    async def run():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+            schema = await client.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tools=[TOOL, downstream], detail="full"),
+            )
+            assert "msd_fit_handoff" in str(schema.structuredContent)
+            _ok(await _call(
+                client, tmp_path, "ingest", execute=True,
+                store_path=request["store_path"], segments=[_segment(xyz, last=3)],
+            ))
+
+            async def measure(**updates):
+                args = example | {"request": request | {"options": options | updates}}
+                response = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=TOOL, arguments=args),
+                )
+                return response.structuredContent
+
+            report = _ok(await measure())["lag_msd"]
+            assert report["diffusion_coefficient_status"] == "not_evaluated"
+            handoff = report["fit_handoff"]
+            assert handoff["tool"] == downstream and handoff["status"] == "prepared"
+            assert handoff["pairs_per_bin"] == [3, 2, 1]
+            assert handoff["arguments"]["time"] == [1, 2, 3]
+            assert handoff["arguments"]["msd"] == pytest.approx([0.01, 0.02, 0.03])
+            result = _ok((await client.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool=handoff["tool"], arguments=handoff["arguments"]),
+            )).structuredContent)
+            fit = result["msd_fit_diagnostics"]
+            assert fit["qualification"] == "not_evaluated"
+            assert fit["slope"] == pytest.approx(0.01)
+            assert fit["candidate_diffusion_cm2_s"] == pytest.approx(0.01 * 0.1 / 6)
+
+            missing = await measure(msd_fit_handoff=dict(element="O", first_bin=0, last_bin=4))
+            assert _ok(missing)["lag_msd"]["fit_handoff"] == {
+                "status": "unavailable", "reason": "empty_lag_bins", "empty_bins": [0, 4],
+            }
+            for changes in (dict(element="Pt"), dict(last_bin=5), dict(first_bin=2)):
+                rejected = await measure(msd_fit_handoff=options["msd_fit_handoff"] | changes)
+                assert rejected["status"] != "ok", rejected
+
+    asyncio.run(run())

@@ -2,12 +2,14 @@
 
 import json
 from collections import Counter, defaultdict
+from itertools import pairwise
+from typing import Any
 
 import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
 from .aimd_lag import ObservedLagPairs, interval_exceeds
-from .aimd_models import DisplacementOptions
+from .aimd_models import DisplacementOptions, MsdFitHandoff
 from .aimd_sampling_interface import _distances, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 from .aimd_vibrations import _cell_checks, _interval_displacement
@@ -41,6 +43,33 @@ def _endpoint(row):
     }
 
 
+def _fit_handoff(selection: MsdFitHandoff, bins: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pass actual lags, not bin edges, to the separate descriptive fit."""
+    selected = bins[selection.first_bin : selection.last_bin + 1]
+    empty = [selection.first_bin + i for i, row in enumerate(selected) if not row["pairs"]]
+    if empty:
+        return dict(status="unavailable", reason="empty_lag_bins", empty_bins=empty)
+    times = [row["mean_observed_lag_fs"] for row in selected]
+    if any(right <= left for left, right in pairwise(times)):
+        return dict(status="unavailable", reason="unresolved_observed_lags")
+    return dict(
+        status="prepared",
+        tool="md_analysis_diffusion_from_msd",
+        selection=selection.model_dump(),
+        pairs_per_bin=[row["pairs"] for row in selected],
+        interpretation="total_xyz_msd_equal_bin_fit_not_independent_pairs_or_diffusion_evidence",
+        arguments=dict(
+            time=times,
+            msd=[row["element_msd_angstrom2"][selection.element] for row in selected],
+            dimensions=3,
+            time_unit="fs",
+            msd_unit="angstrom^2",
+            fit_start=times[0],
+            fit_end=times[-1],
+        ),
+    )
+
+
 class _LagMSD:
     """Accumulate observed lag bins without joining across trajectory gaps."""
 
@@ -67,8 +96,8 @@ class _LagMSD:
                     bins, weights=squared[:, atoms].mean(axis=1), minlength=len(self.pairs)
                 )
 
-    def report(self):
-        return dict(
+    def report(self, fit: MsdFitHandoff | None) -> dict[str, Any]:
+        result: dict[str, Any] = dict(
             weighting="equal_weight_per_observed_pair_within_each_contiguous_block",
             diffusion_coefficient_status="not_evaluated",
             bins=[
@@ -84,6 +113,9 @@ class _LagMSD:
                 for index, count in enumerate(self.pairs)
             ],
         )
+        if fit is not None:
+            result["fit_handoff"] = _fit_handoff(fit, result["bins"])
+        return result
 
 
 def _measure(rows, request, active, symbols, pbc, molecules, masses, surface, reference, weights):
@@ -92,6 +124,8 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface, re
     groups = defaultdict(list)
     for offset, atom in enumerate(active):
         groups[symbols[atom]].append(offset)
+    if request.msd_fit_handoff and request.msd_fit_handoff.element not in groups:
+        raise ValueError("msd_fit_handoff element is not in the active atom selection")
     msd = (
         _LagMSD(request.msd_lag_edges_fs, groups, len(active)) if request.msd_lag_edges_fs else None
     )
@@ -220,7 +254,7 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface, re
         contiguous_intervals=used_intervals,
         max_observed_block_duration_fs=maximum_span,
         exclusions=dict(exclusions),
-        **({"lag_msd": msd.report()} if msd is not None else {}),
+        **({"lag_msd": msd.report(request.msd_fit_handoff)} if msd is not None else {}),
     )
 
 

@@ -725,6 +725,7 @@ def _aimd_tool() -> ToolSpec:
             "exclude observations replayed by pinned prior selections, and export contiguous clips. "
             "Displacement reports contiguous periodic elemental and molecular endpoint motion. "
             "Optional physical-time MSD bins and an explicit moving reference use only admissible intervals. "
+            "msd_fit_handoff prepares unprojected elemental MSD inputs for a separate descriptive fit. "
             "Vibration, displacement and event evidence supports independent pages and snapshot pinning. "
             "Cache a representative selection once and read ordinal geometry pages against its evidence pin. "
             "Export a verified uniform window with a path-to-hash map for the MD interface and campaign bridges. "
