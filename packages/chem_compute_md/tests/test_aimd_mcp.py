@@ -4276,3 +4276,39 @@ def test_aimd_unpaired_frame_cannot_make_a_plateau_look_independent(tmp_path):
                     assert [b["pearson"] for b in bins] == [None, None]
 
     asyncio.run(run())
+
+
+def test_interface_discard_preserves_decimal_aimd_window_endpoint(tmp_path):
+    from math import nextafter
+
+    async def run():
+        async with _router(tmp_path) as client:
+            xyz = tmp_path / "grid.xyz"
+            xyz.write_text("".join(
+                f"3\ni={i}, time={10 + i / 10:.1f}, E=-2\nPt 0 0 0\nC 0 0 1\nN 0 0 2\n"
+                for i in range(8)
+            ))
+            _ok(await _call(
+                client, tmp_path, "ingest", store_path="grid.db", execute=True,
+                segments=[_segment(xyz, last=7)],
+            ))
+            exported = _ok(await _call(
+                client, tmp_path, "export_window", store_path="grid.db", execute=True,
+                first_step=0, last_step=7, destination="window",
+            ))
+            args = exported["interface_inputs"] | dict(
+                stride=1, surface=[0], carbon=[1], nitrogen=[2],
+                edges_nm=[0, 0.3], block_frames=1, extract=[0],
+            )
+            for cutoff, first in ((0.0103, 3), (nextafter(0.0103, 1), 4)):
+                response = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_interface",
+                         arguments=args | {"discard_ps": cutoff}),
+                )
+                result = _ok(response.structuredContent)
+                assert result["frames"] == 8 - first
+                assert result["snapshots"][0]["step"] == first
+                assert result["time_ps"] == [(100 + i) / 10000 for i in range(first, 8)]
+
+    asyncio.run(run())

@@ -10,6 +10,7 @@ import random
 import re
 from bisect import bisect_left, insort
 from collections import Counter, defaultdict
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
@@ -654,7 +655,7 @@ def export_aimd_window(store, first, last, destination, *, check_source, max_ato
             "FROM frames WHERE step BETWEEN ? AND ? ORDER BY step"
         )
         atoms, origins = [], []
-        stride = interval = None
+        stride = None
         previous = None
         for row in connection.execute(query, (first, last)):
             step, time = row["step"], row["time_fs"]
@@ -666,11 +667,9 @@ def export_aimd_window(store, first, last, destination, *, check_source, max_ato
                 step_delta, dt = step - previous["step"], time - previous["time_fs"]
                 if row["gap_before"] or dt <= 0 or 8 * math.ulp(time) > dt:
                     raise ValueError("MD interface window crosses a missing or unresolved frame")
-                if interval is None:
-                    stride, interval = step_delta, dt
-                elif step_delta != stride or abs(
-                    time - (origins[0]["time_fs"] + len(atoms) * interval)
-                ) > max(4 * math.ulp(time), interval * 1e-5):
+                if stride is None:
+                    stride = step_delta
+                elif step_delta != stride:
                     raise ValueError("MD interface window requires uniform step and time intervals")
             if (len(atoms) + 1) * len(metadata["symbols"]) > max_atoms:
                 raise ValueError("MD interface window exceeds the geometry budget")
@@ -691,6 +690,17 @@ def export_aimd_window(store, first, last, destination, *, check_source, max_ato
             previous = row
         if len(atoms) < 2 or origins[0]["step"] != first or origins[-1]["step"] != last:
             raise ValueError("MD interface window requires both endpoints and at least two frames")
+        # Carry the same decimal grid as the interface reader. Extrapolating
+        # a binary first difference (e.g. 10.1 - 10) moves discard boundaries
+        # and can turn a long uniform window into a spurious cadence change.
+        origin = Fraction(str(origins[0]["time_fs"]))
+        span = Fraction(str(origins[-1]["time_fs"])) - origin
+        interval = float(span / (len(origins) - 1))
+        first_ps = float(origin / 1000)
+        for index, frame in enumerate(origins):
+            expected = first_ps * 1000 + index * interval
+            if abs(frame["time_fs"] - expected) > max(4 * math.ulp(expected), interval * 1e-5):
+                raise ValueError("MD interface window requires uniform step and time intervals")
         path = str(destination / "window.extxyz")
         manifest = dict(
             schema_version="chem.compute.md.aimd-interface-window.v1",
@@ -705,7 +715,7 @@ def export_aimd_window(store, first, last, destination, *, check_source, max_ato
                     frame_interval_fs=interval,
                     first_step=first,
                     step_interval=stride,
-                    first_time_ps=origins[0]["time_fs"] / 1000,
+                    first_time_ps=first_ps,
                 ),
             ),
         )
