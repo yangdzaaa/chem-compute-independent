@@ -2133,6 +2133,32 @@ grid index. This uses fixed geometries, not temperature-relaxed structures.
 Missing, unresolved or thermodynamically inconsistent points fail locally;
 no interpolation, copied enthalpy or double counting of zero-point energy.
 
+### Local apparent reaction order · 已保存的活度扫描求局部表观反应级数
+
+Select three recorded indices in increasing dimensionless
+activity order; they need not be adjacent or equally spaced. Replace the
+task ID, species, indices and add other saved `page_ids` when needed.
+
+**Fragment:** Merge into the original batch scope and supply its snapshot token.
+
+```json mcp=chem_compute_campaign_plan_followups case=local-activity-order
+{"task":{"snapshot_page":{"inspect":{"task_id":"scan","kinetic_sweep":{
+  "axis":"activity","activity_species":"A","species":"B",
+  "metric":"reservoir_production_per_site_s","local_order_indices":[0,1,2]}}}}}
+```
+
+Read `local_order.points`, `left_slope`, `right_slope` and `value`.
+The latter estimates d ln(net B production) / d ln(a_A) at the middle
+sample by differentiating the quadratic through three log-log points.
+The opposite log spacing weights each side slope. Compare both sides
+and repeat at narrower spacing before interpreting; this is neither
+an elementary order nor a pressure or full-range law. No new solve.
+Require unchanged temperature, potential, pH and other activities;
+positive net production above recorded resolution; and a supported
+terminal sample window (not proof of unique steady state). Missing or
+incompatible points return a reason, not a fitted zero. Keep the
+three indices with the result when exporting the sweep CSV.
+
 ### Coverage versus reservoir activity · 表面覆盖度随活度变化
 
 **Recorded:** 用已存的等温扫描作图，替换批次、令牌、任务和物种名。活度无量纲，不是压力。

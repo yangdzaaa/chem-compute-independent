@@ -352,3 +352,76 @@ def test_control_reports_rejoin_pages_only_on_common_input_grid(project_session,
     with (tmp_path / "project" / "joined.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert [json.loads(r["control_source"])["baseline_task_id"] for r in rows] == ["first"]*2 + ["last"]*2
+
+
+def test_local_order_from_saved_signed_fluxes(project_session, tmp_path):
+    from test_mcp_skill_discovery import guide
+
+    invoke, save = project_session
+    hit, = guide("--examples", "速率控制度", "--limit", "1")
+    task = guide("--example", hit["id"])["template"]["task"]
+    handoff = task["items"][0]["handoff"]
+    handoff.pop("steady_review")
+    handoff["sample_times_s"] = [15, 20]
+    controls = [(.99, 0), (1., 0), (1.03, 0), (1.03, .02), (0., 0)]
+    handoff["condition_sweep"]["reservoir_cases"] = [
+        dict(id=f"r{i}", evidence="fixture", activities=dict(A=a, B=b)) for i, (a, b) in enumerate(controls)
+    ]
+    stored = invoke(task)
+    assert stored["status"] == "ok"
+    hit, = guide("--examples", "局部表观反应级数", "--limit", "1")
+    assert hit["template_kind"] == "fragment"
+    opts = guide("--example", hit["id"])["template"]["task"]["snapshot_page"]["inspect"]["kinetic_sweep"]
+    read = dict({k: v for k, v in task.items() if k != "items"}, since_token=stored["snapshot_token"],
+                snapshot_page=dict(inspect=dict(task_id="branch", kinetic_sweep=opts)))
+
+    def inspect(indices):
+        opts["local_order_indices"] = indices
+        reply = invoke(read)
+        assert reply["solver_invocations"] == 0
+        return reply["kinetic_sweep"]["local_order"]
+
+    for i in [0, 5]:
+        result = inspect([i, i+1, i+2])
+        # Equal k gives theta = a/(3+a), rate B = k*theta.
+        assert result["value"] == pytest.approx(.75, abs=1e-5)
+        assert result["left_slope"] > result["value"] > result["right_slope"]
+        assert [r["index"] for r in result["points"]] == [i, i+1, i+2]
+        assert result["points"][1]["temperature_k"] == (300 if i == 0 else 310)
+    save("orders.csv", task=read, format="csv")
+    with (tmp_path / "project" / "orders.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["local_order_point"] for r in rows[5:8]] == ["low", "center", "high"]
+    assert sum(bool(row["local_order"]) for row in rows) == 1
+    assert float(rows[6]["local_order"]) == pytest.approx(.75, abs=1e-5)
+    assert inspect([0, 1, 7])["reason"] == "other_conditions_differ"
+    assert inspect([0, 1, 3])["reason"] == "other_conditions_differ"
+    assert inspect([4, 1, 2])["reason"] == "positive_increasing_activities_required"
+    assert inspect([0, 1, 20])["reason"] == "condition_not_recorded"
+    opts["species"] = "A"
+    negative = inspect([0, 1, 2])
+    assert negative["reason"] == "net_production_not_resolved_positive"
+    assert negative["points"][1]["value"] < 0
+    assert "value" not in negative
+
+
+def test_local_order_does_not_convert_missing_stationarity_or_resolution_to_zero():
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, _local_order
+
+    opts = RecordedSweep(axis="activity", activity_species="A", metric="reservoir_production_per_site_s",
+                         species="B", local_order_indices=[0, 1, 2])
+    rows = {
+        i: dict(activity=a, temperature_k=300, reservoir=dict(activities=dict(A=a)),
+                flux_resolution_per_site_s=1e-8, status="evaluated",
+                prediction=dict(steady_window="within_tolerance", reservoir_production_per_site_s={"B": a**-2}))
+        for i, a in enumerate((.9, 1., 1.2))
+    }
+    assert _local_order(opts, rows)["value"] == pytest.approx(-2)
+    rows[1]["prediction"]["steady_window"] = "not_evaluated"
+    assert _local_order(opts, rows)["reason"] == "stationary_samples_not_supported"
+    rows[1]["prediction"]["steady_window"] = "within_tolerance"
+    for resolution in (None, 1.):
+        rows[1]["flux_resolution_per_site_s"] = resolution
+        result = _local_order(opts, rows)
+        assert "value" not in result
+        assert result["reason"] == "net_production_not_resolved_positive"

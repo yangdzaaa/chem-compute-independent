@@ -1,9 +1,10 @@
 """Read-only projection of completed condition pages from a single immutable snapshot."""
 
 import json
+import math
 from collections import Counter
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from chem_compute_core.electrochemistry import nernst_ev_per_ph
 from pydantic import Field
@@ -35,6 +36,10 @@ class RecordedSweep(SweepPlot):
     both product fields retains the reviewed product set. No solver is run.
     """
 
+    local_order_indices: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None, min_length=3, max_length=3,
+        description="Three recorded indices in increasing activity order for a local net production slope.",
+    )
     compare: ProductComparison | None = None
     barrier_variant: BarrierVariant | None = None
     page_ids: list[Name] = Field(default_factory=list)
@@ -44,6 +49,10 @@ class RecordedSweep(SweepPlot):
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.local_order_indices and (
+            self.axis != "activity" or self.metric != "reservoir_production_per_site_s" or self.barrier_variant
+        ):
+            raise ValueError("local_order_requires_activity_and_net_reservoir_production")
         if self.barrier_variant:
             if self.compare:
                 raise ValueError("choose_endpoint_or_barrier_comparison")
@@ -206,6 +215,9 @@ def _observation(raw: dict[str, Any], options: RecordedSweep) -> dict[str, Any]:
             potential_v=row["potential_v"] + sign * nernst_ev_per_ph(row["temperature_k"]) * row["ph"],
         )
     prediction = raw.get("prediction", {})
+    if options.local_order_indices and raw["index"] in options.local_order_indices:
+        row["flux_resolution_per_site_s"] = prediction.get("flux_resolution_per_site_s", {}).get(options.species)
+        row["review_status"] = prediction.get("steady_review", {}).get("status")
     pair = options.compare
     if pair and pair.barrier_errors and raw["index"] in {pair.from_index, pair.to_index}:
         review = prediction.get("steady_review", {})
@@ -372,6 +384,8 @@ def recorded_sweep(
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
     if options.compare:
         result["comparison"] = comparison
+    if options.local_order_indices:
+        result["local_order"] = _local_order(options, rows)
     if options.include_table:
         result["table"] = table
     if options.include_plot:
@@ -379,6 +393,61 @@ def recorded_sweep(
         rendered.update(status=status, scope="recorded_grid", missing_ranges=missing)
         result["plot"] = rendered
     return result
+
+
+def _local_order(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """Quadratic derivative on three user-selected, possibly nonuniform log activities."""
+    points: list[dict[str, Any]] = []
+    for index in options.local_order_indices or []:
+        row = rows.get(index, {})
+        pred = row.get("prediction", {})
+        points.append(dict(
+            **{k: row[k] for k in ("temperature_evidence", "control_source", "reason") if k in row},
+            index=index, status=row.get("status", "missing"), activity=row.get("activity"),
+            reservoir=row.get("reservoir"), temperature_k=row.get("temperature_k"),
+            potential_v=row.get("potential_v"), potential_scale=row.get("potential_scale"), ph=row.get("ph"),
+            flux_resolution_per_site_s=row.get("flux_resolution_per_site_s"),
+            steady_window=pred.get("steady_window"), review_status=row.get("review_status"),
+            value=pred.get(options.metric, {}).get(options.species),
+        ))
+    out: dict[str, Any] = dict(
+        points=points, status="unavailable", definition="d ln(net production) / d ln(activity)",
+        scope="three_recorded_points_at_middle_activity",
+    )
+    if any(p["status"] == "missing" for p in points):
+        return dict(out, reason="condition_not_recorded")
+    if any(p["value"] is None or p["activity"] is None for p in points):
+        return dict(out, reason="rate_or_activity_unavailable")
+    fixed = {
+        (p["temperature_k"], p["potential_v"], p["potential_scale"], p["ph"],
+         tuple(sorted((key, value) for key, value in p["reservoir"]["activities"].items()
+                      if key != options.activity_species))) for p in points
+    }
+    if len(fixed) != 1:
+        return dict(out, reason="other_conditions_differ")
+    a, b, c = [p["activity"] for p in points]
+    if not 0 < a < b < c:
+        return dict(out, reason="positive_increasing_activities_required")
+    if any(p["steady_window"] != "within_tolerance" or p["review_status"] not in {
+        None, "consistent_sampled_endpoints"
+    } for p in points):
+        return dict(out, reason="stationary_samples_not_supported")
+    if any(p["flux_resolution_per_site_s"] is None or
+           p["value"] <= p["flux_resolution_per_site_s"] for p in points):
+        return dict(out, reason="net_production_not_resolved_positive")
+
+    def delta(x: float, y: float) -> float:
+        # log1p preserves closely spaced positive samples, while subtracting
+        # logarithms avoids ratio overflow for widely separated ones.
+        if abs(y - x) < min(x, y):
+            return math.log1p((y - x) / x)
+        return math.log(y) - math.log(x)
+
+    x, y, z = [p["value"] for p in points]
+    low, high = delta(a, b), delta(b, c)
+    left, right = delta(x, y) / low, delta(y, z) / high
+    return dict(out, status="ok", left_slope=left, right_slope=right,
+                value=(high * left + low * right) / (low + high))
 
 
 def _compare(
