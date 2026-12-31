@@ -56,7 +56,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     vacuum_marker = re.compile(r"vacuum level on the upper side and lower side of the slab\s*[:=]?", re.I)
     fermi = upper = lower = nelect = None
     settings: dict[str, Any] = {}
-    species: dict[str, list[str]] = {"TITEL": [], "VRHFIN": []}
+    titles: list[str] = []
     counts: list[int] = []
     consume_outcar, take_summary = outcar_collector(
         path.parent / "POSCAR", history_limit=1, capture_relaxation_step=True, capture_initial_geometry=True,
@@ -70,9 +70,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
                 settings.clear()
                 nelect = fermi = upper = lower = None
             if match := re.match(r"\s*TITEL\s*=\s*(.+)", line):
-                species["TITEL"].append(" ".join(match[1].split()))
-            if match := re.match(r"\s*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line):
-                species["VRHFIN"].append(match[1])
+                titles.append(" ".join(match[1].split()))
             if match := re.match(r"\s*ions per type\s*=([ 0-9\t]+)$", line):
                 counts[:] = [int(n) for n in match[1].split()]
             if ElectronicCycleTracker.ITERATION.search(line):
@@ -106,10 +104,13 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
         raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
     # Group by species, not POSCAR ordering: series members can have reordered blocks.
     composition = {}
-    for key, labels in species.items():
-        if counts and len(labels) == len(counts):
+    headers = {"VRHFIN": summary["initial_geometry"].get("species_blocks", [])}
+    if counts and len(titles) == len(counts):
+        headers["TITEL"] = list(zip(titles, counts, strict=True))
+    for key, blocks in headers.items():
+        if blocks:
             totals: Counter[str] = Counter()
-            for label, n in zip(labels, counts, strict=True):
+            for label, n in blocks:
                 totals[label] += n
             composition[key] = dict(totals)
     return {"composition": composition, "fermi": fermi, "upper": upper, "lower": lower, "nelect": nelect,

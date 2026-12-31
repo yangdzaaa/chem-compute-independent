@@ -290,6 +290,7 @@ def _check_selected_thermal_source(root, args, call):
     binding["expected_mode_count"] = 6
     modes = "".join(f"{i} f = {3*i} THz {100*i} cm-1 {12.398*i} meV\n" for i in range(1, 7))
     valid = ("IBRION = 5 ionic relax\nNIONS = 3\n"
+             " VRHFIN = Cu: 3d\n VRHFIN = H: 1s\n ions per type = 2 1\n"
              "position of ions in fractional coordinates (direct lattice)\n0 0 0\n.5 .5 .2\n.1 .1 .3\n\n"
              + old.split("1 f =")[0] + modes + "General timing and accounting informations\n")
     log.write_text(valid)
@@ -306,6 +307,8 @@ def _check_selected_thermal_source(root, args, call):
     (vib / "INCAR").unlink()
     log.write_text(valid.replace("0 0 0\n.5 .5 .2", ".5 .5 .2\n0 0 0"))
     assert "free_energy:frequency_parent_executed_positions_mismatch" in call("acceptance")["blockers"]
+    log.write_text(valid.replace("H: 1s", "He: 1s"))
+    assert "free_energy:frequency_parent_executed_species_mismatch" in call("acceptance")["blockers"]
     log.write_text(old)
     binding["expected_mode_count"] = 1
     del args["reuse_observations"]

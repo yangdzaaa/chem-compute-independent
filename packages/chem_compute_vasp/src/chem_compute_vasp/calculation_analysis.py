@@ -886,6 +886,13 @@ def frequency_reference_blockers(observed: JsonDict, poscar: str) -> list[str]:
     atoms = _read_single_vasp(io.StringIO(poscar))
     cell, positions = observed.get("cell_ang"), observed.get("positions_direct")
     blockers = []
+    # Compare ordered ions, allowing separate blocks of the same element.
+    if blocks := observed.get("species_blocks"):
+        symbols = atoms.get_chemical_symbols()
+        if sum(n for _, n in blocks) != len(symbols) or symbols != [
+            name for name, count in blocks for _ in range(count)
+        ]:
+            blockers.append("frequency_parent_executed_species_mismatch")
     if cell is not None and (
         np.shape(cell) != (3, 3) or not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0)
     ):

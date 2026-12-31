@@ -484,6 +484,8 @@ def outcar_collector(
     health = IonicHealth(health_options) if health_options is not None else None
     requested_iteration = (health_options or {}).get("_candidate_iteration")
     selected_geometry: JsonDict = {}
+    initial_elements: list[str] = []
+    initial_counts: list[int] = []
     forces.track_positions = capture_relaxation_step or health is not None
     relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
     if checkpoint:
@@ -533,6 +535,13 @@ def outcar_collector(
                 if relaxation is not None and summary["run_header_count"] > 1:
                     relaxation.cell = relaxation.cell_rows = None
                 summary["ionic_settings"].clear()
+                initial_elements.clear()
+                initial_counts.clear()
+            if capture_initial_geometry:
+                if "VRHFIN" in line and (symbol := re.match(r"\s*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
+                    initial_elements.append(symbol[1])
+                if "ions per type" in line and (counts := re.match(r"\s*ions per type\s*=([ 0-9\t]+)$", line)):
+                    initial_counts[:] = [int(n) for n in counts[1].split()]
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])
             cycles.consume_line(line)
@@ -676,6 +685,10 @@ def outcar_collector(
                 "cell_ang": relaxation.input_cell,
                 "positions_direct": relaxation.input_positions,
             }
+            if initial_counts and len(initial_counts) == len(initial_elements):
+                summary["initial_geometry"]["species_blocks"] = [
+                    [name, count] for name, count in zip(initial_elements, initial_counts, strict=True)
+                ]
         if any(loop_counts.values()) or any(value is not None for value in timing.values()):
             timing.update(
                 electronic_samples=loop_counts["LOOP"],
