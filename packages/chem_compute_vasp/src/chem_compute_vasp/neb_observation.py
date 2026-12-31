@@ -28,6 +28,7 @@ from chem_compute_vasp.neb_band_reader import (
     oszicar_matches,
     tangent_projection,
 )
+from chem_compute_vasp.neb_progress import ElectronicStop, electronic_stop
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 34
@@ -353,6 +354,7 @@ class VaspNebImageObservation(BaseModel):
         default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
     )
     required_accuracy: Literal["reached", "not_reached", "unknown"]
+    electronic_stop: ElectronicStop | None = Field(default=None, exclude_if=lambda value: value is None)
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
     structure: VaspStructureFingerprint | None = None
@@ -555,6 +557,16 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         blockers.append("oszicar_outcar_step_mismatch")
     if pending:
         blockers.append("oszicar_newer_electronic_cycle_pending")
+    # Ionic stopping criteria and a complete timing footer cannot clear a
+    # failed SCF. final_cycle starts at the last observed electronic iteration.
+    # In compact unnumbered logs the SCF stop precedes its force table.
+    # Exclude markers preceding the previous table, not the final one.
+    scf_scope = final_cycle
+    if not iterations and final_cycle.count("TOTAL-FORCE") > 1:
+        scf_scope = "TOTAL-FORCE".join(final_cycle.rsplit("TOTAL-FORCE", 2)[1:])
+    stop = electronic_stop(scf_scope.splitlines())
+    if stop == "failure_reported":
+        blockers.append("outcar_final_electronic_failure")
     if final_energy is None:
         blockers.append("no_final_energy_observed")
     if max_force is None:
@@ -615,6 +627,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         neb_optimizer_max_force_ev_per_ang=optimizer_max,
         tangent_force_ev_per_ang=tangent,
         required_accuracy=required_accuracy,
+        electronic_stop=stop,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,
         structure=structure,

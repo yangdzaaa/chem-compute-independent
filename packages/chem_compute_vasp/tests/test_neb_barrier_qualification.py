@@ -1093,3 +1093,70 @@ def test_tied_peak_cannot_select_a_transition_hessian_by_path_direction(tmp_path
             assert set(result["gate"]["blockers"]) == {"barrier_peak_not_unique", "barrier_peak_not_internal"}
             assert result["ts_frequency_input"]["reason"] == "neb_barrier_review_required_before_ts_frequency"
             assert not (tmp_path / "fd").exists()
+
+
+def test_checked_band_explicit_terminal_scf_failure_blocks_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
+    api = importlib.import_module("servers.vasp_neb_observation")
+    (tmp_path / "INCAR").write_text("IMAGES=1\n")
+    for index, energy in enumerate((-10, -9.2, -9.8)):
+        folder = tmp_path / f"{index:02d}"
+        folder.mkdir()
+        x = 1 + index * 0.5
+        structure = f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n1\nCartesian\n{x} 0 0\n"
+        for name in ("POSCAR", "CONTCAR"):
+            (folder / name).write_text(structure)
+        (folder / "OSZICAR").write_text(f" 1 F= {energy} E0= {energy}\n")
+        output = (
+            "vasp.6.4.3\n executed on Linux\n Iteration 1( 1)\n aborting loop because EDIFF is reached\n"
+            f" POSITION TOTAL-FORCE\n ---\n {x} 0 0 0.02 0 0\n ---\n total drift: 0 0 0\n"
+            f" free energy TOTEN = {energy} eV\n"
+        )
+        if index == 1:
+            output += (
+                " NEB: projections on to tangent (spring, REAL)     0.01  0.02\n"
+                " FORCES: max atom, RMS 0.02 0.001\n"
+            )
+        (folder / "OUTCAR").write_text(
+            output + " reached required accuracy - stopping structural energy minimisation\n"
+            " General timing and accounting informations\n Voluntary context switches: 5\n"
+        )
+
+    def evaluate() -> tuple[VaspNebObservation, VaspNebBarrierQualification]:
+        obs = VaspNebObservation.model_validate(api.vasp_neb_check({"workdir": str(tmp_path)}))
+        # Reuse fixture backend and gate evidence, retaining the real parsed observations.
+        response = api.vasp_neb_qualify_barrier({"request": _request(observation=obs).model_dump(mode="json")})
+        return obs, VaspNebBarrierQualification.model_validate(response)
+
+    positive, result = evaluate()
+    assert result.forward_barrier_ev == pytest.approx(0.8)
+    assert all(image.electronic_stop == "ediff_reported" for image in positive.images)
+    # Old transmitted observations do not gain new keys when re-serialized.
+    assert "electronic_stop" not in _observation().images[0].model_dump(mode="json")
+    for index in (1, 0, 2):
+        path = tmp_path / f"{index:02d}/OUTCAR"
+        original = path.read_text()
+        path.write_text(original.replace("EDIFF is reached", "EDIFF was not reached"))
+        observation, blocked = evaluate()
+        assert observation.status == VaspNebObservationStatus.PARTIAL
+        image = observation.images[index]
+        assert image.required_accuracy == "reached" and image.max_force_ev_per_ang == .02
+        assert image.electronic_stop == "failure_reported"
+        assert "outcar_final_electronic_failure" in image.parser_blockers
+        assert f"image:{index:02d}:parser:outcar_final_electronic_failure" in blocked.gate.blockers
+        assert blocked.gate.status == GateStatus.BLOCKED
+        assert blocked.forward_barrier_ev is blocked.reverse_barrier_ev is blocked.transition_image_id is None
+        assert not blocked.relative_energies_ev and blocked.absolute_energies_ev == (-10, -9.2, -9.8)
+        path.write_text(original.replace(
+            " Iteration 1( 1)", " Iteration 1( 1)\n aborting loop because NELM was reached\n Iteration 1( 2)"
+        ))
+        recovered, result = evaluate()
+        assert recovered.images[index].electronic_stop == "ediff_reported"
+        assert result.forward_barrier_ev == pytest.approx(0.8)
+        path.write_text(original.replace("aborting loop because EDIFF is reached", "NELM = 60"))
+        unknown, result = evaluate()
+        assert unknown.images[index].electronic_stop == "unconfirmed"
+        assert result.forward_barrier_ev == pytest.approx(0.8) and not result.scientific_success

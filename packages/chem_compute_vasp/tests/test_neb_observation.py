@@ -432,3 +432,16 @@ def test_neb_observation_rejects_force_summary_fallback() -> None:
     result = parse_vasp_neb_observation(_request(outcar=outcar))
 
     assert result.images[0].max_force_ev_per_ang is None
+
+
+def test_compact_outcar_only_checks_failure_before_last_force_table() -> None:
+    failure = " aborting loop because EDIFF was not reached\n"
+    start, middle, end = OUTCAR.split(" POSITION")
+    for failed, text in (
+        (False, start + failure + " POSITION" + middle + " POSITION" + end),
+        (True, start + " POSITION" + middle + failure + " POSITION" + end),
+    ):
+        result = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text)))
+        image = result.images[0]
+        assert image.final_energy_ev == -10.5
+        assert ("outcar_final_electronic_failure" in image.parser_blockers) is failed

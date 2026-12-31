@@ -559,9 +559,14 @@ def qualify_vasp_neb_barrier(
             _append(blockers, f"image:{image.image_id}:runtime_fatal_markers_observed")
         elif image.runtime_fatal_status != "none_observed":
             _append(blockers, f"image:{image.image_id}:runtime_fatal_status_unknown")
+        if image.electronic_stop == "failure_reported":
+            _append(blockers, f"image:{image.image_id}:parser:outcar_final_electronic_failure")
+            aligned = False
         for parser_blocker in image.parser_blockers:
             _append(blockers, f"image:{image.image_id}:parser:{parser_blocker}")
-            if parser_blocker.startswith("oszicar_") or parser_blocker == "latest_cycle_energy_missing":
+            if parser_blocker.startswith("oszicar_") or parser_blocker in {
+                "latest_cycle_energy_missing", "outcar_final_electronic_failure",
+            }:
                 aligned = False
         if image.role == "internal":
             step = image.ionic_step

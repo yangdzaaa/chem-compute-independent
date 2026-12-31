@@ -3,7 +3,7 @@
 import math
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from chem_compute_vasp.fixture_replay import SCF_STEP_PATTERN
 from chem_compute_vasp.neb_band_reader import (
@@ -33,7 +33,10 @@ def _perpendicular(frame: str) -> float | None:
     return value if value >= 0 else None
 
 
-def electronic_stop(markers: list[str]) -> str:
+ElectronicStop = Literal["failure_reported", "ediff_reported", "unconfirmed"]
+
+
+def electronic_stop(markers: list[str]) -> ElectronicStop:
     """Describe one electronic iteration, not all cycles in a tail."""
     if any(ElectronicCycleTracker.failure_marker(line) for line in markers):
         return "failure_reported"
