@@ -20,7 +20,9 @@ _CHANNELS = {
 }
 
 
-def read_terminal_oszicar(path: Path) -> JsonDict:
+def scan_terminal_oszicar(
+    path: Path, *, closed_records_only: bool,
+) -> tuple[OszicarSteps, str, list[str]]:
     """Retain a bounded tail, a digest and evidence of any newer cycle."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("scientific_input_missing_or_symlink:OSZICAR")
@@ -30,6 +32,8 @@ def read_terminal_oszicar(path: Path) -> JsonDict:
     def consume(block: str) -> None:
         if not block.endswith("\n"):
             blockers.append("oszicar_trailing_record_incomplete")
+            if closed_records_only:
+                block = block.rpartition("\n")[0]
         history.consume(block.splitlines())
 
     identity = scan_text_log(path, consume, buffer_bytes=65_536)
@@ -41,7 +45,12 @@ def read_terminal_oszicar(path: Path) -> JsonDict:
         blockers.append("oszicar_newer_electronic_cycle_pending")
     if not history.steps:
         blockers.append("oszicar_final_energy_incomplete")
-    return {**history.result(), "source_sha256": identity["source_sha256"], "blockers": blockers,
+    return history, identity["source_sha256"], blockers
+
+
+def read_terminal_oszicar(path: Path) -> JsonDict:
+    history, digest, blockers = scan_terminal_oszicar(path, closed_records_only=False)
+    return {**history.result(), "source_sha256": digest, "blockers": blockers,
             "last_cycle_iterations": history.last_completed_cycle_electronic_steps}
 
 

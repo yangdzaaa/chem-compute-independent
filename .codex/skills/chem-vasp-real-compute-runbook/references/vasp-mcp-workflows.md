@@ -20,6 +20,18 @@ For an ionic relaxation check `metrics.latest_force_block_complete` before compa
 
 `unverified` with `check_job_status` means partial output alone cannot identify an active or terminated job. Match the project task, scheduler allocation and working directory before continuing. For `retry_observation`, restore the read first. A missing stage can justify preparing inputs only when absence was confirmed. A finished file check alone does not authorize the next calculation.
 
+To survey collected static, optimization and MD runs under one directory, call
+`classify_vasp_campaign` with `backend="local"` and `project_root` alone. Metadata
+and named task directories take precedence over explicit INCAR settings.
+In each task's metrics, `ionic_steps` counts closed OSZICAR footers across
+restarts. `oszicar_last_step` is the last printed ionic index, which may reset.
+`oszicar_last_electronic_iteration` is the final readable electronic N for
+that footer, not a row count. `oszicar_pending_electronic_rows` counts later
+DAV/RMM/CG rows. A trailing incomplete record is flagged and excluded.
+Read the OUTCAR tail's TOTEN and force independently: files can advance at
+different times. Neither a completed footer nor touching NELM proves the
+calculation finished or failed. Check MD duration with `vasp_parse_aimd`.
+
 For `classify_vasp_campaign`, batches keep ordered electronic and ionic events within the same transport limit as individual checks. On `campaign_completion_evidence_oversized` or `remote_summary_invalid_events`, inspect only that task with a fresh bounded read or the collected outputs. Check stderr for actual runtime errors. An MPI banner or an ordinary ZBRENT iteration alone does not indicate failure.
 
 For a remote task, bind the target and the same absolute project `remote_root` for the parser, parameter recommendation (including `chem_compute_recommend_engine_settings`), queue estimate and preflight. Each parser requests just the named file. A confirmed absence is `remote_parser_file_missing`. For `remote_parser_file_incomplete`, inspect the read status and size. Collect the file for local parsing if it exceeds the snapshot limit. A read failure does not establish that inputs are missing or need to be staged.

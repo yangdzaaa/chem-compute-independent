@@ -43,8 +43,9 @@ class OszicarSteps:
         self.live = live
         self.steps: list[dict] = []
         self.first: dict | None = None
-        self.count = self.electronic = self.pending = 0
+        self.count = self.total_count = self.electronic = self.pending = 0
         self.last_completed_cycle_electronic_steps = 0
+        self.last_completed_iteration: int | None = None
         self.last: dict | None = None
         self.segment = 1
 
@@ -73,7 +74,9 @@ class OszicarSteps:
                 if self.live and re.search(r"\bmag[ \t]*=", line):
                     self.steps[-1]["magnetization_mu_b"] = last_finite_record_float(line, r"\bmag[ \t]*=")
                 self.count += 1
+                self.total_count += 1
                 self.last_completed_cycle_electronic_steps = self.pending
+                self.last_completed_iteration = self.last["iteration"] if self.last else None
                 if self.first is None:
                     self.first = self.steps[-1]
                 self.pending = 0

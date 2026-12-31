@@ -126,6 +126,13 @@ def test_noninteger_or_nonzero_nsw_does_not_invent_static_or_crash(classify, val
         ("NSW=40 ! comment; NSW=0\n", "generic"),
         ("NSW=0; NSW=40\n", "generic"),
         ("NSWW=0\n", "generic"),
+        ("NSW=80; IBRION=0", "aimd"),
+        ("NSW=80; IBRION=2", "relax"),
+        ("NSW=80; IBRION=2; ISIF=3", "cell_relax"),
+        ("NSW=80; IBRION=2; IMAGES=4", "generic"),
+        ("NSW=80; IBRION=3; ICHAIN=2", "generic"),
+        ("NSW=1; IBRION=5", "generic"),
+        ("IBRION=0", "generic"),
     ],
 )
 def test_nsw_comments_duplicate_assignments_and_missing_input_keep_local_semantics(

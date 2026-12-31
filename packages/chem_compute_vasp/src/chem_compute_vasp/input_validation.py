@@ -328,8 +328,8 @@ def positive_int(value: object, *, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
-def infer_ionic_family(incar: Mapping[str, object]) -> str | None:
-    """Infer only ordinary static or optimization runs from raw or parsed INCAR."""
+def infer_ionic_family(incar: Mapping[str, object], *, include_aimd: bool = False) -> str | None:
+    """Infer ordinary static or optimization runs. Campaigns also recognize explicit MD."""
     def integer(key: str, default: int) -> int | None:
         value = incar.get(key, default)
         if type(value) is int:
@@ -343,6 +343,8 @@ def infer_ionic_family(incar: Mapping[str, object]) -> str | None:
     nsw = integer("NSW", 0)
     if nsw == 0:
         return "static"
+    if include_aimd and nsw is not None and nsw > 0 and integer("IBRION", -1) == 0:
+        return "aimd"
     if nsw is None or nsw < 0 or integer("IBRION", 0) not in (1, 2, 3):
         return None
     isif = integer("ISIF", 2)

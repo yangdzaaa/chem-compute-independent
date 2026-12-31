@@ -8,6 +8,7 @@ import re
 import stat
 from pathlib import Path
 
+from chem_compute_vasp.input_validation import infer_ionic_family
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
 from chem_compute_vasp.input_validation import summarize_outcar_tail as summarize_outcar_tail
@@ -593,6 +594,37 @@ def classify_vasp_campaign_remote_fast(
     }
 
 
+def _campaign_oszicar_metrics(path: Path) -> JsonDict:
+    """Project observed ionic footers in one pass, not full per-SCF histories."""
+    from chem_compute_vasp.terminal_energy import scan_terminal_oszicar
+
+    from servers.vasp_parser_snapshots import local_vasp_parser_input
+
+    empty: JsonDict = {"ionic_steps": 0, "oszicar_last_free_energy_ev": None}
+    try:
+        if not path.exists():
+            return empty
+        source, blocker = local_vasp_parser_input(str(path), logical_name="OSZICAR")
+        if blocker or source is None or not source.is_file():
+            return {**empty, "oszicar_status": "unavailable"}
+        steps, _, issues = scan_terminal_oszicar(source, closed_records_only=True)
+    except (OSError, RuntimeError, ValueError):
+        return {**empty, "oszicar_status": "unreadable_or_invalid"}
+    if "scientific_output_changed_during_assessment" in issues:
+        return {**empty, "oszicar_status": "changed_during_read"}
+    last = steps.steps[-1] if steps.steps else {}
+    return {
+        "ionic_steps": steps.total_count,
+        **({"oszicar_segments": steps.segment} if steps.segment > 1 else {}),
+        **({"oszicar_status": "trailing_record_incomplete"}
+           if "oszicar_trailing_record_incomplete" in issues else {}),
+        "oszicar_last_step": last.get("step"),
+        "oszicar_last_free_energy_ev": last.get("free_energy"),
+        "oszicar_last_electronic_iteration": steps.last_completed_iteration,
+        "oszicar_pending_electronic_rows": steps.pending,
+    }
+
+
 def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
     from servers.vasp_campaign_snapshot import (
         ionic_campaign_output_is_finished,
@@ -600,7 +632,6 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         static_campaign_output_is_finished,
     )
     from servers.vasp_family_checks import parse_incar_text
-    from servers.vasp_parser_snapshots import vasp_parse_oszicar
 
     files = {
         name: workdir / name
@@ -634,9 +665,6 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         str(workdir), family_inputs["metadata"], parse_incar_text(family_inputs["incar_text"])
     )
     outcar_source = files["OUTCAR"] if files["OUTCAR"].exists() else workdir / "OUTCAR.tail"
-    oszicar = (
-        vasp_parse_oszicar({"path": str(files["OSZICAR"])}) if files["OSZICAR"].exists() else {}
-    )
     stderr = (
         parse_vasp_stderr(files["vasp.err"], 200_000)
         if files["vasp.err"].exists()
@@ -654,8 +682,7 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         )
     metrics = {
         "energy_toten_ev": parse_toten_energy(outcar_tail),
-        "oszicar_last_free_energy_ev": oszicar.get("last_free_energy"),
-        "ionic_steps": oszicar.get("ionic_step_count", 0),
+        **_campaign_oszicar_metrics(files["OSZICAR"]),
         **read_campaign_force_metrics(workdir, outcar_tail, family_inputs["incar_text"]),
     }
     state = classify_vasp_task_state(files, outcar_summary, stderr, metrics, family, finish_policy)
@@ -795,7 +822,9 @@ def read_campaign_family_inputs(workdir: Path) -> JsonDict:
         line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
         for assignment in line.split(";"):
             key, separator, _ = assignment.partition("=")
-            if separator and key.strip().upper() in ("NSW", "ISIF", "EDIFFG"):
+            if separator and key.strip().upper() in (
+                "NSW", "ISIF", "EDIFFG", "IBRION", "NELM", "IMAGES", "ICHAIN"
+            ):
                 settings.append(assignment.strip())
     return {"metadata": metadata, "incar_text": "\n".join(settings)}
 
@@ -824,6 +853,8 @@ def infer_campaign_task_family_from_inputs(
     nsw = optional_string(incar.get("NSW"))
     if nsw is not None and re.fullmatch(r"[+-]?0+", nsw):
         return "static"
+    if nsw is not None:
+        return infer_ionic_family(incar, include_aimd=True) or "generic"
     return "generic"
 
 

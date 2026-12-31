@@ -678,6 +678,8 @@ When a child calculation continues on the same cluster, recover `CONTCAR` in the
 
 Check `metrics.ionic_stop_conflict` before advancing a relaxation. A terminal table cut short or left behind by a later iteration is not a verified stop. A negative EDIFFG tests the active forces only; a positive one tests the adjacent ionic energy change. Prefer `executed_ediffg` when present. A campaign completion marker does not replace full endpoint review.
 
+批量查看本地算例的末步能量、力和电子迭代，先用 `classify_vasp_campaign`，传 `backend="local"` 和 `project_root`。看 `metrics.oszicar_last_electronic_iteration` 时一并看 `oszicar_pending_electronic_rows`，后者是末条离子记录之后的电子行数，不要归到上一步。多次续跑时区分记录总数 `ionic_steps` 和末步编号 `oszicar_last_step`。
+
 For a collected local campaign, use explicit local paths and disable scheduler inspection. Both `classify_vasp_campaign_dag` and the following monitor call can then run offline. `not_requested` for nodes and queue leaves live state unknown. To check running jobs, use the authorized target and scheduler inspection.
 
 ```json mcp=monitor_vasp_campaign_readonly case=offline_campaign
