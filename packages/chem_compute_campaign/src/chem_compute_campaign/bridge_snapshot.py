@@ -597,6 +597,8 @@ class Snapshot:
 
             selection = ChannelSelection.model_validate(request["kinetic_channel"])
             sources = {hop.task_id for hop in selection.additional_channels}
+            if selection.prediction is not None:
+                sources.add(selection.prediction.compare_task_id)
             if selection.reference_from_task_id is not None:
                 sources.add(selection.reference_from_task_id)
             if not sources <= set(self.manifest["task_ids"]):

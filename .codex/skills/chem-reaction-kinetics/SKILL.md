@@ -1988,6 +1988,27 @@ These are separate transient model predictions with an assumed adsorption
 step and Eyring prefactor, not measured selectivities. A reverse traversal
 reuses the same reversible channels; it is not an extra parallel reaction.
 
+### Reopen two model endpoints · 对比已保存的动力学单点速率与覆盖度
+
+**Recorded:** 替换快照、两条已求解任务、态名和通道名。读取同一签名表关联的开放网络，不重复求解。
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-path-predictions
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"routes",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"predict-via","kinetic_channel":{"prediction":{
+   "compare_task_id":"predict-direct","surface":["H_hollow*","H_bridge*"],"channels":["hop","skip"]
+ }}}}}}
+```
+
+Use the **post-solve** token. Review `kinetic_channel.conditions`, the candidate
+overrides and `mismatches`. Only matched amounts receive a candidate-minus-baseline
+difference. An absent species or step is null, not zero. Surface quantities are
+amounts per reference site, not occupied site fractions for multidentate species.
+Check reactants and products for each rate; step names alone do not establish
+direction or identity. Keep rate constants separate from directional and net
+fluxes. If present, instantaneous constants include the terminal coverage effect.
+An endpoint residual is not a steady window or evidence for a mechanism.
+
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
 Start with the complete, reviewed open-network item from

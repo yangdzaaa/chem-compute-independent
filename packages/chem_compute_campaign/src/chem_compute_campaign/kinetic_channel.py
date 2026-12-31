@@ -24,6 +24,14 @@ class SurfaceHop(Input):
     require_verified_downhill: bool = False
 
 
+class PredictionPair(Input):
+    """Two recorded open models from a common signed table. Select endpoint amounts and/or TS rates."""
+
+    compare_task_id: Name
+    surface: list[Name] = Field(default_factory=list)
+    channels: list[Name] = Field(default_factory=list)
+
+
 class ChannelSelection(Input):
     """bridge_batch snapshot_page.inspect.kinetic_channel on a saved NEB review.
 
@@ -35,6 +43,7 @@ class ChannelSelection(Input):
     table task itself and supply pathways without a NEB mapping.
     """
 
+    prediction: PredictionPair | None = None
     additional_channels: list[SurfaceHop] = Field(default_factory=list, max_length=255)
     pathways: list[SurfacePath] = Field(
         default_factory=list, max_length=16, description="Optional path review instead of a model fragment. "
@@ -64,6 +73,13 @@ def recorded_channel(
     anchor: str, records: dict[str, dict[str, Any]], selection: ChannelSelection,
 ) -> dict[str, Any]:
     """Use source endpoint names in both directions. Never infer identities from energy differences."""
+    if selection.prediction is not None:
+        from .kinetic_contrast import recorded_pair
+
+        if selection.model_dump(exclude_defaults=True, exclude={"prediction"}):
+            raise ValueError("choose_prediction_or_neb_mapping")
+        pair = selection.prediction
+        return recorded_pair(anchor, pair.compare_task_id, records, pair.surface, pair.channels)
     record = records[anchor]
     data = _receipt(record)
     if selection.pathways and data.get("rows"):
@@ -100,7 +116,7 @@ def recorded_channel(
         reaction_free_energy_ev=barriers[0] - barriers[1], downhill_verified=downhill,
         scope="source_direction_harmonic_free_energy", constant_potential_verified=False,
     )
-    missing = [key for key, value in selection.model_dump(exclude={"zero_state"}).items() if value is None]
+    missing = [key for key, value in selection.model_dump(exclude={"zero_state", "prediction"}).items() if value is None]
     source = selection.reference_from_task_id
     if source is None:
         return dict(status="needs_mapping", observation=observed, missing=missing)
@@ -127,7 +143,7 @@ def recorded_channel(
         )
 
     first = SurfaceHop.model_validate(dict(task_id=anchor, **selection.model_dump(
-        exclude={"reference_state", "reference_from_task_id", "state_offset", "additional_channels", "pathways", "zero_state"},
+        exclude={"reference_state", "reference_from_task_id", "state_offset", "additional_channels", "pathways", "zero_state", "prediction"},
     )))
     hops = [first, *selection.additional_channels]
     sources = [source, *(hop.task_id for hop in hops)]

@@ -211,3 +211,76 @@ def bind_hypothesis(child: Row, source: Row, page: Row) -> tuple[Row, Row]:
         baseline_task_id=task_id, baseline_grid_sha256=page["grid_sha256"],
         baseline_digest=child["_parent_digests"][task_id], barriers_ev=changes,
     )
+
+
+def _signed_prediction(record: Row) -> tuple[Row, Row]:
+    """Use endpoint outputs, not a new integration or a scan page."""
+    result = record["result"]
+    source = record["item"].get("reference_from_task_id")
+    output = result["required_followups"][0] if result["required_followups"] else {}
+    periodic = output.get("periodic_state", {})
+    if (result["status"] != "ok" or output.get("type") != "open_mass_action"
+            or not source or source not in record["parents"] or not periodic.get("free_energy")):
+        raise ValueError("prediction_pair_requires_completed_open_models_linked_to_signed_minima")
+    che = output.get("che", {})
+    rate = output["rates"][0]
+    conditions = dict(
+        reference_task_id=source, reference_digest=record["parents"][source],
+        system_ref=periodic["system_ref"], method_profile=rate["method_profile"],
+        temperature_k=rate["temperature_k"], reference_state=rate["reference_state"], unit=rate["unit"],
+        potential_v=che.get("potential_v"), potential_scale=che.get("convention", {}).get("potential_scale"),
+        ph=che.get("ph"), time_s=output["time_s"], normalization=output["normalization"], pools=output["pools"],
+        reservoir_activities=output["reservoir_activities"],
+        initial_nonzero={k: v for k, v in output["initial"].items() if v != 0},
+    )
+    return output, conditions
+
+
+def recorded_pair(
+    anchor: str, other: str, records: dict[str, Row], surface: list[str], channels: list[str],
+) -> Row:
+    """Matched endpoint amounts only. Never subtract fluxes of differently bound steps."""
+    if anchor == other or not (surface or channels):
+        raise ValueError("select_two_predictions_and_surface_or_channels")
+    first, base = _signed_prediction(records[anchor])
+    second, candidate = _signed_prediction(records[other])
+    mismatches = [k for k in base if not same_input(base[k], candidate[k])]
+    shared = first["species"].keys() & second["species"].keys()
+    if any(not same_input(first["species"][name], second["species"][name]) for name in shared):
+        mismatches.append("shared_species_or_standard_state")
+    if not same_input(records[anchor]["item"]["handoff"].get("film_boundary"),
+                      records[other]["item"]["handoff"].get("film_boundary")):
+        mismatches.append("film_boundary")
+    amounts = {}
+    for name in surface:
+        a, b = first["coverage"].get(name), second["coverage"].get(name)
+        amounts[name] = dict(
+            baseline=a, candidate=b,
+            candidate_minus_baseline=b-a if not mismatches and a is not None and b is not None else None,
+        )
+    fields = (
+        "reactants", "products", "connectivity_evidence", "forward_s_inv", "reverse_s_inv",
+        "forward_barrier_ev", "reverse_barrier_ev", "reaction_ev", "instantaneous_forward_s_inv",
+        "instantaneous_reverse_s_inv", "instantaneous_forward_barrier_ev", "instantaneous_reverse_barrier_ev",
+        "instantaneous_reaction_ev", "forward_flux_per_site_s", "reverse_flux_per_site_s", "net_flux_per_site_s",
+    )
+
+    def rates(output: Row, key: str) -> Row:
+        links = records[key]["item"].get("neb_from_task_ids", {})
+        return {
+            r["ts"]: dict(neb_task_id=links.get(r["ts"]), **{k: r[k] for k in fields if k in r})
+            for r in output["rates"] if r["ts"] in channels
+        }
+
+    left, right = rates(first, anchor), rates(second, other)
+    return dict(
+        baseline_task_id=anchor, candidate_task_id=other, conditions=base,
+        candidate_conditions={k: candidate[k] for k in base if k in mismatches}, mismatches=mismatches,
+        status="different_conditions" if mismatches else "matched_conditions",
+        steady_window=dict(baseline=first.get("steady_window"), candidate=second.get("steady_window")),
+        residual_within_tolerance=dict(baseline=first.get("residual_within_tolerance"),
+                                       candidate=second.get("residual_within_tolerance")),
+        surface=amounts, surface_basis="endpoint_amount_per_reference_site",
+        channels={name: dict(baseline=left.get(name), candidate=right.get(name)) for name in channels},
+        scope="recorded_model_endpoints_not_steady_state_rankings", missing_value="not_recorded_in_model",
+    )

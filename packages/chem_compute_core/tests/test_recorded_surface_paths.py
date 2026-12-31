@@ -237,6 +237,40 @@ def compare_rates(call, scope, routes):
             assert step["forward_s_inv"] == pytest.approx(rate(step["forward_barrier_ev"]))
             assert step["reverse_s_inv"] == pytest.approx(rate(step["reverse_barrier_ev"]))
 
+
+    hit, = guide("--examples", "对比已保存的动力学单点速率与覆盖度", "--limit", "1")
+    assert hit["template_kind"] == "recorded"
+    inspect = guide("--example", hit["id"])["template"]["task"]["snapshot_page"]["inspect"]
+    requested = inspect["kinetic_channel"]["prediction"]
+
+    def read(saved):
+        return call(TOOL, dict(task=dict(scope, since_token=saved["snapshot_token"], snapshot_page=dict(inspect=inspect))))
+
+    view = read(result)
+    assert view["status"] == "ok", view.get("caveats")
+    assert view["solver_invocations"] == view["snapshot_io"]["written_bytes"] == 0
+    review = view["kinetic_channel"]
+    assert review["conditions"]["temperature_k"] == 300
+    assert review["conditions"]["potential_v"] == pytest.approx(.02)
+    assert review["conditions"]["potential_scale"] == "SHE"
+    assert review["conditions"]["time_s"] == 1
+    assert review["surface"]["H_hollow*"]["candidate_minus_baseline"] == pytest.approx(.01799183 - .00078725, abs=1e-8)
+    assert review["surface"]["H_bridge*"]["candidate"] is None
+    assert review["surface"]["H_bridge*"]["candidate_minus_baseline"] is None
+    assert review["channels"]["hop"]["candidate"] is None
+    direct = review["channels"]["skip"]["candidate"]
+    assert direct["neb_task_id"] == "direct"
+    assert direct["forward_s_inv"] == pytest.approx(rate(.63))
+    assert direct["forward_flux_per_site_s"] == pytest.approx(rate(.63) * .39720631)
+    assert "free_energy" not in repr(review)
+    alternate = deepcopy(jobs[1])
+    alternate["task_id"] = "different-condition"
+    alternate["handoff"]["che"]["potential_v"] = .12
+    replacement = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], changes=[alternate])))
+    requested["compare_task_id"] = alternate["task_id"]
+    changed = read(replacement)["kinetic_channel"]
+    assert "potential_v" in changed["mismatches"]
+    assert changed["surface"]["H_hollow*"]["candidate_minus_baseline"] is None
     # Selecting a subset cannot hide a hand-entered replacement or another basis.
     errors = {
         "omitted": "unselected_periodic_species_in_network",
