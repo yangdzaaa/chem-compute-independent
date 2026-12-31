@@ -134,3 +134,51 @@ def test_distinct_reservoir_ids_cannot_turn_duplicate_controls_into_pairs():
     }
     assert output["table"][2]["value"] == pytest.approx(0.1)
     assert output["barrier_contrast"]["largest_absolute_change"]["variant_index"] == 3
+
+
+def test_new_hypothesis_reuses_a_recorded_network_with_its_own_gate(project_session, tmp_path):
+    invoke, save = project_session
+    scope = dict(task_family="bridge_batch", project_id="test", batch_ref="one-edit",
+                 source_ref="synthetic", changes_only=True)
+    base = page("base", 1, 3)
+    base["handoff"]["time_s"] = 0.002
+    base["handoff"].pop("sample_times_s", None)
+    stored = invoke(dict(scope, items=[base], detail_ids=["base"]))
+    baseline, = stored["details"]["base"]["required_followups"]
+    link = dict(task_id="base", grid_sha256=baseline["grid_sha256"],
+                forward_barriers_ev={"tsC": 0.68}, hypothesis_ref="synthetic shift")
+    change = dict(task_id="trial", task_family="microkinetics", depends_on=["base"], gate_status="PASS",
+                  handoff={"model": "open"}, barrier_from_task=link)
+    initial = dict(scope, since_token=stored["snapshot_token"])
+    reject = invoke(dict(initial, changes=[dict(change, task_id="base")]))
+    assert "requires_new_task_id" in str(reject.get("caveats"))
+    response = invoke(dict(initial, changes=[change], detail_ids=["base", "trial"]))
+    assert response["status"] == "ok", response.get("caveats")
+    assert response["solver_invocations"] == response["reused"] == 1
+    assert response["details"]["base"] == stored["details"]["base"]
+    result, = response["details"]["trial"]["required_followups"]
+    assert result["offset"] == 1 and result["attempted_conditions"] == 3
+    assert result["barrier_hypothesis"]["hypothesis_ref"] == "synthetic shift"
+    prior = dict(scope, since_token=response["snapshot_token"])
+    select = dict(axis="potential_v", metric="coverage", species="H*")
+
+    def read(key, **opts):
+        return dict(prior, snapshot_page=dict(inspect=dict(task_id=key, kinetic_sweep=select | opts)))
+
+    alone = invoke(read("trial", include_plot=True))["kinetic_sweep"]
+    assert all("hypothesis" in d["label"] for d in alone["plot"]["document"]["datasets"])
+    paired = invoke(read("base", include_table=True, barrier_variant={"task_id": "trial"}))["kinetic_sweep"]
+    assert paired["usable_conditions"] == 3
+    assert paired["barrier_contrast"]["hypothesis_ref"] == "synthetic shift"
+    assert all(r["value"] < 0 for r in paired["table"])
+    table = save("trial.csv", task=read("trial"), format="csv")
+    assert table["kinetic_sweep"]["barrier_hypothesis"] == result["barrier_hypothesis"]
+    assert "synthetic shift" in (tmp_path / "project" / "trial.csv").read_text()
+    for bad, reason in [
+        (dict(gate_status="BLOCK"), "passing_source_task_required"),
+        (dict(barrier_from_task=dict(link, grid_sha256="0"*64)), "matching_recorded_grid"),
+        (dict(barrier_from_task=dict(link, forward_barriers_ev={"unknown": 0.1})), "unknown_hypothesis"),
+    ]:
+        rejection = invoke(dict(initial, changes=[change | bad], detail_ids=["trial"]))
+        assert reason in str(rejection["details"]["trial"]["caveats"])
+        assert rejection["solver_invocations"] == 0

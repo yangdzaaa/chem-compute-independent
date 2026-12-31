@@ -1064,6 +1064,29 @@ matches are not zeros. Matching uses the native potential, pH, temperature
 and explicit activity overrides, never the row number. Use `include_table`
 to inspect unmatched controls or export the same selection as CSV.
 
+To calculate a **new hypothesis** without copying the network, submit a
+new child in `changes` against the saved batch. First read the exact
+`kinetic_sweep.grid_sha256` of its parent. Keep any `system_ref`, use a
+separate task ID and supply the child's actual gate. Use **absolute**
+forward barriers in eV, not increments. The parent remains unchanged.
+
+**Fragment:** 等温动力学假设：替换父任务、扫描摘要、TS、假设依据并独立审核门控。
+
+```json mcp=chem_compute_campaign_plan_followups case=barrier-hypothesis
+{"task":{"changes":[{"task_id":"trial-a","task_family":"microkinetics",
+  "gate_status":"REPLACE_WITH_REVIEWED_GATE","depends_on":["part-a"],
+  "handoff":{"model":"open"},
+  "barrier_from_task":{"task_id":"part-a","grid_sha256":"REPLACE_WITH_PARENT_GRID_SHA256",
+    "hypothesis_ref":"synthetic sensitivity case","forward_barriers_ev":{"tsC":0.68}}
+}]}}
+```
+
+Only the chosen page is solved. Omit the grid, plot, reference energies and
+other barriers; they are not overrides. Do not replace NEB-derived barriers.
+Use the returned token with `barrier_variant:{"task_id":"trial-a"}` on the
+same parent. Compare each such pair of linked pages separately; use
+`page_ids` only for pages sharing the same upstream evidence.
+
 ### Save the editable figure and spreadsheet without copying data · 将扫描覆盖度导出 CSV
 
 To check recorded names before choosing a quantity, start with only

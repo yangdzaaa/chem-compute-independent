@@ -370,6 +370,13 @@ def replay(task, invoke):
             task.get("since_token"), task["snapshot_page"], task.get("detail_ids", [])
         )
     items = snapshot.items(task) if snapshot else task["items"]
+    if snapshot and snapshot.manifest:
+        for candidate in items:
+            if "barrier_from_task" in candidate:
+                key = candidate["task_id"]
+                old = (snapshot.previous or {}).get(key)
+                if key in snapshot.unavailable_ids or (old and "barrier_from_task" not in old["item"]):
+                    raise ValueError("barrier_hypothesis_requires_new_task_id")
     resume = task.get("resume_ids", [])
     if not isinstance(resume, list) or len(set(resume)) != len(resume):
         raise ValueError("unique_resume_ids_required")
@@ -457,6 +464,7 @@ def replay(task, invoke):
         }
         model_bindings = {
             "fit_from_task",
+            "barrier_from_task",
             "spatial_from_task",
             "cantera_from_task",
             "spatial_bootstrap",
@@ -499,6 +507,26 @@ def replay(task, invoke):
             } & child.keys():
                 raise ValueError("fit_conditions_require_separate_open_network_tasks")
             child = fit_conditions(child)
+        if "barrier_from_task" in child:
+            from .kinetic_contrast import bind_hypothesis
+
+            source = child["barrier_from_task"]["task_id"]
+            parent = results[source]["required_followups"][0]
+            original = by_id[source]
+            if {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
+                parents = {key: fingerprints[key] for key in graph[source]}
+                original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
+            network, hypothesis = bind_hypothesis(child, original, parent)
+            attempts += 1
+            response = invoke({"task": dict(child, handoff=network)})
+            if response["status"] == "ok":
+                result = response["required_followups"][0]
+                result["barrier_hypothesis"] = hypothesis
+                result["condition_context"]["barrier_hypothesis"] = hypothesis
+                for row in result["conditions"]:
+                    if "rates" in row.get("prediction", {}):
+                        row["prediction"]["barrier_hypothesis"] = hypothesis
+            return response
         if "cantera_from_task" in child:
             from .bridge_cantera import bind_cantera, compare_parent
 
@@ -738,6 +766,8 @@ def replay(task, invoke):
                     if k in value
                 }
             )
+            if "barrier_hypothesis" in value:
+                row["hypothesis_ref"] = value["barrier_hypothesis"]["hypothesis_ref"]
             if "steady_review" in value:
                 row["steady_status"] = value["steady_review"]["status"]
         elif result["status"] == "partial":

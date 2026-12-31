@@ -1,5 +1,6 @@
 """Finite barrier changes on an otherwise identical recorded isothermal network."""
 
+import math
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
@@ -39,12 +40,20 @@ def _condition(row: Row) -> tuple[Any, ...]:
 
 def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, variant: Row) -> Row:
     """Preserve both sides including unmatched, failed and multiply sampled conditions."""
-    left, a = _network(original)
-    right, b = _network(other)
-    changes = {
-        ts: dict(baseline=value, variant=b[ts], delta=b[ts] - value)
-        for ts, value in a.items() if ts in b and value != b[ts]
-    }
+    linked = variant["condition_context"].get("barrier_hypothesis")
+    if linked:
+        changes = linked["barriers_ev"]
+        compatible = (linked["baseline_task_id"] == original["item"]["task_id"]
+                      and linked["baseline_grid_sha256"] == base["grid_sha256"]
+                      and other["parents"].get(linked["baseline_task_id"]) == linked["baseline_digest"])
+    else:
+        left, a = _network(original)
+        right, b = _network(other)
+        compatible = same_input(left, right) and a.keys() == b.keys()
+        changes = {
+            ts: dict(baseline=value, variant=b[ts], delta=b[ts] - value)
+            for ts, value in a.items() if ts in b and value != b[ts]
+        }
     meta: Row = dict(
         scope="finite_barrier_hypothesis", direction="variant_minus_baseline",
         baseline_task_id=original["item"]["task_id"], variant_task_id=other["item"]["task_id"],
@@ -54,7 +63,9 @@ def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, var
         variant_source_ranges=variant["source_ranges"],
         variant_missing_ranges=variant["missing_ranges"], variant_excluded_pages=variant["excluded_pages"],
     )
-    if not same_input(left, right) or a.keys() != b.keys():
+    if linked:
+        meta["hypothesis_ref"] = linked["hypothesis_ref"]
+    if not compatible:
         meta["reason"] = "different_model_or_reference"
     elif not changes:
         meta["reason"] = "no_explicit_barrier_change"
@@ -115,10 +126,62 @@ def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, var
     if options.include_plot:
         plot = SweepPlot.model_validate(options.model_dump(include=set(SweepPlot.model_fields)))
         context = dict(base["condition_context"], barrier_contrast={
-            k: meta[k] for k in ("scope", "direction", "baseline_task_id", "variant_task_id",
-                                 "variant_grid_sha256", "variant_source_sha256", "barriers_ev")
+            k: meta[k] for k in ("scope", "hypothesis_ref", "direction", "baseline_task_id", "variant_task_id",
+                                 "variant_grid_sha256", "variant_source_sha256", "barriers_ev") if k in meta
         })
         rendered = _page_plot(plot, plot_rows, context, base["grid_sha256"], len(table))
         rendered.update(status=status, scope="paired_predictions")
         base["plot"] = rendered
     return base
+
+
+def bind_hypothesis(child: Row, source: Row, page: Row) -> tuple[Row, Row]:
+    """Keep the parent's network intact. Only a separately gated child is evaluated."""
+    link = child["barrier_from_task"]
+    task_id = source["task_id"]
+    if (
+        set(link) != {"task_id", "grid_sha256", "forward_barriers_ev", "hypothesis_ref"}
+        or child.get("task_family") != "microkinetics"
+        or child.get("depends_on") != [task_id]
+        or task_id not in child.get("_parent_digests", {})
+        or child.get("system_ref") != source.get("system_ref")
+        or child["handoff"] != {"model": "open"}
+        or source.get("task_family") != "microkinetics"
+        or page.get("type") != "open_condition_sweep"
+        or link["grid_sha256"] != page.get("grid_sha256")
+        or not isinstance(link["hypothesis_ref"], str) or not link["hypothesis_ref"].strip()
+    ):
+        raise ValueError("barrier_hypothesis_requires_matching_recorded_grid_and_source")
+    network = source["handoff"]
+    if (
+        "barrier_from_task" in source or network.get("model") != "open"
+        or (network.get("condition_sweep") or {}).get("temperatures") or "potential_response" in network
+    ):
+        raise ValueError("barrier_variant_requires_explicit_isothermal_step_barriers")
+    values = link["forward_barriers_ev"]
+    if not isinstance(values, dict) or not values:
+        raise ValueError("explicit_hypothesis_barriers_ev_required")
+    steps = [dict(s) for s in network["steps"]]
+    changes = {}
+    for step in steps:
+        ts = step["ts"]
+        if ts not in values:
+            continue
+        if "neb" in step or "forward_barrier_ev" not in step:
+            raise ValueError(f"cannot_override_bound_barrier:{ts}")
+        before, after = step["forward_barrier_ev"], values[ts]
+        if type(after) not in (int, float) or not math.isfinite(after) or after < 0 or after == before:
+            raise ValueError(f"changed_finite_nonnegative_barrier_required:{ts}")
+        changes[ts] = dict(baseline=before, variant=after, delta=after-before)
+        step["forward_barrier_ev"] = after
+    if changes.keys() != values.keys():
+        raise ValueError("unknown_hypothesis_transition_state")
+    # Cursors are grid-specific. Use the actual returned page coordinates,
+    # not an input offset of zero on a cursor-selected continuation page.
+    selection = dict(offset=page["offset"], limit=page["attempted_conditions"],
+                     detail=network.get("page", {}).get("detail", "summary"))
+    return dict(network, steps=steps, page=selection), dict(
+        scope="finite_barrier_hypothesis", hypothesis_ref=link["hypothesis_ref"],
+        baseline_task_id=task_id, baseline_grid_sha256=page["grid_sha256"],
+        baseline_digest=child["_parent_digests"][task_id], barriers_ev=changes,
+    )

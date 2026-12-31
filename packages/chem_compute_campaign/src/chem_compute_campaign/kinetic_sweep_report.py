@@ -143,6 +143,7 @@ def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None)
             )
     return dict(
         scope="recorded_page", status="available" if metrics else "no_recorded_values",
+        **({"barrier_hypothesis": page["barrier_hypothesis"]} if "barrier_hypothesis" in page else {}),
         offset=page["offset"], attempted_conditions=page["attempted_conditions"],
         total_conditions=page["total_conditions"], evaluated_conditions=len(rows),
         axes=axes, potential_scale=context.get("potential_scale"), metrics=metrics,

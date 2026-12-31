@@ -54,6 +54,8 @@ def sweep_artifact(
             "failed_indices", "conflict_indices", "barrier_contrast", "excluded_pages", "omitted_reasons",
         ) if key in report
     }
+    if "barrier_hypothesis" in report["condition_context"]:
+        receipt["barrier_hypothesis"] = report["condition_context"]["barrier_hypothesis"]
     receipt.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"])
     if "kinetic_evidence" in reply:
         receipt["kinetic_evidence"] = reply["kinetic_evidence"]
@@ -94,9 +96,10 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     if "barrier_contrast" in report:
         fields.extend(["baseline", "variant"])
         shared.update({k: report["barrier_contrast"][k] for k in (
+            "hypothesis_ref",
             "scope", "direction", "baseline_task_id", "variant_task_id", "variant_grid_sha256",
             "variant_source_sha256", "barriers_ev",
-        )})
+        ) if k in report["barrier_contrast"]})
     if "transition_state" in report:
         shared.update(definition=report["definition"], target=report["target"])
         fields.extend(["transition_state", "review_status", "step_ev", "net_molar_products"])
@@ -107,7 +110,7 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
         ])
     context = report["condition_context"]
     shared.update({k: context[k] for k in (
-        "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
+        "barrier_hypothesis", "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
     ) if k in context})
     shared.update(
         time_s=context["time_s"], grid_sha256=report["grid_sha256"], snapshot_token=token,

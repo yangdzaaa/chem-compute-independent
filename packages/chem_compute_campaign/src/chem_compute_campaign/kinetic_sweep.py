@@ -396,7 +396,7 @@ def _page_plot(
                 "steady_window": prediction["steady_window"],
             }
         label = ", ".join(group_labels) or plot.species
-        if "barrier_contrast" in context:
+        if "barrier_contrast" in context or "barrier_hypothesis" in context:
             label = f"Barrier hypothesis: {label}"
         datasets.append(PlotDataset(
             dataset_id=f"series-{i}", label=label,
