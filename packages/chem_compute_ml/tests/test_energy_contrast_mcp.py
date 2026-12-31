@@ -1,5 +1,6 @@
 """Paired branch energies are diagnostics, not an electrochemical activity ranking."""
 
+from copy import deepcopy
 from pathlib import Path
 from statistics import fmean
 
@@ -135,3 +136,44 @@ def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
             equation = formulas["partitions"][key]
             value = equation["intercept"] + equation["slopes"][0] * values[sid]
             assert point["ridge_prediction"] == pytest.approx(value)
+
+
+def test_fidelity_comparison_does_not_mix_reaction_sites_or_quantities(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    _, ml, _, _ = workflow
+    panel = _panel()
+    target = panel["layers"][0]
+    fast = deepcopy(target)
+    panel["layers"].append(fast)
+    fast.update(key="fast", fidelity="screen", settings_hash="screen")
+    for row in fast["observations"]:
+        row["label_evidence"].update(artifact_sha256=digest(["fast", row["sample_id"]]), method="screen")
+        row["label"] += .04
+    target["paired_baseline"] = "fast"
+    fast["observations"][8]["reaction_context"]["site"] = "top"
+    fast["observations"][8]["label"] = 42.4
+    fast["observations"][0].pop("reaction_context")
+    fast["observations"][6]["reaction_context"]["conditions"] = "other-condition"
+    for part in (target, fast):
+        part["observations"][7].pop("reaction_context")
+    fast["observations"].reverse()
+    report = ml(panel)["receipt"]
+    assert "s08" in report["energy_contrast"]["rows"]
+    assert report["layers"]["fast"]["count"] == 12
+    layer = report["layers"]["A"]
+    assert layer["excluded_pairs"] == {
+        "s00": ["missing_reaction_context"], "s06": ["conditions_mismatch"],
+        "s07": ["missing_reaction_context"], "s08": ["site_mismatch"],
+    }
+    assert layer["observed_pairs"]["calibration"]["count"] == 0
+    assert layer["oof"]["paired"]["count"] == layer["observed_pairs"]["train"]["count"] == 5
+    assert layer["test"]["count"] == 4 and "incomplete_test_pairs" in layer["reasons"]
+    assert layer["test"]["paired"]["sample_ids"] == ["s09", "s10", "s11"]
+    assert layer["test"]["paired"]["baseline_mae"] == pytest.approx(.04)
+    assert layer["observed_pairs"]["test"]["mae"] == pytest.approx(.04)
+
+    fast["energy_kind"] = "reaction_energy"
+    changed = ml(panel)["receipt"]["layers"]["A"]
+    assert changed["test"]["paired"]["count"] == 0 and changed["test"]["paired"]["baseline_mae"] is None
+    assert changed["excluded_pairs"]["s09"] == ["missing_or_different_energy_kind"]

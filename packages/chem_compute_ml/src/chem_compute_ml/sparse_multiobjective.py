@@ -306,6 +306,13 @@ def _ridge_equation(model: Any, inputs: Any, predicted: Any) -> JsonDict:
     return dict(status="checked", intercept=intercept, slopes=slopes.tolist())
 
 
+def _context_issues(first: SparseObservation, second: SparseObservation) -> list[str]:
+    u, v = first.reaction_context, second.reaction_context
+    if not u or not v:
+        return ["missing_reaction_context"]
+    return [k + "_mismatch" for k in ReactionContext.model_fields if getattr(u, k) != getattr(v, k)]
+
+
 def _evaluate(
     panel: SparseMultiobjective, layer: SparseLayer, subjects: list[SparseSubject],
     features: list[JsonDict], vectors: dict[str, list[float]], spec: JsonDict | None,
@@ -324,8 +331,26 @@ def _evaluate(
         calibration_count=len(calibration),
         training_groups=len(train_groups), status="not_evaluable",
     )
-    low = labels.get(layer.paired_baseline or "", {})
+    low: dict[str, SparseObservation] = {}
     if layer.paired_baseline:
+        # Fidelity and method may differ; the physical quantity and the
+        # declared reaction must still match. Keep both layers intact.
+        baseline = next(item for item in panel.layers if item.key == layer.paired_baseline)
+        excluded = {}
+        for sid, row in sorted(labels[baseline.key].items()):
+            if sid not in obs:
+                continue
+            issues = []
+            if layer.energy_kind != baseline.energy_kind:
+                issues.append("missing_or_different_energy_kind")
+            if layer.energy_kind or baseline.energy_kind or row.reaction_context or obs[sid].reaction_context:
+                issues.extend(_context_issues(row, obs[sid]))
+            if issues:
+                excluded[sid] = issues
+            else:
+                low[sid] = row
+        if excluded:
+            report["excluded_pairs"] = excluded
         report["observed_pairs"] = {}
         for split, part in (("train", train), ("calibration", calibration), ("test", test)):
             ids = [s.sample_id for s in part if s.sample_id in low]
@@ -581,11 +606,7 @@ def _energy_contrast(
             issues.append("method_mismatch")
         if (x.artifact_sha256, x.observation_id) == (y.artifact_sha256, y.observation_id):
             issues.append("same_observation")
-        u, v = first.reaction_context, second.reaction_context
-        if not u or not v:
-            issues.append("missing_reaction_context")
-        else:
-            issues.extend(k + "_mismatch" for k in ReactionContext.model_fields if getattr(u, k) != getattr(v, k))
+        issues.extend(_context_issues(first, second))
         if issues:
             excluded[sid] = issues
             continue
