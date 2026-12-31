@@ -10,12 +10,15 @@ function compile(name, require_) {
   const source = fs.readFileSync(path.join(__dirname, `../src/${name}.ts`), "utf8");
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const exports = {};
-  vm.runInNewContext(js, { exports, require: require_, Intl, Date, TextEncoder, crypto: require("node:crypto").webcrypto, document: { createElement: tag => new Element(tag) }, window: { addEventListener() {}, confirm: text => confirmAction(text) }, setTimeout, clearTimeout });
+  vm.runInNewContext(js, { exports, require: require_, Intl, Date, TextEncoder, crypto: require("node:crypto").webcrypto, document: { createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element("text"),{textContent:text}) }, window: { addEventListener() {}, confirm: text => confirmAction(text) }, setTimeout, clearTimeout });
   return exports;
 }
 
 class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.attributes = {}; this.dataset = {}; this.className = ""; this.value = ""; this.hidden = false; this._text = ""; this.classList = { add: name => { this.className += ` ${name}`; } }; }
+  constructor(tagName) { this.style = {}; this.tagName = tagName; this.children = []; this.attributes = {}; this.dataset = {}; this.className = ""; this.value = ""; this.hidden = false; this._text = ""; this.classList = { add: name => { this.className += ` ${name}`; } }; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.onclose?.(); }
+  remove() { this.parent.children = this.parent.children.filter(child=>child!==this); }
   append(...children) { for (const child of children) { if (child.parent) child.parent.children = child.parent.children.filter(item => item !== child); child.parent = this; this.children.push(child); } }
   replaceChildren(...children) { this.children = []; this._text = ""; this.append(...children); }
   setAttribute(name, value) { this.attributes[name] = value; }
@@ -902,4 +905,49 @@ test("submission preview pins the selected check and cannot spend a real request
   assert.match(pane.operationSummary.textContent,/未提交/);
   assert.match(presentation.operationFeedback("提交",{status:"completed",result:{
     status:"blocked",blockers:["checked_version_changed"]}}).text,/检查版本已变化/);
+});
+
+test("optional file picker cannot expand an empty, stale or cross-task selection", async () => {
+  const names = ["water.log","water.chk","water.fchk"];
+  let row = {task_id:"one",engine:"gaussian",calculation_id:"calc",job_ids:["721"],can_choose_artifacts:true,
+    available_actions:["collect"],scheduler_terminal_confirmed:true,task_card:{next_action:"collect"}};
+  const peer = {...row,task_id:"two",job_ids:["722"]};
+  const requests = [];
+  const api = {project:{id:"p"},url:(base,path)=>base+"/"+path,
+    get:async(base,key)=>key ? {task:{...(key==="one"?row:peer),collection_candidates:names}} : {tasks:[row,peer]},
+    request:async(...args)=>{requests.push(JSON.parse(JSON.stringify(args)));throw new Error("intercepted");}};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  const nodes = el=>[el,...el.children.flatMap(nodes)];
+  async function choose(task) {
+    await pane.chooseArtifacts(task);
+    const dialog = pane.artifactDialog;
+    const boxes = nodes(dialog).filter(el=>el.type==="checkbox");
+    const accept = nodes(dialog).find(el=>el.textContent.startsWith("仅回收勾选项"));
+    assert.equal(boxes.length,3);
+    assert.equal(accept.disabled,true);
+    accept.onclick();
+    assert.ok(dialog.open);
+    boxes[0].checked=true; boxes[0].onchange();
+    assert.equal(accept.disabled,false);
+    return accept;
+  }
+  await pane.selectTask("one");
+  const stale=await choose(row);
+  await pane.selectTask("two");
+  stale.onclick();await settle();
+  assert.equal(requests.length,0);
+  const pending=await choose(peer);
+  pending.onclick();await settle();
+  assert.deepEqual(requests,[["tasks/two/collect","POST",{arguments:{artifact_names:["water.log"]}}]]);
+  await pane.selectTask("one");
+  const old = await choose(row);
+  row={...row,job_ids:["723"]};await pane.refresh();
+  old.onclick();await settle();
+  assert.equal(requests.length,1);
+  row={...row,can_choose_artifacts:false,output_origin:"collected",selected_artifacts:["water.log","water.chk"],
+    output_identity:{"water.log":{bytes:1,sha256:"a".repeat(64)}}};
+  await pane.refresh();
+  assert.match(pane.list.textContent,/回收不完整（按文件）/);
+  assert.match(pane.detail.textContent,/已核验 1 \/ 2.*无回执：water.chk/);
+  assert.equal(presentation.operationFeedback("回收",{status:"completed",result:{...row,status:"collected"}}).severity,"warning");
 });

@@ -252,6 +252,10 @@ class ProjectApplication:
             outcome = self._collect_aimd_outputs(arguments)
         else:
             outcome = self._engine_action(action, arguments)
+        selected = arguments.get("artifact_names")
+        if (action == "collect" and isinstance(selected, list) and selected and outcome.get("output_identity")
+                and outcome.get("output_origin") == "collected"):
+            outcome = {**outcome, "selected_artifacts": selected}
         return {"contract_version": "chem.mcp.project-facade.v1", "action": action,
             "project_root": str(self.project_root), "task_id": arguments.get("task_id"),
             "engine": arguments.get("engine", ""), "backend": arguments.get("backend"),
@@ -844,6 +848,26 @@ class ProjectApplication:
                 "configuration_required" if plan.get("check_id") else "not_checked"))
             base = {key: value for key, value in record.items() if not listing or key not in {
                 "operation_results", "last_observation", "preparation_plan", "input_snapshots"}}
+            collected = operations.get("collect") or {}
+            if collected.get("selected_artifacts") and collected.get("output_identity") == full.get("output_identity"):
+                base["selected_artifacts"] = collected["selected_artifacts"]
+            if ("collect" in actions and not full.get("output_identity") and not incomplete
+                    and full.get("scheduler_terminal_confirmed") and not full.get("submission_uncertain")
+                    and context.get("backend") == "remote" and "collect" not in self.actions):
+                engine = context.get("engine")
+                port = self.engines.get("md" if engine == "gromacs" else str(engine))
+                output_names = getattr(port, "output_names", None)
+                if callable(output_names) and engine in {"gaussian", "orca", "vasp", "md", "gromacs"}:
+                    base["can_choose_artifacts"] = True
+                    if not listing:
+                        # Local adapter allowlist only, not a remote manifest. Keep
+                        # the project index and background monitor free of plans.
+                        try:
+                            names = output_names({**hydrated, "_project_preparation_plan": plan,
+                                                       "job_ids": jobs, "job_id": first_job})
+                            base["collection_candidates"] = list(dict.fromkeys(names))
+                        except (ValueError, TypeError, KeyError, OSError):
+                            base["collection_candidates"] = []
             if listing:
                 from chem_compute_ops.task_record_storage import task_record_ref
 

@@ -745,6 +745,13 @@ class WorkbenchService:
 
     def arguments(self, project: WorkbenchProject, supplied: dict[str, Any], *, action: str = "",
                   parent_calculation_id: str | None = None) -> dict[str, Any]:
+        if action == "collect":
+            for source in (supplied, supplied.get("collect_arguments")):
+                if not isinstance(source, dict) or "artifact_names" not in source:
+                    continue
+                names = source["artifact_names"]
+                if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
+                    raise ValueError("collection_selection_required")
         # Local paths come only from the configured project, never the server filesystem.
         forbidden = {
             "project_root",

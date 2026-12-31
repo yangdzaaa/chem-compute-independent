@@ -9,8 +9,14 @@ function taskStage(task: Task): string {
 }
 // Use the same continuation as the project task card. A scheduler
 // COMPLETED string alone is not authorization to retrieve results.
+function missingSelected(task: Task): string[] {
+  return (task.selected_artifacts || []).filter((name: string) =>
+    !Object.prototype.hasOwnProperty.call(task.output_identity || {}, name));
+}
+
 function collectionLabel(task: Task): string {
   if (task.pending_operations?.collect) return "回收中";
+  if (missingSelected(task).length) return "回收不完整";
   const partial = task.incomplete_collection?.length || task.review?.findings?.includes("partial_collection");
   const outputs = Object.keys(task.output_identity || {}).length;
   if (outputs && !partial && task.output_origin === "collected") return "已回收";
@@ -82,6 +88,7 @@ export class TasksPane {
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
+  private artifactDialog?: HTMLDialogElement;
   private readonly previewScript = document.createElement("pre");
   private readonly operationSummary = document.createElement("p");
   private readonly operationDetails = document.createElement("details");
@@ -179,7 +186,7 @@ export class TasksPane {
     else if (/(?:^|\/)(?:POSCAR|CONTCAR|INCAR|KPOINTS|POTCAR)(?:\..*)?$|\.(?:vasp|incar|poscar)$/i.test(path)) this.engine.value = "vasp";
     this.bindPreparation();
   }
-  leaveView(): void { this.selectionRevision++; }
+  leaveView(): void { this.selectionRevision++; this.artifactDialog?.close(); }
   availabilityChanged(): void {
     this.selectionRevision++;
     this.render();
@@ -269,7 +276,8 @@ export class TasksPane {
 
   private runKey(task: Task): string {
     return JSON.stringify([this.id(task), taskEngine(task), task.calculation_id, task.run_id || task.current_run_id,
-      task.input_revision, task.local_run_id, task.job_ids || task.job_id, task.checked_version]);
+      task.input_revision, task.local_run_id, task.job_ids || task.job_id, task.checked_version,
+      task.scheduler_identity?.requeue_verified && task.scheduler_identity.submit_time]);
   }
 
   private switchDraft(editor: HTMLTextAreaElement, previous: string, scope: string): string {
@@ -543,6 +551,7 @@ export class TasksPane {
       if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
       const collection = collectionLabel(task);
       if (collection) button.textContent += " · " + collection;
+      if (task.selected_artifacts?.length) button.textContent += "（按文件）";
       button.title = jobGroup(task)?.details || rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
       button.onclick = () => this.choose(task);
@@ -585,6 +594,14 @@ export class TasksPane {
         toolbar.append(preview);
       }
       button.onclick = () => void this.act(task, action); toolbar.append(button);
+      if (action === "collect" && task.can_choose_artifacts) {
+        const choose = document.createElement("button");
+        choose.textContent = "按文件回收";
+        choose.disabled = !!reason || !this.listConfirmed || this.api.project?.availability === "unavailable";
+        choose.title = reason || "仅取勾选的输出文件，不改变默认回收范围。";
+        choose.onclick = () => void this.chooseArtifacts(task);
+        toolbar.append(choose);
+      }
     }
     const actionReasons = document.createElement("div"); actionReasons.className = "wb-task-action-reasons";
     for (const [reason, labels] of unavailable) { const note = document.createElement("p"); note.textContent = `${labels.join("、")}：${reason}`; actionReasons.append(note); }
@@ -702,6 +719,13 @@ export class TasksPane {
       note.setAttribute("role", "status"); note.textContent = recovery; this.detail.append(note);
     }
     this.addRelatives(task);
+    if (task.selected_artifacts?.length) {
+      const selected = document.createElement("p"), missing = missingSelected(task);
+      selected.textContent = "按文件回收 · 本次已核验 " + (task.selected_artifacts.length - missing.length) +
+        " / " + task.selected_artifacts.length + " 个所选文件。未选择的文件未核验。" +
+        (missing.length ? "所选文件无回执：" + missing.join("、") : "");
+      this.detail.append(selected);
+    }
     this.addOutputs(task);
     this.detail.append(scheduler, stageDetails, provenance, logs, history);
     this.renderOperation();
@@ -725,6 +749,55 @@ export class TasksPane {
       button.onclick = () => void this.selectTask(id);
       this.detail.append(button);
     }
+  }
+
+  private async chooseArtifacts(task: Task): Promise<void> {
+    if (this.artifactDialog) return;
+    const revision = this.selectionRevision, run = this.runKey(task), key = this.id(task);
+    const draft = this.argumentsEditor.value;
+    const dialog = document.createElement("dialog"), title = document.createElement("h3");
+    title.textContent = "按文件回收 · " + key;
+    dialog.setAttribute("aria-label", title.textContent);
+    const note = document.createElement("p"), choices = document.createElement("div");
+    note.textContent = "正在读取已登记任务的引擎范围…";
+    choices.style.maxHeight = "45vh"; choices.style.overflow = "auto";
+    const cancel = document.createElement("button"), accept = document.createElement("button");
+    cancel.textContent = "取消"; cancel.onclick = () => dialog.close();
+    accept.textContent = "仅回收勾选项"; accept.disabled = true;
+    dialog.onclose = () => { dialog.remove(); if (this.artifactDialog === dialog) this.artifactDialog = undefined; };
+    dialog.append(title, note, choices, cancel, accept);
+    this.artifactDialog = dialog; this.host.append(dialog); dialog.showModal();
+    try {
+      const args = this.arguments();
+      if ("artifact_names" in args || "collect_arguments" in args)
+        throw new Error("已有高级回收范围。请使用原“回收”按钮，或清除该参数后再选择。");
+      const detail = (await this.api.get<{ task: Task }>("tasks", key)).task;
+      if (!dialog.open) return;
+      if (!detail?.can_choose_artifacts || this.runKey(detail) !== run || !detail.collection_candidates?.length)
+        throw new Error("任务状态已变化或没有可选文件。请刷新后核对。");
+      note.textContent = "这是引擎允许的文件名，不代表远端已有文件。只回收勾选项，不包括其他输出。";
+      const selected = new Set<string>();
+      for (const name of detail.collection_candidates) {
+        const label = document.createElement("label"), box = document.createElement("input");
+        label.style.display = "block"; box.type = "checkbox";
+        box.onchange = () => {
+          if (box.checked) selected.add(name); else selected.delete(name);
+          accept.disabled = !selected.size;
+          accept.textContent = "仅回收勾选项 " + selected.size;
+        };
+        label.append(box, document.createTextNode(name)); choices.append(label);
+      }
+      accept.onclick = () => {
+        if (!selected.size || !dialog.open || accept.disabled) return;
+        accept.disabled = true; dialog.close();
+        const current = this.tasks.find(row => this.id(row) === key);
+        if (this.closed || revision !== this.selectionRevision || draft !== this.argumentsEditor.value ||
+            this.selectedId !== key || !current?.can_choose_artifacts || this.runKey(current) !== run) {
+          this.notify("任务或参数已变化，未回收。请重新选择。", true); return;
+        }
+        void this.act(current, "collect", false, [...selected]);
+      };
+    } catch (error) { note.textContent = errorText(error); }
   }
 
   private addOutputs(task: Task): void {
@@ -863,7 +936,7 @@ export class TasksPane {
     } catch (error) { this.failOperation("__create__", operation, "检查并准备任务", error); }
   }
 
-  private async act(task: Task, action: string, preview = false): Promise<void> {
+  private async act(task: Task, action: string, preview = false, artifacts?: string[]): Promise<void> {
     const key = this.id(task), label = preview ? "提交预览" : actions.find(item => item[0] === action)?.[1] || action;
     if (this.operations.get(key)?.pending) return;
     let operation: OperationView | undefined;
@@ -874,6 +947,7 @@ export class TasksPane {
       const priorRecovery = action === "recover" ? this.recoveryWarning(task) : "";
       const argumentsText = this.argumentsEditor.value;
       const actionArguments = this.arguments();
+      if (artifacts) actionArguments.artifact_names = artifacts;
       if (preview) {
         actionArguments.execute = false;
         actionArguments.dry_run = true;
@@ -908,19 +982,19 @@ export class TasksPane {
             this.operations.get(key)?.pending) return;
         actionArguments.recovery_mode = choice.value === sources[1] ? "final_geometry" : "original";
       }
-      if (["recover", "submit", "cancel"].includes(action)) {
+      if (artifacts || ["recover", "submit", "cancel"].includes(action)) {
         if (this.loading) await this.loading;
         if (this.closed || revision !== this.selectionRevision || this.operations.get(key)?.pending) return;
         const current = this.tasks.find(row => this.id(row) === key);
         if (!this.listConfirmed || this.receiptsUnavailable || this.api.project?.availability === "unavailable" || this.selectedId !== key ||
-            !current || this.runKey(current) !== run || current.pending_operations?.[action] ||
+            !current || (artifacts && !current.can_choose_artifacts) || this.runKey(current) !== run || current.pending_operations?.[action] ||
             taskActionReason(current, action) || this.argumentsEditor.value !== argumentsText)
           throw new Error("任务来源、运行或操作条件已变化。未执行，请刷新后核对。");
         if (action === "recover") {
           if (this.recoveryWarning(current) !== priorRecovery) throw new Error("恢复回执已变化，未执行。请先刷新核对。");
           if (priorRecovery && !window.confirm(`${priorRecovery}\n确认从 ${key} 继续创建：${actionArguments.new_task_id || "另一项独立运行"}？`)) return;
         }
-        if (action !== "cancel" && this.dirty()) throw new Error("新增未保存输入草稿，未执行。");
+        if (!artifacts && action !== "cancel" && this.dirty()) throw new Error("新增未保存输入草稿，未执行。");
       }
       operation = this.beginOperation(key, label);
       const project = this.api.project?.id;
