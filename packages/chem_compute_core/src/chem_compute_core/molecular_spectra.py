@@ -634,6 +634,9 @@ def weighted_spectrum(request, rows, read):
                 )
             ):
                 raise ValueError("spectral_case_does_not_match_conformer_output")
+            if any(item["reason"] == "unreported_raman_activity" for item in row.get("omitted", [])):
+                result["incomplete_member"] = {"case": member["case"], "conformer": member["conformer"]}
+                raise ValueError("complete_raman_mode_activities_required_for_weighting")
             if any(row[k] != first[k] for k in ("parameters", "kind", "x_unit", "y_unit")):
                 raise ValueError("common_spectral_grid_units_and_settings_required")
             if row["kind"] in ("epr", "nmr") and any(
@@ -875,6 +878,18 @@ def batch(p, source, readers, *, cached_projection=None):
             if result["status"] != "available":
                 raise ValueError(result["reason"])
             result["sticks"] = [dict(v) for v in result["sticks"]]
+            if kind == "raman" and not gaussian:
+                # A missing printed row is not evidence of zero activity. Keep
+                # partial line lists inspectable without certifying a mixture.
+                reported = set(data["mode_indices"])
+                laser = 1e7 / result["parameters"]["laser_wavelength_nm"]
+                missing = [
+                    dict(mode_index=m["mode_index"], frequency_cm1=m["frequency_cm1"],
+                         reason="unreported_raman_activity")
+                    for m in printed["modes"]
+                    if 0 < m["frequency_cm1"] < laser and m["mode_index"] not in reported
+                ]
+                result["omitted"] = [*result["omitted"], *missing]
             if "expected_stick_count" in s:
                 count = s["expected_stick_count"]
                 if type(count) is not int or count < 1:

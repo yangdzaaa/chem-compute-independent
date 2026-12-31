@@ -1001,7 +1001,11 @@ Mode   freq       eps      Int      T**2         TX        TY        TZ
 ---------------------------------------------------------------------
 """ + "".join(f"{i}: {n}.00 0.0001 {signal if i == 5 else 0}.0 0.1 ( 0.0 0.0 0.0 )\n"
               for i, n in enumerate([100, 200, 300, 400], 5))
-        raw = path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n")
+        raman = "RAMAN SPECTRUM\nMode freq (cm**-1) Activity Depolarization\n"
+        # The thermal modes are complete but one conformer lacks its final Raman activity.
+        raman += "".join(f"{i}: {n}.00 {8 if i == 5 else 0}.0 0.5\n"
+                         for i, n in enumerate([100, 200, 300, 400], 5) if i != 8 or name != "second.out")
+        raw = path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n" + raman + "\n")
         path.write_text(raw.replace("400.00", "410.00") if name == "second.out" else raw)
     request = _example("orca", "thermal_table_ir")
     receipt = call(**args, output_path=request["parameters"]["ensemble"]["reaction_path"])
@@ -1022,6 +1026,27 @@ Mode   freq       eps      Int      T**2         TX        TY        TZ
     explicit = call(**request)
     group, = explicit["weighted"]
     assert (group["points"][0]["x"], group["points"][-1]["x"]) == (70, 150)
+
+    spec = request["parameters"]["ensemble"]
+    spec["kind"] = "raman"
+    spec["options"].update(bounds=[50, 450], laser_wavelength_nm=532, activity_convention="static")
+    partial = call(**request, plot_path="partial-raman.plot.json")
+    assert partial["rows"][1]["omitted"] == [
+        dict(mode_index=8, frequency_cm1=410, reason="unreported_raman_activity"),
+    ]
+    group, = partial["weighted"]
+    assert group["status"] == "blocked" and group["incomplete_member"] == {"case": 1, "conformer": 1}
+    assert partial["plot"]["status"] == "blocked" and not (root / "partial-raman.plot.json").exists()
+
+    # An actual printed zero restores coverage; pin the newly reviewed thermal output.
+    path = folder / "second.out"
+    path.write_text(path.read_text().replace("7: 300.00 0.0 0.5", "7: 300.00 0.0 0.5\n8: 410.00 0.0 0.5"))
+    spec["reaction_path"] = "orca-revised.json"
+    spec["reaction_sha256"] = call(**args, output_path=spec["reaction_path"])["sha256"]
+    complete = call(**request, plot_path="full-raman.plot.json")
+    assert complete["plot"]["status"] == "saved"
+    assert complete["rows"][1]["sticks"][-1]["activity_angstrom4_dalton"] == 0
+    assert complete["weighted"][0]["status"] == "available"
 
 
 def test_large_population_xlsx_preserves_all_binding_rows(analysis):
