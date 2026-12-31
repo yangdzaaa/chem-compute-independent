@@ -132,6 +132,32 @@ def molecular_sheets(book, document):
                     sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    def native_components(states: list[dict[str, Any]]) -> None:
+        # cclib may rescale restricted coefficients. Keep its native channel
+        # indices (0 can also mean restricted), never assign printed MO IDs.
+        def entries() -> Iterable[dict[str, Any]]:
+            for state in states:
+                parts = state.get("etsecs")
+                if not isinstance(parts, list):
+                    continue
+                for i, part in enumerate(parts):
+                    row = {"analysis_id": document.get("analysis_id"), "state_index": state.get("index"),
+                           "component_index": i, "energy_cm1": state.get("energy_cm1"),
+                           "f": state.get("weight", state.get("etoscs")), "etsyms": state.get("etsyms")}
+                    if (isinstance(part, list) and len(part) == 3
+                            and all(isinstance(mo, list) and len(mo) == 2 for mo in part[:2])):
+                        row.update(from_mo_index=part[0][0], from_spin_index=part[0][1],
+                                   to_mo_index=part[1][0], to_spin_index=part[1][1],
+                                   cclib_coefficient=part[2])
+                    else:
+                        row["unparsed_etsecs"] = part
+                    yield row
+
+        if any(state.get("etsecs") for state in states):
+            table("cclib components", ["state_index", "component_index", "energy_cm1", "f", "etsyms",
+                  "from_mo_index", "from_spin_index", "to_mo_index", "to_spin_index",
+                  "cclib_coefficient", "unparsed_etsecs", "analysis_id"], entries())
+
     def path_table(runs: Iterable[dict[str, Any]]) -> None:
         from chem_compute_core.molecular_irc import irc_witnesses
 
@@ -626,9 +652,12 @@ def molecular_sheets(book, document):
         return
     if "points" in document and "processing_id" in document:
         table("Spectrum", ["x", "y"], document["points"])
+        extras = [key for key in ("etsyms", "etsecs_status", "etsyms_status")
+                  if any(key in line for line in document["sticks"])]
         table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev", "mode_index",
                          "activity_angstrom4_dalton", "depolarization_ratio", "root", "energy_cm1",
-                         "printed_wavenumber_cm1", "wavelength_nm", "symmetry", "configuration"], document["sticks"])
+                         "printed_wavenumber_cm1", "wavelength_nm", "symmetry", "configuration", *extras], document["sticks"])
+        native_components(document["sticks"])
         table("Omitted", ["index", "mode_index", "frequency_cm1", "reason"], document.get("omitted", []))
         table(
             "Processing",
@@ -875,9 +904,11 @@ def molecular_sheets(book, document):
         if document["excited_states"]:
             table(
                 "Excitations",
-                ["root", "energy_cm1", "energy_ev", "wavelength_nm", "etoscs", "etsyms"],
+                ["root", "energy_cm1", "energy_ev", "wavelength_nm", "etoscs", "etsyms",
+                 "index", "etsecs_status", "etsyms_status"],
                 document["excited_states"],
             )
+            native_components(document["excited_states"])
         if document.get("chemical_shifts"):
             table(
                 "NMR",

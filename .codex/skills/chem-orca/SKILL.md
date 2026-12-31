@@ -530,3 +530,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256":"<SHA-256>","max_rmsd_angstrom":0.001}`，明确指定一帧依赖几何。`atom_map` 按波函数原子顺序给出几何中的零基索引。摘要、元素或几何不符时先核对来源。`reused_checks` 统计跨进程命中的原生分析，几何仍按本次文件核验。
 
 分片末尾截断后，先恢复原字节或给出新分片的正确摘要。重新轮询时，前缀分片的路径、文件身份与摘要均一致才会复用检查点。用 `io.verified_prefix_bytes` 和 `io.read_bytes` 核对，也可用 `refresh=true` 冷读。
+
+单文件 cclib 归档用 `tables` 查看全部激发能，用 `uv_vis` 只展宽已有 f 的跃迁；两者的 XLSX 在有对应 `etsecs` 时均含 `cclib components`。按零基状态、轨道和自旋通道索引回查，通道 0 也可能是限制性轨道；系数采用读取器口径，不等同于日志打印值或百分比。状态数不一致时不自动配对。

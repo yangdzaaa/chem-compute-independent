@@ -129,6 +129,20 @@ def check_uv_scale(scale_factor: Any) -> None:
         raise ValueError("uv_vis_vibrational_scale_unsupported")
 
 
+def _state_annotations(data: dict[str, Any], index: int) -> dict[str, Any]:
+    """Index native cclib arrays before filtering dark/invalid transitions."""
+    result: dict[str, Any] = {}
+    for key in ("etsyms", "etsecs"):
+        if key not in data:
+            continue
+        values = data[key]
+        if not isinstance(values, list) or len(values) != len(data["etenergies"]):
+            result[key + "_status"] = "unmatched_state_count"
+            continue
+        result[key] = values[index]
+    return result
+
+
 def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     axis: str = "eV", peak_shape: str = "gaussian", samples: int = 1001,
     bounds: list[float] | None = None, normalize: bool = False, scale_factor: float = 1,
@@ -172,7 +186,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
                 omitted.append({"index": index, "reason": "missing_or_invalid_energy_or_oscillator_strength"})
                 continue
             sticks.append({"index": index, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
-                           "weight": strength})
+                           "weight": strength, **_state_annotations(data, index)})
         unit, x_unit = "f/eV", axis
     else:
         if not all(finite(v) and v > 0 for v in (laser_wavelength_nm, temperature_k)):
@@ -442,7 +456,8 @@ def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
         "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},
         "excited_states": [{"index": i, "root":i+1, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
             "wavelength_nm": EV_NM / (energy * WAVENUMBER_EV) if energy > 0 else None,
-            **{key: data[key][i] for key in ("etoscs", "etsecs", "etsyms", "etdips", "etmagdips", "etrotats") if i < len(data.get(key, []))}}
+            **_state_annotations(data, i),
+            **{key: data[key][i] for key in ("etoscs", "etdips", "etmagdips", "etrotats") if i < len(data.get(key, []))}}
             for i, energy in enumerate(data.get("etenergies", [])) if finite(energy) and energy>0],
         "thermochemistry": thermal,
         "convergence": {key: data[key] for key in ("scfvalues", "scftargets", "geovalues", "geotargets", "optstatus", "optdone") if key in data},

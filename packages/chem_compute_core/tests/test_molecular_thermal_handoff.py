@@ -5329,3 +5329,43 @@ def test_uv_archived_orca_ambiguous_configuration_does_not_hide_absorption():
         root = transitions(ORCA_UV.replace("TDDFT\n", "TDDFT\n" + text), False)[0]
         assert root["f"] == 0.1234 and "orbital_components" not in root
         assert root["component_status"] in {"state_energy_mismatch", "state_not_uniquely_assigned"}
+
+
+def test_uv_cclib_archive_components_keep_native_indices(analysis):
+    from chem_compute_core.molecular_analysis import result_document
+
+    root, call = analysis
+    data = {
+        "etenergies": [25000, 30000],
+        "etoscs": [None, 0.7],
+        "etsyms": ["A", "B"],
+        "etsecs": [[[[2, 0], [4, 0], 0.38]], [[[1, 1], [5, 1], -0.94]]],
+    }
+    doc = result_document(data, engine="gaussian", source={"path": "td.out"})
+    assert call(operation="save", path="td.json", document=doc)["status"] == "saved"
+    table = call(operation="tables", path="td.json")
+    assert table["excited_states"][1]["etsecs"] == data["etsecs"][1]
+    options = dict(operation="uv_vis", parameters={"fwhm": 0.14, "axis": "nm", "samples": 51})
+    curve = call(**options, path="td.json", plot_path="td.plot.json")
+    (stick,) = curve["sticks"]
+    assert stick["index"] == 1 and stick["etsecs"] == data["etsecs"][1] and "root" not in stick
+    (ds,) = call(tool="visualization_scientific_plot", operation="load", path="td.plot.json")[
+        "document"
+    ]["datasets"]
+    assert ds["source"]["spectrum_parameters"]["raw_sticks"] == [stick]
+    for label, view in (("states", table), ("spectrum", curve)):
+        name = "td-" + label + ".xlsx"
+        call(operation="export_data", format="xlsx", document=view, output_path=name)
+        book = load_workbook(root / name, read_only=True)
+        headers, *rows = book["cclib components"].values
+        assert len(rows) == (2 if label == "states" else 1)
+        row = dict(zip(headers, rows[-1], strict=True))
+        assert row["state_index"] == 1 and row["cclib_coefficient"] == -0.94 and row["f"] == 0.7
+        assert row["from_mo_index"] == 1 and row["from_spin_index"] == 1 and row["to_mo_index"] == 5
+        assert row["analysis_id"] == doc["analysis_id"]
+        book.close()
+    data["etsecs"].pop(0)
+    data["etoscs"][0] = 0.6
+    partial = result_document(data, engine="orca", source={"path": "td2.out"})
+    for line in call(**options, document=partial)["sticks"]:
+        assert line["etsecs_status"] == "unmatched_state_count" and "etsecs" not in line
