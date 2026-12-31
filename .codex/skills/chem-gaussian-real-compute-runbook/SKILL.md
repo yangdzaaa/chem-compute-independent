@@ -54,6 +54,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 ## 同几何双态与检查点续算
 
+构象身份存疑时，先按[逐帧筛查示例](references/workflows.md)核实独立参照。参照带有 `atom_id` 时，另给的候选几何必须保留相同顺序的 ID。已读出的 Mulliken 电荷、自旋数值或合计与电子态矛盾时，即使没有指定局域态也先保留能量、暂停比较，恢复完整输出再比对。未提供布居表时无法据此判断局域态。未做波函数稳定性检验时该项仍为未知。
+
 若只有部分或没有可比对的电子态组合，统一入口返回 `result_status="partial"`，即使只选了 `comparable_pairs` 也会保留逐态原因。检查 `candidates[].blockers` 和 `pairs[].reason`。仅对有 `delta_e_hartree` 的同几何配对报告右态减左态的差值。未通过的配对不填零。
 
 以同一有序 OH 几何、两个独立的 UHF/STO-3G 单点为例。两个 Link1 段各写一个 CHK，分别运行 `gaussian_formchk` 并核实退出码。下文哈希均为占位符，请替换为原任务归档和转换回执中的独立 SHA-256。不要用待查文件自身的新摘要消除冲突。容差按本例打印精度设置，须结合实际输出核实。

@@ -25,22 +25,29 @@ _observe: Callable[[str, str], dict[str, Any]] = endpoint_record
 _parent_route: Callable[[str | None, str, dict[str, Any]], str] = _internal_optimization
 
 
-def _spin_table(tail: str) -> list[tuple[int, str, str]]:
+def _spin_table(tail: str) -> dict[str, Any]:
+    """An absent table is optional. An identified but unreadable table is not evidence."""
     tables = list(re.finditer(r"(?im)^[ \t]*Mulliken charges and spin densities:[ \t\r]*$", tail))
     if not tables:
-        return []
-    body, end, _ = tail[tables[-1].end():].partition("Sum of Mulliken charges")
-    if not end:
-        return []
-    rows = []
-    for line in body.splitlines():
+        return {}
+    rows: list[tuple[str, str, str]] = []
+    lines = iter(tail[tables[-1].end():].splitlines())
+    for line in lines:
         fields = line.split()
         if not fields or fields == ["1", "2"]:
             continue
-        if len(fields) != 4 or not fields[0].isdigit():
-            return []
-        rows.append((int(fields[0]) - 1, fields[1], fields[-1]))
-    return rows
+        if fields[:4] == ["Sum", "of", "Mulliken", "charges"]:
+            if len(fields) != 7 or fields[4] != "=":
+                return {"rows": []}
+            # The separate hydrogen-summed table has its own totals.
+            following = next((s.strip() for s in lines if s.strip()), "")
+            if following.startswith("Sum of Mulliken charges"):
+                return {"rows": []}
+            return {"rows": rows, "charge": fields[5], "spin": fields[6]}
+        if len(fields) != 4 or fields[0] != str(len(rows) + 1):
+            return {"rows": []}
+        rows.append((fields[1], fields[2], fields[3]))
+    return {"rows": []}
 
 
 def _stopped_optimization(segment: str, parsed: dict[str, Any], last_scf: int) -> bool:

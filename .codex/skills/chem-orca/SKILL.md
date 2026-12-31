@@ -11,7 +11,9 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 恢复末帧时核对原始输出中的 `Total Charge` 与 `Multiplicity`。若同一作业的重复记录损坏或冲突，`printed_state` 对应字段为空，停止同态续算。复用已解析记录时也须核对整数标签，别名 `spin_multiplicity` 必须与 `multiplicity` 一致。核对原文件及作业分段，再重读。可用的单点能单独保留，不能据此确认电子态。
 
-分别准备过候选坐标时，在候选内另给 `geometry_path`，与外层参照对齐后再读结果。需要指定参考时用 `model.reference` 核对打印的 `HFTyp`。例如，用 UKS 进行 DFT 时，`method` 填泛函名称，保留原输出中的参考标签。
+分别准备过候选坐标时，在候选内另给 `geometry_path`，与外层参照对齐后再读结果。参照带 `atom_id` 时独立候选几何必须保留同序 ID。已读出的 Mulliken 电荷、自旋数值或合计与电子态矛盾时，即使没有指定局域态也先保留能量、暂停比较。缺损表不能证明态重排。需要指定参考时用 `model.reference` 核对打印的 `HFTyp`。例如，用 UKS 进行 DFT 时，`method` 填泛函名称，保留原输出中的参考标签。
+
+从 xTB 或已有构象转入 ORCA 前，可以先按[分子物种逐帧检查](../chem-gaussian-real-compute-runbook/references/workflows.md)中的 `species_frames` 核实参照、氢归属和映射。对筛出的同一物种再核对任务输入与结果电荷、多重度。局域自旋符号可与周期模型逐位核查，但投影和布居方法有别，不跨方法汇总能差。
 
 H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩展文件，第二行可写 `Properties="species:S:1:pos:R:3" pbc="F F F" charge=0 multiplicity=1`。三列坐标用 Å。扩展列、原子 ID、单位和候选声明的检查规则见[固定几何的候选电子态](../chem-gaussian-real-compute-runbook/SKILL.md#固定几何的候选电子态)。重复 `pbc` 或 `Properties` 时先核实原件。公共几何冲突阻止比较，单个候选冲突仍可查看其他候选。核对求能时与末帧几何、`pairs[].reason` 和 `comparable_pairs`，同一日志多个段按索引分别取证。
 

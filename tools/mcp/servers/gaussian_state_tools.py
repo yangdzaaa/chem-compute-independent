@@ -276,7 +276,7 @@ def _xyz_evidence(comment: str) -> JsonDict:
         "unit": "angstrom", "unit_declared": "unit" in fields, "nonperiodic_declared": "pbc" in fields,
         "properties": fields.get("properties"),
     }
-    declared = {}
+    declared: dict[str, int] = {}
     for key in ("charge", "total_charge", "net_charge", "multiplicity"):
         if key in fields:
             integral = re.fullmatch(r"([+-]?[0-9]+)(?:\.0+)?", fields[key])
@@ -414,26 +414,45 @@ def _model(record: JsonDict, model: JsonDict) -> tuple[str, ...]:
     return tuple(sorted(token.casefold() for token in route.split() if not skip.fullmatch(token)))
 
 
-def _populations(table: list[tuple[int, str, str]], numbers: list[int]) -> tuple[list[float], float]:
-    """Bound cumulative rounding by half of each printed last decimal place."""
+def _population_field(raw: str) -> tuple[float, float]:
+    """A printed real and half its least significant decimal unit."""
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[DEde][+-]?[0-9]+)?", raw):
+        raise ValueError("invalid_population_field")
+    value = Decimal(raw.upper().replace("D", "E"))
+    number = float(value)
+    if not math.isfinite(number) or (number == 0 and value):
+        raise ValueError("invalid_population_field")
+    places = value.as_tuple().exponent
+    return number, 0.5 * 10.0 ** places if isinstance(places, int) and places < 0 else 0.0
+
+
+def _populations(table: JsonDict, numbers: list[int], state: list[int]) -> tuple[list[float], float]:
     from ase.data import chemical_symbols
 
-    if len(table) != len(numbers):
+    rows = table.get("rows", [])
+    if len(rows) != len(numbers):
         return [], 0
-    values, rounding = [], 0.0
-    for j, (i, symbol, raw) in enumerate(table):
-        if i != j or symbol != chemical_symbols[numbers[j]]:
+    try:
+        for field, expected in (("charge", state[0]), ("spin", state[1] - 1)):
+            if field in table:
+                printed, precision = _population_field(table[field])
+                if abs(printed - expected) > precision:
+                    return [], 0
+        charges, values = [], []
+        charge_rounding = rounding = 0.0
+        for j, (symbol, charge, spin) in enumerate(rows):
+            if symbol != chemical_symbols[numbers[j]]:
+                return [], 0
+            q, dq = _population_field(charge)
+            s, ds = _population_field(spin)
+            charges.append(q)
+            values.append(s)
+            charge_rounding += dq
+            rounding += ds
+        if abs(math.fsum(charges) - state[0]) > charge_rounding:
             return [], 0
-        try:
-            value = Decimal(raw.upper().replace("D", "E"))
-        except InvalidOperation:
-            return [], 0
-        if not math.isfinite(float(value)):
-            return [], 0
-        places = value.as_tuple().exponent
-        if isinstance(places, int) and places < 0:
-            rounding += 0.5 * 10.0 ** places
-        values.append(float(value))
+    except (InvalidOperation, ValueError, OverflowError):
+        return [], 0
     return values, rounding
 
 
@@ -461,14 +480,23 @@ def _spin_review(
             except ValueError:
                 issues.append("spin_contamination_outside_tolerance")
     review: JsonDict = {"spin_check": spin, "local_state": "unknown"}
-    values, rounding = _populations(record["local"], numbers)
+    values, rounding = _populations(record["local"], numbers, record["state"])
     if values:
         review["mulliken_spin"] = values
-        residual = abs(math.fsum(values) - (record["state"][1] - 1))
+        try:
+            residual = abs(math.fsum(values) - (record["state"][1] - 1))
+        except OverflowError:
+            issues.append("local_population_inconsistent")
+            return review
         review["mulliken_spin_residual"] = residual
         if residual > rounding:
             issues.append("local_spin_total_mismatch")
             return review
+    elif record["local"]:
+        # A printed table contradicting the claimed state differs from an
+        # optional absent population analysis, even without a site request.
+        issues.append("local_population_inconsistent")
+        return review
     if not targets:
         return review
     threshold = options.get("local_spin_threshold")
@@ -681,7 +709,9 @@ def _candidate(
             atoms, candidate_positions, evidence = sources.geometry(raw, digest)
             row["geometry_sha256"] = digest
             row["geometry_evidence"] = evidence
-            if sources.reference_ids and evidence.get("atom_ids_sha256", sources.reference_ids) != sources.reference_ids:
+            if sources.reference_ids and "atom_ids_sha256" not in evidence:
+                issues.append("ordered_atom_id_missing")
+            elif sources.reference_ids and evidence["atom_ids_sha256"] != sources.reference_ids:
                 issues.append("ordered_atom_id_mismatch")
             for key in ("charge", "multiplicity"):
                 if key in evidence and evidence[key] != item[key]:

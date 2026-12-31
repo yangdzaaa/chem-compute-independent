@@ -56,21 +56,32 @@ def _scan_point_atoms(point: str) -> list[int] | None:
     return atoms
 
 
-def _spin_table(tail: str) -> list[tuple[int, str, str]]:
+def _spin_table(tail: str) -> dict[str, Any]:
+    """Keep damaged tables distinct from an absent optional analysis."""
     tables = list(re.finditer(r"(?im)^[ \t]*MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS[ \t\r]*$", tail))
     if not tables:
-        return []
-    rows: list[tuple[int, str, str]] = []
+        return {}
+    rows: list[tuple[str, str, str]] = []
+    table: dict[str, Any] = {}
     for line in tail[tables[-1].end():].splitlines():
-        if line.strip().startswith("Sum of atomic charges"):
-            return rows
         if not line.strip("- \t"):
             continue
-        match = re.fullmatch(r"\s*(\d+)\s+([A-Za-z]+)\s*:\s+\S+\s+(\S+)\s*", line)
-        if not match:
-            return []
-        rows.append((int(match[1]), match[2], match[3]))
-    return []
+        if re.match(r"\s*Sum of (atomic charges|spin populations)", line, re.I):
+            total = re.fullmatch(r"\s*Sum of (atomic charges|spin populations)\s*[:=]\s*(\S+)\s*", line, re.I)
+            if not total:
+                return {"rows": []}
+            key = "charge" if total[1].lower() == "atomic charges" else "spin"
+            if key in table:
+                return {"rows": []}
+            table[key] = total[2]
+            continue
+        if table:
+            break
+        match = re.fullmatch(r"\s*(\d+)\s+([A-Za-z]+)\s*:\s+(\S+)\s+(\S+)\s*", line)
+        if not match or match[1] != str(len(rows)):
+            return {"rows": []}
+        rows.append((match[2], match[3], match[4]))
+    return {**table, "rows": rows} if "charge" in table else {"rows": []}
 
 
 def orbital_links(segment: str, issues: list[str]) -> dict[str, str]:

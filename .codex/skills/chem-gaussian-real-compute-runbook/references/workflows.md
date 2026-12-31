@@ -312,6 +312,18 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 先核实 `excluded_species_count` 与 `excluded_species`（最多显示前 32 帧），再用 `candidates.extxyz`。初次优化连通性改变会停止，CREST 搜索中的连接变化帧单独排除，元素顺序或组成改变时停止。解离、成水、漏氢或接触端改变可按原生文件摘要和帧号回查。保留原始输入和分离后的候选，另核物种、配平与电荷，勿作为完整 NH₂OH 继续提交或统计。
 
+导入已有构象时，单独给出已确认的完整物种 `identity_reference`。省略时只对比起始输入，解离帧自身不能证明原物种身份。下例以 N、O、H、H、H 的顺序逐帧复查。用原始完整 XYZ 的独立 SHA-256 替换占位符。`atom_map[i]` 是参照原子 i 在待查帧中的零基行号。映射须逐帧适用，参照带有原子 ID 时待查文件须保留相应列；同元素的等价原子在无 ID 时只能按所给映射判断。
+
+```json mcp=gaussian_prepare_conformers case=species_frames
+{"structure":"/path/to/project/frames.xyz","project_root":"/path/to/project","workdir":"/path/to/project/review","charge":0,"multiplicity":1,"review_only":true,"dry_run":true,"identity_reference":{"path":"nh2oh.xyz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","atom_map":[0,1,2,3,4],"charge":0,"multiplicity":1,"measures":[{"atoms":[0,1]},{"atoms":[2,0,1]},{"atoms":[2,0,1,4]}]}}
+```
+
+`review_only=true` 只读，支持不超过 16 MiB、128 帧的非周期 XYZ。查 `identity_review.frames` 的帧号、摘要、`excluded_from_target` 和 `blockers`。每帧的 `status` 对照独立参照。相邻两帧映射可核且连接不同，才另列 `change_from_previous`。对于按能量排序的构象列表，相邻差异不能解释为反应过程。`hydrogen_transfers` 只表示氢的单一连接对象发生变化，不能据此推断电荷转移。参考键图含多个片段时按同一复合物核对。
+
+键长用 Å，角度和最短有向二面角差用度。只有显式设置每项 `max_abs_delta` 才按偏差大小筛选。无法定义的二面角需重选原子。对同一份单帧几何做电子态比较时，令 `gaussian_compare_electronic_states.geometry_sha256` 等于所选 `frame_sha256`。优化后几何变化需重新核对末帧。
+
+保留原集合和改变的帧。取符合目标的一帧原始字节写作单帧输入，将 `frame_sha256` 传给 `input_sha256`，沿用 `identity_reference`、移除 `review_only` 后再预览和计算。程序在 xTB 与 CREST 后重新检查，`identity_review.native_frames` 预览前 32 个原生帧。原生 XYZ 不带 ID 时沿用计算输入顺序。物种筛查中的 `balanced` 只对照元素计数。反应图仍须另核实际末态、反应两侧的元素、电荷、电子与参考态，不能凭筛查放行。
+
 核对 `commands` 和 `resource_limits`，准备执行时在原预览参数中设置 `dry_run=false`，工作目录须尚不存在。核对退出码、优化收敛、`integrity_passed` 和 `wavefunction` 中的几何及文件摘要。若读回期间文件被替换，保留失败现场，核查写入进程，在新目录重新生成。生成的 Gaussian 输入尚未执行。
 
 实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。将返回的 `output` 作为项目相对 `source_path` 交给 `conformer_inputs`，指定 `output_stem`。Gaussian 的 `parameters` 给出 `route`、`nprocshared` 和 `memory`，ORCA 给出 `keywords`、`nprocs` 和每核 `maxcore_mb`。返回的 `declared_native_frame` 随候选保留。帧数反映搜索采样。集合热化学的 `degeneracy` 用独立确认的等价势阱数，分子转动对称数核对频率输出中纳入的 RRHO 约定，避免重复计入。Boltzmann 权重使用精修自由能。 [CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
