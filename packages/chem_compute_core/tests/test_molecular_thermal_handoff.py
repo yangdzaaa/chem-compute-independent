@@ -6164,3 +6164,60 @@ def test_stick_motion_missing_displacement_is_not_the_next_column(analysis):
     data["atommasses"].reverse()
     save()
     assert call(**req)["blockers"] == ["spectrum_source_or_mode_mismatch"]
+
+
+def test_gaussian_motion_does_not_cross_printed_centers_or_geometry(analysis):
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        frame,
+    )
+
+    root, call = analysis
+    modes = MODES.replace("  Atom  AN", " IR Inten    -- 10.0 20.0 30.0\n  Atom  AN")
+    lines = modes.splitlines(True)
+    first = next(i for i, line in enumerate(lines) if "Atom  AN" in line) + 1
+    lines[first], lines[first + 2] = lines[first + 2], lines[first]
+    for key, body, reason in (
+        ("normal", modes, None),
+        ("same", modes + frame(1.4), None),
+        ("reversed", "".join(lines), "gaussian_displacement_atom_order_mismatch"),
+        (
+            "wrong-element",
+            modes.replace("     1   6 ", "     1   1 "),
+            "gaussian_displacement_atom_order_mismatch",
+        ),
+        ("later", modes + frame(1.8), "gaussian_displacement_geometry_mismatch"),
+    ):
+        log = root / ("motion-" + key + ".log")
+        log.write_text(" #p HF/STO-3G Freq\n -----\n" + STATE + frame(1.4) + ENERGY + body + END)
+        path = log.with_suffix(".json").name
+        call(operation="import", engine="gaussian", source_path=log.name, output_path=path)
+        ir = call(operation="ir", path=path, parameters=dict(fwhm=10, samples=101))
+        assert [s["frequency_cm1"] for s in ir["sticks"]] == [200, 300]
+        if not reason:
+            scene = call(**ir["sticks"][0]["vibration_request"])
+            motion = scene["source"]["mode_motion"]["atoms"]
+            assert [m["atomic_number"] for m in motion] == [6, 7, 1]
+            assert [m["relative_motion"] for m in motion] == pytest.approx([1, 6 / 7, 3 / 7])
+        else:
+            assert ir["vibration_unavailable"] == reason
+            assert all("vibration_request" not in row for row in ir["sticks"])
+            blocked = call(
+                operation="vibration",
+                path=path,
+                parameters=dict(mode_index=0, amplitude_angstrom=0.1),
+            )
+            assert blocked["blockers"] == [reason]
+            if key == "reversed":
+                output = call(
+                    operation="output_summaries",
+                    parameters=dict(
+                        imaginary_review=True,
+                        sources=[dict(path=log.name, engine="gaussian", level="SCF")],
+                    ),
+                )
+                review = output["rows"][0]["imaginary_review"]
+                assert review["negative_count"] == 1 and review["reason"] == reason

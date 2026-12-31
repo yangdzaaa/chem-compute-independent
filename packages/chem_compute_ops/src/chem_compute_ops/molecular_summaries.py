@@ -1029,7 +1029,7 @@ def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -
         document = _mode_document(service, spec, row)
         data, source = document["data"], document["source"]
         if not data.get("vibdisps"):
-            raise ValueError("printed_imaginary_displacement_unavailable")
+            raise ValueError(data.get("mode_displacement_issue", "printed_imaginary_displacement_unavailable"))
         observed = [f for f in data["vibfreqs"] if f != 0]
         expected = [f for f in printed if f != 0]
         if len(observed) != len(expected) or not np.allclose(observed, expected, atol=0.1, rtol=0):

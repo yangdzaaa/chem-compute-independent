@@ -339,6 +339,8 @@ def link_spectrum_modes(document: dict[str, Any], path: str, spectrum: dict[str,
     """Reference saved displacement columns directly, never match by nearest peak."""
     data = document["data"]
     if not data.get("vibdisps"):
+        if data.get("mode_displacement_issue"):
+            spectrum["vibration_unavailable"] = data["mode_displacement_issue"]
         return
     if len(data["vibdisps"]) != len(data["vibfreqs"]):
         spectrum["vibration_unavailable"] = "mode_displacement_inventory_mismatch"
@@ -368,7 +370,7 @@ def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_ang
     if mode_index >= len(freqs) or not finite(freqs[mode_index]):
         raise ValueError("printed_frequency_for_mode_required")
     if len(data.get("vibdisps") or []) != len(freqs):
-        raise ValueError("mode_displacement_inventory_mismatch")
+        raise ValueError(data.get("mode_displacement_issue", "mode_displacement_inventory_mismatch"))
     if spectrum_selection is not None and (
         spectrum_selection != _spectrum_mode(document, mode_index) or frame_index != -1
     ):

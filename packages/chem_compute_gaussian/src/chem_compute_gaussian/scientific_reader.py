@@ -28,11 +28,45 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v46"
+VERSION = "gaussian.scientific-reader.v47"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
 _POST_END_RESULT = re.compile(RESULT_LINE.pattern, re.M)
+
+
+def _mode_displacement_issue(segment: str, data: dict[str, Any]) -> str | None:
+    """Do not let a positional parser assign a printed displacement to another center."""
+    from .irc import printed_orientations
+
+    if not data.get("vibdisps") or not data.get("atomnos"):
+        return None
+    # Earlier optimizations may have their own independent frequency tables.
+    starts = list(re.finditer(r"(?im)^[ \t]*Harmonic frequencies\b", segment))
+    start = starts[-1].start() if starts else 0
+    header = re.compile(r"(?im)^[ \t]*Atom[ \t]+AN[ \t]+X[ \t]+Y[ \t]+Z\b[^\n]*\n")
+    blocks = list(header.finditer(segment, start))
+    if not blocks:
+        return None
+    for block in blocks:
+        lines = _LOG_LINE.finditer(segment, block.end())
+        for index, number in enumerate(data["atomnos"], 1):
+            row = next(lines, None)
+            fields = row[0].split() if row else []
+            if (len(fields) < 5 or not fields[0].isdigit() or int(fields[0]) != index
+                    or not fields[1].lstrip("-").isdigit() or int(fields[1]) != number):
+                return "gaussian_displacement_atom_order_mismatch"
+    # A frequency calculation followed by another orientation is not
+    # necessarily a mode of the final geometry used by the viewer.
+    if re.search(r"(?im)^[ \t]*(?:Standard|Input) orientation:", segment[blocks[-1].end():]):
+        try:
+            earlier, before = printed_orientations(segment[:blocks[-1].start()], "observation")
+            latest, after = printed_orientations(segment, "observation")
+        except ValueError:
+            return "gaussian_displacement_geometry_unconfirmed"
+        if (not before or not after or earlier["frames"] != latest["frames"]):
+            return "gaussian_displacement_geometry_mismatch"
+    return None
 
 
 def _spin_values(diagnostics: dict[str, Any]) -> dict[str, float | None]:
@@ -429,6 +463,9 @@ def read_scientific(
             raise ValueError("fchk_atom_geometry_mismatch")
         checkpoint_occupations(values, geometry)
     if parser is Gaussian:
+        if issue := _mode_displacement_issue(segment, values):
+            values["mode_displacement_issue"] = issue
+            values.pop("vibdisps", None)
         values["printed_electronic"] = parsed["printed_electronic"]
         thermal = _summary_thermochemistry(parsed)
         if thermal["status"] != "unavailable":
