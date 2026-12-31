@@ -524,6 +524,33 @@ def _gromacs_bar(windows, groups, temperature, blocks):
     )
 
 
+def _native_overlap(diagnostic: JsonDict, sampled: list[int]) -> None:
+    """Identify actual windows to resample even if a target splits their state indices."""
+    diagnostic["sampled_state_indices"] = sampled
+    if link := diagnostic.get("weakest_adjacent_link_state_indices"):
+        diagnostic["weakest_adjacent_link_row_indices"] = link
+        diagnostic["weakest_adjacent_link_state_indices"] = [sampled[i] for i in link]
+    if "sampled_components" in diagnostic:
+        diagnostic["sampled_components"] = [
+            [sampled[i] for i in group] for group in diagnostic["sampled_components"]
+        ]
+
+
+def _native_endpoints(result: JsonDict, order: list[int]) -> JsonDict:
+    # Matrix rows put every unsampled state last. Use PyMBAR's actual pair
+    # uncertainty; differences of estimates relative to row zero are correlated.
+    states = [0, len(order) - 1]
+    i, j = (order.index(state) for state in states)
+    return dict(
+        state_indices=states,
+        matrix_rows=[i, j],
+        sampled=[row not in result["target_state_indices"] for row in (i, j)],
+        delta_kj_mol=result["free_energy_differences_kj_mol"][i][j],
+        standard_uncertainty_kj_mol=result["uncertainty_kj_mol"][i][j],
+        weight_effective_sample_count=[result["weight_effective_sample_count"][row] for row in (i, j)],
+    )
+
+
 def estimate_gromacs_dhdl(spec):
     from .gromacs_dhdl import _MAX_MATRIX_CELLS, read_dhdl_window
 
@@ -665,17 +692,18 @@ def estimate_gromacs_dhdl(spec):
                 result = mbar_delta(dict(
                     method="mbar", temperature_k=temperature, blocks=blocks,
                     reduced_potentials=reduced, sample_counts=counts,
-                    minimum_sampled_overlap=spec.get("minimum_sampled_overlap", 0),
+                    **({"minimum_sampled_overlap": spec["minimum_sampled_overlap"]}
+                       if "minimum_sampled_overlap" in spec else {}),
                 ))
             except FreeEnergyIdentifiabilityError as exc:
-                diagnostic = exc.diagnostic
-                diagnostic["sampled_state_indices"] = sampled
-                if "sampled_components" in diagnostic:
-                    diagnostic["sampled_components"] = [
-                        [sampled[index] for index in component]
-                        for component in diagnostic["sampled_components"]
-                    ]
+                _native_overlap(exc.diagnostic, sampled)
                 raise
+            _native_overlap(result["overlap_diagnostics"], sampled)
+            result["native_endpoints"] = _native_endpoints(result, row_order)
+            for summary, state in zip(result["state_sampling"], sampled, strict=True):
+                summary["native_state_index"] = state
+                if decorrelate:
+                    summary["status"] = "preprocessed_per_native_window"
     result["gromacs_dhdl"] = dict(
         lambda_components=list(windows[0].components),
         lambda_states=[list(state) for state in states], result_state_indices=row_order,

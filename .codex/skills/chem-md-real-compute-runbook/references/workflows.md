@@ -575,6 +575,8 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 TI 图用实际 λ 和时间平均导数；BAR 是相邻态对的差值，不能把每对误差独立相加。两者的误差棒仅在请求分块且可用时表示块均值的标准误。MBAR 以首个采样态为参考，按原生状态编号标出采样态和只回评的目标态，误差棒用 PyMBAR 的标准不确定度。`state-pairs.csv` 按原生编号列出所有矩阵元素和有方向的重叠，不把回评态当作连通证据。权重有效样本数描述权重集中程度，不等于按时间自相关估计的独立样本数。
 
+原生 MBAR 的 `native_endpoints` 直接报告最后一个原生态减第一个原生态（不是最后矩阵行减首行），并给出该对的标准不确定度、采样标记和权重有效样本数。若端点仅回评，先检查采样支持，不能由采样态连通就断言端点可靠。紧凑报告也保留这些值。原生窗口的最弱相邻采样链 `weakest_adjacent_link_state_indices` 是实际状态号，`weakest_adjacent_link_row_indices` 才是矩阵行；若采样态为 0、2 而 1 仅回评，行 0、1 就对应状态 0、2。旧报告若没有这些行号字段，按 `gromacs_dhdl.result_state_indices` 手工映射。逐副本去相关信息见 `gromacs_dhdl.windows[].sampling`，权重有效样本数不等于独立样本数。
+
 **向量 TI。** 按原生状态编号提交实际走过的 λ 路径，分量顺序与 XVG 副标题一致。下例先改静电，再改范德华；不按某一列 λ 大小排序。每个窗口都要有每个变化分量唯一且明示名称的导数图例（如 `dH/dλ coul-lambda` 与 `dH/dλ vdw-lambda`），列顺序可因窗口而异。全程固定的分量不参与积分。不要填单一的 `dudlambda_column`，也不能用未标记的总导数替代多列。
 
 ```json mcp=md_analysis_free_energy case=gromacs_vector_ti

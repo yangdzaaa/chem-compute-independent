@@ -221,7 +221,10 @@ def write_dhdl_report(
         limitations=result["limitations"],
     )
     if method == "MBAR":
-        link = result["overlap_diagnostics"].get("weakest_adjacent_link_state_indices")
+        link = result["overlap_diagnostics"].get(
+            "weakest_adjacent_link_row_indices",
+            result["overlap_diagnostics"].get("weakest_adjacent_link_state_indices"),
+        )
         manifest["weakest_adjacent_sampled_native_states"] = (
             [order[i] for i in link] if link else None
         )
@@ -241,6 +244,7 @@ def write_dhdl_report(
                 "method",
                 "temperature_k",
                 "delta_kj_mol",
+                "native_endpoints",
                 "scientific_qualification_passed",
                 "limitations",
             )

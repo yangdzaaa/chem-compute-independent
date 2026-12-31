@@ -47,6 +47,35 @@ def test_dhdl_report_stdio(tmp_path):
             )
             before = await call(unsampled)
             assert "report" not in before
+            checks = before["overlap_diagnostics"]
+            assert checks["threshold_source"] == "floating_point_floor"
+            assert checks["requested_threshold"] is None
+            assert checks["weakest_adjacent_link_state_indices"] == [0, 2]
+            assert checks["weakest_adjacent_link_row_indices"] == [0, 1]
+            broken = await call(unsampled | dict(minimum_sampled_overlap=0.99), expected="blocked")
+            diagnostic = broken["identifiability"]
+            assert diagnostic["threshold_source"] == "explicit"
+            assert diagnostic["sampled_components"] == [[0], [2]]
+            assert diagnostic["weakest_adjacent_link_state_indices"] == [0, 2]
+            assert diagnostic["weakest_adjacent_link_row_indices"] == [0, 1]
+            # Now the native starting state is unsampled, not the middle one.
+            start_target = await call(
+                args
+                | dict(
+                    gromacs_dhdl_windows=entries[1:],
+                    gromacs_unsampled_target_indices=[0],
+                    minimum_sampled_overlap=0,
+                )
+            )
+            assert start_target["overlap_diagnostics"]["threshold_source"] == "explicit"
+            assert start_target["overlap_diagnostics"]["requested_threshold"] == 0
+            endpoint = start_target["native_endpoints"]
+            assert endpoint["state_indices"] == [0, 2] and endpoint["sampled"] == [False, True]
+            assert endpoint["matrix_rows"] == [2, 1]
+            assert endpoint["delta_kj_mol"] == start_target["free_energy_differences_kj_mol"][2][1]
+            assert (
+                endpoint["standard_uncertainty_kj_mol"] == start_target["uncertainty_kj_mol"][2][1]
+            )
             assert not (tmp_path / "mbar").exists()
             await call(unsampled, "mbar", execute=False, expected="blocked")
             assert not (tmp_path / "mbar").exists()
@@ -124,6 +153,13 @@ def test_dhdl_report_stdio(tmp_path):
     )
     solution = model.compute_free_energy_differences()
     overlap = model.compute_overlap()["matrix"]
+    endpoint = mbar["native_endpoints"]
+    assert endpoint["state_indices"] == [0, 2] and endpoint["matrix_rows"] == [0, 1]
+    assert endpoint["sampled"] == [True, True]
+    assert endpoint["delta_kj_mol"] == pytest.approx(scale * solution["Delta_f"][0, 2])
+    assert endpoint["standard_uncertainty_kj_mol"] == pytest.approx(
+        scale * solution["dDelta_f"][0, 2]
+    )
     with (tmp_path / "mbar/state-pairs.csv").open() as stream:
         pairs = list(csv.DictReader(stream))
     assert len(pairs) == 9
