@@ -322,6 +322,12 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}}],"weighted":[{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_id":"warm","spectral_case_id":"ambient","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]}}}
 ```
 
+若要对照两个温度，请把两处 reaction_sha256 换为同一份温度表的实际摘要。提供 weighted 和 plot_path 时，图中每条曲线对应一个布居条件，不再默认画单个构象；任何一组不可用时不生成该图。若要单独核查原构象，指定 parameters.plot_series="sources" 并换一个图稿路径。图稿保留未缩放频率、构象来源和权重；0.97 仅用于频率轴，不改变强度权重。用 visualization_scientific_plot 的 load 打开图稿，export 输出 SVG；同一分析的 export_data 可在 XLSX 的 Weighted curves 按组、按点对账。
+
+```json mcp=visualization_molecular_analysis case=temperature_ir_plot
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101,"scale_factor":0.97}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101,"scale_factor":0.97}}],"weighted":[{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_id":"ambient","spectral_case_id":"ambient","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]},{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_id":"warm","spectral_case_id":"ambient","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]},"plot_path":"temperatures.plot.json"}}
+```
+
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
 
 ## 构象与下游输入

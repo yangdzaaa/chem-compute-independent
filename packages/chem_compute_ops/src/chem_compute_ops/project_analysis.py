@@ -232,7 +232,10 @@ class ProjectAnalysisService:
             result = batch(parameters, self._source, self.readers, cached_projection=cache)
             if plot_path:
                 try:
-                    plot = plot_from_spectra(result["rows"], result["analysis_id"])
+                    from chem_compute_ops.molecular_plots import batch_plot
+
+                    default = "weighted" if result["weighted"] else "sources"
+                    plot = batch_plot(result, parameters.get("plot_series", default))
                 except ValueError as exc:
                     result["plot"] = {"status": "blocked", "reason": str(exc)}
                 else:

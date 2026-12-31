@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 from copy import deepcopy
 
 import pytest
@@ -68,12 +69,15 @@ def analysis(tmp_path_factory):
         initialize_mcp(process)
         assert "visualization" in invoke("chem_compute_list_servers", compact=True)["servers"]
         catalog = invoke("chem_compute_list_tools", server="visualization", tool=TOOL, detail="input")
-        schema = catalog["tools"][0]["inputSchema"]
+        schemas = {TOOL: catalog["tools"][0]["inputSchema"]}
 
-        def call(**kw):
+        def call(*, tool=TOOL, **kw):
+            if tool not in schemas:
+                other = invoke("chem_compute_list_tools", server="visualization", tool=tool, detail="input")
+                schemas[tool] = other["tools"][0]["inputSchema"]
             args = dict(kw, project_root=str(root))
-            validate(args, schema)
-            receipt = invoke("chem_compute_call_tool", server="visualization", tool=TOOL, arguments=args)
+            validate(args, schemas[tool])
+            receipt = invoke("chem_compute_call_tool", server="visualization", tool=tool, arguments=args)
             assert receipt["call_status"] == "ok", receipt
             return receipt["result"].get("result", receipt["result"])
 
@@ -775,3 +779,120 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
     no_thermal = call(**call(**request)["reaction_request"])
     assert no_thermal["status"] == "blocked"
     assert "forward_barrier_kj_mol" not in no_thermal["reactions"][0]
+
+
+def test_weighted_ir_plot_matches_thermal_table_and_export(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, physical_constants
+
+    root, call = analysis
+    ambient = batch(root, "gaussian")["parameters"]
+    ambient["species"].pop("ts")
+    ambient["reactions"][0].pop("ts")
+    warm = deepcopy(ambient)
+    warm["temperature_k"] = 350
+    for species in warm["species"].values():
+        for conf in species["conformers"]:
+            path = root / conf["path"]
+            intensity = 9 if path.name == "second.out" else 5
+            raw = path.read_text().replace(
+                " Frequencies -- 100 200 300\n", f" Frequencies -- 100 200 300\n IR Inten -- {intensity} 0 0\n"
+            ).replace(" Frequencies -- 400\n", " Frequencies -- 400\n IR Inten -- 0\n").replace(
+                "Normal termination", " AtmWgt= 12.000000 15.994915 1.007825\n"
+                "Sum of electronic and thermal Enthalpies= -112.42\nNormal termination"
+            )
+            path.write_text(raw)
+            conf["path"] = "warm-" + path.name
+            if path.name == "second.out":
+                raw = raw.replace("-112.46", "-112.459")
+            (root / conf["path"]).write_text(raw.replace("298.15", "350.00"))
+    receipt = call(operation="reaction_free_energies", output_path="temperatures.json", parameters={"cases": [
+        dict(id="ambient", engine="gaussian", parameters=ambient),
+        dict(id="warm", engine="gaussian", parameters=warm),
+    ]})
+    args = _example("gaussian", "temperature_ir_plot")
+    bindings = args["parameters"]["weighted"]
+    for binding in bindings:
+        binding["reaction_sha256"] = receipt["sha256"]
+    report = call(**args)
+    assert all(group["status"] == "available" for group in report["weighted"]), report["weighted"]
+    tool = "visualization_scientific_plot"
+    plot = call(tool=tool, operation="load", path=args["plot_path"])["document"]
+    assert plot["x_axis"]["reverse"] and plot["x_axis"]["unit"] == "cm^-1"
+    assert plot["y_axis"]["unit"] == "(km/mol)/(cm^-1)"
+    ratio = 3 * math.exp(-.001 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
+    weights = [.75, ratio / (1 + ratio)]
+    data = call(operation="export_data", document=report, format="xlsx", output_path="spectral-check.xlsx")
+    assert data["sha256"] == hashlib.sha256((root / "spectral-check.xlsx").read_bytes()).hexdigest()
+    book = load_workbook(root / "spectral-check.xlsx", read_only=True)
+    table = list(book["Weighted curves"].values)[1:]
+    book.close()
+    assert len(table) == 202
+    for i, (group, series) in enumerate(zip(report["weighted"], plot["datasets"], strict=True)):
+        assert f"{group['temperature_k']:g} K" in series["label"]
+        assert bindings[i]["case_id"] in series["label"]
+        meta = series["source"]["spectrum_parameters"]
+        assert meta["scale_factor"] == .97 and meta["spectral_case_id"] == "ambient"
+        assert meta["temperature_k"] == (298.15, 350)[i]
+        assert series["source"]["source_sha256"] == receipt["sha256"]
+        assert [m["weight"] for m in meta["members"]] == pytest.approx([1 - weights[i], weights[i]])
+        assert [m["path"] for m in meta["members"]] == ["reactant.out", "second.out"]
+        assert meta["members"][0]["sticks"][0]["weight"] == 5
+        assert series["raw_sticks"][0]["frequency_cm1"] == 100
+        assert series["sticks"][0]["x"] == 97
+        assert series["sticks"][0]["y"] == pytest.approx((1 - weights[i]) * 5)
+        total = 5 + 4 * weights[i]
+        assert sum(s["intensity_km_mol"] for s in series["raw_sticks"]) == pytest.approx(total)
+        for j, (p, q) in enumerate(zip(series["points"], group["points"], strict=True)):
+            x, y = p["x"], p["y"]
+            assert (x, y) == (q["x"], q["y"])
+            assert table[i * 101 + j] == pytest.approx((i, x, y))
+            kernel = math.sqrt(4 * math.log(2) / math.pi) / 15 * math.exp(-4 * math.log(2) * ((x - 97) / 15)**2)
+            assert y == pytest.approx(total * kernel, rel=1e-10, abs=1e-14)
+
+    checked = call(tool=tool, operation="validate", document=plot)
+    exported = call(tool=tool, operation="export", path=args["plot_path"], output_stem="population", formats=["svg"])
+    assert exported["figure_identity"] == checked["figure_identity"]
+    _check_svg_curves(root / "population.svg", table)
+    # Stale populations cannot silently fall back to the unweighted input traces.
+    bindings[1]["reaction_sha256"] = "0" * 64
+    args["plot_path"] = "stale.plot.json"
+    stale = call(**args)
+    assert stale["plot"]["status"] == "blocked" and "revision_mismatch" in stale["plot"]["reason"]
+    assert not (root / args["plot_path"]).exists()
+    args["parameters"]["plot_series"] = "sources"
+    args["parameters"]["detail"] = "full"
+    args["plot_path"] = "sources.plot.json"
+    raw = call(**args)
+    original = call(tool=tool, operation="load", path=args["plot_path"])["document"]
+    first = original["datasets"][0]
+    assert first["points"][12]["y"] == raw["rows"][0]["points"][12]["y"]
+    assert first["points"][12]["y"] != report["weighted"][0]["points"][12]["y"]
+    assert first["raw_sticks"][0]["frequency_cm1"] == 100 and first["sticks"][0]["x"] == 97
+
+    # A single unweighted spectrum may be processed from the original modes
+    # at a fresh scale, not by rescaling the already shifted stick centers.
+    single = "single.plot.json"
+    call(operation="spectra_batch", parameters={"sources": args["parameters"]["sources"][:1]}, plot_path=single)
+    changed = call(tool=tool, operation="process", path=single, dataset_id="ir",
+                   processing=dict(frequency_scale=.95, samples=101, fwhm_cm1=15))
+    assert changed["status"] == "saved", changed
+    updated, = call(tool=tool, operation="load", path=single)["document"]["datasets"]
+    assert updated["raw_sticks"][0]["frequency_cm1"] == 100 and updated["sticks"][0]["x"] == 95
+
+
+def _check_svg_curves(path, table):
+    """Recover both polylines in the same SVG axes (including the reversed wavenumber)."""
+    import re
+    import xml.etree.ElementTree as ET
+
+    paths = ET.parse(path).iter("{http://www.w3.org/2000/svg}path")
+    curves = [re.findall(r"[ML]\s+([\d.]+)\s+([\d.]+)", node.get("d", "")) for node in paths]
+    curves = [curve for curve in curves if len(curve) == 101]
+    assert len(curves) == 2
+    right, left = float(curves[0][0][0]), float(curves[0][-1][0])
+    bottom, top = float(curves[0][-1][1]), float(curves[0][12][1])
+    assert right > left and bottom > top
+    for (x, y), (_, freq, signal) in zip(curves[0] + curves[1], table, strict=True):
+        assert (right - float(x)) / (right - left) == pytest.approx((freq - 50) / 400, abs=1e-7)
+        assert (bottom - float(y)) / (bottom - top) == pytest.approx(signal / table[12][2], abs=1e-7)
