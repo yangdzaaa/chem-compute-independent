@@ -313,6 +313,22 @@ def assess_paths(parameters, read):
     return result
 
 
+def verify_thermal_source(spec: dict[str, Any], record: dict[str, Any], role: str) -> None:
+    """Validate caller pins on every use, including cached or shared parses."""
+    if "expected_sha256" in spec and spec["expected_sha256"] != record["sha256"]:
+        raise ValueError(role + "_source_revision_mismatch")
+    if "expected_segment_sha256" in spec and (
+        not spec["expected_segment_sha256"]
+        or spec["expected_segment_sha256"] != record["segment"].get("segment_sha256")
+    ):
+        raise ValueError(role + "_segment_revision_mismatch")
+    if "candidate_id" in spec and (
+        not spec["candidate_id"] or spec["candidate_id"] != record.get("echoed_candidate_id")
+    ):
+        prefix = "" if role in ("frequency", "stationary") else role + "_"
+        raise ValueError(prefix + "candidate_title_missing_or_mismatched")
+
+
 def _match(params, read, result):
     import networkx as nx
 
@@ -371,8 +387,7 @@ def _match(params, read, result):
             raise ValueError(role + "_atom_map_not_bijective")
         data = read(spec, role)
         result["failed_source"]["sha256"] = data["sha256"]
-        if spec.get("expected_sha256", data["sha256"]) != data["sha256"]:
-            raise ValueError(role + "_source_revision_mismatch")
+        verify_thermal_source(spec, data, role)
         if "expected_trajectory_sha256" in spec and (
             data.get("trajectory", {}).get("sha256") != spec["expected_trajectory_sha256"]
         ):

@@ -22,11 +22,11 @@ from chem_compute_core.molecular_irc import (
     mapped_frames,
     mode_recovery,
     molecular_bonds,
+    verify_thermal_source,
 )
 from chem_compute_core.molecular_reactions import (
     _bind_frequency,
     _paired_hess,
-    _verify_thermal_source,
     project_irc_mode,
 )
 
@@ -147,7 +147,7 @@ def _read_output(
     )
     source["segment"] = record["segment"]
     if role in ("optimization", "frequency") or "candidate_id" in spec or "expected_segment_sha256" in spec:
-        _verify_thermal_source(spec, {**record, "sha256": digest}, role)
+        verify_thermal_source(spec, {**record, "sha256": digest}, role)
         source.update({k: spec[k] for k in ("candidate_id", "expected_segment_sha256") if k in spec})
     if "expected_trajectory_sha256" in spec and (
         not record.get("trajectory") or record["trajectory"]["sha256"] != spec["expected_trajectory_sha256"]

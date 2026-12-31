@@ -24,6 +24,7 @@ from .molecular_irc import (
     check_model,
     check_spin,
     mode_recovery,
+    verify_thermal_source,
 )
 from .molecular_thermochemistry import (
     EH,
@@ -672,22 +673,6 @@ def _exchange(row, reaction, p, ensembles, conformers):
     )
 
 
-def _verify_thermal_source(spec: dict[str, Any], record: dict[str, Any], role: str) -> None:
-    """Validate caller pins on every use, including cached or shared parses."""
-    if "expected_sha256" in spec and spec["expected_sha256"] != record["sha256"]:
-        raise ValueError(role + "_source_revision_mismatch")
-    if "expected_segment_sha256" in spec and (
-        not spec["expected_segment_sha256"]
-        or spec["expected_segment_sha256"] != record["segment"].get("segment_sha256")
-    ):
-        raise ValueError(role + "_segment_revision_mismatch")
-    if "candidate_id" in spec and (
-        not spec["candidate_id"] or spec["candidate_id"] != record.get("echoed_candidate_id")
-    ):
-        prefix = "" if role in ("frequency", "stationary") else role + "_"
-        raise ValueError(prefix + "candidate_title_missing_or_mismatched")
-
-
 def _single_point_alignment(
     point: dict[str, Any], mapping: list[int], numbers: list[int], reference: list[list[float]], limit: float,
 ) -> float:
@@ -921,7 +906,7 @@ def reaction_batch(engine, version, p, source, reader):
             raise ValueError(cache[key])
         record = {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
         if role in ("stationary", "single_point"):
-            _verify_thermal_source(spec, record, kind)
+            verify_thermal_source(spec, record, kind)
         if role == "stationary" and (parent := record.pop("internal_optimization", None)):
             record["optimization"] = {
                 "path": path, "sha256": digest, "reader": version, "route": record["route"],
@@ -932,7 +917,7 @@ def reaction_batch(engine, version, p, source, reader):
             reference = spec["optimization"]
             optimized = read(reference, "optimization")
             if role == "stationary":
-                _verify_thermal_source(reference, optimized, "optimization")
+                verify_thermal_source(reference, optimized, "optimization")
             binding = _bind_frequency(record, optimized, reference)
             if role == "stationary":
                 binding["spin_check"] = check_spin(optimized, p.get("spin_tolerance"))

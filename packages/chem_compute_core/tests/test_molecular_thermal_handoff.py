@@ -802,6 +802,17 @@ def _review_mode_minima(root, call, parent, jobs, name):
     assert rejected["directions"]["forward"]["reason"] == "product_candidate_title_missing_or_mismatched"
     ref["candidate_id"] = jobs[1]["candidate_id"]
     assert report["conformers"][1]["printed_g_hartree"] == pytest.approx(-112.47)
+    # Reading the handed-off path directly must not bypass preparation's pins.
+    direct = deepcopy(prepared["irc"])
+    direct["sources"]["product"]["segment_index"] = 0
+    changed = call(operation="irc_endpoints", engine=parent["engine"], parameters=direct)
+    assert changed["blockers"] == ["product_segment_revision_mismatch"]
+    copied = deepcopy(transfer)
+    path = copied["parameters"]["species"]["ts"]["conformers"][0]["irc"]
+    path["sources"]["product"]["candidate_id"] = minima["reactant"]["candidate_id"]
+    rejected = call(**copied)
+    assert rejected["conformers"][-1]["irc"]["blockers"] == ["product_candidate_title_missing_or_mismatched"]
+    assert rejected["reactions"][0]["status"] == "blocked"
     ref["segment_index"] = 0
     assert call(**endpoint_request)["directions"]["forward"]["reason"] == "product_segment_revision_mismatch"
     # Legacy source selection without optional pins must still resolve the requested segment.

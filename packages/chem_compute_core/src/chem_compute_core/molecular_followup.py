@@ -7,8 +7,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .molecular_candidates import candidates
-from .molecular_irc import check_spin
-from .molecular_reactions import _verify_thermal_source
+from .molecular_irc import check_spin, verify_thermal_source
 
 Row = dict[str, Any]
 
@@ -80,7 +79,7 @@ def followup_inputs(
         raise ValueError("optimization_source_revision_mismatch")
     record = reader(path, raw, segment_index=selected, irc_role="optimization", irc_prepare=params)
     record["sha256"] = digest
-    _verify_thermal_source(pin, record, "optimization")
+    verify_thermal_source(pin, record, "optimization")
     row = record["optimized_candidate"]
     stem = request["output_stem"] + "-" + row["candidate_id"][:16]
     suffix = {"gaussian": ".gjf", "orca": ".inp"}[engine]
