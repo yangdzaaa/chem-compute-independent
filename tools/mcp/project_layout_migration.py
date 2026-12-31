@@ -827,7 +827,15 @@ def organize_project(arguments, executor=None):
     lock = Path(context["evidence_root"]) / "layout-migration"
     with project_file_lock(lock):
         ensure_project(root)
-        digest = hashlib.sha256(json.dumps(arguments.get("layout_moves") or [], sort_keys=True).encode()).hexdigest()
+        # A move retry must work even once the original paths are gone.
+        # Without moves, however, [] is not the identity of an import batch.
+        selection = None
+        scope = arguments.get("layout_moves") or []
+        if not scope and arguments.get("legacy_record_paths"):
+            selection = _legacy_selection(arguments, root)
+            scope = {"documents": [(path.relative_to(root).as_posix(), digest)
+                                   for path, _, digest in selection]}
+        digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
         backend, key, current = layout_state(arguments, "migration:" + digest)
         state = deepcopy(current.payload) if current else {"moves": _plan(arguments), "links": []}
         if not current:
@@ -845,7 +853,9 @@ def organize_project(arguments, executor=None):
             from task_record_migration import import_document, import_task_events
 
             imported = []
-            for document, task_id, digest in _legacy_selection(arguments, root):
+            if selection is None:
+                selection = _legacy_selection(arguments, root)
+            for document, task_id, digest in selection:
                 if task_id is None:
                     imported.append(import_document(arguments, document, expected_sha256=digest))
                 else:

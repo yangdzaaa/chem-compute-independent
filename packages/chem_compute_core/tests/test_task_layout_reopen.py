@@ -175,3 +175,28 @@ def test_legacy_batch_conflict_preflight_does_not_publish_partial_records(projec
         assert _tasks(project, record_ref=original)["task"]["job_ids"] == ["991"]
         with pytest.raises(ValueError, match="legacy_document_missing"):
             read_imported_document(args, str(path))
+
+
+def test_import_only_checkpoint_follows_selected_files_and_new_directory_entries(project):
+    import json
+
+    root = Path(project[1]["project_root"])
+    directory = root / "01_资料"
+    directory.mkdir()
+    for index, task_id in enumerate(("alpha", "beta"), 1):
+        path = directory / (task_id + ".json")
+        path.write_text(json.dumps(_legacy_task(directory, task_id, index)))
+    query = dict(view="organize", execute=True)
+    first = _tasks(project, **query, legacy_record_paths=["01_资料/alpha.json"])
+    second = _tasks(project, **query, legacy_record_paths=["01_资料/beta.json"])
+    assert first["status"] == second["status"] == "organized"
+    assert first["migration_ref"] != second["migration_ref"]
+    assert second["imported_records"][0]["task_ids"] == ["beta"]
+    assert _tasks(project)["total"] == 2
+    selection = dict(query, legacy_record_paths=["01_资料"])
+    both = _tasks(project, **selection)
+    (directory / "third.json").write_text(json.dumps(_legacy_task(directory, "gamma", 3)))
+    more = _tasks(project, **selection)
+    assert more["migration_ref"] != both["migration_ref"]
+    assert _tasks(project, **selection)["imported_records"] == more["imported_records"]
+    assert _tasks(project)["total"] == 3
