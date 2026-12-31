@@ -296,7 +296,10 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
 
 def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse frequency records and validate the execution envelope once."""
-    consume_summary, get_summary = outcar_collector(outcar.parent / "POSCAR", history_limit=1)
+    poscar = outcar.parent / "POSCAR"
+    consume_summary, get_summary = outcar_collector(
+        poscar, history_limit=1, capture_initial_geometry=poscar.is_file(),
+    )
     parsed = electronic_and_modes(outcar, observe=consume_summary)
     summary = get_summary()
     if summary_out is not None:
@@ -308,6 +311,8 @@ def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = N
         raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
     if summary["frequency_mode_blockers"]:
         raise ValueError(summary["frequency_mode_blockers"][0])
+    if conflicts := frequency_frame_conflicts(summary, poscar):
+        raise ValueError(conflicts[0])
     return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"]}
 
 
@@ -848,6 +853,23 @@ def _electronic_collector(
 def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
     consume, snapshot = _electronic_collector(observe)
     return snapshot(scan_text_log(path, consume))
+
+
+def frequency_frame_conflicts(summary: JsonDict, poscar: Path) -> list[str]:
+    """Reject contradictory local evidence, not standalone historical spectra."""
+    observed = summary.get("initial_geometry") or {}
+    if not summary.get("frequency_mode_count") or not any(v is not None for v in observed.values()):
+        return []
+    if not poscar.is_file():
+        return []
+    if poscar.is_symlink():
+        return ["frequency_parent_executed_geometry_unavailable"]
+    from ase.io import ParseError
+
+    try:
+        return frequency_reference_blockers(observed, poscar.read_text(encoding="utf-8"))
+    except (ParseError, OSError, ValueError, IndexError, KeyError, StopIteration, AssertionError):
+        return ["frequency_parent_executed_geometry_unavailable"]
 
 
 def frequency_reference_blockers(observed: JsonDict, poscar: str) -> list[str]:

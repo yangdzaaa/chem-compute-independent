@@ -435,6 +435,19 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     ) if input_path and input_path.is_file() else {}
     if not incar and arguments.get("incar_text"):
         incar = incar_values(str(arguments["incar_text"]), conflicts=duplicate_keys)
+    normalized_task_type = normalize_profile(optional_string(arguments.get("task_type")) or "")
+    inferred_frequency = (
+        normalize_incar_value(incar["IBRION"])
+        in {
+            "5",
+            "6",
+            "7",
+            "8",
+        }
+        if "IBRION" in incar
+        else False
+    )
+    frequency_task = normalized_task_type in {"phonon", "frequency", "freq", "ts_frequency"} or inferred_frequency
     log = OutcarSettings()
 
     def collect_settings(block: str) -> None:
@@ -450,7 +463,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "_health_options": {**arguments, "_all_imaginary_modes": True,
                                     "_review_terminal_geometry": contcar_path.is_file()},
                 "_capture_site_geometry": arguments.get("_capture_site_geometry"),
-                "_forecast_initial_geometry": arguments.get("_forecast_initial_geometry"),
+                "_forecast_initial_geometry": frequency_task or arguments.get("_forecast_initial_geometry"),
                 "_require_observed_lattice": variable_cell(incar),
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
@@ -504,22 +517,10 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "before_method_check": convergence,
             }
         convergence["reason"] = ", ".join(convergence["evidence"]["blockers"])
-    normalized_task_type = normalize_profile(optional_string(arguments.get("task_type")) or "")
-    inferred_frequency = (
-        normalize_incar_value(incar["IBRION"])
-        in {
-            "5",
-            "6",
-            "7",
-            "8",
-        }
-        if "IBRION" in incar
-        else False
-    )
     frequency_review = frequency_science_review(
         arguments,
         outcar or {},
-        is_frequency=normalized_task_type in {"phonon", "frequency", "freq"} or inferred_frequency,
+        is_frequency=frequency_task,
     )
     if frequency_review is not None:
         from chem_compute_vasp.force_metrics import observed_displacements
@@ -531,6 +532,8 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
             if review["blockers"]:
                 frequency_review["status"] = "needs_review"
                 frequency_review["blockers"].extend(review["blockers"])
+        if outcar and not arguments.get("_forecast_initial_geometry"):
+            outcar.pop("initial_geometry", None)
     # The public preview is bounded. Threshold counts above use the entire spectrum.
     if outcar and outcar.get("frequency_imaginary_modes_cm1"):
         outcar["frequency_imaginary_modes_cm1"] = outcar["frequency_imaginary_modes_cm1"][:20]

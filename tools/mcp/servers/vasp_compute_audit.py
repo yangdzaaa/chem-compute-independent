@@ -472,7 +472,7 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
     from chem_compute_vasp.force_metrics import observed_displacements
 
     if summary is None:
-        summary = stream_outcar_summary(outcar, 2_000_000)
+        summary = stream_outcar_summary(outcar, 2_000_000, capture_initial_geometry=True)
     count = summary.get("frequency_mode_count", 0)
     imaginary = summary.get("frequency_imaginary_mode_count", 0)
     zero = summary.get("frequency_zero_mode_count", 0)

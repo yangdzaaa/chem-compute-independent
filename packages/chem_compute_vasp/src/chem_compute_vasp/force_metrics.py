@@ -341,11 +341,14 @@ def observed_displacements(
     poscar: Path, summary: dict[str, Any], *, requested_ibrion: str | None = None,
 ) -> dict[str, Any] | None:
     """Keep standalone spectra readable. Review known selective displacement evidence."""
+    from chem_compute_vasp.calculation_analysis import frequency_frame_conflicts
+
+    frame = frequency_frame_conflicts(summary, poscar)
     ibrion = str((summary.get("ionic_settings") or {}).get("IBRION", requested_ibrion))
     if ibrion not in {"5", "6"} and requested_ibrion in {"5", "6"}:
-        return {"status": "review", "blockers": ["frequency_executed_ibrion_mismatch"]}
+        return {"status": "review", "blockers": ["frequency_executed_ibrion_mismatch", *frame]}
     if ibrion not in {"5", "6"} or not poscar.is_file():
-        return None
+        return {"status": "review", "blockers": frame} if frame else None
     if poscar.is_symlink():
         return {"status": "review", "blockers": ["displacement_mask_unavailable"]}
     try:
@@ -354,6 +357,9 @@ def observed_displacements(
         )
     except (OSError, UnicodeError):
         return {"status": "review", "blockers": ["displacement_mask_unavailable"]}
+    if frame:
+        review["blockers"].extend(frame)
+        review["status"] = "review"
     if requested_ibrion and requested_ibrion != ibrion:
         review["blockers"].append("frequency_executed_ibrion_mismatch")
         review["status"] = "review"
