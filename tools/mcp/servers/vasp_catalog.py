@@ -1971,13 +1971,19 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_recovery_advice",
             description="Review restart artifacts, force windows and declared contacts. "
-            "compact=true returns five recent contiguous evaluations instead of the full logs. "
+            "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
+            "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
             "at the current ionic step. Advice does not modify or cancel jobs.",
             input_schema=object_schema({
                 "workdir": {"type": "string"},
                 "bonds": trajectory_bonds_schema(),
                 "compact": {"type": "boolean"},
+                "ionic_iterations": {
+                    "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": True,
+                    "items": {"type": "integer", "minimum": 1},
+                    "description": "Printed ionic steps within the latest uninterrupted force window; not frame offsets.",
+                },
                 "include_static_recommendation": {
                     "type": "boolean",
                     "description": (
@@ -1995,6 +2001,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
                 compact=arguments.get("compact", False),
+                ionic_iterations=arguments.get("ionic_iterations"),
                 include_static_recommendation=arguments.get("include_static_recommendation", False),
                 step_forecast=arguments.get("step_forecast"),
                 bonds=arguments.get("bonds"),

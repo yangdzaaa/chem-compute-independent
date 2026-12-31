@@ -806,6 +806,61 @@ def inspect_checkpoints(
     return results
 
 
+def _brief_frame(row: JsonDict) -> JsonDict:
+    return {key: row.get(key) for key in (
+        "ionic_iteration", "force_table_line", "scf_iterations", "scf_converged",
+        "active_max_force_ev_per_ang", "active_max_force_atom_1based",
+        "max_force_ev_per_ang", "max_force_atom_1based", "max_displacement_ang",
+        "max_displacement_atom_1based", "move_cosine", "energy_change_ev", "wall_seconds", "bond_distances_ang",
+    )}
+
+
+def _iteration_ranges(rows: list[JsonDict]) -> JsonDict:
+    """Bound output for long, alternating histories. Never invent missing iteration numbers."""
+    ranges: list[list[int]] = []
+    for row in rows:
+        step = row["ionic_iteration"]
+        if isinstance(step, int) and step > 0:
+            if ranges and ranges[-1][1] + 1 == step:
+                ranges[-1][1] = step
+            else:
+                ranges.append([step, step])
+    return {"count": len(rows), "inclusive_ranges": ranges[-24:], "earlier_ranges": max(0, len(ranges) - 24)}
+
+
+def _step_review(diagnosis: JsonDict, steps: list[int] | None, workdir: Path) -> JsonDict:
+    health = diagnosis.get("trajectory_health") or {}
+    segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
+    limits = diagnosis["iteration_limits"]
+    size = limits["outcar_contiguous_force_frames"]
+    frames = segment["frames"][-size:] if size else []
+    contacts = limits["nelm_contact_review"]
+    limit = contacts["limit"]
+    known = contacts["contact_fraction"] is not None
+    failed = [r for r in frames if r["scf_converged"] is False]
+    selected = [r for r in frames if r["ionic_iteration"] in steps] if steps else failed[-5:]
+    rows = [_brief_frame(r) for r in selected]
+    for row in rows:
+        row["nelm_contact"] = row["scf_iterations"] == limit if known else None
+    result = {
+        "scope": contacts["scope"], "nelm": limit,
+        "nelm_contacts": _iteration_ranges([r for r in frames if r["scf_iterations"] == limit]) if known else None,
+        "explicit_scf_failures": _iteration_ranges(failed),
+        "selection": "requested" if steps else "latest_five_explicit_failures",
+        "frames": rows,
+        "outside_window_or_missing": sorted(set(steps or []) - {r["ionic_iteration"] for r in rows}),
+    }
+    if size and not (workdir / "POSCAR").is_file():
+        result["active_force_limitation"] = "original_poscar_missing"
+        result["follow_up"] = {
+            "server": "vasp", "tool": "vasp_diagnose_convergence",
+            "arguments": {"workdir": str(workdir)},
+            "required_additional_argument": "poscar",
+            "scope": "original_input_for_this_run_not_final_contcar",
+        }
+    return result
+
+
 def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
     """Project already computed evidence; never recompute advice on a clipped tail."""
     health = diagnosis.get("trajectory_health") or {}
@@ -834,14 +889,7 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
             "parameters": segment.get("parameters"),
             "progress": segment.get("progress"),
             "trailing_failed_streak": (segment.get("scf_history") or {}).get("trailing_failed_streak"),
-            "recent_force_frames": [
-                {key: row.get(key) for key in (
-                    "ionic_iteration", "scf_iterations", "scf_converged", "active_max_force_ev_per_ang",
-                    "active_max_force_atom_1based", "max_force_ev_per_ang", "max_displacement_ang",
-                    "max_displacement_atom_1based", "move_cosine", "energy_change_ev", "wall_seconds", "bond_distances_ang",
-                )}
-                for row in recent
-            ],
+            "recent_force_frames": [_brief_frame(row) for row in recent],
         },
     }
 
@@ -850,6 +898,7 @@ def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
     step_forecast: JsonDict | None = None, compact: bool = False, include_static_recommendation: bool = False,
+    ionic_iterations: list[int] | None = None,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -860,6 +909,7 @@ def vasp_recovery_advice(
 
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
+        "_locate_force_frames": compact or bool(ionic_iterations),
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
     if step_forecast is None:
@@ -1044,6 +1094,8 @@ def vasp_recovery_advice(
         "recommendations": recommendations
         or ["inspect OUTCAR/OSZICAR/vasp.err manually; no specific recovery rule matched"],
         "diagnosis": _compact_diagnosis(diagnosis) if compact else diagnosis,
+        **({"step_review": _step_review(diagnosis, ionic_iterations, workdir)}
+           if compact or ionic_iterations else {}),
         **({"static_recommendation": static} if include_static_recommendation else {}),
     }
 

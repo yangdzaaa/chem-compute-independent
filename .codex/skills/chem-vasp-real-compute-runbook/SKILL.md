@@ -393,6 +393,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run","compact":true}}
 ```
 
+用户问“结构优化是不是卡住、哪些步触顶、哪个原子在动”时，先对原工作目录用上面的只读短报。看 `step_review.nelm_contacts` 和 `explicit_scf_failures` 的 `inclusive_ranges`（闭区间，最多最近 24 段）。前者为空值时不能给触顶率。默认 `step_review.frames` 单列最近五个明确电子失败步，不限于最后五个力表。要看指定步可传 `ionic_iterations=[2,10]`（最多 24 个 OUTCAR 印出的离子步号）；`outside_window_or_missing` 不跨断点补齐。按 `force_table_line` 定位原文件中的力表表头，原子序号均从 1 起。缺 POSCAR 时按 `step_review.follow_up` 补同次计算的原始输入路径，不用末态代替初始约束，也不把原始最大力当活动力。只看日志不能断言作业仍在运行。
+
 - 看 `diagnosis.iteration_limits`。旧 `nelm_limit_contacts` 是 OSZICAR 全部可解析周期，可能包含未结束的步。对照 `pending_electronic_steps` 与 OUTCAR 当前连续完整力表的 `force_frame_nelm_contacts`、`force_frame_explicit_scf_failures`、`force_frame_unknown_scf`。碰到 [NELM](https://vasp.at/wiki/index.php/NELM) 上限不代表未收敛；起步或输出未闭合时，先核实作业状态，再看下次更新。
 - 想知道触顶是否频繁，读 `iteration_limits.nelm_contact_review`。按 OUTCAR 当前参数段从末尾回溯连续完整力帧，断号即止。查看 `observed_frames`、`contact_fraction`、触顶后明确收敛/失败/未知的帧数和最近五次触顶的离子步号。未闭合的 OSZICAR 电子步不在分母中。优先使用 OUTCAR 的 NELM，只有缺失时才按 INCAR 估计。若 `configured_limit_differs` 为真，先核对提交时的输入；不要将 OSZICAR 全程计数和这段比例混用。无力帧、上限不明或电子步号异常时比例为 null。
 - 普通弛豫已结束却出现 `output_alignment_unverified`，查看 `convergence.evidence.blockers`。OSZICAR 步号重启、末行 F 不可读、同一末步的电子迭代序号与 OUTCAR 冲突，都应先找回同一次运行记录；仍可查看单文件力趋势。

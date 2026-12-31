@@ -371,9 +371,11 @@ def stream_outcar_summary(
 
     consume, snapshot = start_run()
     headers = 0
+    locate = bool((health_options or {}).get("_locate_force_frames"))
+    lines_seen = line_offset = 0
 
     def consume_block(text: str) -> None:
-        nonlocal headers, consume, snapshot
+        nonlocal headers, consume, snapshot, lines_seen, line_offset
         # Blocks end at line boundaries. Preserve the complete source identity
         # and observer stream, but never merge terminal fields across runs.
         start = 0
@@ -385,6 +387,10 @@ def stream_outcar_summary(
                     start = header.start()
             if headers > 1 and headers > previous_headers:
                 consume, snapshot = start_run()
+                if locate:
+                    line_offset = lines_seen + text.count("\n", 0, start)
+        if locate:
+            lines_seen += text.count("\n")
         consume(text[start:])
         if observe is not None:
             observe(text)
@@ -392,7 +398,13 @@ def stream_outcar_summary(
     identity = scan_text_log(path, consume_block, buffer_bytes=buffer_bytes, contents=contents)
     if source_out is not None:
         source_out.update(identity)
-    return {**snapshot(), **identity, "run_header_count": headers}
+    payload = snapshot()
+    if line_offset:
+        for segment in payload["trajectory_health"]["segments"]:
+            for row in segment["frames"]:
+                if row.get("force_table_line"):
+                    row["force_table_line"] += line_offset
+    return {**payload, **identity, "run_header_count": headers}
 
 
 def outcar_collector(
@@ -537,6 +549,8 @@ def outcar_collector(
                     health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
                                    _finite_outcar_energy_number(record[1]) if record else None,
                                    parse_outcar_loop_seconds(line))
+                    if health.bound is not None and (health_options or {}).get("_locate_force_frames"):
+                        health.bound.setdefault("force_table_line", relaxation.step.get("force_table_line"))
             if (sample := parse_outcar_loop_seconds(line)) is not None:
                 tag, seconds = sample
                 loop_counts[tag] += 1

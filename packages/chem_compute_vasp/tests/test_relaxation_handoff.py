@@ -347,3 +347,50 @@ def test_selected_relaxed_site_projections_bind_static_and_dos_previews(tmp_path
         rejected = local_compute(parent, followup["tool"], **args)
         assert rejected["recommendation"]["magnetic_order"] == {"status": "unavailable", "reason": reason}
         assert rejected["application_plan"]["preview_parameters"] is None
+
+
+def test_short_review_locates_earlier_failure_atom_and_missing_poscar(tmp_path):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+
+    def call(request):
+        response = load_chem_mcp_server().chem_compute_call_tool({**request, "execution_mode": "assist"})
+        assert response["call_status"] == "ok", response.get("error")
+        return response["result"]
+
+    run_files(tmp_path, [.93, .76, .72, .68, .43, .34, .21, .1, .07, .02], failures=(2,))
+    out = tmp_path / "OUTCAR"
+    text = out.read_text().replace("0 0 1 0 0 0.76", "0.4 0 1 0 0 0.76")
+    out.write_text(text)
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_recovery_advice", case="relax_progress")
+    request["arguments"]["workdir"] = str(tmp_path)
+    short = call(request)
+    assert short["failure_class"] == "earlier_electronic_nonconvergence"
+    review = short["step_review"]
+    assert review["explicit_scf_failures"]["inclusive_ranges"] == [[2, 2]]
+    assert review["nelm_contacts"]["inclusive_ranges"] == [[1, 10]]
+    [failed] = review["frames"]
+    assert failed["ionic_iteration"] == 2 and failed["scf_converged"] is False
+    assert failed["max_force_atom_1based"] == 1 and failed["active_max_force_atom_1based"] == 2
+    assert failed["max_displacement_atom_1based"] == 2 and failed["max_displacement_ang"] == pytest.approx(.4)
+    assert "TOTAL-FORCE" in text.splitlines()[failed["force_table_line"] - 1]
+    request["arguments"]["ionic_iterations"] = [2, 10, 11]
+    selected = call(request)
+    assert selected["trajectory_advice"] == short["trajectory_advice"]
+    assert selected["step_review"]["outside_window_or_missing"] == [11]
+    recovered = selected["step_review"]["frames"][-1]
+    assert recovered["scf_converged"] and recovered["nelm_contact"]
+    assert recovered["active_max_force_ev_per_ang"] == pytest.approx(.02)
+    original = tmp_path / "original.vasp"
+    (tmp_path / "POSCAR").rename(original)
+    (tmp_path / "INCAR").unlink()
+    only_outputs = call(request)["step_review"]
+    assert only_outputs["active_force_limitation"] == "original_poscar_missing"
+    assert only_outputs["frames"][0]["active_max_force_ev_per_ang"] is None
+    follow = only_outputs["follow_up"]
+    follow["arguments"][follow["required_additional_argument"]] = str(original)
+    full = call({key: follow[key] for key in ("server", "tool", "arguments")})
+    assert full["outcar_summary"]["active_max_force_ev_per_ang"] == pytest.approx(.02)
+    # A second run's iteration 2 is not the first run's iteration 2.
+    out.write_text(text + text)
+    restarted = call(request)["step_review"]
+    assert restarted["frames"][0]["force_table_line"] == failed["force_table_line"] + len(text.splitlines())
