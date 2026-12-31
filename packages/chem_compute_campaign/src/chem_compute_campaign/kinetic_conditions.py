@@ -2,7 +2,7 @@
 
 import math
 from bisect import bisect_left
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from chem_compute_core.electrochemistry import (
@@ -689,7 +689,7 @@ def steady_review(data, solve):
             for k in selected
         )
 
-    def target_values(out):
+    def target_values(out: dict[str, Any]) -> dict[str, float]:
         return {k: out["reservoir_production_per_site_s"][k] for k in sorted(selected)}
 
     if cfg.product:
