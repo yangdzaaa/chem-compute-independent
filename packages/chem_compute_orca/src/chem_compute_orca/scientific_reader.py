@@ -312,13 +312,52 @@ def _thermal_spin(segment: str) -> float | None:
     return printed_electronic(body.rpartition("SCF CONVERGED AFTER")[2]).get("s2")
 
 
+def _relaxed_scan(text: str, index: int | None) -> dict[str, Any]:
+    """Only evaluated geometries from each point's own converged final SCF."""
+    from cclib.parser.utils import convertor
+
+    from .electronic_state import read_state
+
+    result = read_state(text, index, include_scan=True)
+    if result["blockers"]:
+        raise ValueError(result["blockers"][0])
+    points = result.get("scan_points")
+    if not points:
+        raise ValueError("orca_relaxed_scan_points_required")
+    numbers = result["evaluated_frame"][0]
+    frames = [point.pop("positions_angstrom") for point in points]
+    if result["evaluated_frame"][1] != frames[-1]:
+        raise ValueError("orca_scan_endpoint_mismatch")
+    coordinates = None
+    for point in points:
+        current = [(v["kind"], v["printed_atom_indices"]) for v in point["constraints"]]
+        if not current or (coordinates is not None and current != coordinates):
+            raise ValueError("orca_scan_coordinate_unverified")
+        if any(i >= len(numbers) for _, atoms in current for i in atoms):
+            raise ValueError("orca_scan_atom_index_out_of_range")
+        coordinates = current
+    charge, mult = result["state"]
+    minimum = min(p["energy_hartree"] for p in points)
+    data = dict(atomnos=numbers, atomcoords=frames, charge=charge, mult=mult, relaxed_scan_points=points,
+                scanenergies=[convertor(p["energy_hartree"], "hartree", "eV") for p in points],
+                lowest_sampled_points=[p["point"] for p in points if p["energy_hartree"] == minimum])
+    if masses := result.get("isotope_masses_amu"):
+        data["atommasses"] = masses
+    segment, _ = current_segment(text, index)
+    source = dict(**result["segment"], route=result["route"], normal_termination=result["normal_termination"],
+                  scan_progress=result["scan_progress"], energy_label=result["energy_label"],
+                  relaxed_scan=True, geometry="evaluated_step_final_not_unconstrained_stationary",
+                  custom_isotopes=bool(re.search(r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment)))
+    return dict(data=data, source=source, parser_version=VERSION)
+
+
 def read_scientific(
     path: str, raw: bytes, *, segment_index: int | None = None,
     irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
     thermal_temperature_k: float | None = None,
     irc_source: Callable[[str], tuple[bytes, str]] | None = None,
     fragment_energy: bool = False, summary_level: str | None = None,
-    progress_state: dict[str, Any] | None = None, spectral: bool = False,
+    progress_state: dict[str, Any] | None = None, spectral: bool = False, relaxed_scan: bool = False,
     summary_evidence: bool = False, scoped_segment: bool = False,
     review_blocks: Iterable[bytes] | None = None, review_stream: bool = False,
 ) -> dict[str, Any] | _SummaryStream | tuple[str, dict[str, Any], dict[str, Any]]:
@@ -336,6 +375,8 @@ def read_scientific(
             summary.consume(block)
         return summary.result()
     text = raw.decode("utf-8", errors="replace")
+    if relaxed_scan:
+        return _relaxed_scan(text, segment_index)
     if Path(path).suffix.lower() == ".hess":
         if segment_index is not None and (type(segment_index) is not int or segment_index != 0):
             raise ValueError("orca_segment_index_out_of_range")

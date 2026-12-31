@@ -7243,3 +7243,99 @@ def test_nmr_archive_exports_paired_chart_and_workbook_without_logs(analysis, en
     assert (
         not (root / request["output_path"]).exists() and not (root / request["plot_path"]).exists()
     )
+
+
+def test_orca_relaxed_scan_reuses_evaluated_interior_point_not_optimizer_cycles(analysis):
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "path.orca.out"
+
+    def cycle(distance, energy):
+        return (
+            f"CARTESIAN COORDINATES (ANGSTROEM)\n---------------------\nH 0 0 0\nH 0 0 {distance}\n\n"
+            f"*** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY {energy}\n"
+        )
+
+    def step(number, distance, energy):
+        return (
+            f"* RELAXED SURFACE SCAN STEP {number} *\n* Bond (0, 1) : {distance} *\n"
+            + cycle(0.58, -2.0)
+            + cycle(distance + 0.0001, energy)
+            + "THE OPTIMIZATION HAS CONVERGED\n"
+        )
+
+    start = (
+        "! RHF STO-3G Opt\nTotal Charge Charge .... 0\nMultiplicity Mult .... 1\n"
+        "Number of Electrons NEL .... 2\nHartree-Fock type HFTyp .... RHF\n"
+    )
+    body = start + step(1, 0.65, -1.08) + step(2, 0.74, -1.1) + step(3, 0.83, -1.06)
+    complete = body + "****ORCA TERMINATED NORMALLY****\n"
+    path.write_text(complete)
+    args = dict(
+        operation="import", engine="orca", source_path=path.name, parameters=dict(relaxed_scan=True)
+    )
+    saved = call(**args, output_path="relaxed.json")
+    assert "path" in saved, saved
+    result = call(operation="trajectory", path=saved["path"])
+    assert [f["energy_hartree"] for f in result["frames"]] == [-1.08, -1.1, -1.06]
+    assert [f["lowest_sampled"] for f in result["frames"]] == [False, True, False]
+    mid = result["frames"][1]
+    assert mid["scan_point"] == 2 and mid["frame_index"] == 1
+    assert mid["relative_energy_ev"] == pytest.approx(-0.02 * 27.211385)
+    target = mid["constraints"][0]
+    assert target["value"] == 0.74 and target["measured"] == pytest.approx(0.7401)
+    assert target["unit"] == "angstrom" and target["printed_atom_indices"] == [0, 1]
+    follow = dict(
+        operation="export_data",
+        format="xyz",
+        parameters=dict(
+            frame_index=1, optimization_candidate=dict(smiles="[H][H]", rmsd_angstrom=0.001)
+        ),
+    )
+    chosen = call(**follow, path=saved["path"], output_path="mid.extxyz")
+    assert "candidate_preview_template" in chosen, chosen
+    (origin,) = chosen["frame_origins"]
+    assert origin["scan_sample"]["energy_hartree"] == -1.1
+    assert origin["scan_sample"]["constraints"] == mid["constraints"]
+    atoms = read(root / chosen["path"])
+    assert (
+        atoms.info["cc_parent_scan_point"] == 2 and atoms.info["cc_parent_energy_hartree"] == -1.1
+    )
+    assert atoms.get_distance(0, 1) == pytest.approx(0.7401)
+    plan = dict(chosen["candidate_preview_template"], engine="orca", output_stem="new")
+    preview = call(**plan)
+    assert "selection" in preview, preview
+    plan["parameters"].update(
+        selection=preview["selection"],
+        review_only=False,
+        keywords="HF STO-3G Opt",
+        nprocs=1,
+        maxcore_mb=512,
+    )
+    (job,) = call(**plan)["candidates"]
+    deck = (root / job["artifact"]["path"]).read_text()
+    assert "0 1\n" in deck and "0.7401" in deck and "Scan" not in deck
+    scene = call(operation="scene", path=saved["path"])
+    scene["frames"][1][1][2] = 0.79
+    assert call(**follow, document=scene, output_path="edited.extxyz")["blockers"] == [
+        "edited_frame_cannot_retain_scan_energy"
+    ]
+    for damaged in (
+        body,
+        complete.replace("STEP 2", "STEP 4"),
+        complete.replace(cycle(0.7401, -1.1), "FINAL SINGLE POINT ENERGY -1.10\n"),
+        complete.replace("Bond (0, 1) : 0.74", "Bond (0, 1) : ****"),
+    ):
+        assert damaged != complete
+        path.write_text(damaged)
+        assert call(**args)["status"] == "blocked"
+    assert call(**follow, path=saved["path"], output_path="stale.extxyz")["blockers"] == [
+        "optimization_source_revision_mismatch"
+    ]
+    assert not (root / "stale.extxyz").exists()
+    path.write_text(complete + body)
+    assert call(**args)["status"] == "blocked"
+    prior = call(**args, segment_index=0)["document"]
+    assert prior["source"]["segment_index"] == 0 and prior["source"]["segment_count"] == 2
+    assert prior["source"]["normal_termination"] and prior["data"]["lowest_sampled_points"] == [2]

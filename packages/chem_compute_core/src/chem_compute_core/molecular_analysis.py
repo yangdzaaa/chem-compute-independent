@@ -540,6 +540,19 @@ def mode_view(document: dict[str, Any], digest: str, parameters: dict[str, Any])
     return MolecularScene.model_validate(view).model_dump(mode="json")
 
 
+def _internal_coordinate(atoms: Any, coordinate: list[int]) -> float | None:
+    if any(type(i) is not int or not 0 <= i < len(atoms) for i in coordinate):
+        raise ValueError("coordinate_atom_index_out_of_range")
+    if len(coordinate) == 2:
+        return float(atoms.get_distance(*coordinate))
+    if len(coordinate) == 3:
+        return float(atoms.get_angle(*coordinate))
+    try:
+        return float(atoms.get_dihedral(*coordinate))
+    except ZeroDivisionError:
+        return None
+
+
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
     contact_groups: list[list[int]] | None = None, contact_cutoff_angstrom: float | None = None,
     reference_energy_ev: float | None = None) -> dict[str, Any]:
@@ -547,6 +560,11 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
 
     data = document["data"]
     frames, energies = data.get("atomcoords", []), data.get("scfenergies", [])
+    scan = data.get("relaxed_scan_points") if document.get("source", {}).get("relaxed_scan") else None
+    if scan:
+        energies = data["scanenergies"]
+        if len(scan) != len(frames) or len(energies) != len(frames):
+            raise ValueError("scan_point_frame_count_mismatch")
     if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
         energies = []
     if contact_groups is not None or contact_cutoff_angstrom is not None:
@@ -565,23 +583,17 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
     rows = []
     for index, frame in enumerate(frames):
         atoms = Atoms(numbers=data["atomnos"], positions=frame)
-        measured = None
-        if coordinate:
-            if any(type(i) is not int or not 0 <= i < len(atoms) for i in coordinate):
-                raise ValueError("coordinate_atom_index_out_of_range")
-            if len(coordinate) == 2:
-                measured = float(atoms.get_distance(*coordinate))
-            elif len(coordinate) == 3:
-                measured = float(atoms.get_angle(*coordinate))
-            else:
-                try:
-                    measured = float(atoms.get_dihedral(*coordinate))
-                except ZeroDivisionError:
-                    measured = None
+        measured = _internal_coordinate(atoms, coordinate) if coordinate else None
         energy = energies[index] if aligned else None
         rows.append({"frame_index": index, "coordinates": frame, "energy_ev": energy,
             "relative_energy_ev": energy - reference if energy is not None and reference is not None else None,
             "coordinate": measured, "source_frame": index})
+        if scan:
+            point = scan[index]
+            rows[-1].update(scan_point=point["point"], energy_hartree=point["energy_hartree"],
+                            lowest_sampled=point["point"] in data["lowest_sampled_points"],
+                            constraints=[{**v, "measured": _internal_coordinate(atoms, v["printed_atom_indices"])}
+                                         for v in point["constraints"]])
         if contact_groups:
             from scipy.spatial import cKDTree
 

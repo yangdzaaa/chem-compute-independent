@@ -1406,6 +1406,9 @@ def optimization_frame(
         replay["task_id"] = pin["task_id"]
         if not source.get("path"):
             replay = dict(operation="from_task", engine=engine, task_id=pin["task_id"])
+    scan = source.get("relaxed_scan") is True
+    if scan:
+        replay["parameters"] = {"relaxed_scan": True}
     archived = service.execute(replay)
     current = archived.get("document", archived.get("result", {}))
     if (
@@ -1421,8 +1424,18 @@ def optimization_frame(
         or arrays.get("energy_scope", "molecular") != "molecular"
     ):
         raise ValueError("optimization_scene_inventory_mismatch")
-    record = reader(path, raw, segment_index=segment, irc_role="optimization")
-    numbers, final = record["frames"][-1]
+    if scan:
+        from chem_compute_core.molecular_analysis import trajectory
+
+        if scene.frames[index] != arrays["atomcoords"][index]:
+            raise ValueError("edited_frame_cannot_retain_scan_energy")
+        numbers, final = arrays["atomnos"], arrays["atomcoords"][-1]
+        record = dict(state=[arrays["charge"], arrays["mult"]], custom_isotopes=current["source"]["custom_isotopes"],
+                      isotope_masses_amu=arrays.get("atommasses"))
+        sampled = trajectory(current)["frames"][index]
+    else:
+        record = reader(path, raw, segment_index=segment, irc_role="optimization")
+        numbers, final = record["frames"][-1]
     if numbers != scene.atomnos or record.get("energy_scope", "molecular") != "molecular":
         raise ValueError("optimization_scene_inventory_mismatch")
     charge, mult = record["state"]
@@ -1451,6 +1464,9 @@ def optimization_frame(
         smiles=options["smiles"],
         rmsd_angstrom=options["rmsd_angstrom"],
     )
+    if scan:
+        origin["scan_point"] = sampled["scan_point"]
+        origin["energy_hartree"] = sampled["energy_hartree"]
     content, origins, settings = conformer_scene_xyz(
         scene.model_dump(mode="json"),
         [index],
@@ -1476,4 +1492,10 @@ def optimization_frame(
         matches_printed_final=scene.frames[index] == final,
         interpretation="trial_geometry_not_stationary_evidence",
     )
+    if scan:
+        origins[0].update(
+            state_source="printed_relaxed_scan_segment",
+            scan_sample={k: sampled[k] for k in ("scan_point", "constraints", "energy_hartree", "lowest_sampled")},
+            analysis_id=current["analysis_id"],
+        )
     return content, origins, settings

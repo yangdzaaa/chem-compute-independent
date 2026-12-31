@@ -59,6 +59,10 @@ H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩�
 
 扫描预览可在水分子输入的 `! HF STO-3G Opt`、`%maxcore 256` 后加入 `%geom Constraints { B 0 2 C } end Scan B 0 1 = 0.9, 1.1, 3 end end`，按 O、H、H 排列坐标。查看 `input_audit.constraints_requested`、`scan_requested` 及 `scan_point_count=3`，逐点检查优化收敛。内嵌坐标和 `xyzfile` 均按零基原子编号核对。这里只校验明确列出的索引和单坐标等步长扫描，范围、通配符及多维扫描需核对原文。轨道和 Hessian 必须来自不同文件，避免用同一名称的大小写变体。
 
+**在 ORCA 松弛扫描里选试算结构。** 使用 `visualization_molecular_analysis` 的 `operation=import, engine=orca, source_path=path.orca.out, parameters={"relaxed_scan":true}, output_path=relaxed.json`，默认只取末段；拼接日志须核实 `segment_index`、正常终止、点数和输入约束。显式视图依赖每点本身的坐标、SCF、最终能量、优化收敛与打印约束，缺失时不回退到前一步。随后 `trajectory, path=relaxed.json`：点号 scan_point 从 1 起，frame_index 与原子索引从 0 起；每点 constraints 的 value 是打印设定，measured 是对应坐标的实测值（二面角按 360° 周期核对）。核对 Hartree 原值和相对首点的 eV 差值。lowest_sampled 仅指已打印离散点中的最低能，不代表无约束驻点或稳定电子态。
+
+例如选 H₂ 第二点，使用 `export_data, path=relaxed.json, format=xyz, output_path=mid.extxyz, parameters={"frame_index":1,"optimization_candidate":{"smiles":"[H][H]","rmsd_angstrom":0.001}}`。检查 frame_origins 的 scan_sample；在 candidate_preview_template 中补 engine 与 output_stem，复核电荷、自旋、原子顺序再另设优化参数，不沿用扫描约束。必须保留原日志复核，编辑后的坐标不继承该点能量。
+
 ```json mcp=chem_compute_project_prepare case=orca_constrained_scan
 {"project_root":"/path/to/project","task_id":"audit-orca-scan","engine":"orca","input_path":"water-scan.inp","resources":{"nodes":1,"ntasks":1,"mem":"1GB"},"execute":false}
 ```

@@ -629,8 +629,13 @@ def conformer_scene_xyz(
             f'cc_parent_sha256=sha256:{digest} cc_parent_frame_index={frame}'
         )
         if candidate_origin is not None:
-            header += (f' cc_parent_segment_index={origin["segment_index"]}'
-                       ' cc_state_source=printed_optimization_segment cc_geometry=trial')
+            header += f' cc_parent_segment_index={origin["segment_index"]} cc_geometry=trial'
+            if "scan_point" in origin:
+                header += (f' cc_parent_scan_point={origin["scan_point"]}'
+                           f' cc_parent_energy_hartree={origin["energy_hartree"]}'
+                           ' cc_state_source=printed_relaxed_scan_segment')
+            else:
+                header += ' cc_state_source=printed_optimization_segment'
         displacement = {}
         if mode_extrema:
             signed = origin["amplitude_angstrom"] * (1 if index == indices[0] else -1)

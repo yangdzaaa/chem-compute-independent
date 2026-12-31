@@ -501,11 +501,22 @@ class ProjectAnalysisService:
             raw, digest = self._source(path)
             task = self._task_source(request, digest=digest)[0] if "task_id" in request else {}
             version, reader = self.readers[engine]
-            # Content + reader version identifies reuse; unchanged import never reruns a parser.
-            key = molecular.identity([digest, engine, version, path, request.get("segment_index"), task])
+            options = request.get("parameters") or {}
+            read_options: dict[str, Any] = {}
+            if request.get("segment_index") is not None:
+                read_options["segment_index"] = request["segment_index"]
+            # Keep the default import cache and cclib operations separate
+            # from the explicitly requested one-frame-per-scan-point view.
+            cache_identity = [digest, engine, version, path, request.get("segment_index"), task]
+            if "relaxed_scan" in options:
+                if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
+                    raise ValueError("explicit_orca_relaxed_scan_import_required")
+                read_options["relaxed_scan"] = True
+                cache_identity.append("orca.relaxed_scan.v1")
+            key = molecular.identity(cache_identity)
 
             def parse():
-                parsed = reader(path, raw, **({"segment_index": request["segment_index"]} if request.get("segment_index") is not None else {}))
+                parsed = reader(path, raw, **read_options)
                 source = parsed["source"]
                 if source.get("sha256", digest) != digest or source.get("path", path) != path:
                     raise ValueError("analysis_source_identity_mismatch")

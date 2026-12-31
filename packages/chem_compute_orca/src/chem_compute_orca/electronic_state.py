@@ -32,7 +32,7 @@ _SCF = re.compile(r"(?i)\bSCF CONVERGED AFTER\b")
 _FAILED = re.compile(r"(?i)\bSCF (?:(?:HAS )?NOT CONVERGED|DID NOT CONVERGE|FAILED)\b")
 
 
-def _scan_point_atoms(point: str) -> list[int] | None:
+def _scan_point_frame(point: str) -> tuple[list[int], list[list[float]], float] | None:
     """A step's final electronic result must be supported inside that step."""
     if OPTIMIZATION_CONVERGED not in point or SCAN_FAILURE.search(point) or _FAILED.search(point):
         return None
@@ -53,7 +53,7 @@ def _scan_point_atoms(point: str) -> list[int] | None:
         return None
     if not all(math.isfinite(v) for row in coords for v in row):
         return None
-    return atoms
+    return atoms, coords, records[-1][1]
 
 
 def _spin_table(tail: str) -> dict[str, Any]:
@@ -109,7 +109,7 @@ def orbital_links(segment: str, issues: list[str]) -> dict[str, str]:
 
 
 def read_state(
-    text: str, index: int | None, *, _bounds: tuple[list[tuple[int, int]], int] | None = None,
+    text: str, index: int | None, *, include_scan: bool = False, _bounds: tuple[list[tuple[int, int]], int] | None = None,
 ) -> dict[str, Any]:
     segment, source = current_segment(text, index, _bounds=_bounds)
     if contains_gaussian_output(segment):
@@ -163,6 +163,7 @@ def read_state(
         contiguous = all(step[1] is not None and int(step[1]) == n for n, step in enumerate(steps, 1))
         prefix = 0
         atoms = None
+        points = []
         for n, step in enumerate(steps, 1):
             stop = steps[n].start() if n < len(steps) else len(segment)
             block = segment[step.end():stop]
@@ -172,9 +173,13 @@ def read_state(
             if issue := coordinate_evidence.get("coordinate_error"):
                 issues.append(issue)
                 break
-            ordered = _scan_point_atoms(block)
-            if step[1] is None or int(step[1]) != n or not ordered:
+            observed = _scan_point_frame(block)
+            if step[1] is None or int(step[1]) != n or observed is None:
                 break
+            ordered, coordinates, point_energy = observed
+            if include_scan:
+                points.append(dict(point=n, frame_index=n - 1, energy_hartree=point_energy,
+                                   positions_angstrom=coordinates, constraints=coordinate_evidence.get("coordinates", [])))
             if atoms is not None and atoms != ordered:
                 # With no atom map there is no defensible choice of which
                 # inventory belongs to the intended scan.
@@ -194,6 +199,8 @@ def read_state(
         if "CARTESIAN COORDINATES (ANGSTROEM)" not in current or SCAN_FAILURE.search(current):
             issues.append("scan_endpoint_unverified")
         if not issues and prefix == len(steps):
+            if include_scan:
+                result["scan_points"] = points
             result["scan_endpoint"] = {"point": int(steps[-1][1]), "energy_hartree": energy}
     if issues:
         return result
@@ -202,6 +209,8 @@ def read_state(
     ))
     result.update(orbital_links(segment, issues))
     record = _observe(segment, "boundary_observation")
+    if include_scan and "isotope_masses_amu" in record:
+        result["isotope_masses_amu"] = record["isotope_masses_amu"]
     counts = printed_state_values(segment, "Number of Electrons", 0)
     references = set(re.findall(r"(?im)^[ \t]*Hartree-Fock type\s+HFTyp\s+\.+\s+(\w+)", segment))
     if len(counts) > 1 or None in counts:
