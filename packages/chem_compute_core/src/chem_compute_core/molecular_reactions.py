@@ -1097,7 +1097,19 @@ def _saved_followups(
         return {key: value[key] for key in allowed if key in value}
 
     members = []
+    combined = links.get("scope") == "combined_optimization_frequency"
     for item in links["conformers"]:
+        if combined:
+            # The optimization input may have been titled before relaxation.
+            # Its own printed title and the new child's title are independent.
+            member = pinned(item["optimization"])
+            if not item.get("candidate_id") or item["single_point"].get("candidate_id") != item["candidate_id"]:
+                raise ValueError("followup_single_point_candidate_mismatch")
+            member["degeneracy"] = item["degeneracy"]
+            if corrected:
+                member["single_point"] = pinned(item["single_point"])
+            members.append(member)
+            continue
         member = pinned(item)
         if not member.get("candidate_id"):
             raise ValueError("pinned_followup_sources_required")

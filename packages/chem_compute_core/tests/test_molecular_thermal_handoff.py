@@ -6526,7 +6526,45 @@ def test_selected_optimization_only_sp_reopens_no_frequency_or_thermal_claim(ana
     )
     assert last[head.index("degeneracy")] is None
     book.close()
+    joint = deepcopy(review)
+    policy = joint["parameters"]["followup_review"]
+    policy.update(use_optimization_frequencies=True, degeneracies={})
+    assert call(**joint)["followup_review"]["reason"] == "explicit_candidate_degeneracies_required"
+    policy["degeneracies"] = {job["candidate_id"]: 1}
+    joint_log = call(**joint, output_path=stem + "-joint.json")
+    opened = call(operation="load", path=joint_log["path"])
+    assert opened["document"]["followup_review"]["scope"] == "combined_optimization_frequency"
+    cases = opened["ensemble_templates"]
+    for key, energy in (("thermal", -74.99), ("corrected", -75.19)):
+        case = cases[key]
+        settings = case["parameters"]
+        settings.update(reference="1atm", target="1atm", temperature_k=298.15)
+        settings["species"]["molecule"]["rmsd_angstrom"] = 0.001
+        if key == "corrected":
+            settings["single_point_model"]["max_rmsd_angstrom"] = 0.001
+        table = call(operation="reaction_free_energies", **case)
+        assert table["status"] == "complete", table
+        (row,) = table["conformers"]
+        assert row["candidate_id"] == "a" * 64 and row["segment_index"] == 0
+        assert row["g_hartree"] == pytest.approx(energy)
+    assert row["single_point"]["candidate_id"] == row["optimized_id"] == job["candidate_id"]
+    wrong = deepcopy(cases["corrected"])
+    wrong["parameters"]["temperature_k"] = 333.15
+    check = call(operation="reaction_free_energies", **wrong)
+    assert check["status"] == "blocked"
+    assert check["conformers"][0]["reason"] == "temperature_or_reference_pressure_mismatch"
+    assert "g_hartree" not in check["ensembles"]["molecule"]
+    call(operation="export_data", path=joint_log["path"], format="xlsx", output_path=stem + "-joint.xlsx")
+    book = load_workbook(root / (stem + "-joint.xlsx"), read_only=True)
+    head, first, last = book["Followup links"].values
+    assert first[head.index("scope")] == "combined_optimization_frequency"
+    assert first[head.index("source_candidate_id")] == "a" * 64
+    assert last[head.index("source_candidate_id")] == job["candidate_id"]
+    book.close()
     path.write_text(output.replace("0.97", "1.42"))
+    changed = call(operation="reaction_free_energies", **cases["corrected"])
+    assert changed["conformers"][0]["reason"] == "single_point_source_revision_mismatch"
+    assert call(**joint)["followup_review"]["reason"] == "single_point_geometry_mismatch"
     assert call(**review)["followup_review"]["reason"] == "single_point_geometry_mismatch"
     path.write_text(output)
     request = reviewed["document"]["rows"][0]["optimization"]["followup_request"]

@@ -591,7 +591,7 @@ def _unavailable_child(service: Any, output: dict[str, Any]) -> dict[str, Any]:
 
 def _review_children(
     service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
-    output: dict[str, Any] | None, *, allow_rejection: bool,
+    output: dict[str, Any] | None, *, allow_rejection: bool, combined: bool = False,
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
     from chem_compute_core.molecular_irc import check_model, check_spin, verify_thermal_source
@@ -619,7 +619,7 @@ def _review_children(
 
     point_only = settings.get("followup_kind") == "single_point"
     if point_only:
-        parent = read(member["optimization"], "optimization")
+        parent = read(member["optimization"], "stationary" if combined else "optimization")
         z, reference = parent["frames"][-1]
         order = member["optimization"].get("atom_map", list(range(len(z))))
         z, reference = [z[i] for i in order], [reference[i] for i in order]
@@ -730,7 +730,10 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if archived:
         policy, _ = _frequency_plan(service, policy)
     completion = isinstance(policy, dict) and "single_point_completion" in policy
-    point_only = isinstance(policy, dict) and set(policy) == {"candidates", "max_rmsd_angstrom"}
+    combined = (isinstance(policy, dict) and policy.get("use_optimization_frequencies") is True
+                and set(policy) == {"candidates", "degeneracies", "max_rmsd_angstrom", "use_optimization_frequencies"})
+    electronic_only = isinstance(policy, dict) and set(policy) == {"candidates", "max_rmsd_angstrom"}
+    point_only = electronic_only or combined
     if not point_only and (not isinstance(policy, dict)
             or set(policy) - {"single_point_completion"} != {"candidates", "degeneracies", "max_rmsd_angstrom"}):
         raise ValueError("explicit_followup_review_required")
@@ -749,7 +752,7 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         raise ValueError("single_point_only_review_without_degeneracies_required" if not point_only
                          else "explicit_followup_review_required")
     weights = policy.get("degeneracies", {})
-    if not point_only and (not isinstance(weights, dict) or set(weights) != set(keys)
+    if not electronic_only and (not isinstance(weights, dict) or set(weights) != set(keys)
             or any(type(n) is not int or n < 1 for n in weights.values())):
         raise ValueError("explicit_candidate_degeneracies_required")
     limit = policy["max_rmsd_angstrom"]
@@ -860,7 +863,10 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             parent = {k: v for k, v in parent.items() if v is not None}
         if point_only:
             member = {"candidate_id": title, "optimization": parent, "single_point": paired["single_point"]}
-            check = _review_children(service, engine, settings, member, limit, point_output, allow_rejection=False)
+            if combined:
+                member["degeneracy"] = weights[title]
+            check = _review_children(service, engine, settings, member, limit, point_output,
+                                     allow_rejection=False, combined=combined)
             inventory.append({"candidate_id": title, "single_point_output": indices["single_point"],
                               "max_rmsd_angstrom": limit, **check})
             conformers.append(member)
@@ -906,12 +912,13 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     }
     if "spin_tolerance" in settings:
         levels["electronic_model"]["spin_tolerance"] = settings["spin_tolerance"]
-    if point_only:
+    if electronic_only:
         molecule.pop("role")
     return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
             "molecule": molecule, **levels, "scientifically_qualified": False,
             **({"single_point_inventory": inventory} if completion or point_only else {}),
-            **({"scope": "electronic_energy_only_not_thermochemistry"} if point_only else {}),
+            **({"scope": "electronic_energy_only_not_thermochemistry"} if electronic_only else {}),
+            **({"scope": "combined_optimization_frequency"} if combined else {}),
             **({"frequency_summary": original["frequency_summary"]} if archived else {})}
 
 

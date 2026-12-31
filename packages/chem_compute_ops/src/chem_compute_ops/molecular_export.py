@@ -69,11 +69,15 @@ def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
         yield context
         return
     for index, (match, member) in enumerate(zip(links["matches"], links["conformers"], strict=True)):
+        if links.get("scope") == "combined_optimization_frequency":
+            context["scope"] = links["scope"]
         title = member["candidate_id"]
         if title != match["candidate_id"]:
             raise ValueError("followup_export_candidate_mismatch")
         for role in ("optimization", "frequency", "single_point"):
-            if role == "frequency" and links.get("scope") == "electronic_energy_only_not_thermochemistry":
+            if role == "frequency" and links.get("scope") in (
+                "electronic_energy_only_not_thermochemistry", "combined_optimization_frequency",
+            ):
                 continue
             if role == "single_point" and role not in member:
                 continue
@@ -868,7 +872,8 @@ def molecular_sheets(book, document):
                 ["status", "reason", "engine", "conformer_index", "candidate_id", "degeneracy",
                  "role", "output", "path", "segment_index", "source_candidate_id", "atom_map",
                  "max_rmsd_angstrom", "level", "energy_hartree", "expected_sha256", "expected_segment_sha256",
-                 "task_id", "task_analysis_id", "calculation_id", "scientifically_qualified", "analysis_id"],
+                 "task_id", "task_analysis_id", "calculation_id", "scientifically_qualified", "analysis_id",
+                 *(["scope"] if document["followup_review"].get("scope") == "combined_optimization_frequency" else [])],
                 _followup_rows(document),
             )
             if inventory := document["followup_review"].get("single_point_inventory"):
