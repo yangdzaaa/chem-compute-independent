@@ -94,7 +94,7 @@ def path_figure(
         name: {k: rows[name][k] for k in (
             "evidence", "reference_stoichiometry", "delta_static_ev", "delta_frequency_ev",
             "delta_reference_ev", "delta_g_ev", "energy_reference", "reference_state", "system_ref",
-            "adsorbate_harmonics",
+            "adsorbate_harmonics", "reference_corrections",
         ) if k in rows[name]}
         for name in sorted({key for s in steps for key in s["stoichiometry"]})
     }

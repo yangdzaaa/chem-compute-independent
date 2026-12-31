@@ -17,7 +17,7 @@ from chem_compute_vasp.calculation_analysis import (
 )
 from chem_compute_vasp.force_metrics import poscar_mask_text
 
-from .free_energy_checks import formula_counts
+from .free_energy_checks import formula_counts, reference_ledger
 
 Record = dict[str, Any]
 
@@ -91,9 +91,15 @@ class StaticArchive:
         row = dict(state)
         adsorbed = dict(self._read(row.pop("vasp_static")), state_id=name, system_ref=system)
         support = dict(self._read(self.table["supports"][system]), system_ref=system)
-        references = {
-            key: dict(self._read(self.table["references"][key]), state_id=key) for key in refs
-        }
+        references = {}
+        for key in refs:
+            location = self.table["references"][key]
+            if not isinstance(location, dict):
+                raise ValueError("invalid_reference_source:" + key)
+            source = {k: v for k, v in location.items() if k != "thermal_correction"}
+            references[key] = dict(self._read(source), state_id=key)
+            if "thermal_correction" in location:
+                references[key]["thermal_correction"] = location["thermal_correction"]
         # Use exact atom counts; a slab with the same reduced formula but a
         # different thickness cannot be subtracted as the same support.
         issue = "vasp_static_support_or_adsorbate_composition_mismatch"
@@ -110,11 +116,31 @@ class StaticArchive:
         if "converged" not in row:
             row["converged"] = all(p["electronic_converged"] for p in (adsorbed, support, *references.values()))
             row["convergence_basis"] = "static_electronic_only"
+        ledger = reference_ledger(row, references, {key: float(n) for key, n in refs.items()})
+        if ledger:
+            if "delta_reference_ev" in row or "reference_corrections" in row:
+                raise ValueError("choose_shared_or_per_state_reference_correction")
+            formulas = row.get("reference_formulas", {})
+            if not isinstance(formulas, dict):
+                raise ValueError("invalid_reference_formulas")
+            # A chemical key (H2, CO, ...) already claims a composition.
+            # Only fill missing non-formula aliases from the checked gas term.
+            row["reference_formulas"] = dict(formulas)
+            for key, item in ledger.items():
+                try:
+                    formula_counts(key, "not_a_formula")
+                except ValueError:
+                    row["reference_formulas"].setdefault(key, item["source"]["formula"])
+            row["reference_corrections"] = ledger
+            row["delta_reference_ev"] = math.fsum(item["signed_ev"] for item in ledger.values())
         evidence = row.get("evidence")
         if isinstance(evidence, str):
             evidence = [evidence]
-        if not isinstance(evidence, list) or not evidence:
+        if "evidence" not in row and ledger and "vasp_adsorbate_harmonics" in row:
+            evidence = []  # Both nonstatic terms bring their own source references.
+        elif not isinstance(evidence, list) or not evidence:
             raise ValueError("vasp_free_energy_correction_evidence_required")
+        evidence = [*evidence, *(item["source"]["evidence_ref"] for item in ledger.values())]
         points = [adsorbed, support, *references.values()]
         row["evidence"] = [*evidence, *(p["artifact_sha256"] for p in points)]
         if "vasp_adsorbate_harmonics" in row:

@@ -103,7 +103,7 @@ def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[s
             raise ValueError(f"site_support_mismatch:{name}")
         if "delta_frequency_ev" not in row:
             raise ValueError(f"missing_frequency_correction:{name}")
-        if config.energy_kind == "electronic" and row["delta_frequency_ev"] != 0:
+        if config.energy_kind == "electronic" and (row["delta_frequency_ev"] != 0 or row.get("reference_corrections")):
             raise ValueError(f"electronic_comparison_contains_thermal_term:{name}")
         if not row.get("net_formula"):
             raise ValueError(f"site_metal_formula_required:{name}")

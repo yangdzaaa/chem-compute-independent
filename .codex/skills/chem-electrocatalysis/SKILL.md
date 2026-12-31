@@ -181,6 +181,26 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 静态能依次为 −100、−10、−105.2、−110.6 eV 时，两态静态差分别为 −0.20、−0.60 eV，加热校正后为 −0.09、−0.38 eV。在 0.15 V vs RHE，第二次加氢的 ΔG 为 −0.14 eV。读取 `rows[].static_sources` 的目录、来源与 SHA-256；路径图中按 `datasets[].source.analysis_input_identity[态名].static_origins` 回查。相同来源只在单次调用内复用。检查方法、参考能标、裸表面组成和实际超胞、晶面、覆盖度；元素数吻合不等于结构相同。自动给出的收敛状态只针对静态电子步，不验证热修正或弛豫收敛。
 
+### 多个覆盖度共用气相参照修正
+
+若已知与静态参照同一物种、同一计量单位的 **G° − E(σ→0)**，可在
+`vasp_sources.references.H2` 的原 `task_id` 或 `source_dir` 旁加一项：
+
+```json
+{"thermal_correction":{"kind":"standard_gibbs_minus_electronic","formula":"H2",
+ "value":-0.02,"unit":"eV","temperature_k":300,"reference_state":"CHE",
+ "standard_state":"gas 1 bar","evidence_ref":"synthetic gas table"}}
+```
+
+从引用此参照的各行删除 `delta_reference_ev`。一行涉及多种参照时，每项
+都要提供可追查的修正，不能把未知项当零。上面是合成测试值；单位按整份
+参照化学式用 eV 或 kJ/mol。半个 H₂ 的系数是 −1/2，故修正为 +0.01 eV；
+整份为 +0.02 eV，不能再乘吸附数或电荷。不要填总 G、吸附态振动项或
+电位/pH 修正。标准态由使用者给定，不据文字自动换算压力或浓度。查看
+`rows[].reference_corrections` 和图中同名来源核对原值、静态文件摘要、
+`coefficient` 与 `signed_ev`。若同时用下述局域频率，两部分各自提供证据；
+否则保留手填振动项的证据。
+
 ### 用冻结基底的局域频率取代手录振动项
 
 在上例中，若 one-freq 以同一 Pt₂H 结构固定前两个 Pt，仅 H 的三个方向可动，可从 H* 行删除 `delta_frequency_ev` 和 `imaginary_modes`，加入以下字段。H₂* 行同理，改用 two-freq、索引 [3,4]。保留 `vasp_static`、`delta_reference_ev` 及其独立证据。

@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterable, Mapping
 from fractions import Fraction
 from functools import lru_cache
+from typing import Any
 
 from chem_compute_core.energy_evidence import (
     energy_evidence_issue,
@@ -78,6 +79,42 @@ def support_composition(row: Mapping[str, object]) -> dict[str, int] | None:
     return ratio
 
 
+def reference_ledger(
+    row: Mapping[str, object], points: dict[str, dict[str, Any]], coefficients: Mapping[str, float],
+) -> dict[str, dict[str, Any]]:
+    """Signed per-reference G°-E, not a total G or an extra correction per adsorbate."""
+    if not any("thermal_correction" in point for point in points.values()):
+        return {}
+    from .bridge_thermochemistry import EV_TO_KJ_MOL
+
+    if signed_energy_kind(row) == "electronic":
+        raise ValueError("reference_correction_requires_gibbs_basis")
+    fields = {"kind", "value", "unit", "temperature_k", "reference_state", "formula",
+              "standard_state", "evidence_ref"}
+    ledger = {}
+    for name, point in points.items():
+        term = point.get("thermal_correction")
+        issue = f"reference_correction_missing_or_incompatible:{name}"
+        if (
+            not isinstance(term, dict) or set(term) != fields
+            or term["kind"] != "standard_gibbs_minus_electronic"
+            or term["unit"] not in ("eV", "kJ/mol")
+            or type(term["value"]) not in (int, float) or not math.isfinite(term["value"])
+            or type(term["temperature_k"]) not in (int, float)
+            or term["temperature_k"] != row.get("temperature_k")
+            or term["reference_state"] != row.get("reference_state")
+            or any(not isinstance(term[k], str) or not term[k].strip()
+                   for k in ("reference_state", "standard_state", "evidence_ref"))
+            or formula_counts(term["formula"], issue) != formula_counts(point.get("formula"), issue)
+        ):
+            raise ValueError(issue)
+        factor = coefficients[name]
+        value = term["value"] / (EV_TO_KJ_MOL if term["unit"] == "kJ/mol" else 1)
+        ledger[name] = dict(source=term, coefficient=factor, per_reference_ev=value,
+                            signed_ev=factor * value, artifact_sha256=point["artifact_sha256"])
+    return ledger
+
+
 def check_static_series(rows: Iterable[Mapping[str, object]]) -> bool | None:
     """Reconcile individually checked points when their signed energies are combined."""
     shared: dict[tuple[str, object], dict[str, object]] = {}
@@ -105,6 +142,10 @@ def check_static_series(rows: Iterable[Mapping[str, object]]) -> bool | None:
             if role == "adsorbed":
                 continue
             prior = shared.setdefault(key, {})
+            if role == "reference" and "thermal_correction" in point:
+                term = point["thermal_correction"]
+                if not same_evidence_value(prior.setdefault("thermal_correction", term), term):
+                    raise ValueError(f"reference_correction_source_mismatch:{label}")
             for layer in energy_source_layers(point):
                 for field in ("energy_ev", "energy_reference", "energy_kind", "method_version",
                               "geometry_hash", "settings", "atom_order", "constraints"):

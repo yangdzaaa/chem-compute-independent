@@ -1379,7 +1379,7 @@ def _total_energy_observation(point: dict[str, object], source: dict[str, object
 
 def check_static_sources(row: Mapping[str, object]) -> None:
     """Recompute the signed electronic term on a common, uncorrected energy scale."""
-    from .free_energy_checks import check_energy_context, formula_counts
+    from .free_energy_checks import check_energy_context, formula_counts, reference_ledger
 
     sources = row.get("static_sources")
     coeffs = row.get("reference_stoichiometry")
@@ -1406,6 +1406,14 @@ def check_static_sources(row: Mapping[str, object]) -> None:
                 not _finite_number(layer["temperature_k"]) or layer["temperature_k"] != row.get("temperature_k")
             ):
                 raise ValueError("periodic_static_temperature_mismatch")
+    ledger = reference_ledger(row, sources["references"], coeffs)
+    if (ledger or "reference_corrections" in row) and (
+        not ledger or not same_evidence_value(ledger, row.get("reference_corrections"))
+        or not same_evidence_value(math.fsum(t["signed_ev"] for t in ledger.values()),
+                                   row.get("delta_reference_ev"))
+        or any(t["source"]["evidence_ref"] not in evidence for t in ledger.values())
+    ):
+        raise ValueError("reference_correction_replay_mismatch")
     adsorbate = points[0]
     for layer in reaction_source_layers(adsorbate):
         if (row.get("sites") or row.get("site")) and layer.get("endpoint_contact_state") == "no_contact":
