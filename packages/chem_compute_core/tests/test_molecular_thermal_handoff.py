@@ -1689,6 +1689,21 @@ def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, e
     view = call(**replay)
     assert view["status"] == "matched", view["blockers"]
     assert view["path_scene"]["document"]["source"]["witnesses"]["product"]["optimization"]["path"] == product["path"]
+    # Keep the standalone product valid. The TS witness has its own source pins
+    # and must be checked even when both requests reuse the same parsed files.
+    stale_witness = deepcopy(handoff)
+    path_spec = stale_witness["parameters"]["species"]["ts"]["conformers"][0]["irc"]
+    path_spec["sources"]["product"]["optimization"]["expected_segment_sha256"] = "0" * 64
+    wrong_path = call(operation="irc_endpoints", engine=engine, parameters=path_spec)
+    assert wrong_path["blockers"] == ["optimization_segment_revision_mismatch"]
+    wrong_barrier = call(**stale_witness)
+    assert wrong_barrier["reactions"][0]["status"] == "blocked"
+    assert wrong_barrier["conformers"][-1]["irc"]["blockers"] == wrong_path["blockers"]
+    path_spec["sources"]["product"]["optimization"] = {**product, "candidate_id": "different-product"}
+    wrong_candidate = call(**stale_witness)
+    assert wrong_candidate["reactions"][0]["status"] == "blocked"
+    assert wrong_candidate["conformers"][-1]["irc"]["blockers"] == ["optimization_candidate_title_missing_or_mismatched"]
+    assert call(**handoff)["reactions"][0]["status"] == "complete"
     settings["minima"]["product"]["expected_segment_sha256"] = "0" * 64
     wrong = call(**request)
     assert wrong["directions"]["forward"]["reason"] == "frequency_segment_revision_mismatch"

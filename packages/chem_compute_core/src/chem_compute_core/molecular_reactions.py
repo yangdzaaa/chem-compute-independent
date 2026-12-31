@@ -722,6 +722,7 @@ def _bind_frequency(frequency, optimized, reference):
         raise ValueError("optimization_frequency_geometry_mismatch")
     return {
         **{key: optimized[key] for key in ("path", "sha256", "reader", "route", "segment")},
+        **({"echoed_candidate_id": optimized["echoed_candidate_id"]} if optimized.get("echoed_candidate_id") else {}),
         "atom_map": order,
         "max_rmsd_angstrom": maximum,
         "rmsd_limit_angstrom": threshold,

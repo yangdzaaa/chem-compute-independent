@@ -422,9 +422,11 @@ def _match(params, read, result):
             data.get("trajectory", {}).get("sha256") != spec["expected_trajectory_sha256"]
         ):
             raise ValueError(role + "_trajectory_revision_mismatch")
-        expected_optimization = (spec.get("optimization") or {}).get("expected_sha256")
-        if expected_optimization and (data.get("optimization") or {}).get("sha256") != expected_optimization:
-            raise ValueError(role + "_optimization_revision_mismatch")
+        if "optimization" in spec:
+            reference, linked = spec["optimization"], data.get("optimization")
+            if not linked or ("expected_sha256" in reference and linked.get("sha256") != reference["expected_sha256"]):
+                raise ValueError(role + "_optimization_revision_mismatch")
+            verify_thermal_source(reference, linked, "optimization")
         if model is not None:
             try:
                 check_model(data["route"], model)
