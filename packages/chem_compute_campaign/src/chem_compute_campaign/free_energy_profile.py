@@ -31,6 +31,7 @@ from .free_energy_checks import (
     support_composition,
     support_ratio,
 )
+from .free_energy_coverage import CoverageSeries, coverage_table
 from .free_energy_response import PotentialComparison, compare_potentials
 
 
@@ -210,7 +211,13 @@ class CHEProfile(_ProfileInput):
     reference: Reservoir
     reference_ref: str = Field(min_length=1, max_length=256, pattern=r"\S")
     conditions: list[Reservoir] = Field(min_length=1, max_length=6)
-    counts: dict[str, Consumption] = Field(min_length=2, max_length=24)
+    counts: dict[str, Consumption] = Field(
+        min_length=1, max_length=24, description="At least two states except for a single coverage average.",
+    )
+    coverage_series: CoverageSeries | None = Field(
+        default=None, description="Report cell totals, per-adsorbate means and adjacent increments "
+        "for named configurations on the same verified cell. Never assume a missing predecessor.",
+    )
     support_zero: SupportZero | None = Field(
         default=None, description="Optional bare cell from a named, checked static adsorption row. "
         "Use a distinct state_id in the path and counts with zero protons/electrons. "
@@ -231,6 +238,12 @@ class CHEProfile(_ProfileInput):
         "electron_shift_ev and proton_shift_ev. Only sum steps with compatible path references. "
         "Thermodynamics only, no selectivity.",
     )
+
+    @model_validator(mode="after")
+    def sufficient_states(self) -> CHEProfile:
+        if len(self.counts) < 2 and not self.coverage_series:
+            raise ValueError("che_profile_requires_two_states")
+        return self
 
 
 def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str | None:
@@ -670,6 +683,12 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     else:
         chart = path_figure(config.plot_path_id, series, lookup, reference.model_dump(),
                             config.reference_ref, baseline["method_profile"], temperature)
+    if config.coverage_series:
+        chart["coverage_energy_table"] = coverage_table(
+            config.coverage_series, lookup,
+            {name: (value.electrons, value.protons) for name, value in config.counts.items()},
+            series, reference.model_dump(), config.reference_ref, temperature,
+        )
     if config.potential_comparison is not None:
         chart["potential_comparison"] = compare_potentials(
             config.potential_comparison, series, temperature,

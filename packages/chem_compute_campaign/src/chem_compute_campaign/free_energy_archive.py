@@ -30,6 +30,7 @@ class StaticArchive:
         self.table = request["vasp_sources"]
         self.profile = request["method_profile"]
         self.temperature = request["temperature_k"]
+        self.coverage = "coverage_series" in request.get("che_profile", {})
         self.assess = assess
         self.cache: dict[str, Record] = {}
         self.structures: dict[str, str] = {}
@@ -64,6 +65,8 @@ class StaticArchive:
                            if Path(key).parent == Path(result["input_dir"])},
             method_profile_source=result["method_profile_source"], warnings=result["warnings"],
         )
+        if self.coverage:
+            point["cell_ang"] = atoms.cell.array.tolist()
         # Keep declared source metadata attached for the existing cross-role
         # checks. The table's common reference must not mask a conflicting one.
         spec = result["assessed_spec"]

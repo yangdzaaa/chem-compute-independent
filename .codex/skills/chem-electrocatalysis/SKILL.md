@@ -181,6 +181,26 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 静态能依次为 −100、−10、−105.2、−110.6 eV 时，两态静态差分别为 −0.20、−0.60 eV，加热校正后为 −0.09、−0.38 eV。在 0.15 V vs RHE，第二次加氢的 ΔG 为 −0.14 eV。读取 `rows[].static_sources` 的目录、来源与 SHA-256；路径图中按 `datasets[].source.analysis_input_identity[态名].static_origins` 回查。相同来源只在单次调用内复用。检查方法、参考能标、裸表面组成和实际超胞、晶面、覆盖度；元素数吻合不等于结构相同。自动给出的收敛状态只针对静态电子步，不验证热修正或弛豫收敛。
 
+### 对照整胞、平均与第 n 个吸附物的增量
+
+在上述 `che_profile` 内加入下列可选字段。以下假定每胞有四个可用位置，
+每个 H 占一个位置；这与反应守恒账中把整个晶胞记为一个 M 池不同。
+按真实构型明确给出单位组成、分子数和位点规则，不从标签猜覆盖度。
+
+```json
+{"coverage_series":{"unit_formula":"H","sites_per_cell":4,"sites_per_adsorbate":1,
+ "site_basis_ref":"synthetic four sites","adsorbate_counts":{"H*":1,"H2*":2}}}
+```
+
+查看 `che_profile.coverage_energy_table.rows`。同一胞的能量只计一次；
+静态与各工况自由能分别报告整胞、除以 n 的平均值及与 n−1 态的差值。
+例如 0.15 V vs RHE 的 H₂* 结果为 −0.08、−0.04、−0.14 eV。只有第
+六个吸附态而缺第五个时，可仅给该态，平均值可用但增量为空。
+同一计数允许多个已选构型；若 n−1 不唯一，在 `coverage_series` 内用
+`"predecessors":{"H2*":"H*"}` 选实际前态，否则不报该增量。该差值
+属于指定构型，不表示自动找到了最低能排布、过渡态或平衡覆盖度。
+不同晶胞尺寸、位点规则或温度分开制表。
+
 ### 从裸面起算第一步，不另填零能量态
 
 沿用上面已核验的合成例，在 `che_profile` 中加入
