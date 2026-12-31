@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 
 
 def groups(selection: JsonDict, atoms: int) -> tuple[list[int], list[int], bool]:
@@ -40,6 +42,47 @@ def curves(
     )
 
 
+def observe_population(
+    state: JsonDict,
+    occupancy: NDArray[np.int64],
+    reference: Sequence[int],
+    times: NDArray[np.float64] | None,
+) -> None:
+    """Retain only the sparse occupancy histogram and the final left-held state."""
+    rows = state.setdefault("rows", {})
+    offset = state.get("frames", 0)
+    numbers, first, counts = np.unique(occupancy, return_index=True, return_counts=True)
+    for number, flat, count in zip(numbers, first, counts, strict=True):
+        frame, site = divmod(int(flat), len(reference))
+        key = str(number)
+        if key not in rows:
+            rows[key] = dict(
+                neighbors=int(number),
+                site_frames=0,
+                first_frame=offset + frame,
+                first_reference=reference[site],
+            )
+        rows[key]["site_frames"] += int(count)
+    state["frames"] = offset + len(occupancy)
+    if times is not None:
+        if "last_time" in state:
+            dt = float(times[0]) - state["last_time"]
+            for key, sites in state["last"].items():
+                rows[key]["site_ps"] += sites * dt
+        weights = np.repeat(np.diff(times), len(reference))
+        elapsed = np.bincount(
+            occupancy[:-1].ravel(), weights=weights, minlength=int(numbers[-1]) + 1
+        )
+        for number in numbers:
+            row = rows[str(number)]
+            row["site_ps"] = row.get("site_ps", 0.0) + float(elapsed[number])
+        state["last_time"] = float(times[-1])
+        state["last"] = {
+            str(n): int(k)
+            for n, k in zip(*np.unique(occupancy[-1], return_counts=True), strict=True)
+        }
+
+
 def summarize(
     stats: JsonDict,
     options: JsonDict,
@@ -64,6 +107,20 @@ def summarize(
         normalization="Observed pairs divided by shell volume times eligible ordered pairs times summed inverse volume. Full-cell homogeneous reference.",
         coordination_definition="Mean neighbors per reference atom up to each upper edge (exclusive except last, inclusive).",
     )
+    if "coordination_population" in stats:
+        cutoff = options["rdf_sites"]["coordination_cutoff_nm"]
+        counts = stats["coordination_population"]["rows"]
+        rows = [dict(counts[k]) for k in sorted(counts, key=int)]
+        for row in rows:
+            row["probability"] = row["site_frames"] / (frames * nref)
+            if duration:
+                row["elapsed_probability"] = row["site_ps"] / (duration * nref)
+        result["coordination_population"] = dict(
+            cutoff_nm=cutoff,
+            inclusive=bool(cutoff == edges[-1]),
+            states=rows,
+            note="Atom neighbors per reference, not molecules. First examples use zero-based retained frame and topology indices; not independent observations or residence times.",
+        )
     if duration is not None:
         integral = stats["rdf_elapsed"]["integral"]
         result["elapsed"] = dict(
@@ -126,7 +183,7 @@ def bounded_frames(
         raise ValueError("native RDF requires retained finite periodic frames")
     sites = groups(rdf_sites, x.shape[1])
     stats: JsonDict = {}
-    options = dict(rdf_edges_nm=rdf_edges_nm)
+    options = dict(rdf_edges_nm=rdf_edges_nm, rdf_sites=rdf_sites)
     observe_rdf(stats, options, x, cell, sites, _vectors, _bins)
     result: JsonDict = dict(
         detail="rdf",

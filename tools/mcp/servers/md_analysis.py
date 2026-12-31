@@ -446,6 +446,7 @@ def tools() -> list[ToolSpec]:
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
+                        "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
                         "reference":{**indices,"uniqueItems":True},
                         "neighbors":{**indices,"uniqueItems":True},
                     }, required=["reference","neighbors"]) | {
