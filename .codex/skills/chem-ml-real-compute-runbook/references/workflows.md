@@ -335,6 +335,17 @@ request["additional_batches"].append({**source, "labels": new_labels})
 检查 `receipt.steps`：只有已对齐且有电子收敛证据的帧进入 `revision_request`。
 使用既有原生读取器的电子自由能（已扣除外压 PV 项，非零展宽外推能量或含离子动能的总能），
 原始笛卡尔力 eV/Å 和可用的拉伸为正应力 eV/Å³。未确认收敛不等同明确失败。
+若扣 PV 后的能量与最后电子迭代均有记录但相差超过原生伴随文件核对容差 0.002 eV，
+查看 `electronic_free_energy_needs_reconciliation`。这不是判定计算失败：
+按 [ASE 的 VASP XML 读取说明](https://ase-lib.org/_modules/ase/io/vasp.html)，
+最后电子迭代可能不包含经典色散修正。查看 `electronic_minus_scf_ev`（已扣外压的电子自由能减末次电子迭代自由能）、
+`pv_ev` 与两种原值；不能仅由差额推断修正来源。
+
+弛豫任务可加 `"oszicar":{"path":"<same run>/OSZICAR","sha256":"<retained SHA-256>"}`，
+与同目录的 `vasprun.xml`、`OUTCAR` 核对。仅接受从第一步连续、行尾完整的弛豫记录。
+只有同一步 F 在打印精度内确认已扣 PV 后的值且能区分末次电子迭代值，才解除上述待复核状态；
+E0、仅符合含 PV 能量的值不能替代。核查摘要关联的任务身份，文件同目录不证明来源相同。
+这是同一计算中不同输出的交叉核对，不是独立实验或盲测。
 保留截断前缀须显式 `accept_complete_prefix=true`，仍在写入或缺少最终日志记录的帧不能据此补齐。
 核查来源和分区后，若有可用帧，可将整个 `revision_request` 作为 `ml_train_mlp` 的 `request`，
 提供项目根和已有的证据输出目录；续加时另带 `previous` 指向数据集回执。

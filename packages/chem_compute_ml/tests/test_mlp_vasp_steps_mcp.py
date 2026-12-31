@@ -100,6 +100,50 @@ def test_mixed_vasp_steps_revise_same_source_and_export(
     assert "digest_mismatch" in ml(request)["message"]
     assert "companion_energy_conflict" in ml(dict(request, outcar_sha256=sha(log)))["message"]
     _files(output)
+    # The final SCF energy still matches the OUTCAR but the ionic-step
+    # value differs even after removing the external-pressure term.
+    raw = xml.read_text()
+    prefix_tag = '<calculation>\n<energy><i name="e_fr_energy">'
+    start = raw.index(prefix_tag) + len(prefix_tag)
+    xml.write_text(raw[:start] + "-444" + raw[raw.index("</i>", start):])
+    review = ml(dict(request, xml_sha256=sha(xml), steps=[1, 4]))["receipt"]
+    mismatch = review["steps"][0]
+    assert mismatch["reason"] == "electronic_free_energy_needs_reconciliation"
+    assert mismatch["scf"] == "converged" and mismatch["vasp_scf_free_energy_ev"] == -1
+    assert mismatch["electronic_free_energy_ev"] == pytest.approx(-444 - 10*.1*units.GPa*7*6*8)
+    (survivor,) = review["revision_request"]["frames"]["inline"]
+    assert survivor["source"]["source_frame_index"] == 3
+    pv = 10*.1*units.GPa*7*6*8
+    corrected = -1.125
+    xml.write_text(raw[:start] + str(corrected + pv) + raw[raw.index("</i>", start):])
+    check = dict(request, xml_sha256=sha(xml), steps=[1, 4])
+    osz = output / "OSZICAR"
+
+    def inspect(text: str, path: Path = osz) -> JsonDict:
+        path.write_text(text)
+        return ml(dict(check, oszicar=dict(path=str(path), sha256=sha(path))))
+
+    lines = "".join(f" {i} F= {-i} E0= {-i}.1\n" for i in range(2, 6))
+    proof = f" 1 F= {corrected} E0= -1.20\n" + lines
+    checked = inspect(proof)
+    assert "receipt" in checked, str(checked)[:300]
+    first_step = checked["receipt"]["steps"][0]
+    assert first_step["electronic_minus_scf_ev"] == pytest.approx(-.125)
+    assert first_step["pv_ev"] == pytest.approx(pv) and first_step["corrected_energy_matches_f"]
+    frame = checked["receipt"]["revision_request"]["frames"]["inline"][0]
+    assert frame["energy"] == pytest.approx(corrected)
+    assert frame["source"]["upstream_oszicar_sha256"] == sha(osz)
+    # E0, uncorrected PV-inclusive F, wrong directory and a restarted history are not confirmation.
+    for other in (-1, corrected + pv):
+        unresolved = inspect(f" 1 F= {other} E0= {corrected}\n" + lines)["receipt"]
+        assert unresolved["steps"][0]["energy_review_required"] and unresolved["accepted"] == 1
+    other_run = output / "other"
+    other_run.mkdir()
+    assert "same_run_directory" in inspect(proof, other_run/"OSZICAR")["message"]
+    assert "energy_channel_conflict" in inspect(proof.replace("2 F= -2", "2 F= -9"))["message"]
+    for broken in (proof + proof, proof.rstrip(), proof + " 6 F= "):
+        assert "restart_or_incomplete" in inspect(broken)["message"]
+    _files(output)
     xml.write_text(xml.read_text().replace("</modeling>", "<calculation>"))
     prefix = dict(request, xml_sha256=sha(xml))
     assert "invalid_or_truncated_xml" in ml(prefix)["message"]
