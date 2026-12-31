@@ -1,5 +1,6 @@
 """From an evaluated force frame to restart advice via the documented compute router."""
 
+import hashlib
 from itertools import count
 
 import pytest
@@ -42,6 +43,8 @@ def compute():
             request = {"server": "vasp", "tool": tool, "arguments": {}}
             if tool in {"vasp_recovery_advice", "vasp_diagnose_convergence"}:
                 case = "relax_progress" if opts.get("compact") else "tilted_relax"
+                if opts.get("include_static_recommendation"):
+                    case = "relax_static_selection"
                 request = skill_example("chem-vasp-real-compute-runbook", tool, case=case)
             request["arguments"].update(workdir=str(folder), **opts)
             envelope = call_mcp_tool(server, "chem_compute_call_tool", request, next(ids))
@@ -201,3 +204,39 @@ def test_nelm_observations_do_not_bridge_gaps_or_require_incar(tmp_path, compute
     assert review["observed_frames"] == 2 and review["recent_contact_iterations"] == [7, 8]
     assert review["contacts_scf_failed"] == review["contacts_scf_converged"] == 1
     assert observed["pending_electronic_steps"] == 2
+
+
+def test_static_selection_is_bound_across_advice_recommendation_and_compilation(tmp_path, compute):
+    parent = tmp_path / "relax"
+    parent.mkdir()
+    run_files(parent, [.4, .3, .2, .15, .1, .01])
+    final = parent / "CONTCAR"
+    checked = POSCAR.replace("\n", "\r\n").encode()
+    final.write_bytes(checked)
+    digest = hashlib.sha256(checked).hexdigest()
+    assert "static_recommendation" not in compute(parent)
+    result = compute(parent, include_static_recommendation=True)
+    next_call = result["static_recommendation"]
+    assert next_call["server"] == "vasp" and next_call["tool"] == "vasp_recommend_task_settings"
+    args = dict(next_call["arguments"])
+    assert args["expected_structure_sha256"] == digest
+    assert args.pop("workdir") == str(parent)
+    assert args["structure_path"] == "CONTCAR" and args["task_family"] == "static"
+    args.update(periodic_boundary_flags=[True, True, False], maximum_reciprocal_spacing_inv_angstrom=.5)
+    plan = compute(parent, next_call["tool"], **args)["application_plan"]
+    preview = plan["preview_parameters"]
+    assert preview["expected_structure_sha256"] == digest and preview["kpoints"] == [3, 3, 1]
+    child = tmp_path / "static"
+    assert compute(child, plan["preview_tool"], **preview)["status"] == "preview"
+    # New bytes invalidate the selection, even if they describe equivalent positions.
+    final.write_text(POSCAR)
+    assert compute(parent, next_call["tool"], **args)["blockers"] == ["structure_identity_changed"]
+    assert compute(child, plan["preview_tool"], **preview)["blockers"] == ["structure_identity_changed"]
+    assert not child.exists()
+    final.write_text(POSCAR.replace("0 0 .2", ".45 0 .2"))
+    assert compute(parent, include_static_recommendation=True)["static_recommendation"] is None
+    # Choosing an independent input file is not a claim of relaxation convergence.
+    args.pop("expected_structure_sha256")
+    assert compute(parent, next_call["tool"], **args)["status"] == "REVIEW"
+    run_files(parent, [.4, .3, .2], stop="")
+    assert compute(parent, include_static_recommendation=True)["static_recommendation"] is None

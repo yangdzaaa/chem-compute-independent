@@ -1872,6 +1872,14 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 "workdir": {"type": "string"},
                 "bonds": trajectory_bonds_schema(),
                 "compact": {"type": "boolean"},
+                "include_static_recommendation": {
+                    "type": "boolean",
+                    "description": (
+                        "Return static_recommendation, a read-only vasp_recommend_task_settings call "
+                        "bound to the checked CONTCAR bytes, only for a verified local relaxation endpoint. "
+                        "Supply the physical periodic axes before requesting a mesh preview."
+                    ),
+                },
                 "step_forecast": _step_forecast_schema(),
                 "adsorbate_indices_1based": {
                     "type": "array", "items": {"type": "integer", "minimum": 1},
@@ -1881,6 +1889,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
                 compact=arguments.get("compact", False),
+                include_static_recommendation=arguments.get("include_static_recommendation", False),
                 step_forecast=arguments.get("step_forecast"),
                 bonds=arguments.get("bonds"),
                 adsorbate_indices_1based=arguments.get("adsorbate_indices_1based"),
@@ -1915,6 +1924,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                             "slab simulated in a three-periodic cell. Returns inline POSCAR preview."
                         ),
                         "required": ["structure", "candidate_id", "operation", "output_sha256"],
+                    },
+                    "expected_structure_sha256": {
+                        "type": "string", "pattern": "^[0-9a-f]{64}$",
+                        "description": "Require the reviewed source bytes, e.g. from a relaxation static_recommendation.",
                     },
                     "structure_path": {
                         "type": "string",

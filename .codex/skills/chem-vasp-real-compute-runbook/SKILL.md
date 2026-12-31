@@ -398,6 +398,14 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。`recovery_evidence.contcar_structure_and_constraints_valid` 只说明结构文件与初始约束核对通过，不保证它属于末次力表。若数值已收敛但末态不符，`restart_eligible=false`，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。
 
+从本地弛豫末态准备静态单点时，可以请求一个绑定结构字节的推荐调用：
+
+```json mcp=vasp_recovery_advice case=relax_static_selection
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/relax","compact":true,"include_static_recommendation":true}}
+```
+
+仅在终点有完整收敛记录、`terminal_geometry_review.status=matched` 且未发现续算阻断时，才会给出 `static_recommendation`。返回 null 时先核实缺失或冲突的证据。把建模确认的 `periodic_boundary_flags` 和采样精度补到其 `arguments`，再将整个调用交给 `chem_compute_call_tool`。将返回的 `application_plan.preview_parameters` 连同新目录交给 `vasp_input_bundle_compile`。保留两次调用的 `expected_structure_sha256`，它核对选择的原始 CONTCAR 字节；若出现 `structure_identity_changed`，请重新核对末态而非直接更新摘要。独立选取 CONTCAR 不推断同目录输出同源。此处仅交接几何选择，不继承原方法或检查点，也不替代项目验收。
+
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 
 按需估计剩余离子步数时，先为同一抽样过程的独立初态固定分组。用各历史作业 `diagnosis.outcar_summary.source_sha256` 替换示例摘要，`sibling` 仅填与当前工作目录同级的目录名。旋转、同元素原子换序、同源构型和续算沿用一个 `parent_id`，每个母体最多选一条轨迹，保留失败和未完成记录。任何一组缺少有效终点时不拿其他结果补位。没有可比历史就省略 `step_forecast`。

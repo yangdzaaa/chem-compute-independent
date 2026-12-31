@@ -849,7 +849,7 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
 def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
-    step_forecast: JsonDict | None = None, compact: bool = False,
+    step_forecast: JsonDict | None = None, compact: bool = False, include_static_recommendation: bool = False,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -1012,6 +1012,24 @@ def vasp_recovery_advice(
         "last_scf_converged_step": health.get("last_scf_converged_step"),
         "species_identity": "not_evaluated",
     }
+    static = None
+    frame = diagnosis.get("terminal_geometry_review") or {}
+    if (
+        include_static_recommendation and remote_file_metadata is None
+        and not (workdir / ".chem_remote_snapshot_manifest.json").exists()
+        and restart_eligible and failure_class == "converged" and trajectory.get("action") == "review_terminal"
+        and (health.get("remaining_steps") or {}).get("status") == "observed_converged"
+        and frame.get("status") == "matched" and frame.get("contcar_sha256")
+    ):
+        # Keep the selection, not a claim of source identity or scientific acceptance.
+        # The recommendation still needs the user's physical sampling dimensions.
+        static = {
+            "server": "vasp", "tool": "vasp_recommend_task_settings",
+            "arguments": {
+                "backend": "local", "workdir": str(workdir), "task_family": "static",
+                "structure_path": "CONTCAR", "expected_structure_sha256": frame["contcar_sha256"],
+            },
+        }
     return {
         "status": "ok",
         "workdir": str(workdir),
@@ -1026,6 +1044,7 @@ def vasp_recovery_advice(
         "recommendations": recommendations
         or ["inspect OUTCAR/OSZICAR/vasp.err manually; no specific recovery rule matched"],
         "diagnosis": _compact_diagnosis(diagnosis) if compact else diagnosis,
+        **({"static_recommendation": static} if include_static_recommendation else {}),
     }
 
 

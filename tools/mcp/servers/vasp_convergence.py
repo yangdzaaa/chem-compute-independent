@@ -471,12 +471,14 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         from chem_compute_vasp.parse import collected_structure_issues
 
         poscar = Path(arguments["poscar"]) if arguments.get("poscar") else contcar_path.with_name("POSCAR")
-        text = contcar_path.read_text(encoding="utf-8", errors="replace")
+        raw_contcar = contcar_path.read_bytes()
+        text = raw_contcar.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         original = poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
         structure_issues = collected_structure_issues(text, original)
         if outcar and terminal_frame and original and not structure_issues:
             geometry_review = terminal_geometry_review(outcar, terminal_frame, incar, original, text)
             if geometry_review:
+                geometry_review["contcar_sha256"] = hashlib.sha256(raw_contcar).hexdigest()
                 structure_issues.extend(geometry_review["blockers"])
         summary = parse_poscar_summary_text(text)
         if summary and not structure_issues:

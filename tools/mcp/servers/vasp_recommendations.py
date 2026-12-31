@@ -233,6 +233,14 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         content = candidate_content if candidate_content is not None else structure_path.read_bytes()
     except OSError:
         content = None
+    digest = hashlib.sha256(content).hexdigest() if content is not None else None
+    if "expected_structure_sha256" in arguments and arguments["expected_structure_sha256"] != digest:
+        return {
+            **_invalid_structure(backend, source_workdir, selected),
+            "structure_path": None if candidate_identity else str(structure_path),
+            "blockers": ["structure_source_missing" if content is None else "structure_identity_changed"],
+            "structure_sha256": digest,
+        }
     poscar: JsonDict = {"parseable": False}
     if content is not None:
         poscar = load_vasp_audit_utils_module().parse_poscar(
@@ -374,7 +382,6 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             max_distance=float(arguments.get("slab_match_distance_angstrom") or 0.5),
         )
     status = "BLOCK" if blockers else "REVIEW"
-    digest = hashlib.sha256(content).hexdigest() if content is not None else None
     preview = None
     if not blockers and boundary.get("periodic_boundary_flags") is not None:
         preview = _sampling_preview(recommendation, intent, digest)
