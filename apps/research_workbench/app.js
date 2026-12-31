@@ -121,7 +121,9 @@ function renderProjectionNotices() {
   const noticedTaskIds = new Set(projection.notice_task_ids || []);
   const hasTaskResultNote = (projection.tasks || []).some(task => noticedTaskIds.has(task.task_id)
     && (task.stages || []).some(stage => stage.result_note));
-  if (!hasTaskResultNote) {
+  const history = state.resultVersion === "history";
+  const singleOwner = noticedTaskIds.size === 1 && noticedTaskIds.has(state.selectedTask);
+  if (!history && (!state.selectedTask || singleOwner) && !hasTaskResultNote) {
     const messages = [...(projection.blockers || []), ...(projection.warnings || []), ...(projection.next_actions || [])];
     if (messages.length) notices.push(`<details class="notice"><summary>工作区提示（${messages.length}）</summary>${messages.map(item => `<p>${escapeHtml(item)}</p>`).join("")}</details>`);
   }
@@ -140,6 +142,22 @@ function renderProjectionNotices() {
   else if (emptyProjection && projection.projection_state === "live") projectionLabel = "暂无任务或结果（不是健康证明）";
   else if (emptyProjection && projection.result_state === "unavailable") projectionLabel = "暂无可展示结果";
   byId("projection-state").textContent = projectionLabel;
+  // The projection verdict, qualification basis and execution stage are
+  // project aggregates. Only a note bound to this task/version speaks for it.
+  if (state.selectedTask || history) {
+    const task = projection.tasks?.find(item => item.task_id === state.selectedTask);
+    const result = task && WorkbenchTaskScope.resultNote(task, state.resultVersion, projection.figures);
+    const note = (history ? result?.historical : result?.bound) ? result.note : null;
+    const scope = history ? "历史检查" : "本轮检查";
+    byId("result-state").textContent = !state.selectedTask ? "全部任务 · 历史结果" :
+      !task ? "等待任务结果" : scope + " · " + (note?.summary || "暂无对应记录");
+    byId("qualification-ceiling").textContent = "按对应来源复核";
+    byId("result-explanation").textContent = note?.use_limit || "当前范围没有独立的科学资格声明。";
+    byId("qualification-basis").textContent = "项目总评请切回“全部任务”的当前结果。";
+    byId("stage-details").textContent = note ? scope + "来源：" + note.source_id + " · " + note.recorded_at :
+      "请按任务与计算版本查看检查记录，不能用工作区执行阶段代替。";
+    return;
+  }
   byId("result-state").textContent = resultStateLabels[projection.result_state] || "结果状态未声明";
   byId("qualification-ceiling").textContent = qualificationCeilingLabels[projection.qualification_ceiling] || "按来源记录核查使用条件";
   const explanation = projection.result_explanation || {};
@@ -200,10 +218,13 @@ function renderResultNotes() {
     const summary = historical ? (state.resultVersion === "history" ? `历史检查：${note.summary}` : "新一轮计算尚未分析；下方保留上次结果") : note?.summary || "尚无结果检查记录";
     const findings = note?.findings || ["操作状态只说明当前进度；结果到达并完成解析后显示检查证据。"];
     const described = new Set((note?.diagnostics || []).map(item => item.code));
-    const diagnostics = [...new Set((task.stages || []).flatMap(stage => [...(stage.blockers || []), ...(stage.warnings || [])]))].filter(code => !described.has(code));
+    const stages = state.resultVersion === "history" || historical ? [] :
+      (task.stages || []).filter(stage => !state.selectedTask || (bound && stage.result_note &&
+        stage.result_note.source_id === note.source_id && stage.result_note.calculation_id === note.calculation_id));
+    const diagnostics = [...new Set(stages.flatMap(stage => [...(stage.blockers || []), ...(stage.warnings || [])]))].filter(code => !described.has(code));
     const key = task.task_id;
     return `<article class="result-note" data-assessment="${escapeHtml(historical ? "historical" : note?.state || "missing")}">
-      <div class="result-note-heading"><h2>${escapeHtml(task.title)}</h2><span class="badge">操作进度：${escapeHtml(statusLabel(task.status))}</span></div>
+      <div class="result-note-heading"><h2>${escapeHtml(task.title)}</h2><span class="badge">当前操作进度：${escapeHtml(statusLabel(task.status))}</span></div>
       <details class="note-body" data-note-key="${escapeHtml(key)}:body" ${(sameScope ? opened.has(`${key}:body`) : state.selectedTask) ? "open" : ""}>
       <summary class="result-note-summary">${escapeHtml(summary)}</summary>
       ${note && !bound ? `<p class="note-history">${historical ? "历史结果，仅对应下方标注的来源。" : "这条检查尚未绑定当前运行来源，请先核对。"}</p>` : ""}
@@ -245,6 +266,7 @@ function renderTasks() {
       }
       state.requestedTask = button.dataset.task;
       state.selectedTask = button.dataset.task;
+      syncResultLocation();
       state.expandedTasks.has(button.dataset.task)
         ? state.expandedTasks.delete(button.dataset.task)
         : state.expandedTasks.add(button.dataset.task);
@@ -765,16 +787,29 @@ function render() {
 byId("structure-choice").addEventListener("change", event => selectStructure(event.target.value));
 byId("structure-follow").addEventListener("change", event => { state.structureFollowLatest = event.target.checked; render(); });
 
-byId("all-tasks").addEventListener("click", () => { state.requestedTask = null; state.selectedTask = null; state.selectedStructure = null; state.structureFollowLatest = true; render(); });
+byId("all-tasks").addEventListener("click", () => { state.requestedTask = null; state.selectedTask = null; syncResultLocation(); state.selectedStructure = null; state.structureFollowLatest = true; render(); });
 
 byId("show-results").addEventListener("click", () => byId("result-table").closest(".results-panel").scrollIntoView({ behavior: "smooth" }));
-byId("result-version").addEventListener("change", event => { state.resultVersion = event.target.value; state.selectedStructure = null; state.structureFollowLatest = true; render(); });
+byId("result-version").addEventListener("change", event => { state.resultVersion = event.target.value; syncResultLocation(); state.selectedStructure = null; state.structureFollowLatest = true; render(); });
 
 function projectEndpoint(path, projectId = state.projectId) {
   // Embedded once by the local project workbench; standalone reports retain
   // their original same-directory URLs. Never accept an external API origin.
   const apiBase = new URL(window.location.href).searchParams.get("api_base") === "/" ? "/" : "./";
   return `${apiBase}${path}${projectId == null ? "" : `?project=${encodeURIComponent(projectId)}`}`;
+}
+
+function syncResultLocation() {
+  // Only an explicit standalone selection owns this address. An embedded
+  // result can differ from the parent workbench's task action target.
+  if (!state.serviceMode || state.reportMode || !state.projectId || (window.parent && window.parent !== window)) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set("project", state.projectId);
+  if (state.selectedTask) url.searchParams.set("task", state.selectedTask);
+  else url.searchParams.delete("task");
+  if (state.resultVersion === "history") url.searchParams.set("history", "1");
+  else url.searchParams.delete("history");
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
 }
 
 function renderProjects() {
@@ -817,20 +852,22 @@ async function switchProject(projectId, { updateUrl = true } = {}) {
   state.projectStream = null;
   state.projectId = projectId;
   state.projection = { ...emptyProjection, title: state.projects.find(project => project.project_id === projectId)?.title || "科研工作区" };
-  state.requestedTask = updateUrl ? null : new URL(window.location.href).searchParams.get("task") || null;
+  const initial = updateUrl ? null : new URL(window.location.href).searchParams;
+  state.requestedTask = initial?.get("task") || null;
   state.selectedTask = state.requestedTask;
   state.selectedStructure = null;
   state.structureFollowLatest = true;
   state.structureSignature = null;
   state.expandedTasks = new Set();
-  state.resultVersion = "current";
-  byId("result-version").value = "current";
+  state.resultVersion = initial?.get("history") === "1" ? "history" : "current";
+  byId("result-version").value = state.resultVersion;
   state.dataSource = "正在读取所选项目";
   if (updateUrl) {
     const url = new URL(window.location.href);
     if (projectId == null) url.searchParams.delete("project");
     else url.searchParams.set("project", projectId);
     url.searchParams.delete("task");
+    url.searchParams.delete("history");
     window.history.replaceState(null, "", url);
   }
   renderProjects();

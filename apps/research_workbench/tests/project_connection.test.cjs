@@ -292,3 +292,70 @@ test("a result frame only rereads its own or unscoped projection updates", async
   assert.equal(h.requests.length, 3);
   h.requests[2].finish(h.payload("A3"));
 });
+
+test("selected results isolate project verdicts, current warnings and other calculations", () => {
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) elements.set(id, {textContent:"", hidden:false, innerHTML:"", dataset:{}, querySelectorAll:()=>[]});
+    return elements.get(id);
+  };
+  const note = (calculation_id,summary) => ({calculation_id,source_id:"source-"+calculation_id,
+    state:"review",summary,diagnostics:[],findings:[summary],next_actions:[],use_limit:"review"});
+  const task = {task_id:"orca:same",title:"second",current_calculation_id:"now",
+    result_history:[note("old","historical finding")],stages:[{
+      result_note:note("now","current finding"),warnings:["current-warning"]
+    }]};
+  const view = {projection_state:"live",tasks:[task,{task_id:"vasp:same",title:"unrelated",stages:[]}],
+    result_state:"failed",result_explanation:{summary:"project-wide-failure"},
+    stage_response:{scientific_qualification_passed:true},qualification_ceiling:"not_qualified",
+    notice_task_ids:["orca:same","vasp:same"],warnings:["aggregate warning"]};
+  const state = {view,projection:view,selectedTask:task.task_id,resultVersion:"current"};
+  const context = vm.createContext({state,byId,WorkbenchTaskScope:scope,resultStateLabels:{failed:"失败"},
+    qualificationCeilingLabels:{not_qualified:"待核查"},statusLabel:String,projectionStateLabel:String,escapeHtml:String});
+  vm.runInContext(source.slice(source.indexOf("function renderProjectionNotices()"),source.indexOf("function renderTasks()")),context);
+  const refresh = () => {
+    context.renderProjectionNotices();context.renderResultNotes();
+    return [...elements.values()].map(el=>el.textContent+" "+el.innerHTML).join(" ");
+  };
+  const current=refresh();
+  assert.match(current,/current finding/);
+  assert.doesNotMatch(current,/historical finding|unrelated|project-wide-failure|科学资格：已通过|aggregate warning/);
+  state.resultVersion="history";
+  const history=refresh();
+  assert.match(history,/historical finding/);
+  assert.doesNotMatch(history,/current finding|current-warning|project-wide-failure|科学资格：已通过|aggregate warning/);
+  state.resultVersion="current";state.selectedTask="vasp:same";
+  assert.doesNotMatch(refresh(),/current finding|historical finding|project-wide-failure|科学资格：已通过|aggregate warning/);
+  state.selectedTask="missing";
+  assert.doesNotMatch(refresh(),/current finding|historical finding|project-wide-failure|科学资格：已通过|aggregate warning/);
+  state.selectedTask=null;
+  assert.match(refresh(),/project-wide-failure/);
+});
+
+test("standalone result links preserve engine and version without retargeting a parent or report", async () => {
+  const h = harness(), win = h.context.window;
+  win.location.href = "http://localhost/index.html?project=P&task=first";
+  const replacements = [];
+  win.history.replaceState = (_, __, url) => {win.location.href=url.href;replacements.push(url);};
+  Object.assign(h.state, {projectId:"P", selectedTask:"orca:water", resultVersion:"history", serviceMode:true});
+  win.parent = {};
+  h.context.syncResultLocation();
+  delete win.parent;
+  h.state.reportMode = true; h.context.syncResultLocation();
+  assert.equal(replacements.length,0);
+  h.state.reportMode = false; h.context.syncResultLocation();
+  assert.equal(replacements[0].searchParams.get("task"),"orca:water");
+  assert.equal(replacements[0].searchParams.get("history"),"1");
+  const loaded = h.context.switchProject("P",{updateUrl:false});
+  h.requests[0].finish({...h.payload("P"),tasks:[{task_id:"gaussian:water"},{task_id:"orca:water"}]});
+  await loaded;
+  assert.equal(h.state.selectedTask,"orca:water");
+  assert.equal(h.state.resultVersion,"history");
+  h.state.selectedTask=null;h.context.syncResultLocation();
+  assert.equal(replacements.at(-1).searchParams.has("task"),false);
+  assert.equal(replacements.at(-1).searchParams.get("history"),"1");
+  const next=h.context.switchProject("Q");
+  h.requests[1].finish(h.payload("Q"));await next;
+  assert.equal(h.state.resultVersion,"current");
+  assert.equal(replacements.at(-1).search,"?project=Q");
+});
