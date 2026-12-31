@@ -105,6 +105,7 @@ def compare(
                 ("openmm", "replicas"),
                 ("lammps", "lammps_runs"),
                 ("gromacs", "gromacs_energy"),
+                ("gromacs", "gromacs_runs"),
             )
             if field in source
         ]
@@ -123,21 +124,42 @@ def compare(
             raise ValueError("incompatible saved thermo column, unit or source")
         engine = engines[0]
         try:
-            runs = source.get("replicas", [source])
+            batch = "gromacs_runs" in source
+            runs = source["gromacs_runs"] if batch else source.get("replicas", [source])
             if not 1 <= len(runs) <= 8:
                 raise ValueError("require 1-8 saved runs per report")
             # A GROMACS or LAMMPS analysis manifest includes the selected
             # start row. The raw EDR, XVG or log may be common to other cuts.
             keys = {("manifest", run["manifest_sha256"]) for run in runs}
-            for segment in source.get("gromacs_energy", []):
-                for key in ("source_sha256", "source_edr_sha256"):
-                    if digest := segment.get(key):
-                        keys.add((key, digest))
+            extra = {}
+            if batch:
+                seeds = [run["seed"] for run in runs]
+                if len(set(seeds)) != len(seeds) or any(
+                    run["column"] != original
+                    or run["unit"] != source["unit"]
+                    or run.get("status") != "ok"
+                    or not run["gromacs_energy"]
+                    for run in runs
+                ):
+                    raise ValueError("inconsistent archived GROMACS seeds or observations")
+                extra = dict(
+                    excluded_seeds=source["excluded_seeds"],
+                    shared_seed_sources=[
+                        dict(seed=run["seed"], shared_source_with=run["shared_source_with"])
+                        for run in runs
+                        if run["shared_source_with"]
+                    ],
+                )
+            for run in runs:
+                for segment in run.get("gromacs_energy", []):
+                    for key in ("source_sha256", "source_edr_sha256"):
+                        if digest := segment.get(key):
+                            keys.add((key, digest))
             for segment in source.get("lammps_runs", []):
                 if digest := segment.get("log_sha256"):
                     keys.add(("log_sha256", digest))
             evidence[spec["label"]] = keys
-            mean = source["mean"]
+            mean = None if batch else source["mean"]
             sem = source.get("replica_sem") if engine == "openmm" else None
             if window is not None:
                 runs = [
@@ -146,7 +168,8 @@ def compare(
                     )
                     for run in runs
                 ]
-                mean, sem = replica_values(runs)
+                if not batch:
+                    mean, sem = replica_values(runs)
             for run in runs:
                 item = _series(run, source, spec["label"], engine)
                 if window is not None:
@@ -173,12 +196,17 @@ def compare(
                     mean=mean,
                     run_count=len(runs),
                     replica_sem=sem,
+                    **extra,
                 )
             )
         except (TypeError, KeyError, IndexError, AttributeError) as exc:
             raise ValueError("incomplete saved thermo summary") from exc
     for item in conditions:
-        item["difference_from_first"] = item["mean"] - conditions[0]["mean"]
+        item["difference_from_first"] = (
+            item["mean"] - conditions[0]["mean"]
+            if item["mean"] is not None and conditions[0]["mean"] is not None
+            else None
+        )
     result: JsonDict = dict(
         status="ok",
         column=column,
@@ -203,6 +231,10 @@ def compare(
         name = condition["label"]
         condition["shared_source_with"] = sorted(
             other for other, keys in evidence.items() if other != name and keys & evidence[name]
+        )
+    if any("excluded_seeds" in condition for condition in conditions):
+        result["scope"] += (
+            " GROMACS seed batches retain one point per available run and no pooled mean, difference or replica SEM."
         )
     result["scope"] += (
         " Shared sources mark common recorded inputs, not necessarily overlapping samples. "

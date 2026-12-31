@@ -44,14 +44,16 @@ def recut(
     *,
     first_retained: bool = False,
 ) -> JsonDict:
-    if manifest.get("schema_version") != f"chem.compute.md.{engine}-thermo.v1":
+    batch = engine == "gromacs" and "gromacs_runs" in source
+    suffix = "-seeds" if batch else ""
+    if manifest.get("schema_version") != f"chem.compute.md.{engine}-thermo{suffix}.v1":
         raise ValueError("wrong engine or unsupported thermo manifest")
     if len(window) != 2 or not np.isfinite(window).all() or not 0 <= window[0] < window[1]:
         raise ValueError("require increasing nonnegative thermo_window_ps")
     name = "dynamics.csv"
-    if engine == "openmm":
+    if engine == "openmm" or batch:
         if type(row["seed"]) is not int or row["seed"] < 1:
-            raise ValueError("invalid OpenMM thermo seed")
+            raise ValueError("invalid archived thermo seed")
         name = f"seed-{row['seed']}.csv"
     path = resolve(str(Path(spec["path"]).with_name(name)))
     with path.open("rb") as handle:

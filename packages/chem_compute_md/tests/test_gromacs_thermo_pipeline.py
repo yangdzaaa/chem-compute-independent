@@ -195,7 +195,9 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
     (work / "r9_production.Pressure.xvg").unlink()
     partial = gromacs_runtime.md_engine_gromacs_run(args)
     assert partial["status"] == "BLOCK"
-    remaining = compare(partial["thermo_results"])["result"]
+    remaining = compare(
+        partial["thermo_results"], execute=True, thermo_report=dict(destination="partial")
+    )["result"]
     assert not remaining["complete"] and remaining["excluded_seeds"][0]["seed"] == 9
     assert [r["mean"] for r in remaining["gromacs_runs"]] == [113]
     assert compare(partial["thermo_results"][1:])["status"] == "error"
@@ -204,4 +206,55 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
     assert partial["thermo_results"][0] == results[0]
     assert partial["thermo_results"][1] == dict(
         seed=9, status="unavailable", missing_terms=["Pressure"]
+    )
+
+    # Re-open both full and partial archives after removal of raw pressure
+    # and edits to temperature. No pooled mean, no filling the missing seed.
+    def reopen(manifest):
+        filename = "manifest.json" if manifest else "analysis.json"
+        specs = [
+            dict(
+                label=key,
+                path=f"{key}/{filename}",
+                sha256=entry["report"]["manifest_sha256"]
+                if manifest
+                else entry["report"]["file_sha256"][filename],
+            )
+            for key, entry in (("temperatures", comparison), ("partial", remaining))
+        ]
+        opts = (
+            dict(
+                thermo_window_ps=[0, 0.08],
+                thermo_window_origin="first_retained",
+                execute=True,
+                thermo_report=dict(destination="recut"),
+            )
+            if manifest
+            else {}
+        )
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_energy_table",
+                arguments=dict(path=str(work), column="temperature_k", thermo_saved=specs, **opts),
+            )
+        )
+
+    for manifest in (False, True):
+        reply = reopen(manifest)
+        assert reply["status"] == "ok", str(reply)[:500]
+        saved = reply["result"]
+        assert [s["seed"] for s in saved["series"]] == [7, 9, 7]
+        assert [s["mean"] for s in saved["series"]] == (
+            [111, 113, 111] if manifest else [113, 115, 113]
+        )
+        first, second = saved["conditions"]
+        assert first["shared_source_with"] == ["partial"]
+        assert second["excluded_seeds"][0]["seed"] == 9
+        assert all(
+            c["mean"] is None and c["replica_sem"] is None and c["difference_from_first"] is None
+            for c in saved["conditions"]
+        )
+    assert (
+        len(json.loads((work / "recut/thermo.plot.json").read_text())["datasets"][0]["points"]) == 3
     )

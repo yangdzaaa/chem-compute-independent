@@ -1133,6 +1133,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 若原始轨迹已离线、各份报告的截断时间不同，增加 `thermo_window_ps=[10,50]`，将每项 `thermo_saved` 换成归档 `manifest.json` 的路径及其 `manifest_sha256`。报告目录内还需原有 `analysis.json` 和 `dynamics.csv` 或 `seed-*.csv`（单表不超过 64 MiB 和 25 万行）。此时 OpenMM 可从同份报告重新选取已留存且带单位的温度、压力、体积或密度列，例如把原温度图的 `column` 改为 `pressure_bar`；`conditions[].original_column` 保留原绘图列。区间默认按绝对模拟时间 ps、两端包含，不恢复原报告已舍弃的行，每条轨迹至少两点。核对实际首末时间及从零起的 `first_data_row`、`last_data_row`。均值按本身采样点等权，缺帧不插值，不把两条曲线对成逐点差；自相关误差重新估计，副本误差只在同一 OpenMM 报告内另算。无论是否重选窗口，`conditions[].shared_source_with` 标记共享逐条回执、LAMMPS 日志、GROMACS XVG 或已记录 EDR 哈希的其他条件。共源不代表时间窗重叠；未标记也不证明独立。
 
+从 `thermo_results` 生成的 GROMACS 多种子报告也可按上面两种方式传给 `thermo_saved`（例如原生列 `Temperature` 在比较时选 `temperature_k`）。每个有效种子单独出点；重选时间窗时需要各自的 `seed-*.csv`，不读原 XVG。条件内的 `excluded_seeds`、`shared_seed_sources` 标出未纳入的种子与已知同源；不返回合并均值、相对该组的差值或跨种子 SEM，数值见 `series`。
+
 各条记录绝对时钟不同时，可在同一请求加 `"thermo_window_origin":"first_retained"`。例如 `"thermo_window_ps":[0,10]` 取每条原报告首个留存观测起的 10 ps（含端点），不必手工改时间或重新读轨迹。核对逐条的 `first_retained_ps`、换算的绝对请求窗 `requested_absolute_window_ps`、实际绝对起止 `start_ps/end_ps` 和实测相对起止 `observed_elapsed_ps`。原报告舍弃长度可不同，首个留存观测并非已平衡点；相同相对窗不证明不同条件可比。
 
 #### 复核 GROMACS 生产段的能量和温压
