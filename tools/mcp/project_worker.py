@@ -566,6 +566,7 @@ def _confirm_successor(
                   active_calculation_id=child["calculation_id"])
     # Collection belongs to the parent, including when resuming from 'advancing'.
     branch.pop("source_dir", None)
+    branch.pop("source_attempt", None)
 
 
 def _stage_request(branch: dict[str, Any]) -> dict[str, Any]:
@@ -639,6 +640,22 @@ def tick(directory, state, facade, task_tools):
                 branch["last_observation"] = "unavailable"
                 branch["wait_reason"] = "scheduler_observation_unavailable"
                 continue
+            # A verified Slurm requeue retains the task, job and calculation IDs
+            # but invalidates the preceding run's collection. A saved source_dir
+            # must not turn that old snapshot into a fresh explicit local import.
+            from chem_compute_ops.project_task_store import label_binding, vasp_review_spec
+
+            if observation.get("verified_requeue_submit_times"):
+                refreshed = latest_task(args)
+                if (observation.get("persistence_status") != "saved" or not refreshed
+                        or refreshed.get("calculation_id") != record.get("calculation_id")
+                        or refreshed.get("scheduler_identity") != observation.get("scheduler_identity")):
+                    raise ValueError("workflow_stage_identity_requires_reconciliation")
+                record = refreshed
+            attempt = label_binding(record)
+            if branch.get("source_dir") and branch.get("source_attempt", record.get("calculation_id")) != attempt:
+                branch.pop("source_dir")
+                branch.pop("source_attempt", None)
             if not observation.get("scheduler_terminal_confirmed"):
                 branch["wait_reason"] = "scheduler"
                 continue
@@ -648,7 +665,6 @@ def tick(directory, state, facade, task_tools):
                 for row in states.values()
             ):
                 raise ValueError("upstream_scheduler_failed")
-            from chem_compute_ops.project_task_store import vasp_review_spec
 
             # Older checkpoints mixed submission settings and overrides. Only
             # the first stage may inherit the branch's explicit review patch.
@@ -691,6 +707,7 @@ def tick(directory, state, facade, task_tools):
                         ):
                             raise ValueError("collected_input_identity_mismatch:" + name)
                 branch["source_dir"] = str(source)
+                branch["source_attempt"] = attempt
                 atomic_json(directory / "state.json", state)
             args.update(source_dir=branch["source_dir"], stage=current["stage"])
             if index == len(stages) - 1:
