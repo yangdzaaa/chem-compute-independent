@@ -330,6 +330,35 @@ def test_force_peak_is_not_worst_frame_rmse_and_review_table_reopens_geometry(tm
         assert float(peak["error_ev_per_angstrom_z"]) == pytest.approx(2.)
         assert float(peak["force_rmse_ev_per_angstrom"]) == pytest.approx(1.)
 
+        # Reuse the reviewed geometry IDs to export an unlabelled diagnostic
+        # subset. A selection offset is not a split index or prediction offset.
+        blind = dict(report["geometry_request"], section="dataset_prediction_extxyz")
+        checked = ml(blind)["value"]
+        assert [item["frame_id"] for item in checked["items"]] == blind["frame_ids"]
+        assert not checked["labels_included"] and "REF_" not in checked["extxyz"]
+        ids = [item["frame_id"] for item in page["items"]]
+        selected = [ids[2], ids[0]]
+        blind.update(frame_ids=selected)
+        subset = ml(blind)["value"]
+        assert [item["split_index"] for item in subset["items"]] == [2, 0]
+        # _score reverses the exported order.
+        second = _score(tmp_path / "selected.extxyz", subset["extxyz"], .09, "ase")
+        score = dict(blind, section="dataset_prediction_errors", predictions=second, export_format="csv")
+        errors = ml(score)["value"]
+        assert errors["scope"] == "selected_frame_ids" and errors["total"] == 2
+        assert not errors["independent_validation"] and not errors["model_executed"]
+        review = list(csv.DictReader(io.StringIO(errors["export"]["content"])))
+        assert [r["frame_id"] for r in review] == ["id:" + key for key in selected]
+        assert [r["split_index"] for r in review] == ["2", "0"]
+        assert [r["prediction_file_frame_index"] for r in review] == ["1", "0"]
+        assert ml(dict(score, section="dataset_prediction_summary"))["status"] == "blocked"
+        assert ml(dict(score, frame_ids=ids[1:]))["code"] == "prediction_page_label_mismatch"
+        # A train row after the displayed page is still outside the holdout.
+        assert ml(dict(blind, frame_ids=[ids[1], labels[0]["frame_id"]], limit=1))["code"] == (
+            "mlp_dataset_frame_wrong_split"
+        )
+        assert ml(dict(blind, dataset_split="train", frame_ids=[labels[0]["frame_id"]]))["status"] == "blocked"
+
 
 def test_reopen_saved_evaluation_without_fitting_or_loading_weights(tmp_path: Path) -> None:
     """Use the production evaluator with LJ and synthetic receipt envelopes. No neural training."""

@@ -415,7 +415,7 @@ class InspectOperation(MlpInput):
     compare_dataset: FileRef | None = None
     frame_ids: tuple[Name, ...] | None = Field(
         default=None, min_length=1, max_length=128,
-        description="Unique active IDs in export order. Requires an explicit split and JSON or labelled ExtXYZ export.",
+        description="Unique IDs in export order. One split, for label exports or label-free prediction pages and their errors.",
     )
     seed_preview: SeedPreview | None = None
     export_format: Literal["csv"] | None = None
@@ -427,10 +427,12 @@ class InspectOperation(MlpInput):
         if self.section == "dataset_quality" and self.offset:
             raise ValueError("dataset_quality scans all active frames; limit controls training peaks only")
         if self.frame_ids is not None and (
-            self.section not in {"dataset_export", "dataset_mace_extxyz"}
+            self.section not in {
+                "dataset_export", "dataset_mace_extxyz", "dataset_prediction_extxyz", "dataset_prediction_errors",
+            }
             or self.dataset_split is None or len(set(self.frame_ids)) != len(self.frame_ids)
         ):
-            raise ValueError("frame_ids requires unique IDs and a single split label export")
+            raise ValueError("frame_ids requires unique IDs for a single-split export or prediction page")
         if self.seed_preview is not None and self.section != "relaxation_seed":
             raise ValueError("seed_preview requires relaxation_seed")
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
@@ -1336,6 +1338,14 @@ def _dataset_slice(
         by_bucket: dict[str, list[str]] = {}
         for frame_id in ids:
             by_bucket.setdefault(dataset_bucket(frame_id), []).append(frame_id)
+        # In a selected prediction page the offset is relative to the
+        # caller's ID list. Keep the actual split position for review CSVs.
+        starts: dict[str, int] = {}
+        if request.section in {"dataset_prediction_extxyz", "dataset_prediction_errors"}:
+            count_before = 0
+            for key, ref in sorted(revision["shards"].items()):
+                starts[key] = count_before
+                count_before += _dataset_count(ref, request.dataset_split)
         entries: JsonDict = {}
         size = 0
         for bucket, keys in by_bucket.items():
@@ -1343,6 +1353,11 @@ def _dataset_slice(
             size += count
             if size > MAX_DATASET_BYTES:
                 raise MlpError("mlp_dataset_capacity_exceeded")
+            positions: dict[str, int] = {}
+            if starts and bucket in starts:
+                members = _dataset_rows(document["entries"], request.dataset_split)
+                positions = {key: i for i, key in enumerate(sorted(members), starts[bucket])}
+                del members
             for frame_id in keys:
                 if frame_id not in document["entries"]:
                     raise MlpError("mlp_dataset_frame_missing", frame_id)
@@ -1350,7 +1365,7 @@ def _dataset_slice(
                 if entry["frame"]["split"] != request.dataset_split:
                     raise MlpError("mlp_dataset_frame_wrong_split", frame_id)
                 if frame_id in selected:
-                    entries[frame_id] = entry
+                    entries[frame_id] = dict(entry, split_index=positions[frame_id]) if starts else entry
             del document
         return entries, list(selected), len(ids), size
     preceding = 0
@@ -1403,6 +1418,10 @@ def _dataset_page(request, revision, directory):
             for frame_id in frame_ids
         ],
     }
+    if request.frame_ids is not None and request.section in {"dataset_prediction_extxyz", "dataset_prediction_errors"}:
+        result.update(scope="selected_frame_ids", split=request.dataset_split)
+        for item in result["items"]:
+            item["split_index"] = entries[item["frame_id"]]["split_index"]
     if request.section == "dataset_prediction_errors":
         for item in result["items"]:
             item["source_history"] = entries[item["frame_id"]].get("superseded_sources", ())
@@ -1579,7 +1598,7 @@ def _dataset_detail(project, scope, request, revision):
                         item.pop("source_history")
                 page.update(
                     split=request.dataset_split, reports=reports,
-                    scope="entire_split" if summary else "selected_page",
+                    scope="entire_split" if summary else page.get("scope", "selected_page"),
                     independent_validation=False, model_executed=False,
                     limitation="Declared models and held-out split only; training independence, support "
                                "and estimator origin are not verified. No model selection.",

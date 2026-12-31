@@ -528,6 +528,18 @@ corresponding row of its stored force array. Where available,
 Pass that role's `geometry_request` unchanged to `mlp_read_receipt` to retrieve
 the distinct extreme frames by identity, not by page offsets.
 
+For a diagnostic rerun on specific **validation or test** structures, copy
+`geometry_request`, keep the pinned receipt, split and ordered `frame_ids`,
+and change only `section` to `dataset_prediction_extxyz`. This omits the
+reference labels. Check the **whole** selection (up to 128 IDs); page it
+in groups of at most 16 with `offset` relative to that list. Read the returned
+file using `dataset_prediction_errors` with the same IDs, offset and limit,
+plus the pinned `predictions`. The response has `scope="selected_frame_ids"`;
+`total` is the selection size. CSV `split_index` still locates the original
+split row, while `prediction_file_frame_index` locates the file row, both
+zero-based. A subset chosen after inspecting errors is not a new blind test.
+Do not tune on it or pass the selection as `dataset_prediction_summary`.
+
 Set `export_format="csv"` on either error request for `value.export.content`;
 verify its UTF-8 SHA-256. Each model role has **one row per frame**, with the
 peak atom, not one row per atom. Do not estimate component RMSE by averaging

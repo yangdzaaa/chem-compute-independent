@@ -234,6 +234,8 @@ def tools() -> list[ToolSpec]:
                 "For a named split, reuse dataset_labels.selection or a direct update's dataset_diff.page_selections "
                 "(added/changed). Pass export_request to read ordered frame_ids as dataset_export or dataset_mace_extxyz. "
                 "Export dataset_prediction_extxyz for label-free validation or test structures. "
+                "Reuse geometry_request.frame_ids for a diagnostic subset with the same ordered IDs "
+                "in dataset_prediction_extxyz and dataset_prediction_errors, never in a split summary. "
                 "Check reference_context for energy convention, method and electronic state. "
                 "Use dataset_prediction_errors with the same split/offset/limit and pinned predictions "
                 "(optional baseline) in ASE or MACE columns preserving label_digest and atom order. "

@@ -94,7 +94,13 @@ def prediction_report(items: list[JsonDict], source: JsonDict, raw: bytes) -> Js
     by_id = {image.info["label_digest"]: image for image in images}
     if len(by_id) != len(items) or set(by_id) != {"sha256:" + item["label_sha256"] for item in items}:
         raise MlpError("prediction_page_label_mismatch")
-    return _joined_report(items, source, by_id)
+    result = _joined_report(items, source, by_id)
+    locations = {key: i for i, key in enumerate(by_id)}
+    for row in result["records"]:
+        row["prediction_location"] = dict(
+            file_sha256=source["sha256"], file_frame_index=locations["sha256:" + row["label_sha256"]],
+        )
+    return result
 
 
 def prediction_files_report(
@@ -377,7 +383,8 @@ def review_csv(page: JsonDict, reports: JsonDict) -> JsonDict:
             atom = row["peak_atom"]
             location = row.get("prediction_location", {})
             writer.writerow([
-                role, row["split"], index, *("id:" + row[key] for key in ("frame_id", "parent_id", "trajectory_id", "group")),
+                role, row["split"], item.get("split_index", index),
+                *("id:" + row[key] for key in ("frame_id", "parent_id", "trajectory_id", "group")),
                 len(item["frame"]["geometry"]["species"]), "id:" + source["method_ref"],
                 "id:" + source["energy_reference"], source["energy_kind"],
                 *(row[k] for k in metrics), *(atom[k] for k in atom_ids), *(x for v in vectors for x in atom[v]),
