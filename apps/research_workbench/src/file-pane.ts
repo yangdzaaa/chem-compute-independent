@@ -238,7 +238,7 @@ export class FilePane {
     const analysisFile = () => {
       const items = [...this.browser.selectedItems()];
       const item = items.length === 1 && items[0].type !== "directory" ? items[0] : null;
-      return item && /\.(?:out|log|json|cube|cub)$/i.test(item.path) ? item.path : "";
+      return item && /\.(?:out|log|fch|fchk|hess|json|cube|cub)$/i.test(item.path) ? item.path : "";
     };
     const actions: Record<string, { label: string; execute: () => unknown; isEnabled?: () => boolean; caption?: string }> = {
       "file-open": { label: "打开", execute: async () => {

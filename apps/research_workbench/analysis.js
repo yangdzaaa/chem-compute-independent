@@ -238,7 +238,11 @@ async function refreshRestoredDocument(project, path, receipt, epoch) {
     }
   }
 }
-async function execute(body){
+function conflictingEngine(engine,error){
+  if (engine === "orca" && error === "orca_log_contains_gaussian_output") return "gaussian";
+  if (engine === "gaussian" && error === "gaussian_log_contains_orca_output") return "orca";
+}
+async function execute(body,automaticLog=false){
   if (pending || !active) return;
   if (["load","import","from_task","restore"].includes(body.operation) && $("document").value !== savedText
       && !window.confirm("读取新文档可能覆盖未保存的编辑。继续读取？")) return;
@@ -248,10 +252,34 @@ async function execute(body){
   clearResults();
   $("status").textContent="处理中…";
   try{
-    const response=await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
+    const send = () => fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-    const result=await response.json();
+    let response=await send(), result=await response.json();
     if (active !== project || epoch !== generation) return;
+    if (body.operation === "import") {
+      const alternate = response.status === 400 && conflictingEngine(body.engine,result.error);
+      // Only the file shortcut guesses a reader. Never retry a save, a user
+      // selection, an unrecognized file or a generic parser failure.
+      if (automaticLog && !body.output_path && alternate) {
+        body = {...body,engine:alternate};
+        response=await send(); result=await response.json();
+        if (active !== project || epoch !== generation) return;
+      }
+      const conflict = conflictingEngine(body.engine,result.error);
+      if (!response.ok && conflict) {
+        $("status").textContent = "操作未完成";
+        $("result").textContent = automaticLog
+          ? "文件包含冲突的计算引擎标记，请核对并分别读取原始输出。"
+          : "文件中检测到 " + (conflict === "orca" ? "ORCA" : "Gaussian") + " 输出，与所选引擎不符。请核对原始文件或切换引擎。";
+        return;
+      }
+      const data = result.document?.data;
+      if (automaticLog && response.ok && data && Object.keys(data).every(k => ["metadata","printed_electronic"].includes(k))) {
+        $("status").textContent = "未识别完整计算数据";
+        $("result").textContent = "未提取到常规科学量。请核对文件及计算引擎；仅有打印摘要时，可手动选择引擎读取。";
+        return;
+      }
+    }
     if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
@@ -341,8 +369,8 @@ async function execute(body){
     }
   }finally{pending=false;updateControls();}
 }
-function submit(build){
-  try{void execute(build());}
+function submit(build,automaticLog=false){
+  try{void execute(build(),automaticLog);}
   catch(error){clearResults();$("status").textContent="操作未完成";$("result").textContent=String(error);}
 }
 $("analysis-form").addEventListener("submit",event=>{event.preventDefault();submit(requestBody);});
@@ -373,14 +401,16 @@ void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
     }
     submit(requestBody);
   } else if (file) {
+    const engine = entry.get("engine");
+    const explicit = engine === "gaussian" || engine === "orca";
     if (/\.json$/i.test(file)) {
       $("operation").value = "load"; $("path").value = file;
     } else if (/\.cub(?:e)?$/i.test(file)) {
       $("operation").value = "field"; $("source").value = file;
-    } else if (/\.(log|out)$/i.test(file)) {
+    } else if (/\.(log|out|fchk?|hess)$/i.test(file)) {
       $("operation").value = "import"; $("source").value = file;
-      $("engine").value = /\.out$/i.test(file) ? "orca" : "gaussian";
+      $("engine").value = explicit ? engine : /\.(out|hess)$/i.test(file) ? "orca" : "gaussian";
     } else { $("status").textContent = "请选择已保存的分析文档、计算输出或 CUBE 文件。"; return; }
-    chooseOperation(); submit(requestBody);
+    chooseOperation(); submit(requestBody,!explicit && /\.(log|out)$/i.test(file));
   }
 }).catch(error=>{$("status").textContent="无法读取项目："+String(error);});

@@ -6,7 +6,7 @@ const path = require("node:path");
 const script = fs.readFileSync(path.join(__dirname, "../analysis.js"), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function open(query) {
+async function open(query, failures=[], data={ atomnos:[1] }) {
   const elements = {}, calls = [];
   function get(id) {
     return elements[id] ||= {
@@ -22,8 +22,10 @@ async function open(query) {
       if (!init) return { json: async () => ({ projects: ["A","B"].map(id => ({id, name:"same", root:id})) }) };
       const body = JSON.parse(init.body);
       calls.push({ url, body });
-      const doc = { analysis_id:"analysis.a", engine:"orca", data:{ atomnos:[1] } };
-      const binding = { project_id:"A", engine:"orca", analysis_id:doc.analysis_id };
+      const error = failures.shift();
+      if (error) return {ok:false,status:400,json:async()=>({error})};
+      const doc = { analysis_id:"analysis.a", engine:body.engine || "orca", data };
+      const binding = { project_id:"A", engine:doc.engine, analysis_id:doc.analysis_id };
       const result = body.operation === "from_task" ? { result:doc, analysis_binding:{...binding, task_id:body.task_id} }
         : body.operation === "import" ? { document:doc, analysis_binding:{...binding, source_path:body.source_path} }
         : body.operation === "load" ? { document:doc, sha256:"version1" } : { result:{} };
@@ -197,4 +199,53 @@ test("reopening a saved document after a project switch keeps its own read versi
   assert.deepEqual(context.requestBody().document_binding,a.document_binding);
   get("path").value = "other.json";
   assert.equal(context.requestBody().document_binding,undefined);
+});
+
+test("native standalone source files enter their existing reader directly", async () => {
+  for (const [file,engine] of [["one.fch","gaussian"],["two.FCHK","gaussian"],["freq.hess","orca"]]) {
+    const {calls,get}=await open("file="+file);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].body.operation,"import");
+    assert.equal(calls[0].body.source_path,file);
+    assert.equal(calls[0].body.engine,engine);
+    assert.equal(get("engine").value,engine);
+  }
+  assert.equal((await open("file=raw.chk")).calls.length,0);
+});
+
+test("only a reader-confirmed signature mismatch can reroute an automatic read-only log import once", async () => {
+  const g="orca_log_contains_gaussian_output",o="gaussian_log_contains_orca_output";
+  for (const [file,engine,reason] of [["job.out","gaussian",g],["job.log","orca",o]]) {
+    const {calls,get,context}=await open("file="+file+"&output_path=unsafe", [reason]);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].body.engine,engine);
+    assert.equal(get("engine").value,engine);
+    for (const {body} of calls) {
+      assert.equal(body.source_path,file);
+      assert.equal(body.operation,"import");
+      assert.equal(body.output_path,undefined);
+    }
+    get("operation").value="tables";
+    assert.equal(context.requestBody().analysis_binding.engine,engine);
+  }
+  const mixed=await open("file=both.out",[g,o]);
+  assert.equal(mixed.calls.length,2);
+  assert.equal(mixed.get("document").value,"");
+  assert.match(mixed.get("status").textContent,/未完成/);
+  assert.equal((await open("file=bad.out",["truncated"])).calls.length,1);
+  const manual=await open("",[g]);
+  await manual.context.execute({operation:"import",engine:"orca",source_path:"job.out"});
+  assert.equal(manual.calls.length,1);
+  assert.match(manual.get("result").textContent,/Gaussian.*不符/);
+  const explicit=await open("file=job.out&engine=gaussian",[o]);
+  assert.equal(explicit.calls.length,1);
+  assert.equal(explicit.calls[0].body.engine,"gaussian");
+  assert.match(explicit.get("result").textContent,/ORCA.*不符/);
+});
+
+test("unknown log with empty native summary is not presented as a completed analysis", async () => {
+  const unknown=await open("file=unknown.out",[],{printed_electronic:{}});
+  assert.match(unknown.get("status").textContent,/未识别/);
+  assert.equal(unknown.get("document").value,"");
+  assert.equal(unknown.calls.length,1);
 });
