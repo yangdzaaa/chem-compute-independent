@@ -225,6 +225,8 @@ def tools() -> list[ToolSpec]:
                 "Inspect per-sample reasons and eligible seed requests. Old snapshots lack initial coordinates. "
                 "Use relaxation_seed to project a fitted or registered FIRE endpoint as POSCAR, "
                 "including both atom permutations, fixed indices and separate electronic state. "
+                "Set include_force_review=true to reuse force_review.ml and atom_map with "
+                "mlip_compare_model_agreement and the matching VASP first_force_reference. "
                 "Optional seed_preview supplies task_family, periodic_boundary_flags and kpoints "
                 "for a read-only VASP input preview; no DFT result or submission. "
                 "Use dataset_quality before fitting for element and class counts across active splits "

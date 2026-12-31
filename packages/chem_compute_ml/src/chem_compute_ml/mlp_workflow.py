@@ -418,6 +418,7 @@ class InspectOperation(MlpInput):
         description="Unique IDs in export order. One split, for label exports or label-free prediction pages and their errors.",
     )
     seed_preview: SeedPreview | None = None
+    include_force_review: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     export_format: Literal["csv"] | None = None
     predictions: PredictionInput | None = None
     baseline: PredictionInput | None = None
@@ -433,8 +434,8 @@ class InspectOperation(MlpInput):
             or self.dataset_split is None or len(set(self.frame_ids)) != len(self.frame_ids)
         ):
             raise ValueError("frame_ids requires unique IDs for a single-split export or prediction page")
-        if self.seed_preview is not None and self.section != "relaxation_seed":
-            raise ValueError("seed_preview requires relaxation_seed")
+        if (self.seed_preview is not None or self.include_force_review) and self.section != "relaxation_seed":
+            raise ValueError("seed_preview and include_force_review require relaxation_seed")
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
         score = self.section in {"dataset_prediction_errors", "dataset_prediction_summary"}
@@ -505,6 +506,7 @@ class ReviewRelaxations(MlpInput):
     samples: tuple[RelaxationEntry, ...] = Field(min_length=1, max_length=64)
     limits: GeometryLimits
     seed_preview: SeedPreview | None = None
+    include_force_review: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
 
 class MlpReadRequest(MlpInput):
@@ -2155,7 +2157,7 @@ def _review_relaxations(project, scope, request):
             if item["status"] == "preview_available":
                 item["inspect_request"] = InspectOperation(
                     operation="inspect", section="relaxation_seed", receipt=ref,
-                    seed_preview=request.seed_preview,
+                    seed_preview=request.seed_preview, include_force_review=request.include_force_review,
                 ).model_dump(mode="json", exclude_none=True, exclude_defaults=True)
         except MlpError as exc:
             item = dict(status="unavailable", reasons=[exc.code])
@@ -2214,7 +2216,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
         elif section == "relaxation_seed":
             if envelope["operation"] != "relax":
                 raise MlpError("mlp_detail_unavailable", section)
-            value = relaxation_seed(result, request.seed_preview)
+            value = relaxation_seed(result, request.seed_preview, include_force_review=request.include_force_review)
         elif section in {"trajectory_extxyz", "candidates_extxyz"}:
             if envelope["operation"] != "dynamics":
                 raise MlpError("mlp_detail_unavailable", section)

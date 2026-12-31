@@ -255,3 +255,81 @@ def test_same_frame_force_review_never_needs_a_later_vasp_energy(workflow: tuple
     row["ml"]["geometry"]["positions_angstrom"][0][2] = 1.96
     mismatched, = route(example)["aligned"]["frames"]
     assert mismatched["reason"] == "geometry_mismatch" and "groups" not in mismatched
+
+
+def test_fire_force_review_matches_only_its_own_poscar(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    project, _, _, route = workflow
+    run: Callable[..., JsonDict] = _relax_registered_calculator
+    make: Callable[..., Any] = LennardJones
+    encode: Callable[..., bytes] = _receipt_bytes
+
+    def call(request: JsonDict) -> JsonDict:
+        return route(dict(server="ml-train", tool="mlp_read_receipt",
+                          arguments=dict(project_root=str(project), request=request)))
+
+    request = skill_example("chem-ml-real-compute-runbook", "mlp_read_receipt", case="review-seeds")["request"]
+    request.update(samples=[], include_force_review=True)
+    for name, z in (("A", 2.1), ("B", 2.6)):
+        settings = RelaxationSettings.model_validate(dict(
+            geometry=dict(
+                species=["Na", "Cl", "F"]*2,
+                positions_angstrom=[[0,0,0], [2.1,0,0], [0,2.2,0], [0,0,z], [2.1,0,z], [0,2.2,z]],
+                cell_angstrom=np.diag([8.,8.,12.]).tolist(), pbc=[True]*3,
+            ),
+            electronic_state=dict(charge=0, multiplicity=1), fixed_indices=[0,1,2],
+            steps=50, max_step_angstrom=.06, fmax_ev_per_angstrom=.05,
+        ))
+        result = run(
+            SimpleNamespace(settings=settings), make(epsilon=.1, sigma=2., rc=3.9),
+            digest("NaClF-test"), {}, {}, dict(device="cpu", load_seconds=0., resources={}),
+            dict(min_distance_angstrom=1.),
+            dict(applicability=dict(boundary="material", limitations=["magnetic_state_uncontrolled"])),
+        )
+        assert result["converged"] and result["completed_steps"] > 0
+        for label, record in [(name, result), (name + "-bad", dict(result, force_unit="Ha/Bohr"))]:
+            data = encode(record, operation="relax", request_sha256=digest(label))
+            path = project / (label + ".json")
+            path.write_bytes(data)
+            request["samples"].append(dict(
+                sample_id=label, receipt=dict(path=str(path), sha256=sha256(data).hexdigest()),
+                expected_initial_structure_sha256=result["initial_structure_sha256"],
+            ))
+    a, bad_a, b, bad_b = call(request)["records"]
+    assert bad_a["reasons"] == bad_b["reasons"] == ["endpoint_force_convention_conflict"]
+    seeds = [call(row["inspect_request"])["value"] for row in (a, b)]
+    assert seeds[0]["structure_sha256"] != seeds[1]["structure_sha256"]
+    selected = seeds[1]
+    work = project / "salt"
+    work.mkdir()
+    (work / "POSCAR").write_text(selected["poscar_content"])
+    # Recompute in POSCAR order, independently of the review map, then
+    # perturb one fixed Cl and one mobile F by different amounts.
+    atoms: Any = read(work / "POSCAR", format="vasp")
+    atoms.calc = make(epsilon=.1, sigma=2., rc=3.9)
+    forces = atoms.get_forces(apply_constraint=False)
+    forces[2,1] += 2.
+    forces[5,2] -= .125
+    lines = [" ".join(f"{x:.10f}" for x in row) for row in np.column_stack((atoms.positions, forces))]
+    (work / "OUTCAR").write_text(
+        "VRHFIN =Na: s\n VRHFIN =Cl: s\n VRHFIN =F: s\n ions per type = 2 2 2\n"
+        "direct lattice vectors     reciprocal lattice vectors\n"
+        "8 0 0 .125 0 0\n0 8 0 0 .125 0\n0 0 12 0 0 .083\n"
+        "Iteration 1( 1)\n free energy TOTEN = -3.2 eV\n"
+        " aborting loop because EDIFF is reached\n POSITION    TOTAL-FORCE\n ----\n "
+        + "\n ".join(lines) + "\n ----\n free energy TOTEN = -3.2 eV\n LOOP+: cpu time 1.0: real time 2.0\n"
+    )
+    health = route(dict(server="vasp", tool="vasp_diagnose_convergence",
+                        arguments=dict(workdir=str(work), include_force_reference=True)))["trajectory_health"]
+    example = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="active_projection")
+    row = example["arguments"]["aligned_frames"][0]
+    row.update(dft=dict(health["first_force_reference"], charge=0, magnetic_state="nonmagnetic",
+                        converged=True, settings_hash="fixture"), **selected["force_review"])
+    assert row["atom_map"] == [0,3,1,4,2,5] and "energy_ev" not in row["ml"]
+    reply = route(example)
+    check, = reply["aligned"]["frames"]
+    assert check["reason"] == "unverified_magnetic_state" and not reply["comparisons"], check
+    assert check["groups"]["all"]["max_vector_error"] == pytest.approx(2.)
+    assert check["groups"]["all"]["active"]["max_vector_error"] == pytest.approx(.125)
+    row.update(**seeds[0]["force_review"])
+    wrong, = route(example)["aligned"]["frames"]
+    assert wrong["reason"] == "geometry_mismatch" and "groups" not in wrong

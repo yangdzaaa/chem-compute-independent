@@ -817,6 +817,19 @@ and `potcar_order`. The ML model's periodic box does not determine the physical
 sampling axes. Choose axes and grid explicitly; nonperiodic axes require one
 point. The example is not a converged mesh.
 
+For a force check after DFT, set `include_force_review: true` in the seed
+request (or in `review_relaxations` to carry it into eligible inspect requests).
+When DFT used this exact POSCAR order, take **both** `ml` and `atom_map` from
+`value.force_review` into the same `aligned_frames` row of
+`mlip_compare_model_agreement`. Do not permute the forces again. Supply the
+sample and comparison IDs, normal, tolerances and corresponding DFT
+`first_force_reference` with independently verified state and convergence as
+above. The ML side keeps raw forces in source order, frozen sites and the
+declared electronic state. Unsupported spin control gives descriptive
+`geometry_only` diagnostics; the forces are not independent test labels.
+No energy is transferred for ranking. Recheck the map if the DFT structure
+was reordered and never pair a seed with a later relaxation step.
+
 Pass `value.application_plan.preview_parameters` plus an unused `workdir`
 to `vasp_input_bundle_compile` when available. Keep `write=false`,
 `defer_potcar=true` and the structure pin. For a canonical package save

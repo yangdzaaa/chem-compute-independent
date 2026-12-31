@@ -9,6 +9,7 @@ from chem_compute_core.project_structure_conversion import order_for_poscar
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, FiniteFloat, StrictBool, TypeAdapter
 
+from chem_compute_ml.force_conventions import compatible_force_units, valid_force_vectors
 from chem_compute_ml.mlp_dynamics import RelaxationSettings
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
@@ -79,7 +80,25 @@ def _endpoint(result: JsonDict) -> tuple[Any, list[int], MlpElectronicState | No
     return atoms, fixed, state, start
 
 
-def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
+def _endpoint_force_max(result: JsonDict, fixed: list[int], count: int) -> float:
+    import numpy as np
+
+    frame = result["frames"][0]
+    if any(not compatible_force_units(row) or row.get("force_basis", "raw") != "raw" for row in (result, frame)):
+        raise MlpError("endpoint_force_convention_conflict")
+    vectors = frame["raw_forces_ev_per_angstrom"]
+    if not valid_force_vectors(vectors, count):
+        raise MlpError("invalid_endpoint_forces")
+    active = np.delete(np.asarray(vectors, dtype=float), fixed, axis=0)
+    fmax = float(np.linalg.norm(active, axis=1).max())
+    if not np.isfinite(fmax) or not np.isclose(fmax, frame["active_fmax_ev_per_angstrom"], rtol=1e-8, atol=1e-12):
+        raise MlpError("endpoint_active_force_mismatch")
+    return fmax
+
+
+def relaxation_seed(
+    result: JsonDict, preview: SeedPreview | None, *, include_force_review: bool = False,
+) -> JsonDict:
     from ase.constraints import FixAtoms
     from ase.io.vasp import write_vasp
 
@@ -117,6 +136,22 @@ def relaxation_seed(result: JsonDict, preview: SeedPreview | None) -> JsonDict:
         review="Check charge, spin, sampling axes, per-atom settings, species potentials and constraints. "
                "No DFT labels, electronic settings or evidence of DFT convergence transferred.",
     )
+    if include_force_review:
+        _endpoint_force_max(result, fixed, len(atoms))
+        # DFT rows follow the exported POSCAR, not the original FIRE order.
+        # Keep raw reaction forces on frozen atoms; compare_frame projects them.
+        frozen = set(fixed)
+        ml = dict(
+            weight_ref=handoff["model_sha256"], geometry=frame["geometry"],
+            force_basis="raw", force_unit="eV/angstrom",
+            forces_ev_per_angstrom=frame["raw_forces_ev_per_angstrom"],
+            active_mask=[[i not in frozen] * 3 for i in range(len(atoms))],
+            optimizer_steps=frame["step"], optimizer_converged=result["converged"],
+            **(state.model_dump(mode="json") if state else {}),
+        )
+        if isinstance(result.get("applicability"), dict):
+            ml["applicability"] = result["applicability"]
+        handoff["force_review"] = dict(atom_map=mapping["output_to_source"], ml=ml)
     if preview is not None:
         preview.check_axes()
         if state and (state.charge != 0 or state.multiplicity != 1):
@@ -147,13 +182,7 @@ def review_endpoint(result: JsonDict, limits: GeometryLimits, expected: str | No
         raise MlpError("initial_structure_pin_mismatch")
     before: Any = start.geometry.to_ase()
     frame = result["frames"][0]
-    forces = np.asarray(frame["raw_forces_ev_per_angstrom"])
-    if forces.shape != (len(after), 3) or forces.dtype.kind not in "fiu" or not np.isfinite(forces).all():
-        raise MlpError("invalid_endpoint_forces")
-    active = np.delete(forces.astype(float), fixed, axis=0)
-    fmax = float(np.linalg.norm(active, axis=1).max())
-    if not np.isfinite(fmax) or not np.isclose(fmax, frame["active_fmax_ev_per_angstrom"], rtol=1e-8, atol=1e-12):
-        raise MlpError("endpoint_active_force_mismatch")
+    fmax = _endpoint_force_max(result, fixed, len(after))
     checks = []
     if fmax >= start.fmax_ev_per_angstrom:
         checks.append("force_threshold_not_met")
