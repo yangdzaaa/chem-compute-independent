@@ -2,6 +2,7 @@
 
 import csv
 import io
+import math
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -39,12 +40,26 @@ class AdsorptionPair(BaseModel):
 class AdsorptionTable(CsvReference):
     operation: Literal["adsorption_table_v1"]
     reference_mode: Literal["frozen_slab"]
+    cell_comparison: Literal["fixed_cell", "per_material"] = "fixed_cell"
+    in_plane_axes_1based: list[Annotated[int, Field(ge=1, le=3)]] | None = Field(default=None, min_length=2, max_length=2)
+    unstrained_clean: dict[ExactIdentifier, StaticEnergy] | None = None
     isolated: StaticEnergy
     species: list[ExactIdentifier] = Field(min_length=1, max_length=128)
     samples: dict[ExactIdentifier, AdsorptionPair] = Field(min_length=1, max_length=64)
     features: list[Column] = Field(min_length=1, max_length=64)
     seed: int = Field(default=0, ge=0, le=4294967295)
     folds: int = Field(default=2, ge=2, le=10)
+
+
+def _same_step(a: Any, b: Any) -> None:
+    """Strict row identity within one task; not a test for slab deformation."""
+    import numpy as np
+    from chem_compute_vasp.endpoint_identity import image_distances
+
+    if (a is None or b is None or a.species != b.species
+            or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-5, rtol=0)
+            or not np.all(image_distances(a.cart_coords - b.cart_coords, a.lattice.matrix) <= 2e-5)):
+        raise ValueError("energy_step_geometry_mismatch")
 
 
 def _static(path: Path) -> JsonDict:
@@ -60,6 +75,10 @@ def _static(path: Path) -> JsonDict:
         raise ValueError("single_static_step_required")
     if any(float(tags.get("PSTRESS", 0)) != 0 for tags in (run.parameters, run.incar)):
         raise ValueError("external_pressure_not_supported")
+    if run.incar.get("ML_LMLFF") or not run.ionic_steps[0].get("electronic_steps"):
+        raise ValueError("electronic_step_required")
+    _same_step(run.initial_structure, run.ionic_steps[0].get("structure"))
+    _same_step(run.final_structure, run.ionic_steps[0].get("structure"))
     # No spectral features here. Mark DOS as absent explicitly; retain all
     # non-spectral method and convergence checks from electronic_adsorption.
     run.tdos = None
@@ -69,6 +88,35 @@ def _static(path: Path) -> JsonDict:
         **energy(run), **evidence, symbols=run.atomic_symbols, fractional=run.final_structure.frac_coords.tolist(),
         lattice_angstrom=run.final_structure.lattice.matrix.tolist(), electronic_converged=bool(run.converged_electronic),
         ionic_converged=bool(run.converged_ionic),
+    )
+
+
+def _surface_record(clean: JsonDict, axes: list[int], ref: JsonDict | None) -> JsonDict:
+    import numpy as np
+
+    idx = [i - 1 for i in axes]
+    plane = np.asarray(clean["lattice_angstrom"])[idx]
+    area = float(np.linalg.norm(np.cross(*plane)))
+    if not math.isfinite(area) or area <= 0:
+        raise ValueError("invalid_surface_plane")
+    strain = None
+    if ref is not None:
+        if (not ref["ionic_converged"] or not ref["electronic_converged"] or ref["method_issues"]
+                or ref["method"] != clean["method"] or ref["potential_titles"] != clean["potential_titles"]
+                or ref["corrections"] != clean["corrections"] or ref["symbols"] != clean["symbols"]
+                or ref["electrons"] != clean["electrons"]):
+            raise ValueError("inconsistent_unstrained_clean_reference")
+        base = np.asarray(ref["lattice_angstrom"])[idx]
+        reference_area = float(np.linalg.norm(np.cross(*base)))
+        if not math.isfinite(reference_area) or reference_area <= 0:
+            raise ValueError("invalid_unstrained_reference_area")
+        scale2 = area / reference_area
+        if not np.allclose(plane @ plane.T, scale2 * (base @ base.T), atol=1e-6, rtol=1e-6):
+            raise ValueError("not_equibiaxial_strain")
+        strain = math.sqrt(scale2) - 1.
+    return dict(
+        projected_area_angstrom2=area, references_per_projected_angstrom2=1. / area,
+        equibiaxial_strain=strain,
     )
 
 
@@ -111,7 +159,15 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
     spec = AdsorptionTable.model_validate(raw)
     if any(f.name.casefold() in ("target", "label", "delta_e_ev") for f in spec.features):
         raise ValueError("adsorption_target_as_descriptor")
+    axes = spec.in_plane_axes_1based
+    if spec.cell_comparison == "per_material":
+        if not axes or len(set(axes)) != 2:
+            raise ValueError("two_distinct_in_plane_axes_required")
+    elif axes or spec.unstrained_clean is not None:
+        raise ValueError("surface_cell_options_require_per_material")
     entries, audit = _parse(spec.features, spec, read_table(project, spec), [])
+    if spec.unstrained_clean is not None and set(spec.unstrained_clean) != {e.get("material_id") for e in entries}:
+        raise ValueError("unstrained_material_set_mismatch")
     if len(entries) != len(spec.samples) or {e["sample_id"] for e in entries} != spec.samples.keys():
         raise ValueError("adsorption_csv_sample_mismatch")
     seen: dict[str, tuple[str, str]] = {}
@@ -132,6 +188,11 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
                 raise ValueError("static_xml_collection_too_large")
             try:
                 cache[ref] = _static(pin[0])
+            except ValueError as exc:
+                if str(exc) in ("energy_step_geometry_mismatch", "external_pressure_not_supported",
+                                "single_static_step_required", "electronic_step_required"):
+                    raise ValueError(f"{role}:{ref.task_id}:{exc}") from exc
+                raise ValueError(f"static_xml_unusable:{role}:{ref.task_id}") from exc
             except ImportError:
                 raise
             except Exception as exc:
@@ -141,6 +202,8 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
     gas = read(spec.isolated, "isolated")
     common: JsonDict = {}
     titles: dict[str, str] = {}
+    cells: dict[str, JsonDict] = {}
+    strains: list[float] = []
     observed: list[JsonDict] = []
     train: list[JsonDict] = []
     sources: set[str] = set()
@@ -174,27 +237,42 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
             method=ads["method"], corrections=ads["corrections"], species=spec.species,
         )
         if not common:
-            common = dict(condition, lattice_angstrom=ads["lattice_angstrom"])
-        if (any(common[k] != v for k, v in condition.items()) or not np.allclose(
-            common["lattice_angstrom"], ads["lattice_angstrom"], atol=1e-5, rtol=0,
-        )):
+            common = condition
+        if common != condition:
             raise ValueError("mixed_adsorption_conditions:" + key)
+        material = entry["material_id"]
+        surface: JsonDict = {}
+        if axes:
+            pin0 = spec.unstrained_clean.get(material) if spec.unstrained_clean else None
+            base = read(pin0, "clean") if pin0 else None
+            surface = _surface_record(clean, axes, base)
+            if pin0:
+                surface.update(unstrained_task=pin0.task_id, unstrained_sha256=pin0.source_sha256)
+                strains.append(surface["equibiaxial_strain"])
+            cell = cells.setdefault(material, dict(lattice_angstrom=clean["lattice_angstrom"], **surface))
+            lattice = cell["lattice_angstrom"]
+        else:
+            lattice = cells.setdefault("fixed", {"lattice_angstrom": clean["lattice_angstrom"]})["lattice_angstrom"]
+        if not np.allclose(lattice, clean["lattice_angstrom"], atol=1e-5, rtol=0):
+            raise ValueError("mixed_adsorption_cells:" + key)
         for element, title in ads["potential_titles"].items():
             if titles.setdefault(element, title) != title:
                 raise ValueError("mixed_adsorption_potential:" + key)
         parent = entry["material_id"], entry["parent_id"]
         if owners.setdefault(pair.clean.source_sha256, parent) != parent:
             raise ValueError("clean_source_group_conflict:" + key)
+        geometry = fingerprint(ads)
         observed.append(dict(
-            sample_id=key, structure_fingerprint=fingerprint(ads), csv_record_number=index, material_id=parent[0], parent_id=parent[1],
+            sample_id=key, structure_fingerprint=geometry, csv_record_number=index, material_id=parent[0], parent_id=parent[1],
+            rotation_group=entry.get("rotation_group"),
             facet=pair.facet, site_label=pair.site_label, coverage_ml=pair.coverage_ml,
             species=" ".join(spec.species), atoms_1based=" ".join(map(str, pair.atoms_1based)),
             adsorbed_task=ref.task_id, clean_task=pair.clean.task_id, isolated_task=spec.isolated.task_id,
             adsorbed_sha256=ref.source_sha256, clean_sha256=pair.clean.source_sha256,
             isolated_sha256=spec.isolated.source_sha256, adsorbed_ev=ads["total_ev"], clean_ev=clean["total_ev"],
-            isolated_ev=gas["total_ev"], delta_e_ev=value, delta_e_ev_unit="eV/cell",
+            isolated_ev=gas["total_ev"], delta_e_ev=value, delta_e_ev_unit="eV/cell", **surface,
         ))
-        train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=fingerprint(ads)))
+        train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=geometry))
     unchanged(stamps)
     for role in ("adsorbed", "clean"):
         structures = {k: cache[getattr(sample, role)] for k, sample in spec.samples.items()}
@@ -205,6 +283,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         reference_mode=spec.reference_mode, isolated_sha256=spec.isolated.source_sha256, isolated_method=gas["method"],
         isolated_cell_angstrom=gas["lattice_angstrom"], potential_titles=titles,
     )
+    common.update(cell_comparison=spec.cell_comparison, in_plane_axes_1based=axes, cells=cells)
     settings = digest(common)
     for obs in observed:
         obs.update(settings_sha256=settings, descriptors_sha256=spec.expected_file_sha256)
@@ -219,16 +298,25 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
     groups = components([Sample.model_validate(row) for row in train])
     request = None
     reason = None
-    if len(set(groups)) < spec.folds:
+    if axes and not strains:
+        reason = "strain_unverified"
+    elif strains and max(strains) - min(strains) > 1e-6:
+        reason = "different_equibiaxial_strains"
+    elif len(set(groups)) < spec.folds:
         reason = "insufficient_independent_material_parent_groups"
     else:
         request = dict(operation="grouped_regression_v1", rows=train, target=target,
                        features=[c.model_dump() for c in spec.features], seed=spec.seed, folds=spec.folds)
         GroupedRegression.model_validate(request)
     return dict(
+        strain_comparison=(
+            "not_assessed_fixed_cell" if not axes else "unverified" if not strains
+            else "matched_equibiaxial" if max(strains) - min(strains) <= 1e-6 else "different_equibiaxial"
+        ),
         rows=observed, export=export, descriptor_table=audit, dos_required=False, conditions=common, independent_groups=len(set(groups)),
         regression_request=request, unavailable_reason=reason,
         convention="Vasprun.final_energy: adsorbed - frozen clean slab - one isolated reference (eV/cell)",
         scope="Static electronic energy only. No DOS required. Facet, site, coverage and descriptors declared. "
+              "Unstrained reference status declared, not proven. Equal ML need not imply equal areal density. "
               "Not a free energy, binding per atom, activity, model validation or selection.",
     )

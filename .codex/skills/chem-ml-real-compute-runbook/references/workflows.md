@@ -286,9 +286,16 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - 路径相对项目根或项目内绝对路径。每份 XML 需提供完整方法信息、NSW=0、单个静态步和收敛证据。
   本例按每胞一份显式孤立参考计量，`species` 顺序对应吸附体系 `atoms_1based`；
   用 Vasprun.final_energy 算 **吸附体系 − 固定空基底 − 孤立参考**（eV/胞），不是自由能、
-  逐原子能或活性。不同参考/计量、表面胞、晶面、位点、覆盖度或方法要分批。
+  逐原子能或活性。不同参考/计量、晶面、位点、覆盖度或方法要分批。
   孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
   不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
+- 默认 `cell_comparison="fixed_cell"` 要求全部同胞，并不代表各材料应变相同。
+  要比较不同晶格常数，用 `cell_comparison="per_material"` 和 `in_plane_axes_1based=[1,2]`
+  （按真实表面选择两条晶格矢量）。每对体系和同材料内仍须同胞。直接由 XML 报告材料晶胞、
+  面积和每平方 Å 的参考物数；声明覆盖度相同不等于面密度相同。无应变依据只给原始差值。
+  若要同应变分组建模，另给 `unstrained_clean`，以 CSV 的 material_id 为键，值与 clean 同格式。
+  例如 Fe 的空基底确为零应变基准才可复用其 clean 引用。此声明不证明平衡；
+  仅在各材料相对各自基准的面内度量为等双轴伸缩、线应变一致时才有回归请求。
 - 核对 `receipt.rows`、`conditions` 和 `export.content` 中的三项能量、原任务和摘要。
   CSV 的 id:、unit:、sha256: 是防止表格软件改写的文本前缀。此步不训练。独立组不足
   只查表；足够时把 `receipt.regression_request` 原样交给同一工具，再核对分组留出误差。

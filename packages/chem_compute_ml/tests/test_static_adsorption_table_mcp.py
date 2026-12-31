@@ -123,3 +123,50 @@ def test_ordinary_descriptors_to_static_labels_to_group_cv(
     clean.write_text(clean.read_text().replace(".5 .5 .5", ".4 .5 .5"))
     only["clean"]["source_sha256"] = sha256(clean.read_bytes()).hexdigest()
     reject(request, "not_a_frozen_slab_pair")
+
+
+def test_material_cell_pairs_and_energy_step(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, ml, _, _ = workflow
+    root = project / "lattices"
+    root.mkdir()
+    query = _case(root, monkeypatch)
+    samples = query["samples"]
+    gas = query["isolated"]
+    gas["path"] = "lattices/" + gas["path"]
+    lengths = [3.6, 3.9, 4.2, 5.]
+    for pair, length in zip(samples.values(), lengths, strict=True):
+        for role in ("adsorbed", "clean"):
+            pin = pair[role]
+            path = root / pin["path"]
+            path.write_text(path.read_text().replace("4 0 0", f"{length} 0 0").replace("0 4 0", f"0 {length} 0"))
+            pin.update(path="lattices/" + path.name, source_sha256=sha256(path.read_bytes()).hexdigest())
+    assert "mixed_adsorption_cells" in ml(query)["message"]
+    query.update(cell_comparison="per_material", in_plane_axes_1based=[1, 2])
+    raw = ml(query)["receipt"]
+    assert raw["unavailable_reason"] == "strain_unverified" and not raw["regression_request"]
+    assert [r["projected_area_angstrom2"] for r in raw["rows"]] == pytest.approx([a*a for a in reversed(lengths)])
+    assert raw["rows"][0]["references_per_projected_angstrom2"] == pytest.approx(.04)
+    assert raw["conditions"]["cells"]["Fe"]["lattice_angstrom"][0][0] == 3.6
+
+    # Here the supplied clean static cells are declared to be the respective zero-strain baselines.
+    refs = query["unstrained_clean"] = {pair["clean"]["task_id"]: pair["clean"] for pair in samples.values()}
+    matched = ml(query)["receipt"]
+    assert matched["strain_comparison"] == "matched_equibiaxial"
+    assert ml(matched["regression_request"])["training_executed"]
+    other = root / "zero.xml"
+    original = (project / refs["Cu"]["path"]).read_text()
+    other.write_text(original.replace("5.0 0 0", "4 0 0").replace("0 5.0 0", "0 4 0"))
+    refs["Cu"] = dict(task_id="other-Cu", path="lattices/zero.xml", source_sha256=sha256(other.read_bytes()).hexdigest())
+    different = ml(query)["receipt"]
+    assert different["rows"][0]["equibiaxial_strain"] == pytest.approx(.25)
+    assert different["regression_request"] is None and different["unavailable_reason"] == "different_equibiaxial_strains"
+
+    # A conflicting finalpos cannot move the energy away from the evaluated ionic frame.
+    pin = samples["003"]["adsorbed"]
+    path = project / pin["path"]
+    head, final = path.read_text().split('name="finalpos"')
+    path.write_text(head + 'name="finalpos"' + final.replace(".5 .5 .5", ".5 .5 .52"))
+    pin["source_sha256"] = sha256(path.read_bytes()).hexdigest()
+    assert "energy_step_geometry_mismatch" in ml(query)["message"]
