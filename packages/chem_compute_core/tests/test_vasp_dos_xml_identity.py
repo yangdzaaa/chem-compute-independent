@@ -519,11 +519,24 @@ def test_named_projectors_survive_column_permutation_energy_shift_and_cached_sur
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
     server = load_chem_mcp_server()
     samples = []
-    for name, fermi in [("native", 4), ("permuted", -2), ("duplicate", 0)]:
+    invalid = {"duplicate", "unknown", "truncated"}
+    for name, fermi in [("native", 4), ("permuted", -2), ("duplicate", 0), ("unknown", 1), ("truncated", 2), ("fullf", 3)]:
         model = ET.fromstring(spectrum(["Fe"], [1], fermi))
         _add_d_components(model, permute=name != "native")
         if name == "duplicate":
             model.findall(".//partial/array/field")[-1].text = "dx2_y2"
+        if name == "unknown":
+            model.findall(".//partial/array/field")[-1].text = "unidentified"
+        if name == "truncated":
+            row = model.findall(".//partial/array/set/set/set/r")[-1]
+            row.text = row.text.rsplit(" ", 1)[0]
+        if name == "fullf":
+            for m in range(-3, 4):
+                field = ET.Element("field")
+                field.text = f"f{m}"
+                model.find(".//partial/array").insert(13 + m, field)
+            for row in model.findall(".//partial/array/set/set/set/r"):
+                row.text += " 1 2 3 4 5 6 7"
         path = tmp_path / f"{name}.xml"
         path.write_bytes(ET.tostring(model))
         samples.append(dict(id=name, path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -532,7 +545,7 @@ def test_named_projectors_survive_column_permutation_energy_shift_and_cached_sur
         args = dict(workdir=str(tmp_path), parse_only=True, dos_batch=dict(
             samples=samples, window_ev=[-1, 1], near_fermi_ev=.25, curves=True, persistent_cache=True,
             selections=[dict(site=k, orbital=k, atoms=[1]) for k in ("dx2", "dz2", "dx2_y2", "d")]
-            + [dict(site="cell", orbital="total")],
+            + [dict(site="cell", orbital="total"), dict(site="f", orbital="f", atoms=[1])],
         ))
         reply = server.chem_compute_call_tool(dict(server="electronic-post", tool="sumo_band_dos_render",
                                                    arguments=args, execution_mode="assist"))
@@ -541,12 +554,17 @@ def test_named_projectors_survive_column_permutation_energy_shift_and_cached_sur
 
     first = run()
     assert first["rows"] == run()["rows"]
-    assert len(first["rows"]) == 37
+    assert len(first["rows"]) == 2 * 16 + 18 + 3 * 8
     for row in first["rows"]:
         if row["orbital"] == "total":
             assert row["states"] == {"up": 18, "down": 20, "sum": 38}[row["spin"]]
-        elif row["id"] == "duplicate":
+        elif row["id"] in invalid:
             assert row["projection_error"] == "projection_orbital_conflict"
+        elif row["orbital"] == "f":
+            if row["id"] == "fullf":
+                assert row["states"] == (112 if row["spin"] == "sum" else 56)
+            else:
+                assert row["projection_error"] == "orbital_or_spin_missing"
         else:
             value = {"up": 1, "down": 2, "sum": 3}[row["spin"]] * {"dx2": 7, "dx2_y2": 7, "dz2": 2, "d": 9}[row["orbital"]]
             assert row["density_states_per_ev"] == [value, 2 * value, value]

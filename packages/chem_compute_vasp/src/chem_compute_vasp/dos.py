@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
@@ -116,8 +116,15 @@ def dos_reader():
                     labels.add(tag)
                 return labels
 
-            def axis(group):
-                return np.fromiter((float(r.text.split()[0]) for r in group.findall("r")), float)
+            def axis(group, width=None):
+                def energies() -> Iterator[float]:
+                    for row in group.findall("r"):
+                        parts = (row.text or "").split()
+                        if width is not None and len(parts) != width:
+                            raise ValueError("projection_orbital_conflict")
+                        yield float(parts[0])
+
+                return np.fromiter(energies(), float)
 
             def duplicate_spin(groups):
                 return len({g.get("comment") for g in groups}) != len(groups)
@@ -138,6 +145,23 @@ def dos_reader():
                     if not match or match[1].lstrip("0") != str(i):
                         self.projection_ion_order_mismatch = True
                         break
+            # Pymatgen assigns enums by column number. Resolve labels before
+            # elem.clear(), preserving only the legacy f block in native order.
+            fields = elem.findall("partial/array/field")
+            columns = [orbital_label((f.text or "").strip()) for f in fields[1:]]
+            columns = ["d" + k if k in {"xy", "yz", "z2", "xz"} else k for k in columns]
+            shells: dict[str, Orbital | OrbitalType] = {k.name: k for k in OrbitalType}
+            names = shells if set(columns) <= shells.keys() else {
+                orbital_label(k.name): k for k in Orbital if not k.name.startswith("f")
+            }
+            if len(columns) == 16 and all(k.startswith("f") for k in columns[9:]):
+                names.update(zip(columns[9:], list(Orbital)[9:], strict=True))
+            self.invalid_projection_orbitals: set[int] = set()
+            if not columns or len(set(columns)) != len(columns) or not set(columns) <= names.keys():
+                self.invalid_projection_orbitals.update(range(1, len(ions) + 1))
+                if (partial := elem.find("partial")) is not None:
+                    elem.remove(partial)
+                ions = []
             self.duplicate_projection_spins = set()
             self.bad_projection_axes = set()
             self.total_grid_conflict = False
@@ -158,33 +182,26 @@ def dos_reader():
                     if duplicate_spin(groups):
                         self.duplicate_projection_spins.add(index)
                     for group in groups:
-                        if not np.array_equal(grid, axis(group)):
+                        try:
+                            points = axis(group, len(fields))
+                        except (IndexError, ValueError):
+                            self.invalid_projection_orbitals.add(index)
+                            ion.remove(group)
+                            continue
+                        if not np.array_equal(grid, points):
                             self.bad_projection_axes.add((index, group.get("comment")))
-            # pymatgen converts column *positions* to enum members, ignoring
-            # the XML labels. Preserve labelled permutations before elem.clear().
-            fields = elem.findall("partial/array/field")
-            labels = [orbital_label((f.text or "").strip()) for f in fields[1:]]
-            labels = ["d" + k if k in {"xy", "yz", "z2", "xz"} else k for k in labels]
+                            if not len(points):
+                                ion.remove(group)
             total, integrated, pdos = super()._parse_dos(elem)
-            self.invalid_projection_orbitals = set()
-            if labels:
-                shells = {k.name: k for k in OrbitalType}
-                components = {orbital_label(k.name): k for k in Orbital if not k.name.startswith("f")}
-                unique = set(labels)
-                names = shells if unique <= shells.keys() else components
-                for index, channels in enumerate(pdos, 1):
-                    if not channels:  # selective reader omits unrequested sites
-                        continue
-                    if len(channels) != len(labels) or len(unique) != len(labels):
-                        self.invalid_projection_orbitals.add(index)
-                        continue
-                    # Keep legacy f spellings on their original enum only.
-                    keys = [names.get(labels[k.value], k) for k in channels]
-                    if len(set(keys)) != len(keys):
-                        self.invalid_projection_orbitals.add(index)
-                        continue
-                    if keys != list(channels):
-                        pdos[index - 1] = dict(zip(keys, channels.values(), strict=True))
+            for index, channels in enumerate(pdos, 1):
+                if not channels:  # selective reader omits unrequested sites
+                    continue
+                if len(channels) != len(columns):
+                    self.invalid_projection_orbitals.add(index)
+                    continue
+                keys = [names[columns[k.value]] for k in channels]
+                if keys != list(channels):
+                    pdos[index - 1] = dict(zip(keys, channels.values(), strict=True))
             return total, integrated, pdos
 
     return CheckedDos
