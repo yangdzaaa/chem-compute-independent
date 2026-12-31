@@ -1,9 +1,11 @@
 """One selected modeling candidate, through the published recommendation and compiler."""
 
 import hashlib
+import json
 from copy import deepcopy
 from io import StringIO
 from itertools import count
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -320,6 +322,10 @@ def test_nonperiodic_co_sites_follow_translated_slab_into_compiled_poscar(tmp_pa
             assert response.get("result"), response.get("error")
             return response["result"]
 
+        # A single horizontal OCO crosses the lateral boundary but is not
+        # wrapped atom by atom. Its ends can touch those in a neighboring cell.
+        _check_adsorbate_self_images(run)
+
         # Oblique c with the exposed layer below fractional zero, then a rectangular
         # triangular net with normal +y above fractional one. No c-image is equivalent.
         for kind, cell, sites, z in [
@@ -406,3 +412,153 @@ def test_nonperiodic_co_sites_follow_translated_slab_into_compiled_poscar(tmp_pa
             lateral = np.linalg.norm(vectors - 1.8 * normal, axis=1)
             expected = [0] if kind == "ontop" else [1.5, 1.5]
             np.testing.assert_allclose(np.sort(lateral)[: len(expected)], expected, atol=1e-7)
+
+
+def test_native_adsorption_manifest_to_relaxation_with_shared_element(tmp_path):
+    project = tmp_path / "surface"
+    project.mkdir()
+    slab = project / "POSCAR.slab"
+    slab.write_text(
+        "O-containing support\n1\n12 0 0\n0 12 0\n2 0 24\nO Cu\n1 2\n"
+        "Selective dynamics\nCartesian\n3 3 4 T F F\n6 3 4 T T T\n2 2 2 F F F\n"
+    )
+    oh = project / "OH.xyz"
+    oh.write_text("2\nOH\nO 0 0 0\nH 0 0 1\n")
+    ids = count(2)
+    with start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        },
+    ) as server:
+        initialize_mcp(server)
+
+        def run(tool, **args):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {"server": tool.split("_")[0], "tool": tool, "arguments": args},
+                next(ids),
+            )
+            assert response.get("result"), response.get("error")
+            return response["result"]
+
+        build_args = dict(
+            slab_path=str(slab),
+            adsorbate_path=str(oh),
+            output_dir=str(project / "poses"),
+            height=1.8,
+            placement=dict(
+                site_indices=[0], molecule_index=0, molecule_axis=[0, 0, 1],
+                direction="surface_normal",
+            ),
+        )
+        built = run("structure_build_adsorption_sites", **build_args)
+        candidate = built["candidates"][0]
+        assert candidate["adsorbate_indices"] == [1, 4]
+        manifest = Path(built["manifest_path"])
+        source = Path(candidate["path"])
+        content = source.read_bytes()
+        recommend = "vasp_recommend_task_settings"
+        example = skill_example("chem-vasp-real-compute-runbook", recommend, case="adsorption_manifest")
+        args = dict(example["arguments"], workdir=str(project))
+        assert args["candidate_manifest_path"] == str(manifest.relative_to(project))
+        assert args["structure_path"] == str(source.relative_to(project))
+        result = run(recommend, **args)
+        assert result["status"] == "REVIEW", result.get("blockers")
+        assert result["structure_path"] == str(source)
+        identity = result["modeling_source"]
+        assert identity["atom_identity_map_sha256"] == candidate["atom_identity_map_sha256"]
+        assert identity["adsorbate_indices_1based"] == [2, 5]
+        assert identity["slab_indices_1based"] == [1, 3, 4]
+        masks = result["recommendation"]["selective_dynamics"]
+        assert masks["strategy"] == "preserve_existing"
+        assert masks["partial_atom_indices"] == [1] and masks["fixed_atom_indices"] == [4]
+        preview = result["application_plan"]["preview_parameters"]
+        assert preview["expected_structure_sha256"] == hashlib.sha256(content).hexdigest()
+        assert preview["kpoints"][2] == 1 and "selective_dynamics_policy" not in preview
+        destination = project / "03_计算" / "OH"
+        compiler = "vasp_input_bundle_compile"
+        params = dict(preview, project_root=str(project), workdir=str(destination))
+        receipt = run(compiler, **params)
+        assert receipt["status"] == "preview", receipt.get("blockers")
+        reasons = {
+            k: f"合成 OH 表面, 按已审核的吸附弛豫方案核对 {k} 模板参数。"
+            for k in receipt["missing_incar_parameter_reasons"]
+        }
+        params.update(write=True, parameter_reasons=reasons)
+        for override in (
+            {"adsorbate_indices": [1, 4]}, {"periodic_boundary_flags": [True, False, True]},
+            {"task_family": "slab"}, {"candidate_manifest_path": "missing.json"},
+            {"fixed_layer_count": 1},
+        ):
+            assert run(recommend, **dict(args, **override))["status"] == "BLOCK"
+        original = manifest.read_bytes()
+        forged = json.loads(original)
+        forged["candidates"][0]["atom_identity_map"][1]["role"] = "substrate"
+        manifest.write_text(json.dumps(forged))
+        assert run(recommend, **args)["blockers"] == ["candidate_atom_map_unverified"]
+        manifest.write_bytes(original)
+        source.write_bytes(content + b"\n")
+        assert run(recommend, **args)["blockers"] == ["candidate_manifest_requires_unique_poscar_match"]
+        assert run(compiler, **params)["blockers"] == ["structure_identity_changed"]
+        assert not destination.exists()
+        source.write_bytes(content)
+        written = run(compiler, **params)
+        assert written["status"] == "partial", written.get("blockers")
+        assert written["deferred_inputs"] == ["POTCAR"]
+        assert (destination / "POSCAR").read_bytes() == source.read_bytes() == content
+
+        slab.write_text(
+            "O-containing support\n1\n12 0 0\n0 12 0\n2 0 24\nO Cu\n1 2\n"
+            "Cartesian\n3 3 4\n6 3 4\n2 2 2\n"
+        )
+        free = run("structure_build_adsorption_sites", **dict(
+            build_args, output_dir=str(project / "free"), freeze_policy={"mode": "preserve"},
+        ))
+        mobile = run(recommend, **dict(
+            args, structure_path=free["candidates"][0]["path"],
+            candidate_manifest_path=free["manifest_path"],
+        ))
+        assert mobile["recommendation"]["selective_dynamics"]["mobile_atom_indices"] == [1, 2, 3, 4, 5]
+        assert "selective_dynamics_policy" not in mobile["application_plan"]["preview_parameters"]
+
+
+def _check_adsorbate_self_images(run):
+    from ase.geometry import find_mic
+
+    cell = np.diag([2.5, 4.0, 16.0])
+    slab = LocalStructureSnapshot.from_payload(
+        structure_id="surface", species=["Cu", "Cu"], lattice_angstrom=cell.tolist(),
+        fractional_coordinates=[[0, 0, 0.25], [0, 0, 0.4]], pbc=(True, True, False),
+    )
+    oco = LocalStructureSnapshot.from_payload(
+        structure_id="OCO", species=["C", "O", "O"], lattice_angstrom=(np.eye(3) * 10).tolist(),
+        fractional_coordinates=[[0, 0, 0], [0.116, 0, 0], [-0.116, 0, 0]], pbc=(False,) * 3,
+    )
+    tool = "vasp_modeling_adsorbate_candidates"
+    args = dict(
+        request_id="oco", slab=slab.model_dump(mode="json"), adsorbate=oco.model_dump(mode="json"),
+        site_kinds=["ontop"], symm_reduce=0, orientation_anchor_index=0, distance_angstrom=1.8,
+        max_configurations=2, retain_equivalent_seeds=True,
+    )
+    assert find_mic([2.32, 0, 0], cell, pbc=slab.pbc)[1] == pytest.approx(0.18)
+    blocked = run(tool, **args)
+    assert blocked["blockers"] == ["adsorbate_collision:periodic_self_image"]
+    assert not blocked["candidates"] and "0.18" in blocked["detail"]
+    mixed = run(tool, **args, azimuth_angles_deg=[0, 90], min_interatomic_distance_angstrom=1.3)
+    assert mixed["candidate_count"] == 1  # The 1.16 A intramolecular bond is not a collision.
+    metadata = mixed["candidates"][0]["metadata"]
+    assert metadata["azimuth_angle_deg"] == 90
+    audit = metadata["enumeration"]
+    assert audit["visited"] == 2 and not audit["unsampled"]
+    assert audit["collision_rejections"] == {"periodic_self_image": 1}
+    assert audit["equivalent_seeds_omitted"] == 0
+    expanded = run(tool, **args, surface_supercell=[2, 1, 1], coverage_fractions=[0.5])
+    assert expanded["candidate_count"] == 2
+    for candidate in expanded["candidates"]:
+        snapshot = candidate["structure"]
+        lattice = np.array(snapshot["lattice_angstrom"])
+        coords = np.array(snapshot["fractional_coordinates"]) @ lattice
+        assert find_mic(coords[-1] - coords[-2], lattice, pbc=slab.pbc)[1] == pytest.approx(2.32)

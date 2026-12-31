@@ -106,6 +106,37 @@ def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
     }
 
 
+def _native_adsorption_candidate(
+    manifest: Path, content: bytes,
+) -> tuple[JsonDict, JsonDict]:
+    """Bind the builder's zero-based rows to the exact POSCAR used for sampling."""
+    from servers.structure_adsorption_endpoints import bind_candidate
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    if not manifest.is_file() or manifest.is_symlink():
+        raise ValueError("candidate_manifest_requires_regular_file")
+    try:
+        mapped = bind_candidate(
+            {"candidate_manifest_path": str(manifest)}, _parse_poscar_bytes(content), None,
+        )
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError, ValueError) as exc:
+        reason = str(exc)
+        if not reason.startswith("candidate_") or not reason.isidentifier():
+            reason = "candidate_manifest_or_structure_invalid"
+        raise ValueError(reason) from None
+    adsorbate = [i + 1 for i in mapped["adsorbate_indices"]]
+    slab = [i + 1 for i in mapped["slab_indices"]]
+    if not adsorbate or not slab:
+        raise ValueError("modeling_candidate_requires_identified_surface_groups")
+    identity = {
+        "operation": "build_adsorption_candidate", "candidate_manifest_path": str(manifest),
+        "atom_identity_map_sha256": mapped["_candidate_map_sha256"],
+        "adsorbate_indices_1based": adsorbate, "slab_indices_1based": slab,
+        "atom_order": "unchanged_from_builder_poscar", "source_run_verified": False,
+    }
+    return identity, {"adsorbate_indices": adsorbate, "slab_indices": slab}
+
+
 def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_compute_audit import load_vasp_audit_utils_module
@@ -116,6 +147,22 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     source_workdir = str(arguments["workdir"])
     candidate_content = None
     candidate_identity: JsonDict | None = None
+    if "candidate_manifest_path" in arguments:
+        error = None
+        if is_remote_backend(backend):
+            error = "candidate_manifest_local_only"
+        elif normalize_task_family(str(arguments.get("task_family"))) != "adsorption":
+            error = "candidate_manifest_requires_adsorption_task"
+        elif "structure_path" not in arguments or any(key in arguments for key in (
+            "modeling_candidate", "adsorbate_indices", "slab_indices", "atom_indices_index_base",
+        )):
+            error = "candidate_manifest_requires_only_selected_structure_path"
+        elif "fixed_layer_count" in arguments:
+            error = "candidate_manifest_set_freeze_policy_at_build_time"
+        elif arguments.get("periodic_boundary_flags") != [True, True, False]:
+            error = "confirm_slab_periodic_boundary_flags_true_true_false"
+        if error:
+            return {**_invalid_structure(backend, source_workdir, ""), "blockers": [error]}
     if "modeling_candidate" in arguments:
         try:
             if is_remote_backend(backend):
@@ -247,10 +294,20 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     if "expected_structure_sha256" in arguments and arguments["expected_structure_sha256"] != digest:
         return {
             **_invalid_structure(backend, source_workdir, selected),
-            "structure_path": None if candidate_identity else str(structure_path),
+            "structure_path": None if candidate_content is not None else str(structure_path),
             "blockers": ["structure_source_missing" if content is None else "structure_identity_changed"],
             "structure_sha256": digest,
         }
+    if "candidate_manifest_path" in arguments:
+        try:
+            if content is None:
+                raise ValueError("structure_source_missing")
+            candidate_identity, groups = _native_adsorption_candidate(
+                workdir / arguments["candidate_manifest_path"], content,
+            )
+            arguments = {**arguments, **groups}
+        except ValueError as exc:
+            return {**_invalid_structure(backend, source_workdir, selected), "blockers": [str(exc)]}
     poscar: JsonDict = {"parseable": False}
     if content is not None:
         poscar = load_vasp_audit_utils_module().parse_poscar(
@@ -325,6 +382,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             1 if atom_indices_index_base is None else int(atom_indices_index_base)
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
+        preserve_unconstrained="candidate_manifest_path" in arguments,
         boundary=boundary,
         legacy_flags=flags if legacy_axis else None,
     )
@@ -439,7 +497,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "task_family": family,
         "system_type": system_type,
         "method_profile": method_profile,
-        "structure_path": None if candidate_identity else str(structure_path),
+        "structure_path": None if candidate_content is not None else str(structure_path),
         **({"modeling_source": candidate_identity} if candidate_identity else {}),
         "structure_sha256": digest,
         "structure_summary": structure_summary,
@@ -748,6 +806,7 @@ def vasp_recommend_selective_dynamics(
     slab_indices: list[int],
     atom_indices_index_base: int,
     fixed_layer_count: int,
+    preserve_unconstrained: bool = False,
     boundary: JsonDict | None = None,
     legacy_flags: list[bool] | None = None,
 ) -> JsonDict:
@@ -756,8 +815,10 @@ def vasp_recommend_selective_dynamics(
     atom_count = int(poscar.get("atom_count") or 0)
     all_indices = list(range(1, atom_count + 1))
     coordinates = poscar.get("cartesian") if isinstance(poscar.get("cartesian"), list) else []
-    if poscar.get("selective_dynamics") and poscar.get("selective_flags_ok"):
-        existing = poscar["selective_flags"]
+    # The native builder also verifies the absence of constraints. In that
+    # case all sites are mobile; do not silently introduce a bottom layer.
+    if (poscar.get("selective_dynamics") and poscar.get("selective_flags_ok")) or preserve_unconstrained:
+        existing = poscar.get("selective_flags") or [[True] * 3 for _ in all_indices]
         return {
             "recommendation": {
                 "strategy": "preserve_existing",

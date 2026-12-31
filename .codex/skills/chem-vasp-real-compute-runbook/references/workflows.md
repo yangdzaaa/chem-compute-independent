@@ -295,6 +295,16 @@ Available operations include:
 4. 检查网格、偶极设置和 INCAR 逐项依据。只有获准后再物化。沿用 `defer_potcar=true` 时只有部分输入，不能提交。另行核对合法 POTCAR、哈希、完整输入及预检。提供本地势文件时，预览和写入均会在发布前检查计划的元素块顺序。若出现 `potcar_symbol_order_mismatch`，按 POSCAR 的元素块顺序重新组装势文件，不要为匹配势文件而重排原子行。候选摘要只能检查结构内容，不能证明来源或科学资格。
 5. 复用已核对的本地势文件时，先关闭 `defer_potcar`，以 `write=false` 预览实际 `potcar_path` 或本地组装结果。把 `potcar_order.potcar_sha256` 原样交给后续编译的 `expected_potcar_sha256`。若已有目录审计的 `electronic_handoff.potcar_candidate`，且已独立核实同源及适用性，可将其 `path` 和 `source_sha256` 分别用作 `potcar_path` 和 `expected_potcar_sha256`，首次预览即核对。即使元素顺序不变，`potcar_identity_changed` 也表示势文件字节与上次不同。先核对来源和版本，再决定恢复或重新预览；不要直接替换摘要。
 
+### 从原生吸附候选清单准备优化
+
+若已有 `structure_build_adsorption_sites` 的文件，先用同批清单完成结构预检，再将所选 `candidates[i].path` 与 `manifest_path` 一起交给推荐工具。两条路径均可相对于原 `workdir`。确认表面沿 a、b 周期；不要另填分组、索引基或固定层数。
+
+```json mcp=vasp_recommend_task_settings case=adsorption_manifest
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"backend":"local","workdir":"/project","task_family":"adsorption","structure_path":"poses/POSCAR.ads_00_top","candidate_manifest_path":"poses/adsorption_candidates.json","periodic_boundary_flags":[true,true,false]}}
+```
+
+只认摘要唯一匹配的原 POSCAR，不用于弛豫后的 CONTCAR。核对 `modeling_source.atom_identity_map_sha256` 与候选一致，并检查从 1 开始的 `adsorbate_indices_1based` 和 `slab_indices_1based`；同元素会合并到同一块，吸附物不一定在末尾。保留已有部分轴冻结或全部可动状态；需要固定底层时在建模时指定 `freeze_policy`。按上文第 3–5 步将预览参数传给编译器，保留 `poscar_path` 和 `expected_structure_sha256`，将输出目录设为新目录。
+
 For elasticity, `strain_matrices` changes meaning between generation and fitting.
 Check the [matrix conventions](scientific-operations.md#elastic-matrix-conventions)
 before passing a cell or stress tensor downstream.

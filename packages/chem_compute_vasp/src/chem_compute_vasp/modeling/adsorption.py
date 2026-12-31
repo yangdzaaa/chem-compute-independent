@@ -23,6 +23,17 @@ from chem_compute_vasp.modeling.common import (
 from chem_compute_vasp.modeling.structures import AtomIdentity, LocalStructureSnapshot
 
 
+class AdsorbateCollisionError(ValueError):
+    """A proposed adsorbate touches another object or its own periodic image."""
+
+    def __init__(self, kind: str, distance: float, minimum: float) -> None:
+        self.kind = kind
+        super().__init__(
+            f"adsorbate placement violates the periodic minimum interatomic distance "
+            f"({kind}: {distance:.6g} < {minimum:.6g} angstrom)"
+        )
+
+
 class AdsorbateModelingRequest(ModelingRequestBase):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -364,7 +375,9 @@ def enumerate_adsorbate_candidates(
             angle,
         )
     candidates: list[LocalModelCandidate] = []
-    possible = 0
+    possible = visited = 0
+    collisions: dict[str, int] = {}
+    last_collision: AdsorbateCollisionError | None = None
     remaining_minimum = sum(angles_per_target)
     for coverage_fraction, target, angle_count in zip(
         request.coverage_fractions, targets, angles_per_target, strict=True
@@ -376,13 +389,15 @@ def enumerate_adsorbate_candidates(
             if target == 0
             else islice(
                 combinations(range(len(sites)), target),
-                (request.max_configurations - len(candidates) - remaining_minimum) // angle_count,
+                (request.max_configurations - visited - remaining_minimum) // angle_count,
             )
         )
         for configuration_index, selected_indices in enumerate(configurations):
             angles = request.azimuth_angles_deg if target else request.azimuth_angles_deg[:1]
             selected_sites = [sites[index] for index in selected_indices]
             for angle in angles:
+                visited += 1
+                rejected = False
                 current = slab.copy()
                 current_snapshot = supercell_slab
                 rotated_adsorbate = rotations[angle]
@@ -394,11 +409,17 @@ def enumerate_adsorbate_candidates(
                         current.lattice.get_cartesian_coords(site.fractional_coordinates),
                         translate=request.orientation_anchor_index is None,
                     )
-                    _validate_adsorbate_collisions(
-                        current,
-                        base_atom_count=base_atom_count,
-                        minimum_distance=request.min_interatomic_distance_angstrom,
-                    )
+                    try:
+                        _validate_adsorbate_collisions(
+                            current,
+                            base_atom_count=base_atom_count,
+                            minimum_distance=request.min_interatomic_distance_angstrom,
+                        )
+                    except AdsorbateCollisionError as exc:
+                        collisions[exc.kind] = collisions.get(exc.kind, 0) + 1
+                        last_collision = exc
+                        rejected = True
+                        break
                     current_snapshot = _snapshot_after_adsorbate_addition(
                         current,
                         base_snapshot=current_snapshot,
@@ -408,6 +429,8 @@ def enumerate_adsorbate_candidates(
                             f"{configuration_index:04d}.site-{site.site_id}.az-{angle:08.3f}"
                         ),
                     )
+                if rejected:
+                    continue
                 snapshot = LocalStructureSnapshot.from_payload(
                     structure_id=(
                         f"{request.request_id}.coverage-{coverage_fraction:.6f}.config-"
@@ -457,6 +480,8 @@ def enumerate_adsorbate_candidates(
                         },
                     )
                 )
+    if not candidates and last_collision is not None:
+        raise last_collision
     unique_structure_ids: set[str] = set()
     for angle in (() if request.retain_equivalent_seeds else request.azimuth_angles_deg):
         angle_candidates = [
@@ -478,9 +503,10 @@ def enumerate_adsorbate_candidates(
     accounting = {
         "site_count_after_symmetry": len(sites),
         "possible_site_orientations": possible,
-        "visited": len(candidates),
-        "unsampled": possible - len(candidates),
-        "budget_limited": possible > len(candidates),
+        "visited": visited,
+        "unsampled": possible - visited,
+        "budget_limited": possible > visited,
+        "collision_rejections": collisions,
         "repeated_directions_at_same_sites": repeated,
         "ordered_direction_atol_A": 1e-8,
         "equivalent_seeds_omitted": len(candidates) - len(retained),
@@ -503,10 +529,17 @@ def _validate_adsorbate_collisions(
         fractional[:base_atom_count], fractional[base_atom_count:]
     )
     if distances.size and float(distances.min()) < minimum_distance:
-        raise ValueError(
-            "adsorbate placement violates the periodic minimum interatomic distance "
-            f"({minimum_distance:.3f} angstrom)"
-        )
+        raise AdsorbateCollisionError("substrate_or_other_adsorbate", float(distances.min()), minimum_distance)
+    # Placement keeps the molecule unwrapped. Image zero contains its own
+    # bonds; only nonzero lattice translations belong to other copies.
+    _, points, offsets, separations = placed.get_neighbor_list(
+        minimum_distance, sites=placed.sites[base_atom_count:], exclude_self=False,
+    )
+    cross_image = (points >= base_atom_count) & np.any(offsets != 0, axis=1)
+    if np.any(cross_image):
+        closest = float(separations[cross_image].min())
+        if closest < minimum_distance:
+            raise AdsorbateCollisionError("periodic_self_image", closest, minimum_distance)
 
 
 def _surface_area_angstrom2(structure: Any) -> float:

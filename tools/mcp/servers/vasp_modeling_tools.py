@@ -584,10 +584,20 @@ def vasp_modeling_adsorption_sites(arguments: JsonDict) -> JsonDict:
 
 
 def vasp_modeling_adsorbate_candidates(arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.modeling.adsorption import AdsorbateCollisionError
+
     request = _request(AdsorbateModelingRequest, arguments)
-    return _candidate_result(
-        "adsorbate_coverage_enumeration", enumerate_adsorbate_candidates(request)
-    )
+    try:
+        candidates = enumerate_adsorbate_candidates(request)
+    except AdsorbateCollisionError as exc:
+        return {
+            "status": "BLOCK", "blockers": ["adsorbate_collision:" + exc.kind],
+            "detail": str(exc), "candidates": [], "candidate_count": 0,
+        }
+    result = _candidate_result("adsorbate_coverage_enumeration", candidates)
+    if candidates and candidates[0].metadata["enumeration"]["collision_rejections"]:
+        result["warnings"].append("adsorbate_collisions_excluded_review_coverage_and_orientations")
+    return result
 
 
 def vasp_modeling_supercell(arguments: JsonDict) -> JsonDict:

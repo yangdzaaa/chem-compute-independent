@@ -1915,6 +1915,16 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "description": "For a supported model specify slab or slab_adsorbate. Two periodic axes alone do not establish a support or a dipole correction.",
                     },
                     **periodic_sampling_properties(),
+                    "candidate_manifest_path": {
+                        "type": "string", "minLength": 1,
+                        "description": (
+                            "Local adsorption only. Use structure_build_adsorption_sites manifest_path "
+                            "and a selected structure_path (relative to workdir or absolute), confirm "
+                            "periodic_boundary_flags=[true,true,false]. Derive the atom groups from "
+                            "the verified POSCAR map. Preserves the builder's constraints, including "
+                            "fully mobile inputs; omit manual indices, fixed_layer_count and modeling_candidate."
+                        ),
+                    },
                     "modeling_candidate": {
                         "type": "object",
                         "description": (
