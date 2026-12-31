@@ -351,7 +351,7 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None, audit: JsonDic
         weights = [row["weight"] for row in rows]
         errors = [abs(row["prediction_minus_label"]) for row in rows]
         worst = min(rows, key=order)
-        p50, p90 = np.percentile(errors, [50, 90]).tolist()
+        p50, p90 = (errors[0], errors[0]) if len(errors) == 1 else np.percentile(errors, [50, 90]).tolist()
         stats = dict(
             parent_rows=len(rows), parent_mae=fmean(errors, weights=weights),
             parent_median_baseline_mae=fmean(
