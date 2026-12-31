@@ -1,4 +1,4 @@
-"""Bind a SMILES graph to ordered XYZ candidates before rendering quantum inputs."""
+"""Bind a SMILES graph to ordered XYZ or SD candidates before rendering quantum inputs."""
 
 from __future__ import annotations
 
@@ -61,6 +61,12 @@ def _check_frame(
         source = Chem.RenumberAtoms(read_sd_record(block)[0], order)
         expected_graph = Chem.Mol(molecule)
         for mol in (source, expected_graph):
+            # Atom IDs on equivalent hydrogens can make a mapped 3D SD
+            # record appear chiral. Reassess the graph before labelling rows.
+            if any(atom.GetAtomMapNum() for atom in mol.GetAtoms()):
+                for atom in mol.GetAtoms():
+                    atom.SetAtomMapNum(0)
+                Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
             for atom in mol.GetAtoms():
                 atom.SetAtomMapNum(atom.GetIdx() + 1)
         if Chem.MolToSmiles(source, isomericSmiles=True) != Chem.MolToSmiles(
@@ -125,11 +131,11 @@ def check_xyz_graph(molecule: Mol, canonical: str | None = None) -> None:
 
 
 def candidates(
-    raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False,
+    raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False, sd: bool = False,
 ) -> Iterator[dict[str, Any]]:
     from rdkit import Chem
 
-    from .project_structure_io import read_xyz_record, xyz_frame_offsets
+    from .project_structure_io import read_xyz_record, sd_atoms, sd_frame_offsets, xyz_frame_offsets
 
     mol = Chem.MolFromSmiles(parameters["smiles"])
     if mol is None or not mol.GetNumAtoms():
@@ -160,7 +166,8 @@ def candidates(
     if type(skip_invalid) is not bool:
         raise ValueError("skip_invalid_frames_requires_boolean")
     count = 0
-    for i, (start, end) in enumerate(xyz_frame_offsets(raw)):
+    offsets = sd_frame_offsets if sd else xyz_frame_offsets
+    for i, (start, end) in enumerate(offsets(raw)):
         if single_frame and i:
             raise ValueError("one_optimized_geometry_required")
         count += 1
@@ -172,7 +179,18 @@ def candidates(
             raise ValueError("positive_degeneracy_per_frame_required")
         order = list(range(len(z))) if maps is None else maps[i]
         try:
-            atoms, metadata = read_xyz_record(raw[start:end], 0)
+            if sd:
+                atoms, metadata = sd_atoms(raw[start:end], 0)
+                if metadata["coordinate_dimension"] != 3:
+                    raise ValueError("candidate_requires_3d_geometry")
+                if metadata["unrepresented_hydrogen_count"]:
+                    raise ValueError("candidate_requires_explicit_hydrogen_coordinates")
+                if "sd_spin" in metadata and metadata["spin_multiplicity"]["value"] is None:
+                    raise ValueError("candidate_sd_spin_without_multiplicity")
+                if any(a["isotope"] for a in metadata["atom_properties"]):
+                    raise ValueError("candidate_deck_cannot_preserve_sd_isotopes")
+            else:
+                atoms, metadata = read_xyz_record(raw[start:end], 0)
             atoms = _check_frame(atoms, order, mol, canonical, z, q, m)
         except (TypeError, ValueError) as exc:
             if not skip_invalid:
@@ -191,6 +209,16 @@ def candidates(
             charge=q,
             multiplicity=m,
         )
+        if sd:
+            # The original CTAB and any parent mapping stay in SD record order.
+            # atom_map indexes these atoms in the generated deck's order.
+            row["frame_sha256"] = hashlib.sha256(raw[start:end]).hexdigest()
+            row["sd_record"] = {
+                k: metadata[k] for k in (
+                    "canonical_smiles", "charge", "spin_multiplicity", "coordinate_dimension", "declared_parent",
+                ) if k in metadata
+            }
+            row["sd_record"]["atom_map_numbers"] = [a["atom_map_number"] for a in metadata["atom_properties"]]
         if "declared_native_frame" in metadata:
             row["declared_native_frame"] = metadata["declared_native_frame"]
         for previous, previous_frame, other in kept:
@@ -239,10 +267,10 @@ def _screening_energy(comment: str, unit: str) -> dict[str, Any]:
 
 
 def reviewed_candidates(
-    raw: bytes, digest: str, parameters: dict[str, Any],
+    raw: bytes, digest: str, parameters: dict[str, Any], *, sd: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Pin selection to the physical frames and the exact reviewed candidate inventory."""
-    from .project_structure_io import xyz_frame_offsets
+    from .project_structure_io import sd_frame_offsets, xyz_frame_offsets
 
     preview = parameters.get("review_only", False)
     if type(preview) is not bool or (preview and "selection" in parameters):
@@ -252,10 +280,13 @@ def reviewed_candidates(
     unit = parameters.get("screening_energy_unit")
     if "screening_energy_unit" in parameters and unit not in ("hartree", "eV", "kJ/mol", "kcal/mol"):
         raise ValueError("explicit_native_screening_energy_unit_required")
-    rows = list(candidates(raw, parameters))
+    if sd and unit is not None:
+        raise ValueError("screening_energy_requires_xyz_comment")
+    rows = list(candidates(raw, parameters, sd=sd))
     unique: dict[int, dict[str, Any]] = {}
     native: set[tuple[str, int]] = set()
-    for row, (start, end) in zip(rows, xyz_frame_offsets(raw), strict=True):
+    offsets = sd_frame_offsets if sd else xyz_frame_offsets
+    for row, (start, end) in zip(rows, offsets(raw), strict=True):
         frame = raw[start:end]
         row["frame_sha256"] = hashlib.sha256(frame).hexdigest()
         if row.get("status") == "blocked":

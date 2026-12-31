@@ -502,6 +502,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 将已有 Multiwfn 结果作为谱线归属的附加证据时，在 `spectra_batch` 单项给 `wavefunction_path`、`wavefunction_sha256` 和 `assignment_evidence`，在 `native_assignments` 各项给 `result_path`、`result_sha256` 和谱线 `index`。文件替换导致摘要不符时，先复核波函数与报告的来源，再更新归属项。
 
+**从 RDKit 建模直接生成量化输入**：用 `structure_from_smiles` 或 `structure_mmff_optimize` 写项目内的 3D `.mol` / `.sdf`（含全部氢坐标），把文件的项目相对路径传给 `conformer_inputs.source_path`。例如乙醇先给 `parameters={"smiles":"CCO","charge":0,"multiplicity":1,"rmsd_angstrom":0.1,"review_only":true}`。检查原始零基 `frame_index`、`frame_sha256`、`sd_record` 声明和重复项；若需处理混合库可另设 `skip_invalid_frames:true`，不把同分子式的异构体当构象。保持其余参数不变，删除 `review_only`，加入回包的 `selection` 和引擎优化参数，再给新 `output_stem` 写输入。不同原子序须逐记录给 `atom_maps`（输出行 → SD 原行），`declared_parent` 仍按 SD 原行记录，不是外部文件认证。不能直接用二维结构、隐式氢或带同位素的记录；不靠 SDF 属性猜能量单位和简并度。
+
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `EmpiricalDispersion=GD3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。

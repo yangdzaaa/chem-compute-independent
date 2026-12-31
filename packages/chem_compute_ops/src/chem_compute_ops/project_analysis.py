@@ -52,14 +52,15 @@ class ProjectAnalysisService:
                 version, reader = self.readers[engine]
                 return followup_inputs(request, self._source, version, reader, save)
         raw,digest=self._source(request["source_path"])
+        sd = Path(request["source_path"]).suffix.lower() in {".mol", ".sdf"}
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         metadata: dict[str, Any] = {}
         if params.get("review_only", False) is not False or "selection" in params or "screening_energy_unit" in params:
             from chem_compute_core.molecular_candidates import reviewed_candidates
 
-            rows, metadata = reviewed_candidates(raw, digest, params)
+            rows, metadata = reviewed_candidates(raw, digest, params, sd=sd)
         else:
-            rows = list(candidates(raw, params))
+            rows = list(candidates(raw, params, sd=sd))
         rejected = 0
         for row in rows:
             if row.get("status") == "blocked":

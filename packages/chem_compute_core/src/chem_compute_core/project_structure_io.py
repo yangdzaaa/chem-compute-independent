@@ -59,16 +59,25 @@ def selected_frame(count: int, frame: int | None, reason: str) -> int:
     return frame % count
 
 
+def sd_frame_offsets(content: bytes) -> Iterator[tuple[int, int]]:
+    """Retain physical record numbers even if an SD entry cannot be parsed."""
+    start = 0
+    for match in re.finditer(rb"(?m)^\$\$\$\$[ \t]*\r?(?:\n|$)", content):
+        yield start, match.end()
+        start = match.end()
+    if content[start:].strip():
+        yield start, len(content)
+
+
 def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes, int, int]:
     """Select the physical record before parsing so invalid entries cannot shift indices."""
     import numpy as np
     from rdkit import Chem
 
-    ends = [m.end() for m in re.finditer(rb"(?m)^\$\$\$\$[ \t]*\r?(?:\n|$)", content)]
-    if content[ends[-1] if ends else 0 :].strip():
-        ends.append(len(content))
-    index = selected_frame(len(ends), frame, "single_molecule_input_required")
-    block = content[ends[index - 1] if index else 0 : ends[index]]
+    offsets = list(sd_frame_offsets(content))
+    index = selected_frame(len(offsets), frame, "single_molecule_input_required")
+    start, end = offsets[index]
+    block = content[start:end]
     supplier = Chem.ForwardSDMolSupplier(io.BytesIO(block), removeHs=False, strictParsing=True)
     mol = next(supplier, None)
     if (
@@ -79,7 +88,7 @@ def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes
     ):
         raise ValueError("invalid_molecular_geometry")
     check_sd_fields(block, mol)
-    return mol, block, index, len(ends)
+    return mol, block, index, len(offsets)
 
 
 def _source_record(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
