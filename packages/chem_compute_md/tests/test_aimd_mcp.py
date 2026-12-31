@@ -4082,3 +4082,110 @@ def test_aimd_mcp_fills_anchored_gap_and_budgeted_species_selection(tmp_path):
             ] == [True, False]
 
     asyncio.run(run())
+
+
+def test_decimal_lag_bins_keep_restarted_cp2k_pairs_and_periodic_steps(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="decimal-restart-lags")
+    example["project_root"] = str(project)
+    store = example["request"]["store_path"]
+    segments = []
+    for start in (0, 5):
+        xyz = project / f"part-{start}.xyz"
+        # The second file restarts its clock at zero and repeats step 5 in another image.
+        with xyz.open("w") as stream:
+            for local in range(6):
+                step = start + local
+                x = 5.96 + step / 100 - (6 if start else 0)
+                stream.write(
+                    f"1\ni={local}, time={local / 10}, E={-2 + (step % 2) / 100}\nH {x} 0 0\n"
+                )
+        segments.append(
+            _segment(
+                xyz,
+                last=5,
+                trajectory_id="decimal-restart",
+                step_offset=start,
+                time_offset_fs=12345 + start / 10,
+                timestep_fs=0.1,
+            )
+        )
+
+    async def run():
+        async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            schema = await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            defs = schema.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "correlation_lag_edges_fs" in defs["SamplingOptions"]["properties"]
+            assert "msd_lag_edges_fs" in defs["DisplacementOptions"]["properties"]
+            for index, segment in enumerate(segments):
+                result = _ok(
+                    await _call(
+                        client,
+                        project,
+                        "ingest",
+                        store_path=store,
+                        execute=True,
+                        segments=[segment],
+                        start_segment=index,
+                    )
+                )
+                assert result["frame_count"] == 6 + index * 5
+            inspected = _ok(await _call(client, project, "inspect", store_path=store))
+            assert inspected["segments"]["items"][1]["overlap_frames"] == 1
+            assert result["discontinuities"] == 0
+            request = example["request"]["options"]
+            motion = _ok(
+                (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=example),
+                    )
+                ).structuredContent
+            )
+            analysis = _ok(
+                await _call(
+                    client,
+                    project,
+                    "analyze",
+                    store_path=store,
+                    options=dict(
+                        observable="potential_ev",
+                        max_correlation_interval_fs=0.1,
+                        correlation_lag_edges_fs=request["msd_lag_edges_fs"],
+                    ),
+                )
+            )
+            lag = motion["lag_msd"]["bins"]
+            correlation = analysis["sampling"]["physical_lag_correlation"]["bins"]
+            assert [b["pairs"] for b in lag] == [10, 9, 8]
+            assert [b["pairs"] for b in correlation] == [10, 9, 8]
+            assert [b["pearson"] for b in correlation] == pytest.approx([-1, 1, -1])
+            assert [b["element_msd_angstrom2"]["H"] for b in lag] == pytest.approx(
+                [0.0001, 0.0004, 0.0009]
+            )
+            assert motion["contiguous_intervals"] == 10
+            assert motion["lag_msd"]["diffusion_coefficient_status"] == "not_evaluated"
+            exported = _ok(
+                await _call(
+                    client,
+                    project,
+                    "export_window",
+                    store_path=store,
+                    execute=True,
+                    first_step=0,
+                    last_step=10,
+                    destination="uniform",
+                )
+            )
+            assert exported["frame_count"] == 11
+            clock = exported["interface_inputs"]["aimd"]
+            assert clock["frame_interval_fs"] == pytest.approx(0.1)
+            assert clock["first_time_ps"] == pytest.approx(12.345)
+
+    asyncio.run(run())

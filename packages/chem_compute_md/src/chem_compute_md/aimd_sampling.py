@@ -12,7 +12,7 @@ import numpy as np
 from ase import units
 from ase.data import atomic_masses, atomic_numbers
 
-from .aimd_lag import LagCorrelation
+from .aimd_lag import LagCorrelation, interval_exceeds
 from .aimd_models import SamplingOptions
 from .aimd_sampling_interface import InterfaceAnalysis, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
@@ -414,7 +414,7 @@ def _analyze(metadata, request, rows, geometry):
             if (
                 physical_lags is not None
                 and request.max_correlation_interval_fs is not None
-                and interval > request.max_correlation_interval_fs
+                and interval_exceeds(previous_time, time, request.max_correlation_interval_fs)
             ):
                 physical_lags.end_block()
             if uniform_interval is None:

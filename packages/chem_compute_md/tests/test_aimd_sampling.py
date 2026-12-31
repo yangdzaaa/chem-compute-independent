@@ -705,3 +705,31 @@ def test_cp2k_selection_to_vasp_single_point_output_and_training(tmp_path):
     assert report["status"] == "ok"
     assert report["accepted_by_source_kind"] == {"synthetic": 1}
     assert report["accepted"][0]["mapped_forces_ev_per_angstrom"] == [[0.1, -0.2, 0.3]]
+
+
+@pytest.mark.parametrize("offset", [0.0, -1.0, 12345.0, 1_000_000.0])
+def test_physical_lag_bins_match_decimal_grid_without_bridging_gaps(offset):
+    from chem_compute_md.aimd_lag import LagCorrelation
+
+    correlation = LagCorrelation([0.1, 0.2, 0.3, 0.4])
+    # Two blocks: n-1 adjacent pairs, n-2 second neighbours, n-3 third neighbours.
+    for block in (range(6), range(6, 11)):
+        for step in block:
+            correlation.add(offset + step / 10, step % 2)
+        correlation.end_block()
+    bins = correlation.report()["bins"]
+    assert [row["pairs"] for row in bins] == [9, 7, 5]
+    assert [row["pearson"] for row in bins] == pytest.approx([-1, 1, -1])
+
+
+def test_physical_lag_bins_preserve_observable_off_grid_times():
+    from chem_compute_md.aimd_lag import LagCorrelation
+
+    correlation = LagCorrelation([0.1, 0.2, 0.3, 0.4])
+    for lag in [0.1 - 1e-9, 0.2 - 1e-9, 0.2, 0.2 + 1e-9, 0.4 - 1e-9, 0.4]:
+        correlation.add(12345.0, 0)
+        correlation.add(12345.0 + lag, 1)
+        correlation.end_block()
+    bins = correlation.report()["bins"]
+    assert [row["pairs"] for row in bins] == [1, 2, 1]
+    assert all(row["pearson"] is None for row in bins)

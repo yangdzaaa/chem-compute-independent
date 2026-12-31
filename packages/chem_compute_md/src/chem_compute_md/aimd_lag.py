@@ -1,13 +1,26 @@
 """Bounded pairing of observed AIMD frames by physical time differences."""
 
+import math
 from collections import deque
 
 import numpy as np
 
 
+def interval_exceeds(start, end, limit):
+    """A rounded time origin should not break a block exactly at its save limit."""
+    slack = min(limit / 8, 2 * max(math.ulp(start), math.ulp(end), math.ulp(limit)))
+    return end - start > limit + slack
+
+
 class ObservedLagPairs:
     def __init__(self, edges, value_width, observable):
-        self.edges = np.asarray(edges)
+        self.edges = np.asarray(edges, dtype=float)
+        widths = np.diff(self.edges)
+        # Bound roundoff by the neighbouring bins, including the discarded
+        # interval below a positive first edge. Never move an entire bin.
+        left = self.edges[0] or widths[0]
+        self.max_slack = np.minimum(np.r_[left, widths], np.r_[widths, widths[-1]]) / 8
+        self.edge_roundoff = 2 * np.spacing(self.edges)
         self.value_width = value_width
         self.observable = observable
         self.waiting = deque()
@@ -19,9 +32,14 @@ class ObservedLagPairs:
         self.origins.clear()
 
     def append(self, time, value):
-        while self.waiting and time - self.waiting[0][0] >= self.edges[0]:
+        # A nominal 0.1 fs can be observed as 0.3 - 0.2, or after a
+        # much larger restart offset. Use the same boundary for queue
+        # admission, eviction and assignment, without changing measured lags.
+        slack = np.minimum(self.max_slack, np.maximum(self.edge_roundoff, 2 * math.ulp(time)))
+        edges = self.edges - slack
+        while self.waiting and time - self.waiting[0][0] >= edges[0]:
             self.origins.append(self.waiting.popleft())
-        while self.origins and time - self.origins[0][0] >= self.edges[-1]:
+        while self.origins and time - self.origins[0][0] >= edges[-1]:
             self.origins.popleft()
         if (len(self.waiting) + len(self.origins) + 1) * self.value_width > 262_144:
             raise ValueError(f"{self.observable}_lag_history_budget_exceeded_reduce_maximum_lag")
@@ -32,7 +50,7 @@ class ObservedLagPairs:
         if self.pair_values > 16_000_000:
             raise ValueError(f"{self.observable}_pair_budget_exceeded_narrow_window_or_lags")
         lags = np.asarray([time - origin for origin, _ in self.origins])
-        bins = np.searchsorted(self.edges, lags, side="right") - 1
+        bins = np.searchsorted(edges, lags, side="right") - 1
         return bins, lags, np.asarray([sample for _, sample in self.origins])
 
 

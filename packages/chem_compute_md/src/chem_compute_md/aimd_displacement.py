@@ -1,13 +1,12 @@
 """Contiguous, source-bound displacement of AIMD atoms and declared molecules."""
 
 import json
-import math
 from collections import Counter, defaultdict
 
 import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
-from .aimd_lag import ObservedLagPairs
+from .aimd_lag import ObservedLagPairs, interval_exceeds
 from .aimd_models import DisplacementOptions
 from .aimd_sampling_interface import _distances, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
@@ -171,10 +170,7 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface, re
             dt = time - previous[1]
             if row["gap_before"]:
                 reason = "source_gap"
-            elif dt <= 0 or (
-                dt > request.max_interval_fs
-                and not math.isclose(dt, request.max_interval_fs, rel_tol=1e-12)
-            ):
+            elif dt <= 0 or interval_exceeds(previous[1], time, request.max_interval_fs):
                 reason = "time_interval_outside_bound"
             else:
                 change, reason = _interval_displacement(

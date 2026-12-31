@@ -1582,6 +1582,23 @@ For time-lag MSD, set `msd_lag_edges_fs` and inspect the observed lag and pair c
 }
 ```
 
+To compare MSD with physical-time correlation, use the same edges for `options.msd_lag_edges_fs` in `displacement` and `options.correlation_lag_edges_fs` in `analyze`. Both use half-open bins and tolerate floating-point roundoff at boundaries and maximum save intervals. Mean lags are measured, not snapped. If the bins are close to the precision of the original timestamps, recover more precise times or use wider bins.
+
+In this synthetic check, two CP2K segments each save steps 0–5 at 0.1 fs, with step offsets 0 and 5 and time offsets 12345 and 12345.5 fs. Their shared frame is equivalent under periodic wrapping. Verify 11 frames and one overlap after ingestion. With a 0.01 Å translation per save, the three bins contain 10, 9 and 8 pairs and give 0.0001, 0.0004 and 0.0009 Å². These pairs share frames; they are not independent samples.
+
+```json mcp=md_analysis_aimd case=decimal-restart-lags
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "displacement", "store_path": "restart.db",
+    "options": {
+      "max_interval_fs": 0.1, "max_displacement_angstrom": 0.05,
+      "msd_lag_edges_fs": [0.1, 0.2, 0.3, 0.4]
+    }
+  }
+}
+```
+
 ```json mcp=md_analysis_aimd case=hydrogen-bond-neighborhood
 {
   "project_root": "/absolute/project",
