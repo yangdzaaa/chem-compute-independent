@@ -1147,3 +1147,39 @@ def test_imported_hess_raw_ir_and_raman_are_reusable(analysis):
             assert json.loads(settings["source"])["path"] == hess.name
             assert settings["stick_unit"] == "relative Stokes intensity"
             book.close()
+
+
+def test_uv_raw_transitions_survive_density_changes_but_not_ignored_scales(analysis):
+    from chem_compute_core.molecular_analysis import EV_NM, WAVENUMBER_EV, result_document, spectrum
+    from test_molecular_spectra import GAUSS
+
+    root, call = analysis
+    (root / "uv.log").write_text(GAUSS)
+    source = dict(path="uv.log", engine="gaussian", method="B3LYP", basis="def2-SVP",
+                  kind="uv_vis", fwhm=.2, options=dict(axis="nm", bounds=[250, 500], samples=51))
+    args = dict(operation="spectra_batch", parameters=dict(sources=[source], cache_projections=True))
+    view = call(**args)["rows"][0]
+    source["options"]["wavelength_density"] = True
+    result = call(**args, plot_path="density.plot.json")
+    ds, = call(tool="visualization_scientific_plot", operation="load", path="density.plot.json")["document"]["datasets"]
+    assert ds["y_unit"] == "f/nm" and ds["stick_unit"] == "f"
+    assert [s["point_id"] for s in ds["sticks"]] == ["2", "3"]
+    raw = ds["source"]["spectrum_parameters"]["raw_sticks"]
+    assert raw == view["sticks"] == result["rows"][0]["sticks"]
+    assert raw[0]["weight"] == .1234 and raw[0]["energy_cm1"] == pytest.approx(3 / WAVENUMBER_EV)
+    assert "printed_wavenumber_cm1" not in raw[0]
+    for point, previous in zip(ds["points"], view["points"], strict=True):
+        assert point["y"] == pytest.approx(previous["y"] * EV_NM / previous["x"]**2)
+    source["options"]["scale_factor"] = .97
+    rejected = call(**args, plot_path="invalid-uv.plot.json")
+    assert rejected["rows"][0]["reason"] == "uv_vis_vibrational_scale_unsupported"
+    assert not (root / "invalid-uv.plot.json").exists()
+    doc = result_document({"etenergies": [25000, 30000], "etoscs": [.5]}, engine="orca", source={"path": "td.out"})
+    with pytest.raises(ValueError, match="uv_vis_vibrational_scale_unsupported"):
+        spectrum(doc, kind="uv_vis", fwhm=.2, scale_factor=.97)
+    single = call(operation="uv_vis", document=doc, parameters=dict(fwhm=.2), plot_path="direct-uv.plot.json")
+    assert single["sticks"][0]["energy_cm1"] == 25000
+    direct, = call(tool="visualization_scientific_plot", operation="load",
+                   path="direct-uv.plot.json")["document"]["datasets"]
+    assert direct["source"]["data_status"] == "partial"
+    assert direct["source"]["spectrum_parameters"]["stick_id_field"] == "index"

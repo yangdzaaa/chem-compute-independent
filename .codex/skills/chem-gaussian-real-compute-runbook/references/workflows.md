@@ -330,6 +330,8 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"thermal-ir.plot.json","parameters":{"detail":"compact","ensemble":{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_ids":["warm","ambient"],"spectral_case_id":"ambient","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101,"scale_factor":0.97}}}}}
 ```
 
+核对 UV-Vis 时在 `spectra_batch` 选择 `kind:"uv_vis"`。振动频率的 `scale_factor` 不适用，请省略。FWHM 始终以 eV 指定；`options.axis:"nm"` 默认仍显示 f/eV，只有 `wavelength_density:true` 才用雅可比转为 f/nm。离散跃迁的振子强度不乘雅可比。图稿 `source.spectrum_parameters.raw_sticks` 留有原根编号、能量和强度；`printed_wavenumber_cm1` 仅在确有打印值时提供。导入的 cclib 文档没有打印根编号时，使用数组索引并保留输入 `energy_cm1`。
+
 若要对照两个温度，请把两处 reaction_sha256 换为同一份温度表的实际摘要。提供 weighted 和 plot_path 时，图中每条曲线对应一个布居条件，不再默认画单个构象；任何一组不可用时不生成该图。若要单独核查原构象，指定 parameters.plot_series="sources" 并换一个图稿路径。图稿保留未缩放频率、构象来源和权重；0.97 仅用于频率轴，不改变强度权重。用 visualization_scientific_plot 的 load 打开图稿，export 输出 SVG；同一分析的 export_data 可在 XLSX 的 Weighted curves 按组、按点对账。Weighted members 每个构象一行，可用同组的 g_hartree、简并度与温度复算布居并区分热表路径与谱来源路径；requested_not_applied 只表示请求过该构象，未计入曲线。
 
 ```json mcp=visualization_molecular_analysis case=temperature_ir_plot

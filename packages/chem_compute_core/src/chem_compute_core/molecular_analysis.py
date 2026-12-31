@@ -124,6 +124,11 @@ def default_spectrum_bounds(centers: list[float], fwhm: float) -> tuple[float, f
     return min(centers) - 5 * fwhm, max(centers) + 5 * fwhm
 
 
+def check_uv_scale(scale_factor: Any) -> None:
+    if not finite(scale_factor) or scale_factor != 1:
+        raise ValueError("uv_vis_vibrational_scale_unsupported")
+
+
 def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     axis: str = "eV", peak_shape: str = "gaussian", samples: int = 1001,
     bounds: list[float] | None = None, normalize: bool = False, scale_factor: float = 1,
@@ -157,6 +162,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
                 continue
             sticks.append(dict(index=i,frequency_cm1=v,weight=intensities[i]))
     elif kind == "uv_vis":
+        check_uv_scale(scale_factor)
         if axis not in {"eV", "nm"}:
             raise ValueError("absorption_axis_requires_eV_or_nm")
         strengths = data.get("etoscs", [])
@@ -165,7 +171,8 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
             if not finite(energy) or energy <= 0 or not finite(strength) or strength < 0:
                 omitted.append({"index": index, "reason": "missing_or_invalid_energy_or_oscillator_strength"})
                 continue
-            sticks.append({"index": index, "energy_ev": energy * WAVENUMBER_EV, "weight": strength})
+            sticks.append({"index": index, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
+                           "weight": strength})
         unit, x_unit = "f/eV", axis
     else:
         if not all(finite(v) and v > 0 for v in (laser_wavelength_nm, temperature_k)):

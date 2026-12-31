@@ -15,6 +15,7 @@ from .molecular_analysis import (
     EV_NM,
     VERSION,
     WAVENUMBER_EV,
+    check_uv_scale,
     default_spectrum_bounds,
     finite,
     identity,
@@ -834,6 +835,7 @@ def batch(p, source, readers, *, cached_projection=None):
                 if "experimental" in s:
                     compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
+                check_uv_scale(s.get("options", {}).get("scale_factor", 1))
                 roots = transitions(text, gaussian)
                 if "expected_roots" in s:
                     expected = s["expected_roots"]
@@ -985,6 +987,8 @@ def batch(p, source, readers, *, cached_projection=None):
                         stick["depolarization_ratio"] = data["raman_depolarizations"][j]
                 if kind == "uv_vis":
                     stick.update(roots[j])
+                    # Only native absorption tables can supply a printed wavenumber.
+                    stick["energy_cm1"] = roots[j].get("printed_wavenumber_cm1", data["etenergies"][j])
                     config = stick.get("configuration")
                     if config and s.get("series"):
                         k = (

@@ -315,6 +315,7 @@ def molecular_sheets(book, document):
                     "multiplicity",
                     "strength_evidence",
                     "energy_ev",
+                    "energy_cm1",
                     "printed_wavenumber_cm1",
                     "wavelength_nm",
                     "symmetry",
