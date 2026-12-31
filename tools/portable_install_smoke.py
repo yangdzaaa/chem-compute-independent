@@ -268,7 +268,9 @@ def bind_regression_template(request):
     if explanation.get("candidates") == []:
         explanation["candidates"] = [{"sample_id": "left", "values": [1.0, 2.0, 3.0]}]
     sample_ids = request.get("local_sample_ids", [])
-    available = [row["sample_id"] for row in regression.get("rows", [])]
+    rows = regression.get("rows", [])
+    # A project CSV reference is not an inline sequence of labeled rows.
+    available = [row["sample_id"] for row in rows] if isinstance(rows, list) else []
     available = available or request.get("feature_matrix", {}).get("samples", [])
     for i, (sample, fixture_id) in enumerate(zip(sample_ids, available, strict=False)):
         if sample.startswith("<") and sample.endswith(">"):
@@ -313,7 +315,21 @@ def bind_template(skill, tool, arguments):
             bound["dos_batch"].setdefault("window_ev", [-0.5, 0.5])
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
     if tool == ML_REGRESSION and isinstance(bound.get("request"), dict):
-        bind_regression_template(bound["request"])
+        request = bound["request"]
+        structures = bound.get("selection_structures")
+        if isinstance(structures, dict) and request == {}:
+            # This template takes the entire preceding prediction and DOS sample list.
+            request.update(
+                operation="predict_grouped_v1", artifact={}, expected_sha256="a" * 64, feature_matrix={},
+                acquisition=dict(rows=[], count=1, diversity_weight=0.5, budget=2, cost_unit="job", outside="explore"),
+            )
+        bind_regression_template(request)
+        if isinstance(structures, dict) and structures.get("samples") == []:
+            structures["samples"] = [
+                dict(id=k, task_id=k, path=f"{k}.xml", source_sha256="a" * 64,
+                     evidence={"structure": {"path": f"{k}.pos"}})
+                for k in request["feature_matrix"]["samples"]
+            ]
     return bound
 
 
@@ -416,7 +432,11 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
             inputs = args.get("arguments", {}) if routed else args
             if tool == ML_REGRESSION and inputs.get("request", {}).get("interval_contexts"):
                 request = inputs["request"]
-                unknown = request["interval_contexts"].keys() - set(request["feature_matrix"]["samples"])
+                samples = (
+                    request["feature_matrix"]["samples"] if "feature_matrix" in request
+                    else [row["sample_id"] for row in request["candidates"]]
+                )
+                unknown = request["interval_contexts"].keys() - set(samples)
                 assert not unknown, f"interval contexts reference unknown samples: {sorted(unknown)}"
         except Exception as exc:
             failures.append(
