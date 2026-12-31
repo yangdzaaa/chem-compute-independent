@@ -266,6 +266,10 @@ def test_explicit_half_hydrogen_is_per_cell_not_per_molecule(
     text = fixture.xml(["H", "H"], -8, 1).replace(".5 .5 .5", ".185 0 0")
     text = text[:text.index("<dos>")] + text[text.index("</dos>")+6:]
 
+    h_type = "<rc><c>1</c><c>H</c><c>1</c><c>1</c><c>PAW_PBE H 2005</c></rc>"
+    h_pair = h_type.replace("<c>1</c>", "<c>2</c>", 1)
+    text = text.replace(h_type * 2, h_pair)
+
     def write(xml: str) -> None:
         gas.write_text(xml)
         query["isolated"] = dict(task_id="H2", path="hydrogen/H2.xml", source_sha256=sha256(gas.read_bytes()).hexdigest())
@@ -293,3 +297,19 @@ def test_explicit_half_hydrogen_is_per_cell_not_per_molecule(
     assert "isolated_composition_mismatch" in ml(query)["message"]
     query["isolated_coefficient"] = dict(numerator=2, denominator=4)
     assert "reduced_isolated_coefficient" in ml(query)["message"]
+
+    # Two H on the surface: no implicit division by two, and use E0 rather than F.
+    for sample in query["samples"].values():
+        pin = sample["adsorbed"]
+        path = project / pin["path"]
+        original = path.read_text().replace(h_type, h_pair)
+        changed = original.replace('<rc><c>H</c></rc>', '<rc><c>H</c></rc><rc><c>H</c></rc>')
+        changed = changed.replace('name="NELECT">9', 'name="NELECT">10')
+        path.write_text(changed.replace("<v>.5 .5 .5</v>", "<v>.5 .5 .5</v><v>.2 .1 .5</v>"))
+        pin["source_sha256"] = sha256(path.read_bytes()).hexdigest()
+        sample.update(atoms_1based=[2, 3], coverage_ml=.5)
+    write(text.replace('name="e_fr_energy">-8', 'name="e_fr_energy">-8.2'))
+    query.update(species=["H", "H"], isolated_coefficient=dict(numerator=1, denominator=1))
+    pair = ml(query)["receipt"]["rows"][0]
+    assert pair["isolated_ev"] == -8 and pair["delta_e_ev"] == 3
+    assert pair["delta_e_ev_unit"] == "eV/cell"
