@@ -85,7 +85,11 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ### Elastic matrix conventions
 
-- `vasp_modeling_elastic_strains` takes full 3 × 3 deformation matrices in
+- For the [paired six-direction design](workflows.md), set `deformation_convention="cartesian"`
+  and `strain_matrices={"paired_cartesian_amplitudes":[0.005]}`. For example,
+  positive yz has εyz = εzy = 0.0025. This is a fixed-fractional-coordinate
+  deformation; static stresses do not measure internally relaxed moduli.
+- For explicit deformations, `vasp_modeling_elastic_strains` takes full 3 × 3 deformation matrices in
   `strain_matrices`. With row lattice A, the default `lattice_left` uses
   `F @ A`. Set `deformation_convention="cartesian"` for `A @ F.T` with
   fixed fractional coordinates. See the [tilted-cell example](../../chem-scientific-modeling/references/workflows.md).

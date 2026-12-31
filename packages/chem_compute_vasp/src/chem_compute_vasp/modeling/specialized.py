@@ -1673,9 +1673,12 @@ def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: d
             "forces": [item["forces"] for item in candidates],
         })]
     if kind == "elastic":
+        gradients = request["strain_matrices"]
+        if isinstance(gradients, dict):
+            gradients = ElasticStrainRequest.model_validate(request).strain_matrices
         if (
             not observations or observations[0]["metadata"]["role"] != "host"
-            or len(candidates) != len(request["strain_matrices"])
+            or len(candidates) != len(gradients)
             or len(observations) != len(candidates) + 1
             or any(item["metadata"].get("index") != i for i, item in enumerate(candidates))
         ):
@@ -1683,7 +1686,7 @@ def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: d
         host = observations[0]
         return [("vasp_modeling_elastic_analyze", {
             **base, "strain_matrices": [(np.asarray(d) - np.eye(3)).tolist()
-                                        for d in request["strain_matrices"]],
+                                        for d in gradients],
             "stress_tensors": [(np.asarray(item["stress"]) - np.asarray(host["stress"])).tolist()
                                for item in candidates], "stress_unit": "GPa",
         })]

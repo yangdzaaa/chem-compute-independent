@@ -86,6 +86,7 @@ from chem_compute_vasp.modeling import (
     run_genetic_search,
     screening_output_ref,
 )
+from chem_compute_vasp.modeling.elastic import paired_strain_design
 from chem_mcp_shared import JsonDict, ToolSpec
 from execution_authority import active_decision_authority_receipt, active_decision_context
 
@@ -655,7 +656,14 @@ def vasp_modeling_phonon_analyze(arguments: JsonDict) -> JsonDict:
 
 def vasp_modeling_elastic_strains(arguments: JsonDict) -> JsonDict:
     request = _request(ElasticStrainRequest, arguments)
-    return _candidate_result("elastic_strain_generation", build_elastic_strain_candidates(request))
+    candidates = build_elastic_strain_candidates(request)
+    result = _candidate_result("elastic_strain_generation", candidates)
+    if isinstance(arguments["strain_matrices"], dict):
+        result["expanded_modeling_request"] = request.model_dump(
+            mode="json", exclude={"decision_context"}
+        )
+        result["strain_design"] = paired_strain_design(request, candidates)
+    return result
 
 
 def vasp_modeling_elastic_analyze(arguments: JsonDict) -> JsonDict:
@@ -1266,7 +1274,8 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_elastic_strains",
-            "Apply full gradients F to row cell A. Default F @ A, cartesian uses A @ F.T.",
+            "Apply full gradients F to row cell A. Default F @ A, cartesian uses A @ F.T. "
+            "For six ± directions set cartesian and strain_matrices.paired_cartesian_amplitudes.",
             ElasticStrainRequest,
             vasp_modeling_elastic_strains,
         ),

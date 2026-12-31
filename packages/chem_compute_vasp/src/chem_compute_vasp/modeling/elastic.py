@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
-from pydantic import Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from chem_compute_vasp.modeling._generated_geometry import (
     _validate_generated_geometry,
@@ -19,22 +19,81 @@ from chem_compute_vasp.modeling.common import (
 )
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 
+_Gradients = tuple[tuple[tuple[float, float, float], ...], ...]
+_VOIGT_AXES = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
+
+
+class PairedCartesianDesign(BaseModel):
+    """Bound the elastic series to 12 or 24 candidates plus one undeformed host."""
+
+    model_config = ConfigDict(extra="forbid")
+    paired_cartesian_amplitudes: tuple[
+        Annotated[float, Field(strict=True, gt=0, le=0.02)], ...
+    ] = Field(
+        min_length=1, max_length=2,
+        description="Distinct positive engineering strains. Requires deformation_convention=cartesian.",
+    )
+
+    def gradients(self) -> list[list[list[float]]]:
+        gradients = []
+        for amplitude in self.paired_cartesian_amplitudes:
+            for i, j in _VOIGT_AXES:
+                for signed in (-amplitude, amplitude):
+                    strain = np.zeros((3, 3))
+                    strain[i, j] = strain[j, i] = signed if i == j else signed / 2
+                    gradients.append((np.eye(3) + strain).tolist())
+        # Reject repetitions and amplitudes indistinguishable from zero in F.
+        unique = {tuple(np.ravel(f)) for f in gradients}
+        if len(unique) != len(gradients) or tuple(np.eye(3).ravel()) in unique:
+            raise ValueError("paired amplitudes must produce distinct nonzero strains")
+        return gradients
+
 
 class ElasticStrainRequest(ModelingRequestBase):
     source_structure: LocalStructureSnapshot
-    strain_matrices: tuple[tuple[tuple[float, float, float], ...], ...] = Field(
-        min_length=1, description="Full deformation gradients F including identity, not strain increments."
-    )
     deformation_convention: Literal["lattice_left", "cartesian"] = Field(
         default="lattice_left",
         description="Row lattice A. lattice_left uses F @ A. Cartesian gradients use A @ F.T.",
     )
+    strain_matrices: _Gradients = Field(
+        min_length=1,
+        description="Full gradients F including identity, or paired Cartesian engineering strains.",
+    )
+
+    @field_validator(
+        "strain_matrices", mode="before",
+        json_schema_input_type=Annotated[_Gradients, Field(min_length=1)] | PairedCartesianDesign,
+    )
+    @classmethod
+    def expand_design(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, (dict, PairedCartesianDesign)):
+            return value
+        if info.data.get("deformation_convention") != "cartesian":
+            raise ValueError("paired strains require deformation_convention=cartesian")
+        return PairedCartesianDesign.model_validate(value).gradients()
 
     @model_validator(mode="after")
     def validate_strains(self) -> ElasticStrainRequest:
         for matrix in self.strain_matrices:
             _validate_deformation(matrix)
         return self
+
+
+def paired_strain_design(
+    request: ElasticStrainRequest, candidates: tuple[LocalModelCandidate, ...]
+) -> list[dict[str, Any]]:
+    """Describe actual F-I, not a second copy of the generator's loop order."""
+    design = []
+    for candidate, gradient in zip(candidates, request.strain_matrices, strict=True):
+        strain = np.asarray(gradient) - np.eye(3)
+        [(i, j)] = [(i, j) for i, j in _VOIGT_AXES if strain[i, j] != 0]
+        design.append({
+            "candidate_id": candidate.candidate_id,
+            "voigt_component": "xyz"[i] + "xyz"[j],
+            "engineering_strain": float(strain[i, j]) * (1 if i == j else 2),
+            "strain_tensor": strain.tolist(),
+        })
+    return design
 
 
 class ElasticAnalysisRequest(ModelingRequestBase):

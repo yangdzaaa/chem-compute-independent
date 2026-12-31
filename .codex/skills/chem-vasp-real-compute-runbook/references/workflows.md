@@ -168,6 +168,21 @@ For a finite-size correction, add `finite_size_evidence` with the correction mod
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
 ```
 
+For paired small-strain elastic candidates on a tilted cell, use one or two positive
+engineering amplitudes (at most 0.02). Each gives ± pairs, negative first, in
+xx, yy, zz, yz, xz, xy order. The shear amplitude is **twice** the symmetric
+off-diagonal tensor entry. The example creates 24 candidates, not VASP jobs.
+
+```json mcp=vasp_modeling_elastic_strains case=paired_cartesian
+{"server":"vasp","tool":"vasp_modeling_elastic_strains","arguments":{"request_id":"cu-strain","source_structure":{"structure_id":"Cu-primitive","species":["Cu"],"lattice_angstrom":[[0,1.8,1.8],[1.8,0,1.8],[1.8,1.8,0]],"fractional_coordinates":[[0,0,0]],"pbc":[true,true,true],"constraints":[],"atom_identity":[{"source_index":0,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"}],"content_sha256":"1cff670e3baba103a2de7cc539f51085bbf60e96791691109c1eb1ff2b94bc31"},"deformation_convention":"cartesian","strain_matrices":{"paired_cartesian_amplitudes":[0.005,0.01]}}}
+```
+
+Reuse the arguments or `expanded_modeling_request` for the static elastic series
+with the unstrained host. For manual fitting use `strain_design[].strain_tensor`
+in candidate order with matching tensile-positive stress changes in GPa,
+not the full gradients. Compare the response at each amplitude before reporting
+a linear fit. See [elastic conventions](scientific-operations.md#elastic-matrix-conventions).
+
 For a convergence series, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
 
 For a cutoff scan, give `values` in eV and tolerance in eV per atom. VASP can report the executed cutoff as `ENMAX` within the XML parameters. Compare `executed_scan_settings.ENCUT` to the requested point and collected INCAR. This is separate from an individual potential's recommended cutoff. Recover mismatched INCAR and XML before reusing a point. A single point cannot establish a plateau.
