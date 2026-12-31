@@ -100,7 +100,7 @@ class PredictGrouped(_PredictionView):
     interval_contexts: dict[str, IntervalContext] = Field(default_factory=dict)
 
 
-def versions():
+def versions() -> dict[str, str]:
     import numpy
     import sklearn
 
@@ -746,9 +746,13 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         selected = [columns[name] for name in selected]
         x = x[:, selected]
         if symbolic:
-            from chem_compute_ml.symbolic_regression import evaluate_formula
+            from chem_compute_ml.symbolic_regression import (
+                check_displayed_formula,
+                evaluate_formula,
+            )
 
             report = artifact["symbolic"]
+            check_displayed_formula(family, report, artifact["selected_features"], artifact["target"]["unit"])
             means = evaluate_formula(
                 report["formula"], x, [Column.model_validate(features[i]) for i in selected],
                 Column.model_validate(artifact["target"]),

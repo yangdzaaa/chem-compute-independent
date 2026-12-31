@@ -135,3 +135,34 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     held = {row["sample_id"] for row in checked["withheld"]["predictions"]}
     trained = {row["sample_id"] for row in fold["row_map"]}
     assert not held & trained and held | trained == {f"r{i}" for i in range(8)}
+
+
+def test_saved_formula_display_cannot_disagree_with_executed_tree(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    from chem_compute_ml.matrix_regression import digest
+    from chem_compute_ml.portable_forest import versions
+
+    _, ml, _, _ = workflow
+    features = [dict(name=k, unit="Å", source="synthetic") for k in ("a", "b")]
+
+    def replay(family: str, report: JsonDict) -> JsonDict:
+        # A synthetic data-only artifact, including the old 16-digit SISSO++ display.
+        artifact = dict(format=f"grouped_{family}_formula_v1", preprocessing="ordered_numeric",
+                        model_family=family, versions=versions(), features=features, selected_features=["a", "b"],
+                        target=dict(name="length", unit="Å", source="synthetic"), matrix_spec=None, symbolic=report)
+        return ml(dict(operation="predict_grouped_v1", artifact=artifact, expected_sha256=digest(artifact),
+                       features=features, candidates=[dict(sample_id="new", values=[3, 8])]))
+
+    for family in ("sissopp", "pysr"):
+        report = dict(formula=["product", ["constant", 2.0], ["column", 0]],
+                      expression="2 * (x0)", selected_columns=["a", "b"], unit="Å")
+        assert replay(family, report)["receipt"]["predictions"][0]["prediction"] == 6
+        for change in (dict(expression="2 * (x1)"), dict(selected_columns=["b", "a"]), dict(unit="eV")):
+            result = replay(family, dict(report, **change))
+            assert result["status"] == "BLOCK", str(result)[:420]
+            assert "symbolic_report_mismatch" in result["message"]
+    coefficient = -1.2345678901234567
+    legacy = dict(report, formula=["product", ["constant", coefficient], ["column", 0]],
+                  expression=f"{coefficient:.16g} * (x0)")
+    assert replay("sissopp", legacy)["receipt"]["predictions"][0]["prediction"] == 3 * coefficient

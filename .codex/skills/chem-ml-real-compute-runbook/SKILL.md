@@ -1386,6 +1386,8 @@ Replace the empty `rows` with independent groups and aligned labels. The energy 
 
 - Run symbolic fitting from a configured offline PySR runtime with a pinned Julia manifest and external evidence root. Supply finite numeric values and consistent units. The evaluator accepts eV, Å, s, K, eV/Å, Å² (write `Å^2`), states/eV and dimensionless inputs, including `states` counts. Use consistent scales and dimensionless constants. Operator types are limited to `+`, `-`, `*`, and `/`. Select complexity on training data, then inspect fold and independent holdout errors and baseline. Only a dimensionally and numerically verified equation is returned. Replaying the formula via `predict_grouped_v1` needs no Julia and blocks singular or nonfinite predictions. If the runtime is unavailable, use the existing configured offline launcher or run a different explicit model family. SISSO needs its own workflow.
 
+- For PySR and SISSO++ replay, `symbolic_report_mismatch` means the displayed formula, ordered aliases or response unit disagree with the model. Recover the original export and its independently retained digest; never fix this by editing the text or changing the hash. Older 16-digit SISSO++ displays are checked against the stored full-precision coefficients.
+
 - For PySR and SISSO++ replay, `nonfinite_symbolic_prediction` blocks the batch on division by zero or overflow at any intermediate step. For example, `1/(1/x)` is undefined at zero even if simplification would yield `x`. Inspect denominators and input scales, isolate invalid candidates, and replay the valid subset with the original artifact digest and a new pool digest. Report the exclusions.
 
 ```json mcp=ml_train_evaluate_predictions case=tree-shap

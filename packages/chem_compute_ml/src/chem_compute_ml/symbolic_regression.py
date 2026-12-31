@@ -106,12 +106,12 @@ def run_symbolic_worker(batch, matrix_spec, *, include_test_predictions=False):
         return record["result"]
 
 
-def _formula(expression, names):
+def _formula(expression: str, names: dict[str, int]) -> list[object]:
     """Parse PySR's stored equation without algebraic simplification across poles."""
-    def node(tree):
+    def node(tree: ast.AST) -> list[object]:
         if isinstance(tree, ast.Name) and tree.id in names:
             return ["column", names[tree.id]]
-        if isinstance(tree, ast.Constant) and type(tree.value) in (int, float):
+        if isinstance(tree, ast.Constant) and isinstance(tree.value, (int, float)) and not isinstance(tree.value, bool):
             return ["constant", float(tree.value)]
         if isinstance(tree, ast.UnaryOp):
             if isinstance(tree.op, ast.UAdd):
@@ -134,6 +134,47 @@ def _formula(expression, names):
         return node(ast.parse(expression, mode="eval").body)
     except (SyntaxError, OverflowError) as exc:
         raise ValueError("unsupported_symbolic_expression") from exc
+
+
+def check_displayed_formula(family: str, report: object, selected_names: list[str], target_unit: str) -> None:
+    """A pinned digest alone does not bind displayed aliases and units to the executable tree."""
+    if (
+        not isinstance(report, dict) or report.get("selected_columns") != selected_names
+        or report.get("unit") != target_unit
+    ):
+        raise ValueError("symbolic_report_mismatch")
+    expression = report.get("expression")
+    if (
+        not isinstance(expression, str) or not 0 < len(expression) <= 512
+        or not expression.isascii() or "#" in expression
+    ):
+        raise ValueError("symbolic_report_mismatch")
+    expected = report.get("formula")
+    if family == "sissopp":
+        # The native descriptor has its own slope/offset wrapper. Older exports
+        # printed 16 significant digits; never score using rounded display text.
+        offset = None
+        match expected:
+            case ["sum", ["constant", intercept], product]:
+                offset, expected = intercept, product
+        match expected:
+            case ["product", ["constant", slope], descriptor]:
+                expected = descriptor
+            case _:
+                raise ValueError("symbolic_report_mismatch")
+        if type(slope) not in (int, float) or (offset is not None and type(offset) not in (int, float)):
+            raise ValueError("symbolic_report_mismatch")
+        for precision in (17, 16):
+            prefix = "" if offset is None else f"{offset:.{precision}g} + "
+            prefix += f"{slope:.{precision}g} * ("
+            if expression.startswith(prefix) and expression.endswith(")"):
+                expression = expression[len(prefix):-1]
+                break
+        else:
+            raise ValueError("symbolic_report_mismatch")
+    symbols = {f"x{i}": i for i in range(len(selected_names))}
+    if _formula(expression, symbols) != expected:
+        raise ValueError("symbolic_report_mismatch")
 
 
 def evaluate_formula(formula, values, features, target):
