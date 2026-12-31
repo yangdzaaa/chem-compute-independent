@@ -287,6 +287,8 @@ Available operations include:
 
 以 [Cu(111) 和 CO](../../chem-scientific-modeling/references/workflows.md#cu111-和-co) 为例。用 `vasp_modeling_slab_candidates` 的一个 `candidates[i].structure` 作 `vasp_modeling_adsorbate_candidates` 的 `slab`。先复核终止面、位点、覆盖度、键长和取向。不必先导出 POSCAR 或运行预优化。
 
+若基底明确声明 `pbc=[true,true,false]`，位点只在 a、b 方向折回。即使 c 分数坐标小于 0 或大于 1，也应保留其相对于同一表面的高度。取 a × b 的单位法向，检查锚点到顶层位点的法向投影是否为设定高度，并用面内近邻确认顶位或桥位。斜胞不要只看笛卡尔 z 或单独折回吸附物。
+
 1. 调用本地 `vasp_recommend_task_settings`，给出 `workdir`、`backend="local"`、`task_family="adsorption"`，将选中的**完整** `candidates[i]` 对象赋给 `modeling_candidate`。若选的是裸板生成结果，则用 `task_family="slab"`。不要同时传 `structure_path`、自填分组或依赖结构路径的磁序。工具不会读取同目录的 POSCAR 代替候选。
 2. 建模程序可能将三维模拟胞记为全周期。确认 a、b 是物理周期方向且沿 c 跨越真空后，传 `periodic_boundary_flags=[true,true,false]`，并按目标精度给出 `maximum_reciprocal_spacing_inv_angstrom`。核对 `modeling_source.snapshot_pbc`、`output_sha256`（结构快照）与从 1 开始的基底、吸附物行号。角色自定义或法向不符时先核对原子映射或使用显式文件。
 3. 将 `application_plan.preview_parameters` 整体传给 `vasp_input_bundle_compile`，补上项目根 `project_root` 和全新目录 `workdir`。确认 `structure_identity.source_sha256` 等于推荐的 `structure_sha256`（内联 POSCAR 字节，不是快照摘要）。保持元素块顺序，逐块核对赝势。如果需要新约束，`preview_requires_vaspkit_402` 只表示计划，预览 POSCAR 尚未写入新冻结标记。已有冻结组应显示 `preserve_existing`。Cu 示例应有 27 个 Cu、CO 两行，底层固定 9 个 Cu，CO 不固定。

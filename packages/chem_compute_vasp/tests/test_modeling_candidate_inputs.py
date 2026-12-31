@@ -232,3 +232,135 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
         assert audit["status"] == "ok", audit.get("problems")
         assert audit["input_settings"]["poscar_matches"]
         assert audit["input_settings"]["potcar"]["symbols"] == ["Cu", "C", "O"]
+
+
+def test_nonperiodic_co_sites_follow_translated_slab_into_compiled_poscar(tmp_path):
+    pytest.importorskip("pymatgen")
+    from ase.io import read
+
+    project = tmp_path / "project"
+    project.mkdir()
+    potential = project / "POTCAR"
+    potential.write_text(
+        "".join(
+            f"TITEL = PAW_PBE {s} 01Jan2000\nVRHFIN ={s}: s1\nEnd of Dataset\n"
+            for s in ("Cu", "C", "O")
+        )
+    )
+    molecule = LocalStructureSnapshot.from_payload(
+        structure_id="CO",
+        species=["C", "O"],
+        lattice_angstrom=(np.eye(3) * 10).tolist(),
+        fractional_coordinates=[[0, 0, 0], [0, 0, 0.114]],
+        pbc=(False, False, False),
+    )
+    seq = count(2)
+    with start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        },
+    ) as server:
+        initialize_mcp(server)
+
+        def run(tool, **args):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "vasp",
+                    "tool": tool,
+                    "arguments": args,
+                },
+                next(seq),
+            )
+            assert response.get("result"), response.get("error")
+            return response["result"]
+
+        # Oblique c with the exposed layer below fractional zero, then a rectangular
+        # triangular net with normal +y above fractional one. No c-image is equivalent.
+        for kind, cell, sites, z in [
+            ("ontop", [[3, 0, 0], [0, 3, 0], [4, 0, 20]], [[0.1, 0.5]], -0.05),
+            (
+                "bridge",
+                [[6, 0, 0], [0, 0, -3 * np.sqrt(3)], [0, 20, 0]],
+                [[0.15, 0.18], [0.65, 0.18], [0.4, 0.68], [0.9, 0.68]],
+                1.35,
+            ),
+        ]:
+            n = len(sites)
+            slab = LocalStructureSnapshot.from_payload(
+                structure_id="Cu",
+                species=["Cu"] * (2 * n),
+                lattice_angstrom=cell,
+                fractional_coordinates=[[x, y, h] for h in [z - 0.1, z] for x, y in sites],
+                constraints=(tuple(range(n)),),
+                pbc=(True, True, False),
+            )
+            settings = dict(
+                request_id="co",
+                slab=slab.model_dump(mode="json"),
+                adsorbate=molecule.model_dump(mode="json"),
+                site_kinds=[kind],
+                symm_reduce=0,
+                orientation_anchor_index=0,
+                distance_angstrom=1.8,
+            )
+            found = run("vasp_modeling_adsorption_sites", **settings)
+            assert all(
+                site["fractional_coordinates"][2] == pytest.approx(z + 0.09)
+                for site in found["sites"]
+            )
+            candidate = run(
+                "vasp_modeling_adsorbate_candidates",
+                **settings,
+                coverage_fractions=[1 / found["site_count"]],
+                max_configurations=1,
+            )["candidates"][0]
+            plan = run(
+                "vasp_recommend_task_settings",
+                task_family="adsorption",
+                backend="local",
+                workdir=str(project),
+                modeling_candidate=candidate,
+            )
+            assert plan["status"] == "REVIEW", plan.get("blockers")
+            dest = project / "03_计算" / kind
+            args = dict(
+                plan["application_plan"]["preview_parameters"],
+                project_root=str(project),
+                workdir=str(dest),
+                potcar_path=str(potential),
+                defer_potcar=False,
+            )
+            preview = run("vasp_input_bundle_compile", **args)
+            assert preview["status"] == "preview", preview.get("blockers")
+            reasons = {
+                k: f"合成 CO 位点检查, 保留已审核的吸附弛豫模板设置 {k}。"
+                for k in preview["missing_incar_parameter_reasons"]
+            }
+            args.update(
+                write=True,
+                parameter_reasons=reasons,
+                expected_potcar_sha256=preview["potcar_order"]["potcar_sha256"],
+            )
+            written = run("vasp_input_bundle_compile", **args)
+            assert written["status"] == "compiled", written.get("blockers")
+            atoms = read(dest / "POSCAR", format="vasp")
+            assert atoms.get_chemical_symbols() == ["Cu"] * (2 * n) + ["C", "O"]
+            assert atoms.constraints[0].get_indices().tolist() == list(range(n))
+            coords = atoms.get_scaled_positions(wrap=False)
+            np.testing.assert_allclose(coords[: 2 * n], slab.fractional_coordinates, atol=1e-10)
+            normal = np.cross(cell[0], cell[1])
+            normal = normal / np.linalg.norm(normal)
+            np.testing.assert_allclose(
+                atoms.positions[-1] - atoms.positions[-2], 1.14 * normal, atol=1e-7
+            )
+            delta = coords[-2] - coords[n : 2 * n]
+            delta[:, :2] -= np.rint(delta[:, :2])
+            vectors = delta @ cell
+            np.testing.assert_allclose(vectors @ normal, 1.8, atol=1e-7)
+            lateral = np.linalg.norm(vectors - 1.8 * normal, axis=1)
+            expected = [0] if kind == "ontop" else [1.5, 1.5]
+            np.testing.assert_allclose(np.sort(lateral)[: len(expected)], expected, atol=1e-7)

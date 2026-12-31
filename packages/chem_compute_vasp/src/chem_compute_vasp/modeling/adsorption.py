@@ -138,7 +138,18 @@ def _sites_for_cell(request: AdsorbateModelingRequest, slab: Any) -> AdsorptionE
         distance=request.distance_angstrom,
         symm_reduce=request.symm_reduce,
         positions=positions,
+        put_inside=request.slab.pbc[2],
     )
+    if not request.slab.pbc[2]:
+        # Pymatgen's put_inside wraps all three axes before adding the height.
+        # Reproduce that order only along a,b: c may include a lateral offset.
+        lattice = finder.slab.lattice
+        lift = request.distance_angstrom * np.asarray(finder.mvec)
+        for position in positions:
+            for index, site in enumerate(raw.get(position, [])):
+                base = lattice.get_fractional_coords(site - lift)
+                shift = np.floor(base[:2]) @ lattice.matrix[:2]
+                raw[position][index] = site - shift
     sites = []
     classify_hollows = any(kind in {"fcc", "hcp"} for kind in kinds)
     hollow_types = (
