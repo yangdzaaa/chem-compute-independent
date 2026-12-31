@@ -140,7 +140,9 @@ def monitor_tick(
     snapshot = reconcile_monitor_jobs(state["settings"], snapshot)
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         _apply_scientific_profile(state, snapshot)
-        snapshot["scientific_progress"] = _vasp_scientific_progress(snapshot, state["settings"])
+        snapshot["scientific_progress"] = _vasp_scientific_progress(
+            snapshot, state["settings"], previous_summary=state.get("last_summary"),
+        )
         if settings.get("notification_policy_version"):
             _apply_convergence_evidence(state, snapshot)
     serialized = _json_bytes(snapshot)

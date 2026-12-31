@@ -57,6 +57,31 @@ def _snapshot(root, evidence):
     }
 
 
+def test_neb_snapshot_deltas_survive_partial_advancement_without_borrowing_identity(tmp_path):
+    root = _files(tmp_path)
+    settings = {"job_ids": ["123"], "workdirs": [root]}
+
+    def observe(second, step):
+        rows = [dict(image_id=f"{i:02d}", completed_ionic_steps=0, electronic_step=n, started=True)
+                for i, n in enumerate((2, step), 1)]
+        band = dict(image_sequence_verified=True, intermediate_count=2, images=rows)
+        return dict(_snapshot(root, {}), target="cluster", observed_at=f"2025-01-01T00:01:{second:02d}Z",
+                    neb_progress={root: band})
+
+    first = observe(1, 2)
+    new = observe(2, 3)
+    unbound = _vasp_scientific_progress(new, dict(settings, workdirs=[]))[0]
+    assert "neb_progress" not in unbound
+    first["scientific_progress"] = _vasp_scientific_progress(first, settings)
+    point = _vasp_scientific_progress(new, settings, previous_summary=first)[0]
+    assert point["neb_progress"]["scf_step_deltas"] == {"01": 0, "02": 1}
+    assert point["neb_progress"]["least_scf_advance_images"] == ["01"]
+    assert "scf_step_deltas" not in new["neb_progress"][root]
+    first["scientific_progress"][0]["allocation_epoch"] = "other"
+    mismatch = _vasp_scientific_progress(new, settings, previous_summary=first)[0]
+    assert "scf_step_deltas" not in mismatch["neb_progress"]
+
+
 def _row(root, snapshot):
     return _vasp_scientific_progress(snapshot, {"job_ids": ["123"], "workdirs": [root]})[0]
 
@@ -212,6 +237,46 @@ def test_adaptive_batch_keeps_matching_job_windows_within_budget():
     assert len(monitor.quote_linux(script).encode()) + 128 <= monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS
 
 
+def test_large_adaptive_batch_samples_each_job_and_directory_once():
+    jobs = [str(n) for n in range(101, 133)]
+    paths = ["/test/" + "long-path-" * 12 + n for n in reversed(jobs)]
+    options = dict(adaptive_sampling=True, include_convergence_evidence=True, include_parser_files=False)
+    batches = monitor._monitor_request_batches(jobs, paths, 100, **options)
+    assert batches[0][0] == jobs
+    assert [job for ids, _ in batches for job in ids] == jobs
+    assert [path for _, dirs in batches for path in dirs] == paths
+    for i, (ids, dirs) in enumerate(batches):
+        script = monitor.build_remote_vasp_monitor_snapshot_script(
+            ids, dirs, 100, **options, include_shared_sources=i == 0,
+        )
+        assert len(monitor.quote_linux(script).encode()) + 128 <= monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS
+
+
+def test_split_controller_windows_reject_duplicate_or_cross_array_owners():
+    from servers import remote_cluster
+
+    def live(task, path, actual=None):
+        payload = (f"JobId=321 ArrayJobId=5 ArrayTaskId={actual or task} JobState=RUNNING "
+                   f"StartTime=2025-02-01T06:00:00 WorkDir={path}")
+        return dict(source_id=f"scontrol:5_{task}", status="observed", payload=payload)
+
+    frames = [live("1", "/a"), live("2", "/b"), live("3", "/a"), live("4", "/c", "40"),
+              live("5", "/d"), live("5", "/d")]
+    modes = monitor._controller_windows(remote_cluster, frames, [f"5_{n}" for n in range(1, 6)])
+    assert {path for path, mode in modes.items() if mode == "background"} == {"/b"}
+
+
+def test_split_job_queries_complete_before_directory_sampling(monkeypatch):
+    monkeypatch.setattr(
+        monitor, "build_remote_vasp_monitor_snapshot_script",
+        lambda jobs, dirs, *a, **kw: "x" * (monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS if len(jobs) > 1 else 10),
+    )
+    batches = monitor._monitor_request_batches(
+        ["123", "456"], ["/work"], 8, include_parser_files=False, adaptive_sampling=True,
+    )
+    assert batches == [(["123"], []), (["456"], []), ([], ["/work"])]
+
+
 @pytest.mark.parametrize("invalid", [
     "started_late", "incar_new", "poscar_new", "wrong_path", "replaced", "size_changed",
     "ambiguous_job", "alias", "no_start", "changed_job", "unrequested", "no_input", "output_missing",
@@ -301,7 +366,7 @@ def test_skew_and_frozen(tmp_path, flags, isif, expected):
         assert row["active_max_force_ev_per_ang"] == pytest.approx(expected)
 
 
-def _framed(root, controller_id="123", requested="123"):
+def _scheduler_fixture():
     fixture = (
         'squeue() { :; }\nsacct() { :; }\nsinfo() { :; }\n'
         'scontrol() { echo "JobId=$CONTROLLER_ID JobState=RUNNING StartTime=1970-01-01T00:02:00 WorkDir=$OBS_DIR"; }\n'
@@ -314,6 +379,11 @@ def _framed(root, controller_id="123", requested="123"):
             'stat() { if [[ "$1" == -c && "$2" == "%s %Y" ]]; then '
             'command stat -f "%z %m" "$4"; else command stat "$@"; fi; }\nexport -f stat\n'
         )
+    return fixture
+
+
+def _framed(root, controller_id="123", requested="123", *, observed=None):
+    fixture = _scheduler_fixture()
     token = monitor._MONITOR_ROOT.set(str(Path(root).parent))
     try:
         options = dict(adaptive_sampling=True, include_convergence_evidence=True, include_parser_files=False)
@@ -323,11 +393,45 @@ def _framed(root, controller_id="123", requested="123"):
     finally:
         monitor._MONITOR_ROOT.reset(token)
     return subprocess.run(["bash", "-c", fixture + script], capture_output=True, text=True, check=True, timeout=15,
-                          env={**os.environ, "CONTROLLER_ID": controller_id, "OBS_DIR": root, "TZ": "UTC"}).stdout
+                          env={**os.environ, "CONTROLLER_ID": controller_id, "OBS_DIR": observed or root, "TZ": "UTC"}).stdout
+
+
+@pytest.mark.parametrize(("controller_id", "truncated", "matched"), [
+    ("123", False, True), ("1234", False, False), ("123", True, False),
+])
+def test_split_observation_keeps_only_verified_controller_bindings(tmp_path, monkeypatch,
+                                                                    controller_id, truncated, matched):
+    from servers import remote_cluster
+
+    root = _files(tmp_path)
+    seen = []
+    monkeypatch.setattr(monitor, "_monitor_request_batches",
+                        lambda *a, **kw: [(["123"], []), ([], [root])])
+
+    def transport(**kwargs):
+        import shlex
+        command = shlex.split(kwargs["remote_command"])[-1]
+        stdout = subprocess.run(["bash", "-c", _scheduler_fixture() + command],
+                                capture_output=True, text=True, check=True, timeout=15,
+                                env={**os.environ, "CONTROLLER_ID": controller_id, "OBS_DIR": root, "TZ": "UTC"}).stdout
+        seen.append(monitor.parse_remote_vasp_monitor_frames(stdout))
+        return dict(status="completed", stdout=stdout, stdout_truncated=truncated and len(seen) == 1)
+
+    monkeypatch.setattr(remote_cluster, "run_remote_snapshot_process", transport)
+    monitor.remote_vasp_monitor_snapshot(dict(
+        target="default", remote_root=str(tmp_path.parent), job_ids=["123"], workdirs=[root],
+        include_parser_files=False, include_convergence_evidence=True, _adaptive_sampling=True,
+    ))
+    assert len(seen) == 2
+    assert sum(f["source"] == "scontrol" for frames in seen for f in frames) == 1
+    frame, = (row for row in seen[1] if row["source"] == "convergence")
+    assert json.loads(frame["payload"])["status"] == ("window" if matched else "not_ready")
 
 
 @pytest.mark.parametrize(("requested", "controller_id", "matched"), [
     ("123", "123", True), ("123", "1234", False),
+    ("645", "645 ArrayJobId=123 ArrayTaskId=4", False),
+    ("123", "123 ArrayJobId=4294967294 ArrayTaskId=4294967295", True),
     ("123_4", "645 ArrayJobId=123 ArrayTaskId=4", True),
     ("123_4", "645 ArrayJobId=123 ArrayTaskId=40", False),
 ])
@@ -342,3 +446,36 @@ def test_script_only_requests_live_projection_for_exact_job(tmp_path, requested,
     else:
         assert evidence["status"] == "window" and "input_texts" not in evidence
         assert _row(root, _snapshot(root, evidence))["active_max_force_ev_per_ang"] == .01
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_controller_directory_with_spaces_never_uses_prefix(tmp_path, exact):
+    run = tmp_path / ("run two" if exact else "run")
+    run.mkdir()
+    root = _files(run)
+    stdout = _framed(root, observed=str(tmp_path / "run two") + " StdOut=/test/log")
+    frame, = [f for f in monitor.parse_remote_vasp_monitor_frames(stdout) if f["source"] == "convergence"]
+    assert json.loads(frame["payload"])["status"] == ("window" if exact else "not_ready")
+
+
+@pytest.mark.parametrize("other_state", ["PENDING", "COMPLETED", "RUNNING"])
+def test_single_batch_shared_directory_keeps_progress_without_borrowing_live_mask(tmp_path, other_state):
+    root = _files(tmp_path)
+    fixture = _scheduler_fixture() + (
+        'scontrol() { local state=RUNNING; if [[ "$3" == 456 ]]; then state="$SECOND"; fi; '
+        'echo "JobId=$3 JobState=$state StartTime=1970-01-01T00:02:00 WorkDir=$OBS_DIR"; }\n'
+        'export -f scontrol\n'
+    )
+    token = monitor._MONITOR_ROOT.set(str(tmp_path.parent))
+    try:
+        script = monitor.build_remote_vasp_monitor_snapshot_script(
+            ["123", "456"], [root], 32, adaptive_sampling=True,
+            include_convergence_evidence=True, include_parser_files=False,
+        )
+    finally:
+        monitor._MONITOR_ROOT.reset(token)
+    stdout = subprocess.run(["bash", "-c", fixture + script], capture_output=True, text=True, check=True,
+                            timeout=15, env={**os.environ, "SECOND": other_state, "OBS_DIR": root, "TZ": "UTC"}).stdout
+    frames = {f["source_id"]: f for f in monitor.parse_remote_vasp_monitor_frames(stdout)}
+    assert frames["progress:" + root]["status"] == "observed"
+    assert json.loads(frames["convergence:" + root]["payload"])["status"] == "not_ready"

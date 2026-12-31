@@ -1943,14 +1943,15 @@ def build_remote_vasp_progress_script(
     remote_root: str = REMOTE_PROJECT_ROOT,
     include_loop_timing: bool = False,
     exact_path_argument: bool = False,
+    positional_workdirs: bool = False,
 ) -> str:
     script_lines = [
         "set -u",
         'hex_path() { printf "%s" "$1" | od -An -v -tx1 | tr -d " \\n"; }',
         f"resolved_root=$(readlink -f -- {quote_linux(remote_root)}) || exit 64",
     ]
-    if exact_path_argument or workdirs:
-        requested_paths = '"$@"' if exact_path_argument else quote_linux_args(workdirs)
+    if exact_path_argument or positional_workdirs or workdirs:
+        requested_paths = '"$@"' if exact_path_argument or positional_workdirs else quote_linux_args(workdirs)
         script_lines.extend(
             [
                 f"for requested in {requested_paths}; do",

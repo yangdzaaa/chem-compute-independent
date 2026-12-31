@@ -153,15 +153,14 @@ def _ordered(rows: object) -> bool:
 
 
 def _comparable(previous, current):
-    # The monitor already scopes bare bands to job_id and allocation_epoch.
     # Explicit identity or time metadata must agree on BOTH sides.
     for key in ("job_id", "allocation_epoch", "target", "workdir", "task_id", "calculation_id"):
         if (key in previous or key in current) and (not previous.get(key) or previous[key] != current.get(key)):
             return False
-    for key in ("observed_at", "observed_at_ns", "recorded_at_ns", "observed_at_epoch_seconds"):
+    for key in ("snapshot_observed_at", "observed_at", "observed_at_ns", "recorded_at_ns", "observed_at_epoch_seconds"):
         if key in previous or key in current:
             a, b = previous.get(key), current.get(key)
-            if key == "observed_at" and isinstance(a, str) and isinstance(b, str):
+            if key in ("observed_at", "snapshot_observed_at") and isinstance(a, str) and isinstance(b, str):
                 try:
                     if datetime.fromisoformat(b) <= datetime.fromisoformat(a):
                         return False
@@ -177,6 +176,7 @@ def advancement(previous, current):
     before, after = previous.get("images", []), current.get("images", [])
     verified = (_ordered(before) and _ordered(after) and len(before) == len(after)
                 and all(b.get("image_sequence_verified") is True
+                        and type(b.get("intermediate_count", len(after))) is int
                         and b.get("intermediate_count", len(after)) == len(after) for b in (previous, current))
                 and _comparable(previous, current)
                 and all(_comparable(a, b) for a, b in zip(before, after, strict=True))
@@ -194,9 +194,11 @@ def advancement(previous, current):
             if (any(type(x) is not int or x < 0 for x in (step, prior))
                     or any(x is not None and (type(x) is not int or x <= 0) for x in (scf, prior_scf))
                     or old.get("errors") or row.get("errors") or step < prior
-                    or any(r.get("started") is False for r in (old, row))):
+                    or any(r.get("started", True) is not True for r in (old, row))):
                 continue
-            if any(r.get("ionic_step") not in (None, r["completed_ionic_steps"] + int(e is not None))
+            if any(r.get("ionic_step") is not None and (
+                       type(r["ionic_step"]) is not int
+                       or r["ionic_step"] != r["completed_ionic_steps"] + int(e is not None))
                    for r, e in ((old, prior_scf), (row, scf))):
                 continue
             if step == prior and scf and prior_scf and scf >= prior_scf:

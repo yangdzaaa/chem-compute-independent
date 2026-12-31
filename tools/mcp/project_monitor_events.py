@@ -32,11 +32,14 @@ from quantum_job_status import _PENDING, allocation_job_id
 from servers.remote_slurm_monitor import cancelled_before_start
 
 
-def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[JsonDict]:
+def _vasp_scientific_progress(
+    snapshot: JsonDict, settings: JsonDict, *, previous_summary: JsonDict | None = None,
+) -> list[JsonDict]:
     progress = snapshot.get("progress") or []
     scheduler = snapshot.get("jobs") or {}
     jobs = scheduler.get("lookup_by_job") or {}
     owners = Counter(row.get("WorkDir") for row in jobs.values() if isinstance(row, dict))
+    prior = _unique_progress(previous_summary or {})
     summaries = []
     for job_id in settings["job_ids"]:
         job = jobs.get(job_id) or {}
@@ -58,11 +61,18 @@ def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[Js
             if (owners[workdir] != 1 or (allocation != job_id and (job.get("JobId") or job.get("JobID")))
                     or job_id in (scheduler.get("errors_by_job") or {})):
                 continue
-            if workdir not in (settings.get("workdirs") or ()) or not allocation:
+            bound = allocation == job_id and workdir in (settings.get("workdirs") or ())
+            if not bound:
                 evidence = {}
             summary = _vasp_progress_row(job_id, job, item, settings, evidence)
-            if band := (snapshot.get("neb_progress") or {}).get(workdir):
-                summary["neb_progress"] = band
+            band = (snapshot.get("neb_progress") or {}).get(workdir)
+            if bound and isinstance(band, dict) and band:
+                fields = ("scf_step_deltas", "least_scf_advance_images", "most_scf_advance_images")
+                view = {k: v for k, v in band.items() if k not in fields}
+                summary["neb_progress"] = view
+                if previous_summary and job_id in prior and summary["scheduler_state"] == "RUNNING":
+                    measured = _band_change(previous_summary, prior[job_id], snapshot, summary)
+                    view.update({k: measured[k] for k in fields if k in measured})
             summaries.append(summary)
     return summaries
 
@@ -309,10 +319,37 @@ def _progress_marker(item: JsonDict) -> str:
     return hashlib.sha256(_json_bytes(payload)).hexdigest()
 
 
+def _observed_band(summary: JsonDict, progress: JsonDict) -> JsonDict:
+    """Bind the image sample to its enclosing observation without rewriting it."""
+    raw = progress.get("neb_progress")
+    if not isinstance(raw, dict):
+        return {}
+    band = dict(raw)
+    for layer in (summary, progress):
+        for field in ("target", "workdir", "job_id", "allocation_epoch", "task_id", "calculation_id"):
+            if field in layer:
+                value = layer[field]
+                if not value or band.setdefault(field, value) != value:
+                    return {}
+    if summary.get("observed_at") is not None:
+        band["snapshot_observed_at"] = summary["observed_at"]
+    return band
+
+
+def _band_change(old_summary, old_point, summary, point):
+    from chem_compute_vasp.neb_progress import advancement
+
+    return advancement(_observed_band(old_summary, old_point), _observed_band(summary, point))
+
+
+def _unique_progress(summary: JsonDict) -> dict[str, JsonDict]:
+    rows = summary.get("scientific_progress") or []
+    counts = Counter(row["job_id"] for row in rows)
+    return {row["job_id"]: row for row in rows if counts[row["job_id"]] == 1}
+
+
 def _progress_events(state, snapshot, summary, add):
-    previous_progress = {
-        item["job_id"]: item for item in (state.get("last_summary") or {}).get("scientific_progress", [])
-    }
+    previous_progress = _unique_progress(state.get("last_summary") or {})
     for job_id, convergence in (snapshot.get("scientific_convergence") or {}).items():
         if convergence.get("status") == "converged":
             add("scientific_converged", "info", f"{job_id}:{convergence.get('allocation_epoch')}", {
@@ -343,9 +380,7 @@ def _progress_events(state, snapshot, summary, add):
                      "recommended_action": "review_electronic_settings_spin_and_structure", "advisory_only": True})
         band = progress.get("neb_progress") or {}
         if band.get("image_sequence_verified") and same_allocation and progress.get("allocation_epoch"):
-            from chem_compute_vasp.neb_progress import advancement
-
-            measured = advancement(previous.get("neb_progress") or {}, band)
+            measured = _band_change(state["last_summary"], previous, summary, progress)
             if measured["all_advanced"] or measured["quiet_without_progress"]:
                 advancing = measured["all_advanced"]
                 add("neb_images_advanced" if advancing else "neb_stall_suspected",

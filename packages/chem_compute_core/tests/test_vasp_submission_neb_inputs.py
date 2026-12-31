@@ -338,6 +338,38 @@ def test_guarded_retry(recorded_band, monkeypatch, outcome):
     assert retry.vasp_neb_runtime_recovery(args)["status"] == "blocked"
 
 
+def test_monitor_binds_image_advances_to_the_parent_snapshot():
+    import_vasp_server()
+    from project_monitor_events import _progress_events
+
+    def observation(seconds, step, directory="/run/band", target="cluster-a"):
+        images = [dict(image_id="01", started=True, completed_ionic_steps=0, electronic_step=step)]
+        band = dict(image_sequence_verified=True, intermediate_count=1, images=images)
+        point = dict(job_id="15", allocation_epoch="first", scheduler_state="RUNNING",
+                     checkpoint_mtime_epoch_seconds=None, electronic_step=None, workdir=directory,
+                     neb_progress=band)
+        return dict(scientific_progress=[point], target=target, observed_at=f"2025-01-01T00:00:{seconds:02d}Z")
+
+    def compare(old, new):
+        events = []
+        _progress_events({"last_summary": old}, {}, new, lambda *args: events.append(args[0]))
+        return events
+
+    first = observation(5, 2)
+    assert compare(first, observation(6, 3)) == ["neb_images_advanced"]
+    assert not compare(first, observation(6, 3, directory="/other/band"))
+    assert not compare(first, observation(6, 3, target="cluster-b"))
+    assert not compare(first, observation(4, 3))
+    assert not compare(first, observation(5, 3))
+    wrong, later = observation(5, 2), observation(6, 3)
+    for item in (wrong, later):
+        item["scientific_progress"][0]["neb_progress"]["job_id"] = "16"
+    assert not compare(wrong, later)
+    quiet = observation(6, 2, directory="/other/band")
+    quiet["scientific_progress"][0]["neb_progress"]["output_activity"] = {"quiet_images": ["01"]}
+    assert not compare(first, quiet)
+
+
 def test_advancement_and_history_layout():
     from chem_compute_vasp.neb_progress import advancement
     from chem_compute_vasp.neb_runtime import measured_layout

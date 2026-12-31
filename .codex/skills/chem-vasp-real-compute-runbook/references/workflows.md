@@ -464,6 +464,8 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 查看 `image_electronic_steps` 和 `electronic_step_range`，逐图核对 `oszicar_electronic_step` 与 `outcar_electronic_step`。后者可能已进入下一电子步，前者只计完整记录。核实日志明确写出 ScaLAPACK 关闭，再用同一作业两次观测的 `scf_step_deltas` 判断推进。短尾缺号、静默或仅进入主循环均不能判定停滞或收敛。
 
+监控只在同一站点、作业、分配和目录的两次连续观测间比较图像。每张中间图像都在同一离子步内且电子步推进量不同时，`scientific_progress[].neb_progress` 会保留逐图增量和 `least_scf_advance_images`、`most_scf_advance_images`，即使本轮没有产生提醒。电子步数增量不能替代单步计时。目录冲突、倒序快照、缺失步骤和跨离子步不提供该比较。
+
 单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 的来源、阶段、退出码和 `signal_count_unit`。ranks 按进程号去重，records 按匿名记录计数，mixed 含两者。`logs[].scan.counts` 为匹配行数。首个信号按日志可见顺序排列。扫描最多 64 MiB，截断、进程信号冲突或重复启动时检查完整日志与分配记录，不能据此重投。SIGKILL 可能来自 MPI 清理。
 
 项目总览的 `repeated_signals` 按 `comparison_scope` 区分同阶段同首信号与两信号共现。两组可重叠，不可加总。核查结构、模块、栈、MPI 和动态库，仅在首轮段错误时评估关闭 ScaLAPACK。逐项对照历史成功配置，`recovery` 仅给出候选，不自动重投。

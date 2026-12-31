@@ -79,6 +79,15 @@ def test_scf_advance_requires_comparable_observations(count):
     assert not advancement(old, new)["all_advanced"]
 
 
+def test_unknown_image_or_malformed_counters_cannot_prove_advancement():
+    old = sample(1, 2)
+    new = sample(1, 4, 2)
+    assert not advancement(old, {**new, "intermediate_count": True})["all_advanced"]
+    for change in (dict(started=None), dict(started=1), dict(ionic_step=True)):
+        changed = {**new, "images": [{**new["images"][0], **change}]}
+        assert not advancement(old, changed)["all_advanced"]
+
+
 def test_mixed_incomplete_and_duplicate_images_do_not_supply_band_summary():
     one = read(frame(2, -1))
     two = {**one, "image_id": "02"}

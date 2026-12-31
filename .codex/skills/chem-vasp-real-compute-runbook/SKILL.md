@@ -259,6 +259,8 @@ The monitor batches reads by the encoded command size. If a single request still
 
 For a terminal VASP job, replace the example ID and paths with the submission receipt and use the same target. Inspect `convergence_evidence` and the log source status separately. Scheduler completion alone cannot establish electronic convergence or a force threshold.
 
+When one background poll spans several commands, the worker matches the controller record to the requested job and directory within that poll. A truncated response or conflicting owner cannot supply a live force window. Recheck the job and directory on the next poll. A missing force reading does not imply convergence or failure.
+
 ```json mcp=remote_vasp_monitor_snapshot case=terminal-evidence
 {"server":"remote-cluster","tool":"remote_vasp_monitor_snapshot","arguments":{"job_ids":["123"],"remote_root":"/project","workdirs":["/project/calculations/si_static_01"],"queue_workdir_prefix":"/project/calculations/si_static_01","include_convergence_evidence":true,"lines":32,"timeout_seconds":60}}
 ```

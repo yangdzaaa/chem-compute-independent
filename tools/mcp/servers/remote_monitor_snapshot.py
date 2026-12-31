@@ -361,7 +361,16 @@ def _monitor_request_batches(
         )
         return len(quote_linux(script).encode("utf-8")) + _MONITOR_COMMAND_RESERVE
 
+    if (adaptive_sampling and job_ids and workdirs and not include_parser_files
+            and not include_structure_files
+            and command_size(job_ids, workdirs) <= MONITOR_REMOTE_COMMAND_MAX_CHARS):
+        return [(job_ids, workdirs)]
     for kind, value in items:
+        if adaptive_sampling and kind == "workdir" and batches and batch_job_ids and not batch_workdirs:
+            # A split controller set must be reconciled before any directory
+            # can be attributed. A later controller may share the same path.
+            batches.append((batch_job_ids, []))
+            batch_job_ids = []
         candidate_job_ids = [*batch_job_ids]
         candidate_workdirs = [*batch_workdirs]
         if kind == "job_id":
@@ -394,6 +403,35 @@ def _snapshot_batch_complete(batch: JsonDict) -> bool:
         isinstance(batch.get("_stdout_bytes"), bytes) or isinstance(batch.get("stdout"), str)
     )
     return complete_remote_receipt(batch, allow_fixture=True, require_exit_code=not frame_only)
+
+
+def _controller_windows(cluster: Any, frames: list[JsonDict], job_ids: list[str]) -> dict[str, str]:
+    """Carry only unambiguous live/pending bindings within the same poll."""
+    from quantum_job_status import allocation_job_id
+
+    indexed = _scheduler_frame_index(frames)
+    modes: dict[str, str] = {}
+    for job_id in job_ids:
+        frame = indexed.get("scontrol:" + job_id)
+        if not frame or frame["status"] != "observed":
+            continue
+        rows = cluster.parse_scontrol_jobs(frame["payload"])
+        if len(rows) != 1 or allocation_job_id(rows[0]) != job_id:
+            continue
+        job = rows[0]
+        directory = job.get("WorkDir")
+        if not directory:
+            continue
+        if directory in modes:
+            modes[directory] = "ambiguous"
+        elif job.get("JobState") == "PENDING":
+            modes[directory] = "pending"
+        elif (job.get("JobState") in {"RUNNING", "COMPLETING"}
+              and re.match(r"^\d{4}-\d\d-\d\dT", job.get("StartTime") or "")):
+            modes[directory] = "background"
+        else:
+            modes[directory] = "unavailable"
+    return modes
 
 
 def _merge_monitor_executions(executions: list[JsonDict]) -> JsonDict:
@@ -531,6 +569,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
     observed_at = datetime.now(UTC)
     blockers: dict[str, str] = {}
     transport_workdirs = list(workdirs)
+    decoded: dict[int, list[JsonDict]] = {}
     if arguments.get("fixture_stdout") is None:
         blockers = {
             workdir: blocker
@@ -548,17 +587,33 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         executions: list[JsonDict] = []
         batch_errors: dict[str, str] = {}
         batch_outputs: list[str | bytes] = []
-        for batch_index, (batch_job_ids, batch_workdirs) in enumerate(_monitor_request_batches(
+        adaptive = arguments.get("_adaptive_sampling") is True
+        prior_modes = None
+        batches = _monitor_request_batches(
             job_ids,
             transport_workdirs,
             monitor_lines,
             include_parser_files=include_parser_files,
             include_structure_files=include_structure_files,
             include_convergence_evidence=include_convergence_evidence,
-            adaptive_sampling=arguments.get("_adaptive_sampling") is True,
+            adaptive_sampling=adaptive,
             status_only=status_only,
             inspection_terminal_workdirs=inspection_dirs,
-        )):
+        )
+        for batch_index, (batch_job_ids, batch_workdirs) in enumerate(batches):
+            if adaptive and batch_workdirs and not batch_job_ids and job_ids and prior_modes is None:
+                # Job frames precede directory-only batches. Do not issue a second
+                # scheduler query or infer any association from list position.
+                controllers = []
+                for index, (requested, _) in enumerate(batches[:batch_index]):
+                    if not requested or not _snapshot_batch_complete(executions[index]):
+                        continue
+                    try:
+                        decoded[index] = parse_remote_vasp_monitor_frames(batch_outputs[index])
+                    except MonitorFrameDecodeError:
+                        continue
+                    controllers.extend(f for f in decoded[index] if f["source"] == "scontrol" and f["key"] in requested)
+                prior_modes = _controller_windows(cluster, controllers, job_ids)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 deadline_exceeded = True
@@ -572,7 +627,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 include_structure_files=include_structure_files,
                 include_convergence_evidence=include_convergence_evidence,
                 include_shared_sources=batch_index == 0,
-                adaptive_sampling=arguments.get("_adaptive_sampling") is True,
+                adaptive_sampling=adaptive,
+                prior_modes=prior_modes,
                 status_only=status_only,
                 inspection_terminal_workdirs=inspection_dirs,
                 source_timeout_seconds=min(5, remaining),
@@ -630,7 +686,10 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
     frames: list[JsonDict] = []
     for batch_number, stdout in enumerate(batch_outputs, 1):
         try:
-            frames.extend(parse_remote_vasp_monitor_frames(stdout))
+            if batch_number - 1 in decoded:
+                frames.extend(decoded[batch_number - 1])
+            else:
+                frames.extend(parse_remote_vasp_monitor_frames(stdout))
         except MonitorFrameDecodeError as exc:
             frames.extend(exc.frames)
             frames.append(
@@ -1070,6 +1129,7 @@ def build_remote_vasp_monitor_snapshot_script(
     include_convergence_evidence: bool = False,
     include_shared_sources: bool = True,
     adaptive_sampling: bool = False,
+    prior_modes: dict[str, str] | None = None,
     status_only: bool = False,
     inspection_terminal_workdirs: list[str] | None = None,
     source_timeout_seconds: float = 5,
@@ -1139,7 +1199,22 @@ def build_remote_vasp_monitor_snapshot_script(
             commands.append("force_reader=" + quote_linux(payload))
             payload = '"$2"'
         convergence_reader = _compressed_reader(payload, "python3 -")
-    for job_id in job_ids:
+    if adaptive_sampling and job_ids:
+        # Keep all exact controller probes together even when file windows split.
+        accounting = quote_linux('sacct -j "$1" ' + SLURM_DETAIL_COLUMNS + " --units=M -P")
+        job_commands.extend([
+            "for monitor_job in " + " ".join(map(quote_linux, job_ids)) + "; do",
+            'emit_monitor_frame scontrol "$monitor_job" scheduler_job_lookup_failed '
+            'bash -c \'scontrol show job "$1" -o\' _ "$monitor_job"',
+            'if monitor_active_job "$monitor_job"; then',
+            '  emit_monitor_skip sacct "$monitor_job"',
+            'else',
+            '  emit_monitor_frame sacct "$monitor_job" scheduler_accounting_lookup_failed '
+            f'bash -c {accounting} _ "$monitor_job"',
+            'fi',
+            'done',
+        ])
+    for job_id in ([] if adaptive_sampling else job_ids):
         job_commands.extend(
             [
                 _emit_command(
@@ -1158,43 +1233,41 @@ def build_remote_vasp_monitor_snapshot_script(
                 ),
             ]
         )
-        if adaptive_sampling:
-            controller, accounting = job_commands[-2:]
-            job_commands[-2:] = [controller,
-                *([f"monitor_force_job {quote_linux(job_id)}"] if include_convergence_evidence else []),
-                "monitor_active=0; "
-                'if [[ " $payload " =~ [[:space:]]JobState=(PENDING|RUNNING|CONFIGURING|COMPLETING)[[:space:]] ]]; then '
-                'monitor_active=1; if [[ " $payload " == *" JobState=PENDING "* '
-                '&& " $payload " =~ [[:space:]]WorkDir=([^[:space:]]+) ]]; then '
-                'pending_workdirs+=("${BASH_REMATCH[1]}"); fi; fi',
-                f"if (( monitor_active )); then emit_monitor_skip sacct {quote_linux(job_id)}; else {accounting}; fi"]
+    if adaptive_sampling and workdirs:
+        # Share the readers, not their output. Keep nested-directory discovery
+        # and full progress parsing, unlike the status-only exact-path probe.
+        reader = cluster.build_remote_vasp_progress_script(
+            [], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True, positional_workdirs=True,
+        )
+        commands.extend(["progress_reader=" + quote_linux(reader),
+                         "image_reader=" + quote_linux(_guarded_image_script(None))])
     for workdir in workdirs:
         start = len(commands)
+        mode = (prior_modes or {}).get(workdir) if adaptive_sampling and not job_ids else None
+        if mode == "pending":
+            commands.extend([f"emit_monitor_skip progress {quote_linux(workdir)}",
+                             f"emit_monitor_skip images {quote_linux(workdir)}"])
+            if include_convergence_evidence:
+                commands.append(f"emit_monitor_skip convergence {quote_linux(workdir)}")
+            continue
         if include_structure_files:
             commands.append(_guarded_structure_file_frames_script(workdir))
-        progress = cluster.build_remote_vasp_progress_script(
-            [workdir], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True,
-        )
-        if include_convergence_evidence and not adaptive_sampling and not include_parser_files and not include_structure_files:
-            # Adaptive batches compress the script as a whole so repeated
-            # progress readers can share the same compression dictionary.
-            progress = _compressed_shell_script(progress)
-        commands.append(
-            _emit_command(
-                "progress",
-                workdir,
-                "remote_vasp_progress_failed",
-                progress,
+        if adaptive_sampling:
+            path = quote_linux(workdir)
+            commands.extend([
+                f'emit_monitor_frame progress {path} remote_vasp_progress_failed bash -c "$progress_reader" _ {path}',
+                f'emit_monitor_frame images {path} remote_neb_image_discovery_failed bash -c "$image_reader" _ {path}',
+            ])
+        else:
+            progress = cluster.build_remote_vasp_progress_script(
+                [workdir], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True,
             )
-        )
-        commands.append(
-            _emit_command(
-                "images",
-                workdir,
-                "remote_neb_image_discovery_failed",
-                _guarded_image_script(workdir),
-            )
-        )
+            if include_convergence_evidence and not include_parser_files and not include_structure_files:
+                progress = _compressed_shell_script(progress)
+            commands.extend([
+                _emit_command("progress", workdir, "remote_vasp_progress_failed", progress),
+                _emit_command("images", workdir, "remote_neb_image_discovery_failed", _guarded_image_script(workdir)),
+            ])
         if not include_parser_files and not include_structure_files:
             commands.append(f'if [[ "$payload" == *"IMAGES="* ]]; then read_band {quote_linux(workdir)}; fi')
         for name in ("OUTCAR", "OSZICAR", "vasp.err"):
@@ -1219,38 +1292,58 @@ def build_remote_vasp_monitor_snapshot_script(
             ])
             frame = _emit_command("convergence", workdir, "convergence_evidence_unavailable", command)
             if adaptive_sampling:
-                commands.append(f"monitor_force_mode {quote_linux(workdir)}")
-                frame += ' _ "$force_mode" "$force_reader"'
+                argument = '"$force_mode"' if job_ids else quote_linux("background" if mode == "background" else "")
+                frame += f' _ {argument} "$force_reader"'
             commands.append(frame)
-        if adaptive_sampling:
+        if adaptive_sampling and job_ids:
             commands[start:] = [f"if monitor_workdir_pending {quote_linux(workdir)}; then",
                 f"emit_monitor_skip progress {quote_linux(workdir)}",
                 f"emit_monitor_skip images {quote_linux(workdir)}",
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
-    if adaptive_sampling and include_convergence_evidence:
+    if adaptive_sampling and job_ids:
         # A polled directory alone does not establish which live job owns the inputs.
         commands.insert(0, r"""
-force_dirs=()
-monitor_force_job() {
+controller_dirs=()
+controller_modes=()
+monitor_active_job() {
+    local mode= dir line=" $payload"
     [[ $status == observed && "$payload" != *$'\n'* ]] || return
     if [[ $1 == *_* ]]; then
         [[ " $payload " == *" ArrayJobId=${1%_*} "* && " $payload " == *" ArrayTaskId=${1#*_} "* ]] || return
     else
         [[ " $payload " == *" JobId=$1 "* ]] || return
+        if [[ $line == *" ArrayTaskId="* || $line == *" ArrayJobId="* ]]; then
+            [[ "$line " =~ [[:space:]]ArrayJobId=429496729[45][[:space:]] && "$line " =~ [[:space:]]ArrayTaskId=429496729[45][[:space:]] ]] || return
+        fi
     fi
-    [[ " $payload " =~ [[:space:]]StartTime=[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || return
-    [[ " $payload " =~ [[:space:]]JobState=(RUNNING|COMPLETING)[[:space:]] ]] || return
-    [[ " $payload " =~ [[:space:]]WorkDir=([^[:space:]]+) ]] && force_dirs+=("${BASH_REMATCH[1]}")
+    if [[ $line == *" WorkDir="* ]]; then
+        dir=${line#* WorkDir=}
+        if [[ $dir =~ [[:space:]]+[A-Za-z][A-Za-z0-9_]+= ]]; then
+            dir=${dir%%"${BASH_REMATCH[0]}"*}
+        fi
+        controller_dirs+=("$dir")
+        if [[ " $payload " == *" JobState=PENDING "* ]]; then
+            mode=pending
+        elif [[ " $payload " =~ [[:space:]]StartTime=[0-9]{4}-[0-9]{2}-[0-9]{2}T && " $payload " =~ [[:space:]]JobState=(RUNNING|COMPLETING)[[:space:]] ]]; then
+            mode=background
+        fi
+        controller_modes+=("$mode")
+    fi
+    [[ " $payload " =~ [[:space:]]JobState=(PENDING|RUNNING|CONFIGURING|COMPLETING)[[:space:]] ]]
 }
-monitor_force_mode() {
-    local dir matches=0
+monitor_workdir_pending() {
+    local idx found=
     force_mode=
-    for dir in "${force_dirs[@]}"; do
-        if [[ $dir == "$1" ]]; then ((matches+=1)); fi
+    for idx in "${!controller_dirs[@]}"; do
+        [[ ${controller_dirs[idx]} == "$1" ]] || continue
+        [[ -z $found ]] || return 1
+        found=$idx
     done
-    if (( matches == 1 )); then force_mode=background; fi
+    [[ -n $found ]] || return 1
+    force_mode=${controller_modes[found]}
+    [[ $force_mode == pending ]]
 }
 """)
     if workdirs:
@@ -1458,8 +1551,6 @@ def _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds
             "export LC_ALL=C",
             f"accounting_unavailable_pattern={quote_linux(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN)}",
             "accounting_unavailable=0",
-            "pending_workdirs=()",
-            'monitor_workdir_pending() { local item; for item in "${pending_workdirs[@]}"; do [[ "$item" != "$1" ]] || return 0; done; return 1; }',
             "hex_text() { printf '%s' \"$1\" | od -An -v -tx1 | tr -d ' \\n'; }",
             "emit_monitor_skip() { printf '__CHEM_MONITOR_FRAME__|v1|%s|%s|not_applicable||||0\\n\\n' \"$1\" \"$(hex_text \"$2\")\"; }",
             # Avoid a pipeline and subshell for every short frame header.
