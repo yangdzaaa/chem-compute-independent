@@ -4627,3 +4627,267 @@ def test_archived_common_reference_with_inverted_order_and_standard_shift(analys
     options["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert call(**replay)["blockers"] == ["archived_conformer_energy_terms_mismatch"]
     assert not (root / replay["output_path"]).exists() and not (root / replay["plot_path"]).exists()
+
+
+def _nmr_fast_panel(root, call, engine):
+    gaussian = engine == "gaussian"
+    params = _only_ensemble(root, engine)
+    stem = engine + "-fast"
+    members = []
+    params["species"] = {
+        "pair": dict(
+            smiles="O",
+            atomnos=[8, 1, 1],
+            charge=0,
+            multiplicity=1,
+            rmsd_angstrom=0.001,
+            role="minimum",
+            conformers=members,
+        )
+    }
+
+    def water(text, i, order):
+        return (
+            _hof_output(engine, text, order)
+            .replace("9 0 1.43", "1 0 0.96")
+            .replace("F 1.43", "H 0.96")
+            .replace("-0.26", ("-0.26", "-0.31")[i])
+        )
+
+    for i in range(2):
+        tag = str(i + 1) * 64
+        (opt, freq, _), _, _ = _outputs(engine, tag)
+        if gaussian:
+            freq = freq.replace("3500.00", "1600.00 3500.00 3600.00")
+        else:
+            freq = freq.replace(
+                "5: 3500.00 cm**-1",
+                "5: 0.00 cm**-1\n6: 1600.00 cm**-1\n7: 3500.00 cm**-1\n8: 3600.00 cm**-1",
+            )
+        base = f"{stem}-{i}"
+        (root / f"{base}-opt.out").write_text(water(opt, i, [2, 0, 1]))
+        (root / f"{base}-freq.out").write_text(water(freq, i, [1, 2, 0]))
+        members.append(
+            dict(
+                path=f"{base}-freq.out",
+                atom_map=[2, 0, 1],
+                candidate_id=tag,
+                degeneracy=[1, 3][i],
+                optimization=dict(
+                    path=f"{base}-opt.out", max_rmsd_angstrom=1e-4, atom_map=[2, 0, 1]
+                ),
+            )
+        )
+    saved = call(
+        operation="reaction_free_energies",
+        engine=engine,
+        parameters=params,
+        output_path=stem + ".json",
+    )
+    panel = call(operation="load", path=saved["path"])["document"]
+    assert panel["status"] == "complete", [(c.get("reason")) for c in panel["conformers"]]
+    sources = []
+    for i, c in enumerate(panel["conformers"]):
+        opt = c["optimization"]
+        pin = dict(
+            path=opt["path"],
+            expected_sha256=opt["sha256"],
+            segment_index=0,
+            expected_segment_sha256=opt["segment"]["segment_sha256"],
+            atom_map=([1, 0, 2] if i else [1, 2, 0]),
+        )
+        options = _example(engine, "optimized_inputs")["parameters"]
+        del options["single_point_model"]
+        options.update(
+            followup_kind="nmr", smiles="O", charge=0, multiplicity=1, optimization_source=pin
+        )
+        prepared = call(
+            operation="conformer_inputs",
+            engine=engine,
+            output_stem=stem,
+            source_path=opt["path"],
+            parameters=options,
+        )
+        assert "candidates" in prepared, prepared
+        (candidate,) = prepared["candidates"]
+        deck = root / candidate["artifacts"]["nmr"]["path"]
+        route = next(
+            line
+            for line in deck.read_text().splitlines()
+            if line.startswith("#" if gaussian else "!")
+        )
+        body = _nmr_log(engine).split("\n", 1)[1].replace("6" * 64, candidate["candidate_id"])
+        body = water(body, i, [0, 2, 1] if i else [0, 1, 2])
+        a, b = [(26, 25), (21, 28)][i]
+        if gaussian:
+            body = body.replace(
+                " 2 H Isotropic = 25.2",
+                f" 2 H Isotropic = {a}.0 Anisotropy = 1.0\n 3 H Isotropic = {b}.0",
+            )
+        else:
+            body = body.replace(" 1 H 25.2", f" 1 H {a}.0 1.0\n 2 H {b}.0")
+        path = root / f"{stem}-{i}-nmr.out"
+        path.write_text(route + "\n" + body)
+        sources.append(
+            dict(
+                candidate["review_sources"]["nmr"],
+                path=path.name,
+                max_rmsd_angstrom=0.001,
+                element="H",
+                isotope="1H",
+                reference_name="synthetic",
+                reference_method="HF",
+                reference_basis="def2-SVP",
+                reference_ppm=30.0,
+                fwhm=0.2,
+                options=dict(samples=301, bounds=[0, 12]),
+            )
+        )
+    binding = dict(
+        reaction_path=saved["path"],
+        reaction_sha256=saved["sha256"],
+        species="pair",
+        members=[{"case": 0, "conformer": 1}, {"case": 1, "conformer": 0}],
+    )
+    return sources[::-1], binding
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_fast_nmr_reuses_thermal_sites_not_printed_rows(analysis, engine):
+    root, call = analysis
+    stem = engine + "-exchange"
+    sources, pair = _nmr_fast_panel(root, call, engine)
+    # Two intentionally distorted water fixtures. H labels are declared by the test,
+    # not inferred from symmetry. Order is reversed in the second NMR log.
+    auto = {k: v for k, v in pair.items() if k != "members"}
+    auto.update(
+        nmr_exchange="fast",
+        confirm_site_order=True,
+        experimental=[
+            dict(
+                reference_name="synthetic",
+                element="H",
+                isotope="1H",
+                atom_index=1,
+                unit="ppm",
+                value=2.2,
+                source="fixture",
+            )
+        ],
+    )
+    chart = stem + ".plot.json"
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, weighted=[auto]),
+        output_path=stem + ".json",
+        plot_path=chart,
+    )
+    report = call(operation="load", path=saved["path"])["document"]
+    (average,) = report["weighted"]
+    assert average["status"] == "available", average
+    assert saved["plot"]["status"] == "saved"
+    assert [m["graph_to_nmr"] for m in average["members"]] == [[0, 2, 1], [0, 1, 2]]
+    assert [m["weight"] for m in average["members"]] == pytest.approx([0.75, 0.25])
+    first, second = average["sticks"]
+    assert (first["atom_index"], second["atom_index"]) == (1, 2)
+    assert (first["shielding_ppm"], second["shielding_ppm"]) == pytest.approx([27.5, 22.0])
+    assert (first["x"], second["x"]) == pytest.approx([2.5, 8.0])
+    assert first["residual"] == pytest.approx(0.3)
+    assert [v["nmr_atom_index"] for v in first["contributions"]] == [2, 1]
+    assert [v["optimization_atom_index"] for v in first["contributions"]] == [2, 2]
+    plot = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
+    (dataset,) = plot["datasets"]
+    assert "fast exchange" in dataset["label"]
+    assert [s["x"] for s in dataset["sticks"]] == pytest.approx([2.5, 8.0])
+    assert [s["point_id"] for s in dataset["sticks"]] == ["1", "2"]
+    assert all(s["y"] == 1 for s in dataset["sticks"])
+    assert dataset["source"]["spectrum_parameters"]["raw_sticks"] == average["sticks"]
+    peak = max(dataset["points"], key=lambda p: p["y"])
+    assert min(abs(peak["x"] - x) for x in (2.5, 8.0)) < 0.03
+    call(operation="export_data", format="xlsx", path=saved["path"], output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    header, h1, h2 = book["NMR averages"].values
+    assert h1[header.index("calculated_minus_experimental_ppm")] == pytest.approx(0.3)
+    assert h2[header.index("chemical_shift_ppm")] == pytest.approx(8.0)
+    assert h2[header.index("shielding_ppm")] == pytest.approx(22.0)
+    header, one, *_ = book["NMR contributions"].values
+    assert one[header.index("atom_index")] == 1 and one[header.index("nmr_atom_index")] == 2
+    assert one[header.index("weight")] == pytest.approx(0.75)
+    book.close()
+
+    wrong = dict(auto, members=[dict(case=i, conformer=i) for i in range(2)])
+    cases = [
+        pair,
+        wrong,
+        dict(auto, confirm_site_order=False),
+        dict(auto, reaction_sha256="0" * 64),
+    ]
+    failed = call(operation="spectra_batch", parameters=dict(sources=sources, weighted=cases))
+    assert [g["reason"] for g in failed["weighted"]] == [
+        "spectral_case_does_not_match_conformer_output",
+        "nmr_followup_requires_same_optimization_segment",
+        "confirm_distinct_graph_sites_across_conformers_no_symmetry_inference",
+        "spectral_ensemble_revision_mismatch",
+    ]
+    for change in (dict(reference_ppm=29.0), dict(isotope="2H")):
+        changed = [sources[0], dict(sources[1], **change)]
+        rejected = call(
+            operation="spectra_batch", parameters=dict(sources=changed, weighted=[auto])
+        )
+        assert all(row["status"] == "available" for row in rejected["rows"])
+        assert (
+            rejected["weighted"][0]["reason"]
+            == "common_nmr_isotope_model_environment_and_reference_required"
+        )
+
+    # Even equal shielding numbers are not evidence for an identical reference nucleus.
+    standard = root / (stem + "-std.out")
+    standard.write_text(
+        (root / sources[1]["path"]).read_text().replace("26.0", "30.0").replace("25.0", "30.0")
+    )
+    ref = dict(
+        path=standard.name,
+        expected_sha256=hashlib.sha256(standard.read_bytes()).hexdigest(),
+        isotope="1H",
+        atom_index=1,
+    )
+    calibrated = deepcopy(sources)
+    for spec in calibrated:
+        for k in ("reference_method", "reference_basis", "reference_ppm"):
+            del spec[k]
+        spec["reference_source"] = dict(ref)
+    assigned = call(operation="spectra_batch", parameters=dict(sources=calibrated, weighted=[auto]))
+    assert [s["x"] for s in assigned["weighted"][0]["sticks"]] == pytest.approx([2.5, 8.0])
+    calibrated[1]["reference_source"]["atom_index"] = 2
+    mixed = call(operation="spectra_batch", parameters=dict(sources=calibrated, weighted=[auto]))
+    assert [s["nmr_reference"]["shielding_ppm"] for s in mixed["rows"]] == [30.0, 30.0]
+    assert (
+        mixed["weighted"][0]["reason"]
+        == "common_nmr_isotope_model_environment_and_reference_required"
+    )
+
+    external = deepcopy(sources)
+    for spec in external:
+        del spec["nmr_followup"]
+        spec["expected_sha256"] = hashlib.sha256((root / spec["path"]).read_bytes()).hexdigest()
+    manual = dict(
+        auto,
+        members=[
+            dict(m, atom_map=order, max_rmsd_angstrom=0.001)
+            for m, order in zip(pair["members"], ([0, 2, 1], [0, 1, 2]), strict=True)
+        ],
+    )
+    swapped = deepcopy(manual)
+    swapped["members"][0]["atom_map"] = [0, 1, 2]
+    loose = deepcopy(manual)
+    loose["members"][0]["max_rmsd_angstrom"] = 0.5
+    recovered = call(
+        operation="spectra_batch",
+        parameters=dict(sources=external, weighted=[manual, swapped, auto, loose]),
+    )
+    mapped, mismatch, unknown, ambiguous = recovered["weighted"]
+    assert ambiguous["reason"] == "external_nmr_conformer_not_unique_at_rmsd_limit"
+    assert mapped["status"] == "available", mapped
+    assert [s["x"] for s in mapped["sticks"]] == pytest.approx([2.5, 8.0])
+    assert mismatch["reason"] == "nmr_followup_geometry_mismatch"
+    assert unknown["reason"] == "unique_nmr_followup_or_explicit_mapped_members_required"

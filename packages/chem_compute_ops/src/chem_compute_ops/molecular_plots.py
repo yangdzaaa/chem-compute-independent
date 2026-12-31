@@ -16,6 +16,7 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
     if group["status"] != "available":
         raise ValueError("plot_requires_available_weighted_spectra:" + group["reason"])
     binding = group["request"]
+    exchange = group.get("nmr_exchange") == "fast"
     first = sources[group["members"][0]["case"]]
     members: list[dict[str, Any]] = []
     sticks: list[dict[str, Any]] = []
@@ -26,15 +27,23 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
         outputs[row["path"]] = {"sha256": member["source_sha256"]}
         members.append({
             **member, "path": row["path"], "sample_index": row.get("sample_index"),
-            "analysis_id": row["analysis_id"], "first_stick_index": len(sticks),
+            "analysis_id": row["analysis_id"], **({} if exchange else {"first_stick_index": len(sticks)}),
             "sticks": row["sticks"],
         })
         omitted.extend({**item, "case": member["case"]} for item in row["omitted"])
+        if exchange:
+            continue
         for line in row["sticks"]:
             sticks.append({
                 "index": len(sticks), "x": line["x"], "weight": member["weight"] * line["weight"],
                 "frequency_cm1": line.get("frequency_cm1"),
             })
+    settings = first["parameters"]
+    if exchange:
+        # A line belongs to a graph site, not to a contributing molecule.
+        sticks = group["sticks"]
+        settings = {**group["parameters"], "nmr_exchange": "fast", "site_index_basis": group["site_index_basis"],
+                    "calibration": group["calibration"], "raw_sticks": sticks}
     # Do not attribute this curve to the first conformer's file or segment.
     return {
         **{k: first[k] for k in ("engine", "reader", "request", "fwhm_unit", "wavelength_view")},
@@ -44,7 +53,7 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
         "analysis_id": group["ensemble_analysis_id"], "processing_id": identity(group),
         "sticks": sticks, "omitted": omitted, "normalization_divisor": 1.0,
         "parameters": {
-            **first["parameters"], "temperature_k": group["temperature_k"], "species": group["species"],
+            **settings, "temperature_k": group["temperature_k"], "species": group["species"],
             "case_id": binding.get("case_id"), "spectral_case_id": binding.get("spectral_case_id"),
             "spectral_ensemble_analysis_id": group["spectral_ensemble_analysis_id"],
             "reaction_path": binding["reaction_path"], "members": members,
@@ -67,11 +76,16 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
     if (rows and all(row.get("parameters", {}).get("kind") == "nmr" for row in rows)
             and any(row["request"].get("isotope") != rows[0]["request"].get("isotope") for row in rows)):
         raise ValueError("plot_requires_matching_declared_nmr_isotope")
+    if (any(row.get("parameters", {}).get("nmr_exchange") == "fast" for row in rows)
+            and any(row["parameters"].get("calibration") != rows[0]["parameters"].get("calibration") for row in rows)):
+        raise ValueError("plot_requires_common_fast_exchange_calibration")
     plot = plot_from_spectra(rows, figure_id)
     for dataset, row in zip(plot.datasets, rows, strict=True):
         settings = row["parameters"]
         if weighted:
             dataset.label = f"{settings['species']} · {settings['temperature_k']:g} K"
+            if settings.get("nmr_exchange") == "fast":
+                dataset.label += f" · {row['request']['isotope']} · fast exchange"
             if settings["case_id"]:
                 dataset.label += f" · {settings['case_id']}"
         elif settings["kind"] in {"uv_vis", "raman"}:

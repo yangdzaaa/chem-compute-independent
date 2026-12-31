@@ -181,7 +181,7 @@ def orca_hyperfine(text):
     return couplings
 
 
-def compare_magnetic(lines, s):
+def compare_magnetic(lines: list[dict[str, Any]], s: dict[str, Any]) -> None:
     nmr = s["kind"] == "nmr"
     if not s["experimental"]:
         raise ValueError("experimental_data_required")
@@ -573,13 +573,220 @@ def compare_sticks(request, rows):
     return result
 
 
-def weighted_spectrum(request, rows, read):
+
+def _parent_optimization(thermal: dict[str, Any]) -> tuple[Any, ...]:
+    opt = thermal.get("optimization", {})
+    segment = opt.get("segment", {})
+    return opt.get("sha256"), segment.get("segment_index"), segment.get("segment_sha256")
+
+
+def _nmr_origin(row: dict[str, Any]) -> tuple[Any, ...]:
+    pin = row.get("nmr_followup", {}).get("optimization_source", {})
+    return pin.get("expected_sha256"), pin.get("segment_index"), pin.get("expected_segment_sha256")
+
+
+def _permutation(order: Any, n: int) -> list[int]:
+    if (not isinstance(order, list) or any(type(i) is not int for i in order)
+            or sorted(order) != list(range(n))):
+        raise ValueError("bijective_nmr_atom_map_required")
+    return order
+
+
+def _mapped_nmr(
+    row: dict[str, Any], conf: dict[str, Any], binding: dict[str, Any],
+    scene: dict[str, Any] | None, read: Callable[..., Any], reader: Callable[..., Any],
+) -> tuple[list[int], list[int], dict[str, Any]]:
+    """Map each thermal graph atom to a printed NMR atom, never to a line position."""
+    followup = row.get("nmr_followup")
+    if followup:
+        if set(binding) != {"case", "conformer"} or _parent_optimization(conf) != _nmr_origin(row):
+            raise ValueError("nmr_followup_requires_same_optimization_segment")
+        if [followup["charge"], followup["multiplicity"]] != conf["state"]:
+            raise ValueError("nmr_followup_state_mismatch")
+        atoms = followup["atomnos"]
+        n = len(atoms)
+        opt = _permutation(conf["optimization"]["atom_map"], n)  # frequency -> optimization
+        freq = _permutation(conf["atom_map"], n)                   # graph -> frequency
+        inverse = {j: i for i, j in enumerate(_permutation(followup["atom_map"], n))}
+        order = [inverse[opt[f]] for f in freq]
+        return order, [atoms[i] for i in order], {
+            "mapping_source": "common_optimization", "optimization": conf["optimization"],
+            "nmr_followup": followup, "frequency_atom_map": freq,
+        }
+
+    from .molecular_irc import _rmsd, check_spin
+
+    spec = row["request"]
+    if (scene is None or not (row.get("task_id") or spec.get("expected_sha256") == row["sha256"])
+            or set(binding) != {"case", "conformer", "atom_map", "max_rmsd_angstrom"}):
+        raise ValueError("external_nmr_requires_pinned_output_graph_to_nmr_map_and_rmsd_limit")
+    numbers = scene["atomnos"]
+    order = _permutation(binding["atom_map"], len(numbers))
+    limit = binding["max_rmsd_angstrom"]
+    if not finite(limit) or limit <= 0:
+        raise ValueError("positive_nmr_followup_rmsd_required")
+    raw, _ = read(row["path"])
+    selected = dict(segment_index=row["segment"])
+    text, _, _ = reader(row["path"], raw, spectral=True, **selected)
+    model = {k: spec[k] for k in ("method", "basis", "environment", "solvation_model") if k in spec}
+    _reference_route(text, row["engine"], model)
+    record = reader(
+        row["path"], raw, **selected, irc_role="single_point",
+        summary_level="SCF" if row["engine"] == "gaussian" else "FINAL",
+    )
+    if list(record["state"]) != conf["state"]:
+        raise ValueError("nmr_followup_state_mismatch")
+    distances = []
+    mapped = []
+    for atoms, xyz in record["frames"]:
+        if len(atoms) != len(numbers) or [atoms[i] for i in order] != numbers:
+            raise ValueError("nmr_followup_atom_order_mismatch")
+        mapped = [xyz[i] for i in order]
+        distances.append(_rmsd(numbers, scene["frames"][conf["index"]], mapped))
+    if not distances or any(not finite(d) or d > limit for d in distances):
+        raise ValueError("nmr_followup_geometry_mismatch")
+    if any(index != conf["index"] and _rmsd(numbers, other, mapped) <= limit
+           for index, other in enumerate(scene["frames"])):
+        raise ValueError("external_nmr_conformer_not_unique_at_rmsd_limit")
+    return order, numbers, {
+        "mapping_source": "explicit_graph_to_nmr", "rmsd_angstrom": max(distances),
+        "max_rmsd_angstrom": limit, "spin_check": check_spin(record, spec.get("spin_tolerance")),
+    }
+
+
+def nmr_calibration(row: dict[str, Any]) -> dict[str, Any]:
+    """A coincident reference label is not a common calibration."""
+    spec = row["request"]
+    return {
+        **{k: spec.get(k) for k in (
+            "method", "basis", "environment", "solvation_model", "element", "isotope",
+            "reference_name", "reference_ppm", "reference_method", "reference_basis",
+        )},
+        "calculated_reference": row.get("nmr_reference"),
+    }
+
+
+def _fast_nmr(
+    request: dict[str, Any], rows: list[dict[str, Any]], read: Callable[..., Any],
+    readers: dict[str, Any], panel: dict[str, Any], digest: str,
+) -> dict[str, Any]:
+    """Fast exchange averages shielding per declared graph site before broadening."""
+    from ase.data import chemical_symbols
+
+    from .molecular_reactions import checked_population, ensemble_scene
+
+    if (request["nmr_exchange"] != "fast" or request.keys() - {
+        "reaction_path", "reaction_sha256", "species", "case_id", "spectral_case_id", "members",
+        "nmr_exchange", "confirm_site_order", "experimental",
+    } or request.get("spectral_case_id", request.get("case_id")) != request.get("case_id")):
+        raise ValueError("select_fast_nmr_and_one_thermal_case")
+    selected: dict[str, Any] = {}
+    if panel["schema_version"] == "molecular.cycles.v1":
+        cases = [case for case in panel["runs"] if case["id"] == request.get("case_id")]
+        if len(cases) != 1:
+            raise ValueError("unique_nmr_population_case_required")
+        report = cases[0]
+        selected["case_id"] = report["id"]
+    elif panel["schema_version"] == "molecular.reaction.v1" and "case_id" not in request:
+        report = panel
+    else:
+        raise ValueError("saved_nmr_population_required")
+    name = request["species"]
+    conformers = checked_population(report, name)
+    if "members" in request:
+        bindings = request["members"]
+    else:
+        bindings = []
+        for row in rows:
+            choices = [c["index"] for c in conformers if _parent_optimization(c) == _nmr_origin(row)]
+            if not row.get("nmr_followup") or len(choices) != 1:
+                raise ValueError("unique_nmr_followup_or_explicit_mapped_members_required")
+            bindings.append({"case": row["case"], "conformer": choices[0]})
+    if (not isinstance(bindings, list) or any(
+        type(m["case"]) is not int or not 0 <= m["case"] < len(rows)
+        or type(m["conformer"]) is not int for m in bindings
+    ) or len({m["case"] for m in bindings}) != len(bindings)
+            or sorted(m["conformer"] for m in bindings) != list(range(len(conformers)))):
+        raise ValueError("each_conformer_requires_one_distinct_spectral_case")
+    matches = [rows[m["case"]] for m in bindings]
+    if any(r["status"] != "available" or r["kind"] != "nmr" or r["engine"] != report["engine"]
+           or r["sample_count"] != 1 or r["parameters"]["normalize"] for r in matches):
+        raise ValueError("available_single_sample_unnormalized_nmr_required")
+    if len({(r["sha256"], r["segment"]) for r in matches}) != len(matches):
+        raise ValueError("distinct_nmr_conformer_outputs_required")
+    first = matches[0]
+    spec = first["request"]
+    calibration = nmr_calibration(first)
+    isotope, element = spec.get("isotope"), spec["element"]
+    if (not isinstance(isotope, str) or not re.fullmatch(r"[1-9]\d{0,2}" + re.escape(element), isotope)
+            or not spec.get("environment")
+            or any(spec.get(k) != report["conditions"].get(k) for k in ("environment", "solvation_model"))
+            or any(nmr_calibration(r) != calibration or r["route"].casefold() != first["route"].casefold()
+                   for r in matches)):
+        raise ValueError("common_nmr_isotope_model_environment_and_reference_required")
+    if any(r["request"]["fwhm"] != spec["fwhm"] or r["request"].get("options", {}) != spec.get("options", {})
+           for r in matches):
+        raise ValueError("common_nmr_line_shape_and_grid_settings_required")
+    scene = None
+    if any("nmr_followup" not in r for r in matches):
+        scene = ensemble_scene(panel, request["reaction_path"], digest,
+                               dict(expected_sha256=digest, species=name, **selected), read, readers)
+    members = []
+    sites: dict[int, list[dict[str, Any]]] = {}
+    for row, binding in zip(matches, bindings, strict=True):
+        conf = conformers[binding["conformer"]]
+        order, numbers, evidence = _mapped_nmr(row, conf, binding, scene, read, readers[report["engine"]][1])
+        atom_ids = [i for i, z in enumerate(numbers) if chemical_symbols[z] == element]
+        if len(atom_ids) > 1 and request.get("confirm_site_order") is not True:
+            raise ValueError("confirm_distinct_graph_sites_across_conformers_no_symmetry_inference")
+        printed = {line["atom_index"]: line for line in row["sticks"]}
+        if not atom_ids or set(printed) != {order[i] for i in atom_ids} or (sites and set(sites) != set(atom_ids)):
+            raise ValueError("complete_mapped_nmr_nuclei_required")
+        weight = conf["weight"]
+        members.append(dict(
+            **{**binding, **evidence}, graph_to_nmr=order, weight=weight, processing_id=row["processing_id"],
+            source_sha256=row["sha256"], segment_index=row["segment"], thermal_sha256=conf["sha256"],
+            thermal_segment_index=conf["segment_index"], thermal_path=conf["path"],
+            thermal_candidate_id=conf.get("candidate_id"), source_candidate_id=row.get("nmr_followup", {}).get("candidate_id"),
+            degeneracy=conf["degeneracy"], g_hartree=conf["g_hartree"], stationary_identity=conf["stationary_identity"],
+        ))
+        for i in atom_ids:
+            line = printed[order[i]]
+            sites.setdefault(i, []).append(dict(
+                case=row["case"], conformer=conf["index"], weight=weight, nmr_atom_index=order[i],
+                optimization_atom_index=line.get("optimization_atom_index"),
+                shielding_ppm=line["shielding_ppm"], chemical_shift_ppm=line["x"],
+            ))
+    reference = first["sticks"][0]["reference_ppm"]
+    lines = []
+    for i, values in sites.items():
+        sigma = math.fsum(v["weight"] * v["shielding_ppm"] for v in values)
+        lines.append(dict(atom_index=i, element=element, isotope=isotope, shielding_ppm=sigma,
+                          reference_ppm=reference, reference_name=spec["reference_name"],
+                          x=reference-sigma, chemical_shift_ppm=reference-sigma, contributions=values))
+    if "experimental" in request:
+        compare_magnetic(lines, {**spec, "experimental": request["experimental"]})
+    doc = result_document({"magnetic_lines": lines}, engine=report["engine"],
+                          source={"reaction_sha256": digest, "members": members})
+    curve = spectrum(doc, kind="nmr", fwhm=spec["fwhm"], **spec.get("options", {}))
+    return dict(
+        request=request, status="available", species=name, reaction_sha256=digest,
+        ensemble_analysis_id=report["analysis_id"], spectral_ensemble_analysis_id=report["analysis_id"],
+        temperature_k=report["conditions"]["temperature_k"], kind="nmr", nmr_exchange="fast",
+        calibration=calibration, site_index_basis="thermal_graph_zero_based", members=members,
+        **{k: curve[k] for k in ("points", "sticks", "x_unit", "y_unit", "parameters")},
+    )
+
+
+def weighted_spectrum(request, rows, read, *, readers=None):
     result = {"request": request, "status": "blocked"}
     try:
         raw, digest = read(request["reaction_path"])
         if digest != request["reaction_sha256"]:
             raise ValueError("spectral_ensemble_revision_mismatch")
         report = json.loads(raw)
+        if "nmr_exchange" in request:
+            return _fast_nmr(request, rows, read, readers, report, digest)
         anchor = report
         if report.get("schema_version") == "molecular.cycles.v1":
             cases = {case["id"]: case for case in report["runs"]}
@@ -1149,7 +1356,7 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
             row["reason"] = str(exc)
     compared = [compare_sticks(spec, rows) for spec in p.get("comparisons", [])]
 
-    weighted = [weighted_spectrum(spec, rows, read_weight_source) for spec in bindings]
+    weighted = [weighted_spectrum(spec, rows, read_weight_source, readers=readers) for spec in bindings]
     if weighted:
         analysis_id = identity([rows, compared, weighted])
     elif compared:

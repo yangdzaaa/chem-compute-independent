@@ -258,6 +258,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 **用计算过的标准物代替手填参考值。** 保留样品的 `element`、`method`、`basis` 和 `reference_name`，删去 `reference_ppm`、`reference_method` 和 `reference_basis`。例如样品项增补 `"isotope":"1H","environment":"gas","reference_source":{"task_id":"standard","analysis_id":"实际分析标识","atom_index":1,"isotope":"1H"}`。也可把参考任务的两个标识换为项目相对 `path`、`expected_sha256` 和 `segment_index`。两侧同一引擎，限相同且明确回显的单条 NMR 路由；溶液分别写明 `environment`（溶剂名）与 `solvation_model`（模型），若有多组屏蔽表，在相应来源显式填 `sample_index`。原子、段及表均从零编号。只采用指定的一个参考核，不替用户判断等效性、平均或确认同位素；同位素是使用者对该元素所选位点的声明，混合标记需另行核对。对照 `experimental` 时要填写一致的 `isotope` 和样品中从零开始的整数 `atom_index`，残差为计算值减实验值。使用 δ = σ参考 − σ样品（ppm），查看 `nmr_reference`、`sample_shieldings`、XLSX 的 NMR shielding 页和图稿参数；标准物不匹配时不能把样品原始屏蔽当成位移。
 
+**多构象快速交换 NMR。** 仅当实验时间尺度上这些构象快速互换、且可逐一指认同一核时使用。把每个构象的 `review_sources.nmr` 补入各自日志或已分析任务，声明相同的元素、同位素（如 `"element":"H","isotope":"1H"`）、参考及线形，作为 `spectra_batch.parameters.sources`。用已经验收的 `ensemble_only` 热表，增加同级 `"weighted":[{"reaction_path":"pop.json","reaction_sha256":"热表摘要","species":"A","nmr_exchange":"fast","confirm_site_order":true}]`。多温度报告另给 `case_id`。程序按各自的共同优化段配对，不按日志顺序。若无法确认对称核跨构象的归属，不要给确认；不自动等效化或推断交换快慢。
+
+外部 NMR 日志没有 `nmr_followup` 时，各源还需 `expected_sha256` 或已分析任务及明确的 `environment`。在加权项的 `members` 逐一给 `{"case":1,"conformer":0,"atom_map":[0,2,1],"max_rmsd_angstrom":0.001}`（示意，映射为**热表分子图顺序→该 NMR 输出原子编号**，零基），复核原频率结构。每核先按热表占比平均各向同性屏蔽，再用参考屏蔽减去均值，最后展宽。加权项中的 `experimental` 按图中核编号匹配，残差为计算减实验。提供 `plot_path` 生成可编辑谱图；用 `export_data` 导出 XLSX，在 `NMR averages` 看位移与屏蔽（ppm），`NMR contributions` 及 `Weighted members` 对账。原同源加权叠谱不是快速交换模型。
+
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。
 
 ```json mcp=visualization_molecular_analysis case=ir

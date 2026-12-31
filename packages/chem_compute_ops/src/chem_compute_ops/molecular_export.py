@@ -507,6 +507,23 @@ def molecular_sheets(book, document):
             )
         if weighted := document.get("weighted"):
             summaries, members = _population_tables(weighted, rows)
+            exchange = [(i, group) for i, group in enumerate(weighted) if group.get("nmr_exchange") == "fast"]
+            if exchange:
+                table(
+                    "NMR averages",
+                    ["ensemble", "species", "temperature_k", "isotope", "atom_index", "site_index_basis",
+                     "shielding_ppm", "reference_name", "reference_ppm", "chemical_shift_ppm",
+                     "experimental", "calculated_minus_experimental_ppm", "calibration", "ensemble_analysis_id"],
+                    ({"ensemble": i, **group, **line, "calculated_minus_experimental_ppm": line.get("residual")}
+                     for i, group in exchange for line in group["sticks"]),
+                )
+                table(
+                    "NMR contributions",
+                    ["ensemble", "isotope", "atom_index", "conformer", "case", "nmr_atom_index",
+                     "optimization_atom_index", "weight", "shielding_ppm", "chemical_shift_ppm"],
+                    ({"ensemble": i, "isotope": line["isotope"], "atom_index": line["atom_index"], **part}
+                     for i, group in exchange for line in group["sticks"] for part in line["contributions"]),
+                )
             table(
                 "Weighted spectra",
                 ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
@@ -519,7 +536,9 @@ def molecular_sheets(book, document):
                 ["ensemble", "species", "case_id", "spectral_case_id", "temperature_k", "status", "reason",
                  "conformer", "thermal_candidate_id", "source_candidate_id", "degeneracy", "g_hartree", "weight",
                  "thermal_path", "thermal_sha256",
-                 "thermal_segment_index", "case", "source_path", "source_sha256", "segment_index", "processing_id"],
+                 "thermal_segment_index", "case", "source_path", "source_sha256", "segment_index", "processing_id",
+                 *(["mapping_source", "graph_to_nmr", "frequency_atom_map", "optimization", "nmr_followup",
+                    "rmsd_angstrom", "max_rmsd_angstrom", "stationary_identity"] if exchange else [])],
                 members,
             )
             table(
