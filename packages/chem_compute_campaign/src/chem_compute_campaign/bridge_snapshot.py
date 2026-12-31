@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 
-def _encode(value, *, sort_keys=False):
+def _encode(value: object, *, sort_keys: bool = False) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=sort_keys
     ).encode()
@@ -25,7 +25,7 @@ def same_input(left, right):
     return left is right or _encode(left, sort_keys=True) == _encode(right, sort_keys=True)
 
 
-def _digest(data):
+def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
