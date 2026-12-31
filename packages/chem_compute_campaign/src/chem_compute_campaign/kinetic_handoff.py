@@ -423,6 +423,7 @@ def solve_closed(
     x0 = np.array(list(initial.values()))
 
     def point(time: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        solver: dict[str, Any]
         if time == 0:
             theta, solver = x0, {}
         else:
