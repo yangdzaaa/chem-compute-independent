@@ -20,6 +20,7 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 
+CIF_SYMMETRY_CONFLICT = "cif_symmetry_merges_distinct_species"
 CIF_ORDER_BLOCKER = "cif_disordered_or_partial_occupancy_requires_explicit_ordered_model"
 
 
@@ -40,7 +41,57 @@ def require_ordered_ase_sites(atoms: Any) -> None:
             raise ScientificEditError(CIF_ORDER_BLOCKER)
 
 
-def select_slab_cif(
+def _ordered_cif_sites(block: Any, report: dict[str, Any]) -> Any:
+    """ASE can keep just one element when symmetry identifies several input rows."""
+    import numpy as np
+
+    raw = block.get_unsymmetrized_structure()
+    amounts = block.get("_atom_site_occupancy")
+    if amounts is not None:
+        # Inspect the original loop before ASE can combine repeated labels or
+        # select the majority species. Retain the CIF, not a rounded formula.
+        if not isinstance(amounts, list) or len(amounts) != len(raw):
+            raise ScientificEditError(CIF_ORDER_BLOCKER)
+        partial = [
+            index for index, amount in enumerate(amounts)
+            if not isinstance(amount, (int, float))
+            or not math.isclose(amount, 1.0, abs_tol=1e-8, rel_tol=0)
+        ]
+        if partial:
+            report["nonunit_sites"] = [
+                {"row_index": i, "element": raw[i].symbol, "occupancy": str(amounts[i])[:48]}
+                for i in partial[:32]
+            ]
+            raise ScientificEditError(CIF_ORDER_BLOCKER)
+    atoms = block.get_atoms(primitive_cell=False, fractional_occupancies=True)
+    require_ordered_ase_sites(atoms)
+    report["expanded_atom_count"] = len(atoms)
+    kinds = atoms.arrays.get("spacegroup_kinds")
+    if kinds is None:
+        return atoms
+    represented = set(kinds.tolist())
+    if len(represented) < len(raw):
+        # Replay the same symmetry expansion separately for each species.
+        # An orbit retained in isolation but absent in the combined expansion
+        # means that another element took its place. Do not pick a winner.
+        positions = raw.get_scaled_positions(wrap=False)
+        report["merged_rows_0based"] = sorted(set(range(len(raw))) - represented)[:32]
+        for z in np.unique(raw.numbers):
+            rows = np.flatnonzero(raw.numbers == z)
+            _, origins = atoms.info["spacegroup"].equivalent_sites(
+                positions[rows], onduplicates="keep"
+            )
+            missing = set(rows[np.unique(origins)].tolist()) - represented
+            if missing:
+                report["conflicting_rows_0based"] = sorted(missing)[:32]
+                raise ScientificEditError(CIF_SYMMETRY_CONFLICT)
+        report["mapping_scope"] = "symmetry_representatives_only"
+    if len(atoms) <= 1024:
+        report["asymmetric_row_by_expanded_atom_0based"] = kinds.tolist()
+    return atoms
+
+
+def select_ordered_cif(
     path: str, frame: int | None, expected_digest: str | None, report: dict[str, Any],
 ) -> Any:
     """Select before expansion: ASE read() normally returns the last valid image."""
@@ -55,7 +106,7 @@ def select_slab_cif(
         digest = file_digest(source, "sha256").hexdigest()
     report["source_sha256"] = digest
     if expected_digest is not None and digest != expected_digest:
-        raise ValueError("slab_cif_source_changed")
+        raise ValueError("cif_source_changed")
     slots: list[CIFBlock] = []
     choices = []
     try:
@@ -74,25 +125,21 @@ def select_slab_cif(
                 })
                 slots.append(block)
     except Exception as exc:
-        raise ValueError("slab_cif_block_inventory_failed") from exc
+        raise ValueError("cif_block_inventory_failed") from exc
     with open(path, "rb") as source:
         if file_digest(source, "sha256").hexdigest() != digest:
-            raise ValueError("slab_cif_source_changed")
+            raise ValueError("cif_source_changed")
     report.update(frame_count=len(slots), frames=choices[:64], frames_truncated=len(slots) > 64)
     index = selected_frame(len(slots), frame, "multiple_structure_frames_require_explicit_frame_selection")
     report.update(choices[index])
     if not choices[index]["has_structure"]:
-        raise ValueError("slab_cif_selected_structure_invalid")
+        raise ValueError("cif_selected_structure_invalid")
     try:
-        atoms = slots[index].get_atoms(primitive_cell=False, fractional_occupancies=True)
+        return _ordered_cif_sites(slots[index], report)
+    except ScientificEditError:
+        raise
     except Exception as exc:
-        raise ValueError("slab_cif_selected_structure_invalid") from exc
-    require_ordered_ase_sites(atoms)
-    report["expanded_atom_count"] = len(atoms)
-    kinds = atoms.arrays.get("spacegroup_kinds")
-    if kinds is not None and len(atoms) <= 1024:
-        report["asymmetric_row_by_expanded_atom_0based"] = kinds.tolist()
-    return atoms
+        raise ValueError("cif_selected_structure_invalid") from exc
 
 
 def restore_cif_candidate_order(structure: Any) -> tuple[Any, str | None]:

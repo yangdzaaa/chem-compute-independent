@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
-from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER, CIF_SYMMETRY_CONFLICT
 from chem_compute_core.project_structure_surface import (
     DEFAULT_LAYER_TOLERANCE_ANGSTROM,
     site_centroid,
@@ -131,9 +131,9 @@ options = json.loads(sys.argv[6])
 receipt = Path(sys.argv[7])
 selection = {}
 if filetype(inp) == "cif":
-    from chem_compute_core.project_cif_io import select_slab_cif
+    from chem_compute_core.project_cif_io import select_ordered_cif
     try:
-        atoms = select_slab_cif(inp, options["frame"], options["expected_source_sha256"], selection)
+        atoms = select_ordered_cif(inp, options["frame"], options["expected_source_sha256"], selection)
     finally:
         receipt.write_text(json.dumps(selection), encoding="utf-8")
 else:
@@ -214,10 +214,12 @@ print(f"slab atoms={len(slab)} miller={miller}")
             "Choose a zero-based frame_index from cif_selection.frames. Retry with frame "
             "and expected_source_sha256 from cif_selection.source_sha256.",
         "structure_frame_out_of_range": "Choose a frame in cif_selection.frame_count.",
-        "slab_cif_selected_structure_invalid": "Repair the selected CIF block or select another frame.",
+        "cif_selected_structure_invalid": "Repair the selected CIF block or select another frame.",
         "structure_has_no_frames": "Supply a CIF with atom sites and a conventional cell.",
-        "slab_cif_block_inventory_failed": "Check the CIF syntax and isolate the desired data block.",
-        "slab_cif_source_changed": "Review the changed CIF before selecting a frame again.",
+        "cif_block_inventory_failed": "Check the CIF syntax and isolate the desired data block.",
+        "cif_source_changed": "Review the changed CIF before selecting a frame again.",
+        CIF_SYMMETRY_CONFLICT: "Distinct elements coincide under the supplied CIF symmetry. "
+            "Review the original site rows, symmetry operations and ordering before cutting a slab.",
         "slab_frame_requires_cif": "Supply the original CIF or omit the CIF selection options.",
     }.items():
         if code_name in reason:

@@ -51,7 +51,7 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 {"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/bulk.cif","input_format":"cif","output_path":"/project/POSCAR.bulk","output_format":"vasp"}}
 ```
 
-检测到混占或部分占位时，`cif_disordered_or_partial_occupancy_requires_explicit_ordered_model` 会阻止写出。保留原件，明确选择有序占位或超胞模型后另行转换，并记录其组成与代表性。不能把 ASE 返回的主元素当作该位点唯一元素。
+检测到混占或部分占位时，`cif_disordered_or_partial_occupancy_requires_explicit_ordered_model` 会阻止写出。保留原件，明确选择有序占位或超胞模型后另行转换，并记录其组成与代表性。不能把 ASE 返回的主元素当作该位点唯一元素。查看 `cif_selection.nonunit_sites` 对照原始占位，并保留 CIF。若出现 `cif_symmetry_merges_distinct_species`，表示空间群展开会把不同元素归入同一等价位置，应检查原始行和对称操作；`symmetry_representatives_only` 表示同种元素的等价行已合并，展开原子的来源行是代表行，并非唯一反向映射。
 
 ## 在指定的跨胞桥位定向放置 CO
 

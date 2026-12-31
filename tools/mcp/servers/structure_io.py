@@ -11,7 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER, CIF_SYMMETRY_CONFLICT
 from chem_mcp_shared import B_DRIVE_MAIN_PYTHON, JsonDict, local_command_path
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
@@ -84,8 +84,12 @@ def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> Json
     with tempfile.TemporaryDirectory(prefix="ase-map-") as scratch:
         receipt = Path(scratch) / "conversion.json"
         result = _convert(arguments, process_executor, receipt)
-        if result["status"] == "completed" and receipt.is_file():
-            result.update(json.loads(receipt.read_text(encoding="utf-8")))
+        if receipt.is_file():
+            metadata = json.loads(receipt.read_text(encoding="utf-8"))
+            if result["status"] == "completed":
+                result.update(metadata)
+            elif "cif_selection" in metadata:
+                result["cif_selection"] = metadata["cif_selection"]
         return result
 
 
@@ -215,7 +219,14 @@ if append_paths:
 else:
     fmt = checked_format(input_path)
     selected = int(frame) if frame else None
-    if fmt == "espresso-in":
+    if fmt == "cif" and output_type == "vasp":
+        from chem_compute_core.project_cif_io import select_ordered_cif
+        report["cif_selection"] = {}
+        try:
+            atoms = select_ordered_cif(input_path, selected, None, report["cif_selection"])
+        finally:
+            Path(receipt).write_text(json.dumps(report),encoding="utf-8")
+    elif fmt == "espresso-in":
         selected_frame(1, selected, "multiple_structure_frames_require_explicit_frame_selection")
         atoms = espresso_source(input_path)
     elif fmt in {"sdf","mol","xyz","extxyz"}:
@@ -328,8 +339,8 @@ charges = sorted({key for image in images for key in local_charge_columns(image)
 check_identity = typed and any(
     particle_columns(image) or declared_state(image) or native_frame(image)
     or "spin" in image.info for image in images)
-espresso_poscar = output_type == "vasp" and "espresso_site_labels" in report
-if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges or espresso_poscar:
+periodic_poscar = output_type == "vasp" and ("espresso_site_labels" in report or "cif_selection" in report)
+if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges or periodic_poscar:
     from chem_compute_core.project_constraints import (
         prepare_constrained_export, verify_constrained_export,
     )
@@ -372,9 +383,9 @@ if constrained or "atom_mapping" in report or source_sd or check_identity or pla
                 report["spin_annotation_transfer"]="verified"
         if charges:
             report.update(local_charge_columns=charges,local_charge_transfer="verified")
-        if espresso_poscar:
+        if periodic_poscar:
             report["geometry_round_trip"] = "verified"
-        if source_sd or "atom_mapping" in report or check_identity or charges or espresso_poscar:
+        if source_sd or "atom_mapping" in report or check_identity or charges or periodic_poscar:
             report["output_sha256"] = sha256(staged.read_bytes()).hexdigest()
             Path(receipt).write_text(json.dumps(report),encoding="utf-8")
 Path(receipt).write_text(json.dumps(report), encoding="utf-8")
@@ -418,6 +429,12 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             output_written=False,
             next_actions=["Recover the source Direct T/F triplets before converting."],
         )
+    elif CIF_SYMMETRY_CONFLICT in (result.get("stderr") or ""):
+        result.update(
+            blockers=[CIF_SYMMETRY_CONFLICT], output_written=False,
+            next_actions=["Distinct elements coincide under the supplied CIF symmetry. "
+                          "Check original site rows and symmetry before defining an ordered model."],
+        )
     elif CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
         result.update(
             blockers=[CIF_ORDER_BLOCKER],
@@ -444,6 +461,8 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "truncated XYZ frame",
             "select a single XYZ frame with frame",
             "multiple_structure_frames_require_explicit_frame_selection",
+            "cif_selected_structure_invalid", "cif_block_inventory_failed",
+            "cif_source_changed", "structure_has_no_frames",
             "trajectory_changed_during_read",
             "element_grouping_requires_xyz_or_traj_to_vasp",
             "invalid_conformer_parent_mapping",
