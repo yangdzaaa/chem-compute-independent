@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import math
 from collections.abc import Callable
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_ml.force_conventions import raw_prediction
+from chem_compute_ml.local_worker import finite_json_number
 from chem_compute_ml.mlp_calibration import _independent_blocks
 from chem_compute_ml.mlp_fitting import _evaluate
 from chem_compute_ml.mlp_fitting_data import (
@@ -146,8 +150,6 @@ def _joined_report(items: list[JsonDict], source: JsonDict, by_id: dict[str, Ato
     import numpy as np
 
     labels: Callable[..., Any] = canonical_labels
-    evaluate: Callable[..., JsonDict] = _evaluate
-    components: Callable[..., Any] = _independent_blocks
     rows = []
     predictions = {}
     for item in items:
@@ -180,14 +182,121 @@ def _joined_report(items: list[JsonDict], source: JsonDict, by_id: dict[str, Ato
             raise MlpError("prediction_ordered_geometry_mismatch", row.frame_id)
         predictions[row.frame_id] = _prediction(prediction, source["columns"], row.frame_id)
         rows.append((row, values))
+    return _measure(rows, predictions, source)
+
+
+def saved_prediction_report(
+    items: list[JsonDict], role: str, operation: str, result: JsonDict, file_sha: str,
+) -> JsonDict:
+    """Recompute from recorded predictions, not cached scores. Require a complete named partition."""
+    if operation not in ("validate", "fit"):
+        raise MlpError("mlp_receipt_operation_mismatch", role)
+    model = result.get("model_sha256")
+    if not isinstance(model, str) or len(model) != 64 or any(c not in "0123456789abcdef" for c in model):
+        raise MlpError("mlp_model_provenance_mismatch", role)
+    if operation == "fit" and digest(result.get("artifact")) != model:
+        raise MlpError("mlp_model_provenance_mismatch", role)
+    evaluation = result["validation"] if operation == "fit" else result
+    split = items[0]["split"]
+    expected = {item["frame_id"]: item for item in items}
+    predictions: JsonDict = {}
+    locations: JsonDict = {}
+    for offset, record in enumerate(evaluation["records"]):
+        key = record["frame_id"]
+        where = dict(role=role, file_sha256=file_sha, file_frame_index=offset, frame_id=key)
+        if record.get("split") not in ("test", "validation"):
+            raise MlpError("prediction_label_outside_split", where)
+        if record["split"] != split:
+            if key in expected:
+                raise MlpError("prediction_label_outside_split", where)
+            continue
+        if key in predictions:
+            raise MlpError("duplicate_prediction_label", where)
+        item = expected.get(key)
+        if (
+            item is None or record.get("label_sha256") != item["label_sha256"]
+            or any(record.get(k) != item["frame"][k] for k in ("parent_id", "trajectory_id"))
+            or record.get("model_sha256", model) != model
+        ):
+            raise MlpError("mlp_dataset_label_pin_mismatch", where)
+        if record.get("status") != "ok":
+            raise MlpError("saved_prediction_unavailable", dict(where, reason=record.get("code")))
+        stress = record.get("stress_ev_per_angstrom3")
+        if (
+            not raw_prediction(record, len(item["frame"]["geometry"]["species"]))
+            or not finite_json_number(record.get("energy_ev"))
+            or record.get("energy_unit", "eV") != "eV"
+            or record.get("stress_unit", "eV/angstrom^3") != "eV/angstrom^3"
+            or record.get("stress_sign", "tensile_positive") != "tensile_positive"
+            or (stress is not None and (
+                not isinstance(stress, list) or len(stress) != 6 or not all(map(finite_json_number, stress))
+            ))
+        ):
+            raise MlpError("invalid_saved_prediction", where)
+        predictions[key] = dict(
+            energy_ev=record["energy_ev"], forces_ev_per_angstrom=record["forces_ev_per_angstrom"],
+            stress_ev_per_angstrom3=stress,
+        )
+        locations[key] = where
+    labels: Callable[..., Any] = canonical_labels
+    rows = []
+    for index, item in enumerate(items):
+        frame = MlpLabeledFrame.model_validate(item["frame"])
+        if frame.frame_id not in predictions:
+            raise MlpError("missing_prediction_labels", dict(role=role, split_index=index, frame_id=frame.frame_id))
+        if frame.split != split or frame.frame_id != item["frame_id"] or digest(item["frame"]) != item["label_sha256"]:
+            raise MlpError("mlp_dataset_label_pin_mismatch", item["frame_id"])
+        rows.append((frame, labels(frame)))
+    report = _measure(rows, predictions, dict(
+        sha256=file_sha, model_sha256=model, energy_kind=rows[0][0].source.energy_kind,
+        energy_reference=rows[0][0].source.energy_reference,
+    ))
+    report["evaluation_operation"] = operation
+    for row in report["records"]:
+        row["prediction_location"] = locations[row["frame_id"]]
+    return report
+
+
+def _measure(rows: list[tuple[MlpLabeledFrame, Any]], predictions: JsonDict, source: JsonDict) -> JsonDict:
+    import numpy as np
+
+    evaluate: Callable[..., JsonDict] = _evaluate
+    components: Callable[..., Any] = _independent_blocks
     result = evaluate(None, rows, transferred=predictions)
     blocks = components(rows)
     groups = len(set(blocks.values()))
     for i, record in enumerate(result["records"]):
         record["group"] = rows[blocks[i][1]][0].frame_id
+        frame, (atoms, energy, forces, _) = rows[i]
+        predicted = np.asarray(record["forces_ev_per_angstrom"])
+        residual = predicted - forces
+        norms = np.linalg.norm(residual, axis=1)
+        index = int(norms.argmax())
+        order = frame.label_to_geometry
+        upstream = frame.source.upstream_source_to_label_atom_index
+        if upstream is not None and sorted(upstream) != list(range(len(atoms))):
+            raise MlpError("invalid_upstream_atom_mapping", frame.frame_id)
+        record.update(
+            reference_ev_per_atom=energy / len(atoms),
+            prediction_ev_per_atom=record["energy_ev"] / len(atoms),
+            max_force_vector_error_ev_per_angstrom=float(norms[index]),
+            peak_atom=dict(
+                geometry_atom_index=index, stored_force_index=order.index(index) if order else index,
+                upstream_label_atom_index=upstream[index] if upstream else None,
+                element=frame.geometry.species[index], position_angstrom=atoms.positions[index].tolist(),
+                reference_ev_per_angstrom=forces[index].tolist(),
+                prediction_ev_per_angstrom=predicted[index].tolist(),
+                error_ev_per_angstrom=residual[index].tolist(),
+            ),
+        )
         for key in ("forces_ev_per_angstrom", "energy_ev", "stress_ev_per_angstrom3"):
             record.pop(key)
-        if not math.isfinite(record["force_rmse_ev_per_angstrom"]):
+        if not all(
+            math.isfinite(record[k]) for k in (
+                "energy_error_ev_per_atom", "force_rmse_ev_per_angstrom",
+                "stress_rmse_ev_per_angstrom3", "max_force_vector_error_ev_per_angstrom",
+            ) if record[k] is not None
+        ):
             raise MlpError("nonfinite_prediction_error", record["frame_id"])
     return dict(
         **result, prediction_sha256=source.get("sha256"), model_sha256=source["model_sha256"],
@@ -221,7 +330,10 @@ def compact_errors(report: JsonDict, split: str) -> None:
     report["metrics"] = {split: {"overall": report["metrics"][split]["overall"]}}
     records = report.pop("records")
     worst = {}
-    for metric in ("energy_error_ev_per_atom", "force_rmse_ev_per_angstrom", "stress_rmse_ev_per_angstrom3"):
+    for metric in (
+        "energy_error_ev_per_atom", "force_rmse_ev_per_angstrom", "stress_rmse_ev_per_angstrom3",
+        "max_force_vector_error_ev_per_angstrom",
+    ):
         available = [(i, row) for i, row in enumerate(records) if row[metric] is not None]
         if available:
             index, row = max(available, key=lambda pair: abs(pair[1][metric]))
@@ -229,6 +341,56 @@ def compact_errors(report: JsonDict, split: str) -> None:
                 frame_id=row["frame_id"], label_sha256=row["label_sha256"], split_index=index,
                 parent_id=row["parent_id"], trajectory_id=row["trajectory_id"], value=row[metric],
             )
+            if metric == "max_force_vector_error_ev_per_angstrom":
+                worst[metric]["peak_atom"] = row["peak_atom"]
             if "prediction_location" in row:
                 worst[metric]["prediction_location"] = row["prediction_location"]
     report["largest_absolute_errors"] = worst
+
+
+def review_csv(page: JsonDict, reports: JsonDict) -> JsonDict:
+    """One row per role and frame. Preserve IDs and distinguish missing stress from zero."""
+    data = io.StringIO(newline="")
+    writer = csv.writer(data)
+    metrics = (
+        "reference_ev_per_atom", "prediction_ev_per_atom", "energy_error_ev_per_atom",
+        "force_rmse_ev_per_angstrom", "stress_rmse_ev_per_angstrom3", "max_force_vector_error_ev_per_angstrom",
+    )
+    atom_ids = ("geometry_atom_index", "stored_force_index", "upstream_label_atom_index", "element")
+    vectors = ("position_angstrom", "reference_ev_per_angstrom", "prediction_ev_per_angstrom", "error_ev_per_angstrom")
+    writer.writerow([
+        "role", "split", "split_index", "frame_id", "parent_id", "trajectory_id", "group", "atoms",
+        "method_ref", "energy_reference", "energy_kind", *metrics, *atom_ids,
+        *(f"{v}_{axis}" for v in vectors for axis in "xyz"),
+        "source_ref", "source_frame_index", "source_sha256", "dataset_sha256", "label_sha256",
+        "model_sha256_declared", "prediction_file_sha256", "prediction_file_frame_index",
+    ])
+    for role, report in reports.items():
+        for index, (item, row) in enumerate(zip(page["items"], report["records"], strict=True), page.get("offset", 0)):
+            if item["label_sha256"] != row["label_sha256"]:
+                raise MlpError("mlp_dataset_label_pin_mismatch", item["frame_id"])
+            source = item["frame"]["source"]
+            atom = row["peak_atom"]
+            location = row.get("prediction_location", {})
+            writer.writerow([
+                role, row["split"], index, *("id:" + row[key] for key in ("frame_id", "parent_id", "trajectory_id", "group")),
+                len(item["frame"]["geometry"]["species"]), "id:" + source["method_ref"],
+                "id:" + source["energy_reference"], source["energy_kind"],
+                *(row[k] for k in metrics), *(atom[k] for k in atom_ids), *(x for v in vectors for x in atom[v]),
+                "id:" + source["source_ref"], source["source_frame_index"],
+                *("sha256:" + pin for pin in (
+                    source["source_sha256"], page["dataset_sha256"], row["label_sha256"], report["model_sha256"],
+                    location.get("file_sha256") or report["prediction_sha256"],
+                )), location.get("file_frame_index"),
+            ])
+            if data.tell() > 4_000_000:
+                raise MlpError("prediction_csv_too_large_export_one_role")
+    content = data.getvalue()
+    raw = content.encode()
+    if len(raw) > 4_000_000:
+        raise MlpError("prediction_csv_too_large_export_one_role")
+    return dict(
+        format="csv", media_type="text/csv", content=content, sha256=sha256(raw).hexdigest(),
+        scope="One peak vector per frame and role. Zero-based indices. Prediction minus reference. "
+              "Prefixes id: and sha256: protect text. Not an atom population or verified model provenance.",
+    )

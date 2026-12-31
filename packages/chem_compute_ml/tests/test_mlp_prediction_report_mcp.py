@@ -272,3 +272,133 @@ def test_entire_split_report_rejoins_mother_trajectory(tmp_path: Path) -> None:
         assert ml(dict(query, section="dataset_prediction_errors"))["code"] == "extxyz_frame_count_mismatch"
         short = dict(_score(path, chunks[0], .09, "MACE"), energy_reference="zero")
         assert ml(dict(query, predictions=short))["code"] == "extxyz_frame_count_mismatch"
+
+
+def test_force_peak_is_not_worst_frame_rmse_and_review_table_reopens_geometry(tmp_path: Path) -> None:
+    import csv
+
+    labels = _labels()
+    mapped = labels[-1]
+    mapped.update(frame_id="=1+1", label_to_geometry=[2, 0, 1], force_species=["Ar"] * 3)
+    reference = np.asarray(mapped["forces"])
+    mapped["forces"] = reference[[2, 0, 1]].tolist()
+    with _server(tmp_path) as ml:
+        dataset = ml(dict(operation="revise_dataset", frames=dict(inline=labels)))
+        base = dict(operation="inspect", receipt=dataset["receipt"], dataset_split="test")
+        page = ml(dict(base, section="dataset_prediction_extxyz"))["value"]
+        path = tmp_path / "predicted.extxyz"
+        predictions = _score(path, page["extxyz"], .1, "MACE")
+        images = read(path, index=":")
+        assert isinstance(images, list)
+        by_label = {"sha256:" + item["label_sha256"]: item["frame_id"] for item in page["items"]}
+        for image in images:
+            target = by_label[image.info["label_digest"]]
+            if target == mapped["frame_id"]:
+                image.arrays["MACE_forces"][1] += [1., 2., 2.]
+                image.info["MACE_energy"] -= .6
+                del image.info["MACE_stress"]
+            if target == labels[1]["frame_id"]:
+                image.arrays["MACE_forces"][:, 0] += [2., -2.]
+        write(path, images, format="extxyz")
+        predictions["sha256"] = sha256(path.read_bytes()).hexdigest()
+        query = dict(base, section="dataset_prediction_summary", predictions=[predictions],
+                     baseline=_score(tmp_path / "baseline.extxyz", page["extxyz"], .04, "ase"))
+        compact = ml(query)["value"]
+        assert "export" not in compact
+        report = compact["reports"]["predictions"]
+        worst = report["largest_absolute_errors"]
+        assert worst["force_rmse_ev_per_angstrom"]["frame_id"] == labels[1]["frame_id"]
+        maximum = worst["max_force_vector_error_ev_per_angstrom"]
+        assert maximum["frame_id"] == mapped["frame_id"] and maximum["value"] == pytest.approx(3.)
+        atom = maximum["peak_atom"]
+        assert atom["geometry_atom_index"] == 1 and atom["stored_force_index"] == 2
+        np.testing.assert_allclose(atom["error_ev_per_angstrom"], [1, 2, 2], atol=1e-8)
+        np.testing.assert_allclose(atom["reference_ev_per_angstrom"], reference[1])
+        assert atom["element"] == "Ar" and atom["position_angstrom"] == mapped["geometry"]["positions_angstrom"][1]
+        restored = ml(report["geometry_request"])["value"]
+        original = next(row for row in restored["items"] if row["label_sha256"] == maximum["label_sha256"])
+        assert original["frame"]["geometry"] == mapped["geometry"]
+        value = ml(dict(query, export_format="csv"))["value"]
+        export = value["export"]
+        assert sha256(export["content"].encode()).hexdigest() == export["sha256"]
+        rows = list(csv.DictReader(io.StringIO(export["content"])))
+        assert len(rows) == 6 and [r["frame_id"] for r in rows[:3]] == [r["frame_id"] for r in rows[3:]]
+        peak = rows[maximum["split_index"]]
+        assert peak["frame_id"] == "id:=1+1" and peak["stress_rmse_ev_per_angstrom3"] == ""
+        assert peak["prediction_file_sha256"] == "sha256:" + predictions["sha256"]
+        assert float(peak["energy_error_ev_per_atom"]) == pytest.approx(-.2)
+        assert float(peak["error_ev_per_angstrom_z"]) == pytest.approx(2.)
+        assert float(peak["force_rmse_ev_per_angstrom"]) == pytest.approx(1.)
+
+
+def test_reopen_saved_evaluation_without_fitting_or_loading_weights(tmp_path: Path) -> None:
+    """Use the production evaluator with LJ and synthetic receipt envelopes. No neural training."""
+    from typing import Any
+
+    from chem_compute_ml.mlp_fitting import _evaluate
+    from chem_compute_ml.mlp_fitting_data import MlpLabeledFrame, canonical_labels
+    from chem_compute_ml.mlp_workflow import _receipt_bytes
+
+    labels = _labels()
+    labels[0]["split"] = "validation"
+    canonical: Callable[..., Any] = canonical_labels
+    evaluate: Callable[..., JsonDict] = _evaluate
+    encode: Callable[..., bytes] = _receipt_bytes
+    frames = [MlpLabeledFrame.model_validate(row) for row in reversed(labels)]
+    targets = [(frame, canonical(frame)) for frame in frames]
+
+    def save(operation: str, report: JsonDict) -> JsonDict:
+        raw = encode(report, operation=operation, request_sha256=digest(["synthetic", operation]))
+        path = tmp_path / f"{operation}.json"
+        path.write_bytes(raw)
+        return dict(evaluation_receipt=dict(path=str(path), sha256=sha256(raw).hexdigest()))
+
+    with _server(tmp_path) as ml:
+        dataset = ml(dict(operation="revise_dataset", frames=dict(inline=labels)))
+        parsed = evaluate(_potential(.09), targets)
+        model = {"fixture": "ASE-LJ", "epsilon": .04}
+        before = evaluate(_potential(.04), targets)
+        saved = dict(parsed, model_sha256=digest(["ASE-LJ", .09]))
+        # Scores are not evidence: recompute from recorded predictions and pinned labels.
+        saved["metrics"] = {}
+        saved["records"][0]["force_rmse_ev_per_angstrom"] = 1000.
+        query = skill_example(
+            "chem-ml-real-compute-runbook", "mlp_read_receipt", case="saved-holdout", reference="methods.md",
+        )["request"]
+        query.update(
+            receipt=dataset["receipt"], predictions=save("validate", saved),
+            baseline=save("fit", dict(artifact=model, model_sha256=digest(model), validation=before)),
+        )
+        reply = ml(query)
+        assert "value" in reply, str(reply)[:500]
+        result = reply["value"]
+        assert not result["model_executed"] and not result["independent_validation"]
+        assert result["total"] == 3 and result["reports"]["baseline"]["evaluation_operation"] == "fit"
+        report = result["reports"]["predictions"]
+        assert report["evaluation_operation"] == "validate"
+        forces = np.concatenate([row["forces"] for row in labels[1:]])
+        assert report["metrics"]["test"]["overall"]["force_component_rmse_ev_per_angstrom"] == pytest.approx(
+            np.sqrt(np.mean(forces**2)) * .1
+        )
+        assert result["rmse_delta"]["force_component_rmse_ev_per_angstrom"] < 0
+        assert len(result["export"]["content"].splitlines()) == 7
+        extreme = report["largest_absolute_errors"]["max_force_vector_error_ev_per_angstrom"]
+        original = saved["records"][extreme["prediction_location"]["file_frame_index"]]
+        assert original["frame_id"] == extreme["frame_id"]
+        assert extreme["frame_id"] in {i["frame_id"] for i in ml(report["geometry_request"])["value"]["items"]}
+        assert ml(dict(query, dataset_split="validation"))["value"]["total"] == 1
+        for change, code in (
+            (dict(status="blocked", code="outside_support"), "saved_prediction_unavailable"),
+            (dict(label_sha256="0" * 64), "mlp_dataset_label_pin_mismatch"),
+            (dict(force_unit="Ha/bohr"), "invalid_saved_prediction"),
+            (dict(stress_sign="pressure_positive"), "invalid_saved_prediction"),
+            (dict(parent_id="changed"), "mlp_dataset_label_pin_mismatch"),
+            (dict(split="validation"), "prediction_label_outside_split"),
+        ):
+            other = deepcopy(saved)
+            other["records"][0].update(change)
+            blocked = ml(dict(query, predictions=save("validate", other)))
+            assert blocked["code"] == code and "value" not in blocked
+        assert ml(query)["code"] == "mlp_source_digest_mismatch"
+        missing = save("validate", dict(saved, records=saved["records"][1:]))
+        assert ml(dict(query, predictions=missing))["code"] == "missing_prediction_labels"

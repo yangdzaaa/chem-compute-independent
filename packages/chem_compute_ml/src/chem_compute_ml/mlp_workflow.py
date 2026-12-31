@@ -364,7 +364,11 @@ class ExtxyzPredictionFile(FileRef):
     columns: Literal["ase", "MACE"]
 
 
-PredictionInput = ExtxyzPredictionFile | Annotated[
+class SavedEvaluation(MlpInput):
+    evaluation_receipt: FileRef = Field(description="Existing validate or fit receipt. No inference or training.")
+
+
+PredictionInput = SavedEvaluation | ExtxyzPredictionFile | Annotated[
     tuple[ExtxyzPredictionFile, ...], Field(min_length=1, max_length=64)
 ]
 
@@ -414,6 +418,7 @@ class InspectOperation(MlpInput):
         description="Unique active IDs in export order. Requires an explicit split and JSON or labelled ExtXYZ export.",
     )
     seed_preview: SeedPreview | None = None
+    export_format: Literal["csv"] | None = None
     predictions: PredictionInput | None = None
     baseline: PredictionInput | None = None
 
@@ -431,14 +436,16 @@ class InspectOperation(MlpInput):
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
         score = self.section in {"dataset_prediction_errors", "dataset_prediction_summary"}
+        if self.export_format and not score:
+            raise ValueError("export_format requires prediction summary or errors")
         if (self.predictions is not None) != score or (
             self.baseline is not None and self.predictions is None
         ):
             raise ValueError("predictions are required only for prediction errors or summary")
         if self.section != "dataset_prediction_summary" and (
-            isinstance(self.predictions, tuple) or isinstance(self.baseline, tuple)
+            isinstance(self.predictions, (tuple, SavedEvaluation)) or isinstance(self.baseline, (tuple, SavedEvaluation))
         ):
-            raise ValueError("multiple prediction files require dataset_prediction_summary")
+            raise ValueError("saved evaluations and multiple files require dataset_prediction_summary")
         if self.section == "dataset_prediction_summary" and self.offset:
             raise ValueError("prediction summary requires the entire split, not a page")
         if score or self.section == "dataset_prediction_extxyz":
@@ -1523,6 +1530,8 @@ def _dataset_detail(project, scope, request, revision):
                     paired_errors,
                     prediction_files_report,
                     prediction_report,
+                    review_csv,
+                    saved_prediction_report,
                 )
 
                 if not page["items"]:
@@ -1531,7 +1540,14 @@ def _dataset_detail(project, scope, request, revision):
                 reports = {}
                 for role in ("predictions", "baseline"):
                     ref = getattr(request, role)
-                    if isinstance(ref, tuple):
+                    if isinstance(ref, SavedEvaluation):
+                        pin = ref.evaluation_receipt
+                        envelope = _decode(_read_ref(project, scope, pin))
+                        result = _result_envelope(envelope)
+                        reports[role] = saved_prediction_report(
+                            page["items"], role, envelope["operation"], result, pin.sha256,
+                        )
+                    elif isinstance(ref, tuple):
                         def load(part: ExtxyzPredictionFile, remaining: int) -> bytes:
                             read: Callable[..., bytes] = _read_ref
                             return read(project, scope, part, max_bytes=remaining)
@@ -1544,10 +1560,14 @@ def _dataset_detail(project, scope, request, revision):
                     page["rmse_delta"] = paired_errors(
                         reports["predictions"], reports["baseline"], request.dataset_split,
                     )
+                if request.export_format:
+                    page["export"] = review_csv(page, reports)
                 if summary:
                     page.pop("items")
                     for report in reports.values():
                         compact_errors(report, request.dataset_split)
+                        ids = list(dict.fromkeys(row["frame_id"] for row in report["largest_absolute_errors"].values()))
+                        report["geometry_request"] = _selection(request.receipt, request.dataset_split, ids)["export_request"]
                 else:
                     for item in page["items"]:
                         item.pop("frame")

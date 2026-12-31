@@ -484,6 +484,51 @@ in export order, not prediction file order. Use it as the offset with limit 1
 for `dataset_export` on that same split and receipt. The reported energy residual
 keeps its sign even though its magnitude determines the largest deviation.
 
+If the original `validate` or `fit` JSON receipt already stores predictions, use
+its pinned file directly instead of exporting or scoring again. The outer
+`receipt` below is the matching **dataset revision**, not the model. Each role
+must cover every active label of the named split once. An evaluation can also
+contain the other holdout split. Failed or missing selected records, changed
+labels and mismatched conventions do not yield partial scores. Read
+`records` (validate) or `validation_records` (fit) on the original receipt at
+the reported zero-based `file_frame_index` to diagnose a row. Comparisons
+recompute residuals from saved numbers; they do not certify model origin or
+allow reuse of test data as training labels.
+
+```json mcp=mlp_read_receipt case=saved-holdout
+{
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "request": {
+    "operation": "inspect",
+    "receipt": {"path": "<dataset revision receipt>", "sha256": "<revision SHA-256>"},
+    "section": "dataset_prediction_summary",
+    "dataset_split": "test",
+    "predictions": {"evaluation_receipt": {"path": "<validate receipt>", "sha256": "<validation SHA-256>"}},
+    "baseline": {"evaluation_receipt": {"path": "<fit receipt>", "sha256": "<fit SHA-256>"}},
+    "export_format": "csv"
+  }
+}
+```
+
+For a submission review, distinguish the largest frame component RMSE from
+the largest individual atom's vector error. In the pooled report inspect
+`largest_absolute_errors.max_force_vector_error_ev_per_angstrom.peak_atom`
+for the latter. This includes the Cartesian position in Å, reference, prediction
+and prediction minus reference in eV/Å. Indices are zero-based: `geometry_atom_index`
+is the atom in the original dataset geometry, `stored_force_index` is the
+corresponding row of its stored force array. Where available,
+`upstream_label_atom_index` records the original AIMD label order.
+Pass that role's `geometry_request` unchanged to `mlp_read_receipt` to retrieve
+the distinct extreme frames by identity, not by page offsets.
+
+Set `export_format="csv"` on either error request for `value.export.content`;
+verify its UTF-8 SHA-256. Each model role has **one row per frame**, with the
+peak atom, not one row per atom. Do not estimate component RMSE by averaging
+peak errors. Missing stress is blank. Text prefixes `id:` and `sha256:`
+keep identifiers stable in spreadsheets. Reading the table does not run a
+model or authorize holdout reuse.
+
 For an external MACE comparison, first use `revise_dataset` to publish the
 common, leakage-checked split. Read one split at a time from the revision
 receipt with `mlp_read_receipt`. Verify each `extxyz_sha256` and append pages
