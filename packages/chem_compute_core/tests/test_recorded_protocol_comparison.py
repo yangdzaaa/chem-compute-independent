@@ -143,3 +143,47 @@ def test_pulse_step_exchange_from_summary(tmp_path, monkeypatch):
     assert plain["step_exchange_unavailable"] == "reaction_extents_not_recorded"
     assert "step_exchange" not in plain["windows"][0]
     assert plain["windows"][0]["net_yield_per_site"] == pytest.approx(first["net_yield_per_site"])
+
+
+def test_pulse_selectivity_uses_integrated_signed_moles(tmp_path, monkeypatch):
+    import math
+
+    from _mcp_router_helpers import load_mcp_module
+    from scipy.constants import Boltzmann, Planck, elementary_charge
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    run = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
+    scope = dict(task_family="bridge_batch", project_id="test", source_ref="synthetic",
+                 batch_ref="purge", changes_only=True)
+    net = competition.__wrapped__()
+    net.pop("time_s")
+    net["initial"].update({"*": 0., "CO*": .5, "N2*": .5})
+    net["steps"][1]["forward_barrier_ev"] = .73
+    net["potential_protocol"] = dict(
+        evidence="synthetic desorption and readsorption", detail="summary", selectivity_products=["CO", "N2"],
+        stages=[
+            dict(duration_s=t, reservoir=dict(activities={"CO": a, "N2": 0.}, evidence="synthetic"))
+            for t, a in [(.03, 0.), (1., 0.), (.1, 8.)]
+        ],
+    )
+    item = dict(task_id="gas", task_family="microkinetics", gate_status="PASS", handoff=net)
+    stored = run(dict(task=dict(scope, items=[item])))
+    assert stored["status"] == "ok", stored.get("rows")
+    query = dict(species="CO", windows=[dict(first_stage=1, last_stage=2), dict(first_stage=3, last_stage=3)])
+    page = dict(inspect=dict(task_id="gas", kinetic_protocol=query))
+    saved = run(dict(task=dict(scope, since_token=stored["snapshot_token"], snapshot_page=page)))
+    assert saved["solver_invocations"] == saved["snapshot_io"]["written_bytes"] == 0
+    a, b = saved["kinetic_protocol"]["windows"]
+    # Zero-feed desorption from two independent surface populations.
+    kt = Boltzmann * 300
+    expected = {}
+    for product, barrier in [("CO", .76), ("N2", .73)]:
+        rate = kt / Planck * math.exp(-barrier * elementary_charge / kt)
+        expected[product] = .5 * (1 - math.exp(-rate * 1.03))
+    assert a["product_net_yield_per_site"] == pytest.approx(expected)
+    assert a["selectivity"]["values"]["CO"] == pytest.approx(expected["CO"] / sum(expected.values()))
+    assert a["selectivity"]["denominator_per_site_s"] == pytest.approx(sum(expected.values()) / 1.03)
+    assert a["selectivity"]["denominator_resolution_per_site_s"] == pytest.approx(2e-8)
+    assert b["product_net_yield_per_site"]["CO"] < 0
+    assert b["selectivity"]["status"] == "negative_net_product"
+    assert b["selectivity"]["values"] is None

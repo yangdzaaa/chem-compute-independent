@@ -167,7 +167,9 @@ def recorded_protocol(record: Row, pick: ProtocolReview, token: str) -> Row:
     segments = protocol["segments"]
     item = record["item"]
     # Avoid subtracting close floating-point timestamps after a long stage.
-    schedule = item["handoff"]["potential_protocol"]["stages"]
+    program = item["handoff"]["potential_protocol"]
+    schedule = program["stages"]
+    products = program.get("selectivity_products")
     if len(schedule) != len(segments) or protocol.get("normalization") != "per_reference_site":
         raise ValueError("protocol_stage_or_basis_mismatch")
     windows = pick.windows or [StageWindow(first_stage=1, last_stage=len(segments))]
@@ -185,7 +187,21 @@ def recorded_protocol(record: Row, pick: ProtocolReview, token: str) -> Row:
             if index not in stages:
                 stages[index] = _stage(segment, duration, index, pick)
             selected.append(stages[index])
-        answers.append(_window(selected))
+        summary = _window(selected)
+        if products:
+            from .kinetic_conditions import integrated_product_selectivity
+
+            predictions = [segments[row["stage"] - 1]["prediction"] for row in selected]
+            yields = {name: math.fsum(p["yield_per_site"][name] for p in predictions) for name in products}
+            floors = [p.get("flux_resolution_per_site_s", {}) for p in predictions]
+            summary["product_net_yield_per_site"] = yields
+            if all(set(products) <= floor.keys() for floor in floors):
+                summary["selectivity"] = integrated_product_selectivity(
+                    products, yields, summary["duration_s"], [row["duration_s"] for row in selected], floors,
+                )
+            else:
+                summary["selectivity"] = dict(status="flux_resolution_not_recorded", values=None)
+        answers.append(summary)
     review: Row = dict(
         species=pick.species, surface_species=pick.surface_species, basis="signed_net_reaction_exchange_per_reference_site",
         condition_context=protocol["condition_context"], protocol_evidence=protocol["protocol_evidence"],
@@ -196,6 +212,8 @@ def recorded_protocol(record: Row, pick: ProtocolReview, token: str) -> Row:
         review["second_minus_first"] = {k: answers[1][k] - answers[0][k] for k in (
             "net_yield_per_site", "mean_rate_per_site_s", "final_surface_amount", "surface_amount_change",
         ) if k in answers[0]}
+    if products:
+        review.update(selectivity_products=products, selectivity_basis="window_net_molar_reservoir_production")
     if pick.include_step_exchange:
         _step_exchange(review, protocol, pick.species)
     if pick.include_plot:

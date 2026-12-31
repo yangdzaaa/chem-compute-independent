@@ -983,6 +983,12 @@ not transient samples or interpolated values. Film bulk influx and stored
 inventory are separate from reaction exchange. No current, efficiency
 or steady-state qualification is inferred.
 
+**脉冲窗口产物选择性** · An existing `potential_protocol.selectivity_products`
+list fixes the denominator for both windows. Read `product_net_yield_per_site`
+and `selectivity` in each window for the signed integrated molar yields and
+fractions, not an average of stage fractions. Negative net production for
+any declared product or an unresolved denominator withholds fractions.
+
 **脉冲周期内各基元步对产物周转的净贡献** · When
 `kinetic_protocol_options.step_exchange_available` is true, add
 `"include_step_exchange":true` inside `kinetic_protocol` above. Read

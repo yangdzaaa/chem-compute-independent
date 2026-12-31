@@ -406,6 +406,24 @@ def _check_extents(cfg, initial, prediction):
         _checked_closure(values, f"integrated_reaction_extent_balance_failure:{name}")
 
 
+def integrated_product_selectivity(
+    products: list[str], yields: dict[str, float], elapsed: float, durations: list[float],
+    segment_resolutions: list[dict[str, float]],
+) -> dict[str, Any]:
+    """Use signed integrated molar yields, not averages of stage fractions or endpoint rates."""
+    production = {name: yields[name] / elapsed for name in products}
+    resolution = {
+        name: math.fsum(
+            duration / elapsed * floor[name]
+            for duration, floor in zip(durations, segment_resolutions, strict=True)
+        )
+        for name in products
+    }
+    split: dict[str, Any] = net_product_selectivity(production, products, resolution)
+    split["denominator_resolution_per_site_s"] = math.fsum(resolution.values())
+    return split
+
+
 def potential_protocol(data, solve):
     """Apply piecewise constant electrochemical or reservoir inputs with continuous state."""
     cfg = ProtocolNetwork.model_validate(data)
@@ -529,16 +547,9 @@ def potential_protocol(data, solve):
         segment_resolutions = [
             segment["prediction"]["flux_resolution_per_site_s"] for segment in receipts
         ]
-        production = {name: result["yield_per_site"][name] / elapsed for name in products}
-        resolution = {
-            name: math.fsum(
-                duration / elapsed * floor[name]
-                for duration, floor in zip(durations, segment_resolutions, strict=True)
-            )
-            for name in products
-        }
-        result["selectivity"] = net_product_selectivity(production, products, resolution)
-        result["selectivity"]["denominator_resolution_per_site_s"] = math.fsum(resolution.values())
+        result["selectivity"] = integrated_product_selectivity(
+            products, result["yield_per_site"], elapsed, durations, segment_resolutions,
+        )
         result["selectivity_basis"] = "cumulative_net_reservoir_production_over_protocol"
         for duration, segment, floor in zip(durations, receipts, segment_resolutions, strict=True):
             prediction = segment["prediction"]
