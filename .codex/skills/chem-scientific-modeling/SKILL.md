@@ -33,6 +33,8 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 {"server":"structure","tool":"structure_build_slab","arguments":{"input_path":"/project/POSCAR.bulk","output_path":"/project/POSCAR.slab","miller_index":[1,0,0],"layers":2,"vacuum":8}}
 ```
 
+从 CIF 切面先看 `cif_selection`。多块文件不默认取最后一块。按 `frames` 选择零起点 `frame_index` 并以 `frame` 回传，同时用 `expected_source_sha256` 绑定该次 `source_sha256`。`block_index` 计入非结构块，块名可能重复；有原子字段但坐标残缺的块保留槽位。检查占位和常规晶胞，确认 Miller 指数对应的是所选晶胞。对称展开后的原子及切面产生的副本各有自己的 POSCAR 行号，不要把母位点编号当作吸附位点编号。
+
 `layers` 按 ASE 的等效层计数。此例每侧留 8 Å，原子间的周期真空间隙共 16 Å。确认 `constraint_round_trip=verified` 并检查终止面、层数和实际真空。全冻结位点按来源复制到每个等效层，若只需冻结底层，应从无约束的体相参考开始，在切面后按层指定。切面会重排基矢并旋转坐标，部分冻结触发 `slab_partial_constraints_require_remapping`，请保留原件，使用独立的体相参考，按新晶格明确重设约束。`structure_batch_generate_candidates` 的 `slab` 模式遇到阻断也会返回空候选，不生成清单。
 
 此 (100) 样例的横向重复距离仅为 3.60 Å。放置 CO 后，预检会报告 `adsorbate_periodic_image_too_close`。在放置前沿 a、b 各扩两倍可得到 7.20 Å 的重复距离，需重新选择扩胞后的位点和底层索引。预检通过仍需另行评估覆盖度和横向相互作用。

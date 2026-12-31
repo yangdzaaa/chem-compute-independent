@@ -10,7 +10,7 @@ import json
 import math
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from hashlib import sha256
 from typing import Any
 
@@ -38,6 +38,61 @@ def require_ordered_ase_sites(atoms: Any) -> None:
             amount, 1.0, abs_tol=1e-8, rel_tol=0
         ):
             raise ScientificEditError(CIF_ORDER_BLOCKER)
+
+
+def select_slab_cif(
+    path: str, frame: int | None, expected_digest: str | None, report: dict[str, Any],
+) -> Any:
+    """Select before expansion: ASE read() normally returns the last valid image."""
+    from hashlib import file_digest
+
+    from ase.io.cif import CIFBlock, parse_cif
+    from ase.io.formats import open_with_compression
+
+    from chem_compute_core.project_structure_io import selected_frame
+
+    with open(path, "rb") as source:
+        digest = file_digest(source, "sha256").hexdigest()
+    report["source_sha256"] = digest
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError("slab_cif_source_changed")
+    slots: list[CIFBlock] = []
+    choices = []
+    try:
+        with open_with_compression(path, "rb") as stream:
+            for block_index, block in enumerate(parse_cif(stream)):
+                if not any(tag.startswith("_atom_site_") for tag in block):
+                    continue  # citation and other non-structure blocks
+                try:
+                    has_structure: Callable[[], bool] = block.has_structure
+                    available = has_structure()
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError, AssertionError):
+                    available = False
+                choices.append({
+                    "frame_index": len(slots), "block_index": block_index,
+                    "block_name": block.name[:160], "has_structure": available,
+                })
+                slots.append(block)
+    except Exception as exc:
+        raise ValueError("slab_cif_block_inventory_failed") from exc
+    with open(path, "rb") as source:
+        if file_digest(source, "sha256").hexdigest() != digest:
+            raise ValueError("slab_cif_source_changed")
+    report.update(frame_count=len(slots), frames=choices[:64], frames_truncated=len(slots) > 64)
+    index = selected_frame(len(slots), frame, "multiple_structure_frames_require_explicit_frame_selection")
+    report.update(choices[index])
+    if not choices[index]["has_structure"]:
+        raise ValueError("slab_cif_selected_structure_invalid")
+    try:
+        atoms = slots[index].get_atoms(primitive_cell=False, fractional_occupancies=True)
+    except Exception as exc:
+        raise ValueError("slab_cif_selected_structure_invalid") from exc
+    require_ordered_ase_sites(atoms)
+    report["expanded_atom_count"] = len(atoms)
+    kinds = atoms.arrays.get("spacegroup_kinds")
+    if kinds is not None and len(atoms) <= 1024:
+        report["asymmetric_row_by_expanded_atom_0based"] = kinds.tolist()
+    return atoms
 
 
 def restore_cif_candidate_order(structure: Any) -> tuple[Any, str | None]:

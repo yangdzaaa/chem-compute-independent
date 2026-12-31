@@ -13,6 +13,17 @@ _FRAME = {
     "description": "Required for multiple records. Zero-based, negative from end.",
 }
 
+_SLAB_CIF_SELECTION = {
+    "frame": {**_FRAME, "description": (
+        "CIF slab only. Zero-based structure slot (negative from end). Atom-site blocks "
+        "retain their slots even when incomplete. Read cif_selection.frames first."
+    )},
+    "expected_source_sha256": {
+        "type": "string", "pattern": "^[a-f0-9]{64}$",
+        "description": "For a CIF slab, pin the reviewed cif_selection.source_sha256.",
+    },
+}
+
 _COMPONENT = {
     "type": "integer",
     "minimum": 0,
@@ -573,6 +584,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             ),
             input_schema=object_schema(
                 {
+                    **_SLAB_CIF_SELECTION,
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
                     "miller_index": {
@@ -770,6 +782,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             ),
             input_schema=object_schema(
                 {
+                    **_SLAB_CIF_SELECTION,
                     "structure_path": {"type": "string"},
                     "adsorbate_path": {"type": "string"},
                     "output_dir": {"type": "string"},

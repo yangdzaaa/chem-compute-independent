@@ -112,6 +112,9 @@ def structure_build_slab(arguments: JsonDict, *, process_executor) -> JsonDict:
         raise ValueError("layers must be a positive integer")
     if type(vacuum) not in (float, int) or not math.isfinite(vacuum) or vacuum <= 0:
         raise ValueError("vacuum must be positive and finite in angstrom per side")
+    frame = arguments.get("frame")
+    if frame is not None and type(frame) is not int:
+        raise ValueError("structure_frame_out_of_range")
     code = (
         ase_with_core()
         + """
@@ -122,8 +125,22 @@ import numpy as np
 from chem_compute_core.project_constraints import constraints_from_ase, verify_constrained_export
 inp, out, miller_text, layers_text, vacuum_text = sys.argv[1:6]
 miller = tuple(int(part) for part in miller_text.split(","))
-atoms = read(inp)
-require_ordered_ase_sites(atoms)
+from ase.io.formats import filetype
+import json
+options = json.loads(sys.argv[6])
+receipt = Path(sys.argv[7])
+selection = {}
+if filetype(inp) == "cif":
+    from chem_compute_core.project_cif_io import select_slab_cif
+    try:
+        atoms = select_slab_cif(inp, options["frame"], options["expected_source_sha256"], selection)
+    finally:
+        receipt.write_text(json.dumps(selection), encoding="utf-8")
+else:
+    if any(option is not None for option in options.values()):
+        raise ValueError("slab_frame_requires_cif")
+    atoms = read(inp)
+    require_ordered_ase_sites(atoms)
 layers = int(layers_text)
 constraints = constraints_from_ase(atoms, [str(i) for i in range(len(atoms))])
 if any(not all(item["mask"]) for item in constraints):
@@ -134,6 +151,11 @@ slab = surface(atoms, miller, layers, vacuum=float(vacuum_text))
 parents = slab.arrays.pop("_slab_source_index")
 if not np.array_equal(np.bincount(parents, minlength=len(atoms)), np.full(len(atoms), layers)):
     raise ValueError("slab_replication_order_mismatch")
+if selection:
+    if not np.array_equal(parents, np.tile(np.arange(len(atoms)), layers)):
+        raise ValueError("slab_replication_order_mismatch")
+    selection["output_order"] = "expanded_cell_repeated_in_order"
+    receipt.write_text(json.dumps(selection), encoding="utf-8")
 if constraints:
     fixed = np.flatnonzero(np.isin(parents, [int(item["site_id"]) for item in constraints]))
     slab.set_constraint(FixAtoms(indices=fixed))
@@ -144,25 +166,31 @@ write(out, slab, format="vasp", direct=True, sort=False, verify=verify)
 print(f"slab atoms={len(slab)} miller={miller}")
 """
     )
-    result = process_executor(
-        command=[
-            MAIN_PYTHON,
-            "-c",
-            code,
-            str(input_path),
-            str(output_path),
-            ",".join(str(v) for v in miller),
-            str(layers),
-            str(vacuum),
-        ],
-        timeout_seconds=int(arguments.get("timeout_seconds") or 120),
-        expected_outputs=[str(output_path)],
-        workdir=str(output_path.parent),
-        tool_id="ase-surface",
-        env_id="main-python",
-        side_effect_level="P2_local_file_write",
-        qualification_boundary="slab candidate generation result only",
-    )
+    with tempfile.TemporaryDirectory(prefix="slab-cif-") as scratch:
+        receipt = Path(scratch) / "selection.json"
+        result = process_executor(
+            command=[
+                MAIN_PYTHON,
+                "-c",
+                code,
+                str(input_path),
+                str(output_path),
+                ",".join(str(v) for v in miller),
+                str(layers),
+                str(vacuum),
+                json.dumps({"frame": frame, "expected_source_sha256": arguments.get("expected_source_sha256")}),
+                str(receipt),
+            ],
+            timeout_seconds=int(arguments.get("timeout_seconds") or 120),
+            expected_outputs=[str(output_path)],
+            workdir=str(output_path.parent),
+            tool_id="ase-surface",
+            env_id="main-python",
+            side_effect_level="P2_local_file_write",
+            qualification_boundary="slab candidate generation result only",
+        )
+        if receipt.is_file():
+            result["cif_selection"] = json.loads(receipt.read_text(encoding="utf-8"))
     if result["status"] == "completed":
         result.update(
             {
@@ -180,7 +208,23 @@ print(f"slab atoms={len(slab)} miller={miller}")
         "retry with a verified pymatgen SlabGenerator or ASE surface configuration",
         "review Miller index, termination, layer count, and input cell before engine handoff",
     ]
-    if CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
+    reason = result.get("stderr") or ""
+    for code_name, action in {
+        "multiple_structure_frames_require_explicit_frame_selection":
+            "Choose a zero-based frame_index from cif_selection.frames. Retry with frame "
+            "and expected_source_sha256 from cif_selection.source_sha256.",
+        "structure_frame_out_of_range": "Choose a frame in cif_selection.frame_count.",
+        "slab_cif_selected_structure_invalid": "Repair the selected CIF block or select another frame.",
+        "structure_has_no_frames": "Supply a CIF with atom sites and a conventional cell.",
+        "slab_cif_block_inventory_failed": "Check the CIF syntax and isolate the desired data block.",
+        "slab_cif_source_changed": "Review the changed CIF before selecting a frame again.",
+        "slab_frame_requires_cif": "Supply the original CIF or omit the CIF selection options.",
+    }.items():
+        if code_name in reason:
+            blockers.append(code_name)
+            actions = [action]
+            break
+    if CIF_ORDER_BLOCKER in reason:
         blockers.append(CIF_ORDER_BLOCKER)
         actions = ["Preserve the source CIF and supply an explicit ordered conventional cell."]
     elif "slab_partial_constraints_require_remapping" in (result.get("stderr") or ""):
@@ -197,6 +241,7 @@ print(f"slab atoms={len(slab)} miller={miller}")
         "vacuum": vacuum,
         "blockers": blockers,
         "output_written": False,
+        **({"cif_selection": result["cif_selection"]} if "cif_selection" in result else {}),
         "failure_reason": result.get("stderr") or result.get("failure_class"),
         "next_actions": actions,
         "qualification_boundary": "slab construction failed closed; no fallback slab candidate was written",

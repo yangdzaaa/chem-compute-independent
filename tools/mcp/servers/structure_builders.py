@@ -218,6 +218,9 @@ def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor
         raise FileExistsError(f"candidate manifest already exists: {manifest}")
     family = str(arguments["task_family"]).lower().replace("-", "_")
     candidates: list[JsonDict] = []
+    selection = {key: arguments[key] for key in ("frame", "expected_source_sha256") if key in arguments}
+    if selection and family != "slab":
+        raise ValueError("slab_frame_requires_cif")
     if family == "adsorption":
         if not arguments.get("adsorbate_path"):
             raise ValueError("adsorbate_path is required for adsorption candidate generation")
@@ -246,6 +249,7 @@ def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor
             {
                 "input_path": arguments["structure_path"],
                 "output_path": str(output_dir / "POSCAR.slab"),
+                **selection,
             },
             process_executor=process_executor,
         )
@@ -256,7 +260,10 @@ def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor
                 "output_dir": str(output_dir),
                 "candidates": [],
             }
-        candidates.append({"path": result["output_path"], "candidate_type": "slab"})
+        candidates.append({
+            "path": result["output_path"], "candidate_type": "slab",
+            **({"cif_selection": result["cif_selection"]} if "cif_selection" in result else {}),
+        })
     else:
         source = Path(str(arguments["structure_path"])).resolve()
         target = output_dir / source.name
