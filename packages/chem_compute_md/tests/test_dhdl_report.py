@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from chem_compute_core.scientific_plot import ScientificPlot
+from chem_compute_core.scientific_plot_render import build_figure
 from chem_compute_md.free_energy import R_KJ_MOL_K
 from packages.chem_compute_md.tests.test_aimd_mcp import _router
 from packages.chem_compute_md.tests.test_dhdl_continuations import TOOL, _fixture
@@ -89,6 +91,19 @@ def test_dhdl_report_stdio(tmp_path):
             (float(row["x"]), float(row["value_kj_mol"]), float(row["error_kj_mol"]))
             for row in table
         )
+        # Scatter omits connecting lines; the stroke width still controls error bars.
+        figure = build_figure(ScientificPlot.model_validate(plot))
+        try:
+            marks = figure.axes[0].collections
+            assert len(marks) == len(plot["datasets"])
+            for mark, dataset in zip(marks, plot["datasets"], strict=True):
+                assert min(mark.get_linewidths()) > 0
+                for segment, point in zip(mark.get_segments(), dataset["points"], strict=True):
+                    np.testing.assert_allclose(
+                        segment[:, 1], [point["y"] - point["error"], point["y"] + point["error"]]
+                    )
+        finally:
+            figure.clear()
         assert all(row["error_kind"] for row in table)
         assert result["scientific_qualification_passed"] is False
     with (tmp_path / "mbar/windows.csv").open() as stream:

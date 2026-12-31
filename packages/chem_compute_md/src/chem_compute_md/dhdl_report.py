@@ -126,7 +126,7 @@ def write_dhdl_report(
                     for r in rows
                     if r["series"] == name
                 ],
-                style=dict(marker="square" if index else "circle", marker_size_pt=6, width_pt=0),
+                style=dict(marker="square" if index else "circle", marker_size_pt=6, width_pt=1.2),
                 source=dict(
                     engine="md_analysis_free_energy",
                     source_sha256=digest,
