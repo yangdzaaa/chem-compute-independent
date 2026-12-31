@@ -103,3 +103,42 @@ def test_selected_failed_plan_does_not_offer_an_old_waiting_token(project, scree
     plan, = response["selected_plans"]
     assert plan["status"] == "blocked" and plan["blockers"] == ["interrupted_stage"]
     assert "next_call" not in plan
+
+
+def test_recipe_and_explicit_plan_reuse_the_same_completed_bindings(project, screening_arguments, monkeypatch):
+    import json
+
+    server = load_chem_mcp_server()
+    from project_worker import tick_research, workflow_completion, workflow_control
+
+    calls = []
+    queue_cases._observe_tool_calls(server, monkeypatch, calls)
+    recipe = {"recipe_batch": {
+        "recipe_id": screening_arguments["recipe_id"],
+        "shared_inputs": screening_arguments["recipe_inputs"], "items": [{}],
+    }}
+
+    def complete(workflow_id, selection, ticks):
+        response = workflow_control({
+            "project_root": str(project), "workflow_id": workflow_id, "action": "create",
+            "max_seconds": 120, "execute": True, **selection,
+        })
+        directory = Path(response["workflow_dir"])
+        state = json.loads((directory / "state.json").read_text())
+        for _ in range(ticks):
+            tick_research(directory, state)
+        assert state["status"] == "completed"
+        item, = state["branches"]
+        assert item["wait_reason"] is None
+        completion = workflow_completion(directory, state)
+        assert completion["outcome"] == "completed_without_scientific_qualification"
+        return item["result"], completion["branches"][0]
+
+    original, branch = complete("original", recipe, 3)
+    assert branch["objective_ref"] and branch["branch_ref"] and len(branch["stage_bindings"]) == 2
+    plan_id = branch["plan_id"]
+    store = ResearchPlanStore(project)
+    before = store.read(plan_id)
+    assert complete("reuse-recipe", recipe, 1) == (original, branch)
+    assert complete("reuse-plan", {"plan_ids": [plan_id]}, 1) == (original, branch)
+    assert len(calls) == 1 and store.read(plan_id) == before

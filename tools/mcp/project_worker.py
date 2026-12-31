@@ -936,6 +936,23 @@ def recipe_batch_rows(arguments):
     return rows
 
 
+def _queue_result_summary(plan, receipt):
+    """Use the same evidence for a fresh advance and an already completed plan."""
+    summary = {key: receipt[key] for key in (
+        "status", "plan_id", "objective_ref", "branch_ref", "resume_token",
+        "stage_bindings", "blockers", "failure_observations", "next_action",
+        "next_action_handoffs", "qualification_ceiling",
+    ) if key in receipt}
+    if plan.get("objective_ref"):
+        summary["objective_ref"] = plan["objective_ref"]
+    if branch_ref := (plan.get("planning_context") or {}).get("branch_ref"):
+        summary["branch_ref"] = branch_ref
+    summary["scientific_qualification_passed"] = any(
+        row.get("scientific_qualification_passed") is True for row in receipt.get("stage_receipts", [])
+    )
+    return summary
+
+
 def advance_research_branch(directory, state, branch):
     from chem_compute_campaign.workflow_recipe_registry import get_default_workflow_recipe_registry
     from chem_compute_core.execution_mode import execution_mode_scope
@@ -958,8 +975,9 @@ def advance_research_branch(directory, state, branch):
                 return {**branch, "status": "blocked", "wait_reason": "recipe_initialization_failed", "result": result}
             return {
                 **branch, "plan_id": plan_id, "plan_content_sha256": plan["plan_content_sha256"],
-                "status": "completed" if result["status"] == "completed" else "waiting",
-                "wait_reason": "queued_recipe", "last_observed_at": time.time(),
+                "status": result["status"], "last_observed_at": time.time(),
+                "wait_reason": None if result["status"] == "completed" else "queued_recipe",
+                **({"result": _queue_result_summary(plan, result)} if result["status"] == "completed" else {}),
             }
         plan = ResearchPlanStore(state["project_root"]).read(branch["plan_id"])
         if not plan or plan["plan_content_sha256"] != branch["plan_content_sha256"]:
@@ -969,7 +987,7 @@ def advance_research_branch(directory, state, branch):
             return {
                 **branch, "status": "completed" if latest.get("status") == "completed" else "blocked",
                 "wait_reason": None if latest.get("status") == "completed" else "research_reconciliation_required",
-                "result": latest,
+                "result": _queue_result_summary(plan, latest) if latest.get("status") == "completed" else latest,
             }
         recipe = get_default_workflow_recipe_registry().recipe(plan["recipe_id"], mode="execute", inputs=plan.get("recipe_inputs") or {})
         tasks = latest.get("queue_tasks") or []
@@ -1005,19 +1023,11 @@ def advance_research_branch(directory, state, branch):
                 "resume_token": latest.get("resume_token"), "execute": True,
                 "dispatch_limit": 0 if observation_only else 1,
             }, observe_only=observation_only)
-        result["scientific_qualification_passed"] = any(
-            row.get("scientific_qualification_passed") is True
-            for row in result.get("stage_receipts", [])
-        )
         return {
             **branch, "status": "waiting" if result.get("status") == "waiting" else "completed" if result.get("status") == "completed" else "blocked",
             "wait_reason": "paused_future_stage" if observation_only else "queued_recipe" if result.get("status") == "waiting" else None,
             "last_observed_at": time.time(),
-            "result": {key: result[key] for key in (
-                "status", "plan_id", "objective_ref", "branch_ref", "resume_token",
-                "stage_bindings", "blockers", "failure_observations", "next_action",
-                "next_action_handoffs", "qualification_ceiling", "scientific_qualification_passed",
-            ) if key in result},
+            "result": _queue_result_summary(plan, result),
         }
     except Exception as exc:
         return {**branch, "status": "blocked", "wait_reason": "branch_failure", "error": str(exc)}
