@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import re
 from bisect import bisect_right
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 from chem_compute_core.molecular_analysis import identity
 
@@ -16,6 +18,68 @@ REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
 PENDING_REVIEW_LIMIT = 16 * 1024
 REVISION_BLOCK_BYTES = 1024 * 1024
 PROGRESS_BLOCK_BYTES = 256 * 1024
+
+
+# Only complete lines from one selected job. A module reporting termination
+# is not necessarily the cause (e.g. memory allocation during an SCF).
+_FAILURE_LINES = re.compile(
+    rb"(?im)^[ \t]*+(?![.\d+-])(?:(?P<gaussian>#[pnt]?[ \t]+)|(?P<orca>(?:\|[ \t]*\d+>[ \t]*)?![ \t]*)"
+    rb"|(?P<normal>Normal termination of Gaussian\b|\*+[ \t]*ORCA TERMINATED NORMALLY\b)"
+    rb"|(?P<terminal>(?:ORCA finished by )?error termination\b|ORCA terminated abnormally\b)"
+    rb"|(?:\*+[ \t]*)?(?:ERROR[ \t]*:[ \t]*)?(?:"
+    rb"(?P<basis_error>Basis set data is not found|(?:There are )?No basis functions (?:assigned to|on) atom\b)"
+    rb"|(?P<memory_error>galloc:[ \t]*(?:could not|failed to) allocate|malloc failed|out[- ]of[- ]memory\b"
+    rb"|(?:not enough|insufficient) memory\b)"
+    rb"|(?P<scf_convergence>Convergence failure[ \t]*--[ \t]*run terminated|SCF (?:has )?not converged\b)"
+    rb"|(?P<opt_convergence>Optimization stopped\b|The optimization did not converge\b)))"
+)
+_REQUESTED_STEP = re.compile(rb"(?i)(?:^|[ \t])(Opt(?:TS)?|(?:Num|An)?Freq|SP|IRC)(?=[ \t=(]|$)")
+
+
+def _observe_selected(
+    state: dict[str, Any], spec: dict[str, Any], offset: int, complete: bytes,
+) -> None:
+    starts = state.get("starts", [0])
+    segment = spec.get("segment_index")
+    if segment is None:
+        segment = len(starts) - 1
+    if type(segment) is not int or not 0 <= segment < len(starts):
+        return
+    start = starts[segment]
+    stop = starts[segment + 1] if segment + 1 < len(starts) else offset + len(complete)
+    if stop <= offset:
+        return
+    record = state.get("selected_observations")
+    if not record or record["segment"] != segment:
+        record = state["selected_observations"] = dict(
+            segment=segment, start_byte=start, requested_steps=[], symptoms={},
+        )
+    for match in _FAILURE_LINES.finditer(complete, max(0, start - offset), stop - offset):
+        tag = match.lastgroup
+        if tag in ("gaussian", "orca"):
+            if tag == spec["engine"] and "termination_byte" not in record:
+                route = complete[match.end():match.end() + 1024].split(b"\n", 1)[0].strip()
+                for step in _REQUESTED_STEP.findall(route):
+                    label = step.decode().lower()
+                    if label not in record["requested_steps"]:
+                        record["requested_steps"].append(label)
+        elif tag == "normal":
+            record["normal_termination_byte"] = offset + match.start()
+        elif tag == "terminal" and "termination_byte" not in record:
+            tail = complete[match.end():match.end() + 512].split(b"\n", 1)[0]
+            if ((match[tag].lower().startswith(b"orca") and spec["engine"] != "orca")
+                    or (spec["engine"] == "orca" and tail.strip().lower().startswith(b"via lnk1e"))):
+                continue
+            record["termination_byte"] = offset + match.start(tag)
+            module = re.search(rb"(?i)\b(l\d+\.exe)\b", tail) if spec["engine"] == "gaussian" else (
+                re.match(rb"(?i)[ \t]+in[ \t]+([a-z][\w-]*)\b", tail)
+            )
+            if module:
+                record["reported_module"] = module[1].decode()
+        elif tag and "termination_byte" not in record and "normal_termination_byte" not in record:
+            record["symptoms"].setdefault(tag, dict(
+                code=tag, marker=match[tag][:180].decode(), start_byte=offset + match.start(tag),
+            ))
 
 
 class SegmentReview:
@@ -213,7 +277,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v12",
+            "poll.v13",
         ]
     )
     target = cache / (key + ".json")
@@ -394,6 +458,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     complete = data[:cut]
                     state = preview if preview is not None else reader(path, complete, progress_state=state)
                     preview = None
+                    _observe_selected(state, spec, stream.tell() - len(data), complete)
                     if review is not None:
                         review.consume(stream.tell() - len(data), complete, state.get("starts", [0]))
                     io["parsed_bytes"] += cut
@@ -499,6 +564,13 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 }
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)
+                observed = state.get("selected_observations", {})
+                if "termination_byte" in observed and "normal_termination_byte" not in observed:
+                    row["failure_evidence"] = {
+                        **observed, "scope": "selected_segment", "termination": "error",
+                        "symptoms": sorted(observed["symptoms"].values(), key=lambda item: item["start_byte"]),
+                        "historical": observed["segment"] != p["segment"],
+                    }
         with opened(files, spec) as current:
             if stamp(stream) != before or stamp(current) != before:
                 raise ValueError("source_changed_during_analysis_read")

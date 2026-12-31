@@ -697,11 +697,26 @@ def molecular_sheets(book, document):
         atoms = []
         modes = []
         scan_points = []
+        failures: list[dict[str, Any]] = []
         for index, row in enumerate(document["rows"], 1):
             evidence = row.get("evidence", {})
             printed = row.get("printed_electronic", {})
+            selected = row.get("segment", row.get("segment_index", row.get("progress", {}).get("segment")))
+            if failure := row.get("failure_evidence"):
+                actions = {}
+                for key in ("prior_segments_request", "prior_optimization"):
+                    action = row.get("optimization", {}).get(key)
+                    if action and len(json.dumps(action, ensure_ascii=False)) > 32767:
+                        action = {"sheet": "Scientific data", "output": index}
+                    actions[key] = action
+                for symptom in failure["symptoms"] or [{}]:
+                    failures.append({
+                        **{k: row.get(k) for k in ("engine", "path", "sha256", "manifest_sha256", "task_id")},
+                        **failure, "output": index, "code": symptom.get("code"), "marker": symptom.get("marker"),
+                        "marker_byte": symptom.get("start_byte"), **actions,
+                    })
             output_rows.append(dict(
-                row, output=index, evidence=compact_evidence(evidence) or None,
+                row, output=index, segment=selected, evidence=compact_evidence(evidence) or None,
                 composite_thermochemistry=printed.get("composite_totals", {}).get(row.get("level")),
                 correlated_energy_evidence=printed.get("energy_evidence") or (
                     {"label": printed["correlated_total_labels"][row["level"]], "method": row["level"]}
@@ -714,7 +729,7 @@ def molecular_sheets(book, document):
                     proposal = {"sheet": "Scientific data", "output": index}
                 reviews.append({
                     **row, **review, **differences.get(index, {}), **geometry_matches.get(index, {}), "output": index,
-                    "energy_status": row["status"], "input_candidate_id": row.get("echoed_candidate_id"),
+                    "segment": selected, "energy_status": row["status"], "input_candidate_id": row.get("echoed_candidate_id"),
                     "optimized_candidate_id": review.get("candidate_id"),
                     "segment_sha256": row.get("reviewed_segment", {}).get("sha256"),
                     "followup_request": proposal, "analysis_id": document.get("analysis_id"),
@@ -837,6 +852,14 @@ def molecular_sheets(book, document):
                  "raw_hartree", "offset_hartree", "energy_hartree"],
                 scan_points,
             )
+        if failures:
+            table(
+                "Failure evidence",
+                ["output", "engine", "path", "segment", "historical", "start_byte", "requested_steps",
+                 "termination", "reported_module", "termination_byte", "code", "marker", "marker_byte",
+                 "sha256", "manifest_sha256", "task_id", "prior_segments_request", "prior_optimization"],
+                failures,
+            )
         table(
             "Progress",
             [
@@ -864,8 +887,12 @@ def molecular_sheets(book, document):
                 "partial_bytes",
                 "scientifically_qualified",
                 "io",
+                "output",
+                "selected_segment",
+                "progress_scope",
             ],
-            ({**row, **row.get("progress", {})} for row in document["rows"]),
+            ({**row, **row.get("progress", {}), "reason": row.get("progress", {}).get("reason"),
+              "selected_segment": row.get("segment")} for row in output_rows),
         )
         pairs = []
         for row in document["rows"]:

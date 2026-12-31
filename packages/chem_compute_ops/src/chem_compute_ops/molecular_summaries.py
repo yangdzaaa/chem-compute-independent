@@ -220,7 +220,7 @@ def _review_optimization(
 
 def _prior_review(request: dict[str, Any], spec: Any, row: dict[str, Any]) -> None:
     """Offer a separate file review, never relabel old steps as the selected task's result."""
-    latest = row.get("progress", {}).get("segment")
+    latest = row.get("failure_evidence", {}).get("segment", row.get("progress", {}).get("segment"))
     review = row["optimization"]
     if (type(latest) is not int or latest < 1 or review["status"] == "ready" or not row.get("sha256")
             or spec.get("segment_index", latest) != latest or "expected_segment_sha256" in spec
@@ -235,13 +235,26 @@ def _prior_review(request: dict[str, Any], spec: Any, row: dict[str, Any]) -> No
     first = max(0, latest - 8)
     review["earlier_segments_omitted"] = first
     review["prior_segments_scope"] = "file_snapshot_only"
-    review["prior_segments_request"] = {
-        "operation": "output_summaries", "output_stem": request["output_stem"],
-        "parameters": {
-            "sources": [{**base, "expected_sha256": row["sha256"], "segment_index": i} for i in range(first, latest)],
-            "optimization_review": {engine: options}, "detail": "compact",
-        },
-    }
+
+    def previous(level: str) -> dict[str, Any]:
+        return {
+            "operation": "output_summaries", "output_stem": request["output_stem"],
+            "parameters": {
+                "sources": [{**base, "level": level, "expected_sha256": row["sha256"], "segment_index": i}
+                            for i in range(first, latest)],
+                "optimization_review": {engine: options}, "detail": "compact",
+            },
+        }
+
+    review["prior_segments_request"] = previous(base["level"])
+    # A failed correlated energy is not an acceptance criterion for a
+    # preceding HF/DFT geometry. Offer a separate, explicit geometry review.
+    native = {"gaussian": "SCF", "orca": "FINAL"}.get(engine)
+    if native and native != base["level"] and "failure_evidence" in row:
+        review["prior_optimization"] = {
+            "scope": "geometry_review_only_not_requested_energy",
+            "requested_level": base["level"], "review_level": native, "request": previous(native),
+        }
 
 
 def _geometry_review(

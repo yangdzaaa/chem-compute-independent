@@ -5446,3 +5446,110 @@ def test_irc_decks_from_imported_task_outside_its_workdir(analysis, engine):
     assert seeded["jobs"][0]["input"]["sha256"] == job["input"]["sha256"]
     ts.write_text(ts.read_text().replace("1.4", "1.7"))
     assert call(**bad)["blockers"] == ["irc_preparation_source_revision_mismatch"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_selected_failure_evidence_reopens_prior_verified_optimization(analysis, engine):
+    root, call = analysis
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    stem = engine + "-selected-failure"
+    path = root / (stem + ".out")
+    src = dict(_example(engine, "thermal_sources")["parameters"]["sources"][0], path=path.name)
+    opt, freq, sp = _outputs(engine, "c" * 64)[0]
+    if engine == "gaussian":
+        sep, module = "--Link1--\n", "l502.exe"
+        basis, memory = "Basis set data is not found.", "galloc: could not allocate memory"
+        scf, termination = (
+            "Convergence failure -- run terminated.",
+            "Error termination via Lnk1e in l502.exe",
+        )
+    else:
+        sep, module = "INPUT FILE\n", "SCF"
+        basis, memory = (
+            "ERROR: No basis functions assigned to atom 1",
+            "ERROR: Not enough memory available",
+        )
+        scf, termination = "SCF NOT CONVERGED", "ORCA finished by error termination in SCF"
+    failed = "\n".join([freq.splitlines()[0], basis, memory, memory, termination, ""])
+    path.write_text(sep.join([opt, failed, sp]))
+    request = dict(
+        operation="output_summaries",
+        output_stem=stem,
+        parameters=dict(
+            sources=[dict(src, segment_index=1), src],
+            optimization_review={engine: options},
+            detail="compact",
+        ),
+    )
+    report = call(**request)
+    middle, latest = report["rows"]
+    assert middle["status"] == "blocked" and "followup_request" not in middle["optimization"]
+    assert latest["status"] == "available" and "failure_evidence" not in latest
+    assert (
+        middle["progress_scope"] == "latest_segment_only"
+        and middle["progress"]["termination"] == "normal"
+    )
+    problem = middle["failure_evidence"]
+    assert (
+        problem["historical"] and problem["segment"] == 1 and problem["requested_steps"] == ["freq"]
+    )
+    assert problem["reported_module"] == module and problem[
+        "termination_byte"
+    ] == path.read_bytes().index(termination.encode())
+    assert [s["code"] for s in problem["symptoms"]] == ["basis_error", "memory_error"]
+    for symptom in problem["symptoms"]:
+        assert path.read_bytes()[symptom["start_byte"] :].startswith(symptom["marker"].encode())
+
+    history = middle["optimization"]["prior_segments_request"]
+    (earlier,) = call(**history)["rows"]
+    draft = earlier["optimization"]["followup_request"]
+    assert draft["parameters"]["optimization_source"]["segment_index"] == 0
+    assert draft["parameters"]["optimization_source"]["expected_sha256"] == middle["sha256"]
+    assert call(**draft)["status"] == "complete"
+    book_path = stem + ".xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=book_path)
+    book = load_workbook(root / book_path, read_only=True)
+    columns, first, last = book["Failure evidence"].values
+    assert first[columns.index("segment")] == 1 and last[columns.index("code")] == "memory_error"
+    assert json.loads(first[columns.index("prior_segments_request")]) == history
+    columns, first, _ = book["Progress"].values
+    assert first[columns.index("segment")] == 2 and first[columns.index("selected_segment")] == 1
+    assert first[columns.index("reason")] is None
+    book.close()
+    request["parameters"]["sources"] = [src]
+    with path.open("a") as stream:
+        stream.write(sep + sp.splitlines()[0] + "\n" + scf + "\n" + termination)
+    (partial,) = call(**request)["rows"]
+    assert partial["status"] == "blocked" and "failure_evidence" not in partial
+    with path.open("a") as stream:
+        stream.write("\n")
+    (final,) = call(**request)["rows"]
+    evidence = final["failure_evidence"]
+    assert (
+        not evidence["historical"]
+        and evidence["segment"] == 3
+        and evidence["requested_steps"] == ["sp"]
+    )
+    assert [item["code"] for item in evidence["symptoms"]] == ["scf_convergence"]
+    assert call(**request)["rows"][0]["failure_evidence"] == evidence
+    assert call(**history)["optimization_counts"]["ready"] == 0
+
+    # A failed high-level point must not redefine the prior optimization's energy.
+    request["parameters"]["sources"] = [dict(src, level="MP2")]
+    path.write_text(sep.join([opt, sp.splitlines()[0] + "\n" + memory + "\n" + termination + "\n"]))
+    (failed_sp,) = call(**request)["rows"]
+    action = failed_sp["optimization"]["prior_optimization"]
+    assert action["requested_level"] == "MP2" and action["review_level"] == src["level"]
+    assert action["scope"] == "geometry_review_only_not_requested_energy"
+    assert (
+        call(**failed_sp["optimization"]["prior_segments_request"])["optimization_counts"]["ready"]
+        == 0
+    )
+    (reviewed,) = call(**action["request"])["rows"]
+    assert reviewed["level"] == src["level"] and reviewed["optimization"]["status"] == "ready"
+    assert failed_sp["status"] == "blocked" and "energy_hartree" not in failed_sp
+    path.write_text(sep.join([opt, sp.splitlines()[0] + "\n" + termination + "\n"]))
+    (unknown,) = call(**request)["rows"]
+    assert unknown["failure_evidence"]["symptoms"] == []

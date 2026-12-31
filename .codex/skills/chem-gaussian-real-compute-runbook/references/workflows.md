@@ -322,6 +322,10 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 先看 `source_counts`（取得能量），再看各行 `optimization.convergence`（`confirmed` 或 `unverified`）、实际电荷和多重度以及 `optimization_counts`（可续算与被阻断）。检查会复读完整文件，不与 `read_budget_bytes` 混用，不写输入或提交任务。只选 `optimization.status="ready"` 的行，将其 `followup_request` 用作本工具下一次调用的参数，再生成独立 Freq 和可选单点。不表示已证明为极小值。
 
+多步日志显式选择中断段时，查看 `output_summaries` 的 `failure_evidence`（XLSX “Failure evidence”）。按零基段号与字节位置回查已完整打印的错误终止行和症状；`requested_steps` 是输入请求，`reported_module` 是报告终止的模块，均不证明根因。`progress` 只追踪最新段；后续正常结束不会使此前段合格。症状为空时不要凭 Link 号断定 SCF 或结构失败。
+
+先复查前一步而非重做优化：如本段请求 MP2 单点，`optimization.prior_segments_request` 仍按 MP2 核对；另有 `optimization.prior_optimization.request` 时可选择按 SCF（Gaussian）或 FINAL（ORCA）读数复核旧结构。仅对通过模型、电子态和收敛检查的记录使用其 `followup_request`，不能用旧能量补本次单点。
+
 若最后一段不可续算，多段日志可查看 `optimization.prior_segments_request`，另行复核此前最多八段，`earlier_segments_omitted` 表示更早未列入的段数。这是同一份文件快照的独立审查，不代表末段或任务成功。先核对早期段的分子、标题和模型；日志有追加时先更新原报告。已锁定具体段摘要或限制读取预算时，不自动建议换段。
 
 导出 XLSX 的 **Optimization review** 按输出编号查任务、来源、预期和实际状态、拒绝原因及可复查的续算请求。完整清单里，同一引擎下同一声明分子与模型、通过复核的 Gaussian SCF 或 ORCA FINAL 各自在至少两条结果间比较；`reference_output` 是该组最低电子能的输出编号（从 1 开始），`relative_electronic_kj_mol` 为电子能差，不是自由能。分页和变动清单不作局部排序。`same_geometry_as_output` 仅指按当前顺序进入后续计算的几何标识相同，不判断等价位点、简并度或旋转后重合。
