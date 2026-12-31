@@ -967,6 +967,48 @@ Read the plan with `mlp_read_receipt` and `section="relabel_extxyz"` to export t
 }
 ```
 
+For an existing **grouped descriptor CSV** (UTF-8, comma-separated, project
+file, up to 4 MiB and 4096 rows), replace only the inline `rows` with a file
+pin. Keep canonical `sample_id,material_id,parent_id` and any available
+`rotation_group,source_sha256,task_id,split` columns. The file hash is not a
+per-sample source! Do not invent independent parents. Use `folds` to hold out
+connected groups, or replace it by `leave_out_by="parent_id"` with complete
+rotation and distinct source identities. Explicit train/calibration/test splits
+still require coverage and the ordinary split metadata.
+
+```json mcp=ml_train_evaluate_predictions case=grouped-csv
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "grouped_regression_v1",
+    "rows": {
+      "csv_path": "<absolute project CSV>",
+      "expected_file_sha256": "<independently retained CSV SHA-256>",
+      "other_targets": [{"name":"transfer","unit":"e","source":"synthetic"}]
+    },
+    "features": [
+      {"name":"width","unit":"eV","source":"synthetic"},
+      {"name":"strain","unit":"1","source":"synthetic"}
+    ],
+    "target": {"name":"activity","unit":"eV","source":"synthetic"},
+    "folds": 4, "trees": 12, "seed": 7
+  }
+}
+```
+
+Use exact feature and response names as headers. Every optional `<name>_unit`
+column must agree with the declared unit in every row. There is no conversion.
+Without a unit column the unit is a declaration only. List additional responses
+in `other_targets`, never as descriptors. To evaluate a second response, swap
+it with `target` while keeping the same table, groups and folds; compare errors
+only in the respective target units. Omit `other_targets` for one response.
+Unrecognized columns, invalid selected values, failed sources and duplicate
+sample/task/source identities block the request. Nothing is silently dropped.
+Inspect `table_audit` for repeated numeric vectors and shared vector-label
+pairs. Independent replicates can have identical values; check actual lineage
+before relying on them. Save the result and use the parity example below.
+A gain over the training median in these folds alone does not justify screening.
+
 - Use `ml-train/ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Pass the original grouped or matrix regression, its receipt and the independently retained `expected_regression_receipt_sha256`. Use `out_of_fold` for grouped validation. Use `independent_test` only with the original distinct `train`, `calibration` and `test` groups. The example uses the out-of-fold scope. Replace `project_root`, `regression`, `regression_receipt` and its digest with values from your run.
 
 ```json mcp=ml_train_evaluate_predictions case=grouped-explanation

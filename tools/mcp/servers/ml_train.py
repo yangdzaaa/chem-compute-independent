@@ -24,6 +24,7 @@ from chem_compute_ml.candidate_predictions import (
     import_ml_candidate_predictions,
 )
 from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
+from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, GroupedCsv, expand_csv
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     TuningInterrupted,
@@ -251,6 +252,10 @@ def tools() -> list[ToolSpec]:
                 " Optional interval_spec selects v2 interval rows and recomputes full holdout "
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
+                " For grouped_regression_v1, rows can be a project CSV reference (csv_path, "
+                "expected_file_sha256, optional other_targets) instead of inline rows. Include sample_id, "
+                "parent_id, material_id and named feature and target columns. Preserve source_sha256 "
+                "and rotation_group if available. No missing values or mixed units. "
                 " Alternatively request.operation=grouped_regression_v1 fits a local in-memory "
                 "random forest on inline values in features order. Supply source and unit per "
                 "column, global material and parent IDs. Returns grouped CV and candidate predictions."
@@ -494,6 +499,11 @@ def _evaluation_schema() -> JsonDict:
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
+        if model is GroupedRegression:
+            grouped_props = regression["properties"]["request"]["properties"]
+            table = _dataset_schema("request", GroupedCsv)
+            regression["$defs"].update(table["$defs"])
+            grouped_props["rows"] = {"oneOf": [grouped_props["rows"], table["properties"]["request"]]}
         if model is PredictGrouped:
             artifact = regression["properties"]["request"]["properties"]["artifact"]
             artifact["oneOf"] = [
@@ -758,7 +768,18 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             {batch["target"]["name"]: set(matrix["trainable_samples"])},
                         )
                 else:
+                    audit = None
+                    if isinstance(raw.get("rows"), dict):
+                        table = GroupedCsv.model_validate(raw["rows"])
+                        _check_dataset_paths(project, {table.csv_path})
+                        path = Path(table.csv_path)
+                        if path.suffix.lower() != ".csv":
+                            raise ValueError("grouped_csv_requires_project_csv")
+                        with path.open("rb") as stream:
+                            raw, audit = expand_csv(raw, table, stream.read(MAX_TABLE_BYTES + 1))
                     receipt = grouped_regression(raw)
+                    if audit is not None:
+                        receipt = dict(receipt, table_audit=audit)
             except TuningInterrupted as exc:
                 target = {"target": exc.target} if isinstance(exc, MultiobjectiveTuningInterrupted) else {}
                 return _preview_result(
