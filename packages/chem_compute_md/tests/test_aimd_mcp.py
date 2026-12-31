@@ -4189,3 +4189,58 @@ def test_decimal_lag_bins_keep_restarted_cp2k_pairs_and_periodic_steps(tmp_path)
             assert clock["first_time_ps"] == pytest.approx(12.345)
 
     asyncio.run(run())
+
+
+def test_restart_cannot_hide_failed_scf_behind_unknown_frame(tmp_path):
+    def segment(start):
+        xyz = tmp_path / f"part-{start}.xyz"
+        log = xyz.with_suffix(".log")
+        steps = range(start, start + 3)
+        _cp2k(xyz, steps)
+        log.write_text("".join(
+            f" *** SCF run {'NOT ' if i == 2 else ''}converged ***\n"
+            " ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+            f" MD| Step number {i}\n MD| Time [fs] {i}\n MD| Potential energy [hartree] -2\n"
+            for i in steps
+        ))
+        return _segment(xyz, last=start + 2, trajectory_id="cp2k-md", log_path=log.name)
+
+    first, second = segment(0), segment(2)
+    unknown = {k: v for k, v in first.items() if k != "log_path"}
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def query(operation, store="restart.db", **args):
+                return await _call(client, tmp_path, operation, store_path=store, **args)
+
+            rejected = await query("ingest", execute=True, segments=[unknown, second])
+            assert rejected["status"] == "partial", rejected
+            assert rejected["result"]["error"]["code"] == "restart_overlap_conflict"
+            assert "SCF" in rejected["result"]["error"]["message"]
+            assert _ok(await query("inspect"))["frame_count"] == 3
+            assert _ok(await query("frame", step=2))["scf"] == "unknown"
+
+            # Restore the first log too; the failed anchor breaks both adjacent intervals.
+            store = "verified.db"
+            merged = _ok(await query("ingest", store, execute=True, segments=[first, second]))
+            assert merged["frame_count"] == 5
+            assert _ok(await query("frame", store, step=2))["scf"] == "failed"
+            assert _ok(await query("analyze", store))["excluded_scf_frames"] == 1
+            motion = _ok(await query(
+                "displacement", store, options=dict(max_interval_fs=1, max_displacement_angstrom=1)
+            ))
+            assert motion["contiguous_intervals"] == 2
+
+            # An older sealed index needs an explicit suffix replay even if hashes match.
+            with sqlite3.connect(tmp_path / store) as db:
+                db.execute("UPDATE segments SET audit=json_remove(audit, '$.overlap_policy')")
+            db.close()
+            assert _ok(await query("inspect", store))["parser_refresh_from_segment"] == 1
+            fresh = _ok(await query(
+                "ingest", store, execute=True, segments=[second],
+                start_segment=1, replace_changed_suffix=True,
+            ))
+            assert fresh["recomputed_source_frames"] == 3
+            assert "parser_refresh_from_segment" not in fresh
+
+    asyncio.run(run())

@@ -63,8 +63,18 @@ def _parser_version(source: dict) -> str:
     return SCHEMA
 
 
+_OVERLAP_POLICY = "earliest_frame_retained_after_comparing_geometry_and_common_evidence_and_scf_veto"
+
+
 def _current_parser(source, audit):
     if audit.get("parser_version") != _parser_version(source):
+        return False
+    # A legacy join could discard an incoming SCF failure on an unknown anchor.
+    if (
+        audit.get("overlap_frames")
+        and audit.get("overlap_policy") != _OVERLAP_POLICY
+        and (source.get("log_path") or source.get("format") in {"vasprun_xml", "qe_pw_output"})
+    ):
         return False
     # Older CP2K audits inferred the active thermostat from a parameter
     # subsection. Refresh only stores containing that ambiguous declaration.
@@ -371,6 +381,13 @@ def _check_overlap(old, incoming: SourceFrame, pbc) -> None:
         )
     ):
         raise ValueError("overlap stress differs")
+    # The retained frame belongs to the earlier source. Do not relabel it
+    # from a later run, or silently admit a failed step to sampling as unknown.
+    if old["scf"] == "unknown" and incoming.scf_status not in {"unknown", "converged"}:
+        raise ValueError(
+            f"overlap SCF {incoming.scf_status} would be hidden by the retained unknown frame; "
+            "verify both evaluations and supply the earlier SCF evidence"
+        )
     if "unknown" not in (old["scf"], incoming.scf_status) and old["scf"] != incoming.scf_status:
         raise ValueError("overlap SCF evidence disagrees")
     old_velocity = structure.get("velocities_angstrom_per_fs")
@@ -693,7 +710,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             waiting_on=pending["path"] if pending else None,
         ),
         open_segment=segment.allow_partial_tail,
-        overlap_policy="earliest_frame_retained_after_comparing_geometry_and_common_evidence",
+        overlap_policy=_OVERLAP_POLICY,
         missing_boundary_overlap=missing_boundary_overlap,
         velocity_continuity="unknown",
         source_units=(
