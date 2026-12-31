@@ -20,7 +20,7 @@ def _encode(value: object, *, sort_keys: bool = False) -> bytes:
     ).encode()
 
 
-def same_input(left, right):
+def same_input(left: object, right: object) -> bool:
     """Compare persisted JSON values without Python's True == 1 coercion."""
     return left is right or _encode(left, sort_keys=True) == _encode(right, sort_keys=True)
 

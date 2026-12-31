@@ -1,10 +1,12 @@
 """Prepare and actually consume a read-only fragment from two distinct parent tasks."""
 
+import math
 from copy import deepcopy
 from itertools import count
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from scipy.constants import Boltzmann, electron_volt
 from test_che_candidate_replay import two_position_network, two_positions
 from test_mcp_skill_discovery import guide
 from test_periodic_neb_handoff import receipt
@@ -99,3 +101,85 @@ def test_stdio_merge_two_saved_receipts_into_reviewable_channel(tmp_path):
         partial = inspect(selection, replaced["snapshot_token"])["kinetic_channel"]
         assert "steps[0].imaginary_modes" in partial["required"]
         assert "imaginary_modes" not in partial["item_patch"]["handoff"]["steps"][0]
+
+
+def test_cantera_replays_a_neutral_condition_from_both_saved_parents(tmp_path):
+    pytest.importorskip("cantera")
+    hit, = guide("--examples", "用已存自由能和正逆势垒准备动力学模型", "--limit", "1")
+    task = guide("--example", hit["id"])["template"]["task"]
+    page = task.pop("snapshot_page")
+    task.pop("since_token")
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        numbers = count(3)
+        raw = two_positions()
+        del raw["che_profile"]
+        table = call_mcp_tool(server, "chem_compute_project_free_energy", raw, next(numbers))
+
+        def call(**fields):
+            return call_mcp_tool(server, hit["tool"], {"task": task | fields}, next(numbers))
+
+        common = dict(task_family="periodic_review", gate_status="PASS", system_ref="fixture-h")
+        stored = call(items=[
+            dict(common, task_id="saddle", handoff=dict(neb_qualification=saddle(), system_ref="fixture-h")),
+            dict(common, task_id="minima", handoff=table),
+        ])
+        selected = call(since_token=stored["snapshot_token"], snapshot_page=page)
+        item = selected["kinetic_channel"]["item_patch"]
+        model = item["handoff"]
+        vacancy = two_position_network(table)["species"]["*"]
+        context = {key: vacancy[key] for key in ("temperature_k", "reference_state", "method_profile", "unit")}
+        model["steps"].append(dict(
+            context, ts="ads", reactants={"H2": 1, "*": 2}, products={"H*": 2},
+            forward_barrier_ev=0.72, imaginary_modes=1, connectivity_evidence="synthetic dissociation",
+        ))
+        model.update(
+            initial={"H*": 0, "H_bridge*": 0, "*": 1}, pools={"M": 1}, time_s=200, residual_tolerance_s_inv=1e-8,
+            species={"*": vacancy, "H2": dict(
+                context, formula="H2", sites={}, charge=0, pressure_bar=2, standard_pressure_bar=2,
+                evidence="synthetic two-bar reference", g_ev=0.0,
+            )},
+            condition_sweep=dict(reservoir_cases=[
+                dict(id="lean", activities={"H2": 0.25}, evidence="synthetic ideal gas"),
+                dict(id="rich", activities={"H2": 1.0}, evidence="synthetic ideal gas"),
+            ]),
+        )
+        item.update(task_id="grid", gate_status="PASS")
+        native = dict(
+            common, task_family="microkinetics", task_id="mapped", depends_on=["grid"],
+            cantera_from_task=dict(task_id="grid", condition_index=0),
+            handoff=dict(cantera_mapped=dict(
+                site_density_mol_cm2=2e-9, site_density_ref="fixture density", source="synthetic two-bar comparison",
+            )),
+        )
+        saved = call(since_token=stored["snapshot_token"], changes=[item])
+        result = call(since_token=saved["snapshot_token"], changes=[native], detail_ids=["grid", "mapped"])
+        grid, mapped = (result["details"][key] for key in ("grid", "mapped"))
+        assert grid["status"] == "ok", grid["caveats"]
+        assert mapped["status"] == "ok", mapped["caveats"]
+        check = mapped["required_followups"][0]["parent_comparison"]
+        assert check["gas_partial_pressures_bar"] == {"H2": 0.5}
+        assert max(map(abs, check["coverage_difference"].values())) < 1e-7
+        assert check["grid_sha256"] == grid["required_followups"][0]["grid_sha256"]
+
+        assert check["periodic_species"] == ["H*", "H_bridge*"]
+        assert check["periodic_system_ref"] == "fixture-h"
+        # Equilibrium of H2 + 2* <=> 2H* and H* <=> H_bridge*.
+        kt = Boltzmann * 300 / electron_volt
+        weights = {"*": 1.0, "H*": 0.5 * math.exp(0.01/kt), "H_bridge*": 0.5 * math.exp(-0.03/kt)}
+        expected = {key: value/sum(weights.values()) for key, value in weights.items()}
+        assert mapped["required_followups"][0]["endpoint"]["coverage"] == pytest.approx(expected, abs=1e-7)
+        assert result["reused"] == 3 and result["solver_invocations"] == 1
+
+        # A changed transition correction, even with identical endpoint energies,
+        # invalidates both children. It must not hit the prior immutable grid.
+        revised = saddle()
+        harmonic = revised["harmonic_barriers"]
+        harmonic["states"]["transition"]["frequency_correction_ev"] = 0.05
+        for name in ("forward", "reverse"):
+            harmonic[name]["harmonic_free_energy_barrier_ev"] += 0.01
+        changed = dict(common, task_id="saddle", handoff=dict(neb_qualification=revised, system_ref="fixture-h"))
+        updated = call(since_token=result["snapshot_token"], changes=[changed], detail_ids=["mapped"])
+        comparison = updated["details"]["mapped"]["required_followups"][0]["parent_comparison"]
+        assert updated["reused"] == 1 and comparison["grid_sha256"] != check["grid_sha256"]

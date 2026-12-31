@@ -27,7 +27,7 @@ class BatchDeadline(Exception):
     pass
 
 
-def _uses_dynamic_evidence(value):
+def _uses_dynamic_evidence(value: object) -> bool:
     if isinstance(value, dict):
         return bool(value.keys() & _DYNAMIC_KEYS) or any(
             _uses_dynamic_evidence(child) for child in value.values()
@@ -47,8 +47,10 @@ def _evaluate(item, bound, invoke, refresh, snapshot, *, dynamic, md_digests, re
     cacheable = not dynamic
     if snapshot is not None:
         if not cacheable and not refresh:
-            cacheable = _verified_md_parent(item, results) or _verified_md_reuse(
-                item, snapshot.previous or {}, md_digests
+            cacheable = (
+                _verified_md_parent(item, results)
+                or _verified_md_reuse(item, snapshot.previous or {}, md_digests)
+                or _signed_table_link(item, results)
             )
         return snapshot.evaluate(item, bound, invoke, refresh or not cacheable)
     key = hashlib.sha256(
@@ -68,6 +70,28 @@ def _evaluate(item, bound, invoke, refresh, snapshot, *, dynamic, md_digests, re
                 if len(_cache) > 2048:
                     _cache.popitem(last=False)
     return result, False
+
+
+def _signed_table_link(item: dict[str, Any], results: dict[str, Any]) -> bool:
+    """The binding is only names, not the live periodic file-selection workflow.
+
+    Snapshot.evaluate still requires the exact item and every parent digest,
+    including the complete signed table. Never waive other dynamic inputs.
+    """
+    source = item.get("reference_from_task_id")
+    document = item.get("handoff", {})
+    binding = document.get("periodic_state")
+    if (
+        item.get("task_family") != "microkinetics" or document.get("model") != "open"
+        or not isinstance(source, str) or source not in item.get("depends_on", [])
+        or not isinstance(binding, dict) or set(binding) != {"species", "system_ref"}
+    ):
+        return False
+    result = results.get(source, {})
+    if result.get("status") != "ok" or not result["required_followups"][0].get("states"):
+        return False
+    remaining = {key: value for key, value in document.items() if key != "periodic_state"}
+    return not _uses_dynamic_evidence(dict(item, handoff=remaining)) and not _uses_dynamic_evidence(binding)
 
 
 def _verified_md_parent(item, results):
@@ -490,7 +514,7 @@ def replay(task, invoke):
                 raise ValueError("cantera_bridge_system_mismatch")
             parent = results[source]["required_followups"][0]
             original = by_id[source]
-            if "condition_index" in link and "neb_from_task_ids" in original:
+            if "condition_index" in link and {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
                 parents = {key: fingerprints[key] for key in graph[source]}
                 original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
             handoff, observed, context = bind_cantera(

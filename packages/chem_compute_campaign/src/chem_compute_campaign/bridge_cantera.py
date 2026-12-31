@@ -27,6 +27,18 @@ def _grid_point(
 
     # Summary rows omit the reaction document. Rebuild it only from the
     # exact input grid, not from a convenient baseline at another temperature.
+    if "periodic_state" in source:
+        from .bridge_snapshot import same_input
+        from .periodic_handoff import _bind_signed_state
+
+        document = dict(source)
+        binding = document.pop("periodic_state")
+        if "free_energy" not in binding:
+            raise ValueError("cantera_condition_requires_recorded_free_energy_table")
+        source, mapped = _bind_signed_state(document, binding)
+        if not same_input(mapped, page.get("periodic_state")):
+            raise ValueError("cantera_condition_periodic_binding_mismatch")
+        context.update(periodic_species=mapped["species"], periodic_system_ref=mapped["system_ref"])
     cfg, base, identity, _ = prepare_sweep(source)
     if identity != page["grid_sha256"]:
         raise ValueError("cantera_condition_grid_mismatch")

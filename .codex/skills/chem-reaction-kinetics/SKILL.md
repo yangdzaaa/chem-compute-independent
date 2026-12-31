@@ -1745,6 +1745,16 @@ assumptions. For a compact historic spectrum independently confirm the
 imaginary mode count. Never infer initial coverages, site capacities,
 the other steps, or experimental prefactors from this fragment.
 
+For a **neutral**, fixed-pressure ideal-gas model with explicit site
+density, standard pressures and an isothermal reservoir scan, a
+`cantera_from_task` child may select one recorded `condition_index` on
+the linked grid. Keep both periodic parent links. No table, barrier or
+network copy is needed on the Cantera item. Verify the reconstructed
+pressure (activity times that species' original standard pressure),
+`periodic_system_ref`, `periodic_species`, and the grid digest under
+`parent_comparison`. This is an engine comparison, not support for
+mapping a charged CHE network to a neutral gas mechanism.
+
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
 Start with the complete, reviewed open-network item from
