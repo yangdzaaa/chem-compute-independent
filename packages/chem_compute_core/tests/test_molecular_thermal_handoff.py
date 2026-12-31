@@ -3066,3 +3066,29 @@ def test_conformer_temperature_comparison_matches_stationary_records_not_index(a
     assert first[headers.index("right_temperature_k")] == 400.0
     assert first[headers.index("right_minus_left_percentage_points")] > 0
     book.close()
+    selection = dict(species="OH", quantity="weight", compare=pairs[0])
+    request["parameters"]["plot_ensemble"] = selection
+    chart = engine + "-temperature-pair.plot.json"
+    receipt = call(**request, plot_path=chart)
+    assert receipt["plot"]["status"] == "saved", receipt["plot"]
+    tool = "visualization_scientific_plot"
+    plot = call(tool=tool, operation="load", path=chart)["document"]
+    assert plot["kind"] == "bar" and plot["y_axis"]["unit"] == "%"
+    a, b = plot["datasets"]
+    assert "298.15 K" in a["label"] and "400 K" in b["label"]
+    for i, (left, right) in enumerate(zip(a["points"], b["points"], strict=True)):
+        assert left["x"] == right["x"] == i
+        matched = comparison["population_changes"][i]
+        assert right["y"] - left["y"] == pytest.approx(
+            matched["right_minus_left_percentage_points"]
+        )
+        source = b["source"]["point_sources"][right["point_id"]]
+        assert (
+            source["index"] == 1 - i
+            and source["stationary_identity"] == matched["stationary_identity"]
+        )
+    call(tool=tool, operation="export", path=chart, output_stem=engine + "-bars", formats=["svg"])
+    assert (root / (engine + "-bars.svg")).stat().st_size > 500
+    selection["compare"] = pairs[1]
+    refused = call(**request, plot_path=engine + "-conflicting.plot.json")
+    assert refused["plot"]["status"] == "blocked"

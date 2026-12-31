@@ -179,15 +179,55 @@ def _level_sources(members: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return sources
 
 
+def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
+    pair, name = selection["compare"], selection["species"]
+    if ("case_id" in selection or not isinstance(pair, list) or len(pair) != 2
+            or selection["quantity"] != "weight"):
+        raise ValueError("plot_ensemble_pair_requires_weight_and_ordered_cases")
+    matches = [
+        row for row in report.get("comparisons", [])
+        if row.get("kind") == "temperature_populations" and row["status"] == "compared"
+        and [row["left"], row["right"]] == pair
+    ]
+    if len(matches) != 1:
+        raise ValueError("plot_requires_unique_compared_populations")
+    change = matches[0]
+    mapping = [row for row in change["population_changes"] if row["species"] == name]
+    first, second = [ensemble_plot(report, dict(species=name, quantity="weight", case_id=key)) for key in pair]
+    left, right = first.datasets[0], second.datasets[0]
+    for side, data, color in (("left", left, "#0072B2"), ("right", right, "#D55E00")):
+        data.dataset_id = side + ".weight"
+        data.label = f"{change[side + '_temperature_k']:g} K"
+        data.style.color = color
+        # Only the plotted abscissa changes. Point IDs remain the original
+        # per-case indices so that links to the table are still valid.
+        data.points = [data.points[row[side + "_index"]] for row in mapping]
+        for point, row in zip(data.points, mapping, strict=True):
+            point.x = row["left_index"]
+            data.source.point_sources[str(point.point_id)]["comparison"] = row
+    first.figure_id = identity([report["analysis_id"], selection, "population-pair-v1"])
+    first.title = f"{name} · {pair[0]} vs {pair[1]}"
+    first.datasets.append(right)
+    first.x_axis.label = "Conformer index in first case (zero-based)"
+    first.style.show_legend = True
+    first.style.legend_position = "upper right"
+    first.style.legend_font.size_pt = 12
+    first.y_axis.bounds = (0, 120)
+    first.y_axis.tick_labels = {i: str(i) for i in range(0, 101, 20)}
+    return first
+
+
 def ensemble_plot(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
     """Display a complete population, without inventing a reaction or interpolating conformers."""
     from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
 
-    if not isinstance(selection, dict) or selection.keys() - {"case_id", "species", "quantity"}:
+    if not isinstance(selection, dict) or selection.keys() - {"case_id", "species", "quantity", "compare"}:
         raise ValueError("plot_ensemble_requires_species_quantity_and_optional_case_id")
     name, quantity = selection.get("species"), selection.get("quantity")
     if not isinstance(name, str) or not name or quantity not in ("weight", "relative_g_kj_mol"):
         raise ValueError("plot_ensemble_requires_species_and_weight_or_relative_g_kj_mol")
+    if "compare" in selection:
+        return _paired_populations(report, selection)
     run = report
     if "runs" in report:
         runs = [row for row in report["runs"] if row["id"] == selection.get("case_id")]
@@ -201,7 +241,7 @@ def ensemble_plot(report: dict[str, Any], selection: dict[str, Any]) -> Scientif
         raise ValueError("plot_requires_complete_conformer_ensemble")
     members = [
         {**_level_member(row), **{k: row[k] for k in (
-            "index", "optimized_id", "task_id", "task_analysis_id", "calculation_id",
+            "index", "stationary_identity", "optimized_id", "task_id", "task_analysis_id", "calculation_id",
             "relative_g_kj_mol", "reference_conformer_index", "route_corrections", "thermal_block",
         ) if k in row}}
         for row in run["conformers"] if row["species"] == name and row["status"] == "used"
