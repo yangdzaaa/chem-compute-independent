@@ -49,7 +49,7 @@ Copy [MoS2.xyz](docs/assets/MoS2.xyz) into a new research folder outside the rep
 
 [Documentation index](docs/README.md) · [Agent and MCP guide](docs/MCP_USAGE.md) · [Architecture](docs/ARCHITECTURE_MAP.md) · [Changelog](CHANGELOG.md)
 
-Most detailed guides are in Chinese. For a bug or method request, [open an issue](https://github.com/yangdzaaa-afk/chem-compute-independent/issues/new/choose) with a small, shareable example. See [Contributing](CONTRIBUTING.md) for reproducing and testing changes.
+Most detailed guides are in Chinese. For a bug or method request, [open an issue](https://github.com/yangdzaaa/chem-compute-independent/issues/new/choose) with a small, shareable example. See [Contributing](CONTRIBUTING.md) for reproducing and testing changes.
 
 ## Use and citation
 

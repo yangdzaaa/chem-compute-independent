@@ -10,4 +10,4 @@
 
 <!-- 说明尚未验证的环境或近似。涉及方法或第三方组件时注明关键依据和使用条件。请移除敏感日志、主机名、凭据和受限数据。 -->
 
-[贡献指南](https://github.com/yangdzaaa-afk/chem-compute-independent/blob/main/CONTRIBUTING.md)
+[贡献指南](https://github.com/yangdzaaa/chem-compute-independent/blob/main/CONTRIBUTING.md)

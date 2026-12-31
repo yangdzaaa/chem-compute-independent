@@ -49,7 +49,7 @@ python -I "$RT/launch.py" --cli workbench open
 
 [文档导航](docs/README.md) · [Agent 与 MCP](docs/MCP_USAGE.md) · [系统架构](docs/ARCHITECTURE_MAP.md) · [更新记录](CHANGELOG.md)
 
-遇到故障或需要新方法，请带可分享的小算例[提交问题](https://github.com/yangdzaaa-afk/chem-compute-independent/issues/new/choose)。参与开发请先看[复现与测试说明](CONTRIBUTING.md)。
+遇到故障或需要新方法，请带可分享的小算例[提交问题](https://github.com/yangdzaaa/chem-compute-independent/issues/new/choose)。参与开发请先看[复现与测试说明](CONTRIBUTING.md)。
 
 ## 授权与引用
 

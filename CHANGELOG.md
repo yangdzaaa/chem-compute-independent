@@ -1,6 +1,6 @@
 # 更新记录
 
-[项目首页](README.md) · [安装与升级](docs/MCP_PORTABLE_INSTALL.md) · [完整提交记录](https://github.com/yangdzaaa-afk/chem-compute-independent/commits/main/)
+[项目首页](README.md) · [安装与升级](docs/MCP_PORTABLE_INSTALL.md) · [完整提交记录](https://github.com/yangdzaaa/chem-compute-independent/commits/main/)
 
 本页精选影响日常操作的主线变更。使用具体计算结果时，请记录实际运行版本。
 

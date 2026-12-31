@@ -9,7 +9,7 @@
 已有安装的读者可直接到第 3 步。新安装请先取得仓库访问权限，进入源码根目录。以下命令使用 macOS 或 Linux 的 POSIX shell。Windows 用户可参考[跨平台安装](MCP_PORTABLE_INSTALL.md#安装)。
 
 ```sh
-git clone https://github.com/yangdzaaa-afk/chem-compute-independent.git
+git clone https://github.com/yangdzaaa/chem-compute-independent.git
 cd chem-compute-independent
 ```
 
