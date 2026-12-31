@@ -3378,6 +3378,18 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
     assert "followup_review" in summary
     result = summary["followup_review"]
     assert result["status"] == "linked", result
+    # The collector knows which batch is Freq/SP, but not which conformer
+    # was returned first. A supplied title, however, must still match.
+    by_title = [
+        {key: value for key, value in item.items() if key != "candidate_id"}
+        for item in params["sources"]
+    ]
+    automatic = inspect(sources=by_title)["followup_review"]
+    assert automatic == result, automatic
+    by_title[0]["candidate_id"] = first
+    misleading = inspect(sources=by_title)
+    assert misleading["followup_review"]["status"] == "blocked"
+    assert misleading["rows"][0]["reason"] == "candidate_title_missing_or_mismatched"
     members = result["conformers"]
     assert [m["candidate_id"] for m in members] == [first, second]
     assert [m["degeneracy"] for m in members] == [1, 3]
@@ -3415,6 +3427,10 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
         assert group["status"] == "blocked" and "conformers" not in group, group
         return group["reason"]
 
+    missing_title = root / (stem + "-untitled.out")
+    missing_title.write_text(_outputs(engine, "")[0][1])
+    absent = dict(by_title[1], path=missing_title.name)
+    assert refuses(sources=[absent, *logs[1:]]) == "output_1_requires_followup_title"
     assert refuses(sources=logs[:-1]) == "missing_followup_output"
     assert refuses(sources=[*logs, logs[1]]) == "ambiguous_followup_output"
     assert (

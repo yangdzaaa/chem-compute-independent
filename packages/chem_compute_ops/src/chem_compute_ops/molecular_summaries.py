@@ -465,7 +465,10 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         if row.get("status") != "available" or "thermal_source" not in row:
             raise ValueError(f"output_{i}_not_available_for_followup")
         title = row.get("echoed_candidate_id")
-        if not title or row.get("candidate_id") != title:
+        # An explicit expected title was already enforced in projection.
+        # For an unordered collection require the actual printed title and
+        # match only against the regenerated candidate identities below.
+        if not title or row["thermal_source"].get("candidate_id") != title:
             raise ValueError(f"output_{i}_requires_followup_title")
         key = (row["engine"], title, row["level"])
         if key in children:
