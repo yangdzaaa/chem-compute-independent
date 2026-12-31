@@ -82,7 +82,7 @@ def molecular_sheets(book, document):
                 if isinstance(value, str):
                     sheet.cell(row_index, column_index).data_type = "s"
                 elif isinstance(value, float):
-                    tiny = name in {"Conformers", "Ensembles", "Weighted members", "Weighted curves"} and (
+                    tiny = name in {"Conformers", "Ensembles", "Weighted members", "Weighted curves", "Population changes"} and (
                         0 < abs(value) < 1e-8
                     )
                     sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
@@ -232,6 +232,14 @@ def molecular_sheets(book, document):
              "barrier_comparison_reason", "skipped_barriers"],
             document["comparisons"],
         )
+        if any(item.get("population_changes") for item in document["comparisons"]):
+            table(
+                "Population changes",
+                ["left", "right", "species", "left_temperature_k", "right_temperature_k", "left_index",
+                 "right_index", "degeneracy", "left_weight", "right_weight", "right_minus_left_percentage_points",
+                 "stationary_identity", "analysis_ids"],
+                ({**item, **row} for item in document["comparisons"] for row in item.get("population_changes", [])),
+            )
         path_table(runs)
         book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]
         if runs and all(run.get("conditions", {}).get("ensemble_only") for run in runs):

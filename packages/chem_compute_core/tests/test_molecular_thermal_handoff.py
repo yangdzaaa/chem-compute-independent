@@ -3017,3 +3017,52 @@ def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures
     first.write_text(original.replace("NORMAL MODES", "NORMAL MODES\nQuasi-RRHO ... true"))
     cold.update(rrho_confirmed=True, qh_cutoff_cm1=100.0)
     assert call(**single)["conformers"][0]["reason"] == "already_quasi_rrho"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_conformer_temperature_comparison_matches_stationary_records_not_index(analysis, engine):
+    root, call = analysis
+    cold, hot = (_only_ensemble(root, engine, temperature) for temperature in (298.15, 400.0))
+    hot["species"]["OH"]["conformers"].reverse()
+    changed = deepcopy(hot)
+    changed["species"]["OH"]["conformers"][0]["degeneracy"] = 2
+    moved = deepcopy(hot)
+    member = moved["species"]["OH"]["conformers"][0]
+    for row in (member, member["optimization"]):
+        source = root / row["path"]
+        row["path"] = "other-minimum-" + row["path"]
+        (root / row["path"]).write_text(source.read_text().replace("1.00 0 0", "1.02 0 0"))
+    cases = [
+        dict(id=key, engine=engine, parameters=value)
+        for key, value in (("cold", cold), ("hot", hot), ("changed", changed), ("moved", moved))
+    ]
+    pairs = [["cold", name] for name in ("hot", "changed", "moved")]
+    request = dict(operation="reaction_free_energies", parameters=dict(cases=cases, compare=pairs))
+    result = call(**request)
+    assert all(run["status"] == "complete" for run in result["runs"])
+    comparison, changed_g, changed_geometry = result["comparisons"]
+    assert comparison["status"] == "compared", comparison
+    assert comparison["kind"] == "temperature_populations"
+    assert "right_minus_left_kj_mol" not in comparison
+    assert [changed_g["status"], changed_geometry["status"]] == ["blocked", "blocked"]
+    for i, item in enumerate(comparison["population_changes"]):
+        left = result["runs"][0]["conformers"][i]
+        right = result["runs"][1]["conformers"][1 - i]
+        assert (
+            item["stationary_identity"]
+            == left["stationary_identity"]
+            == right["stationary_identity"]
+        )
+        assert item["left_index"] == i and item["right_index"] == 1 - i
+        assert item["right_minus_left_percentage_points"] == pytest.approx(
+            100 * (right["weight"] - left["weight"])
+        )
+    path = engine + "-temperature-changes.xlsx"
+    call(operation="export_data", document=result, output_path=path, format="xlsx")
+    book = load_workbook(root / path, read_only=True)
+    headers, first, last = book["Population changes"].values
+    assert first[headers.index("right_index")] == 1 and last[headers.index("right_index")] == 0
+    assert first[headers.index("left_temperature_k")] == 298.15
+    assert first[headers.index("right_temperature_k")] == 400.0
+    assert first[headers.index("right_minus_left_percentage_points")] > 0
+    book.close()

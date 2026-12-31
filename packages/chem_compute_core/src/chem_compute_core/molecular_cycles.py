@@ -138,6 +138,47 @@ def _single_point_shifts(
     }
 
 
+def _population_changes(
+    left: dict[str, Any], right: dict[str, Any], x: dict[str, Any], y: dict[str, Any],
+) -> dict[str, Any]:
+    """Match the actual stationary witnesses, independent of list order or user labels."""
+    first_t, second_t = x.pop("temperature_k"), y.pop("temperature_k")
+    if (left["status"] != "complete" or right["status"] != "complete" or left["engine"] != right["engine"]
+            or x != y or abs(first_t - second_t) <= .001):
+        raise ValueError("population_comparison_requires_only_temperature_change")
+
+    def inventory(run: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+        rows = run["conformers"]
+        by_station = {(r["species"], r["stationary_identity"]): r for r in rows}
+        if not rows or len(by_station) != len(rows):
+            raise ValueError("unique_stationary_witnesses_required")
+        return by_station
+
+    a, b = inventory(left), inventory(right)
+    if a.keys() != b.keys():
+        raise ValueError("different_stationary_witnesses")
+    changes = []
+    for key, u in a.items():
+        v = b[key]
+        # A separately fitted rotor or fragment correction cannot be isolated
+        # as a temperature effect. Require the same SP evidence when present.
+        if (any(field in u or field in v for field in ("external_rotor", "integrated_rotor", "fragments"))
+                or any(u.get(k) != v.get(k) for k in (
+                    "degeneracy", "electronic_hartree", "energy_scope", "layer_model", "quasi_rrho_printed",
+                    "rotational_symmetry_number", "route_corrections", "single_point",
+                )) or abs(u["observed_temperature_k"] - v["observed_temperature_k"]) <= .001):
+            raise ValueError("incompatible_population_evidence")
+        changes.append(dict(
+            species=key[0], stationary_identity=key[1], degeneracy=u["degeneracy"],
+            left_index=u["index"], right_index=v["index"], left_weight=u["weight"], right_weight=v["weight"],
+            right_minus_left_percentage_points=100 * (v["weight"] - u["weight"]),
+        ))
+    return dict(
+        status="compared", analysis_ids=[left["analysis_id"], right["analysis_id"]],
+        left_temperature_k=first_t, right_temperature_k=second_t, population_changes=changes,
+    )
+
+
 def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
     snapshots = {}
     parsed = {}
@@ -261,7 +302,7 @@ def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
             a, x = by_key[left]
             b, y = by_key[right]
 
-            def context(m):
+            def context(m: dict[str, Any]) -> dict[str, Any]:
                 return {
                     **{k: v for k, v in m.items() if k != "species"},
                     "species": {
@@ -270,6 +311,10 @@ def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
                     },
                 }
 
+            if x.get("ensemble_only") is True and y.get("ensemble_only") is True:
+                item["kind"] = "temperature_populations"
+                item.update(_population_changes(a, b, context(x), context(y)))
+                continue
             if a["status"] != "complete" or b["status"] != "complete" or context(x) != context(y):
                 raise ValueError("incompatible_conditions_or_incomplete")
 
