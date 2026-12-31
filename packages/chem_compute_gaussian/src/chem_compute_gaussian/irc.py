@@ -608,6 +608,11 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         else:
             candidate = optimized_candidate(record, seed, settings)
             record["optimized_candidate"] = candidate
+        if role == "optimization" and settings.get("followup_kind") == "nmr":
+            return {"nmr": render_gaussian_input("nmr", {
+                **seed, "route": f"#p {chemistry}{precision} NMR", "title": candidate["candidate_id"],
+                "memory": memory, "nprocshared": cores,
+            }).text}
         routes = {"frequency": f"#p {chemistry}{precision} Freq"}
         if high:
             target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]

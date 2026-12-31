@@ -80,6 +80,8 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
             evidence = dataset.source.spectrum_parameters
             if "isotope" in row["request"]:
                 evidence["declared_isotope"] = row["request"]["isotope"]
+            if "nmr_followup" in row:
+                evidence["nmr_followup"] = row["nmr_followup"]
             if "nmr_reference" in row:
                 evidence["nmr_reference"] = row["nmr_reference"]
                 evidence["reference_ppm"] = row["nmr_reference"]["shielding_ppm"]

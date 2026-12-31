@@ -393,6 +393,7 @@ def molecular_sheets(book, document):
                 "unexpected_roots",
                 "observed_stick_count",
                 "processing_id",
+                *(["nmr_followup"] if any("nmr_followup" in row for row in rows) else []),
                 *(["task_id", "task_analysis_id", "calculation_id"]
                   if any("task_id" in row for row in rows) else []),
             ],
@@ -433,6 +434,7 @@ def molecular_sheets(book, document):
                     "previous_candidate_root",
                     "previous_case",
                     "atom_index",
+                    *(["optimization_atom_index"] if any("nmr_followup" in row for row in rows) else []),
                     "element",
                     "shielding_ppm",
                     "shielding_anisotropy_ppm",

@@ -935,10 +935,27 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
             s, full, text, printed = load(s, row)
             engine, kind, route = s["engine"], s["kind"], row["route"]
             gaussian = engine == "gaussian"
+            if "nmr_followup" in s:
+                from .molecular_followup import verify_nmr_followup
+
+                model = {k: s[k] for k in ("method", "basis", "environment", "solvation_model") if k in s}
+                row["nmr_followup"] = verify_nmr_followup(
+                    s, row, _reference_route(full, engine, model), read_weight_source, readers[engine][1],
+                )
             if "reference_source" in s:
                 s = _nmr_standard(s, row, full, text, load)
             if kind in ("epr", "nmr"):
                 data = dict(magnetic_lines=magnetic(text, s, gaussian, sites=row.get("sample_shieldings")))
+                if "nmr_followup" in row:
+                    from ase.data import chemical_symbols
+
+                    matched = row["nmr_followup"]
+                    for line in data["magnetic_lines"]:
+                        site = line["atom_index"]
+                        if (not 0 <= site < len(matched["atomnos"])
+                                or chemical_symbols[matched["atomnos"][site]] != line["element"]):
+                            raise ValueError("nmr_followup_shielding_atom_mismatch")
+                        line["optimization_atom_index"] = matched["atom_map"][site]
                 if "experimental" in s:
                     compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
@@ -971,7 +988,8 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
                 engine=engine,
                 source={
                     k: row[k]
-                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index", "nmr_reference") if k in row
+                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index", "nmr_reference", "nmr_followup")
+                    if k in row
                 },
             )
             processing = identity([VERSION, doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])

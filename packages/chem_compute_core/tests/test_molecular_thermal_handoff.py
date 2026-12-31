@@ -2400,28 +2400,36 @@ def test_reviewed_optimization_atom_map_governs_candidate_identity_and_both_chil
     assert call(**reaction)["status"] == "blocked"
 
 
-@pytest.mark.parametrize("engine", ["gaussian", "orca"])
-def test_optimization_three_cycle_maps_child_rows_to_printed_parent_indices(analysis, engine):
-    root, call = analysis
-    (opt, _, _), geometry, _ = _outputs(engine, "a"*64)
+def _hof_output(engine, opt, order):
+    _, geometry, _ = _outputs(engine, "a" * 64)
     if engine == "gaussian":
         prefix = geometry.split(" 1 8 0")[0]
 
         def frame(order):
             rows = ["8 0 0 0 0", "9 0 1.43 0 0", "1 0 -0.26 0.93 0"]
-            return prefix + "".join(f" {n} {rows[i]}\n" for n, i in enumerate(order, 1)) + " -----\n"
+            return (
+                prefix + "".join(f" {n} {rows[i]}\n" for n, i in enumerate(order, 1)) + " -----\n"
+            )
     else:
         prefix = geometry.split(" O 0 0 0")[0]
 
         def frame(order):
             rows = ["O 0 0 0", "F 1.43 0 0", "H -0.26 0.93 0"]
             return prefix + "".join(f" {rows[i]}\n" for i in order) + "\n"
+
     opt = opt.replace("Multiplicity = 2", "Multiplicity = 1").replace("Mult .... 2", "Mult .... 1")
     opt = opt.replace("0.7540", "0.0000").replace("0.7500", "0.0000")
+    return opt.replace(geometry, frame(order))
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_optimization_three_cycle_maps_child_rows_to_printed_parent_indices(analysis, engine):
+    root, call = analysis
+    opt = _outputs(engine, "a"*64)[0][0]
     parent = root / f"{engine}-HOF.out"
-    parent.write_text(opt.replace(geometry, frame([2, 0, 1])))
+    parent.write_text(_hof_output(engine, opt, [2, 0, 1]))
     reference = root / f"{engine}-OFH.out"
-    reference.write_text(opt.replace(geometry, frame([0, 1, 2])))
+    reference.write_text(_hof_output(engine, opt, [0, 1, 2]))
     options = _example(engine, "optimized_inputs")["parameters"]
     del options["optimization_source"]
     options.update(smiles="OF", charge=0, multiplicity=1)
@@ -4118,3 +4126,119 @@ def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
     stale = run(binding)["rows"][0]
     assert stale["reason"] == "spectral_source_revision_mismatch" and "points" not in stale
     assert stale["sample_shieldings"][0]["shielding_ppm"] == 25.2
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_representative_to_nmr_input_then_recover_selected_spectrum(analysis, engine):
+    root, call = analysis
+    stem = "optimized-nmr-" + engine
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    high = options.pop("single_point_model")
+    options.update(
+        followup_kind="nmr",
+        smiles="OF",
+        charge=0,
+        multiplicity=1,
+        geometry_review={"rmsd_angstrom": 0.001},
+    )
+    gaussian = engine == "gaussian"
+    water = "SCRF=(PCM,Solvent=Water)" if gaussian else "CPCM(Water)"
+    accuracy = "SCF=Tight" if gaussian else "TightSCF"
+    options["electronic_model"].update(
+        environment="Water", solvation_model="PCM" if gaussian else "CPCM"
+    )
+    text = _outputs(engine, "b" * 64)[0][0].replace(" Opt\n", f" Opt {water} {accuracy}\n")
+    log = root / (stem + ".out")
+    log.write_text(_hof_output(engine, text, [2, 0, 1]))
+    source = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    source.update(path=log.name, atom_map=[1, 2, 0])
+    review = call(
+        operation="output_summaries",
+        output_path=stem + ".json",
+        output_stem=stem,
+        parameters=dict(sources=[source], optimization_review={engine: options}),
+    )
+    assert review["optimization_counts"]["ready"] == 1, review
+    chosen = review["representative_selections"][engine]
+    prepare = dict(
+        operation="conformer_inputs",
+        engine=engine,
+        output_stem=stem,
+        source_path=review["path"],
+        parameters=dict(optimization_selection=chosen),
+    )
+    (candidate,) = call(**prepare)["candidates"]
+    assert set(candidate["artifacts"]) == {"nmr"}
+    deck = root / candidate["artifacts"]["nmr"]["path"]
+    contents = deck.read_text()
+    assert water in contents and accuracy in contents and "0 1\n" in contents
+    assert "Freq" not in contents and " MP2" not in contents and " Opt" not in contents
+    assert "0.930000" in contents and candidate["candidate_id"] in contents
+    assert "%chk" not in contents and (gaussian or "NoAutoStart" in contents)
+    route = next(
+        line for line in contents.splitlines() if line.startswith("#" if gaussian else "!")
+    )
+    output = root / (stem + "-child.out")
+    body = _nmr_log(engine).split("\n", 1)[1].replace("6" * 64, candidate["candidate_id"])
+    body = _hof_output(engine, body, [0, 1, 2])
+    old_site, new_site = (
+        (" 2 H Isotropic", " 3 H Isotropic") if gaussian else (" 1 H 25.2", " 2 H 25.2")
+    )
+    body = body.replace(old_site, new_site)
+    output.write_text(route + "\n" + body)
+    spec = dict(
+        candidate["review_sources"]["nmr"],
+        path=output.name,
+        max_rmsd_angstrom=0.001,
+        element="H",
+        reference_name="synthetic",
+        reference_method="HF",
+        reference_basis="def2-SVP",
+        reference_ppm=31.2,
+        fwhm=0.1,
+        options={"samples": 101},
+    )
+
+    def reread(**changes):
+        return call(operation="spectra_batch", parameters=dict(sources=[{**spec, **changes}]))[
+            "rows"
+        ][0]
+
+    plot = stem + ".plot.json"
+    report = call(operation="spectra_batch", parameters=dict(sources=[spec]), plot_path=plot)
+    checked = report["rows"][0]
+    assert checked["status"] == "available", checked
+    assert checked["nmr_followup"]["candidate_id"] == candidate["candidate_id"]
+    assert checked["nmr_followup"]["rmsd_angstrom"] < 1e-6
+    assert checked["sticks"][0]["x"] == pytest.approx(6)
+    assert checked["sticks"][0]["atom_index"] == 2
+    assert checked["sticks"][0]["optimization_atom_index"] == 0
+    assert checked["nmr_followup"]["atom_map"] == [1, 2, 0]
+    (dataset,) = json.loads((root / plot).read_bytes())["datasets"]
+    assert dataset["source"]["spectrum_parameters"]["nmr_followup"] == checked["nmr_followup"]
+    path = stem + ".xlsx"
+    call(operation="export_data", document=report, output_path=path, format="xlsx")
+    book = load_workbook(root / path, read_only=True)
+    columns, values = book["Sticks"].values
+    assert values[columns.index("optimization_atom_index")] == 0
+    columns, values = book["Spectra"].values
+    assert json.loads(values[columns.index("nmr_followup")]) == checked["nmr_followup"]
+    book.close()
+    assert reread(max_rmsd_angstrom=0)["reason"] == "positive_nmr_followup_rmsd_required"
+    output.write_text(route.replace("Water", "Ethanol") + "\n" + body)
+    assert reread()["reason"] == "solvation_keywords_not_confirmed"
+    output.write_text(route + "\n" + body.replace(new_site, old_site))
+    assert reread()["reason"] == "nmr_followup_shielding_atom_mismatch"
+    output.write_text(route + "\n" + body.replace("0.93", "0.88"))
+    assert reread()["reason"] == "nmr_followup_geometry_mismatch"
+    output.write_text(route + "\n" + body.replace(candidate["candidate_id"], "a" * 64))
+    assert reread()["reason"] == "nmr_followup_candidate_mismatch"
+    output.write_text(route + "\n" + body)
+    direct = dict(candidate["followup_parameters"], single_point_model=high)
+    mixed = call(operation="conformer_inputs", engine=engine, output_stem=stem, parameters=direct)
+    assert mixed["blockers"] == ["choose_nmr_or_thermal_followup"]
+    deck.write_text("different")
+    assert reread()["reason"] == "nmr_followup_input_revision_mismatch"
+    assert "path_conflict" in call(**prepare)["blockers"][0]
+    assert deck.read_text() == "different"

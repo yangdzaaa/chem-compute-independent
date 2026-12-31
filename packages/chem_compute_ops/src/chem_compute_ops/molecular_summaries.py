@@ -470,6 +470,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if any(not isinstance(item, dict) or not isinstance(item.get("followup_parameters"), dict)
            for item in planned):
         raise ValueError("generated_followups_required")
+    if any(item["followup_parameters"].get("followup_kind") == "nmr" for item in planned):
+        raise ValueError("frequency_followups_required_for_thermochemistry")
     keys = [item["candidate_id"] for item in planned]
     if len(set(keys)) != len(keys):
         raise ValueError("duplicate_optimized_geometry_selected")
@@ -756,7 +758,7 @@ def summaries(service, request):
             if isinstance(spec, dict)
             else spec
         )
-        if ("followup_review" in p and isinstance(parsing_spec, dict)
+        if (isinstance(parsing_spec, dict) and ("followup_review" in p or (reviewing and "atom_map" in spec))
                 and parsing_spec.get("level") in ("SCF", "FINAL")):
             parsing_spec.setdefault("include_evidence", True)
         operation = identity(parsing_spec)

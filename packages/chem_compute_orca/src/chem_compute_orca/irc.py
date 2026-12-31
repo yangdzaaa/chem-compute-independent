@@ -89,6 +89,11 @@ def render_continuation(record, role, settings, segment):
         else:
             candidate = optimized_candidate(record, seed, settings)
             record["optimized_candidate"] = candidate
+        if role == "optimization" and settings.get("followup_kind") == "nmr":
+            return {"nmr": conformer_input(
+                {**seed, "candidate_id": candidate["candidate_id"]},
+                {**settings, "keywords": f"{method_basis} NMR NoAutoStart"},
+            )}
         routes = {"frequency": f"{method_basis} Freq NoAutoStart"}
         if high:
             base = independent_model if role == "optimization" else method_basis

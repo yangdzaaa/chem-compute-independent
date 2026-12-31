@@ -31,6 +31,10 @@ def optimized_candidate(record: Row, seed: Row, settings: Row) -> Row:
         "atom_maps": [order],
     }, single_frame=True)
     seed.update(atomnos=row["atomnos"], coordinates=row.pop("coordinates"))
+    if settings.get("followup_kind") == "nmr":
+        row["nmr_coordinates_angstrom"] = [
+            [float(x) for x in line.split()[1:]] for line in seed["coordinates"].splitlines()
+        ]
     row["spin_check"] = check_spin(record, settings.get("spin_tolerance"))
     return row
 
@@ -63,6 +67,12 @@ def validated_followup(
     resources = {"gaussian": {"memory", "nprocshared"}, "orca": {"nprocs", "maxcore_mb"}}[engine]
     allowed = {"optimization_source", "electronic_model", "single_point_model", "smiles", "spin_tolerance",
                "charge", "multiplicity"} | resources
+    if "followup_kind" in params:
+        if params["followup_kind"] != "nmr" or "single_point_model" in params:
+            raise ValueError("choose_nmr_or_thermal_followup")
+        if not {"charge", "multiplicity"} <= params.keys():
+            raise ValueError("expected_optimization_electronic_state_required")
+        allowed.add("followup_kind")
     if params.keys() - allowed:
         raise ValueError("unsupported_optimization_followup_option")
     if not isinstance(pin, dict) or not all(pin.get(key) for key in ("path", "expected_sha256", "expected_segment_sha256")):
@@ -102,6 +112,18 @@ def save_followup(
     row["artifacts"] = {
         role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
     }
+    if "nmr" in inputs:
+        model = request["parameters"]["electronic_model"]
+        deck = row["artifacts"]["nmr"]
+        row["review_sources"] = {"nmr": {
+            "engine": engine, "kind": "nmr",
+            **{key: model[key] for key in ("method", "basis", "environment", "solvation_model") if key in model},
+            "nmr_followup": {
+                "candidate_id": row["candidate_id"], "parameters": request["parameters"],
+                "input": deck,
+            },
+        }}
+        return
     row["review_sources"] = child_sources(engine, row["candidate_id"], inputs, request["parameters"])
 
 
@@ -127,3 +149,62 @@ def followup_inputs(
         "status": "complete", "engine": engine, "source_path": path, "source_sha256": digest,
         "optimization_source": pin, "reader": version, "candidates": [row], "scientifically_qualified": False,
     }}
+
+
+def verify_nmr_followup(
+    spec: Row, observed: Row, route: str, read: Callable[[str], tuple[bytes, str]],
+    reader: Callable[..., Row],
+) -> Row:
+    """Regenerate the reviewed deck in memory. A copied output title cannot establish geometry."""
+    from .molecular_analysis import finite
+    from .molecular_irc import _rmsd
+
+    pin = spec["nmr_followup"]
+    if not isinstance(pin, dict) or set(pin) != {"input", "parameters", "candidate_id"} or spec["kind"] != "nmr":
+        raise ValueError("generated_nmr_followup_required")
+    tolerance = spec.get("max_rmsd_angstrom")
+    if tolerance is None or not finite(tolerance) or tolerance <= 0:
+        raise ValueError("positive_nmr_followup_rmsd_required")
+    settings = pin["parameters"]
+    if settings.get("followup_kind") != "nmr" or any(
+        spec.get(k) != settings["electronic_model"].get(k)
+        for k in ("environment", "solvation_model", "method", "basis")
+    ):
+        raise ValueError("nmr_followup_model_mismatch")
+    engine = spec["engine"]
+    request = {"engine": engine, "output_stem": "review", "parameters": settings}
+    candidate, inputs = validated_followup(request, read, reader)
+    content, digest = read(pin["input"]["path"])
+    if digest != pin["input"]["sha256"] or content != inputs["nmr"].encode():
+        raise ValueError("nmr_followup_input_revision_mismatch")
+    prefix = "#" if engine == "gaussian" else "!"
+    expected = next(line for line in inputs["nmr"].splitlines() if line.startswith(prefix))
+    if " ".join(expected.casefold().split()) != route.casefold():
+        raise ValueError("nmr_followup_route_mismatch")
+    if observed["sample_count"] != 1:
+        raise ValueError("one_nmr_followup_sample_required")
+    path = observed["path"]
+    record = reader(
+        path, read(path)[0], segment_index=observed["segment"], irc_role="single_point",
+        summary_level="SCF" if engine == "gaussian" else "FINAL",
+    )
+    if candidate["candidate_id"] != pin["candidate_id"] or record.get("echoed_candidate_id") != pin["candidate_id"]:
+        raise ValueError("nmr_followup_candidate_mismatch")
+    if list(record["state"]) != [candidate["charge"], candidate["multiplicity"]]:
+        raise ValueError("nmr_followup_state_mismatch")
+    spin = check_spin(record, settings.get("spin_tolerance"))
+    if any(list(numbers) != candidate["atomnos"] for numbers, _ in record["frames"]):
+        raise ValueError("nmr_followup_atom_order_mismatch")
+    distances = [
+        _rmsd(candidate["atomnos"], candidate["nmr_coordinates_angstrom"], xyz)
+        for _, xyz in record["frames"]
+    ]
+    if not distances or any(not finite(rmsd) or rmsd > tolerance for rmsd in distances):
+        raise ValueError("nmr_followup_geometry_mismatch")
+    return {
+        "candidate_id": pin["candidate_id"], "atom_map": candidate["atom_map"],
+        "charge": candidate["charge"], "multiplicity": candidate["multiplicity"],
+        "input_path": pin["input"]["path"], "input_sha256": digest,
+        "optimization_source": settings["optimization_source"], "spin_check": spin,
+        "atomnos": candidate["atomnos"], "rmsd_angstrom": max(distances), "max_rmsd_angstrom": tolerance,
+    }
