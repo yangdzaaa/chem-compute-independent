@@ -1031,6 +1031,22 @@ identifiers and substitute that token for `since_token` below.
   }}}}}
 ```
 
+**每参考位分子数与位点占比 / site-pool accounting.** Here `coverage` is a
+species amount per reference site, not generally a fraction of a specific
+site type. Inspect `kinetic_sweep_options.metrics.site_fraction.species_by_pool`
+for supported names. For one pool replace `"metric":"coverage"` with
+`"metric":"site_fraction","site_pool":"M"` in the example. Use the same
+selection for `page.plot` or the recorded CSV/plot below. For example, if
+a species uses two M sites and one X, capacities are 4 M and 1 X per
+reference site, and the amount is 0.7, its fractions are 0.35 (M) and
+0.70 (X). Do not sum across pools. A named vacancy can be selected just
+like an adsorbate; its fraction is vacant, not adsorbate-covered.
+`pool_contributions` includes vacancies. Their sum `pool_amount` minus
+`pool_capacity` is `pool_residual`, in sites per reference site. Missing
+participants or a failed balance leave the fraction blank; no clipping or
+renormalization. Site closure alone proves neither elemental closure nor
+steady state.
+
 The anchor `task_id` selects the grid. Instead of a common prefix, use
 `page_ids:["part-b","part-c"]` for an explicit selection. With neither,
 only the anchor is read. Inspect `kinetic_sweep.status`, `excluded_pages`,

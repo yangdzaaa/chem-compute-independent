@@ -9,6 +9,7 @@ from chem_compute_core.electrochemistry import nernst_ev_per_ph
 from pydantic import Field
 
 from .kinetic_handoff import Input, Name
+from .kinetic_site_pool import project_pool, selected_pool, site_pools
 from .kinetic_sweep import CONTROL_METRICS, SweepPlot, _page_plot, _series_labels, recorded_controls
 
 
@@ -81,6 +82,13 @@ def _review_products(context: dict[str, Any], record: dict[str, Any]) -> list[st
     return names
 
 
+def _pools(page: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    # Earlier pages predate the compact post-binding site inventory.
+    if "site_pools" in page:
+        return dict(page["site_pools"])
+    return site_pools(record.get("item", {}).get("handoff", {}))
+
+
 def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None) -> dict[str, Any]:
     """Only inspect the anchor page. A grid declaration is not a saved observation."""
     context = page.get("condition_context")
@@ -113,6 +121,15 @@ def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None)
             option = SweepPlot.model_validate(dict(metric=metric, species=names[0], axis=next(iter(axes))))
             label, unit = option.value_axis()
             metrics[metric] = dict(label=label, unit=unit, species=names[:12], species_count=len(names))
+    if "coverage" in metrics:
+        available = {
+            name: sorted(data["site_weights"])[:12] for name, data in _pools(page, record or {}).items()
+            if any(data["site_weights"].keys() <= row["prediction"].get("coverage", {}).keys() for row in rows)
+        }
+        if available:
+            names = sorted(available)[:12]
+            metrics["site_fraction"] = dict(unit="fraction", site_pools=names, pool_count=len(available),
+                                             species_by_pool={k: available[k] for k in names})
     products = _review_products(context, record or {})
     if axes and products and len(products) >= 2 and len(products) == len(set(products)):
         option = SweepPlot.model_validate(dict(
@@ -226,6 +243,8 @@ def recorded_sweep(
     if options.metric == "net_product_selectivity" and not context.get("review_products"):
         context["review_products"] = _review_products(context, records[anchor])
     options = options.resolved(context)
+    if options.site_pool:
+        context.update(selected_pool(_pools(base, records[anchor]), options.site_pool, options.species))
     if options.potential_scale:
         context["potential_scale"] = options.potential_scale
     total = base["total_conditions"]
@@ -243,9 +262,16 @@ def recorded_sweep(
         if _identity(page, record) != identity:
             excluded[key] = "different_grid_or_reference"
             continue
+        if options.site_pool and _pools(page, record).get(options.site_pool) != {
+            k: context[k] for k in ("pool_capacity", "site_weights")
+        }:
+            excluded[key] = "different_or_missing_site_pool"
+            continue
         sources[key] = [page["offset"], page["offset"] + page["attempted_conditions"] - 1]
         for raw in page["conditions"]:
             index = raw["index"]
+            if options.site_pool:
+                raw = project_pool(raw, context, options.species)
             row = _observation(raw, options)
             if index in rows:
                 if row == rows[index]:
@@ -301,7 +327,7 @@ def recorded_sweep(
             )
     count = sum(len(points) for points in groups.values())
     status = "unavailable" if not count else "partial" if count < total or excluded else "ok"
-    plot = SweepPlot(axis=options.axis, metric=options.metric, species=options.species,
+    plot = SweepPlot(axis=options.axis, metric=options.metric, species=options.species, site_pool=options.site_pool,
                      activity_species=options.activity_species, transition_state=options.transition_state,
                      products=options.products, electron_equivalents=options.electron_equivalents)
     result = dict(
@@ -319,7 +345,8 @@ def recorded_sweep(
         result["definition"] = "-k_B T d ln(target) / d G_TS; fixed state energies"
         result["target"] = ("net molar share of reviewed products"
                             if options.metric == "degree_of_selectivity_control" else "net product rate")
-    if options.axis == "activity" or options.metric == "net_product_selectivity" or options.metric in CONTROL_METRICS:
+    if (options.site_pool or options.axis == "activity"
+            or options.metric == "net_product_selectivity" or options.metric in CONTROL_METRICS):
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
     if options.compare:
         result["comparison"] = comparison

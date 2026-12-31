@@ -16,6 +16,7 @@ from .kinetic_conditions import (
     with_reservoir_activities,
 )
 from .kinetic_handoff import Input, Name
+from .kinetic_site_pool import project_pool, selected_pool, site_pools
 from .open_kinetics import OpenNetwork, Positive, attach_neb_evidence
 
 
@@ -91,14 +92,20 @@ class SweepPlot(Input):
     )
     metric: Literal[
         "coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s", "net_product_selectivity",
-        "degree_of_rate_control", "degree_of_selectivity_control",
+        "degree_of_rate_control", "degree_of_selectivity_control", "site_fraction",
     ]
     species: Name
+    site_pool: Name | None = Field(
+        default=None, description="site_fraction only: original site pool for species amount * pool weight / capacity. "
+        "Use coverage for the unweighted molecular amount per reference site.",
+    )
     transition_state: Name | None = None
     products: list[Name] | None = None
     electron_equivalents: dict[Name, Positive] | None = None
 
     def resolved(self, context: dict[str, Any]) -> Self:
+        if (self.metric == "site_fraction") != (self.site_pool is not None):
+            raise ValueError("site_pool_required_only_for_site_fraction")
         if (self.axis == "activity") != (self.activity_species is not None):
             raise ValueError("activity_species_required_only_for_activity_axis")
         if (self.metric in CONTROL_METRICS) != (self.transition_state is not None):
@@ -161,6 +168,8 @@ class SweepPlot(Input):
         if self.metric in CONTROL_METRICS:
             label = "Net rate control" if self.metric == RATE_CONTROL else "Net molar selectivity control"
             return f"{label}: {self.transition_state}", "dimensionless"
+        if self.metric == "site_fraction":
+            return f"Share of {self.site_pool} sites: {self.species}", "fraction"
         if self.metric == "coverage":
             return "Surface amount", "1/reference site"
         if self.metric == "reservoir_formation_per_site_s":
@@ -361,6 +370,8 @@ def _page_plot(
     omitted = []
     for original in rows:
         row = original if "barrier_contrast" in context else plot.project(original)
+        if plot.site_pool:
+            row = project_pool(row, context, plot.species)
         prediction = row.get("prediction", {})
         if row[plot.axis] is None or plot.species not in prediction.get(plot.metric, {}):
             omitted.append(row["index"])
@@ -486,6 +497,10 @@ def condition_sweep(data, solve):
     cfg, base, grid_sha256, channels = prepare_sweep(data)
     context = _condition_context(cfg)
     grid, page = cfg.condition_sweep, cfg.page
+    pools = site_pools(base)
+    plot_context = context
+    if page.plot and page.plot.site_pool:
+        plot_context = {**context, **selected_pool(pools, page.plot.site_pool, page.plot.species)}
     cases = grid.temperatures or [None]
     convention = cfg.che or cfg.potential_response
     potentials = grid.potentials_v or [convention.potential_v if convention else None]
@@ -601,8 +616,8 @@ def condition_sweep(data, solve):
         normalization="per_reference_site",
         scientific_qualification="not_evaluated",
         conditions=rows,
-        condition_context=context,
+        condition_context=context, site_pools=pools,
         **({"neb_reference": _neb_summary(cfg, channels)} if channels else {}),
-        **({"plot": _page_plot(page.plot, rows, context, grid_sha256, total)} if page.plot else {}),
+        **({"plot": _page_plot(page.plot, rows, plot_context, grid_sha256, total)} if page.plot else {}),
         next_cursor=cursor.model_dump() if cursor else None,
     )

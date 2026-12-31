@@ -109,6 +109,10 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             "gross_formation_per_site_s", "denominator_per_site_s", "selectivity_sigma", "split",
         ])
     context = report["condition_context"]
+    if "site_pool" in report:
+        shared.update({k: context[k] for k in ("site_pool", "pool_unit", "pool_capacity", "site_weights")})
+        if "barrier_contrast" not in report:
+            fields.extend(["surface_amount", "pool_amount", "pool_residual", "pool_contributions"])
     shared.update({k: context[k] for k in (
         "barrier_hypothesis", "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
     ) if k in context})
