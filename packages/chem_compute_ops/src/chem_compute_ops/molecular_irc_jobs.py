@@ -10,6 +10,7 @@ from typing import Any
 from chem_compute_core.molecular_analysis import finite, identity
 from chem_compute_core.molecular_irc import (
     ROLES,
+    PathReader,
     _rmsd,
     assess_paths,
     cartesian_imaginary_mode,
@@ -299,6 +300,74 @@ def _task_log(service: Any, engine: str, spec: dict[str, Any]) -> dict[str, Any]
     return {**spec, "path": path, "segment_index": segment, "expected_sha256": digest}
 
 
+def check_irc_request(
+    request: dict[str, Any], parameters: dict[str, Any], read: PathReader,
+) -> dict[str, Any]:
+    """Keep one requested direction in memory until the four-source match is complete."""
+    selection = (request.get("parameters") or {}).get("path_scene")
+    if selection is None:
+        return assess_paths(parameters, read)
+    selected: dict[str, Any] = {}
+
+    def collect(spec: dict[str, Any], role: str) -> dict[str, Any]:
+        record = read(spec, role)
+        if isinstance(selection, dict) and selection.get("direction") == role and role in ROLES[:2]:
+            selected["frames"] = record["frames"]
+        return record
+
+    checked = assess_paths(parameters, collect)
+    try:
+        checked["path_scene"] = _branch_scene(request["engine"], selection, checked, selected)
+    except ValueError as exc:
+        checked["path_scene"] = {"status": "blocked", "reason": str(exc)}
+    return checked
+
+
+def _branch_scene(
+    engine: str, selection: dict[str, Any], report: dict[str, Any], selected: dict[str, Any],
+) -> dict[str, Any]:
+    from chem_compute_core.molecular_scene import MolecularScene
+
+    if report["status"] != "matched" or "electronic_model" not in report:
+        raise ValueError("irc_scene_requires_matched_endpoints_and_model")
+    if not selected or set(selection) - {"direction", "path_frame_index"}:
+        raise ValueError("irc_scene_requires_one_path_direction")
+    role = selection["direction"]
+    record = report["records"][role]
+    size = record["frame_count"]
+    index = selection.get("path_frame_index", 0)
+    if type(index) is not int or not 0 <= index < size or size > 10000:
+        raise ValueError("invalid_irc_scene_frame_or_size")
+    if len(record["points"]) != size - 1:
+        raise ValueError("irc_scene_point_count_mismatch")
+    path_frames = [{"kind": "origin", "path_frame_index": 0}]
+    for i, point in enumerate(record["points"], 1):
+        row = {"kind": "path_point", "printed_point": point, "path_frame_index": i}
+        if "irc_iterations" in record:
+            row.update(record["irc_iterations"][i - 1], kind="iteration")
+        path_frames.append(row)
+    source = {
+        "engine": engine, "direction": role, "endpoint": report["assignment"][role],
+        "unit": "angstrom", "path_frames": path_frames,
+        "scientifically_qualified": False,
+        **{k: report[k] for k in ("charge", "multiplicity", "electronic_model", "energy_scope",
+                                 "isotope_masses_amu", "layer_model") if k in report},
+        **{k: record[k] for k in ("path", "sha256", "segment", "reader", "atom_map", "trajectory",
+                                 "checkpoint_origin", "spin_check") if k in record},
+        "witnesses": {
+            name: {k: rec[k] for k in ("path", "sha256", "segment", "trajectory", "atom_map", "optimization")
+                   if k in rec}
+            for name, rec in report["records"].items()
+        },
+    }
+    scene = MolecularScene(
+        scene_id="irc." + identity(source), atomnos=report["atomnos"], source=source,
+        title=f"{engine} IRC: {role} to {source['endpoint']}", frame_index=index,
+        frames=mapped_frames(selected, record["atom_map"], report["atomnos"], role).tolist(),
+    )
+    return {"status": "available", "scene_identity": scene.identity(), "document": scene.model_dump(mode="json")}
+
+
 def _next_jobs(service, request, settings, stem):
     engine = request["engine"]
     version, reader = service.readers[engine]
@@ -457,8 +526,12 @@ def _next_jobs(service, request, settings, stem):
         result["single_points"] = {"status": "waiting_for_endpoints"}
     if request.get("plot_path"):
         result["plot"] = {"status": "blocked", "reason": "irc_plot_requires_matched_endpoints"}
+    if request["parameters"].get("path_scene") is not None:
+        result["path_scene"] = {"status": "blocked", "reason": "irc_scene_requires_matched_endpoints_and_model"}
     if set(sources) == set(ROLES):
-        checked = assess_paths(handoff, lambda _, role: dict(evidence[role]))
+        checked = check_irc_request(request, handoff, lambda _, role: dict(evidence[role]))
+        if "path_scene" in checked:
+            result["path_scene"] = checked["path_scene"]
         result["endpoint_check"] = {
             key: checked[key] for key in ("status", "blockers", "assignment", "failed_source", "recovery")
             if key in checked

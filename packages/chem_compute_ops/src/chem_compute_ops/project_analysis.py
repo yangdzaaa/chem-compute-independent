@@ -298,7 +298,7 @@ class ProjectAnalysisService:
                 from chem_compute_ops.molecular_irc_jobs import prepare_irc_jobs
 
                 return prepare_irc_jobs(self, request)
-            from chem_compute_core.molecular_irc import assess_paths
+            from .molecular_irc_jobs import check_irc_request
 
             engine = request["engine"]
             version, reader = self.readers[engine]
@@ -312,7 +312,7 @@ class ProjectAnalysisService:
                 record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role, **extra)
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
-            result = assess_paths(request.get("parameters") or {}, read)
+            result = check_irc_request(request, request.get("parameters") or {}, read)
             if request.get("plot_path"):
                 from .molecular_plots import save_irc_plot
 

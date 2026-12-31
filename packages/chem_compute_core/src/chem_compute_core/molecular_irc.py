@@ -301,8 +301,11 @@ def stereo_sign(numbers, record, center):
     return 1 if volume > 0 else -1
 
 
-def assess_paths(parameters, read):
-    result = {"status": "blocked", "scientifically_qualified": False, "records": {}, "blockers": []}
+PathReader = Callable[[dict[str, Any], str], dict[str, Any]]
+
+
+def assess_paths(parameters: dict[str, Any], read: PathReader) -> dict[str, Any]:
+    result: dict[str, Any] = {"status": "blocked", "scientifically_qualified": False, "records": {}, "blockers": []}
     try:
         _match(parameters, read, result)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:

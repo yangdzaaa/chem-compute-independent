@@ -1906,8 +1906,17 @@ def test_irc_iteration_plot_keeps_displaced_orca_points_separate_from_the_ts(ana
     assert exported["figure_identity"] == call(tool=tool, operation="validate", document=graph)["figure_identity"]
     prepare = _example("orca", "irc_barrier")
     prepare.update(plot_path="orca-verified.plot.json", output_stem="orca-iteration-study")
+    prepare["parameters"]["path_scene"] = dict(direction="reverse", path_frame_index=1)
     checked = call(**prepare)
     assert checked["plot"]["status"] == "saved"
+    scene = checked["path_scene"]["document"]
+    assert [frame[2][0] for frame in scene["frames"]] == [1.4, 1.3, 1.08]
+    origin, displaced, last = scene["source"]["path_frames"]
+    assert "energy_hartree" not in origin and origin["kind"] == "origin"
+    assert displaced["iteration"] == 0 and displaced["path_frame_index"] == scene["frame_index"]
+    assert displaced["energy_hartree"] == values["reverse"][0]
+    assert last["energy_hartree"] == values["reverse"][1]
+    assert scene["source"]["trajectory"]["path"] == trajectories["reverse"].name
     thermal = call(**checked["reaction_request"])
     assert thermal["status"] == "complete"
     workbook = "irc-iterations.xlsx"
@@ -1934,3 +1943,51 @@ def test_irc_iteration_plot_keeps_displaced_orca_points_separate_from_the_ts(ana
     plain = call(**comparison)
     assert plain["status"] == "matched" and plain["plot"]["status"] == "blocked"
     assert not (root / comparison["plot_path"]).exists()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_matched_irc_scene_reuses_actual_direction_frames_and_mapped_atom_order(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_irc import request
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, engine)
+    check = request(engine)
+    params = check["parameters"]
+    params["electronic_model"] = dict(method="HF", basis="def2-SVP", environment="gas")
+    params["atomnos"] = [1, 6, 8]
+    params["expected_bonds"] = {"reactant": [[0, 1]], "product": [[0, 2]]}
+    for spec in params["sources"].values():
+        spec["atom_map"] = [2, 0, 1]
+    original = call(**check)
+    assert original["status"] == "matched"
+    assert "path_scene" not in original
+    assert "frames" not in original["records"]["forward"]
+    params["path_scene"] = dict(direction="forward", path_frame_index=1)
+    report = call(**check)
+    scene = report["path_scene"]["document"]
+    assert scene["atomnos"] == [1, 6, 8]
+    assert scene["frame_index"] == 1
+    assert [frame[0][0] for frame in scene["frames"]] == [1.4, 1.5, 1.85]
+    assert scene["frames"][-1] == report["records"]["forward"]["last_angstrom"]
+    source = scene["source"]
+    assert source["endpoint"] == "product"
+    assert source["atom_map"] == [2, 0, 1]
+    assert source["multiplicity"] == 2 and source["electronic_model"] == params["electronic_model"]
+    assert source["path_frames"][0]["kind"] == "origin"
+    assert source["path_frames"][1]["printed_point"] == 1
+    assert source["sha256"] == original["records"]["forward"]["sha256"]
+    path = f"{engine}-branch.scene.json"
+    assert call(operation="save", path=path, document=scene)["status"] == "saved"
+    assert call(operation="load", path=path)["document"] == scene
+    view = call(operation="render", path=path, output_stem=f"{engine}-path-frame", formats=["svg"])
+    assert view["scene_identity"] == report["path_scene"]["scene_identity"]
+    params["path_scene"]["path_frame_index"] = 3
+    assert call(**check)["path_scene"]["status"] == "blocked"
+    params["path_scene"]["path_frame_index"] = 1
+    params["sources"]["reverse"]["expected_sha256"] = original["records"]["reverse"]["sha256"]
+    reverse = root / "reverse.out"
+    reverse.write_text(reverse.read_text().replace("1.5", "1.35"))
+    stale = call(**check)
+    assert stale["status"] == "blocked"
+    assert "document" not in stale["path_scene"]
