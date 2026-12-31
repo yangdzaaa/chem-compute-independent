@@ -195,6 +195,56 @@ def _symmetry_alignment(
     return compare
 
 
+def _mass_record(raw: bytes, atoms: Atoms) -> dict[str, Any] | None:
+    """Keep ExtXYZ evidence in source order, distinguishing printed defaults from overrides."""
+    from decimal import Decimal
+
+    from ase.data import atomic_masses, atomic_masses_legacy
+
+    from .project_structure_declarations import xyz_header
+
+    names = [name for name in atoms.arrays if name.lower() in {"mass", "masses"}]
+    if not names:
+        return None
+    if len(names) != 1:
+        raise ValueError("ambiguous_candidate_mass_columns")
+    field = names[0]
+    values = atoms.arrays[field]
+    if (values.shape != (len(atoms),) or values.dtype.kind not in "fiu"
+            or not np.isfinite(values).all() or (values <= 0).any()):
+        raise ValueError("positive_candidate_masses_required")
+    lines = raw.decode().splitlines()
+    properties = xyz_header(lines[1])["Properties"].split(":")
+    offset = 0
+    for column in range(0, len(properties), 3):
+        if properties[column] == field:
+            break
+        offset += int(properties[column + 2])
+    else:
+        raise ValueError("candidate_mass_column_not_found")
+    distinct = []
+    printed = []
+    defaults = atomic_masses[atoms.numbers].tolist()
+    for i, z in enumerate(atoms.numbers):
+        # Use the actual token, including trailing zeros. A rounded standard
+        # mass is not evidence that the user assigned a particular isotope.
+        token = Decimal(lines[2 + i].split()[offset])
+        printed.append(str(token))
+        exponent = token.as_tuple().exponent
+        if not isinstance(exponent, int):
+            raise ValueError("positive_candidate_masses_required")
+        half_unit = Decimal("0.5").scaleb(min(0, exponent))
+        standard = [float(defaults[i])]
+        if z < len(atomic_masses_legacy):
+            standard.append(float(atomic_masses_legacy[z]))
+        if not any(abs(Decimal(str(v)) - token) <= half_unit for v in standard if math.isfinite(v)):
+            distinct.append(i)
+    return dict(column=field, source_masses_dalton=values.tolist(), printed_masses=printed,
+                ase_default_masses_dalton=defaults,
+                nondefault_source_indices=distinct, comparison="ASE current or legacy at printed precision",
+                deck_mass_transfer="none")
+
+
 def candidates(
     raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False, sd: bool = False,
 ) -> Iterator[dict[str, Any]]:
@@ -249,6 +299,7 @@ def candidates(
         ):
             raise ValueError("positive_degeneracy_per_frame_required")
         order = list(range(len(z))) if maps is None else maps[i]
+        mass_record = None
         try:
             if sd:
                 atoms, metadata = sd_atoms(raw[start:end], 0)
@@ -262,8 +313,9 @@ def candidates(
                     raise ValueError("candidate_deck_cannot_preserve_sd_isotopes")
             else:
                 atoms, metadata = read_xyz_record(raw[start:end], 0)
+                mass_record = _mass_record(raw[start:end], atoms)
             if symmetry and (
-                "masses" in atoms.arrays
+                (mass_record is not None and mass_record["nondefault_source_indices"])
                 or any(a["atom_map_number"] or a["isotope"] for a in metadata.get("atom_properties", []))
             ):
                 raise ValueError("symmetry_review_requires_unlabelled_atoms")
@@ -285,6 +337,8 @@ def candidates(
             charge=q,
             multiplicity=m,
         )
+        if mass_record is not None:
+            row["mass_record"] = mass_record
         if sd:
             # The original CTAB and any parent mapping stay in SD record order.
             # atom_map indexes these atoms in the generated deck's order.
@@ -481,6 +535,7 @@ def _preview_scene(
                         "atom_map",
                         "screening_energy",
                         "declared_native_frame",
+                        "mass_record",
                         "sd_record",
                         "degeneracy",
                     )
@@ -529,6 +584,14 @@ def conformer_scene_xyz(
         binding = origin["mode_binding"]
         charge, multiplicity = binding["state"]
         frame_record = {"atom_map": binding["atom_map"], "frame_index": origin["frame_index"]}
+        motion = origin.get("mode_motion", {}).get("atoms", [])
+        if extended and any(item.get("mass_dalton") is not None for item in motion):
+            if len(motion) != len(scene.atomnos) or any(item.get("mass_dalton") is None for item in motion):
+                raise ValueError("incomplete_mode_atomic_masses")
+            source_masses = [0.] * len(motion)
+            for atom, j in zip(motion, binding["atom_map"], strict=True):
+                source_masses[j] = atom["mass_dalton"]
+            frame_record["mass_record"] = {"source_masses_dalton": source_masses}
         origin = {**origin, "source_sha256": binding["sha256"], "charge": charge, "multiplicity": multiplicity,
                   "frame_sources": [frame_record] * len(scene.frames)}
     records = origin["frame_sources"]
@@ -549,7 +612,16 @@ def conformer_scene_xyz(
         if (type(frame) is not int or frame < 0 or not isinstance(order, list)
                 or any(type(i) is not int for i in order) or sorted(order) != list(range(len(positions)))):
             raise ValueError("conformer_scene_parent_mapping_invalid")
+        mass_record = record.get("mass_record", {}) if extended else {}
+        masses = mass_record.get("source_masses_dalton")
+        printed = mass_record.get("printed_masses", masses) or []
         properties = "species:S:1:pos:R:3" + (":source_index:I:1" if extended else "")
+        if masses is not None:
+            if not isinstance(printed, list) or len(printed) != len(scene.atomnos) or any(
+                len(str(v).split()) != 1 or not math.isfinite(float(v)) or float(v) <= 0 for v in printed
+            ):
+                raise ValueError("invalid_scene_atomic_masses")
+            properties += ":masses:R:1"
         header = (
             f'Properties={properties} pbc="F F F" charge={charge} multiplicity={multiplicity} '
             f'cc_scene_sha256=sha256:{scene_digest} cc_scene_index={index} '
@@ -576,11 +648,15 @@ def conformer_scene_xyz(
         for z, xyz, parent in zip(scene.atomnos, positions, order, strict=True):
             # ASE's extxyz writer defaults to eight decimals, which can
             # change the identity of ten-decimal candidate input coordinates.
-            lines.append(chemical_symbols[z] + " " + " ".join(map(str, xyz)) + (f" {parent}" if extended else ""))
+            suffix = f" {parent}" if extended else ""
+            if masses is not None:
+                suffix += f" {str(printed[parent]).strip()}"
+            lines.append(chemical_symbols[z] + " " + " ".join(map(str, xyz)) + suffix)
         image = ("\n".join(lines) + "\n").encode()
         restored, _ = read_xyz_record(image, 0)
         if (restored.numbers.tolist() != scene.atomnos or restored.positions.tolist() != positions
                 or restored.info.get("charge") != charge or restored.info.get("multiplicity") != multiplicity
+                or (masses is not None and restored.get_masses().tolist() != [masses[i] for i in order])
                 or (extended and restored.arrays["source_index"].tolist() != order)):
             raise ValueError("conformer_scene_xyz_round_trip_mismatch")
         images.append(image)

@@ -83,11 +83,27 @@ class ProjectAnalysisService:
             rows, metadata = reviewed_candidates(raw, digest, params, sd=sd, source_path=request["source_path"])
         else:
             rows = list(candidates(raw, params, sd=sd))
+        if "geometry_only_mass_sha256" in params and params["geometry_only_mass_sha256"] != digest:
+            raise ValueError("candidate_mass_source_revision_mismatch")
+        labelled = [row["frame_index"] for row in rows if row.get("mass_record", {}).get("nondefault_source_indices")]
+        if labelled:
+            confirmed = params.get("geometry_only_mass_sha256") == digest
+            metadata.update(nondefault_mass_frames=labelled, mass_transfer="geometry_only_not_atomic_masses",
+                            geometry_only_confirmed=confirmed)
+            if not confirmed and not metadata.get("review_only"):
+                for row in rows:
+                    row.pop("coordinates", None)
+                return {"status": "ok", "result": {
+                    **metadata, "engine": engine, "status": "blocked", "review_only": True, "source_sha256": digest,
+                    "source_path": request["source_path"], "candidates": rows, "scientifically_qualified": False,
+                    "blockers": ["candidate_explicit_masses_require_geometry_only_mass_sha256"],
+                }}
         writer = writers[engine]
         if "template_source" in params:
             allowed = {"template_source", "smiles", "charge", "multiplicity", "rmsd_angstrom",
                        "expected_sha256", "atom_maps", "degeneracies", "skip_invalid_frames",
-                       "symmetry_aware", "review_only", "selection", "preview_scene", "screening_energy_unit"}
+                       "symmetry_aware", "review_only", "selection", "preview_scene", "screening_energy_unit",
+                       "geometry_only_mass_sha256"}
             spec = params["template_source"]
             extensions = {"orca": {".inp"}, "gaussian": {".gjf", ".com"}}
             if (params.keys() - allowed or not isinstance(spec, dict)

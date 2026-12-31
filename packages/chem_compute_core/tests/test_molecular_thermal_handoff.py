@@ -6317,7 +6317,9 @@ def test_paired_mode_extxyz_preserves_mapped_masses_and_selected_frame(analysis)
         .replace("def2-SVP", "def2-SVP Freq")
     )
     hess = root / "mapped.hess"
-    hess.write_text(_mode_hess(True).replace("12.011", "13.00335").replace("1.008", "2.01410177812"))
+    hess.write_text(
+        _mode_hess(True).replace("12.011", "13.00335").replace("1.008", "2.01410177812")
+    )
     mode_source = dict(
         path=hess.name, expected_sha256=hashlib.sha256(hess.read_bytes()).hexdigest()
     )
@@ -6346,5 +6348,90 @@ def test_paired_mode_extxyz_preserves_mapped_masses_and_selected_frame(analysis)
         assert frame.info["cc_frequency_cm1"] == -100
         assert frame.info["cc_interpretation"] == "display_offset_not_trajectory"
     assert selected.info["cc_frame_factor"] == -1
+    call(**export, parameters=dict(mode_extrema=True), output_path="labelled-trials.extxyz")
+    for trial in read(root / "labelled-trials.extxyz", index=":"):
+        assert trial.get_masses().tolist() == selected.get_masses().tolist()
     call(**export, parameters=dict(frame_index=3), output_path="motion-plain.xyz")
     assert "masses" not in read(root / "motion-plain.xyz").arrays
+
+
+def test_candidate_explicit_mass_handoff_and_printed_defaults(analysis):
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "oxygen-labelled.extxyz"
+    source = (
+        "2\nProperties=species:S:1:pos:R:3:masses:R:1\nH .97 0 0 2.01410177812\nO 0 0 0 17.99916\n"
+    )
+    path.write_text(source)
+    p = dict(smiles="[OH]", charge=0, multiplicity=2, rmsd_angstrom=0.001, atom_maps=[[1, 0]])
+
+    def prepare(engine="orca", **extra):
+        opts = (
+            dict(keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
+            if engine == "orca"
+            else dict(route="# HF/def2-SVP Opt", nprocshared=1, memory="512MB")
+        )
+        return call(
+            operation="conformer_inputs",
+            engine=engine,
+            source_path=path.name,
+            output_stem=engine + "-labelled",
+            parameters={**p, **opts, **extra},
+        )
+
+    blocked = prepare()
+    assert blocked["status"] == "blocked" and blocked["review_only"]
+    assert blocked["nondefault_mass_frames"] == [0] and not blocked["geometry_only_confirmed"]
+    assert "artifact" not in blocked["candidates"][0]
+    assert not list(root.glob("orca-labelled-*.inp"))
+    review = prepare(review_only=True, preview_scene={})
+    assert review["candidates"][0]["mass_record"]["source_masses_dalton"] == [
+        2.01410177812,
+        17.99916,
+    ]
+    exported = call(
+        operation="export_data",
+        document=review["scene"],
+        format="xyz",
+        output_path="oxygen-view.extxyz",
+    )
+    restored = call(**exported["candidate_preview_template"], engine="orca")
+    assert restored["nondefault_mass_frames"] == [0]
+    assert restored["candidates"][0]["mass_record"]["source_masses_dalton"] == [
+        17.99916,
+        2.01410177812,
+    ]
+    assert restored["source_sha256"] != review["source_sha256"]
+    assert read(root / "oxygen-view.extxyz").get_masses().tolist() == [17.99916, 2.01410177812]
+    for engine in ("orca", "gaussian"):
+        result = prepare(
+            engine, selection=review["selection"], geometry_only_mass_sha256=review["source_sha256"]
+        )
+        assert result["status"] == "complete" and result["geometry_only_confirmed"]
+        row = result["candidates"][0]
+        assert row["mass_record"] == review["candidates"][0]["mass_record"]
+        assert "2.014" not in (root / row["artifact"]["path"]).read_text()
+    assert path.read_text() == source
+    # Rounded H and O, ASE defaults and older atomic weights are ordinary arrays.
+    for h, o in (("1.01", "16.00"), ("1.00800000", "15.99900000"), ("1.00794", "15.9994")):
+        path.write_text(source.replace("2.01410177812", h).replace("17.99916", o))
+        result = prepare()
+        assert result["status"] == "complete"
+        assert result["candidates"][0]["mass_record"]["nondefault_source_indices"] == []
+    assert prepare(geometry_only_mass_sha256=review["source_sha256"])["blockers"] == [
+        "candidate_mass_source_revision_mismatch"
+    ]
+
+    # A rounded standard O and a precise nominal 16.00000000 have the same
+    # float. Preserve the declared precision across the preview round trip.
+    path.write_text(source.replace("2.01410177812", "1.008").replace("17.99916", "16.00000000"))
+    precise = prepare(review_only=True, preview_scene={})
+    exported = call(
+        operation="export_data",
+        document=precise["scene"],
+        format="xyz",
+        output_path="precise.extxyz",
+    )
+    repeated = call(**exported["candidate_preview_template"], engine="orca")
+    assert repeated["candidates"][0]["mass_record"]["nondefault_source_indices"] == [0]
