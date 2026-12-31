@@ -845,3 +845,92 @@ def test_thermal(competition):
     assert check(data)["species"]["A"]["g_ev"] == pytest.approx(0.027211386)
     data["molecular_thermal"]["report"]["conditions"]["temperature_k"] = 310.0
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_sweep_plot_keeps_ph_scale_reference_and_failed_points_through_export(tmp_path):
+    from hashlib import sha256
+
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-grid")
+    net = redox(voltage=0.0)
+    net.update(args["task"]["handoff"])
+    args["task"]["handoff"] = net
+    net["che"]["potential_range_v"] = [-0.065, 0.05]
+    net["che"]["convention"]["potential_scale"] = "RHE"
+    net["page"] = dict(limit=6)
+    project = tmp_path / "project"
+    project.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        schema = _discover_mkm(server, "condition_sweep")
+
+        def sweep(number):
+            reply = call_mcp_tool(server, CAMPAIGN, args, number)
+            assert reply["status"] == "ok", reply["caveats"]
+            return reply["required_followups"][0]
+
+        baseline = sweep(5)
+        assert baseline["failed_conditions"] == 2 and "plot" not in baseline
+        assert {row["potential_scale"] for row in baseline["conditions"]} == {"RHE"}
+        assert baseline["condition_context"]["potential_reference_scale"] == "SHE"
+        assert "plot" in schema["$defs"]["SweepPage"]["properties"]
+        net["page"]["plot"] = dict(axis="potential_v", metric="coverage", species="H*")
+        rendered = sweep(6)
+        assert rendered["conditions"] == baseline["conditions"]
+        assert rendered["grid_sha256"] == baseline["grid_sha256"]
+        plot = rendered["plot"]
+        assert plot["status"] == "partial" and plot["omitted_indices"] == [4, 5]
+        doc = plot["document"]
+        assert doc["kind"] == "scatter" and doc["x_axis"]["unit"] == "V"
+        assert "RHE" in doc["x_axis"]["label"] and "reference site" in doc["y_axis"]["unit"]
+        assert len(doc["datasets"]) == 2
+        assert len({dataset["style"]["marker"] for dataset in doc["datasets"]}) == 2
+        for index, dataset in enumerate(doc["datasets"]):
+            assert [p["x"] for p in dataset["points"]] == [-0.06, 0]
+            for p, row in zip(dataset["points"], baseline["conditions"][index:4:2], strict=True):
+                assert p["y"] == row["prediction"]["coverage"]["H*"]
+                source = dataset["source"]["point_sources"][p["point_id"]]
+                assert source["ph"] == row["ph"] and source["index"] == row["index"]
+                assert source["steady_window"] == row["prediction"]["steady_window"]
+
+        def visualize(number, operation, **kwargs):
+            arguments = dict(project_root=str(project), operation=operation, **kwargs)
+            spec = dict(server="visualization", tool="visualization_scientific_plot", arguments=arguments)
+            return call_mcp_tool(server, "chem_compute_call_tool", spec, number)["result"]
+
+        path = "coverage.plot.json"
+        assert visualize(7, "validate", document=doc)["figure_identity"] == plot["figure_identity"]
+        saved = visualize(8, "save", path=path, document=doc)
+        assert saved["status"] == "saved", saved
+        exported = visualize(9, "export", path=path, output_stem="coverage", formats=["svg"])
+        assert exported["status"] == "exported", exported
+        assert exported["figure_identity"] == plot["figure_identity"]
+        artifact, = exported["artifacts"]
+        raw = (project / artifact["path"]).read_bytes()
+        assert b"<svg" in raw and sha256(raw).hexdigest() == artifact["sha256"]
+        net["page"].update(offset=4, limit=2)
+        rejected = sweep(10)
+        assert rejected["plot"]["status"] == "unavailable" and "document" not in rejected["plot"]
+        net["page"].update(offset=0)
+        first = sweep(11)
+        net["page"] = dict(limit=2, cursor=first["next_cursor"], plot=dict(
+            axis="ph", metric="reservoir_production_per_site_s", species="H+",
+        ))
+        continued = sweep(12)
+        assert continued["grid_sha256"] == baseline["grid_sha256"]
+        flux = continued["plot"]["document"]
+        assert flux["x_axis"]["label"] == "pH" and flux["y_axis"]["unit"] == "1/(reference site s)"
+        assert [p["y"] for p in flux["datasets"][0]["points"]] == [
+            row["prediction"]["reservoir_production_per_site_s"]["H+"] for row in baseline["conditions"][2:4]
+        ]
+
+
+def test_neutral_sweep_never_invents_a_potential_scale():
+    net = competition.__wrapped__()
+    net.update(condition_sweep={}, page=dict(plot=dict(axis="potential_v", metric="coverage", species="CO*")))
+    result = check(net)
+    assert result["conditions"][0]["potential_scale"] is None
+    assert result["plot"]["status"] == "unavailable"
+    assert "document" not in result["plot"] and result["evaluated_conditions"] == 1
+    net["page"]["plot"]["axis"] = "temperature_k"
+    result = check(net)
+    assert result["plot"]["document"]["x_axis"]["unit"] == "K"

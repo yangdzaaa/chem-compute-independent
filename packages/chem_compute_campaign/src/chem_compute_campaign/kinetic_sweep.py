@@ -2,7 +2,7 @@
 
 import json
 from hashlib import sha256
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -61,7 +61,16 @@ class SweepCursor(Input):
         return self
 
 
+class SweepPlot(Input):
+    """Editable scatter plot for this page only. Omit failed points, never fill them with zero."""
+
+    axis: Literal["potential_v", "ph", "temperature_k"]
+    metric: Literal["coverage", "reservoir_production_per_site_s"]
+    species: Name
+
+
 class SweepPage(Input):
+    plot: SweepPlot | None = None
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=16, ge=1, le=64)
     detail: Literal["summary", "full"] = "summary"
@@ -138,11 +147,124 @@ def _position_hash(grid_sha256, offset):
     return sha256(f"chem.compute.kinetic-sweep.v1:{grid_sha256}:{offset:d}".encode()).hexdigest()
 
 
+def _condition_context(cfg: SweepNetwork) -> dict[str, Any]:
+    """Keep the reservoir origin on summary pages as well as full predictions."""
+    step = cfg.steps[0]
+    context: dict[str, Any] = dict(
+        method_profile=step.method_profile, reference_state=step.reference_state, time_s=cfg.time_s,
+    )
+    if cfg.che:
+        context.update(
+            model=cfg.che.model, potential_scale=cfg.che.convention.potential_scale,
+            potential_reference_scale=cfg.che.convention.potential_reference_scale,
+            potential_reference_v=cfg.che.potential_reference_v, ph_reference=cfg.che.ph_reference,
+            reference_ref=cfg.che.reference_ref,
+        )
+    elif cfg.potential_response:
+        response = cfg.potential_response
+        context.update(
+            model=response.model, potential_scale=response.potential_scale,
+            potential_reference_scale=response.potential_scale,
+            potential_reference_v=response.reference_potential_v,
+        )
+    return context
+
+
+def _page_plot(
+    plot: SweepPlot, rows: list[dict[str, Any]], context: dict[str, Any], grid_sha256: str, total: int,
+) -> dict[str, Any]:
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotSeriesStyle,
+        PlotSource,
+        ScientificPlot,
+    )
+
+    scale = context.get("potential_scale")
+    axes = {
+        "potential_v": (f"Potential vs {scale}", "V"),
+        "temperature_k": ("Temperature", "K"),
+        "ph": ("pH", None),
+    }
+    x_label, x_unit = axes[plot.axis]
+    if plot.metric == "coverage":
+        y_label, y_unit = "Surface amount", "1/reference site"
+    else:
+        y_label, y_unit = "Net production", "1/(reference site s)"
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    omitted = []
+    for row in rows:
+        prediction = row.get("prediction", {})
+        if row[plot.axis] is None or plot.species not in prediction.get(plot.metric, {}):
+            omitted.append(row["index"])
+            continue
+        # One independent series per fixed physical condition. Never join
+        # samples across a pH, temperature, potential or activity change.
+        labels = []
+        if plot.axis != "temperature_k":
+            labels.append(f"{row['temperature_k']} K")
+        if plot.axis != "ph" and row["ph"] is not None:
+            labels.append(f"pH {row['ph']}")
+        if plot.axis != "potential_v" and row["potential_v"] is not None:
+            labels.append(f"{row['potential_v']} V vs {scale}")
+        if "reservoir" in row:
+            labels.append(f"reservoir: {row['reservoir']['id']}")
+        groups.setdefault(tuple(labels), []).append(row)
+    report: dict[str, Any] = dict(
+        **plot.model_dump(), scope="returned_page", omitted_indices=omitted, total_conditions=total,
+    )
+    if not groups:
+        return dict(report, status="unavailable", reason="no_evaluated_points_for_axis_and_species")
+    # At constant RHE a paired transfer can give identical curves at
+    # different pH. Distinguish coincident markers without moving points.
+    styles = (
+        PlotSeriesStyle(marker="circle", marker_size_pt=13),
+        PlotSeriesStyle(marker="square", marker_size_pt=7),
+        PlotSeriesStyle(marker="triangle", marker_size_pt=10),
+        PlotSeriesStyle(marker="cross", marker_size_pt=9),
+        PlotSeriesStyle(marker="diamond", marker_size_pt=11),
+    )
+    datasets = []
+    for i, (group_labels, group) in enumerate(groups.items(), 1):
+        points, sources = [], {}
+        for row in group:
+            point_id = str(row["index"])
+            prediction = row["prediction"]
+            points.append(PlotPoint(
+                point_id=point_id, x=row[plot.axis], y=prediction[plot.metric][plot.species],
+            ))
+            sources[point_id] = {
+                **context, **{k: v for k, v in row.items() if k != "prediction"},
+                "steady_window": prediction["steady_window"],
+            }
+        datasets.append(PlotDataset(
+            dataset_id=f"series-{i}", label=", ".join(group_labels) or plot.species,
+            x_unit=x_unit, y_unit=y_unit, points=points, style=styles[(i - 1) % len(styles)],
+            source=PlotSource(
+                source_ref=dict(grid_sha256=grid_sha256, metric=plot.metric, species=plot.species),
+                point_sources=sources, data_note="Independent endpoints; not proof of steady state.",
+            ),
+        ))
+    scope = f"{len(rows) - len(omitted)}/{total} conditions"
+    document = ScientificPlot(
+        figure_id=f"kinetic-sweep-{rows[0]['index']}", kind="scatter",
+        title=f"{plot.species} at {context['time_s']} s ({scope})",
+        x_axis=PlotAxis(label=x_label, unit=x_unit), y_axis=PlotAxis(label=y_label, unit=y_unit),
+        datasets=datasets,
+    )
+    return dict(report, status="partial" if omitted else "ok",
+                document=document.model_dump(mode="json"), figure_identity=document.identity())
+
+
 def condition_sweep(data, solve):
     """Solve just the selected Cartesian product slice, starting each condition independently."""
     cfg = SweepNetwork.model_validate(data)
     canonical = cfg.model_dump(mode="json")
-    canonical["page"] = SweepPage().model_dump(mode="json")
+    # Presentation choices cannot change a physical grid or invalidate an existing cursor.
+    canonical["page"] = SweepPage().model_dump(mode="json", exclude={"plot"})
+    context = _condition_context(cfg)
     if not cfg.condition_sweep.reservoir_cases:
         del canonical["condition_sweep"]["reservoir_cases"]
     if cfg.steady_review is None:
@@ -194,6 +316,7 @@ def condition_sweep(data, solve):
             "index": index,
             "temperature_k": t,
             "potential_v": voltage,
+            "potential_scale": context.get("potential_scale"),
             "ph": ph,
             "temperature_evidence": case.evidence if case else None,
         }
@@ -254,5 +377,7 @@ def condition_sweep(data, solve):
         normalization="per_reference_site",
         scientific_qualification="not_evaluated",
         conditions=rows,
+        condition_context=context,
+        **({"plot": _page_plot(page.plot, rows, context, grid_sha256, total)} if page.plot else {}),
         next_cursor=cursor.model_dump() if cursor else None,
     )

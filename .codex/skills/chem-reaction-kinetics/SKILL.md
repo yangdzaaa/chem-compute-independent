@@ -906,6 +906,38 @@ For a film coupled to an electrochemical stage sequence, inspect `film_inventory
 
 Discover `schema=condition_sweep` for independent conditions over temperature, potential, pH and reservoir activity. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid varies reservoir cases fastest, then pH, potential and temperature. Each named `reservoir_cases` row replaces the specified dimensionless activities for that condition and keeps the others at baseline. Set electron and proton conditions through CHE. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
 
+### Export one condition page without transcribing results
+
+Read `condition_context` for the method, reference state, time and any electrochemical
+reference. Each target voltage travels with its own `potential_scale`, even on a
+failed row. A coverage is an amount per reference site, not necessarily a fraction
+of one site pool. Reservoir production is signed (negative for net consumption).
+
+To plot the completed `adsorption-che-grid` example above, change only its page:
+
+```json
+{"page":{"limit":4,"plot":{"axis":"potential_v","metric":"coverage","species":"H*"}}}
+```
+
+Alternatively use `axis="ph"` or `"temperature_k"`, or
+`metric="reservoir_production_per_site_s"` with `species="H2"`.
+The opt-in scatter plot separates fixed conditions and activity cases, without
+joining across failures. `plot.omitted_indices` identifies missing points. Inspect
+the corresponding rows for solver failures and `steady_window`. An absent axis or
+no eligible values returns `plot.status="unavailable"` without discarding the table.
+The title counts displayed points against the **entire** grid. Inspect
+`next_cursor` before treating a page as the full study. Switching plot options
+does not change the grid or its cursor.
+
+Discover `visualization_scientific_plot` on `visualization`. Via
+`chem_compute_call_tool`, pass `project_root` and `plot.document` as `document`
+to `operation="validate"`; compare `figure_identity`. Use `operation="save"`
+with that document and a new relative `path` such as `coverage.plot.json`.
+Then use `operation="export"` with the same path, a new `output_stem` and
+`formats=["svg"]`. Check the returned artifact hash. Keep the editable document:
+its point sources include the condition index, physical settings and status, and
+the dataset source identifies the grid. A picture alone does not establish a steady state.
+
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep
