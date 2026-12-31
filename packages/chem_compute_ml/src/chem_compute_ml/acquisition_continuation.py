@@ -57,13 +57,15 @@ class AcquisitionContinuation(_Record):
 
 def _history(
     feedback: AcquisitionFeedback | MultiobjectiveFeedback, pool: str,
-) -> tuple[str, set[str], set[str]]:
+    labelled: dict[str, set[str]] | None = None,
+) -> tuple[str, set[str], set[str], JsonDict]:
     """Only explicit failures on every target and attempt can be released."""
     from chem_compute_ml.matrix_regression import digest
 
     selected: set[str] = set()
     protected: set[str] = set()
     settled: dict[tuple[str, str], str] = {}
+    open_by_plan: JsonDict = {}
     history = []
     item: AcquisitionFeedback | MultiobjectiveFeedback | None = feedback
     while item is not None:
@@ -81,22 +83,28 @@ def _history(
             targets = {"single": reports}
         statuses = {}
         for name, outcomes in targets.items():
+            target = name if isinstance(reports, dict) or not labelled else next(iter(labelled))
             statuses[name] = {row.sample_id: row.status for row in outcomes}
             # Walking backwards, consume a late result at the nearest earlier
             # attempt on this target, never at another retry or target.
             for key, state in statuses[name].items():
                 if key not in keys:
                     settled[name, key] = state
-            for key in keys:
+            for key in sorted(keys) if labelled else keys:
                 status: str | None = statuses[name].get(key)
                 if status in ("running", "pending"):
                     status = settled.pop((name, key), status)
                 # Missing reports can also indicate a directly appended label.
                 if status != "failed":
                     protected.add(key)
+                if labelled and status not in ("completed", "failed"):
+                    if status is None and key in labelled[target]:
+                        continue
+                    work = open_by_plan.setdefault(item.expected_plan_sha256, {}).setdefault(target, {})
+                    work.setdefault(status or "unreported", []).append(key)
         history.append([item.expected_plan_sha256, item.new_batches, statuses])
         item = item.previous
-    return digest(history), selected, selected - protected
+    return digest(history), selected, selected - protected, open_by_plan
 
 
 def check_history(
@@ -108,6 +116,7 @@ def check_history(
 
 def next_round(
     feedback: AcquisitionFeedback | MultiobjectiveFeedback, model_sha256: str | None, cutoffs: Iterable[str | None],
+    labelled: dict[str, set[str]],
 ) -> JsonDict:
     """Produce parameters to join to the original rows after a successful fit."""
     from chem_compute_ml.matrix_regression import digest
@@ -135,15 +144,16 @@ def next_round(
         remaining = params["budget"] - plan["cost"]
         report.update(budget_basis="unallocated_previous_plan")
     report.update(remaining_budget=remaining)
-    if not remaining:
-        return dict(report, status="budget_exhausted")
-    if not model_sha256:
-        return dict(report, reason="export_model_required")
     pool = plan.get("pool_sha256")
     if not isinstance(pool, str) or len(pool) != 64:
         return dict(report, reason="missing_priced_pool")
     try:
-        history, selected, failures = _history(feedback, pool)
+        history, selected, failures, outstanding = _history(feedback, pool, labelled)
+        report.update(open_by_plan=outstanding, retryable_failed=sorted(failures))
+        if not remaining:
+            return dict(report, status="budget_exhausted")
+        if not model_sha256:
+            return dict(report, reason="export_model_required")
         prior_time = params.get("predicted_at")
         if prior_time and (not options.predicted_at or _time(options.predicted_at) <= _time(prior_time)):
             return dict(report, reason="fresh_prediction_time_required")
@@ -168,6 +178,6 @@ def next_round(
         history_sha256=history, binding_sha256=digest([history, model_sha256, pool, params]),
     )
     return dict(
-        report, status="ready", parameters=params, retryable_failed=sorted(failures),
+        report, status="ready", parameters=params,
         released=sorted(retries), pool_sha256=pool, model_sha256=model_sha256,
     )

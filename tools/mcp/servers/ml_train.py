@@ -299,6 +299,8 @@ def tools() -> list[ToolSpec]:
                 " For cost-aware batch acquisition set selection.bayesian with one native-unit hypervolume reference per target and a seed. "
                 " Export train-only Bayesian references for all targets. BoTorch ranks incremental noisy expected hypervolume improvement per cost. "
                 " Use selection.front_mode=summary for a front count and digest with per-candidate membership on detail pages. "
+                " Use next_round.open_by_plan for outstanding sample IDs per target and originating plan,"
+                " even after budget exhaustion."
                 " For a late result on a continued pool, keep feedback.previous unchanged and append the"
                 " label with a completed outcome for its earlier running or pending sample and target."
                 " Report late failed/disputed outcomes without labels. Verify late_from_plan against"
@@ -701,6 +703,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         receipt["next_round"] = next_round(
                             AcquisitionFeedback.model_validate(raw["feedback"]), receipt.get("artifact_sha256"),
                             [receipt["dataset_version"]["training_and_calibration_latest"]],
+                            {batch["target"]["name"]: set(matrix["trainable_samples"])},
                         )
                 else:
                     receipt = grouped_regression(raw)

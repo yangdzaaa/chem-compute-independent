@@ -308,6 +308,7 @@ def fit_multiobjective(raw):
             result["next_round"] = next_round(
                 request.feedback, bundle_sha256,
                 (item["artifact"]["dataset_version"]["training_and_calibration_latest"] for item in models.values()),
+                {key: set(matrix["trainable_samples"]) for key, (_, matrix, _) in inputs.items()},
             )
         selected = request.feedback.plan["selected"]
         counts = {key: Counter() for key in summary}

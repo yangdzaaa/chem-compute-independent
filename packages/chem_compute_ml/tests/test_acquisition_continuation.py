@@ -61,6 +61,11 @@ def test_carry_statuses_and_cost_through_same_pool_reentry(call: Invoke) -> None
     assert handoff == call(fit)["receipt"]["next_round"]
     assert handoff["status"] == "ready"
     assert handoff["remaining_budget"] == 3 and handoff["previous_planned_cost"] == 5
+    assert handoff["open_by_plan"] == {plan["plan_sha256"]: {"delta_E": {
+        "running": [plan["selected"][2]["sample_id"]],
+        "disputed": [plan["selected"][3]["sample_id"]],
+        "unreported": [plan["selected"][4]["sample_id"]],
+    }}}
     assert handoff["model_sha256"] != query["expected_sha256"]
     selected = {row["sample_id"] for row in plan["selected"]}
     params = handoff["parameters"]
@@ -244,6 +249,9 @@ def test_same_pool_example_against_real_schema(rpc: Invoke) -> None:
     assert next_plan["selected"][0]["sample_id"] not in params["exclude_candidates"]
     feedback["next_round"] = {}
     stop = rpc(sample)["receipt"]["next_round"]
+    assert stop["open_by_plan"] == {plan["plan_sha256"]: {
+        "delta_E": {"running": [plan["selected"][0]["sample_id"]]},
+    }}
     assert stop["status"] == "budget_exhausted" and stop["parameters"] is None
 
 
@@ -299,6 +307,9 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
     late["targets"][1]["additional_batches"].append(dict(reuse, labels=[old]))
     returned = rpc(late)["receipt"]
     assert returned["next_round"]["remaining_budget"] == 1
+    assert returned["next_round"]["open_by_plan"] == {second["plan_sha256"]: {
+        key: {"disputed": [second["selected"][0]["sample_id"]]} for key in second["targets"]
+    }}
     assert returned["targets"]["charge_transfer"]["feedback"]["late_from_plan"] == {
         running["sample_id"]: plan["plan_sha256"],
     }
@@ -503,6 +514,7 @@ def _check_late_study(ml: Invoke, train: JsonDict, query: JsonDict, plan: JsonDi
         req["additional_batches"].append(study)
         third = ml(req)["receipt"]
         assert third["next_round"]["remaining_budget"] == 1
+        assert third["next_round"]["open_by_plan"] == {}
         assert third["matrix"]["feedback"]["late_from_plan"] == {
             late: first_sha if late == running else plan["plan_sha256"],
         }
