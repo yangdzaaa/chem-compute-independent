@@ -42,7 +42,7 @@ def resolve_groups(options: JsonDict, top: Any, symbols: list[str] | None = None
             or (top is None and ("atom_name" in query or "residue_name" in query))
         ):
             raise ValueError(
-                "RDF/MSD selection requires atom_name or element; AIMD supports element only"
+                "RDF/MSD selection requires atom_name or element; AIMD and embedded LAMMPS support element only"
             )
         matches = []
         for i in range(atoms):

@@ -62,6 +62,19 @@ def test_dump_overlap_sorted_ids(tmp_path, engine, dt):
     _check(result)
     assert result["duplicates_removed"] == 1
     assert result["rdf"]["lammps_ids"] == dict(reference=[10], neighbors=[20, 80, 100])
+    spec=params["native"].copy()
+    spec.pop("topology_symbols")
+    probe = params | dict(
+        topology=None,
+        native=spec | dict(order_from_dump=True),
+        rdf_sites=dict(reference=dict(element="Na"), neighbors=dict(element="O", expected_count=3)),
+    )
+    embedded = analyze_segments(**probe)
+    _check(embedded)
+    assert embedded["rdf"]["lammps_ids"] == result["rdf"]["lammps_ids"]
+    b.write_text(frames[2] + frames[3].replace("100 O", "100 C"))
+    with pytest.raises(ValueError, match="inconsistent LAMMPS elements"):
+        analyze_segments(**probe)
     b.write_text(frames[2] + frames[3].replace("100 O", "101 O"))
     with pytest.raises(ValueError):
         analyze_segments(**params)

@@ -56,6 +56,25 @@ def test_bulk_wrapped_and_limits(tmp_path):
     args = _bulk(tmp_path, [dump(i * 10, (2 + 7 * i) % 20) for i in range(8)])
     args.update(stride=2)
     row = analyze_segments(**args)
+    native = args["native"] | dict(order_from_dump=True)
+    tracked = args | dict(
+        topology=None,
+        native=native,
+        msd_directional=dict(mobile_atoms={"element": "C", "expected_count": 1}),
+    )
+    embedded = analyze_segments(**tracked)
+    assert embedded["block_msd"]["lab_msd_nm2"] == row["block_msd"]["lab_msd_nm2"]
+    alternate = tmp_path / "another.dump"
+    alternate.write_text(
+        "".join(
+            dump(i * 10, 3 + i).replace("\n2 2 ", "\n4 2 ").replace("\n3 3 ", "\n5 3 ")
+            for i in range(8)
+        )
+    )
+    with pytest.raises(ValueError, match="LAMMPS dump order"):
+        analyze_segments(**tracked, seed=4, replicas=[dict(seed=9, paths=[str(alternate)])])
+    with pytest.raises(ValueError, match="element only"):
+        analyze_segments(**(tracked | dict(msd_directional=dict(mobile_atoms={"atom_name": "C"}))))
     assert row["lammps_coordinates"]["displacement"] == "minimum_image"
     assert row["block_msd"]["lab_msd_nm2"] == pytest.approx((1.4 * np.arange(1, 4)) ** 2)
     with pytest.raises(ValueError, match="complete block"):

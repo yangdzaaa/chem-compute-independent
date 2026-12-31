@@ -918,8 +918,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources: tuple[str | Path, ...] = ()
-    if "aimd" in options:
-        # AIMD embeds topology in the coordinate source itself.
+    embedded_dump = options.get("native", {}).get("order_from_dump")
+    if embedded_dump and (topology is not None or not options["native"]["engine"].startswith("lammps")):
+        raise ValueError("order_from_dump requires LAMMPS without a separate topology")
+    if "aimd" in options or embedded_dump:
+        # Embedded labels in the coordinate sources, not a separate topology.
         if not replicas:
             analyzed_sources = tuple(paths)
     else:
@@ -1044,6 +1047,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             next_orders = orders.copy()
             for label, identity in (
                 ("AIMD element order", run.get("ordered_symbols_sha256")),
+                ("LAMMPS dump order", run.get("lammps_dump_order")),
                 ("MLMD model", run.get("mlmd", {}).get("model_sha256")),
                 ("OpenMM ensemble", run.get("openmm_binding", {}).get("ensemble_sha256")),
                 (

@@ -66,6 +66,7 @@ def capture_profile(
                 "ordered_symbols_sha256",
                 "declared_time_grid",
                 "lammps_coordinates",
+                "lammps_dump_order",
                 "time_range_ps",
                 "observed_time_range_ps",
                 "observed_duration_ps",

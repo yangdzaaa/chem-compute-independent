@@ -695,26 +695,31 @@ def _check_openmm_dcd(path):
 def native_frames(
     paths, topology, spec, discard, stride, seed, options, analyze, *, paired=False, full=True
 ):
-    import mdtraj as md
-
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
-
     engine = spec["engine"]
+    if topology is None:
+        if engine not in ("lammps_real", "lammps_metal") or spec.get("order_from_dump") is not True:
+            raise ValueError("require an external topology or explicit LAMMPS order_from_dump")
+        top = None
+        topology = paths[0]
+    else:
+        import mdtraj as md
+
+        top = md.load_topology(topology)
+    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     step = spec["step_interval"]
     first = spec["first_step"]
     dt = spec["dt"] * (0.001 if engine == "lammps_real" else 1.0)
     if dt <= 0 or step < 1 or not np.isfinite(dt):
         raise ValueError("invalid step interval or timestep")
-    top = md.load_topology(topology)
     symbols = None
     removed = 0
     recorded_q: list[NDArray[np.float64]] | None = (
         [] if options.get("charge_profile", {}).get("lammps_q") else None
     )
     if engine == "openmm":
-        if len(paths) != 1:
+        if top is None or len(paths) != 1:
             raise ValueError("supply one OpenMM DCD with a declared step grid")
         path = Path(paths[0])
         if path.suffix.lower() != ".dcd":
@@ -805,6 +810,7 @@ def native_frames(
         radial["site_summary"] = {
             key: site_summary(radial[key], top, symbols) for key in ("reference", "neighbors")
         }
+    ordered_elements = symbols or []
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
@@ -814,8 +820,13 @@ def native_frames(
             joined_frame=i,
             source_path=str(source_path),
             topology=str(topology),
-            atom_names=[top.atom(j).name for j in snap["atom_indices"]],
-            atom_serials=[top.atom(j).serial for j in snap["atom_indices"]],
+            atom_names=[
+                top.atom(j).name if top is not None else ordered_elements[j]
+                for j in snap["atom_indices"]
+            ],
+            atom_serials=[
+                top.atom(j).serial if top is not None else identity[j] for j in snap["atom_indices"]
+            ],
             step=first + i * step,
             seed=seed,
         )
@@ -825,6 +836,15 @@ def native_frames(
                 version=IMAGE_VERSION,
                 encoding=image_path[0] if image_path else "wrapped",
                 displacement="explicit" if image_path else "minimum_image",
+            )
+        if top is None:
+            result["lammps_dump_order"] = dict(
+                sorted_ids_sha256=hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+                ordered_symbols_sha256=hashlib.sha256(
+                    " ".join(ordered_elements).encode()
+                ).hexdigest(),
+                particles=len(identity),
+                scope="Sorted positive IDs and checked dump element or declared type_symbols. No residue labels or connectivity inferred.",
             )
         result["lammps_ids"] = identity
         if result.get("snapshots"):
@@ -877,9 +897,12 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
             if a.element is None or a.element.symbol == "VS"
             else a.element.symbol
             for a in top.atoms
-        ],
+        ]
+        if top is not None
+        else None,
     )
-    if len(expected) != top.n_atoms:
+    count = top.n_atoms if top is not None else None
+    if count is not None and len(expected) != count:
         raise ValueError("topology_symbols must match atom count")
     x, cells, locations = [], [], []
     identity = None
@@ -899,7 +922,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
         initial_count = len(x)
         with source.open() as metadata, source.open() as stream:
             audited = _lammps_identities(
-                metadata, top.n_atoms, types, read_images, spec if recorded_q is not None else None
+                metadata, count, types, read_images, spec if recorded_q is not None else None
             )
             decoded = iread_lammps_dump_text(
                 stream,
@@ -914,6 +937,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
                 if identity is not None and identity != ids:
                     raise ValueError("unstable LAMMPS atom IDs")
                 identity = ids
+                count = len(ids)
                 if atom_types is not None:
                     typed_frames += 1
                     if type_identity is not None and atom_types != type_identity:
@@ -930,7 +954,22 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
                     raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
                 previous_index = index
                 symbols = frame.get_chemical_symbols()
-                if symbols != expected:
+                if top is None:
+                    from ase.data import atomic_numbers
+
+                    if not symbols or any(not atomic_numbers.get(s) for s in symbols):
+                        raise ValueError("LAMMPS dump order requires physical element symbols")
+                    if (
+                        atom_types is not None
+                        and types
+                        and any(types[t - 1] != s for t, s in zip(atom_types, symbols, strict=True))
+                    ):
+                        raise ValueError("LAMMPS decoded elements disagree with type_symbols")
+                    if expected is None:
+                        expected = symbols
+                    if symbols != expected:
+                        raise ValueError("inconsistent LAMMPS elements in sorted dump ID order")
+                elif symbols != expected:
                     for atom, actual, symbol in zip(top.atoms, symbols, expected, strict=True):
                         if actual != symbol:
                             raise ValueError(
@@ -972,7 +1011,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
                         remapped += 1
                     removed += 1
                 else:
-                    if (len(x) + 1) * top.n_atoms > 5_000_000:
+                    if (len(x) + 1) * count > 5_000_000:
                         raise ValueError("dump exceeds 5 million atom positions")
                     x.append(positions)
                     cells.append(cell)
@@ -1029,7 +1068,9 @@ def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
             native_time = float(stream.readline())
         elif line.startswith("ITEM: NUMBER OF ATOMS"):
             number = int(stream.readline())
-            if number != n_atoms:
+            if n_atoms is None:
+                n_atoms = number
+            if number <= 0 or number != n_atoms:
                 raise ValueError("LAMMPS dump declared atom count differs from topology")
         elif line.startswith("ITEM: ATOMS"):
             if timestep is None or number is None:

@@ -224,6 +224,14 @@ def test_dump_q_shared_steps_and_order(tmp_path, monkeypatch, join, style, dt):
     source = profile["lammps_q_source"]
     assert (source["first_step"], source["step_interval"]) == (10, 20)
     assert source["ordered_charges_sha256"] == hashlib.sha256(expected).hexdigest()
+    args["native"]["order_from_dump"] = True
+    call("without a separate topology")
+    Path(args.pop("topology")).unlink()
+    same = call(extract=[1])
+    assert same["charge_profile"] == profile
+    assert same["snapshots"][0]["atom_serials"] == [17, 23, 89]
+    assert same["snapshots"][0]["atom_names"] == ["Au", "C", "N"]
+    assert same["lammps_dump_order"]["particles"]==3
     for bad, reason in [
         (dict(bias=0.1), "restart q"),
         (dict(missing=True), "q column"),

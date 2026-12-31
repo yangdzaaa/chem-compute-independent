@@ -75,6 +75,8 @@ def test_sorted_dump_ids_on_restart(tmp_path, engine, dt):
     )
     result = analyze_segments(**args)
     _check(result, ref)
+    direct = args | dict(topology=None,native=args["native"] | dict(order_from_dump=True))
+    _check(analyze_segments(**direct),ref)
     assert result["duplicates_removed"] == 1
     assert result["hydrogen_residence"][0]["lammps_ids"] == [3, 13, 33]
     with pytest.raises(ValueError, match="stride"):

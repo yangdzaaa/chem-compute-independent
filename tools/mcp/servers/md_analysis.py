@@ -58,7 +58,15 @@ def tools() -> list[ToolSpec]:
                 "expected_count": {"type": "integer", "minimum": 1},
             }) | {"anyOf": [{"required": ["atom_name"]}, {"required": ["element"]}]},
         ],
-        "description": "Indices or an exact, case-sensitive match on all supplied parsed topology labels. For AIMD use element only. Validate with expected_count. Auto omits resolved lists above 128 sites; use response_detail=full for all indices.",
+        "description": "Indices or an exact, case-sensitive match on all supplied parsed topology labels. For AIMD or embedded LAMMPS use element only. Validate with expected_count. Auto omits resolved lists above 128 sites; use response_detail=full for all indices.",
+    }
+    embedded_dump = {
+        "required":["native"],
+        "properties":{"native":{"required":["order_from_dump"],"properties":{
+            "engine":{"enum":["lammps_real","lammps_metal"]},
+            "order_from_dump":{"const":True},
+        }}},
+        "not":{"required":["topology"]},
     }
     pressure_file = object_schema({
         "path":{"type":"string","minLength":1},
@@ -363,7 +371,7 @@ def tools() -> list[ToolSpec]:
                     "discard_ps": {"type": "number", "description": "Inclusive lower time bound in ps. XTC/TRR compare at the decoded timestamp precision before applying stride."},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
-                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1. Distinct types with the same element retain their own identity."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
+                    "native":object_schema({"order_from_dump":{"const":True,"description":"LAMMPS only, omit topology. Require stable positive IDs and element or type with explicit type_symbols for all atoms in every frame. Ascending ID order. No residue labels or bonds inferred."},"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1. Distinct types with the same element retain their own identity."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One periodic extxyz or XDATCAR per replica, or ordered MLMD trajectory_segment_extxyz files with consistent trajectory, parent, model and no missing or repeated steps. Embedded topology, Angstrom. Declare spacing in fs. Check aimd_step/aimd_time_fs, md_step/md_time_ps or md_step/time_fs and any MD seed before cropping. Checkpoint lineage not verified."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
@@ -563,20 +571,20 @@ def tools() -> list[ToolSpec]:
                  "properties":{"detail":{"const":"hydrogen"},"stride":{"const":1}}},
                 {"required":["detail","paths","discard_ps","stride","hbonds"],
                  "properties":{"detail":{"const":"hydrogen"},"stride":{"const":1}},
-                 "anyOf":[{"required":["topology","native"]},{"required":["aimd"]}]},
+                 "anyOf":[{"required":["topology","native"]},{"required":["aimd"]},embedded_dump]},
                 {"required":["detail","paths","discard_ps","stride","rdf_sites","rdf_edges_nm"],
                  "properties":{"detail":{"const":"rdf"}},
-                 "anyOf":[{"required":["topology"]},{"required":["aimd"]}]},
+                 "anyOf":[{"required":["topology"]},{"required":["aimd"]},embedded_dump]},
                 {"required":["detail","paths","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
                  "properties":{"detail":{"const":"msd"}},
-                 "anyOf":[{"required":["topology"]},{"required":["aimd"]}],
+                 "anyOf":[{"required":["topology"]},{"required":["aimd"]},embedded_dump],
                  "oneOf":[
                      {"required":["molecule_blocks"]},
                      {"required":["molecules"],"properties":{"molecules":{"minItems":1}}},
                      {"required":["msd_directional"],"properties":{"msd_directional":{"required":["mobile_atoms"]}}},
                  ]},
                 {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"],
-                 "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
+                 "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}, embedded_dump]},
             ]},
             handler=md_analysis_interface,
         ),
@@ -1312,6 +1320,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         raise ValueError("profile options require saved_profiles or profile_report")
     if "aimd" in options:
         options.setdefault("topology", options["paths"][0])
+    if options.get("native",{}).get("order_from_dump"):
+        options.setdefault("topology",None)
+        if report and comparison["export_snapshots"]:
+            raise ValueError("snapshot export requires a separate topology")
     encoding = options.pop("resume_encoding", "json")
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
