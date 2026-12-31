@@ -3890,3 +3890,98 @@ def test_selected_molecular_scene_xyz_reenters_quantum_input_review(
         assert item["candidate_id"] in text and f"{charge} {mult}\n" in text
     (root / saved["path"]).write_bytes(payload + b"\n")
     assert call(**request)["blockers"] == ["candidate_source_revision_mismatch"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_spectra_reopen_analyzed_nmr_task_before_using_cached_file(analysis, engine):
+    root, call = analysis
+    task = "shielding-" + engine
+    name = task + ".out"
+    (text, _, _), _, end = _outputs(engine, "6" * 64)
+    if engine == "gaussian":
+        shielding = " 2 H Isotropic = 25.2 Anisotropy = 1.0\n"
+        text = text.replace(" Opt\n", " NMR\n").replace(
+            "Optimization completed.\nStationary point found.\n", ""
+        )
+    else:
+        shielding = " CHEMICAL SHIELDING SUMMARY (ppm)\n Nucleus Element Isotropic Anisotropy\n 1 H 25.2 1.0\n"
+        text = (
+            text.replace(" Opt\n", " NMR\n")
+            .replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+            .replace("FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n", "")
+            .replace("OPTIMIZATION RUN DONE\n", "")
+        )
+    log = root / name
+    log.write_text(text.replace(end, shielding + end))
+    imported = call(
+        tool="chem_compute_project_analyze",
+        engine=engine,
+        backend="local",
+        local_outputs={task: name},
+        execute=True,
+        analysis_kind="log",
+    )
+    assert imported["status"] == "ok", imported
+    (listed,) = call(tool="chem_compute_project_tasks", view="results", task_ids=[task])["tasks"]
+    settings = dict(
+        kind="nmr",
+        method="HF",
+        basis="def2-SVP",
+        reference_name="TMS",
+        reference_method="HF",
+        reference_basis="def2-SVP",
+        reference_ppm=31.2,
+        element="H",
+        fwhm=0.1,
+    )
+    by_task = dict(settings, task_id=task, analysis_id=listed["analysis_id"])
+    manual = dict(settings, engine=engine, path=name, segment_index=0)
+    explicit = {**by_task, **manual}
+    sources = [
+        manual,
+        by_task,
+        dict(explicit, analysis_id="old"),
+        dict(explicit, task_id="absent"),
+        dict(explicit, segment_index=1),
+        dict(explicit, path="other.out"),
+    ]
+    options = dict(detail="compact", cache_projections=True)
+    result = call(operation="spectra_batch", parameters=dict(options, sources=sources))
+    direct, selected, stale, missing, segment, path = result["rows"]
+    assert selected["status"] == "available", selected
+    assert selected["task_id"] == task and selected["task_analysis_id"] == listed["analysis_id"]
+    assert (
+        selected["path"] == name
+        and selected["sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    )
+    assert direct["processing_id"] == selected["processing_id"]
+    assert selected["sticks"][0]["x"] == pytest.approx(6.0)
+    assert selected["sticks"][0]["atom_index"] == 1
+    assert stale["reason"] == "task_analysis_identity_mismatch"
+    assert missing["reason"] == "analyzed_project_task_required"
+    assert segment["reason"] == "task_segment_mismatch"
+    assert path["reason"] == "task_output_identity_mismatch"
+    assert result["parsed_segments"] == result["processed_spectra"] == 1
+    filename = task + ".xlsx"
+    call(operation="export_data", document=result, output_path=filename, format="xlsx")
+    book = load_workbook(root / filename, read_only=True)
+    columns, _, evidence, *_ = book["Spectra"].values
+    assert evidence[columns.index("task_analysis_id")] == listed["analysis_id"]
+    book.close()
+    plot = task + ".plot.json"
+    plotted = call(
+        operation="spectra_batch", parameters=dict(options, sources=[by_task]), plot_path=plot
+    )
+    assert plotted["plot"]["status"] == "saved"
+    figure = json.loads((root / plot).read_bytes())
+    (dataset,) = figure["datasets"]
+    assert dataset["source"]["task_id"] == task
+    assert dataset["source"]["task_analysis_id"] == listed["analysis_id"]
+    assert dataset["source"]["source_sha256"] == selected["sha256"]
+    assert dataset["sticks"][0]["x"] == selected["sticks"][0]["x"]
+    assert figure["x_axis"]["reverse"] is True
+    log.write_text(log.read_text().replace("25.2", "25.3"))
+    (changed,) = call(operation="spectra_batch", parameters=dict(options, sources=[by_task]))[
+        "rows"
+    ]
+    assert changed["reason"] == "spectral_source_revision_mismatch"

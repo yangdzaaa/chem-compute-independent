@@ -384,6 +384,8 @@ def molecular_sheets(book, document):
                 "unexpected_roots",
                 "observed_stick_count",
                 "processing_id",
+                *(["task_id", "task_analysis_id", "calculation_id"]
+                  if any("task_id" in row for row in rows) else []),
             ],
             rows,
         )

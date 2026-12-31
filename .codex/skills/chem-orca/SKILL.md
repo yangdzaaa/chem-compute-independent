@@ -341,6 +341,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 
 核对 UV-Vis 时在 `spectra_batch` 选择 `kind:"uv_vis"`。振动频率的 `scale_factor` 不适用，请省略。FWHM 始终以 eV 指定；`options.axis:"nm"` 默认仍显示 f/eV，只有 `wavelength_density:true` 才用雅可比转为 f/nm。离散跃迁的振子强度不乘雅可比。图稿 `source.spectrum_parameters.raw_sticks` 留有原根编号、能量和强度；`printed_wavenumber_cm1` 仅在确有打印值时提供。导入的 cclib 文档没有打印根编号时，使用数组索引并保留输入 `energy_cm1`。
 
+**从任务列表直接读谱。** 对 `chem_compute_project_tasks(view="results")` 中已分析、只有一份登记日志的任务，在 `spectra_batch.parameters.sources` 的该项用 `task_id` 和该行的 `analysis_id` 代替手填引擎、路径和作业段。仍须给出 `kind`、`method`、`basis`、`fwhm` 及相应谱种参数。例如 NMR 需指定 `element` 和同层级的 `reference_name`、`reference_ppm`、`reference_method`、`reference_basis`。核对结果行及 XLSX 的 Spectra 页中任务、实际日志摘要和作业段；来源冲突或日志改变时该行会被阻止，不改读手填路径。独立手动来源不要附任务号。此步骤不把独立谱线作业认作频率作业，也不自动分配热权重。
+
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
 
 `printed_wavenumber_cm1` 保留原表的波数，可在 XLSX 的 Sticks 页与原始波长、振子强度及 eV 值交叉核对。用热化学结果加权时，程序以给定温度、简并度和 G 复核布居。Raman 展宽的强度温度须与所选布居温度一致。

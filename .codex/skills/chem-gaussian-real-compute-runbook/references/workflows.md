@@ -248,6 +248,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
+**从任务列表直接读谱。** 对 `chem_compute_project_tasks(view="results")` 中已分析、只有一份登记日志的任务，在 `spectra_batch.parameters.sources` 的该项用 `task_id` 和该行的 `analysis_id` 代替手填引擎、路径和作业段。仍须给出 `kind`、`method`、`basis`、`fwhm` 及相应谱种参数。例如 NMR 需指定 `element` 和同层级的 `reference_name`、`reference_ppm`、`reference_method`、`reference_basis`。核对结果行及 XLSX 的 Spectra 页中任务、实际日志摘要和作业段；来源冲突或日志改变时该行会被阻止，不改读手填路径。独立手动来源不要附任务号。此步骤不把独立谱线作业认作频率作业，也不自动分配热权重。
+
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。
 
 ```json mcp=visualization_molecular_analysis case=ir

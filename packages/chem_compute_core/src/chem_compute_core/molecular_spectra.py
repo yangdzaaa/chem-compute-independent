@@ -760,7 +760,7 @@ def _thermal_sources(
     return sources, weighted
 
 
-def batch(p, source, readers, *, cached_projection=None):
+def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
     cache = {}
     snapshots = {}
     samples = {}
@@ -791,6 +791,15 @@ def batch(p, source, readers, *, cached_projection=None):
         row = dict(case=i, status="blocked", request=s)
         rows.append(row)
         try:
+            # A supplied task is a binding, not a label for an arbitrary path.
+            # Resolve before consulting caches shared with manual source rows.
+            if "task_id" in s:
+                if resolve_task is None:
+                    raise ValueError("analyzed_project_task_required")
+                s = resolve_task(s)
+                for field in ("task_id", "task_analysis_id", "calculation_id"):
+                    if s.get(field):
+                        row[field] = s[field]
             engine, path, kind = s["engine"], s["path"], s["kind"]
             key = engine, path, s.get("segment_index")
             if path not in snapshots:

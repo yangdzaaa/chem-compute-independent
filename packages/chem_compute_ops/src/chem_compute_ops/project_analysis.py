@@ -279,7 +279,11 @@ class ProjectAnalysisService:
                 "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
         if operation=="spectra_batch":
+            from functools import partial
+
             from chem_compute_core.molecular_spectra import batch
+
+            from chem_compute_ops.molecular_summaries import _summary_task_source
 
             parameters = request["parameters"]
             cache_projections = parameters.get("cache_projections", False)
@@ -292,7 +296,10 @@ class ProjectAnalysisService:
             compact_plot = plot_path and parameters.get("detail") == "compact"
             if compact_plot:
                 parameters = {**parameters, "detail": "full"}
-            result = batch(parameters, self._source, self.readers, cached_projection=cache)
+            result = batch(
+                parameters, self._source, self.readers, cached_projection=cache,
+                resolve_task=partial(_summary_task_source, self),
+            )
             if plot_path:
                 try:
                     from chem_compute_ops.molecular_plots import batch_plot
