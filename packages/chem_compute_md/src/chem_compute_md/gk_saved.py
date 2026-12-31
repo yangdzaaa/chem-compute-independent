@@ -274,6 +274,12 @@ def review_archives(
             raise ValueError(
                 "expected full measured GK curves with original file provenance"
             ) from exc
+        # A display alias must not replace a known parent, including in
+        # older combined reports that retained the original run inside.
+        parent = curve.get("trajectory_ref")
+        supplied = spec.get("trajectory_ref")
+        if parent and supplied and supplied.strip().casefold() != parent.strip().casefold():
+            raise ValueError("trajectory_ref contradicts the stored Green-Kubo run")
         identity = spec["replica_id"]
         recorded = {
             key: curve.pop(key)
@@ -291,7 +297,7 @@ def review_archives(
         rows.append(
             dict(
                 id=identity,
-                trajectory_ref=spec.get("trajectory_ref"),
+                trajectory_ref=parent or supplied,
                 status="ok",
                 result=curve,
                 archive_sha256=spec["sha256"],
@@ -411,6 +417,11 @@ def summarize_runs(
             return dict(result, replica_summary_status="missing_" + field)
         if len(set(names)) != len(rows):
             return dict(result, replica_summary_status="reused_" + field)
+    # A legacy gk_saved.runs request may use display aliases. Retain
+    # the original stream identity veto across further report replays.
+    originals = [(row["result"].get("replica_id") or row["id"]).strip().casefold() for row in rows]
+    if len(set(originals)) != len(rows):
+        return dict(result, replica_summary_status="reused_replica_id")
     if repeated or source_reused:
         return dict(result, replica_summary_status="reused_signal", repeated_replica_ids=repeated)
     if len(conditions) != 1:

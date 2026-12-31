@@ -882,7 +882,7 @@ Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的
 
 如果每份报告都保存了完整 EH 矩，复查时可另给 `paired_helfand=true` 和 `plateau_window_ps`，无需再给 `max_lag`。只重拟合总量，不能从总量反推原分组或分块误差。`paired-estimates.csv` 按请求顺序列出每份报告实际使用的窗口、估计和差值。仅在满足下方副本条件时，`replica_summary.paired_helfand.estimate_minus_green_kubo` 给出逐副本先相减、再统计的均值与标准误，不是两种方法标准误的平方和开根号。未存矩的报告可去掉 `paired_helfand` 单独复查 GK。
 
-对于 `shear_xvg.runs` 或 `trr_collection` 生成的多副本报告，或已复查并另存的 `gk_saved` 比较报告，直接将 `report.gk_saved` 作为新的 `gk_saved` 参数。旧报告也可用 `gk_saved.ensemble` 给单个 `analysis.json` 相对路径 `path` 和对应 `sha256`，不再按副本拆表。单条多段剪切记录仍用 `gk_saved.runs`。工具检查各段实测范围、边界去重数、总样本数与积分曲线；每条使用原始副本和母轨迹标识，完整的旧平台统计与新计算分开。不从均值曲线恢复单个副本，也不支持缺原文件来源的纯流状态拼成的报告。
+对于 `shear_xvg.runs` 或 `trr_collection` 生成的多副本报告，或已复查并另存的 `gk_saved` 比较报告，直接将 `report.gk_saved` 作为新的 `gk_saved` 参数。旧报告也可用 `gk_saved.ensemble` 给单个 `analysis.json` 相对路径 `path` 和对应 `sha256`，不再按副本拆表。单条多段剪切记录若给过 `replica_id`，也可直接传 `report.gk_saved`（内含 `runs`）；旧档或未命名的记录仍可按上文填写 `gk_saved.runs`。若档案已记录母轨迹，省略 `trajectory_ref` 即沿用，不能改填其他标识。把同一母轨迹的不同段另起名称也不能作为独立重复。工具检查各段实测范围、边界去重数、总样本数与积分曲线；每条使用原始副本和母轨迹标识，完整的旧平台统计与新计算分开。不从均值曲线恢复单个副本，也不支持缺原文件来源的纯流状态拼成的报告。
 
 对照不同条件的多副本报告（也包括 OpenMM 的 `transport_inputs` 结果）时，把 2 至 8 个 `report.gk_saved.ensemble` 各加一个不同的短 `label`，放入 `gk_saved.ensembles`。例如比较稀溶液和浓溶液，取 `dilute`、`dense`，各 `path` 用共同项目根目录下相对路径，`sha256` 保留原值。合计最多 16 条曲线、32 MiB。工具按原生滞后点分别重算所选窗口，并保留各组同名种子。各组共用窗口须落在每份数据内，各自至少包含 3 个点；不插值、不跨条件计算平均或 SEM。只有每份都存过完整矩曲线才能一并复查 `paired_helfand`。另存后重开仍是条件对照，不能变成独立重复。
 

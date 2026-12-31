@@ -80,6 +80,10 @@ def test_saved_statistics_do_not_become_replicates(tmp_path):
     with pytest.raises(ValueError, match="outside"):
         review(second, plateau_window_ps=[1, 3])
     changed = json.loads((tmp_path / "F.json").read_text())["result"]
+    changed["replica_id"] = "a"
+    aliased = review(_save(tmp_path, "F", changed))
+    assert aliased["replica_summary_status"] == "reused_replica_id"
+    assert "replica_summary" not in aliased
     changed["correlation"][2][0] += 0.1
     with pytest.raises(ValueError, match="disagree"):
         review(_save(tmp_path, "F", changed))
@@ -241,6 +245,12 @@ def test_reopen_segmented_pressure_ensemble_without_files(tmp_path, monkeypatch)
     )
     first = call(**common, shear_xvg=dict(runs=raw), gk_report=dict(destination="runs"))
     single = call(**common, shear_xvg=dict(runs=raw[:1]), gk_report=dict(destination="one"))
+    # Distinct pressure recordings can be disjoint cuts of the same parent.
+    later = call(
+        **common,
+        shear_xvg=dict(runs=[dict(raw[1], trajectory_ref=raw[0]["trajectory_ref"])]),
+        gk_report=dict(destination="later"),
+    )
     assert first["replicas"][0]["result"]["lag_ps"] == []
     for path in tmp_path.glob("*.xvg"):
         path.unlink()
@@ -251,6 +261,23 @@ def test_reopen_segmented_pressure_ensemble_without_files(tmp_path, monkeypatch)
         replica_id="first",
         sha256=single["report"]["file_sha256"]["analysis.json"],
     )
+    later_ref = dict(
+        path="later/analysis.json",
+        replica_id="later",
+        sha256=later["report"]["file_sha256"]["analysis.json"],
+    )
+    mislabeled = [dict(single_ref, trajectory_ref="x"), dict(later_ref, trajectory_ref="y")]
+    call(**new, gk_saved=dict(runs=mislabeled, independent_replicas=True), error=True)
+    for entries in (
+        [single_ref, later_ref],
+        single["report"]["gk_saved"]["runs"] + later["report"]["gk_saved"]["runs"],
+    ):
+        blocks = call(**new, gk_saved=dict(runs=entries, independent_replicas=True))
+        assert blocks["replica_summary_status"] == "reused_trajectory_ref"
+        assert "replica_summary" not in blocks
+        for row, reference in zip(blocks["replicas"], expected, strict=True):
+            assert row["trajectory_ref"] == "parent-0"
+            np.testing.assert_allclose(row["result"]["plateau"]["mean"], reference)
     replay = call(**new, gk_saved=dict(runs=[single_ref]))
     np.testing.assert_allclose(replay["replicas"][0]["result"]["plateau"]["mean"], expected[0])
     ref = dict(path="runs/analysis.json", sha256=first["report"]["file_sha256"]["analysis.json"])
@@ -279,6 +306,9 @@ def test_reopen_segmented_pressure_ensemble_without_files(tmp_path, monkeypatch)
         )
 
     assert call(**new, gk_saved=checked())["replica_summary_status"] == "reused_signal"
+    rows[1]["result"]["trajectory_ref"] = "parent-0"
+    call(**new, gk_saved=checked(), error=True)
+    del rows[1]["result"]["trajectory_ref"]
     rows[1]["segments"][0]["total"] += 1
     call(**new, gk_saved=checked(), error=True)
 

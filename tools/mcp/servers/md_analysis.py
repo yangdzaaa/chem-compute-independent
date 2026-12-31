@@ -892,7 +892,7 @@ def tools() -> list[ToolSpec]:
                         "description":"Compare labeled ensembles on their native lag grids, 16 curves total, no pooling. Copy each report.gk_saved.ensemble and add a unique label."},
                     "independent_replicas":{"type":"boolean"},
                 }) | {"oneOf":[{"required":["runs"]},{"required":["ensemble"]},{"required":["ensembles"]}],
-                    "description":"Review complete single-run analysis.json files or labeled ensembles from multi-run shear_xvg, openmm_current, trr_collection or gk_saved reports, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
+                    "description":"Review complete single-run analysis.json files or labeled ensembles from multi-run shear_xvg, openmm_current, trr_collection or gk_saved reports, up to 32 MiB combined. Use report.gk_saved for a labeled shear run or file_sha256['analysis.json']. Do not rename a recorded trajectory_ref. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
                 },
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
@@ -2028,13 +2028,20 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         from chem_compute_md.gk_report import write_gk_report
 
         write_gk_report(destination,result,readiness,page)
-        if paths is not None and result.get("replicas") and (saved or collection or (spec and "runs" in spec)):
+        if paths is not None and (saved or collection or (spec and "runs" in spec)):
             archive = destination / "analysis.json"
             if archive.stat().st_size <= 32 * 1024**2:
-                result["report"]["gk_saved"] = dict(ensemble=dict(
+                reference = dict(
                     path=archive.relative_to(paths.root).as_posix(),
                     sha256=result["report"]["file_sha256"]["analysis.json"],
-                ))
+                )
+                if result.get("replicas"):
+                    result["report"]["gk_saved"] = dict(ensemble=reference)
+                elif result.get("replica_id"):
+                    reference["replica_id"] = result["replica_id"]
+                    if result.get("trajectory_ref"):
+                        reference["trajectory_ref"] = result["trajectory_ref"]
+                    result["report"]["gk_saved"] = dict(runs=[reference])
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 
