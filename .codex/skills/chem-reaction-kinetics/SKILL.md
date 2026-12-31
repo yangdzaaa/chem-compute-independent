@@ -940,6 +940,15 @@ To plot the completed `adsorption-che-grid` example above, change only its page:
 
 Alternatively use `axis="ph"` or `"temperature_k"`, or
 `metric="reservoir_production_per_site_s"` with `species="H2"`.
+For directional release use `metric="reservoir_formation_per_site_s"`:
+each step contributes its positive reservoir stoichiometric coefficient times
+forward flux, or its negative coefficient's magnitude times reverse flux.
+An unchanged spectator contributes zero. At equilibrium the gross rate may
+be large while the net rate is zero. Neither is a cumulative yield. Read
+`flux_resolution_per_site_s` alongside net rates; this numerical floor is not
+an experimental error bar. For a film it is the local reaction flux, not
+a measured effluent rate.
+
 The opt-in scatter plot separates fixed conditions and activity cases, without
 joining across failures. `plot.omitted_indices` identifies missing points. Inspect
 the corresponding rows for solver failures and `steady_window`. An absent axis or

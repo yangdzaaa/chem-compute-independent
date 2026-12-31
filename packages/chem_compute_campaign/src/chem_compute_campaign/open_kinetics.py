@@ -1397,7 +1397,12 @@ def _integrate_open_network(
                 instantaneous_reverse_s_inv=reverse_rate,
                 instantaneous_reaction_ev=bf - br,
             )
-    gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
+    # Count positive stoichiometric releases in *both* directions. A
+    # spectator on both sides does not turn over. Do not derive a small
+    # formation rate by subtracting nearly equal net and exchange fluxes.
+    reservoir_stoich = stoich[len(x) :]
+    formation = np.maximum(reservoir_stoich, 0) @ forward + np.maximum(-reservoir_stoich, 0) @ reverse
+    gross = np.abs(reservoir_stoich) @ (forward + reverse)
     resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
     result = {
         "type": "open_mass_action",
@@ -1430,6 +1435,7 @@ def _integrate_open_network(
         "pool_totals": dict(zip(net.pools, (weights @ x).tolist(), strict=True)),
         "reservoir_activities": external,
         "flux_resolution_per_site_s": dict(zip(external, resolution.tolist(), strict=True)),
+        "reservoir_formation_per_site_s": dict(zip(external, formation.tolist(), strict=True)),
         "reservoir_production_per_site_s": dict(
             zip(external, change[len(x) :].tolist(), strict=True)
         ),

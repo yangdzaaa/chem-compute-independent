@@ -65,12 +65,14 @@ class SweepPlot(Input):
     """Editable scatter plot for this page only. Omit failed points, never fill them with zero."""
 
     axis: Literal["potential_v", "ph", "temperature_k"]
-    metric: Literal["coverage", "reservoir_production_per_site_s"]
+    metric: Literal["coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s"]
     species: Name
 
     def value_axis(self) -> tuple[str, str]:
         if self.metric == "coverage":
             return "Surface amount", "1/reference site"
+        if self.metric == "reservoir_formation_per_site_s":
+            return "Gross formation", "1/(reference site s)"
         return "Net production", "1/(reference site s)"
 
 
@@ -318,7 +320,7 @@ def condition_sweep(data, solve):
                 document["che"] = dict(local, ph=ph)
             else:
                 document["potential_response"] = local
-        row = {
+        row: dict[str, Any] = {
             "index": index,
             "temperature_k": t,
             "potential_v": voltage,
@@ -346,6 +348,10 @@ def condition_sweep(data, solve):
                     )
                 }
             )
+            if page.detail == "summary":
+                for field in ("reservoir_formation_per_site_s", "flux_resolution_per_site_s"):
+                    if field in prediction:
+                        row["prediction"][field] = prediction[field]
             if page.detail == "summary" and prediction.get("film_boundary"):
                 row["prediction"]["film_activities"] = {
                     name: boundary["activity"]
