@@ -7,6 +7,7 @@ from functools import lru_cache
 from itertools import islice, pairwise
 from statistics import stdev
 
+from pydantic import Field
 from scipy.stats import beta, t
 
 from .kinetic_handoff import Input
@@ -153,7 +154,9 @@ class ReviewTolerance(Input):
     coverage: Positive
     pair_probability: Positive
     tof_per_site_s: Positive
-    selectivity: Positive | None = None
+    selectivity: Positive | None = Field(
+        default=None, description="Maximum absolute product fraction change (0.01 = one percentage point)."
+    )
 
 
 def exposure_report(model, tracked, trajectories, start, end, limit=None, *, row_offset=0):
@@ -346,21 +349,33 @@ def compare_windows(previous, current, tolerances, *, independent=False):
                 if "witness" in evidence:
                     evidence["witness"] = dict(zip(identity, evidence["witness"], strict=True))
                 change[field]["uncertainty_evidence"] = evidence
-    if independent and tolerances.selectivity is not None:
-        change["selectivity"] = _compare_selectivity(previous, current, tolerances.selectivity)
+    if tolerances.selectivity is not None:
+        change["selectivity"] = _compare_selectivity(
+            previous, current, tolerances.selectivity, independent=independent
+        )
+    status = "within_tolerance"
+    if any(row["within_tolerance"] is False for row in change.values()):
+        status = "above_tolerance"
+    elif any(row["within_tolerance"] is None for row in change.values()):
+        status = "incomplete"
     return {
-        "status": "within_tolerance"
-        if all(row["within_tolerance"] for row in change.values())
-        else "above_tolerance",
+        "status": status,
         "comparison_basis": "point estimates",
         "observables": change,
     }
 
 
-def _compare_selectivity(previous, current, tolerance):
+def _compare_selectivity(previous, current, tolerance, *, independent):
     left = previous.get("selectivity")
     right = current.get("selectivity")
     if not left or not right or any(report["status"] != "defined" for report in (left, right)):
+        if not independent:
+            return {
+                "within_tolerance": None,
+                "tolerance": tolerance,
+                "first_status": left["status"] if left else "product_definition_missing",
+                "last_status": right["status"] if right else "product_definition_missing",
+            }
         return {
             "within_tolerance": False,
             "uncertainty_evidence": {"status": "undefined_selectivity"},
@@ -383,12 +398,21 @@ def _compare_selectivity(previous, current, tolerance):
             )
         shifts.append((b["fraction"] - a["fraction"], a["reservoir"], *errors))
     difference, reservoir, *_ = max(shifts, key=lambda row: abs(row[0]))
-    return {
+    result = {
         "maximum_absolute_difference": abs(difference),
         "observable": {"reservoir": reservoir},
         "tolerance": tolerance,
         "within_tolerance": abs(difference) <= tolerance,
-        "uncertainty_evidence": _difference_evidence(
-            shifts, previous["replica_count"], current["replica_count"], tolerance
-        ),
     }
+    if independent:
+        result["uncertainty_evidence"] = _difference_evidence(
+            shifts, previous["replica_count"], current["replica_count"], tolerance
+        )
+    else:
+        # The two production blocks come from the same trajectories.
+        for label, report in (("first", left), ("last", right)):
+            result[label + "_fraction"] = next(
+                p["fraction"] for p in report["products"] if p["reservoir"] == reservoir
+            )
+        result.update(basis=left["basis"], last_minus_first_fraction=difference)
+    return result

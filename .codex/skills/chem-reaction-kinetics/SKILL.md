@@ -535,6 +535,18 @@ For selectivity supply `handoff.options.selectivity` with named reservoir produc
 
 Block error receipts also expose `block_count`, `effective_block_count` and `effective_block_fraction`. The effective count applies the observed lag-1 correlation to each replica's production-block series and is a sampling diagnostic. It does not certify independent samples or change the reported standard error. A low fraction calls for longer windows, more production blocks or additional independent seeds before comparing close rates or selectivities.
 
+For a first/last production-block drift check, add `selectivity` to
+`options.sampling_tolerance` alongside coverage, pair probability and TOF.
+Use fractions: 0.01 means one percentage point. Inspect
+`windows.production.block_sampling.first_last_comparison.observables.selectivity`.
+The two blocks share trajectories; this is a point comparison, not a test
+of steady state. Missing definitions or undefined endpoint ratios cannot pass.
+On historical replay a `within_tolerance` report **without** the selectivity
+entry did not check it. If you retained the complete checkpoint, pass it
+with the same document and explicit product definition and tolerance to the
+direct lattice operation. It can report the blocks without resampling. An
+aggregate production ratio alone cannot recover the first and last blocks.
+
 Check `paired_flux_uncertainty` for the approximate Fieller interval and paired standard error. `covariance_effect_on_standard_error` gives the paired standard error minus the standard error computed with zero product covariances. Positive values indicate that covariance enlarges the estimated error. If the total weighted flux cannot be distinguished from zero, the bounded interval is withheld. `paired_block_flux_uncertainty` uses contemporaneous product fluxes and assumes weak correlation between the blocks. For independent size ensembles, add `options.size_study.tolerance.selectivity` to compare like-for-like fractions.
 
 For a controlled synthetic lattice with no MD or representative periodic-frame parent, bind an open MKM task using `spatial_from_task`, its exact system reference and named reservoir products. Supply an explicit lattice with matching source, `network.evidence_kind="synthetic"` and a complete map of lattice site types to MKM site pools. Complete the example with the site states in `site_types` and the elementary-step mappings in `rules`. The bridge restores the standard-state rates and applies reservoir activities once. This route tests kinetic agreement on caller-defined sites. An MD-linked geometry still requires its verified frame and particle map.

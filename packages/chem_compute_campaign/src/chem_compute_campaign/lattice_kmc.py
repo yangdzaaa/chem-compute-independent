@@ -1165,6 +1165,12 @@ def _run_single(
                     sampling.boundaries[-1] - sampling.boundaries[-2],
                     [values[-1] for values, _, _ in observations],
                 )
+                if definition is not None and controls.sampling_tolerance.selectivity is not None:
+                    # Ratios of pooled fluxes, not averages of per-seed fractions.
+                    for block, position in ((first, 2), (last, -1)):
+                        block["selectivity"] = selectivity_report(
+                            definition, [values[position] for values, _, _ in observations]
+                        )
                 review = compare_windows(first, last, controls.sampling_tolerance)
             windows["production"]["block_sampling"]["first_last_comparison"] = review
     summary = {
