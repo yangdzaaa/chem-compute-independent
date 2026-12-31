@@ -153,7 +153,9 @@ class MdProjectEngine(NativeProjectEngine):
                 return dict(result, md_handoff_unavailable="missing_input_gro_identity")
             from .gromacs_interface import project_handoff
 
-            return result | project_handoff(
+            return dict(
+                result, workdir=str(Path(arguments["workdir"]).resolve())
+            ) | project_handoff(
                 Path(arguments["workdir"]),
                 pipeline,
                 _workflow(pipeline),

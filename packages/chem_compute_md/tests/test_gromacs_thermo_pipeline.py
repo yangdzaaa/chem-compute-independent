@@ -435,3 +435,81 @@ def _project_collect(args, work):
         executor=reject,
         transfer=reject,
     )
+
+
+def test_native_project_reuses_checked_pipeline_by_task_id(tmp_path, monkeypatch):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    for name in ("input.gro", "system.top"):
+        (root / name).write_bytes(b"input\n")
+    pipeline = request(root, root, collect_thermo=["Temperature"])["pipeline"]
+    pipeline["mdp"]["production"] += "\nnstenergy=10"
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+
+    def invoke(action, **args):
+        outcome = server.invoke_mcp_tool(
+            "compute",
+            f"chem_compute_project_{action}",
+            tools,
+            dict(task_id="native-pipeline", execute=True, **args),
+        )
+        assert outcome["call_status"] == "ok", str(outcome)[:600]
+        return outcome["payload"]
+
+    prepared = invoke(
+        "prepare",
+        input_path="input.gro",
+        engine="md",
+        backend="local",
+        parameters=dict(gromacs_pipeline=pipeline),
+        deffnm="heat",
+        task_family="gromacs_staged_pipeline",
+        resources=dict(nodes=1, ntasks=1, partition="local", walltime="00:05:00", mem="256M"),
+    )
+    assert prepared["status"] == "prepared", str(prepared)[:700]
+    work = Path(prepared["workdir"])
+    from chem_compute_md.stage_chain import stage_plan
+
+    stages = stage_plan(
+        {k: v for k, v in pipeline.items() if k not in ("coordinate", "topology")},
+        "input.gro",
+        "system.top",
+    )
+    for row in stages["replicas"]:
+        subprocess.run(
+            ["bash", "-ec", STUB + f"seed={row['seed']}\n" + row["bash"]], cwd=work, check=True
+        )
+    (work / "heat.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    response = invoke("collect")
+    assert response["status"] == "collected", str(response)[:700]
+    assert response.get("interface_inputs"), sorted(response)
+    assert [r["status"] for r in response["thermo_results"]] == ["ok", "ok"]
+
+    def read_temperature():
+        payload = server.invoke_mcp_tool(
+            "compute",
+            "chem_compute_call_tool",
+            tools,
+            dict(
+                server="md-analysis",
+                tool="md_analysis_energy_table",
+                arguments=dict(
+                    path=response["workdir"],
+                    thermo_results=response["thermo_results"],
+                    column="Temperature",
+                ),
+            ),
+        )
+        return payload["payload"]
+
+    analysis = read_temperature()
+    assert analysis["status"] == "ok", str(analysis)[:500]
+    assert [row["mean"] for row in analysis["result"]["gromacs_runs"]] == [112, 114]
+    (work / "r9_production.Temperature.xvg").write_text("file replaced")
+    assert read_temperature()["status"] == "error"
