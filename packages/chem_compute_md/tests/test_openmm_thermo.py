@@ -291,6 +291,32 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
             await request(receipt, error="production record mismatch")
             record_path.write_text(baseline)
             last.write_text(original)
+            # The temperature report survives after raw production files go offline.
+            for file in paths:
+                file.unlink()
+            alternate = dict(
+                path=str(root),
+                column="density_kg_m3",
+                thermo_window_ps=[0.024, 0.086],
+                thermo_saved=[
+                    dict(
+                        label=tag,
+                        path=f"{tag}/manifest.json",
+                        sha256=data["report"]["manifest_sha256"],
+                    )
+                    for tag, data in [("review", published), ("gmx-density", gmx)]
+                ],
+            )
+            offline = await request(alternate)
+            assert [s["mean"] for s in offline["series"]] == pytest.approx(expected_means)
+            assert [c["original_column"] for c in offline["conditions"]] == [
+                "temperature_k",
+                "Density",
+            ]
+            for series, direct in zip(offline["series"], contrast["series"], strict=True):
+                assert series["correlated_sem"] == direct["correlated_sem"]
+            await request(alternate | dict(column="pressure_bar"), error="incompatible")
+            await request(alternate | dict(thermo_window_ps=[0.010, 0.086]), error="outside")
 
     asyncio.run(invoke())
 

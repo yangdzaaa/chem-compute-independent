@@ -598,7 +598,7 @@ def tools() -> list[ToolSpec]:
                     }, required=["destination"]) | {
                         "description":"OpenMM, LAMMPS or GROMACS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
-                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed absolute ps interval using archived CSVs, without reintroducing discarded rows or interpolating."},
+                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed absolute ps interval using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
                     "thermo_saved":{"type":"array","minItems":2,"maxItems":6,
                         "items":object_schema({
                             "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,11}$"},

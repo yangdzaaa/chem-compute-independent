@@ -98,6 +98,14 @@ def compare(
             )
             if field in source
         ]
+        original = source.get("column")
+        if window is not None and engines == ["openmm"] and original != column:
+            # OpenMM seed CSVs retain all observables, but diagnostics in
+            # analysis.json refer only to the original plotting column.
+            units = source.get("column_units")
+            if not isinstance(units, dict) or "openmm" not in _FIELDS[column]:
+                raise ValueError("incompatible saved thermo column, unit or source")
+            source = dict(source, column=column, unit=units.get(column))
         if len(engines) != 1 or _FIELDS[column].get(engines[0]) != (
             source.get("column"),
             source.get("unit"),
@@ -124,6 +132,7 @@ def compare(
                 dict(
                     **spec,
                     engine=engine,
+                    original_column=original,
                     mean=mean,
                     run_count=len(runs),
                     replica_sem=sem,

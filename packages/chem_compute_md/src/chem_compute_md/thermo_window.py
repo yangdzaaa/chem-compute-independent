@@ -79,6 +79,14 @@ def recut(
         or [times[skip], times[-1]] != row["time_range_ps"]
     ):
         raise ValueError("inconsistent thermo CSV clock or observations")
+    if (
+        engine == "openmm"
+        and column != manifest["column"]
+        and not math.isclose(
+            float(data[skip:, 1].mean()), row["means"][column], rel_tol=1e-12, abs_tol=1e-12
+        )
+    ):
+        raise ValueError("archived OpenMM column disagrees with its retained mean")
     # Never bring back observations excluded from the original report.
     lo, hi = window
     if lo < times[skip] or hi > times[-1]:
