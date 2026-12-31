@@ -617,7 +617,7 @@ def _irregular_helfand_msd(time, lag_times, values):
     return msd, counts
 
 
-def einstein_helfand(spec):
+def einstein_helfand(spec: Record) -> Record:
     if {"plateau_window_ps", "plateau_tolerance", "gk_stream_state"}.intersection(spec):
         raise ValueError("Plateau and Green-Kubo stream options apply to Green-Kubo")
     values = _series(spec["flux"], "flux")
@@ -733,6 +733,31 @@ def einstein_helfand(spec):
                 np.asarray(block_slopes) * factor
             )
     return result
+
+
+def paired_helfand(spec: Record, gk: Record) -> Record:
+    """Compare co-observed coefficients, not the terminal integral or raw slope."""
+    options = spec.copy()
+    options["flux"] = options.pop("observable")
+    options["flux_unit"] = options.pop("observable_unit")
+    options["fit_start_ps"], options["fit_end_ps"] = options.pop("plateau_window_ps")
+    options.pop("plateau_tolerance", None)
+    eh: Record = einstein_helfand(options)
+    plateau = gk["plateau"]
+    if (
+        eh["fit_lag_bounds_ps"] != plateau["lag_bounds_ps"]
+        or eh["fit_lag_point_count"] != plateau["lag_point_count"]
+        or eh["components"] != gk["components"]
+        or eh["units"] != gk["units"]
+    ):
+        raise ValueError("Green-Kubo and Einstein-Helfand require matched lag support and components")
+    eh.update(
+        helfand_msd_units="bar^2 ps^2" if gk["property"] == "viscosity" else "e^2 nm^2",
+        green_kubo_plateau_mean=plateau["mean"],
+        estimate_minus_green_kubo=(np.asarray(eh["estimate"]) - plateau["mean"]).tolist(),
+        comparison_note="Same observations, not independent replicas. Green-Kubo subtracts the mean; Einstein-Helfand retains drift. Signed differences are not uncertainties or convergence tests.",
+    )
+    return eh
 
 
 def analyze_transport(method, spec):

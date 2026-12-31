@@ -115,6 +115,56 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
     return files
 
 
+def _helfand_files(eh: Record, digest: str) -> list[tuple[str, bytes]]:
+    """Use the measured moment grid, never a second coefficient axis."""
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(["component", "lag_ps", "origins", "helfand_msd", "msd_units", "in_fit"])
+    datasets = []
+    unit = eh["helfand_msd_units"]
+    bounds = eh["fit_lag_bounds_ps"]
+    for j, component in enumerate(eh["components"]):
+        points = []
+        for k, t in enumerate(eh["lag_ps"]):
+            y = eh["helfand_msd"][k][j]
+            writer.writerow(
+                [component, t, eh["origin_counts"][k], y, unit, bounds[0] <= t <= bounds[1]]
+            )
+            points.append(dict(x=t, y=y, point_id=f"{component}-{k}"))
+        datasets.append(
+            dict(
+                dataset_id=component,
+                label=component,
+                points=points,
+                x_unit="ps",
+                y_unit=unit,
+                source=dict(
+                    engine="md_analysis_transport_properties",
+                    source_sha256=digest,
+                    source_ref={
+                        "file": "analysis.json",
+                        "section": "paired_helfand",
+                        "component": component,
+                    },
+                    data_note=eh["comparison_note"],
+                ),
+            )
+        )
+    plot = lag_plot(
+        "helfand",
+        "Einstein-Helfand: raw flux",
+        datasets,
+        bounds,
+        y_label="Mean squared moment increment",
+        y_unit=unit,
+    )
+    return [
+        ("helfand.csv", stream.getvalue().encode()),
+        ("helfand.plot.json", plot.model_dump_json().encode()),
+        ("helfand.png", render_plot(plot, dpi=160)),
+    ]
+
+
 def write_gk_report(
     destination: Path, result: Record, readiness: Record, page: Record | None
 ) -> None:
@@ -124,10 +174,13 @@ def write_gk_report(
     ).encode()
     rows = result.get("replicas")
     curves = [row["result"] for row in rows] if rows else [result]
+    digest = hashlib.sha256(data).hexdigest()
     files = [
         ("analysis.json", data),
-        *_running_files(result, curves, hashlib.sha256(data).hexdigest()),
+        *_running_files(result, curves, digest),
     ]
+    if "paired_helfand" in result:
+        files.extend(_helfand_files(result["paired_helfand"], digest))
     manifest: Record = dict(
         schema_version="chem.compute.md.gk-report.v1",
         file_sha256={},
@@ -154,6 +207,11 @@ def page_curves(result: Record, page: Record | None) -> None:
     if page is not None:
         for curve in curves:
             section, curve["curve_page"] = curve_bounds(page, len(curve["lag_ps"]))
+            if "paired_helfand" in curve:
+                eh = curve["paired_helfand"]
+                eh["curve_page"] = curve["curve_page"]
+                for key in ("lag_ps", "origin_counts", "helfand_msd"):
+                    eh[key] = eh[key][section]
             for key in (
                 "lag_ps",
                 "correlation",

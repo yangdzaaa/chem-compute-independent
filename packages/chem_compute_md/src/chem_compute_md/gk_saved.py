@@ -144,6 +144,13 @@ def review_archives(resolve: Callable[[str], Path], saved: Record, options: Reco
             for key in ("plateau", "block_uncertainty", "current_decomposition")
             if key in curve
         }
+        if "paired_helfand" in curve:
+            # Keep the original comparison distinct from any newly selected GK window.
+            recorded["paired_helfand"] = {
+                k: v
+                for k, v in curve.pop("paired_helfand").items()
+                if k not in ("lag_ps", "helfand_msd", "origin_counts", "curve_page")
+            }
         rows.append(
             dict(
                 id=identity,
