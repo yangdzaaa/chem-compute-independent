@@ -63,10 +63,17 @@ def restart_path(snapshot, expected_step):
             if (atoms.get_chemical_symbols() != reference.get_chemical_symbols()
                     or not np.allclose(atoms.cell.array, reference.cell.array, rtol=0, atol=1e-8)):
                 raise ValueError("neb_restart_atom_order_or_cell_mismatch:"+image)
-            if fixed and not np.allclose(atoms.positions[fixed], reference.positions[fixed], rtol=0, atol=1e-6):
-                raise ValueError("neb_restart_fixed_atom_moved:"+image)
-        if internal:
-            check_terminal_geometry(image, row, atoms)
+            if fixed:
+                # Native VASP images are periodic along all three cell vectors.
+                # Retain any residual displacement for the path's own drift check.
+                delta = atoms.positions[fixed] - reference.positions[fixed]
+                shift = np.rint(atoms.cell.scaled_positions(delta)) @ atoms.cell.array
+                if not np.allclose(delta, shift, rtol=0, atol=1e-6):
+                    raise ValueError("neb_restart_fixed_atom_moved:"+image)
+            if source == "contcar":
+                check_terminal_geometry(image, row, atoms)
+            if fixed:
+                atoms.positions[fixed] -= shift
         return snapshot_from_ase(atoms, structure_id=name, constraints=(tuple(fixed),) if fixed else ())
 
     request = NebInterpolationRequest(

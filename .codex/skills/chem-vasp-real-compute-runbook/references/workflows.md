@@ -515,6 +515,8 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 {"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}
 ```
 
+续接已有三维周期 VASP 路径时，全固定行允许相对 00 像作整数晶格平移。预览将这些行还原到 00 像附近，不包裹移动原子，不重新插值。核对 `neb_restart.contcar_sha256` 时使用原始文件；真实固定层漂移、约束不一致或与完整 OUTCAR 末帧不符仍会阻止续接。
+
 对照 `neb_restart.incar_overrides` 的 before 和 after 填写实际变更理由。沿用父参数时省略示例中的覆盖项和对应理由。继承时若父 INCAR 缺少会被模板自动加入的参数，按 neb_inheritance_requires_explicit_profile_values 提示核对后显式选择。查看 prepare_stages.local_generation.missing_incar_parameter_reasons 补足缺项。band_history 按共同步列出最大力和最大相邻磁矩差，逐原子排名只对应最新完整步。
 
 生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
