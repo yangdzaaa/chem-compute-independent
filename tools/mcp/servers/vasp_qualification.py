@@ -109,6 +109,7 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
             clean_slab=clean_slab,
             isolated_adsorbate=isolated_adsorbate,
             slab_adsorbate=slab_adsorbate,
+            isolated_reference_units=arguments.get("isolated_reference_units", 1),
             reference_state_ref=optional_string(arguments.get("reference_state_ref")),
             method_profile_ref=optional_string(arguments.get("method_profile_ref")),
             structure_package_ref=optional_string(arguments.get("structure_package_ref")),

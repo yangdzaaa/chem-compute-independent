@@ -758,6 +758,8 @@ Task-family additions:
 
 Replace every role's directory, task and execution references, and both hashes from the original input and collection records. Set the reference, coverage, k mesh and vacuum evidence for this surface. Only omit the positive finite force threshold if the 0.05 eV/Å default is appropriate. Inspect active force components and the reported threshold. Check the gate before using the electronic energy difference. A hash or composition mismatch invalidates that difference. Recover the corresponding structure and reference outputs, then repeat the review. A passing check does not supply free energy corrections.
 
+一份覆盖晶胞若对应多份同一孤立参考，在顶层显式给出 `isolated_reference_units=N`，默认 1。先核对元素计量 `covered = clean + N × isolated`。报告的 `adsorption_energy_ev` 是整胞电子能差 `Ecovered - Eclean - N × Eisolated`，`adsorption_energy_ev_per_reference_unit` 再除以 N。仅当孤立参考恰为一个分子时，后一项才是每分子值；这不是相邻覆盖度的微分吸附能。能量取电子自由能 TOTEN 或 XML 的 e_fr_energy，不含振动及标准态修正。
+
 The small example uses atom counts 1, 2 and 3 to exercise composition closure. Replace them with the atom counts from your chosen reference cells.
 
 ```json mcp=vasp_real_adsorption_qualify case=three_runs

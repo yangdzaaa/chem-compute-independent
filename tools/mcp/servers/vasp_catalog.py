@@ -2535,6 +2535,11 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "clean_slab": {"type": "object"},
                     "isolated_adsorbate": {"type": "object"},
                     "slab_adsorbate": {"type": "object"},
+                    "isolated_reference_units": {
+                        "type": "integer", "minimum": 1, "maximum": 1_000_000,
+                        "description": "Explicit number of isolated reference cells consumed per covered cell. "
+                                       "Defaults to one; not inferred from composition or site labels.",
+                    },
                     "reference_state_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
                     "structure_package_ref": {"type": "string"},

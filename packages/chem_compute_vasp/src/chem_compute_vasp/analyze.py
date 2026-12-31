@@ -29,6 +29,7 @@ class VaspRealAdsorptionAnalysisRequest(BaseModel):
     clean_slab: VaspRealOutputPackage
     isolated_adsorbate: VaspRealOutputPackage
     slab_adsorbate: VaspRealOutputPackage
+    isolated_reference_units: int = Field(default=1, strict=True, ge=1, le=1_000_000)
     reference_state_ref: str | None = Field(default=None, min_length=1)
     method_profile_ref: str | None = Field(default=None, min_length=1)
     structure_package_ref: str | None = Field(default=None, min_length=1)
@@ -266,11 +267,14 @@ def analyze_vasp_real_adsorption_outputs(
         blockers.append("surface_coverage_unknown")
     if not request.kpoint_density_ok:
         blockers.append("kpoint_density_not_proven")
+    units = request.isolated_reference_units
     if len(compositions) != len(runs):
         inputs_verified = False
         blockers.append("adsorption_reference_composition_missing")
     elif (
-        compositions["clean_slab"] + compositions["isolated_adsorbate"]
+        compositions["clean_slab"] + Counter({
+            species: count * units for species, count in compositions["isolated_adsorbate"].items()
+        })
         != compositions["slab_adsorbate"]
     ):
         inputs_verified = False
@@ -283,7 +287,7 @@ def analyze_vasp_real_adsorption_outputs(
         adsorption_energy = (
             _require_energy(energies["slab_adsorbate"])
             - _require_energy(energies["clean_slab"])
-            - _require_energy(energies["isolated_adsorbate"])
+            - units * _require_energy(energies["isolated_adsorbate"])
         )
         if not math.isfinite(adsorption_energy):
             adsorption_energy = None
@@ -320,7 +324,10 @@ def analyze_vasp_real_adsorption_outputs(
         "analysis_id": analysis_id,
         "task_id": request.task_id,
         "energy_terms_ev": energies,
+        "isolated_reference_units": units,
+        "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "adsorption_energy_ev": adsorption_energy,
+        "adsorption_energy_ev_per_reference_unit": adsorption_energy / units if adsorption_energy is not None else None,
         "force_values_ev_per_ang": force_values,
         "force_threshold_ev_per_ang": request.force_threshold_ev_per_ang,
         "structure_hashes": structure_hashes,
@@ -357,6 +364,7 @@ def analyze_vasp_real_adsorption_outputs(
             "analyzer_id": "vasp.adsorption_energy.real_directory.v1",
             "parser_gate_refs": parser_gate_refs,
             "execution_evidence_refs": execution_refs,
+            "isolated_reference_units": units,
             "adsorption_energy_ev": adsorption_energy,
             "publication_ready": False,
         },
