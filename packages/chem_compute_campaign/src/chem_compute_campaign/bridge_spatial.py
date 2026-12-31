@@ -277,6 +277,7 @@ def bind_spatial(item, prediction):
 
         options = Options.model_validate(handoff["options"])
         options._comparison_products = tuple(products)
+        options._bootstrap_exposure = "bootstrap_index" in prediction.get("fit_evidence", {})
         handoff = dict(handoff, options=options)
     return dict(handoff, document=mapped), evidence
 
@@ -286,7 +287,13 @@ def compare_spatial(result, evidence):
     if production["replica_count"] != len(result["replicas"]):
         raise ValueError("spatial_bridge_requires_completed_window")
     spatial = {row["reservoir"]: row["tof_per_site_s"] for row in production["reservoir_fluxes"]}
+    exposure = production.get("event_exposure")
     if "row_limit" in result:
+        # Bootstrap draws retain the tracked rules for the first-passage reducer;
+        # the presentation page still uses the requested bounds.
+        if exposure and "bootstrap_index" in evidence.get("mean_field_fit_evidence", {}):
+            start = result["row_offset"]
+            production["event_exposure"] = exposure[start:start + result["row_limit"]]
         available = production["row_counts"]["reservoir_fluxes"] - result["row_offset"]
         visible = max(0, min(result["row_limit"], available))
         del production["reservoir_fluxes"][visible:]
@@ -348,11 +355,7 @@ def compare_spatial(result, evidence):
                 else None
             ),
         ),
-        **(
-            {"kmc_event_exposure": production["event_exposure"]}
-            if "event_exposure" in production
-            else {}
-        ),
+        **({"kmc_event_exposure": exposure} if exposure is not None else {}),
         **(
             {
                 "kmc_competition": {

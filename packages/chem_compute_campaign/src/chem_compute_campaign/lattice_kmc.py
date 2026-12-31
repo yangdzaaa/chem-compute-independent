@@ -84,6 +84,7 @@ class InventoryEventPage(Input):
 class Options(Input):
     # Internal reducer projection; never changes simulation, options schema or receipt.
     _comparison_products: tuple[str, ...] = PrivateAttr(default=())
+    _bootstrap_exposure: bool = PrivateAttr(default=False)
     event_budget: Annotated[int, Field(ge=1, le=10_000_000)]
     stop_time_s: Positive | None = None
     rate_update: Literal["local", "full"] = "local"
@@ -1065,6 +1066,7 @@ def _run_single(
                 else {"status": "incomplete" if duration else "not_requested"}
             )
         if tracked and usable:
+            retain = controls._bootstrap_exposure and window == "production"
             windows[window]["event_exposure"] = exposure_report(
                 model,
                 tracked,
@@ -1074,8 +1076,8 @@ def _run_single(
                 ],
                 start,
                 end,
-                row_limit,
-                row_offset=row_offset,
+                None if retain else row_limit,
+                row_offset=0 if retain else row_offset,
             )
             if row_limit is not None:
                 windows[window]["row_counts"]["event_exposure"] = len(tracked)
