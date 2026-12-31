@@ -194,6 +194,58 @@ def test_overview_keeps_valid_rows_without_cross_project_or_event_rebinding(benc
     }
 
 
+def test_shared_monitor_list_reads_once_but_checks_each_job_and_refreshes(bench, monkeypatch):
+    import chem_compute_ops.workbench_monitor as observer
+
+    jobs = ["41", "42", "43"]
+    paths = ["/jobs/a", "/jobs/b", "/jobs/c"]
+    points = [dict(job_id=job, workdir=path, allocation_epoch="first", max_force_ev_per_ang=index + 0.1)
+              for index, (job, path) in enumerate(zip(jobs, paths, strict=True))]
+    state = dict(monitor_id="m1", project_root=str(bench.root),
+                 settings=dict(monitor_kind="vasp", target="fixture", job_ids=jobs, workdirs=paths),
+                 last_summary=dict(status="completed", observed_at=datetime.now(UTC).isoformat(),
+                                   scientific_progress=points))
+    bench.component("state.json", state)
+    tasks = [dict(bench.task, task_id="run" + job, job_ids=[job], remote_workdir=path,
+                  context=dict(bench.task["context"], remote_workdir=path),
+                  scheduler=dict(job_id=job, allocation_epoch="first"))
+             for job, path in zip(jobs, paths, strict=True)]
+    tasks[1]["scheduler"]["allocation_epoch"] = "second"
+    bench.project.application.call = lambda *_: {"tasks": tasks}
+    service = bench.start()
+    reads = []
+    component = observer._component
+
+    def observe(store, directory, name):
+        reads.append(name)
+        if unavailable:
+            raise OSError("test monitor interrupted")
+        return component(store, directory, name)
+
+    monkeypatch.setattr(observer, "_component", observe)
+
+    def page():
+        reads.clear()
+        rows = service.call(bench.project, "tasks", {"view": "full"})["tasks"]
+        assert reads == ["state.json", "settings.json"]
+        assert "scientific_progress" not in rows[1]
+        return [rows[i]["scientific_progress"] for i in (0, 2)]
+
+    unavailable = True
+    rows = service.call(bench.project, "tasks", {"view": "full"})["tasks"]
+    assert len(rows) == 3 and all("scientific_progress" not in row for row in rows)
+    assert reads == ["state.json"]
+    unavailable = False
+    previous = page()
+    assert [item["max_force_ev_per_ang"] for item in previous] == [0.1, 2.1]
+    points[0]["max_force_ev_per_ang"] = 0.7
+    bench.component("state.json", state)
+    assert page()[0]["max_force_ev_per_ang"] == 0.7
+    assert previous[0]["max_force_ev_per_ang"] == 0.1
+    bench.component("settings.json", {"stop_requested": True})
+    assert all(item["stale"] for item in page())
+
+
 def test_progress_only_for_exact_workdir_job_and_project(bench):
     point = {"job_id": "41", "workdir": "/jobs/a", "max_force_ev_per_ang": 0.52,
              "active_max_force_ev_per_ang": 0.036, "active_max_force_atom_1based": 3,

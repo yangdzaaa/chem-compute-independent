@@ -899,8 +899,11 @@ class WorkbenchService:
             store = self.operations[project.id].store
             result = dict(result)
             if isinstance(result.get("tasks"), list):
-                result["tasks"] = [_accounting_actions(with_scientific_progress(project, store, task, task))
-                                   for task in with_endpoints(project.root, store, result["tasks"])]
+                page_states: dict[Path, dict[str, Any]] = {}
+                result["tasks"] = [
+                    _accounting_actions(with_scientific_progress(project, store, task, task, page_states=page_states))
+                    for task in with_endpoints(project.root, store, result["tasks"])
+                ]
             if isinstance(task := result.get("task"), dict):
                 row = {**task, **endpoint_fields(task), **review_fields(task, task)}
                 result["task"] = _accounting_actions(with_scientific_progress(project, store, task, row))

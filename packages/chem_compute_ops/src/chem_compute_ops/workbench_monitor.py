@@ -292,7 +292,8 @@ def _neb_progress(value: Any) -> dict[str, Any] | None:
 
 
 def with_scientific_progress(project: WorkbenchProject, store: DurableStateStorePort, task: dict[str, Any],
-                             row: dict[str, Any]) -> dict[str, Any]:
+                             row: dict[str, Any], *,
+                             page_states: dict[Path, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Join a compact observation by project, target, job and exact working directory."""
     if "scientific_progress" in row:
         row = {key: value for key, value in row.items() if key != "scientific_progress"}
@@ -317,7 +318,20 @@ def with_scientific_progress(project: WorkbenchProject, store: DurableStateStore
         directory = _directory(project, monitor_id)
         if directory is None:
             return row
-        state = _worker_state(store, directory, project)
+        state = page_states.get(directory) if page_states is not None else None
+        if state is None:
+            if page_states is not None:
+                # If observation fails, the whole page sees it as unavailable.
+                # A subsequent request retries even when the ETag matches.
+                page_states[directory] = {}
+            state = _worker_state(store, directory, project)
+            if page_states is not None:
+                # Keep only the observation, not the worker's full trend history
+                # or any task-specific verdict. Recheck each allocation below.
+                page_states[directory] = {key: state[key] for key in (
+                    "project_root", "settings", "last_summary", "status", "stop_requested",
+                    "last_sampled_at", "last_snapshot_status",
+                ) if key in state}
         settings = state.get("settings") or {}
         summary = state.get("last_summary") or {}
         target = context.get("target")
