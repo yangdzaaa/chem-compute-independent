@@ -63,6 +63,10 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             )
             if k in run
         }
+        if run.get("transport"):
+            from .msd_region_profile import region_archive
+
+            row["transport"] = region_archive(run["transport"], edges.tolist())
         if run.get("time_ps"):
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
         if not row.get("frames") or not row.get("blocks"):
@@ -201,7 +205,10 @@ def summarize(
         weighting=weighting,
         replica_count=len(runs),
         selection=profile["selection"],
-        runs=[{k: v for k, v in row.items() if k not in ("C", "N", "block_msd")} for row in runs],
+        runs=[
+            {k: v for k, v in row.items() if k not in ("C", "N", "block_msd", "transport")}
+            for row in runs
+        ],
     )
     for key in ("C", "N"):
         members = [

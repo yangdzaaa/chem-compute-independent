@@ -64,42 +64,79 @@ def _curve(run: Record, basis: str, component: str) -> Record:
     )
 
 
-def compare_msd(runs: list[Record], *, basis: str, component: str) -> Record:
+def compare_msd(
+    runs: list[Record],
+    *,
+    basis: str | None = None,
+    component: str | None = None,
+    marker: str | None = None,
+    layer_nm: list[float] | None = None,
+    cohort: str | None = None,
+) -> Record:
     """Estimate between-replica errors only for like-for-like curves and fits."""
+    region: Record = {}
+    if marker and layer_nm and cohort and not (basis or component):
+        from .msd_region_profile import region_curve
+
+        basis, component = "nonaffine", "parallel"
+        members = [region_curve(run, marker, layer_nm, cohort) for run in runs]
+        region = dict(marker=marker, layer_nm=layer_nm, cohort=cohort)
+        scope = "Observed lag endpoints only. Survivors stay in the layer at saved observations; "
+        scope += "the initial cohort may leave. Neither tests unobserved exits or removes drift."
+        weighting = "equal replica means; within each run, observed origin pairs per lag"
+    elif basis and component and not (marker or layer_nm or cohort):
+        members = [_curve(run, basis, component) for run in runs]
+        scope = "All selected C/N atoms, not residence conditioned."
+        weighting = "equal replica means; within each run, complete disjoint blocks"
+    else:
+        raise ValueError(
+            "choose directional MSD basis and component or marker, layer_nm and cohort"
+        )
     dimensions = {"parallel": 2, "normal": 1, "total": 3}[component]
-    members = [_curve(run, basis, component) for run in runs]
     result: Record = dict(
+        **region,
         basis=basis,
         component=component,
         dimensions=dimensions,
         replicas=members,
-        weighting="equal replica means; within each run, complete disjoint blocks",
-        scope="All selected C/N atoms, not residence conditioned. Origin pairs overlap. "
-        "Between-seed SEM assumes independent replicas. No diffusion or equilibrium qualification.",
+        weighting=weighting,
+        scope=scope + " Origin pairs overlap. Between-seed SEM assumes independent replicas. "
+        "No diffusion or equilibrium qualification.",
         diffusion_status="unassessed",
     )
     first = members[0]
     if any(
-        m["drift_reference_atom_indices"] != first["drift_reference_atom_indices"] for m in members
+        m.get("drift_reference_atom_indices") != first.get("drift_reference_atom_indices")
+        for m in members
     ):
         return dict(result, status="different_drift_reference")
     if any(m["lag_ps"] != first["lag_ps"] for m in members):
         return dict(result, status="different_lag_grid")
     if len(members) > 1:
         curves = np.asarray([m["msd_nm2"] for m in members], dtype=float)
+        # A lag with missing origins in even one replica is not a common
+        # point. Keep a true gap, never an average over a changing subset.
+        common = np.isfinite(curves).all(axis=0)
+        complete = curves[:, common]
+        means = iter(complete.mean(axis=0).tolist())
+        errors = iter((complete.std(axis=0, ddof=1) / np.sqrt(len(members))).tolist())
         result.update(
-            msd_nm2=curves.mean(axis=0).tolist(),
-            sem_nm2=(curves.std(axis=0, ddof=1) / np.sqrt(len(members))).tolist(),
+            msd_nm2=[next(means) if ok else None for ok in common],
+            sem_nm2=[next(errors) if ok else None for ok in common],
             sem_kind="replica",
         )
     else:
-        result.update(msd_nm2=first["msd_nm2"], sem_nm2=first["block_sem_nm2"], sem_kind="block")
+        result.update(
+            msd_nm2=first["msd_nm2"],
+            sem_nm2=first.get("block_sem_nm2"),
+            sem_kind="unavailable" if region else "block",
+        )
     result.update(lag_ps=first["lag_ps"], status="common_grid")
     support = first["fit_lag_ps"]
     if any(m["fit_lag_ps"] != support for m in members):
         return dict(result, fit_status="different_lag_support")
     if not support:
-        return dict(result, fit_status="not_requested")
+        return dict(result, fit_status="insufficient_support" if region else "not_requested")
     slopes = [m["fit"]["slope_nm2_ps"] for m in members]
     slope = float(np.mean(slopes))
     factor = 0.01 / (2 * dimensions)
@@ -113,12 +150,19 @@ def compare_msd(runs: list[Record], *, basis: str, component: str) -> Record:
         candidate_diffusion_cm2_s=slope * factor if slope > 0 else None,
         fit_status="descriptive" if slope > 0 else "nonpositive_slope",
     )
+    if region and any(v < 0 for v in slopes):
+        return dict(result, fit_status="negative_member_slope", candidate_diffusion_cm2_s=None)
     if slope > 0:
+        measured = [
+            (t, y)
+            for t, y in zip(result["lag_ps"], result["msd_nm2"], strict=True)
+            if y is not None
+        ]
         result["fit_handoff"] = dict(
             tool="md_analysis_diffusion_from_msd",
             arguments=dict(
-                time=result["lag_ps"],
-                msd=result["msd_nm2"],
+                time=[t for t, _ in measured],
+                msd=[y for _, y in measured],
                 dimensions=dimensions,
                 time_unit="ps",
                 msd_unit="nm^2",

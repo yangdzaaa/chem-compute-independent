@@ -1,0 +1,123 @@
+"""Keep native measured lag support for residence-conditioned, lateral MSD comparisons."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+Record = dict[str, Any]
+
+
+def region_archive(transport: Record, edges: list[float]) -> Record:
+    """Exclude residence-event tables, keeping counts and both cohorts for each layer."""
+    reduced: Record = dict(
+        edges_nm=edges,
+        lag_ps=transport["lag_ps"],
+        fit_ps=transport["fit_ps"],
+        image_sampling=transport.get("image_sampling"),
+    )
+    for marker in ("C", "N"):
+        reduced[marker] = [
+            {
+                field: row[field]
+                for field in (
+                    "surviving_origins",
+                    "initially_occupied_origins",
+                    "retained_origin_fraction",
+                    "lateral_msd_nm2",
+                    "initial_cohort_lateral_msd_nm2",
+                    "fit_support",
+                    "signed_slope_nm2_ps",
+                    "initial_cohort_signed_slope_nm2_ps",
+                    "signed_survivor_minus_cohort_slope_nm2_ps",
+                )
+                if field in row
+            }
+            for row in transport[marker]
+        ]
+    return reduced
+
+
+def region_curve(run: Record, marker: str, layer_nm: list[float], cohort: str) -> Record:
+    series = run.get("transport")
+    if not series:
+        raise ValueError("regional MSD needs a full transport_fit_ps result")
+    edges = run.get("edges_nm", series.get("edges_nm"))
+    if not edges or layer_nm[0] not in edges:
+        raise ValueError("select an original measured layer_nm")
+    i = edges.index(layer_nm[0])
+    if edges[i : i + 2] != layer_nm:
+        raise ValueError("residence-conditioned MSD cannot merge or split layers")
+    layer = series[marker][i]
+    initial = cohort == "initial"
+    field = "initial_cohort_lateral_msd_nm2" if initial else "lateral_msd_nm2"
+    counts = "initially_occupied_origins" if initial else "surviving_origins"
+    if not layer.get(field) or not layer.get(counts):
+        raise ValueError("need full, not compact, transport results for initial cohort")
+    time = series["lag_ps"]
+    y = layer[field]
+    pairs = layer[counts]
+    if (
+        len(time) != len(y)
+        or len(time) != len(pairs)
+        or time[0] != 0
+        or not np.isfinite(time).all()
+        or not (np.diff(time) > 0).all()
+    ):
+        raise ValueError("invalid regional MSD lag grid")
+    valid = []
+    for t, value, count in zip(time, y, pairs, strict=True):
+        if type(count) is not int or count < 0 or (count == 0) != (value is None):
+            raise ValueError("regional MSD and origin counts disagree")
+        if count:
+            if not np.isfinite(value) or value < 0:
+                raise ValueError("invalid regional MSD value")
+            valid.append((t, value))
+    low, high = series["fit_ps"]
+    support = [t for t, _ in valid if low <= t <= high]
+    declared = layer["fit_support"]["cohort_lags_ps" if initial else "survivor_lags_ps"]
+    if support != declared:
+        raise ValueError("regional MSD fit support disagrees with measured origins")
+    fit = None
+    if len(support) >= 3 and support[0] == low and support[-1] == high:
+        from .msd_fit import MsdFitParameters, fit_msd
+
+        # Replay the descriptive fit on measured points only. Historical
+        # results may retain the curve but not its negative slope.
+        fitted = fit_msd(
+            [t for t, _ in valid],
+            [v for _, v in valid],
+            MsdFitParameters(
+                dimensions=2, time_unit="ps", msd_unit="nm^2", fit_start=low, fit_end=high
+            ),
+        )
+        slope = fitted.get("slope")
+        prior = layer.get(
+            "initial_cohort_signed_slope_nm2_ps" if initial else "signed_slope_nm2_ps"
+        )
+        if slope is not None:
+            if prior is not None and not np.isclose(slope, prior, rtol=1e-7, atol=1e-12):
+                raise ValueError("stored regional slope differs from measured MSD")
+            fit = dict(
+                slope_nm2_ps=slope,
+                candidate_diffusion_cm2_s=fitted.get("candidate_diffusion_cm2_s"),
+                status=fitted.get("reason", fitted["status"]),
+            )
+    return dict(
+        seed=run.get("seed"),
+        lag_ps=time,
+        msd_nm2=y,
+        fit_lag_ps=support if fit else None,
+        fit=fit,
+        requested_fit_ps=[low, high],
+        origin_pairs=pairs,
+        retained_origin_fraction=layer.get("retained_origin_fraction"),
+        other_cohort_msd_nm2=layer.get(
+            "lateral_msd_nm2" if initial else "initial_cohort_lateral_msd_nm2"
+        ),
+        signed_survivor_minus_cohort_slope_nm2_ps=layer.get(
+            "signed_survivor_minus_cohort_slope_nm2_ps"
+        ),
+        image_sampling=series.get("image_sampling"),
+    )

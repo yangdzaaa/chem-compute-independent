@@ -358,7 +358,13 @@ def tools() -> list[ToolSpec]:
                     "msd_comparison": object_schema({
                         "basis": {"enum": ["lab", "nonaffine"]},
                         "component": {"enum": ["parallel", "normal", "total"]},
-                    }, required=["basis", "component"]) | {"description": "Compare current directional block MSDs by seed, with equal-replica means only on matching lag grids and signed slopes on shared fit support. Optional fit_handoff and profile_report plots. Also works with saved_profiles."},
+                        "marker": {"enum":["C","N"]},
+                        "layer_nm": {**edges,"maxItems":2,"description":"One native layer specified by its exact edge pair."},
+                        "cohort": {"enum":["survivors","initial"]},
+                    }) | {
+                        "oneOf":[{"required":["basis","component"]},{"required":["marker","layer_nm","cohort"]}],
+                        "description": "Compare directional block MSDs by seed or use full transport_fit_ps to compare a layer's lateral MSD, including irregular observations. Equal-replica means on matched lag grids only. Optional fit_handoff and profile_report plots. Also works with saved_profiles.",
+                    },
                     "msd_directional": object_schema({
                         "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
                         "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
@@ -985,7 +991,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
-            "msd_directional", "msd_block_max_lag_frames",
+            "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
         ) if k in options}
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection, **comparison

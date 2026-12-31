@@ -1989,3 +1989,18 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 ```
 
 用实测时间端点检查各层 `fit_support`。当一个副本的横向 MSD 随拟合滞后减小，负斜率不是负扩散系数，但不能删去该副本后仅对正值取平均。示例按 `transport.C[0].signed_slope_nm2_ps` 查带符号均值、SEM、负斜率数及实际滞后；`negative_member_slope` 表示不再给出选择性合并的扩散候选或配对差。各副本的 `blocks` 按块而非按独立副本计数。查看 `signed_survivor_minus_cohort_slope_nm2_ps` 时，只有同滞后支撑的层内连续存留和初始队列才配对。先核实离层偏差、漂移、拟合窗和块独立性，再判断是否有扩散区间。
+
+若要对照离层偏差，在全帧分析中按真实层边界选择 `msd_comparison`。下面的非均匀合成例在 1 和 3 ps 没有连续留层的配对，保留缺口，不能把它们填成零或把重返层内当作一直存留。
+
+```json mcp=md_analysis_interface case=regional_msd
+{
+  "project_root":".", "paths":["sparse.trr"], "topology":"top.gro",
+  "surface":[0], "carbon":[1], "nitrogen":[2], "edges_nm":[0,0.5],
+  "discard_ps":0, "stride":1, "block_frames":2,
+  "sampling_tick_ps":1, "max_interval_ps":3, "transport_fit_ps":[0,4],
+  "msd_comparison":{"marker":"C","layer_nm":[0,0.5],"cohort":"survivors"},
+  "execute":true, "profile_report":{"label":"Layer","destination":"layer"}
+}
+```
+
+`cohort="survivors"` 要求每个已观测中间帧都在层内；`initial` 只要求起始在层内。单副本图以虚线给另一队列（已保存时）；竖线和拟合交接仅针对所选队列。查 msd.csv 的 origin_pairs、retained_origin_fraction 和 other_cohort_msd_nm2。profile-0.json 可回传 saved_profiles 切换原生分层、组别和队列，无需重新读轨迹。若旧精简结果缺失所需队列，使用原始完整 result 或重读。比较多副本时，任一副本缺观测的滞后均值留空，拟合支撑不一致则不给合并斜率。不将密度用的合并箱当成新的存留区域。连续留层只描述已保存观测，不排除帧间离开，也不校正漂移。

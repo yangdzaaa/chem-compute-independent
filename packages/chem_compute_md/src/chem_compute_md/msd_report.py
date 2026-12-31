@@ -31,6 +31,13 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "fit_point",
             "slope_nm2_ps",
             "candidate_diffusion_cm2_s",
+            "marker",
+            "layer_left_nm",
+            "layer_right_nm",
+            "cohort",
+            "origin_pairs",
+            "retained_origin_fraction",
+            "other_cohort_msd_nm2",
         ]
     )
     for i, condition in enumerate(conditions):
@@ -45,6 +52,9 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             support = curve.get("fit_lag_ps") or []
             errors = curve.get("sem_nm2" if aggregate else "block_sem_nm2")
             points = []
+            origins = curve.get("origin_pairs")
+            retained = curve.get("retained_origin_fraction")
+            other = curve.get("other_cohort_msd_nm2")
             for k, (t, y) in enumerate(zip(curve["lag_ps"], curve["msd_nm2"], strict=True)):
                 error = errors[k] if errors is not None else None
                 writer.writerow(
@@ -58,10 +68,20 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         t,
                         y,
                         error,
-                        "replica" if aggregate else "block",
+                        "replica"
+                        if aggregate
+                        else "block"
+                        if errors is not None
+                        else "unavailable",
                         t in support,
                         fit.get("slope_nm2_ps"),
                         fit.get("candidate_diffusion_cm2_s"),
+                        motion.get("marker"),
+                        *motion.get("layer_nm", (None, None)),
+                        motion.get("cohort"),
+                        origins[k] if origins else None,
+                        retained[k] if retained else None,
+                        other[k] if other else None,
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.
@@ -82,6 +102,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             )
             if len(series) == 1 and errors is not None:
                 label += " (block SEM)"
+            if len(series) == 1 and other:
+                label += f" ({motion['cohort']})"
             datasets.append(
                 dict(
                     dataset_id=f"series-{j}",
@@ -104,11 +126,30 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                     ),
                 )
             )
+            if len(series) == 1 and other:
+                datasets.append(
+                    dict(
+                        dataset_id="other-cohort",
+                        label="Initial cohort" if motion["cohort"] == "survivors" else "Survivors",
+                        x_unit="ps",
+                        y_unit="nm²",
+                        source=datasets[-1]["source"],
+                        style=dict(dash="dash", marker="square", marker_size_pt=4, width_pt=1.3),
+                        points=[
+                            dict(x=t, y=y, point_id=f"other-lag-{k}")
+                            for k, (t, y) in enumerate(zip(curve["lag_ps"], other, strict=True))
+                        ],
+                    )
+                )
         support = motion.get("fit_lag_ps")
+        title = f"{motion['basis']} {motion['component']} MSD"
+        if "marker" in motion:
+            lo, hi = motion["layer_nm"]
+            title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"
         plot = ScientificPlot.model_validate(
             dict(
                 figure_id=f"msd-{i}",
-                title=f"{condition['label']}: {motion['basis']} {motion['component']} MSD",
+                title=f"{condition['label']}: {title}",
                 x_axis=dict(label="Lag", unit="ps"),
                 y_axis=dict(label="Mean squared displacement", unit="nm²"),
                 style=_style() | dict(show_legend=len(series) <= 9),
