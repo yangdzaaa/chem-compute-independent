@@ -485,12 +485,23 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
+            description="Summarize a table column or pass thermo_inputs from a complete unbiased OpenMM run to check all production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
+                    "openmm_production": object_schema({
+                        "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
+                        "temperature":object_schema({
+                            "degrees_of_freedom":{"type":"integer"},
+                            "kelvin_per_kinetic_kj_mol":{"type":["number","null"],"exclusiveMinimum":0},
+                        },required=["degrees_of_freedom","kelvin_per_kinetic_kj_mol"]),
+                        "manifest_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+                    },required=["seeds","temperature","manifest_sha256"]) | {
+                        "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
+                    },
+                    "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM only. Inclusive absolute simulation time, not elapsed production time."},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
                     "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
                     "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
@@ -1233,6 +1244,18 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    if "openmm_production" in arguments:
+        from chem_compute_md.openmm_thermo import summarize
+
+        if set(arguments) & {"lammps_final_step", "continuous_restart", "lammps_units", "delimiter"}:
+            raise ValueError("OpenMM thermo_inputs cannot be mixed with other table options")
+        paths = _project_paths(arguments["path"])
+        result = summarize(
+            paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0)
+        )
+        return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
+    if "production_start_ps" in arguments:
+        raise ValueError("production_start_ps requires openmm_production")
     if "lammps_final_step" in arguments:
         from chem_compute_md.thermo_log import thermo_runs
 

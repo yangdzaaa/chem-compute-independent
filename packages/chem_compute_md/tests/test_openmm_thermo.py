@@ -1,0 +1,116 @@
+"""OpenMM thermostat and pressure checks across two restarted seeds using only TSVs."""
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from packages.chem_compute_md.tests.test_aimd_mcp import _router
+from packages.chem_compute_md.tests.test_openmm_msd import ENGINE, _inputs
+
+
+def test_thermo_receipt_stdio(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    pytest.importorskip("pymbar")
+    pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    args = _inputs(tmp_path)
+    args["protocol"].update(production_steps=80, segment_steps=40)
+
+    async def invoke():
+        async with _router(tmp_path) as session:
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def request(params, *, engine=False, error=None):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-engine" if engine else "md-analysis",
+                        tool=ENGINE if engine else "md_analysis_energy_table",
+                        arguments=params,
+                    ),
+                )
+                payload = reply.structuredContent
+                if error:
+                    assert payload["status"] == "error" and error in str(payload["error"]), str(
+                        payload
+                    )[:600]
+                    return
+                assert payload["status"] in ({"ok", "partial"} if engine else {"ok"}), str(payload)[
+                    :600
+                ]
+                return payload["result"]
+
+            partial = await request(args, engine=True)
+            assert partial["status"] == "partial" and "thermo_inputs" not in partial
+            complete = await request(args, engine=True)
+            assert complete["status"] == "ok", str(complete)[:640]
+            replay = await request(args | dict(max_segments=0), engine=True)
+            receipt = replay["thermo_inputs"]
+            assert receipt == complete["thermo_inputs"]
+            assert receipt["column"] == "temperature_k"
+            assert receipt["openmm_production"]["temperature"]["degrees_of_freedom"] == 9
+            rows = []
+            for run in complete["replicas"]:
+                paths = [Path(s["thermo_path"]) for s in run["segments"]]
+                rows.append(np.vstack([np.loadtxt(file, skiprows=1) for file in paths]))
+            root = Path(args["output_dir"])
+            for pattern in ["*.trr", "*.chk"]:
+                for path in root.rglob(pattern):
+                    path.unlink()
+            measured = await request(receipt)
+            assert measured["unit"] == "K" and not measured["scientific_qualification_passed"]
+            means = []
+            for data, run in zip(rows, measured["replicas"], strict=True):
+                temperature = data[:, 3] * 2 / (9 * 0.00831446261815324)
+                means.append(temperature.mean())
+                assert run["row_count"] == 40 and run["segment_count"] == 2
+                assert run["step_range"] == [10, 88]
+                assert run["mean"] == pytest.approx(means[-1])
+                assert run["means"]["pressure_bar"] == pytest.approx(data[:, 4].mean())
+                assert run["means"]["volume_nm3"] == pytest.approx(data[:, 5].mean())
+                assert run["means"]["potential_kj_mol"] == pytest.approx(data[:, 2].mean())
+                assert run["second_minus_first_half"] == pytest.approx(
+                    temperature[20:].mean() - temperature[:20].mean()
+                )
+                diagnostics = run["sampling_diagnostics"]
+                assert diagnostics["status"] == "estimated", diagnostics
+                series = diagnostics["series"][0]
+                n = series["effective_sample_count"]
+                assert 1 <= n <= 40
+                assert series["correlated_sem"] == pytest.approx(
+                    temperature.std(ddof=1) / np.sqrt(n)
+                )
+            assert measured["mean"] == pytest.approx(np.mean(means))
+            assert measured["replica_sem"] == pytest.approx(abs(means[0] - means[1]) / 2)
+            clipped = await request(receipt | dict(column="pressure_bar", production_start_ps=0.05))
+            assert clipped["unit"] == "bar"
+            for data, run in zip(rows, clipped["replicas"], strict=True):
+                assert run["discarded_rows"] == 20 and run["time_range_ps"] == pytest.approx(
+                    [0.05, 0.088]
+                )
+                assert run["mean"] == pytest.approx(data[20:, 4].mean())
+                assert run["sampling_diagnostics"]["reason"] == "too_few_samples"
+
+            source = receipt["openmm_production"]
+            altered = source | dict(temperature=source["temperature"] | dict(degrees_of_freedom=12))
+            await request(receipt | dict(openmm_production=altered), error="manifest")
+            last = paths[-1]
+            original = last.read_text()
+            last.write_text(original.replace("50\t", "51\t", 1))
+            await request(receipt, error="digest mismatch")
+            record_path = last.with_name("record.json")
+            baseline = record_path.read_text()
+            record = json.loads(baseline)
+            record["files"]["thermo.tsv"] = hashlib.sha256(last.read_bytes()).hexdigest()
+            record_path.write_text(json.dumps(record))
+            await request(receipt, error="step 50")
+            record["parent_checkpoint_sha256"] = "0" * 64
+            record_path.write_text(json.dumps(record))
+            await request(receipt, error="production record mismatch")
+            record_path.write_text(baseline)
+            last.write_text(original)
+
+    asyncio.run(invoke())

@@ -375,7 +375,7 @@ def _write_segment(directory, sim, protocol, barostat, stop):
             )
 
 
-def _check_time(time_ps, step, dt_ps):
+def _check_time(time_ps: float, step: int, dt_ps: float) -> None:
     if not math.isclose(time_ps, step * dt_ps, rel_tol=1e-9, abs_tol=1e-10):
         raise ValueError(
             f"OpenMM time {time_ps:g} ps disagrees with step {step} and dt {dt_ps:g} ps"
@@ -974,6 +974,12 @@ def run_openmm(arguments):
         result["verification_only"] = True
     if grid is not None and complete:
         result["analysis_inputs"] = _analysis_inputs(grid, runs)
+    if complete and not umbrellas and all(
+        row["checkpoint_chain"]["status"] == "verified_parents" for row in runs
+    ):
+        from chem_compute_md.openmm_thermo import thermo_inputs
+
+        result["thermo_inputs"] = thermo_inputs(output, runs)
     if msd_plan and complete:
         from chem_compute_md.openmm_msd import analysis_inputs
 

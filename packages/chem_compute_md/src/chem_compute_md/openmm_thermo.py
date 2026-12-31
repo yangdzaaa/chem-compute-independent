@@ -1,0 +1,201 @@
+"""Read complete OpenMM production thermodynamics without replaying binary trajectories."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from chem_compute_core.runtime_support import JsonDict
+
+if TYPE_CHECKING:
+    from .openmm_run import OpenMMProtocol
+
+FIELDS = ["step", "time_ps", "potential_kj_mol", "kinetic_kj_mol", "pressure_bar", "volume_nm3"]
+UNITS = dict(
+    potential_kj_mol="kJ/mol",
+    kinetic_kj_mol="kJ/mol",
+    pressure_bar="bar",
+    volume_nm3="nm³",
+    temperature_k="K",
+)
+
+
+def _digest(payload: object) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _manifest(identity: JsonDict, initial: str, segments: list[JsonDict]) -> str:
+    fields = ("start_step", "end_step", "parent_checkpoint_sha256", "files")
+    return _digest([identity, initial, [[s[k] for k in fields] for s in segments]])
+
+
+def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
+    """One small receipt for one complete, unbiased simulation ensemble."""
+    temperature = runs[0]["temperature"]
+    seeds = [run["seed"] for run in runs]
+    manifests = [
+        _manifest(
+            run["input_identity"], run["checkpoint_chain"]["equilibrated_sha256"], run["segments"]
+        )
+        for run in runs
+    ]
+    return dict(
+        path=str(output),
+        column="temperature_k" if temperature["degrees_of_freedom"] > 0 else "potential_kj_mol",
+        openmm_production=dict(
+            seeds=seeds,
+            temperature=temperature,
+            manifest_sha256=_digest([temperature, manifests]),
+        ),
+    )
+
+
+def _read_series(
+    file: Callable[[str], Path],
+    seed: int,
+) -> tuple[str, OpenMMProtocol, list[list[float]], list[str]]:
+    from .openmm_run import OpenMMProtocol, _check_time
+
+    base = f"seed-{seed}"
+    warmup = json.loads(file(f"{base}/equilibrated/record.json").read_bytes())
+    identity = warmup["identity"]
+    if identity["seed"] != seed or "distance_umbrella" in identity:
+        raise ValueError("expected unbiased OpenMM production seed")
+    protocol = OpenMMProtocol.model_validate(identity["protocol"])
+    start = protocol.nvt_steps + protocol.npt_steps
+    if warmup["end_step"] != start or warmup["start_step"] is not None:
+        raise ValueError("unexpected OpenMM equilibration interval")
+    parent = initial = warmup["files"]["state.chk"]
+    segments, rows, hashes = [], [], []
+    for offset in range(0, protocol.production_steps, protocol.segment_steps):
+        begin = start + offset
+        end = begin + protocol.segment_steps
+        segment = f"{base}/production-{end:09}"
+        record = json.loads(file(f"{segment}/record.json").read_bytes())
+        if (
+            record["identity"] != identity
+            or record["start_step"] != begin
+            or record["end_step"] != end
+            or record.get("parent_checkpoint_sha256") != parent
+        ):
+            raise ValueError(f"OpenMM production record mismatch at {segment}")
+        segments.append(record)
+        parent = record["files"]["state.chk"]
+        data = file(f"{segment}/thermo.tsv").read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if record["files"]["thermo.tsv"] != digest:
+            raise ValueError(f"OpenMM thermo.tsv digest mismatch at {segment}")
+        hashes.append(digest)
+        header, *lines = data.decode("ascii").splitlines()
+        steps = range(begin + protocol.output_stride, end + 1, protocol.output_stride)
+        if header.split("\t") != FIELDS or len(lines) != len(steps):
+            raise ValueError(f"OpenMM thermo.tsv columns or row count mismatch at {segment}")
+        for step, line in zip(steps, lines, strict=True):
+            number, *raw = line.split("\t")
+            values = list(map(float, raw))
+            if (
+                int(number) != step
+                or len(values) != 5
+                or not all(map(math.isfinite, values))
+                or values[2] < 0
+                or values[4] <= 0
+            ):
+                raise ValueError(f"invalid OpenMM thermo.tsv observation at step {step}")
+            _check_time(values[0], step, protocol.dt_ps)
+            rows.append(values)
+    return _manifest(identity, initial, segments), protocol, rows, hashes
+
+
+def summarize(
+    file: Callable[[str], Path],
+    receipt: JsonDict,
+    column: str,
+    start_ps: float = 0,
+) -> JsonDict:
+    import numpy as np
+
+    from .online import analysis_times
+    from .sampling_diagnostics import sampling_diagnostics
+
+    seeds, temperature = receipt["seeds"], receipt["temperature"]
+    if column not in UNITS or not math.isfinite(start_ps) or start_ps < 0:
+        raise ValueError("invalid OpenMM thermo column or absolute start time in ps")
+    if not 1 <= len(seeds) <= 8 or len(set(seeds)) != len(seeds):
+        raise ValueError("require distinct OpenMM production seeds")
+    conversion = temperature["kelvin_per_kinetic_kj_mol"]
+    if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
+        raise ValueError("kinetic temperature requires positive degrees of freedom")
+    manifests, series = [], []
+    used: set[str] = set()
+    for seed in seeds:
+        manifest, protocol, rows, hashes = _read_series(file, seed)
+        if used.intersection(hashes):
+            raise ValueError("OpenMM thermo segment reused between seeds")
+        used.update(hashes)
+        manifests.append(manifest)
+        data = np.asarray(rows, dtype=float)
+        # Use the step clock, not rounded decimal timestamps, for boundary selection.
+        stride = protocol.output_stride
+        steps = protocol.nvt_steps + protocol.npt_steps + stride * np.arange(1, len(rows) + 1)
+        time = analysis_times(steps.astype(np.int64), {"dt_ps": protocol.dt_ps}, relative=True)
+        first = int(np.searchsorted(time, math.nextafter(start_ps, -math.inf)))
+        if first == len(rows):
+            raise ValueError("start time excludes all production samples")
+        columns = {key: data[first:, i] for i, key in enumerate(FIELDS[1:]) if i}
+        if conversion:
+            columns["temperature_k"] = columns["kinetic_kj_mol"] * conversion
+        values = columns[column]
+        half = len(values) // 2
+        trace = np.column_stack((time[first:], values))
+        series.append(
+            dict(
+                seed=seed,
+                manifest_sha256=manifest,
+                segment_count=len(hashes),
+                target_temperature_k=protocol.temperature_k,
+                target_pressure_bar=protocol.pressure_bar,
+                row_count=len(values),
+                discarded_rows=first,
+                step_range=[int(steps[first]), int(steps[-1])],
+                time_range_ps=[float(time[first]), float(time[-1])],
+                min=float(values.min()),
+                max=float(values.max()),
+                last=float(values[-1]),
+                mean=float(values.mean()),
+                means={k: float(v.mean()) for k, v in columns.items()},
+                second_minus_first_half=float(values[-half:].mean() - values[:half].mean())
+                if half
+                else None,
+                sampling_diagnostics=sampling_diagnostics(
+                    trace,
+                    sample_count=len(trace),
+                    source_sha256=_digest([manifest, column, first, temperature]),
+                    metadata=dict(xaxis="Time (ps)", yaxis=UNITS[column]),
+                    legends={0: column},
+                ),
+            )
+        )
+    if _digest([temperature, manifests]) != receipt["manifest_sha256"]:
+        raise ValueError("OpenMM production manifest or temperature conversion changed")
+    means = np.array([run["mean"] for run in series])
+    return dict(
+        status="ok",
+        column=column,
+        unit=UNITS[column],
+        column_units=UNITS,
+        replicas=series,
+        temperature=temperature,
+        requested_start_ps=start_ps,
+        manifest_sha256=receipt["manifest_sha256"],
+        mean=float(means.mean()),
+        replica_sem=float(means.std(ddof=1) / np.sqrt(len(means))) if len(means) > 1 else None,
+        scope="Production observations only. Verified record lineage and thermo bytes against "
+        "the supplied handoff; no TRR or checkpoint binaries read. Equal replica means; "
+        "SEM assumes independent seeds. Within-run diagnostics assume stationarity. "
+        "No equilibration or convergence test.",
+        scientific_qualification_passed=False,
+    )

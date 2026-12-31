@@ -873,6 +873,12 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
+#### 复核 OpenMM 生产段温压和能量
+
+无偏运行的全部种子完成、检查点父链齐全时，直接把 `md_engine_openmm_run` 返回的 `thermo_inputs` 作为 `md_analysis_energy_table` 参数。旧输出可按原协议 `execute=true,max_segments=0` 核验后取回，不再积分。分析只读对应运行目录的逐段 `record.json` 和 `thermo.tsv`，核对种子、父链记录、各行步数、时间和文件哈希；不重新读取 TRR 或检查点二进制。不要将普通 TSV 单表统计当成多段回收。
+
+默认按引擎报告的自由度将动能换算为 `temperature_k`（无正自由度时默认势能）。也可改 `column` 为 `pressure_bar`、`potential_kj_mol`、`kinetic_kj_mol` 或 `volume_nm3`。需要截去已判定的初始过渡时段时，传 `production_start_ps`，按包含预热的绝对时钟选取不早于该值的生产记录；不自动选平衡段。检查每副本实际步数和时间范围、各列 `means` 与所选列后半减前半的差值（奇数行跳过中点）。各种子等权，`replica_sem` 是副本间差异。单次运行的 `sampling_diagnostics` 沿用能量采样诊断，少于 32 行不估计时间相关 SEM；两者都不是收敛证明。
+
 #### OpenMM 多副本直接计算溶剂质心 MSD
 
 对已完成的无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。

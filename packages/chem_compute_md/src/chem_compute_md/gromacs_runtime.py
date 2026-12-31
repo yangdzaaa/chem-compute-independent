@@ -167,6 +167,7 @@ def tools() -> list[ToolSpec]:
                 "feed md_analysis_bias. Keep bias_window.openmm_source with the ordered "
                 "segments, seed and restraint. Use distinct seeds for independent replicas. "
                 "Keep each replica's interface_inputs.openmm_binding for md_analysis_interface. "
+                "Complete unbiased runs with verified parents also return thermo_inputs for md_analysis_energy_table. "
                 "Export final structures and bind explicit atomic numbers with export_final_frame."
             ),
             input_schema=object_schema(
