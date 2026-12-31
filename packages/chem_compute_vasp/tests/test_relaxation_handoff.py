@@ -72,12 +72,18 @@ def test_terminal_force_handoff_blocks_stale_mobile_atom_not_periodic_images(tmp
     assert "_terminal_frame" not in d["outcar_summary"]
     assert stale["trajectory_advice"]["action"] == "review_geometry"
     assert stale["recovery_evidence"]["geometry_for_review"] == "last_converged_geometry"
-    assert not stale["restart_eligible"]
+    assert stale["recovery_evidence"]["contcar_structure_and_constraints_valid"]
+    assert stale["recovery_evidence"]["terminal_geometry_review"]["status"] == "needs_review"
+    assert not stale["restart_eligible"] and stale["restart_mode"] == "not_restartable"
     plan = compute(tmp_path, "vasp_restart_plan")
     assert plan["status"] == "blocked" and "CONTCAR" not in plan["copy_files"]
     dry = compute(tmp_path, "prepare_vasp_restart", dry_run=True)
     assert dry["blockers"] == d["structure_issues"] and not dry["planned_file_ops"]
     assert (tmp_path / "POSCAR").read_text() == POSCAR
+    contcar.write_text(POSCAR.replace("0 0 0 F F F", ".1 0 0 F F F"))
+    moved = compute(tmp_path, compact=True)
+    assert not moved["recovery_evidence"]["contcar_structure_and_constraints_valid"]
+    assert not moved["restart_eligible"]
     # Without the ionic stop this could be an unevaluated next CG trial.
     run_files(tmp_path, [.4, .3], stop="General timing and accounting informations\n")
     contcar.write_text(POSCAR.replace("0 0 .2", ".45 0 .2"))

@@ -396,7 +396,7 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 - 普通弛豫已结束却出现 `output_alignment_unverified`，查看 `convergence.evidence.blockers`。OSZICAR 步号重启、末行 F 不可读、同一末步的电子迭代序号与 OUTCAR 冲突，都应先找回同一次运行记录；仍可查看单文件力趋势。
 - 短报的 `diagnosis.trajectory_health.recent_force_frames` 最多五行。看移动原子和活动力峰值的序号（从 1 起）、位移、力与 SCF，结合 `progress` 复核震荡。不要拿冻结原子的总力替代活动力。需要完整轨迹时省略 `compact`。`restart_eligible` 仅表示有候选续算文件，不表示已停机或应重启。
 
-普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。若数值已收敛但结构不符，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。
+普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。`recovery_evidence.contcar_structure_and_constraints_valid` 只说明结构文件与初始约束核对通过，不保证它属于末次力表。若数值已收敛但末态不符，`restart_eligible=false`，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。
 
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 

@@ -917,7 +917,10 @@ def vasp_recovery_advice(
     ]
     stderr_markers = set((diagnosis.get("stderr_summary") or {}).get("markers") or [])
     restart_blocking_markers = stderr_markers - {"walltime_stop", "slurm_cancelled"}
-    geometry_valid = "CONTCAR" in files and not diagnosis.get("structure_issues") and valid_contcar(workdir)
+    # Structural integrity is a separate observation from matching the final
+    # evaluated frame. Only the combined check may feed restart decisions.
+    structure_valid = "CONTCAR" in files and valid_contcar(workdir)
+    geometry_valid = structure_valid and not diagnosis.get("structure_issues")
     health = diagnosis.get("trajectory_health") or {}
     trajectory = recovery_assessment(diagnosis, stdout=workdir / "vasp.out")
     if bonds and adsorbate_indices_1based:
@@ -994,7 +997,7 @@ def vasp_recovery_advice(
             "Only after termination and geometry review, consider a fresh electronic start if continuation is needed."
         )
     recovery_evidence = {
-        "contcar_structure_and_constraints_valid": geometry_valid,
+        "contcar_structure_and_constraints_valid": structure_valid,
         "terminal_geometry_review": diagnosis.get("terminal_geometry_review"),
         "observed_artifacts_only": True,
         "observed_mode_before_integrity_checks": observed_mode,
