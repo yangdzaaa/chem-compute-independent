@@ -39,8 +39,9 @@ def outcar(fermi=1.5, spin=1):
 
 
 @pytest.fixture(scope="module")
-def charge():
-    with start_mcp_server("compute") as server:
+def charge(tmp_path_factory):
+    evidence = tmp_path_factory.mktemp("charge-post-evidence")
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)}) as server:
         initialize_mcp(server)
         ids = count(2)
 
@@ -290,3 +291,23 @@ def test_charge_fit_uses_only_screened_windows_and_reports_the_failed_point(tmp_
     assert accepted["fit_available"]
     assert accepted["points"][2]["locpot_review"]["max_range_ev"] == .05
     assert accepted["points"][2]["locpot_review"]["sides"]["upper"]["range_review"] == "explicit_range_passed"
+
+
+def test_grid_slice_with_persistent_cache_requires_evidence_root(tmp_path, monkeypatch):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+
+    monkeypatch.delenv("CHEM_COMPUTE_EVIDENCE_ROOT", raising=False)
+    raw = native_field([PROFILE], cell=CELL, positions=ION)
+    (tmp_path / "LOCPOT").write_bytes(raw)
+    args = skill_example("chem-vasp-real-compute-runbook", "critic2_run_and_parse", case="grid_slice")
+    args["workdir"] = str(tmp_path)
+    args["observation"]["source"] = {
+        "id": "potential", "path": "LOCPOT", "source_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    server = load_chem_mcp_server()
+    request = dict(server="electronic-post", tool="critic2_run_and_parse", arguments=args, execution_mode="assist")
+    refused = server.chem_compute_call_tool(request)["result"]
+    assert refused["status"] == "blocked" and refused["reason"] == "persistent_cache_requires_evidence_root"
+    args["observation"]["persistent_cache"] = False
+    uncached = server.chem_compute_call_tool(request)["result"]
+    np.testing.assert_allclose(uncached["slice"]["values"], PROFILE[1])
