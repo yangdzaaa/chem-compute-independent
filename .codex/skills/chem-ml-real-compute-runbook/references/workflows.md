@@ -449,6 +449,7 @@ request["additional_batches"].append({**source, "labels": new_labels})
 按文件顺序接入，每份最多 32 MiB，单次所读电子结果合计最多 64 MiB。带完整吸附研究时，
 沿用各自已核对的标签，不能混入另一参考或方法；没有研究时仍按原规则为各批指定 labels。
 同一材料的不同计算使用不同任务和样本标识，原材料、母体与结构关联不能因分批而重命名。
+即使吸附物坐标不同，跨批复用同一洁净基底文件也须沿用原 material_id 和 parent_id；遇到 clean_source_conflict，按提示的两个样本回查并修正上游分组后重新导出。共用孤立分子参考不合并各基底。
 普通留组使用 folds；有显式留出轴时遵照原研究设置，不把分批当作分组。
 
 把完整成功的模型结果保存后，用 `grouped_parity_v1`、`scope="out_of_fold"`、

@@ -784,6 +784,22 @@ def _completed_study_labels(extra: JsonDict, feedback: AcquisitionFeedback) -> l
     return labels
 
 
+def _register_clean_sources(
+    owners: dict[str, tuple[str, str, str]], study: JsonDict, selected: list[str],
+) -> None:
+    """Preserve the study's clean-source identity across independent exports."""
+    included = set(selected)
+    for obs in study["observations"]:
+        key = obs["sample_id"]
+        if key not in included:
+            continue
+        sha = obs["clean"]["source_sha256"].lower()
+        identity = (obs["material_id"], obs["parent_id"], key)
+        previous = owners.setdefault(sha, identity)
+        if previous[:2] != identity[:2]:
+            raise ValueError(f"clean_source_conflict: {previous[2]} and {key} require the same material_id and parent_id")
+
+
 def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=False):
     if raw.get("feedback") is not None or raw.get("additional_batches"):
         # Recover the batch boundaries once. Re-converting every prefix used
@@ -805,10 +821,12 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
         datasets = [base.get("dataset")]
         sources: dict[str, JsonDict] = {}
         descriptor_inputs: dict[str, JsonDict] = {}
+        clean_owners: dict[str, tuple[str, str, str]] = {}
         if batches:
             info["batch_hashes"] = [info["matrix_sha256"]]
             if "study_scope" in info:
                 info["study_batches"] = [info.pop("study_scope")]
+                _register_clean_sources(clean_owners, base["adsorption_study"], info["trainable_samples"])
         batch_round = {
             i: item for start, item in rounds for i in range(start, start + item.new_batches)
         }
@@ -848,6 +866,7 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             offsets.append(len(batch["rows"]))
             info["batch_hashes"].append(next_info["matrix_sha256"])
             if "study_scope" in next_info:
+                _register_clean_sources(clean_owners, extra["adsorption_study"], next_info["trainable_samples"])
                 info["study_batches"].append(next_info["study_scope"])
             info["trainable_samples"].extend(next_info["trainable_samples"])
             info["provenance"].extend(next_info["provenance"])

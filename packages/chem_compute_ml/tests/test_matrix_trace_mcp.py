@@ -515,7 +515,10 @@ def test_reopen_multiple_studies_and_trace_worst_parent_fold(
                 spec = files.pop(slot)
                 material = spec["energy"]["material_id"]
                 xml = folder / sample["path"]
-                xml.write_text(synthetic.xml([material, "H"], -19 - int(slot), int(slot) + 4))
+                # A different adsorbate height defeats exact full-structure matching.
+                xml.write_text(synthetic.xml([material, "H"], -19 - int(slot), int(slot) + 4).replace(".5 .5 .5", ".5 .5 .61"))
+                pos = folder / (slot + ".pos")
+                pos.write_text(pos.read_text().replace(".5 .5 .5", ".5 .5 .61"))
                 sample.update(id="B" + slot, task_id="second-" + slot, source_sha256=hashlib.sha256(xml.read_bytes()).hexdigest())
                 spec["energy"].update(configuration_id="second-" + slot, rotation_group="other-" + slot)
                 files[sample["id"]] = spec
@@ -566,6 +569,17 @@ def test_reopen_multiple_studies_and_trace_worst_parent_fold(
     # Cached analyses cannot excuse swapping a referenced batch.
     replacement = dict(query, additional_batches=[dict(feature_matrix=saved[0])])
     assert "explanation_regression_source_mismatch" in ml(dict(explain, regression=replacement))["message"]
+    # Each independently exported study passes on its own. Renaming the
+    # second cohort must not turn four shared slabs into eight independent ones.
+    for spec in args["dataset"]["files"].values():
+        alias = "B" + spec["energy"]["material_id"]
+        spec["adsorption"].update(parent_id=alias, substrate_id=alias)
+        spec["energy"].update(material_id=alias)
+    renamed = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+    assert renamed["status"] == "ok"
+    pinned = save(root / "aliases.json", renamed)
+    conflict = ml(dict(query, folds=8, additional_batches=[dict(feature_matrix=pinned)]))
+    assert "clean_source_conflict: 1 and B1" in conflict["message"]
     second_path = Path(saved[1]["receipt_path"])
     second_path.write_bytes(second_path.read_bytes() + b" ")
     assert "digest_mismatch" in ml(explain)["message"]
