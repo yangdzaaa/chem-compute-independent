@@ -60,6 +60,12 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
         bare = run(recommend, **options, modeling_candidate=slab)
         assert bare["status"] == "REVIEW" and not bare["structure_path"]
         assert bare["modeling_source"]["output_sha256"] == slab["output_sha256"]
+        routed = call_mcp_tool(
+            server, "chem_compute_recommend_engine_settings",
+            dict(options, engine="vasp", modeling_candidate=slab), next(ids),
+        )["recommendation_result"]
+        assert routed["modeling_source"] == bare["modeling_source"]
+        assert routed["application_plan"] == bare["application_plan"]
         # A constrained conventional Cu(111) cell has three repeats of each
         # bulk site. Reducing it would discard all but one site's properties.
         bulk = LocalStructureSnapshot.model_validate(seed["arguments"]["source_structure"])

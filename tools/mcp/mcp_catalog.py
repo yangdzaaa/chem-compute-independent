@@ -31,7 +31,7 @@ from project_background import background_monitor_tools, submission_monitor_opti
 from project_tasks import TASK_INTENT_SCHEMA
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.authorization import execution_source_schema
-from servers.vasp_catalog import periodic_sampling_properties
+from servers.vasp_catalog import periodic_sampling_properties, vasp_structure_selection_properties
 from vasp_run_inspection import inspection_options, trajectory_bonds_schema
 
 
@@ -2136,6 +2136,7 @@ def advice_tools(_handlers) -> list[ToolSpec]:
                     "task_family": {"type": "string"},
                     "system_type": {"type": "string"},
                     **periodic_sampling_properties(),
+                    **vasp_structure_selection_properties(),
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",

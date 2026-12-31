@@ -7,6 +7,7 @@ from pathlib import Path
 from packages.chem_compute_core.tests._mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
+    mcp_request,
     skill_example,
     start_mcp_server,
 )
@@ -41,6 +42,21 @@ def test_native_surface_batch_to_independent_previews(tmp_path):
             assert response.get("result"), response.get("error")
             return response["result"]
 
+        generic = "chem_compute_recommend_engine_settings"
+        listed = mcp_request(
+            server, {"jsonrpc": "2.0", "id": next(ids), "method": "tools/list", "params": {}},
+        )
+        properties = next(
+            item["inputSchema"]["properties"] for item in listed["result"]["tools"]
+            if item["name"] == generic
+        )
+        assert {"candidate_batch", "candidate_manifest_path", "modeling_candidate",
+                "expected_structure_sha256"}.issubset(properties)
+
+        def routed(**options):
+            response = call_mcp_tool(server, generic, {"engine": "vasp", **options}, next(ids))
+            return response["recommendation_result"]
+
         built = run(
             "structure_build_adsorption_sites", slab_path=str(slab), adsorbate_path=str(atom),
             output_dir=str(project / "poses"), height=1.8,
@@ -53,6 +69,13 @@ def test_native_surface_batch_to_independent_previews(tmp_path):
         args = dict(example["arguments"], workdir=str(project))
         result = run(recommend, **args)
         assert result["summary"] == {"invalid": 1, "preview": 2, "review": 0}, result
+        assert routed(**args)["results"] == result["results"]
+        selected = {k: v for k, v in args.items() if k != "candidate_batch"}
+        selected["structure_path"] = str(paths[1])
+        selected["expected_structure_sha256"] = result["results"][1]["structure_sha256"]
+        assert routed(**selected)["application_plan"] == result["results"][1]["application_plan"]
+        selected["expected_structure_sha256"] = "0" * 64
+        assert routed(**selected)["blockers"] == ["structure_identity_changed"]
         rows = result["results"]
         assert [row["site_type"] for row in rows] == ["top", "bridge", "hollow"]
         assert rows[0]["problems"] == ["adsorbate_slab_distance_too_short"]
