@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 from pydantic import Field
 
+from chem_compute_vasp.endpoint_identity import endpoint_images, image_cell
 from chem_compute_vasp.modeling._generated_geometry import (
     _POSITION_ATOL_ANGSTROM,
     _validate_generated_geometry,
@@ -107,6 +108,8 @@ def _validated_interpolation(
     )
     from ase.mep import interpolate
 
+    linear_interpolate: Callable[..., None] = interpolate
+
     images = [snapshot_to_ase(request.initial_structure)]
     images.extend(
         snapshot_to_ase(request.initial_structure) for _ in range(request.intermediate_image_count)
@@ -115,19 +118,25 @@ def _validated_interpolation(
     if request.shortest_cartesian:
         if request.mic:
             raise ValueError("choose_shortest_cartesian_or_scaled_mic")
-        interpolate(images, mic=True, use_scaled_coord=False, apply_constraint=False)
+        interpolation_images = images
+        axes = list(request.initial_structure.pbc)
+        if not all(axes):
+            # ASE takes the MIC basis from the first image. A temporary copy
+            # avoids changing any physical lattice, endpoint, or atom position.
+            origin = images[0].copy()
+            origin.set_cell(image_cell(origin.cell, axes), scale_atoms=False)
+            interpolation_images = [origin, *images[1:]]
+        linear_interpolate(interpolation_images, mic=True, use_scaled_coord=False, apply_constraint=False)
     else:
-        interpolate(images, mic=request.mic, use_scaled_coord=True)  # type: ignore[no-untyped-call]
+        linear_interpolate(images, mic=request.mic, use_scaled_coord=True)
     if len(images) != request.intermediate_image_count + 2:
         raise ValueError("NEB interpolation changed image count")
     initial = request.initial_structure
     start = np.array(initial.fractional_coordinates, dtype=float)
     end = np.array(request.final_structure.fractional_coordinates, dtype=float)
     if request.shortest_cartesian:
-        from ase.geometry import find_mic
-
         cell = np.asarray(initial.lattice_angstrom)
-        delta, _ = find_mic((end - start) @ cell, cell, pbc=initial.pbc)
+        delta, _ = endpoint_images((end - start) @ cell, cell, pbc=list(initial.pbc))
         end = start + np.linalg.solve(cell.T, delta.T).T
     # ASE's existing scaled-coordinate algorithm wraps endpoints when mic=True;
     # it does not find the shortest Cartesian path in this mode.

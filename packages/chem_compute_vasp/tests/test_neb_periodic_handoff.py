@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import StringIO
 from itertools import count
 
+import numpy as np
 import pytest
 from chem_compute_vasp.modeling import LocalStructureSnapshot, review_neb_candidate_path
 from packages.chem_compute_core.tests._mcp_test_helpers import (
@@ -99,6 +100,46 @@ def test_mcp_shortest_path_with_translated_support():
         assert review_neb_candidate_path(partial)["blockers"] == [
             "neb_vasp_images_require_fully_periodic_structure"
         ]
+
+        _check_vacuum_shear(server, ids)
+
+
+def _check_vacuum_shear(server, ids):
+    # Independently prescribed Cartesian endpoints: one H moves (-.75, 0, 2)
+    # relative to a fixed Cu. c -> c + 6a must not change the chosen image.
+    for tilt in (0, 18):
+        cell = np.array([[3, 0, 0], [0, 8, 0], [tilt, 0, 15]], dtype=float)
+
+        def endpoint(name, support, h, cell=cell):
+            frac = np.linalg.solve(cell.T, np.array([support, h]).T).T
+            frac[:, :2] %= 1
+            return LocalStructureSnapshot.from_payload(
+                structure_id=name, species=["Cu", "H"], constraints=[[0]], pbc=(True, True, False),
+                lattice_angstrom=cell.tolist(), fractional_coordinates=frac.tolist(),
+            ).model_dump(mode="json")
+
+        for obstructed in (False, True):
+            support = [1.125, 4, 4] if obstructed else [0, 0, 0]
+            arguments = {
+                "request_id": "lower-face", "intermediate_image_count": 1, "shortest_cartesian": True,
+                "initial_structure": endpoint("a", support, [1.5, 4, 3]),
+                "final_structure": endpoint("b", support, [.75, 4, 5]),
+            }
+            result = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "vasp", "tool": "vasp_modeling_neb_interpolate", "arguments": arguments,
+            }, next(ids))["result"]
+            geometry = result["geometry_review"]
+            assert geometry["geometry_scope"] == "model_snapshots_only"
+            assert geometry["vasp_image_blockers"] == ["neb_vasp_images_require_fully_periodic_structure"]
+            if obstructed:
+                assert "vasp.neb.interatomic_collision" in result["blockers"]
+            else:
+                assert result["status"] == "ok"
+            midpoint = result["neb_path"]["candidates"][0]["structure"]
+            assert midpoint["lattice_angstrom"] == cell.tolist()
+            xyz = np.asarray(midpoint["fractional_coordinates"]) @ cell
+            xyz[:, 0] %= 3
+            np.testing.assert_allclose(xyz, [support, [1.125, 4, 4]], atol=1e-12)
 
 
 def test_mcp_restart_translated_fixed_layer_keeps_mobile_contcar_and_frame(band, monkeypatch):

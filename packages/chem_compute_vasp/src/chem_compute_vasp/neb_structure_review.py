@@ -16,6 +16,7 @@ from chem_compute_core import (
     canonical_model_sha256,
     canonical_structure_image_sequence_sha256,
 )
+from chem_compute_vasp.endpoint_identity import endpoint_images
 
 
 class VaspNebStructureReviewProfile(BaseModel):
@@ -264,11 +265,9 @@ def _review_linear_segment(
 ) -> None:
     """Check the actual interpolated segment, not a chord through an optimized band."""
     import numpy as np
-    from ase.geometry import find_mic
     from ase.neighborlist import primitive_neighbor_list
     from numpy.typing import NDArray
 
-    mic: Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]] = find_mic
     neighbors: Callable[..., tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]] = (
         primitive_neighbor_list
     )
@@ -283,7 +282,7 @@ def _review_linear_segment(
             xyz[:, list(pbc)] %= 1.0
     step = (end - start) @ cell
     if mode == "shortest_cartesian":
-        step, _ = mic(step, cell, pbc=pbc)
+        step, _ = endpoint_images(step, cell, pbc=list(pbc))
     length = float(np.linalg.norm(step, axis=1).max())
     if length > profile.maximum_adjacent_displacement_angstrom:
         _append_finding(
@@ -496,9 +495,9 @@ def _mic_lengths(
     lattice: tuple[tuple[float, float, float], ...],
     pbc: tuple[bool, bool, bool],
 ) -> tuple[float, ...]:
-    from ase.geometry import find_mic
+    import numpy as np
 
-    _, lengths = find_mic(vectors, cell=lattice, pbc=pbc)  # type: ignore[no-untyped-call]
+    _, lengths = endpoint_images(np.asarray(vectors), np.asarray(lattice), pbc=list(pbc))
     return tuple(float(value) for value in lengths)
 
 
