@@ -3,14 +3,18 @@
 import json
 import math
 from collections import Counter, deque
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import scipy
 from ase import units
 from ase.data import atomic_masses, atomic_numbers
 from ase.geometry import minkowski_reduce
+from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import periodogram
 
@@ -332,8 +336,10 @@ class _SpectralBlocks:
             )
         self.blocks += 1
 
-    def result(self, bin_page=None):
-        result = dict(
+    def result(
+        self, bin_page: tuple[int, int] | None = None, *, group_page: tuple[int, int] | None = None
+    ) -> JsonDict:
+        result: JsonDict = dict(
             status="sampling_interval_required"
             if self.dt is None
             else "insufficient_uniform_blocks",
@@ -360,12 +366,19 @@ class _SpectralBlocks:
             )
         if not self.blocks:
             return result
+        if (
+            self.frequencies is None
+            or self.spectra is None
+            or self.correlation is None
+            or self.dt is None
+        ):
+            raise ValueError("incomplete velocity spectrum accumulator")
         df = float(self.frequencies[1])
         integral = float(self.spectra.sum() * df)
         maximum = self.options.analysis_max_frequency_thz
         end = np.searchsorted(self.frequencies, maximum, side="right") if maximum else None
 
-        def page(items, bounds, convert):
+        def page(items: Any, bounds: tuple[int, int] | None, convert: Callable[[Any], Any]) -> Any:
             if bounds is None:
                 return convert(items)
             offset, limit = bounds
@@ -376,7 +389,7 @@ class _SpectralBlocks:
                 next_offset=offset + limit if offset + limit < len(items) else None,
             )
 
-        def bins(values, scale=1):
+        def bins(values: NDArray[np.float64], scale: float = 1) -> Any:
             return page(values, bin_page, lambda array: (array / scale).tolist())
 
         if self.uncertainty is not None:
@@ -387,20 +400,20 @@ class _SpectralBlocks:
                     density_standard_error_per_thz=bins(error[:end]),
                 )
 
-        def group_results(indices):
-            return [
-                dict(
-                    label=self.labels[index],
-                    atom_blocks=int(count),
-                    fraction_of_total_power=float(power.sum() * df / integral)
-                    if integral > 0
-                    else None,
-                    density_per_thz=bins(power[:end], integral) if integral > 0 else None,
-                )
-                for index, count, power in zip(
-                    indices, self.group_counts, self.group_psd, strict=True
-                )
-            ]
+        def group_result(index: int) -> JsonDict:
+            local = self.group_indices.index(index)
+            power = self.group_psd[local]
+            return dict(
+                label=self.labels[index],
+                atom_blocks=int(self.group_counts[local]),
+                fraction_of_total_power=float(power.sum() * df / integral)
+                if integral > 0
+                else None,
+                density_per_thz=bins(power[:end], integral) if integral > 0 else None,
+            )
+
+        def group_results(indices: range) -> list[JsonDict]:
+            return [group_result(index) for index in indices]
 
         return result | dict(
             status="ok" if integral > 0 else "zero_power",
@@ -425,14 +438,20 @@ class _SpectralBlocks:
             normalized_vacf=bins(self.correlation, self.correlation[0])
             if self.correlation[0] > 0
             else None,
-            groups=page(range(len(self.labels)), self.group_page, group_results)
+            groups=page(range(len(self.labels)), group_page or self.group_page, group_results)
             if self.labels
             else [],
         )
 
 
 def analyze_aimd_vibrations(
-    store_path: str | Path, options: dict, *, check_source=None, bin_page=None, group_page=None
+    store_path: str | Path,
+    options: dict,
+    *,
+    check_source=None,
+    bin_page=None,
+    group_page=None,
+    capture_spectrum=False,
 ):
     """Read independent reported or derived velocity evidence from one source snapshot."""
     request = VibrationOptions.model_validate(options)
@@ -471,7 +490,10 @@ def analyze_aimd_vibrations(
             request.sql_args(),
         )
         excluded, samples, segments_seen, origins = Counter(), [], set(), Counter()
-        blocks = _SpectralBlocks(request, len(indices), labels, group_page)
+        # Reports keep all group spectra. Ordinary page reads allocate only requested groups.
+        blocks = _SpectralBlocks(
+            request, len(indices), labels, None if capture_spectrum else group_page
+        )
         count, energy_sum = 0, 0.0
         for ref, velocity, block, refs, source, groups in _velocities(
             rows, request, indices, meta["pbc"], excluded, memberships
@@ -528,5 +550,6 @@ def analyze_aimd_vibrations(
             ),
             samples=samples,
             source_segments=[meta["segments"][index] for index in sorted(segments_seen)],
-            spectrum=blocks.result(bin_page),
+            spectrum=blocks.result(bin_page, group_page=group_page),
+            **({"complete_spectrum": blocks.result()} if capture_spectrum else {}),
         )

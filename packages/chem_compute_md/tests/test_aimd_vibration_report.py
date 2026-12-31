@@ -1,0 +1,134 @@
+"""Two physical sampling rates and one oscillator, archived without paging artifacts."""
+
+import asyncio
+import csv
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_md.tests.test_aimd_mcp import TOOL, _call, _ok, _router, _segment
+
+
+def test_vibration_archive_stdio(tmp_path):
+    async def invoke():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+            for dt in (1, 2):
+                xyz = tmp_path / f"coords-{dt}.xyz"
+                vel = tmp_path / f"velocity-{dt}.xyz"
+                with xyz.open("w") as pos, vel.open("w") as velocity:
+                    for step in range(194):
+                        time = step * dt
+                        phase = 2 * np.pi * time / 16
+                        header = f"2\ni={step}, time={time}\n"
+                        pos.write(
+                            header
+                            + f"H {1 + 0.04 * np.sin(phase)} 0 0\nO {2 + 0.005 * np.sin(2 * phase)} 0 0\n"
+                        )
+                        velocity.write(
+                            header + f"H {40 * np.cos(phase)} 0 0\nO {5 * np.cos(2 * phase)} 0 0\n"
+                        )
+                spec = skill_example(
+                    "chem-md-real-compute-runbook", TOOL, case="velocity-spectrum"
+                )["request"]
+                spec.update(
+                    store_path=f"traj-{dt}.db",
+                    group_offset=1,
+                    group_limit=1,
+                    bin_offset=3,
+                    bin_limit=4,
+                )
+                segment = _segment(xyz, last=193)
+                if dt == 2:
+                    segment.update(velocity_path=vel.name, velocity_unit="angstrom/ps")
+                    spec["options"].pop("displacement_bound_angstrom")
+                    spec["options"].update(
+                        velocity_source="reported", sampling_interval_fs=dt, mass_weighted=False
+                    )
+                _ok(
+                    await _call(
+                        client,
+                        tmp_path,
+                        "ingest",
+                        execute=True,
+                        store_path=spec["store_path"],
+                        segments=[segment],
+                    )
+                )
+                preview = _ok(await _call(client, tmp_path, **spec))
+                spec.update(destination=f"report-{dt}")
+                dest = tmp_path / spec["destination"]
+                if dt == 1:
+                    assert (await _call(client, tmp_path, **spec))["status"] != "ok"
+                    for changed in (
+                        dict(expected_evidence_sha256="0" * 64),
+                        dict(options=spec["options"] | dict(sampling_interval_fs=2)),
+                    ):
+                        assert (await _call(client, tmp_path, execute=True, **(spec | changed)))[
+                            "status"
+                        ] != "ok"
+                    assert not dest.exists()
+                result = _ok(
+                    await _call(
+                        client,
+                        tmp_path,
+                        execute=True,
+                        expected_evidence_sha256=preview["evidence_sha256"],
+                        **spec,
+                    )
+                )
+                assert (
+                    result["spectrum"] == preview["spectrum"] and "complete_spectrum" not in result
+                )
+                assert result["files_written"] and result["access"] == "write"
+                assert (await _call(client, tmp_path, execute=True, **spec))["status"] != "ok"
+                manifest = Path(result["manifest_path"]).read_bytes()
+                assert hashlib.sha256(manifest).hexdigest() == result["manifest_sha256"]
+                metadata = json.loads(manifest)
+                assert metadata["group_labels"] == ["H", "O"]
+                assert metadata["frequency_bins"] == 33 and metadata["lag_bins"] == 64
+                for name, digest in metadata["file_sha256"].items():
+                    assert hashlib.sha256((dest / name).read_bytes()).hexdigest() == digest
+                archive = json.loads((dest / "analysis.json").read_bytes())["result"]
+                spectrum = archive["spectrum"]
+                assert spectrum["complete_blocks"] == 3
+                assert spectrum["nyquist_thz"] == 500 / dt
+                assert spectrum["frequency_bin_width_thz"] == 1000 / (64 * dt)
+                if dt == 2:
+                    assert spectrum["power_integral_unit"] == "(angstrom/fs)^2"
+                    assert spectrum["unnormalized_power_integral"] == pytest.approx(
+                        (0.04**2 + 0.005**2) / 2
+                    )
+                else:
+                    assert spectrum["power_integral_unit"].startswith("amu")
+                with (dest / "velocity-power.csv").open() as stream:
+                    rows = list(csv.DictReader(stream))
+                density = np.array([float(row["density_per_thz"]) for row in rows])
+                np.testing.assert_allclose(
+                    density,
+                    [float(row["group_0_per_thz"]) + float(row["group_1_per_thz"]) for row in rows],
+                    atol=1e-14,
+                )
+                peak = rows[int(np.argmax(density))]
+                assert float(peak["frequency_thz"]) == 62.5
+                assert float(peak["wavenumber_cm_inverse"]) == pytest.approx(62.5e12 / 29979245800)
+                width = float(rows[1]["wavenumber_cm_inverse"])
+                assert sum(
+                    float(row["density_per_cm_inverse"]) for row in rows
+                ) * width == pytest.approx(1)
+                assert result["spectrum"]["density_per_thz"]["items"] == pytest.approx(density[3:7])
+                assert result["spectrum"]["groups"]["items"][0]["label"] == "O"
+                for stem, x, y in (
+                    ("velocity-power", "frequencies_thz", "density_per_thz"),
+                    ("vacf", "lags_fs", "normalized_vacf"),
+                ):
+                    plot = json.loads((dest / f"{stem}.plot.json").read_bytes())
+                    pts = plot["datasets"][0]["points"]
+                    np.testing.assert_allclose([p["x"] for p in pts], spectrum[x])
+                    np.testing.assert_allclose([p["y"] for p in pts], spectrum[y])
+                    assert (dest / f"{stem}.png").read_bytes().startswith(b"\x89PNG")
+
+    asyncio.run(invoke())

@@ -196,6 +196,10 @@ class EvidenceRequest(Request):
 class Vibrations(EvidenceRequest):
     operation: Literal["vibrations"]
     options: VibrationOptions
+    destination: PathText | None = Field(
+        default=None,
+        description="With execute=true, save all in-band bins and groups, VACF and plots to a new project directory. Velocity power, not IR absorption.",
+    )
     bin_offset: int = Field(default=0, ge=0, le=8191)
     bin_limit: int = Field(default=512, ge=1, le=2048)
     group_offset: int = Field(default=0, ge=0)
@@ -853,7 +857,7 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
         operation = REQUEST.validate_python(arguments["request"])
         writes = (
             isinstance(operation, (Ingest, ExportWindow))
-            or (isinstance(operation, (Select, Bind, RingPolymer)) and operation.destination is not None)
+            or (isinstance(operation, (Select, Bind, RingPolymer, Vibrations)) and operation.destination is not None)
             or (isinstance(operation, Select) and operation.cache_selection)
         )
         if writes != (arguments.get("execute") is True):
@@ -895,6 +899,15 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
             if operation.expected_evidence_sha256 not in (None, token):
                 raise ValueError("analysis evidence changed since the preceding page")
             result["evidence_sha256"] = token
+        if isinstance(operation, Vibrations) and operation.destination is not None:
+            from .aimd_vibration_report import publish
+
+            complete = result.pop("complete_spectrum")
+            result["manifest_path"] = publish(
+                paths.destination(operation.destination),
+                result | {"spectrum": complete},
+                operation.options.model_dump(mode="json"),
+            )
         _manifest_receipt(result)
         response = dict(
             status="ok",
@@ -1080,6 +1093,7 @@ def _execute(operation, paths, store):
             check_source=paths.file,
             bin_page=(operation.bin_offset, operation.bin_limit),
             group_page=(operation.group_offset, operation.group_limit),
+            capture_spectrum=operation.destination is not None,
         )
     if isinstance(operation, Select):
         page = operation.event_page

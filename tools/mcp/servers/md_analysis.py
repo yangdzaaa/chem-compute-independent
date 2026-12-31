@@ -1024,6 +1024,7 @@ def _aimd_tool() -> ToolSpec:
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
             "Vibrations provides block VACF and grouped VDOS from reported or derived velocities. "
+            "Use destination and execute=true for complete in-band velocity spectra (not IR) and editable plots. "
             "Optional spectral uncertainty reports per-bin standard errors across complete blocks. "
             "A frequency window preserves normalization over the full sampled band. "
             "Select image-resolved events with optional preceding witnesses and background strata, "
