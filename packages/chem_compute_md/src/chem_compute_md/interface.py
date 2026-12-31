@@ -875,6 +875,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.pop("growing", False) or "chunk_frames" in options
     ):
         raise ValueError("growing and chunk_frames require an XTC/TRR source")
+    charge = options.get("charge_profile", {})
+    if "lammps_q" in charge and (
+        charge["lammps_q"] is not True
+        or set(charge) - {"lammps_q", "electrode_atoms"}
+        or options.get("detail", "full") != "full"
+        or options.get("native", {}).get("engine") not in ("lammps_real", "lammps_metal")
+    ):
+        raise ValueError("lammps_q requires native LAMMPS full analysis without another charge input")
     if "time_dependent" in options.get("charge_profile", {}) and (
         options.get("detail") == "density" or replicas or "aimd" in options
     ):

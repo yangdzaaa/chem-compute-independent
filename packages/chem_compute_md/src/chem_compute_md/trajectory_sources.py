@@ -710,6 +710,9 @@ def native_frames(
     top = md.load_topology(topology)
     symbols = None
     removed = 0
+    recorded_q: list[NDArray[np.float64]] | None = (
+        [] if options.get("charge_profile", {}).get("lammps_q") else None
+    )
     if engine == "openmm":
         if len(paths) != 1:
             raise ValueError("supply one OpenMM DCD with a declared step grid")
@@ -735,7 +738,7 @@ def native_frames(
         locations = [(path, i) for i in range(len(x))]
     elif engine in ("lammps_real", "lammps_metal"):
         x, cells, identity, locations, removed, type_evidence, image_path, symbols = _join_lammps(
-            paths, top, spec, paired=paired, read_images=full
+            paths, top, spec, paired=paired, read_images=full, recorded_q=recorded_q
         )
     else:
         raise ValueError("unknown engine")
@@ -746,6 +749,13 @@ def native_frames(
         raise ValueError("inconsistent native step interval")
     grid_dt = Fraction(str(spec["dt"])) / (1000 if engine == "lammps_real" else 1)
     start, times, lags = _declared_grid(len(x), discard, first * grid_dt, step * grid_dt)
+    if recorded_q is not None:
+        from .charge_profile import measured_lammps_charges
+
+        options["charge_profile"] = measured_lammps_charges(
+            options["charge_profile"], recorded_q[start::stride], identity,
+            times[::stride], first + start * step, stride * step, engine,
+        )
     if full and engine.startswith("lammps") and image_path is not None:
         _, lab, origins = image_path
         options["_lammps_lab_nm"] = np.asarray(lab[start:])
@@ -855,7 +865,7 @@ def _same_lammps_image(
     return True
 
 
-def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
+def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q=None):
     from ase.io.lammpsrun import iread_lammps_dump_text
 
     first, stride = spec["first_step"], spec["step_interval"]
@@ -888,14 +898,16 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
         previous_index = None
         initial_count = len(x)
         with source.open() as metadata, source.open() as stream:
-            audited = _lammps_identities(metadata, top.n_atoms, types, read_images)
+            audited = _lammps_identities(
+                metadata, top.n_atoms, types, read_images, spec if recorded_q is not None else None
+            )
             decoded = iread_lammps_dump_text(
                 stream,
                 order=True,
                 units=spec["engine"].split("_")[1],
                 specorder=types,
             )
-            for local, ((steps, ids, atom_types, wrapped, columns, values), frame) in enumerate(
+            for local, ((steps, ids, atom_types, wrapped, columns, values, charges), frame) in enumerate(
                 zip(audited, decoded, strict=True)
             ):
                 all_frames += 1
@@ -947,6 +959,8 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
                         lab.append(unwrapped)
                         origins.append(origin)
                 if index < len(x):
+                    if recorded_q is not None and not np.array_equal(recorded_q[index], charges):
+                        raise ValueError("conflicting LAMMPS restart q at shared step")
                     if not np.array_equal(cells[index], cell):
                         raise ValueError("conflicting LAMMPS restart overlap")
                     if not columns and not np.array_equal(x[index], positions):
@@ -962,6 +976,8 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
                         raise ValueError("dump exceeds 5 million atom positions")
                     x.append(positions)
                     cells.append(cell)
+                    if recorded_q is not None:
+                        recorded_q.append(charges)
                     cartesian.append(wrapped)
                     locations.append((path, local))
         if before != _segment_identity(source):
@@ -995,8 +1011,9 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
     return x, cells, identity, locations, removed, evidence, image_path, expected
 
 
-def _lammps_identities(stream, n_atoms, types, read_images):
+def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
     timestep = None
+    native_time = None
     number = None
     frames = 0
     for line in stream:
@@ -1005,6 +1022,11 @@ def _lammps_identities(stream, n_atoms, types, read_images):
                 raise ValueError("truncated LAMMPS frame header")
             timestep = int(stream.readline())
             number = None
+        elif q_spec and line.strip() == "ITEM: UNITS":
+            if stream.readline().strip() != q_spec["engine"].split("_")[1]:
+                raise ValueError("LAMMPS q unit style differs from declared native units")
+        elif q_spec and line.strip() == "ITEM: TIME":
+            native_time = float(stream.readline())
         elif line.startswith("ITEM: NUMBER OF ATOMS"):
             number = int(stream.readline())
             if number != n_atoms:
@@ -1022,6 +1044,16 @@ def _lammps_identities(stream, n_atoms, types, read_images):
                 or ("element" not in cols and not ("type" in cols and types))
             ):
                 raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
+            if q_spec:
+                if "q" not in cols:
+                    raise ValueError("require q column on every LAMMPS dump frame")
+                if native_time is not None and not math.isclose(
+                    native_time, timestep * q_spec["dt"], rel_tol=5e-6, abs_tol=1e-12
+                ):
+                    raise ValueError("recorded LAMMPS time disagrees with declared native clock")
+                native_time = None
+                q_col = cols.index("q")
+            q_by_id = {}
             id_col = cols.index("id")
             type_col = cols.index("type") if "type" in cols else None
             element_col = cols.index("element") if "element" in cols else None
@@ -1047,6 +1079,10 @@ def _lammps_identities(stream, n_atoms, types, read_images):
                     raise ValueError(f"LAMMPS element conflicts with type_symbols at ID {key}")
                 if columns:
                     raw_images[key] = columns.values(row)
+                if q_spec:
+                    q_by_id[key] = float(row[q_col])
+                    if not math.isfinite(q_by_id[key]):
+                        raise ValueError("nonfinite LAMMPS q")
                 mapping[key] = atom_type
             ids = sorted(mapping)
             wrapped = {"x", "y", "z"}.issubset(cols) and not set(cols).intersection(
@@ -1054,7 +1090,8 @@ def _lammps_identities(stream, n_atoms, types, read_images):
             )
             ordered_types = [mapping[key] for key in ids] if type_col is not None else None
             values = np.asarray([raw_images[i] for i in ids], dtype=float) if columns else None
-            yield timestep, ids, ordered_types, wrapped, columns, values
+            charges = np.asarray([q_by_id[i] for i in ids]) if q_spec else None
+            yield timestep, ids, ordered_types, wrapped, columns, values, charges
             timestep = None
     if timestep is not None:
         raise ValueError("truncated LAMMPS frame header")

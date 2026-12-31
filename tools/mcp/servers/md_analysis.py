@@ -394,6 +394,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "charge_profile": object_schema(
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1},
+                         "lammps_q":{"const":True,"description":"Native LAMMPS real/metal full only. Use recorded q in e on every frame, sorted by atom ID. No concurrent charge source. Limit one million retained atom frames."},
                          "processed_top":object_schema({
                              "path":{"type":"string","minLength":1},
                              "coordinate_sha256":digest,"topology_sha256":digest,
@@ -408,8 +409,9 @@ def tools() -> list[ToolSpec]:
                          }, required=["atom_indices", "time_ps", "charges_e"]),
                          "electrode_atoms": indices | {"description": "The electrode atom indices for slab charge compensation. Use the same topology order as charges_e."}},
                     ) | {"oneOf":[
-                        {"required":["charges_e","source_ref"],"not":{"required":["processed_top"]}},
-                        {"required":["processed_top"],"not":{"anyOf":[{"required":[k]} for k in ("charges_e","source_ref","time_dependent")]}},
+                        {"required":["charges_e","source_ref"],"not":{"anyOf":[{"required":["processed_top"]},{"required":["lammps_q"]}]}},
+                        *[{"required":[source],"not":{"anyOf":[{"required":[k]} for k in ("charges_e","source_ref","time_dependent",other)]}}
+                          for source,other in (("processed_top","lammps_q"),("lammps_q","processed_top"))],
                     ]},
                     "charge_segment_page": object_schema(
                         {

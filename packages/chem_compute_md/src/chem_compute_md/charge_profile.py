@@ -1,12 +1,14 @@
 """Planar charge moments from explicitly mapped force-field charges."""
 
 import hashlib
+import json
 import math
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 
 from chem_compute_md.time_statistics import aligned_times, elapsed_blocks
 
@@ -60,6 +62,41 @@ def processed_topology(options: JsonDict, top: Path) -> Callable[[], None]:
             raise ValueError("processed_top inputs changed during analysis")
 
     return verify
+
+
+def measured_lammps_charges(
+    spec: JsonDict,
+    records: list[NDArray[np.float64]],
+    ids: list[int],
+    times: NDArray[np.float64],
+    first: int,
+    interval: int,
+    engine: str,
+) -> JsonDict:
+    """The native reader has verified IDs and overlaps before discard/stride."""
+    if not records or len(records) * len(ids) > 1_000_000:
+        raise ValueError("require retained LAMMPS q values for at most one million atom frames")
+    values = np.asarray(records, dtype="<f8")
+    digest = hashlib.sha256(json.dumps([engine, ids, first, interval]).encode())
+    digest.update(np.ascontiguousarray(times, dtype="<f8"))
+    digest.update(values)
+    return dict(
+        source_ref="lammps_q:" + digest.hexdigest(),
+        charges_e=values[0],
+        time_dependent=dict(atom_indices=range(len(ids)), time_ps=times, charges_e=values),
+        lammps_q_source=dict(
+            engine=engine,
+            unit="e",
+            first_step=first,
+            step_interval=interval,
+            particles=len(ids),
+            frames=len(records),
+            sorted_ids_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
+            ordered_charges_sha256=hashlib.sha256(values).hexdigest(),
+            scope="Recorded dump q in ascending atom ID order on retained frames. Units and timing use the declared native grid; optional ITEM: UNITS and TIME checked where present. Not a fixed-charge current or a validated charge model.",
+        ),
+        **({"electrode_atoms": spec["electrode_atoms"]} if "electrode_atoms" in spec else {}),
+    )
 
 
 def charge_vector(spec, atoms):
@@ -155,7 +192,12 @@ def describe_charge(spec, charges, edges, mean, *, net_charge=None):
     density, cumulative, charge = mean[:3]
     return dict(
         source_ref=spec["source_ref"],
-        **({"fixed_charge_source":spec["fixed_charge_source"]} if "fixed_charge_source" in spec else {}),
+        **(
+            {"fixed_charge_source": spec["fixed_charge_source"]}
+            if "fixed_charge_source" in spec
+            else {}
+        ),
+        **({"lammps_q_source": spec["lammps_q_source"]} if "lammps_q_source" in spec else {}),
         net_cell_charge_e=total,
         cell_neutral=abs(total) <= 1e-6,
         neutrality_tolerance_e=1e-6,
@@ -262,7 +304,11 @@ def analyze_charge(
         if "elapsed" in result:
             result["elapsed"]["cell_neutral"] = neutral
         result["time_dependent_charge"] = dict(
-            atom_indices=evidence["atom_indices"],
+            **(
+                dict(all_atoms=True)
+                if "lammps_q_source" in spec
+                else dict(atom_indices=evidence["atom_indices"])
+            ),
             max_abs_net_cell_charge_e=float(np.abs(net).max()),
             net_cell_charge_range_e=[float(net.min()), float(net.max())],
             frame_count=len(net),
