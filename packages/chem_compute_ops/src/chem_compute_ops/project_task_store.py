@@ -1755,8 +1755,12 @@ def _read_imported_task_event(
     if digest != legacy.payload["source_sha256"] or (expected_sha256 and digest != expected_sha256):
         raise ValueError("task_authority_event_integrity")
     record = _task_record_for_project(json.loads(raw), project)
+    # Earlier v1 files omitted the digest. Match the importer's normalized
+    # current record after checking the actual source project above.
+    root_digest = key.entity_id.split(":", 1)[0]
     if (
-        record.get("event_id") != event_id
+        record.setdefault("project_root_sha256", root_digest) != root_digest
+        or record.get("event_id") != event_id
         or record.get("task_id") != key.entity_id.split(":", 1)[1]
         or record.get("recorded_at_ns") != legacy.payload["recorded_at_ns"]
     ):

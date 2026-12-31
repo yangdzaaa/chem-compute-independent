@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 
+import pytest
 from _mcp_router_helpers import load_mcp_module
 from chem_compute_ops.project_task_store import latest_task, save_task_event
 
@@ -105,3 +106,72 @@ def test_prepared_relative_sources_move_without_losing_identity_or_archiving_liv
     (root / path).write_bytes(data.replace(b"0.95", b"0.96"))
     assert app.call("tasks", {"view": "summary"})["tasks"][0]["check_stale"]
     assert not source_inputs_current(root, record["preparation_plan"]["source_input_identity"])
+
+
+def _legacy_task(directory, task_id, index):
+    return dict(project_root=str(directory.parent), version="chem.compute.task.v1",
+                task_id=task_id, event_id=str(index) * 32, recorded_at_ns=index,
+                action="status", status="completed", context=dict(engine="vasp", workdir=str(directory)),
+                job_ids=[str(index)], scheduler_terminal_confirmed=True)
+
+
+def test_organize_imports_each_task_by_verified_record_identity(project):
+    import json
+
+    root = Path(project[1]["project_root"])
+    legacy = root / "legacy"
+    legacy.mkdir()
+    expected = {}
+    for index, task_id in enumerate(["alpha", "beta"], 1):
+        expected[task_id] = _legacy_task(legacy, task_id, index)
+        # File stems are deliberately unrelated to task IDs.
+        (legacy / f"source-{index}.json").write_text(json.dumps(expected[task_id]))
+    dest = "03_计算/Cu111_结构优化_01"
+    request = dict(view="organize", legacy_record_paths=["legacy"],
+                   layout_moves=[dict(source="legacy", destination=dest, reason="reopen")])
+    assert _tasks(project, **request)["status"] == "planned"
+    assert not _tasks(project)["tasks"]
+    done = _tasks(project, **request, execute=True)
+    assert done["status"] == "organized", done
+    assert _tasks(project, **request, execute=True)["imported_records"] == done["imported_records"]
+    assert _tasks(project)["total"] == 2
+    for receipt in done["imported_records"]:
+        (task_id,) = receipt["task_ids"]
+        original = expected[task_id]
+        current = _tasks(project, view="full", task_id=task_id)
+        assert current["task"]["job_ids"] == original["job_ids"]
+        assert current["task"]["context"]["workdir"] == str(root / dest)
+        (document,) = current["related_records"]
+        assert document["record_ref"] == receipt["record_ref"]
+        assert Path(document["path"]).parent == root / dest
+        assert _tasks(project, record_ref=document["record_ref"])["record"] == original
+        event = current["task_record_ref"] + "/" + original["event_id"]
+        history = _tasks(project, view="results", record_ref=event)["task"]
+        assert history["task_record_ref"] == event and history["job_ids"] == original["job_ids"]
+        assert history["historical"]
+
+
+def test_legacy_batch_conflict_preflight_does_not_publish_partial_records(project):
+    import json
+
+    from chem_compute_ops.task_record_migration import read_imported_document
+
+    _, args, _ = project
+    original = save_task_event(args, action="status", result={"status": "running", "job_id": "991"})
+    root = Path(args["project_root"])
+    legacy = root / "legacy"
+    legacy.mkdir()
+    first = _legacy_task(legacy, "alpha", 1)
+    path = legacy / "a.json"
+    path.write_text(json.dumps(first))
+    request = dict(view="organize", legacy_record_paths=["legacy"],
+                   layout_moves=[dict(source="legacy", destination="04_分析/reopened", reason="review")])
+    for invalid in (dict(first, job_ids=["999"]), dict(first, task_id=""), dict(first, project_root="/other")):
+        (legacy / "b.json").write_text(json.dumps(invalid))
+        for execute in (False, True):
+            assert _tasks(project, **request, execute=execute)["status"] == "blocked"
+        assert path.read_text() == json.dumps(first)
+        assert _tasks(project)["total"] == 1
+        assert _tasks(project, record_ref=original)["task"]["job_ids"] == ["991"]
+        with pytest.raises(ValueError, match="legacy_document_missing"):
+            read_imported_document(args, str(path))

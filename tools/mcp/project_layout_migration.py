@@ -481,6 +481,8 @@ def rebind_records(arguments, mappings, *, remote_target=None):
             continue
         args = {**arguments, "task_id": old["task_id"]}
         directory, _ = task_directory(args)
+        # A cold legacy import has an authority row but no per-task lock directory yet.
+        directory.mkdir(parents=True, exist_ok=True)
         with project_file_lock(directory / "events"):
             old = latest_task(args)
             if remote_target and not _at_site(old, remote_target):
@@ -794,6 +796,17 @@ PY"""
             "takeover_complete": complete, "migration_ref": "chem-layout://" + key.entity_id}
 
 
+def _legacy_selection(arguments, root):
+    from task_record_migration import preflight_legacy_documents
+
+    documents = []
+    for value in arguments.get("legacy_record_paths") or []:
+        path = _source(root, value)
+        candidates = sorted(path.rglob("*.json")) + sorted(path.rglob("*.jsonl")) if path.is_dir() else [path]
+        documents.extend(doc for doc in candidates if not doc.is_symlink() and doc.suffix in {".json", ".jsonl"})
+    return preflight_legacy_documents(arguments, documents) if documents else []
+
+
 def organize_project(arguments, executor=None):
     from chem_compute_ops._file_lock import project_file_lock
     from servers.authorization import configured_authorization_context
@@ -808,6 +821,7 @@ def organize_project(arguments, executor=None):
     retained_files = arguments.get("retained_root_files") or []
     retained_dirs = arguments.get("retained_directories") or []
     if arguments.get("execute") is not True:
+        _legacy_selection(arguments, root)
         return {"status": "planned", "inventory": inventory(root, retained_root_files=retained_files, retained_directories=retained_dirs), "moves": _plan(arguments)}
     context = configured_authorization_context(arguments)
     lock = Path(context["evidence_root"]) / "layout-migration"
@@ -831,17 +845,12 @@ def organize_project(arguments, executor=None):
             from task_record_migration import import_document, import_task_events
 
             imported = []
-            for value in arguments.get("legacy_record_paths") or []:
-                path = _source(root, value)
-                candidates = sorted(path.rglob("*.json")) + sorted(path.rglob("*.jsonl")) if path.is_dir() else [path]
-                for document in candidates:
-                    if document.is_symlink() or document.suffix not in {".json", ".jsonl"}:
-                        continue
-                    imported.append(import_document(arguments, document))
-                    if document.suffix == ".json":
-                        payload = json.loads(document.read_text(encoding="utf-8-sig"))
-                        if isinstance(payload, dict) and payload.get("version") == "chem.compute.task.v1":
-                            import_task_events(arguments, [document])
+            for document, task_id, digest in _legacy_selection(arguments, root):
+                if task_id is None:
+                    imported.append(import_document(arguments, document, expected_sha256=digest))
+                else:
+                    receipt = import_task_events({**arguments, "task_id": task_id}, [document], expected_sha256=digest)
+                    imported.extend(receipt["documents"])
             state["imported_records"] = imported
 
         def checkpoint():

@@ -16,6 +16,7 @@ from chem_compute_ops.task_record_storage import (
     IMPORTED_BLOB_SCOPE,
     IMPORTED_EVENT_SCOPE,
     IMPORTED_FILE_SCOPE,
+    parse_task_record_ref,
     task_event,
 )
 
@@ -48,7 +49,10 @@ def _put(backend: Any, key: Any, payload: dict[str, Any]) -> Any:
     return True
 
 
-def import_document(arguments: dict[str, Any], path: Path, *, task_ids: list[str] | None = None) -> dict[str, Any]:
+def import_document(
+    arguments: dict[str, Any], path: Path, *, task_ids: list[str] | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
     """Retain original bytes once per hash, plus path/time/task associations."""
     from chem_compute_ops.project_authorization import configured_authorization_context
     from chem_compute_ops.project_task_store import _task_authority_store
@@ -68,6 +72,8 @@ def import_document(arguments: dict[str, Any], path: Path, *, task_ids: list[str
     else:
         json.loads(raw)
     digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("legacy_document_changed_during_import")
     backend = _task_authority_store(arguments)
     _put(
         backend,
@@ -153,7 +159,74 @@ def related_documents(arguments: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def import_task_events(arguments: dict[str, Any], paths: list[Path]) -> dict[str, Any]:
+def preflight_legacy_documents(
+    arguments: dict[str, Any], paths: list[Path],
+) -> list[tuple[Path, str | None, str]]:
+    """Validate the entire selection before publishing any event under a task key."""
+    from chem_compute_ops.project_task_store import (
+        _read_task_record,
+        _task_authority_available,
+        _task_authority_key,
+        _task_authority_store,
+        task_directory,
+    )
+
+    project = Path(arguments["project_root"]).resolve()
+    root_digest = hashlib.sha256(str(project).encode()).hexdigest()
+    backend = _task_authority_store(arguments, read_only=True) if _task_authority_available(arguments) else None
+    events: dict[tuple[str, str], str] = {}
+    planned: list[tuple[Path, str | None, str]] = []
+    for path in dict.fromkeys(paths):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("legacy_document_not_regular")
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        saved = backend.read(_file_key(str(project), str(path.absolute()))) if backend else None
+        if saved and saved.payload["sha256"] != digest:
+            raise ValueError("legacy_import_revision_conflict")
+        text = raw.decode("utf-8-sig")
+        document = None
+        if path.suffix == ".jsonl":
+            for line in text.splitlines():
+                if line.strip():
+                    json.loads(line)
+        else:
+            document = json.loads(text)
+        if not isinstance(document, dict) or document.get("version") != "chem.compute.task.v1":
+            planned.append((path, None, digest))
+            continue
+        record = _read_task_record(path, project, expected_sha256=digest)
+        task = record.get("task_id")
+        event = record.get("event_id")
+        stamp = record.get("recorded_at_ns")
+        if (not isinstance(task, str) or not task or not isinstance(event, str) or "/" in task or "/" in event
+                or not event or arguments.get("task_id") not in (None, task)
+                or type(stamp) is not int or stamp <= 0
+                or not isinstance(record.get("action"), str) or not isinstance(record.get("status"), str)
+                or not isinstance(record.get("context", {}), dict) or not isinstance(record.get("job_ids", []), list)
+                or record.get("project_root_sha256", root_digest) != root_digest):
+            raise ValueError("task_authority_event_identity_invalid")
+        task_directory(arguments, task_id=task)
+        parse_task_record_ref(f"chem-task://{root_digest}/{task}/{event}", str(project))
+        if events.setdefault((task, event), digest) != digest:
+            raise ValueError("legacy_import_revision_conflict")
+        if backend:
+            key = _task_authority_key({**arguments, "task_id": task})
+            prior = backend.read(DurableStateKey(scope=IMPORTED_EVENT_SCOPE, entity_id=key.entity_id + ":" + event))
+            if prior and prior.payload["source_sha256"] != digest:
+                raise ValueError("legacy_import_revision_conflict")
+            current = backend.read(key)
+            if current and current.payload.get("event_id") == event:
+                expected = current.payload.get("event_sha256")
+                if (expected and expected != digest) or (not expected and current.payload.get("record") != record):
+                    raise ValueError("legacy_import_revision_conflict")
+        planned.append((path, task, digest))
+    return planned
+
+
+def import_task_events(
+    arguments: dict[str, Any], paths: list[Path], *, expected_sha256: str | None = None,
+) -> dict[str, Any]:
     """Preserve original event IDs/times/hashes and upgrade the current task atomically."""
     from chem_compute_ops.project_authorization import configured_authorization_context
     from chem_compute_ops.project_task_store import (
@@ -171,12 +244,16 @@ def import_task_events(arguments: dict[str, Any], paths: list[Path]) -> dict[str
     current = backend.read(key)
     previous: dict[str, Any] = {}
     imported = 0
+    receipts = []
     for path in sorted(paths):
-        record = _read_task_record(path, project)
+        record = _read_task_record(path, project, expected_sha256=expected_sha256)
+        digest = expected_sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
+        if not arguments.get("task_id") or record.get("task_id") != arguments["task_id"]:
+            raise ValueError("task_authority_event_identity_invalid")
         record.setdefault("project_root_sha256", hashlib.sha256(str(project).encode()).hexdigest())
-        record["event_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        record["event_sha256"] = digest
         # Legacy archives are immutable independently of the evolving current task.
-        import_document(arguments, path, task_ids=[record["task_id"]])
+        receipts.append(import_document(arguments, path, task_ids=[record["task_id"]], expected_sha256=digest))
         event = task_event(record, previous)
         # Preserve older events when a live task already has a newer current record.
         changed = _put(
@@ -208,4 +285,4 @@ def import_task_events(arguments: dict[str, Any], paths: list[Path]) -> dict[str
         )
         if receipt.status.value == "conflict":
             raise ValueError("legacy_task_current_changed")
-    return {"task_id": arguments["task_id"], "events": len(paths), "imported": imported}
+    return {"task_id": arguments["task_id"], "events": len(paths), "imported": imported, "documents": receipts}
