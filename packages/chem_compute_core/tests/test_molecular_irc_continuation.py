@@ -230,3 +230,63 @@ def test_task_reconciliation_requires_confirmed_failure_and_matching_parent(tmp_
     conflict = prepare_irc_jobs(service, args)["result"]
     assert conflict["directions"]["reverse"]["reason"] == "irc_task_id_in_use_choose_new_output_stem"
     assert not conflict["jobs"] and len(writes) == 1
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_next_only_selected_direction_retries_then_seeds_its_endpoint(irc, engine):
+    root, run = irc
+    batch(root, engine)
+    stem = engine + "-only"
+    path = root / "reverse.out"
+    completed = path.read_text()
+    path.write_text(completed.rsplit("\n", 2)[0])
+    failed = hashlib.sha256(path.read_bytes()).hexdigest()
+    paths = {"reverse": dict(path="reverse.out", expected_sha256=failed)}
+    options = dict(paths=paths, directions=["reverse"], retry_directions=["reverse"])
+    first = run(engine, "irc_next", stem, **options)["result"]
+    (job,) = first["jobs"]
+    assert job["direction"] == "reverse" and job["task_family"] == "irc"
+    assert first["directions"]["forward"]["deferred"] == "irc"
+    assert job["restart_from"] == "transition_state" and job["retry_source"]["sha256"] == failed
+    assert job["atom_map"] == [0, 1, 2]
+    deck = root / job["input"]["path"]
+    assert (
+        "Reverse,MaxPoints=30" if engine == "gaussian" else "Direction backward"
+    ) in deck.read_text()
+    paths["forward"] = dict(path="forward.out", atom_map=[0, 1, 2])
+    repeated = run(engine, "irc_next", stem, **options)["result"]
+    assert repeated["directions"]["forward"]["deferred"] == "opt_freq"
+    assert set(repeated["irc"]["sources"]) == {"forward"}
+    (retry,) = repeated["jobs"]
+    assert retry["input"]["reused"]
+    deck.write_text("reviewed input")
+    conflict = run(engine, "irc_next", stem, **options)["result"]
+    assert not conflict["jobs"] and deck.read_text() == "reviewed input"
+    path.write_text(completed)
+    stale = run(engine, "irc_next", stem, **options)["result"]
+    assert (
+        not stale["jobs"]
+        and stale["directions"]["reverse"]["reason"] == "irc_preparation_source_revision_mismatch"
+    )
+    paths["reverse"].pop("expected_sha256")
+    unmapped = run(engine, "irc_next", stem, **options)["result"]
+    assert (
+        not unmapped["jobs"]
+        and unmapped["directions"]["reverse"]["reason"] == "reverse_atom_map_required"
+    )
+    paths["reverse"]["atom_map"] = [0, 1, 2]
+    endpoint = run(engine, "irc_next", stem, **options)["result"]
+    (seed,) = endpoint["jobs"]
+    assert (seed["direction"], seed["expected_endpoint"], seed["task_family"]) == (
+        "reverse",
+        "reactant",
+        "opt_freq",
+    )
+    assert (root / seed["input"]["path"]).is_file() and not list(root.glob(stem + "-forward*"))
+    options["directions"] = ["forward"]
+    assert run(engine, "irc_next", stem, **options)["blockers"] == [
+        "irc_retry_outside_selected_directions"
+    ]
+    options.pop("directions")
+    both = run(engine, "irc_next", stem + "-default", **options)["result"]
+    assert {j["direction"] for j in both["jobs"]} == {"forward", "reverse"}

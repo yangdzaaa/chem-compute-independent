@@ -247,6 +247,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 沿用[方向续算流程](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。ORCA 返回的 `forward` 和 `reverse` 分别生成 `Direction forward` 与 `Direction backward`。已有一向完整时生成该向末点的 Opt/Freq，另外一向独立准备或等待回收。初始 Hessian 在各向重新计算。气相与单行 `CPCM(溶剂)` 输入可自动衔接，额外溶剂或自定义质量块需明确保留原输入设置。独立 OptTS 和 Freq 输出用 `prepare.optimization` 绑定两段几何及原子顺序。
 
+只补反向时，在下例 `prepare` 中加 `"directions":["reverse"]`；反向有失败输出时再填 `paths.reverse` 并加 `"retry_directions":["reverse"]`，另选新 `output_stem`。这是从原 TS 重启，不从半截轨迹续走。失败日志可提供路径和 `expected_sha256`，新输入回执列出 `retry_source`；成功后接到极小值优化仍须明确 `atom_map`。未选方向保留可用证据，不另写输入。省略 `directions` 默认准备双向，`retry_directions` 仅授予重试许可，不限制另一支。
+
 ```json mcp=visualization_molecular_analysis case=irc_next
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250}},"engine":"orca"}}
 ```

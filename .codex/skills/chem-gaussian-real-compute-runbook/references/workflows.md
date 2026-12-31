@@ -106,6 +106,8 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 
 若端点 Opt/Freq 已确认中止，用 `retry_minima=["reactant"]` 或 `["product"]` 与新 `output_stem`，从那一向已核验的 IRC 末帧重新准备。几何、电子态、模型或来源摘要冲突时，先校对相应证据。
 
+只补反向时，在下例 `prepare` 中加 `"directions":["reverse"]`；反向有失败输出时再填 `paths.reverse` 并加 `"retry_directions":["reverse"]`，另选新 `output_stem`。这是从原 TS 重启，不从半截轨迹续走。失败日志可提供路径和 `expected_sha256`，新输入回执列出 `retry_source`；成功后接到极小值优化仍须明确 `atom_map`。未选方向保留可用证据，不另写输入。省略 `directions` 默认准备双向，`retry_directions` 仅授予重试许可，不限制另一支。
+
 ```json mcp=visualization_molecular_analysis case=irc_next
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB"}},"engine":"gaussian"}}
 ```

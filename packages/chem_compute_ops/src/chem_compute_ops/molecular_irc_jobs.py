@@ -34,6 +34,15 @@ from chem_compute_core.molecular_reactions import (
 _OUTPUT_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError)
 
 
+def _directions(settings: dict[str, Any]) -> list[str]:
+    selected = settings.get("directions", list(ROLES[:2]))
+    if (not isinstance(selected, list) or not selected or len(selected) > 2
+            or any(direction not in ROLES[:2] for direction in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("distinct_irc_directions_required")
+    return selected
+
+
 def prepare_irc_jobs(service, request):
     settings = request["parameters"]["prepare"]
     engine = request["engine"]
@@ -69,11 +78,7 @@ def prepare_irc_jobs(service, request):
         }}
     if phase == "paths":
         role = "transition_state"
-        directions = settings.get("directions", ["forward", "reverse"])
-        if (not isinstance(directions, list) or not directions or len(directions) > 2
-            or any(direction not in ("forward", "reverse") for direction in directions)
-            or len(set(directions)) != len(directions)):
-            raise ValueError("distinct_irc_directions_required")
+        directions = _directions(settings)
         if type(settings["max_steps"]) is not int or settings["max_steps"] < 2:
             raise ValueError("irc_max_steps_must_be_at_least_two")
     elif phase == "mode_seeds":
@@ -380,6 +385,7 @@ def _next_jobs(service, request, settings, stem):
     if type(write_xyz) is not bool:
         raise ValueError("write_stationary_xyz_requires_boolean")
     directions = ROLES[:2]
+    selected_directions = _directions(settings)
     assignment = irc["expected_assignment"]
     if set(assignment) != set(directions) or set(assignment.values()) != set(ROLES[2:]):
         raise ValueError("expected_assignment_requires_opposite_endpoints")
@@ -392,6 +398,8 @@ def _next_jobs(service, request, settings, stem):
         raise ValueError("irc_retry_requires_previous_direction_output")
     if not isinstance(retry_minima, list) or set(retry_minima) - minima.keys():
         raise ValueError("irc_retry_requires_previous_minimum_output")
+    if set(retry) - set(selected_directions) or set(retry_minima) - {assignment[d] for d in selected_directions}:
+        raise ValueError("irc_retry_outside_selected_directions")
     if type(settings["max_steps"]) is not int or settings["max_steps"] < 2:
         raise ValueError("irc_max_steps_must_be_at_least_two")
     numbers = irc["atomnos"]
@@ -399,9 +407,9 @@ def _next_jobs(service, request, settings, stem):
     if not finite(limit) or limit <= 0:
         raise ValueError("positive_irc_origin_rmsd_limit_required")
     model = settings["electronic_model"]
-    snapshots = {}
+    snapshots: dict[str, tuple[bytes, str] | OSError | ValueError] = {}
 
-    def snapshot(path):
+    def snapshot(path: str) -> tuple[bytes, str]:
         if path not in snapshots:
             try:
                 snapshots[path] = service._source(path)
@@ -441,6 +449,9 @@ def _next_jobs(service, request, settings, stem):
         side = assignment[direction]
         row = rows[direction] = {"expected_endpoint": side, "status": "blocked"}
         if spec is None:
+            if direction not in selected_directions:
+                row.update(status="not_selected", deferred="irc")
+                continue
             plans[direction] = ("paths", path_names[direction], parent["inputs"][direction], parent_map)
             continue
         try:
@@ -451,13 +462,18 @@ def _next_jobs(service, request, settings, stem):
         if "task_id" in spec and "path" not in spec:
             failed = _await_collection(service, engine, spec["task_id"], row)
             if failed and direction in retry and spec["task_id"] != path_names[direction]:
+                row["retry_source"] = {"task_id": spec["task_id"], "reason": row["reason"]}
                 plans[direction] = ("paths", path_names[direction], parent["inputs"][direction], parent_map)
             continue
         try:
             name = path_names[direction] + "-minimum"
-            mapping = spec["atom_map"]
-            optimize = side not in minima or side in retry_minima
+            optimize = direction in selected_directions and (side not in minima or side in retry_minima)
             record, branch, marker = read(spec, direction, {direction: name} if optimize else None)
+            # No coordinates are taken from a failed branch when starting
+            # over from the TS. Successful branches still require a full map.
+            if "atom_map" not in spec:
+                raise ValueError(direction + "_atom_map_required")
+            mapping = spec["atom_map"]
             path_frames = _checked_frames(record, mapping, numbers, direction, parent["state"], model, masses, settings)
             distance = _rmsd(numbers, origin, path_frames[0])
             if distance > limit:
@@ -473,11 +489,21 @@ def _next_jobs(service, request, settings, stem):
                 row["next_action"] = "collect_or_review_orca_direction_trajectory"
             if (
                 direction in retry and spec.get("task_id") != path_names[direction]
-                and any(tag in reason for tag in ("termination", "incomplete_or_mixed_path", "point_geometry_missing"))
+                and reason in {direction + "_" + tag for tag in (
+                    "gaussian_termination_invalid", "orca_termination_or_layer_invalid",
+                    "incomplete_or_mixed_path", "point_geometry_missing",
+                )}
             ):
+                row["retry_source"] = {
+                    "path": spec["path"], "sha256": snapshot(spec["path"])[1], "reason": reason,
+                    **{key: spec[key] for key in ("task_id", "segment_index") if key in spec},
+                }
                 plans[direction] = ("paths", path_names[direction], parent["inputs"][direction], parent_map)
             continue
         if side not in minima:
+            if direction not in selected_directions:
+                row.update(status="not_selected", deferred="opt_freq")
+                continue
             plans[direction] = ("endpoint", name, record["inputs"][direction], mapping)
             row["input_origin_marker"] = marker
             continue
@@ -496,6 +522,9 @@ def _next_jobs(service, request, settings, stem):
         try:
             minimum_map = minimum["atom_map"]
             if "optimization" in minimum and "path" not in minimum:
+                if direction not in selected_directions:
+                    row.update(status="not_selected", deferred="freq")
+                    continue
                 frequency_seeds[direction] = (minimum["optimization"], minimum_map)
                 continue
             if "optimization" in minimum:
@@ -526,6 +555,8 @@ def _next_jobs(service, request, settings, stem):
         "input_origin_marker": title, "directions": rows, "irc": handoff,
         "jobs": [], "source_reads": len(snapshots), "scientifically_qualified": False,
     }
+    if "directions" in settings:
+        result["selected_directions"] = selected_directions
     if "single_point_model" in settings or "single_points" in settings:
         result["single_points"] = {"status": "waiting_for_endpoints"}
     if request.get("plot_path"):
@@ -549,6 +580,8 @@ def _next_jobs(service, request, settings, stem):
             if "single_points" in result:
                 correction = result["single_points"] = {"status": "blocked"}
                 try:
+                    if len(selected_directions) < 2:
+                        raise ValueError("stationary_sp_requires_both_directions_selected")
                     if "reaction_request" not in result:
                         raise ValueError("stationary_sp_requires_explicit_thermal_conditions")
                     base = result["reaction_request"]
@@ -637,6 +670,8 @@ def _next_jobs(service, request, settings, stem):
             row["reason"] = str(exc)
             continue
         job.update(atom_map=mapping, expected_endpoint=assignment[direction])
+        if "retry_source" in row:
+            job.update(retry_source=row["retry_source"], restart_from="transition_state")
         result["jobs"].append(job)
         row.update(status="irc_ready" if phase == "paths" else "opt_freq_ready", task_id=name)
     if result["jobs"]:
@@ -644,6 +679,10 @@ def _next_jobs(service, request, settings, stem):
         result["status"] = "partial" if any(row["status"] in waiting for row in rows.values()) else "inputs_ready"
     elif any(row["status"] == "awaiting_output" for row in rows.values()):
         result["status"] = "awaiting_output"
+    elif any(row["status"] == "endpoint_collected" for row in rows.values()) and any(
+        row["status"] == "not_selected" for row in rows.values()
+    ):
+        result["status"] = "partial"
     return {"status": "ok", "result": result}
 
 
