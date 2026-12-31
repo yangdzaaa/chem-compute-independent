@@ -459,7 +459,7 @@ def tools() -> list[ToolSpec]:
                         required=["triples", "min_angle_deg"],
                     ) | {
                         "anyOf": [{"required": ["max_da_nm"]}, {"required": ["max_ha_nm"]}],
-                        "description": "Hydrogen bond geometry with inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
+                        "description": "Hydrogen-centered nearest D and A images for both the D-H-A angle and all inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
                     },
                     **{
                         k: {"type": "string"}

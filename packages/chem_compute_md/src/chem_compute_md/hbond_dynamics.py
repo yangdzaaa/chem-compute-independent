@@ -41,7 +41,13 @@ def geometry(spec):
         raise ValueError(
             "hydrogen bonds require a positive D-A or H-A cutoff and angle in [0, 180]"
         )
-    return dict(**thresholds, min_angle_deg=angle, distance_unit="nm", angle_vertex="hydrogen")
+    return dict(
+        **thresholds,
+        min_angle_deg=angle,
+        distance_unit="nm",
+        angle_vertex="hydrogen",
+        image_reference="hydrogen",
+    )
 
 
 def bond_present(x, box, triple, spec, vectors):
@@ -55,7 +61,9 @@ def bond_present(x, box, triple, spec, vectors):
     cosine = np.clip((dh * ah).sum(axis=1) / scale, -1, 1)
     present = cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))
     if "max_da_nm" in spec:
-        distance = np.linalg.norm(vectors(x[:, donor] - x[:, acceptor], box), axis=1)
+        # The angle has already selected D and A relative to H. Wrapping
+        # D-A again could pass the cutoff using a *different* acceptor.
+        distance = np.linalg.norm(dh - ah, axis=1)
         present &= distance <= spec["max_da_nm"]
     if "max_ha_nm" in spec:
         present &= ha_radius <= spec["max_ha_nm"]

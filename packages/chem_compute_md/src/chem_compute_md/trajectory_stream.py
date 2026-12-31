@@ -1157,6 +1157,9 @@ def density(
     selected_image_config = config
     if strided_msd:
         config = hashlib.sha256(b"raw_msd_images_v6:" + encoded_settings).hexdigest()
+    separate_da_config = config
+    if hbonds and "max_da_nm" in hbonds:
+        config = hashlib.sha256(b"hydrogen_centered_v7:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -1170,7 +1173,9 @@ def density(
     replay_reason = None
     if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] == selected_image_config:
+        if state["config"] == separate_da_config:
+            replay_reason = "hydrogen_images_changed"
+        elif state["config"] == selected_image_config:
             replay_reason = "msd_images_before_stride"
         elif state["config"] == stored_time_config:
             replay_reason = "discard_precision_changed"

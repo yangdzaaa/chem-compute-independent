@@ -200,6 +200,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 定位条件位点的转变可用 `residence_events={"kind":"species","index":0,"site_index":0}`，分别索引 `species` 和该物种的 `sites`。只要层、配位数或是否有氢键发生变化，就结束旧状态的驻留。分页记录给出发生变化前的状态。
 
+氢键的周期像以 H 为中心，先各取最近的 D、A，再用这同一个三角形判定 D–H–A 夹角与全部距离阈值；不会把 D–A 单独再折回其他周期像。与 AIMD 接触事件一致，经典 MD 的距离用 nm。带 `max_da_nm` 的旧密度回执首次续接会核验源文件并重算（`hydrogen_images_changed`），因为网络、驻留和条件分组都可能受影响。
+
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
 
 按研究定义从 `max_da_nm` 或 `max_ha_nm` 至少选一个，两个同传时取交集。可加 `max_dh_nm` 核对指定供氢对。距离限值和以 H 为顶点的最小夹角均包含边界。比较寿命时保留 `hydrogen_network.geometry` 和解析用的供体、氢、受体三元组。改变截断条件后从原轨迹重建对应状态。D–A 定义用显式三元组与 MDAnalysis 的几何量对照。[MDAnalysis HydrogenBondAnalysis](https://docs.mdanalysis.org/stable/documentation_pages/analysis/hydrogenbonds.html)
