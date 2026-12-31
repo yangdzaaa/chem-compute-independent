@@ -942,7 +942,7 @@ def tools() -> list[ToolSpec]:
                             "segments":{"type":"array","minItems":1,"maxItems":64,"items":pressure_file},
                         },required=["segments"])},
                     },required=["runs"])],
-                    "description":"Read a project XVG with explicit time and bar axes and unique Pres-XY, Pres-XZ, Pres-YZ legends. Optional inclusive observed window in ps. For Green-Kubo with max_lag use runs of ordered, adjacent segments (64 files total) with at most one identical boundary observation."
+                    "description":"Read a project XVG with explicit time and bar axes and unique Pres-XY, Pres-XZ, Pres-YZ legends. Optional inclusive observed window in ps. For Green-Kubo with max_lag use runs of ordered, adjacent segments (64 files total) with at most one identical boundary observation. Short initial files are allowed; each joined run needs max(16, max_lag + 2) unique samples."
                 },
                 "time_ps": samples,
                 "observable": transport_signal,

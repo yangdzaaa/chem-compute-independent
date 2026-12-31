@@ -149,6 +149,10 @@ def review_shear_runs(
         or sum(len(r["segments"]) for r in runs) > 64
     ):
         raise ValueError("expected 1 to 16 pressure runs and at most 64 files")
+    lag = options["max_lag"]
+    if type(lag) is not int or not 1 <= lag <= 1024:
+        raise ValueError("shear_xvg runs require max_lag in 1-1024")
+    minimum = max(16, lag + 2)
     states = []
     sources = []
     owners: dict[tuple[str, str], int] = {}
@@ -156,6 +160,10 @@ def review_shear_runs(
     for i, run in enumerate(runs):
         state: Record = {}
         segments = []
+        # A short restart file is not a short run. Retain only the prefix
+        # until the unchanged GK estimator can initialize its full lag tail.
+        prefix_t: list[float] = []
+        prefix_y: list[list[float]] = []
         for j, part in enumerate(run["segments"]):
             request, source = load_shear(resolve(part["path"]), part, method, options)
             # Two disjoint exports from one EDR can have entirely different
@@ -164,6 +172,43 @@ def review_shear_runs(
                 digest = source.get(key)
                 if digest and owners.setdefault((key, digest), i) != i:
                     shared_sources.setdefault("shared_" + key, set()).add(digest)
+            earlier = len(prefix_t)
+            overlap = 0
+            if earlier:
+                times, values = request["time_ps"], request["observable"]
+                dt = (
+                    (prefix_t[-1] - prefix_t[0]) / (earlier - 1)
+                    if earlier > 1
+                    else (times[1] - times[0] if len(times) > 1 else 0.0)
+                )
+                if abs(times[0] - prefix_t[-1]) <= 1e-8 * dt:
+                    if values[0] != prefix_y[-1]:
+                        raise ValueError("Green-Kubo stream duplicate boundary sample has changed")
+                    overlap = 1
+                elif times[0] < prefix_t[-1]:
+                    raise ValueError("Green-Kubo run requires ordered, non-overlapping segments")
+                # GK validates the full retained time axis (including seams)
+                # before accepting any products or yielding a result.
+                prefix_t.extend(times[overlap:])
+                prefix_y.extend(values[overlap:])
+                request["time_ps"] = prefix_t
+                request["observable"] = prefix_y
+                del times, values
+            if not state and len(request["time_ps"]) < minimum:
+                if j == len(run["segments"]) - 1:
+                    raise ValueError(
+                        f"Green-Kubo run requires at least {minimum} unique samples for this max_lag"
+                    )
+                prefix_t, prefix_y = request["time_ps"], request["observable"]
+                segments.append(
+                    dict(
+                        **source,
+                        total=len(prefix_t),
+                        appended=len(prefix_t) - earlier,
+                        boundary_duplicates=overlap,
+                    )
+                )
+                continue
             request.update(
                 replica_id=run.get("replica_id"),
                 trajectory_ref=run.get("trajectory_ref"),
@@ -176,7 +221,12 @@ def review_shear_runs(
             result = evaluate(method, request)
             del request
             state = result.pop("gk_stream_state")
-            segments.append(dict(**source, **result.pop("stream_samples")))
+            samples = result.pop("stream_samples")
+            if earlier:
+                samples["appended"] -= earlier
+                samples["boundary_duplicates"] = overlap
+                prefix_t, prefix_y = [], []
+            segments.append(dict(**source, **samples))
         states.append(state)
         sources.append(segments)
     if len(states) == 1:

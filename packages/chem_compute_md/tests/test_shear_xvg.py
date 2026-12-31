@@ -95,6 +95,52 @@ def test_shear_file_to_transport_stdio(tmp_path):
             # differs from averaging the per-lag SEMs.
             independent = np.random.default_rng(71).normal(size=(64, 3)) * [1.5, 1, 2]
             _write(other, time, independent, [2, 0, 1], "ps")
+
+            def split(name, start, end, shift=0, changed=False):
+                file = tmp_path / f"{name}.xvg"
+                values = y[start:end].copy()
+                if changed:
+                    values[0, 2] += 1
+                _write(file, (time[start:end] + shift) * 1000, values, [2, 1, 0], "fs")
+                return dict(
+                    path=file.name, expected_sha256=hashlib.sha256(file.read_bytes()).hexdigest()
+                )
+
+            def grouped(parts):
+                return runs | dict(
+                    shear_xvg=dict(runs=[dict(runs["shear_xvg"]["runs"][0], segments=parts)])
+                )
+
+            parts = [split("a", 0, 5), split("b", 4, 11), split("c", 11, 20), split("d", 19, 64)]
+            short = await call(
+                grouped(parts) | dict(execute=True, gk_report=dict(destination="early"))
+            )
+            _check_pressure(short, y)
+            assert short["samples"] == 64
+            assert [s["total"] for s in short["segments"]] == [5, 11, 20, 64]
+            assert [s["appended"] for s in short["segments"]] == [5, 6, 9, 44]
+            assert [s["boundary_duplicates"] for s in short["segments"]] == [0, 1, 0, 1]
+            assert [s["source_sha256"] for s in short["segments"]] == [
+                s["expected_sha256"] for s in parts
+            ]
+            complete = grouped([split("complete", 0, 64)])
+            for lag in (6, 24):
+                joined_curve = await call(grouped(parts) | dict(max_lag=lag))
+                single_curve = await call(complete | dict(max_lag=lag))
+                np.testing.assert_allclose(
+                    joined_curve["running_estimate"], single_curve["running_estimate"], atol=1e-14
+                )
+                assert joined_curve["lag_pair_counts"] == list(range(64, 63 - lag, -1))
+            await call(grouped(parts[:2]), True)
+            await call(grouped(parts[:3]) | dict(max_lag=19), True)
+            for wrong in [
+                split("changed", 4, 11, changed=True),
+                split("gap", 6, 11),
+                split("reset", 5, 11, shift=-1.25),
+                split("overlap", 3, 11),
+            ]:
+                await call(grouped([parts[0], wrong, *parts[2:]]), True)
+
             comparison = await call(runs)
             run_a, run_b = comparison["replicas"]
             assert [s["appended"] for s in run_a["segments"]] == [24, 32]
