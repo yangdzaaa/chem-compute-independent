@@ -119,7 +119,7 @@ def tools() -> list[ToolSpec]:
     from pydantic import TypeAdapter
 
     from chem_compute_md.openmm_run import DistanceUmbrella, OpenMMProtocol
-    from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol
+    from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol, RestraintWindow
 
     plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
     plumed_definitions = plumed_schema.pop("$defs")
@@ -176,6 +176,11 @@ def tools() -> list[ToolSpec]:
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
                     "distance_umbrella": DistanceUmbrella.model_json_schema(),
+                    "distance_umbrella_grid": object_schema({
+                        "distance_pair": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}},
+                        "edges_nm": {"type": "array", "minItems": 2, "maxItems": 10001, "items": {"type": "number", "minimum": 0}},
+                        "windows": {"type": "array", "minItems": 2, "maxItems": 8, "items": RestraintWindow.model_json_schema()},
+                    }, required=["distance_pair", "edges_nm", "windows"]) | {"description": "Alternative to distance_umbrella. Increasing centers in nm, k in kJ/mol/nm². One seed per window, repeat the whole ordered grid for each replica. Once complete, pass analysis_inputs to md_analysis_bias for production overlap checks; verify equilibration separately."},
                     "charge_audit": object_schema({
                         "source_ref": {"type": "string", "minLength": 1},
                         "tolerance_e": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
@@ -189,9 +194,10 @@ def tools() -> list[ToolSpec]:
                         },
                     }, required=["source_ref", "atoms"]),
                     "max_segments": {
-                        "type": "integer", "minimum": 1, "maximum": 8, "default": 1,
+                        "type": "integer", "minimum": 0, "maximum": 8, "default": 1,
                         "description": (
                             "Maximum new production segments per seed in this call. "
+                            "With execute=true, zero only verifies committed checkpoints and recovers analysis inputs; no propagation or export. "
                             "Check checkpoint_chain.barostat for pressure proposal timing after a "
                             "restart. Verified hashes do not imply bitwise continuation."
                         ),

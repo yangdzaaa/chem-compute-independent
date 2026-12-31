@@ -799,6 +799,30 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 偏置从最小化到生产段持续生效。势能为 ½k(r−center)²，r 取两原子的最短映像距离，单位 nm，k 的单位为 kJ mol⁻¹ nm⁻²。实现采用 [OpenMM CustomCompoundBondForce](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.CustomCompoundBondForce.html) 的周期距离项。核对 `umbrella_endpoint` 中的末步距离、偏置能和分子数，温压耦合见 [OpenMM 标准力](https://docs.openmm.org/latest/userguide/theory/02_standard_forces.html#montecarlobarostat)。原子对须为不同的真实粒子，不能有直接距离约束，中心须小于初始最短边的一半。检查轨迹中实际盒长和距离分布，避免周期映像切换影响目标反应坐标。更改原子对、中心或力常数须另起目录。
 
+同一初始结构、同一套力场和温压协议的多窗可改用下例，避免手工拼接路径、时钟与窗口哈希。种子依次对应递增的约束中心；再加一整组互不重复的种子即重复整个网格（合计不超过 8 个种子）。先改成 `execute=false` 检查预览，确认后执行。此例默认每个种子一次推进一段，第二次用原请求续接。只有全部完成才返回可直接交给 `md_analysis_bias` 的 `analysis_inputs`。默认 `overlap_only=true` 只检查完整生产段的重叠。核对输入来源、平衡期和实际覆盖后再调整 `time_range_ps`、分箱及重叠门槛，设 `overlap_only=false` 求解；多个副本须指定共同的 `reference_bin`。
+
+```json mcp=md_engine_openmm_run case=distance_grid
+{
+  "coordinate": "pair.gro", "topology": "pair.top", "output_dir": "distance-grid",
+  "seeds": [11, 19], "execute": true,
+  "distance_umbrella_grid": {
+    "distance_pair": [0, 1],
+    "edges_nm": [0, 0.30, 0.32, 0.34, 0.36, 0.38, 0.4, 0.42, 0.44, 0.46, 0.48, 0.5, 0.52, 0.54, 0.56, 0.58, 0.6, 0.62, 0.64, 0.66, 0.68, 0.7, 0.72, 0.74, 0.76, 0.78, 0.8, 0.82, 0.84, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96, 0.98, 1, 2],
+    "windows": [{"center": 0.4, "k": 100}, {"center": 0.42, "k": 100}]
+  },
+  "protocol": {
+    "temperature_k": 300, "pressure_bar": 1, "dt_ps": 0.001, "friction_per_ps": 1,
+    "cutoff_nm": 0.8, "max_force_kj_mol_nm": 10, "em_iterations": 30,
+    "nvt_steps": 4, "npt_steps": 20, "barostat_interval": 10, "platform": "Reference",
+    "production_steps": 4096, "segment_steps": 2048, "output_stride": 8
+  }
+}
+```
+
+多窗示例延长了生产段，每窗保存 512 帧，首末步为 32 和 4120。短程示例即使使用相同的随机种子，也可能在不同平台得到互不重叠的两个窗。按实际轨迹确认连通性；若断开需补窗或重新设计采样，不能靠合并空隙两侧的箱子来证明重叠。
+
+若仅找回已提交记录，原请求保留 `execute=true`，添加 `max_segments=0`，关闭 `export_final_frame`。这与预览不同：仍在原平台建立上下文，核查身份、文件哈希、父检查点和末步，但不创建目录、不补跑缺段、不写派生结构。核对 `verification_only=true`、`execution_performed=false`、`files_written=false` 及各种子完成状态。单窗和无偏生产也支持该方式。
+
 以 `window-b`、种子 19 和中心 0.42 nm 重复上例。将完成的两份 `replicas[].bias_window` 按中心升序放入 `md_analysis_bias.trajectory_windows`，核对各窗的力场、目标温压、拓扑和原子顺序。沿用 `interface_inputs.topology`，传 `distance_pair=[0,1]`、`temperature_k=300`、`cv_unit="nm"`、`time_range_ps=[0.026,0.536]` 和从 0 到 1 nm 间隔 0.02 nm 的 `edges`。先用 `overlap_only=true` 核对连通性。缺少重叠时检查平衡段、补窗或延长采样，再以 `overlap_only=false` 选择 `estimator="wham"` 或 `"mbar"`。
 
 此例检查每窗 256 帧和 `sources[].selected_step_range=[26,536]`，并逐段比对 `segment_sha256`。用 GRO 作分析拓扑时，`topology_sha256` 对应运行的 `coordinate_sha256`，用 PRMTOP 时对应运行的 `topology_sha256`。读入中途文件变化应等写入稳定后重新分析。每窗最多 32 段。分析前选共同的平衡后区间，核对有效样本和分块敏感性。返回的 PMF 未做径向雅可比修正。
@@ -809,7 +833,7 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 同一组 `trajectory_windows` 中若有 OpenMM 来源绑定，每个窗都需要完整绑定。出现 `OpenMM source required for every window` 时从各自生产回执重新取得 `bias_window`。外部未绑定轨迹单独分析，不要删除已知来源来混合窗口。
 
-旧 OpenMM 轨迹若保留了完整生产目录和检查点，可在隔离副本中用原输入、种子和协议复核。先确认每一段均在、达到原末步且版本相符，再用 `md_engine_openmm_run` 重放，核对 `execution_performed=false`、`new_segments=0`、`checkpoint_chain.status=verified_parents` 和有序 `segment_sha256`。重放可能补跑缺段，缺段时先找回原档，未经执行授权只做预览。路径移回原档时重新核对每段摘要。
+旧 OpenMM 轨迹若保留了完整生产目录和检查点，可在隔离副本中用原输入、种子和协议复核。先确认每一段均在、达到原末步且版本相符，再用 `md_engine_openmm_run` 重放，核对 `execution_performed=false`、`new_segments=0`、`checkpoint_chain.status=verified_parents` 和有序 `segment_sha256`。常规重放可能补跑缺段，只核查时设 `max_segments=0` 并关闭末帧导出。缺段时先找回原档，未经执行授权只做预览。路径移回原档时重新核对每段摘要。
 
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 

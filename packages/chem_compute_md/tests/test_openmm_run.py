@@ -423,6 +423,8 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 await _check_ideal_distance(args, call)
                 return
 
+            assert "distance_umbrella_grid" in schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            await _check_grid_resume(tmp_path, call)
             settings = args["distance_umbrella"]
             for pair in [[0, 0], [0, 2]]:
                 bad = await call(args | dict(distance_umbrella=settings | dict(distance_pair=pair)))
@@ -475,7 +477,13 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 time_range_ps=[0.026, 0.536],
             )
             support = await call(request | dict(overlap_only=True), "md_analysis_bias")
-            assert support["overlap_diagnostics"][0]["status"] == "connected"
+            # These 0.512 ps traces can be disjoint across OpenMM builds.
+            # The ordered TRR histograms, not the PRNG seed, decide support.
+            raw = [np.histogram(v, edges)[0] for v in np.split(np.array(all_distances), 2)]
+            connected = bool(np.any((raw[0] > 0) & (raw[1] > 0)))
+            assert support["overlap_diagnostics"][0]["status"] == (
+                "connected" if connected else "disconnected"
+            )
             assert not support["pmf_computed"]
             for bins in (50, 100, 200):
                 grid = np.linspace(0, 1, bins + 1).tolist()
@@ -491,6 +499,13 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 assert (report["status"] == "disconnected") == (overlap == 0)
                 assert not diagnosis["pmf_computed"]
             for method in ("wham", "mbar"):
+                if not connected:
+                    await call(
+                        request | dict(estimator=method),
+                        "md_analysis_bias",
+                        error="disconnected histogram overlap",
+                    )
+                    continue
                 await call(
                     request | dict(estimator=method, min_overlap=1.0),
                     "md_analysis_bias",
@@ -507,6 +522,81 @@ def test_openmm_distance_umbrella_stdio(tmp_path, case):
                 assert analysis["scientific_qualification_passed"] is False
 
     asyncio.run(invoke())
+
+
+async def _check_grid_resume(tmp_path, call):
+    import mdtraj as md
+    import numpy as np
+
+    args = skill_example(
+        "chem-md-real-compute-runbook", "md_engine_openmm_run", case="distance_grid"
+    )
+    folder = tmp_path / args["output_dir"]
+    grid = args["distance_umbrella_grid"]
+    assert (await call(args | dict(execute=False)))["distance_umbrella_grid"] == grid
+    assert (await call(args | dict(max_segments=0)))["status"] == "BLOCK"
+    assert (await call(args | dict(seeds=[11, 19, 23])))["status"] == "BLOCK"
+    assert not folder.exists()
+    partial = await call(args)
+    assert partial["status"] == "partial" and "analysis_inputs" not in partial
+
+    def snapshot():
+        return {p: p.stat().st_mtime_ns for p in folder.rglob("*")}
+
+    before = snapshot()
+    verify = args | dict(max_segments=0)
+    recovered = await call(verify)
+    assert recovered["verification_only"] and recovered["status"] == "partial"
+    assert not recovered["execution_performed"] and not recovered["files_written"]
+    assert "analysis_inputs" not in recovered
+    assert all(row["new_segments"] == 0 for row in recovered["replicas"])
+    absent = await call(verify | dict(seeds=[11, 23]))
+    assert "missing checkpoint directory" in absent["replicas"][1]["error"]
+    assert snapshot() == before
+    completed = await call(args)
+    assert completed["status"] == "ok"
+    assert all(row["new_segments"] == row["reused_segments"] == 1 for row in completed["replicas"])
+    before = snapshot()
+    restored = await call(verify)
+    assert not restored["execution_performed"] and not restored["files_written"]
+    assert snapshot() == before
+    inputs = restored["analysis_inputs"]
+    assert inputs == completed["analysis_inputs"]
+    assert inputs["trajectory_windows"] == [r["bias_window"] for r in restored["replicas"]]
+    assert inputs["time_range_ps"] == [0.032, 4.12] and inputs["overlap_only"]
+    assert [w["center"] for w in inputs["trajectory_windows"]] == [0.4, 0.42]
+    assert [w["openmm_source"]["seed"] for w in inputs["trajectory_windows"]] == [11, 19]
+    support = await call(inputs, "md_analysis_bias")
+    assert support["overlap_diagnostics"][0]["status"] == "connected"
+    assert all(s["openmm_source_checked"] for s in support["sources"])
+    distances = []
+    for run in restored["replicas"]:
+        for segment in run["segments"]:
+            with md.open(segment["path"]) as reader:
+                xyz, _, _, cells = reader.read()[:4]
+            delta = xyz[:, 1].astype(float) - xyz[:, 0]
+            lengths = cells.diagonal(axis1=1, axis2=2)
+            delta -= lengths * np.rint(delta / lengths)
+            distances.extend(np.linalg.norm(delta, axis=1))
+    for method in ("wham", "mbar"):
+        solve = inputs | dict(overlap_only=False, estimator=method)
+        await call(solve | dict(min_overlap=1.0), "md_analysis_bias", error="neighbor overlap below")
+        pmf = await call(solve, "md_analysis_bias")
+        assert pmf["counts"] == np.histogram(distances, inputs["edges"])[0].tolist()
+        assert sum(pmf["probability_mass"]) == pytest.approx(1)
+        assert not pmf["scientific_qualification_passed"]
+        for source, run in zip(pmf["sources"], restored["replicas"], strict=True):
+            assert source["samples"] == 512 and source["selected_step_range"] == [32, 4120]
+            assert source["segment_sha256"] == [s["files"]["trajectory.trr"] for s in run["segments"]]
+            assert source["topology_sha256"] == run["input_identity"]["coordinate_sha256"]
+    # A modified checkpoint chain cannot produce a handoff or trigger a repair.
+    segment = Path(restored["replicas"][0]["segments"][-1]["thermo_path"])
+    segment.write_text("changed")
+    before = snapshot()
+    conflict = await call(verify)
+    assert "analysis_inputs" not in conflict
+    assert "output identity changed" in conflict["replicas"][0]["error"]
+    assert snapshot() == before
 
 
 async def _check_ideal_distance(args, call):

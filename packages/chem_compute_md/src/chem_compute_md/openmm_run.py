@@ -5,9 +5,10 @@ import hashlib
 import json
 import math
 import os
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Any, Literal
 
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -25,7 +26,52 @@ class DistanceUmbrella(RestraintWindow):
     k: float = Field(gt=0, description="k in kJ/mol/nm^2 for 0.5*k*(distance-center)^2")
 
 
-def _prepare_umbrella(prepared, info, window):
+def _distance_grid(grid: JsonDict, seeds: list[int]) -> list[DistanceUmbrella]:
+    windows = [
+        DistanceUmbrella.model_validate({**row, "distance_pair": grid["distance_pair"]})
+        for row in grid["windows"]
+    ]
+    if not 2 <= len(windows) <= 8 or len(seeds) % len(windows):
+        raise ValueError("provide one distinct seed per window in each complete umbrella grid")
+    edges = grid["edges_nm"]
+    if (
+        not 2 <= len(edges) <= 10001
+        or edges[0] < 0
+        or not all(math.isfinite(x) for x in edges)
+        or any(a >= b for a, b in pairwise(edges))
+        or not edges[0] <= windows[0].center < windows[-1].center < edges[-1]
+        or any(a.center >= b.center for a, b in pairwise(windows))
+    ):
+        raise ValueError(
+            "grid edges and umbrella centers must increase; centers must lie inside the grid"
+        )
+    return windows
+
+
+def _analysis_inputs(grid: JsonDict, runs: list[JsonDict]) -> JsonDict:
+    import numpy as np
+
+    from chem_compute_md.online import analysis_times
+
+    windows = [run["bias_window"] for run in runs]
+    first = windows[0]
+    clock = first["step_clock"]
+    steps = np.array([clock["first_step"], first["expected_last_step"]], dtype=np.int64)
+    return dict(
+        trajectory_windows=windows,
+        topology=runs[0]["interface_inputs"]["topology"],
+        temperature_k=first["temperature_k"],
+        distance_pair=first["distance_pair"],
+        cv_unit=first["cv_unit"],
+        edges=grid["edges_nm"],
+        time_range_ps=analysis_times(steps, clock).tolist(),
+        overlap_only=True,
+    )
+
+
+def _prepare_umbrella(
+    prepared: tuple[Any, Any, str], info: JsonDict, window: DistanceUmbrella
+) -> tuple[Any, Any, str]:
     import numpy as np
     import openmm as mm
 
@@ -589,6 +635,8 @@ def _advance(
     restarted = warmup.exists()
     if restarted:
         warmup_record = _read_record(warmup, identity, None, warmup_step)
+    elif max_segments == 0:
+        raise ValueError("missing equilibration checkpoint; verification never starts a run")
     else:
         activity["execution_performed"] = True
         equilibration = _equilibrate(sim, barostat, positions, protocol, seed)
@@ -629,6 +677,8 @@ def _advance(
         latest = segment
         segments.append(_segment_output(segment, record))
         reused += 1
+    if max_segments == 0 and not segments:
+        raise ValueError("no committed production segment; verification never propagates")
     sim.loadCheckpoint(str(latest / "state.chk"))
     step = warmup_step + reused * protocol.segment_steps
     if sim.currentStep != step:
@@ -731,8 +781,8 @@ def run_openmm(arguments):
     ):
         raise ValueError("provide 1 to 8 distinct positive seeds")
     max_segments = arguments.get("max_segments", 1)
-    if type(max_segments) is not int or not 1 <= max_segments <= 8:
-        raise ValueError("max_segments must be between 1 and 8")
+    if type(max_segments) is not int or not 0 <= max_segments <= 8:
+        raise ValueError("max_segments must be between 0 and 8")
     topology_info, prepared = _inspect_topology(
         str(coordinate),
         str(topology),
@@ -745,15 +795,25 @@ def run_openmm(arguments):
     export = arguments.get("export_final_frame", False)
     if type(export) is not bool:
         raise ValueError("export_final_frame must be boolean")
+    if max_segments == 0 and export:
+        raise ValueError("checkpoint verification requires export_final_frame=false")
     numbers = _explicit_elements(prepared[1], amber) if export else None
-    umbrella = None
-    if "distance_umbrella" in arguments:
+    grid = arguments.get("distance_umbrella_grid")
+    umbrellas = []
+    if grid is not None:
+        if "distance_umbrella" in arguments:
+            raise ValueError("choose a single distance umbrella or a grid, not both")
+        umbrellas = _distance_grid(grid, seeds)
+    elif "distance_umbrella" in arguments:
+        umbrellas = [DistanceUmbrella.model_validate(arguments["distance_umbrella"])]
+    if umbrellas:
         from chem_compute_md.trajectory_sources import umbrella_atom_order
 
-        umbrella = DistanceUmbrella.model_validate(arguments["distance_umbrella"])
         if protocol.production_steps // protocol.segment_steps > 32:
             raise ValueError("distance umbrella analysis supports up to 32 TRR segments per window")
-        prepared = _prepare_umbrella(prepared, topology_info, umbrella)
+        # Common pair and system: validating the largest center covers the box
+        # restriction for every window before the first checkpoint is created.
+        last_window = _prepare_umbrella(prepared, topology_info, umbrellas[-1])
         topology_info["atom_order_sha256"] = umbrella_atom_order(
             topology if amber else coordinate,
             topology_info["topology_sha256" if amber else "coordinate_sha256"],
@@ -766,7 +826,8 @@ def run_openmm(arguments):
             files_written=False,
             qualification_boundary="Topology and protocol preview only",
             export_final_frame=export,
-            **({"distance_umbrella": umbrella.model_dump()} if umbrella is not None else {}),
+            **({"distance_umbrella": umbrellas[0].model_dump()} if len(umbrellas) == 1 else {}),
+            **({"distance_umbrella_grid": grid} if grid is not None else {}),
             topology=topology_info,
             protocol=protocol.model_dump(),
             seeds=seeds,
@@ -780,26 +841,40 @@ def run_openmm(arguments):
     output = Path(arguments["output_dir"]).resolve()
     if not output.is_relative_to(root) or output == root:
         raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
-    output.mkdir(exist_ok=True)
+    if max_segments:
+        output.mkdir(exist_ok=True)
+    elif not output.is_dir():
+        raise ValueError("missing output directory; verification never creates it")
     runs = []
     activity = dict(execution_performed=False, files_written=False)
-    for seed in seeds:
+    for index, seed in enumerate(seeds):
         seed_dir = output / f"seed-{seed}"
         fd = None
         try:
             if seed_dir.is_symlink():
                 raise ValueError(f"symlink in output path for seed {seed}")
-            seed_dir.mkdir(exist_ok=True)
+            if max_segments:
+                seed_dir.mkdir(exist_ok=True)
+            elif not seed_dir.is_dir():
+                raise ValueError(f"missing checkpoint directory for seed {seed}")
             fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError(f"OpenMM seed {seed} is active in another process") from exc
+            umbrella = umbrellas[index % len(umbrellas)] if umbrellas else None
+            setup = prepared
+            if umbrella is not None:
+                setup = (
+                    last_window
+                    if umbrella is umbrellas[-1]
+                    else _prepare_umbrella(prepared, topology_info, umbrella)
+                )
             runs.append(
                 _advance(
                     seed_dir,
                     topology if amber else coordinate,
-                    prepared,
+                    setup,
                     topology_info,
                     protocol,
                     seed,
@@ -830,6 +905,10 @@ def run_openmm(arguments):
         topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )
+    if max_segments == 0:
+        result["verification_only"] = True
+    if grid is not None and complete:
+        result["analysis_inputs"] = _analysis_inputs(grid, runs)
     if "charge_audit" in topology_info:
         result["charge_audit"] = topology_info["charge_audit"]
     return result
