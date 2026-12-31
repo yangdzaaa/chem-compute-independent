@@ -1818,11 +1818,42 @@ class _ProjectVaspActions:
         }
 
     def free_energy(self, arguments):
+        from chem_compute_campaign.free_energy_archive import StaticArchive
         from chem_compute_campaign.free_energy_checks import check_elements, check_trajectory
         from chem_compute_campaign.free_energy_profile import state_issue
         from chem_compute_campaign.periodic_handoff import check_static_sources
         from chem_compute_vasp.calculation_analysis import free_energy_components
 
+        def read_archive(location, method, stage):
+            request = dict(project_root=arguments["project_root"], stage=stage)
+            if (isinstance(location, dict) and set(location) == {"task_id"}
+                    and isinstance(location["task_id"], str) and location["task_id"].strip()):
+                values, record = hydrate_task(dict(request, task_id=location["task_id"]))
+                if not record or not record.get("retained_vasp_collection"):
+                    raise ValueError(f"retained_{stage}_task_required")
+                values["scientific_spec"] = vasp_review_spec(record, {})
+                origin = dict(task_id=location["task_id"], calculation_id=record["calculation_id"])
+            elif (isinstance(location, dict) and set(location) <= {"source_dir", "scientific_spec"}
+                  and isinstance(location.get("source_dir"), str) and location["source_dir"].strip()):
+                spec = location.get("scientific_spec", {})
+                if not isinstance(spec, dict):
+                    raise ValueError("invalid_scientific_spec")
+                if stage == "frequency":
+                    method = dict(method, temperature_k=arguments["temperature_k"],
+                                  small_imaginary_policy="reject", small_imaginary_threshold_cm1=0)
+                values = dict(request, backend="local", source_dir=location["source_dir"], scientific_spec=method | spec)
+                record = None
+                origin = dict(local_archive=True)
+            else:
+                raise ValueError(f"choose_{stage}_task_id_or_project_source_dir")
+            result, _, _, binding, _ = self.assess_source(values, record)
+            if record is not None and not binding:
+                raise ValueError(f"retained_{stage}_task_required")
+            return dict(result, origin=origin, assessed_spec=values["scientific_spec"])
+
+        if "vasp_sources" in arguments and not arguments.get("project_root"):
+            raise ValueError("vasp_sources_require_project_root")
+        archive = StaticArchive(arguments, read_archive) if "vasp_sources" in arguments else None
         pathways = bool(arguments.get("che_profile", {}).get("pathways"))
         unavailable = {}
         checks = {}
@@ -1834,6 +1865,16 @@ class _ProjectVaspActions:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("free_energy_comparability_or_unit_mismatch")
             seen.add(name)
+            if "vasp_static" in state or "vasp_adsorbate_harmonics" in state:
+                if archive is None:
+                    raise ValueError("vasp_sources_required")
+                try:
+                    state = archive.bind(state, arguments["reference_stoichiometry"].get(name))
+                except (ArithmeticError, ValueError, OSError, KeyError) as exc:
+                    if not pathways:
+                        raise ValueError(f"{name}:{exc}") from exc
+                    unavailable[name] = str(exc)
+                    continue
             issue = state_issue(
                 state, pathway_reference=arguments["che_profile"]["reference_ref"] if pathways else None
             )
@@ -2081,7 +2122,15 @@ def _project_vasp_action_tools(actions):
             "Sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
             {"$defs": profile_definitions, **object_schema(
                 {
-                    "states": {"type": "array", "items": {"type": "object"}},
+                    "states": {"type": "array", "items": {"type": "object"},
+                        "description": "For a VASP archive row set vasp_static to {task_id} or {source_dir, scientific_spec}; omit static_sources and delta_static_ev. Supply signed delta_reference_ev with evidence. Use delta_frequency_ev OR vasp_adsorbate_harmonics (same location format) and adsorbate_indices_1based for the local vibrational Helmholtz term including ZPE, with the support frozen."},
+                    "project_root": {"type": "string", "description": "Project containing all vasp_sources."},
+                    "vasp_sources": object_schema({
+                        "method_version": {"type": "string", "minLength": 1},
+                        "energy_reference": {"type": "string", "minLength": 1},
+                        "supports": {"type": "object", "description": "Map system_ref to a VASP static source."},
+                        "references": {"type": "object", "description": "Map each stoichiometry reference to a VASP static source, using the same energy convention."},
+                    }, required=["method_version", "energy_reference", "supports", "references"]),
                     "reference_stoichiometry": {"type": "object"},
                     "method_profile": {"type": "string"},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},

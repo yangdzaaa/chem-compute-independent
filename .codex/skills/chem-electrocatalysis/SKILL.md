@@ -158,6 +158,41 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
 
+## 从已回收任务或静态目录直接算路径
+
+同一项目的裸表面和分子参照只列一次。在 `chem_compute_project_free_energy` 的 `vasp_sources.supports` 按 `system_ref` 指定裸表面，在 `references` 按计量名称指定分子参照，每行只给本态的 `vasp_static`。三种位置都可以填：
+
+- 已回收的静态任务：`{"task_id":"my-static"}`。读取本项目当前计算的留存文件、原输入和最后一次复核条件。没有绑定或文件已变化时不会改读同名目录。
+- 原始静态档案：`{"source_dir":"相对项目目录","scientific_spec":{...}}`。使用原静态复核程序核对 POSCAR、INCAR、OUTCAR 和可用的伴随文件。按真实几何给出键长、氢归属等核查，键长单位 Å，索引从 1 开始。若只有一个能量或末帧、物种未获核实，不能据此自动回填。静态键长不证明弛豫历史或吸附位点未变。
+
+以下为合成算例，原子按 Pt₂、H₂、Pt₂H、Pt₂H₂ 分别放在 clean、H2、one、two 四个目录中，沿 x 每隔 1 Å 排列。距离与能量均为接口测试值，不是计算参数建议。导入的是 OUTCAR 中的 `energy(sigma->0)`（eV），不会拿 TOTEN 代替。**不填** `delta_static_ev`、`delta_g_ev` 或 `static_sources`。仍要提供带符号的振动与参照修正及其证据；若已验证为零须显式填 0。
+
+```json mcp=chem_compute_project_free_energy case=archived-static-path
+{
+  "project_root":"/path/to/project",
+  "method_profile":"test",
+  "temperature_k":300,
+  "vasp_sources":{"energy_reference":"common","method_version":"1","supports":{"surface":{"source_dir":"clean","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1}]}}},"references":{"H2":{"source_dir":"H2","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1}]}}}},
+  "reference_stoichiometry":{"H*":{"H2":"-1/2"},"H2*":{"H2":-1}},
+  "states":[{"state_id":"H*","system_ref":"surface","net_formula":"H","sites":{"M":1},"charge":0,"reference_state":"CHE","imaginary_modes":0,"delta_frequency_ev":0.1,"delta_reference_ev":0.01,"evidence":["synthetic corrections"],"vasp_static":{"source_dir":"one","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1},{"i_1based":2,"j_1based":3,"min_ang":0.6,"max_ang":1.1}]}}},{"state_id":"H2*","system_ref":"surface","net_formula":"H2","sites":{"M":1},"charge":0,"reference_state":"CHE","imaginary_modes":0,"delta_frequency_ev":0.2,"delta_reference_ev":0.02,"evidence":["synthetic corrections"],"vasp_static":{"source_dir":"two","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1},{"i_1based":2,"j_1based":3,"min_ang":0.6,"max_ang":1.1},{"i_1based":3,"j_1based":4,"min_ang":0.6,"max_ang":1.1}]}}}],
+  "che_profile":{"basis":"cumulative_from_common_reference","reference_ref":"CHE","reference":{"scale":"RHE","potential_v":0,"ph":0},"conditions":[{"scale":"RHE","potential_v":0.15,"ph":7}],"counts":{"H*":{"electrons":1,"protons":1},"H2*":{"electrons":2,"protons":2}},"plot_path_id":"add","pathways":[{"path_id":"add","steps":[{"step_id":"second","stoichiometry":{"H*":-1,"H2*":1}}]}]}
+}
+```
+
+静态能依次为 −100、−10、−105.2、−110.6 eV 时，两态静态差分别为 −0.20、−0.60 eV，加热校正后为 −0.09、−0.38 eV。在 0.15 V vs RHE，第二次加氢的 ΔG 为 −0.14 eV。读取 `rows[].static_sources` 的目录、来源与 SHA-256；路径图中按 `datasets[].source.analysis_input_identity[态名].static_origins` 回查。相同来源只在单次调用内复用。检查方法、参考能标、裸表面组成和实际超胞、晶面、覆盖度；元素数吻合不等于结构相同。自动给出的收敛状态只针对静态电子步，不验证热修正或弛豫收敛。
+
+### 用冻结基底的局域频率取代手录振动项
+
+在上例中，若 one-freq 以同一 Pt₂H 结构固定前两个 Pt，仅 H 的三个方向可动，可从 H* 行删除 `delta_frequency_ev` 和 `imaginary_modes`，加入以下字段。H₂* 行同理，改用 two-freq、索引 [3,4]。保留 `vasp_static`、`delta_reference_ev` 及其独立证据。
+
+```json
+{"vasp_adsorbate_harmonics":{"source_dir":"one-freq"},"adsorbate_indices_1based":[3]}
+```
+
+- 也可写 `"vasp_adsorbate_harmonics":{"task_id":"my-frequency"}`。频率任务沿用已存复核条件；原始目录按本表温度和方法复核，可用 `scientific_spec` 指明原设置。核实有序元素、晶胞及未位移的坐标与静态态一致，允许两份 POSCAR 的冻结标记不同。必须是局域 IBRION=5 且指定吸附质恰有 3N 个自由方向；不适用部分方向受限、基底也活动或气相分子。
+- 只加一次 ASE 谐振子 **F_vib = U_vib − T S_vib**（eV，含零点能）。裸基底振动按冻结近似抵消；不使用频率计算的 TOTEN、电子能或已加修正的总 G。气相平动、转动、振动和标准态等非本项贡献仍由用户按参照计量带符号合入 `delta_reference_ev`，不要重复加吸附态零点能或目标电位、pH 修正。
+- 查看 `rows[].adsorbate_harmonics` 及路径图同名来源，含输入/输出摘要、温度、模式数、最低波数和校正分解。要求无虚频，即使原复核允许小虚频取绝对值也不据此认定极小值。正低频沿用原谐振子模型，不做截断，需另查熵与受阻运动近似的敏感性。仅对给定子空间有效，不能据此确认完整势能面极小值。
+
 ## 按反应计量求分步自由能和限制电位
 
 先查 `chem_compute_project_free_energy` 的完整 schema。选用 `che_profile.pathways` 时，`states` 各行采用同一温度、方法和参考态，`reference_state` 与 `reference_ref` 一致。写明 `net_formula`、整数 `charge`、占用的位点池 `sites`（体相为 `{}`）、收敛记录 `converged`、极小值虚频数 `imaginary_modes` 和可追溯证据。三项有符号能量均用 eV，零修正必须有依据。每步 `stoichiometry` 中反应物为负，产物为正，可用分数系数。各态的 `counts` 从共同原点累计，程序按计量求差得到本步净消耗的 H⁺ 与电子，负数表示释放。请勿在能量中重复加入目标电位和 pH 的位移。

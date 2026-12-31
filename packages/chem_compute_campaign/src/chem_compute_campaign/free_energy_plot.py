@@ -94,9 +94,23 @@ def path_figure(
         name: {k: rows[name][k] for k in (
             "evidence", "reference_stoichiometry", "delta_static_ev", "delta_frequency_ev",
             "delta_reference_ev", "delta_g_ev", "energy_reference", "reference_state", "system_ref",
+            "adsorbate_harmonics",
         ) if k in rows[name]}
         for name in sorted({key for s in steps for key in s["stoichiometry"]})
     }
+    for name, identity in sources.items():
+        static = rows[name].get("static_sources")
+        if static and "origin" in static["adsorbed"]:
+            identity["static_origins"] = [
+                {field: point[field] for field in (
+                    "origin", "source_dir", "artifact_sha256", "geometry_hash", "energy_ev", "energy_kind",
+                    "energy_unit", "method_version", "formula",
+                ) if field in point} | {"role": role}
+                for role, point in (
+                    ("adsorbed", static["adsorbed"]), ("support", static["support"]),
+                    *((f"reference:{k}", v) for k, v in static["references"].items()),
+                )
+            ]
     curves = []
     for item, path in zip(series, selected, strict=True):
         curves.append(dict(

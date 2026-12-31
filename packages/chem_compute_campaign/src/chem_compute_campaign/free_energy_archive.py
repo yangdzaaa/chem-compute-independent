@@ -1,0 +1,197 @@
+"""Bind explicit VASP static and local frequency sources to signed adsorption free-energy rows."""
+
+import hashlib
+import io
+import json
+import math
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from chem_compute_core.energy_evidence import same_evidence_value
+from chem_compute_vasp.calculation_analysis import (
+    _read_single_vasp,
+    _reference_coefficients,
+    frequency_reference_blockers,
+)
+from chem_compute_vasp.force_metrics import poscar_mask_text
+
+from .free_energy_checks import formula_counts
+
+Record = dict[str, Any]
+
+
+class StaticArchive:
+    """One request, one project and energy convention. Never cache across requests."""
+
+    def __init__(self, request: Record, assess: Callable[[Record, Record, str], Record]) -> None:
+        self.project = Path(request["project_root"]).expanduser().resolve()
+        self.table = request["vasp_sources"]
+        self.profile = request["method_profile"]
+        self.temperature = request["temperature_k"]
+        self.assess = assess
+        self.cache: dict[str, Record] = {}
+        self.structures: dict[str, str] = {}
+
+    def _read(self, location: Record) -> Record:
+        key = json.dumps(location, sort_keys=True, allow_nan=False)
+        if key in self.cache:
+            return self.cache[key]
+        method = dict(method_profile=self.profile, method_version=self.table["method_version"])
+        result = self.assess(location, method, "static")
+        if result["status"] != "accepted" or result["blockers"]:
+            raise ValueError("vasp_static_assessment_failed:" + ",".join(result["blockers"]))
+        if not result["original_species_metric_eligible"]:
+            issues = result["endpoint_identity"]["evidence_gaps"]
+            if not result["endpoint_structure"]["matches_output_frame"]:
+                issues = [*issues, "static_frame_unverified"]
+            raise ValueError("vasp_static_species_unverified:" + ",".join(issues))
+        if any(result[k] != expected for k, expected in method.items()):
+            raise ValueError("vasp_static_method_mismatch")
+        text = self._poscar(result)
+        geometry = result["endpoint_structure"]["sha256"]
+        self.structures[geometry] = text
+        atoms = _read_single_vasp(io.StringIO(text))
+        point = dict(
+            **method, energy_reference=self.table["energy_reference"], energy_kind="e_0_energy",
+            energy_unit="eV", energy_ev=result["original_species_energy_ev"],
+            electronic_converged=result["numerical_convergence"]["electronic"],
+            artifact_sha256=result["summary"]["source_sha256"], geometry_hash=geometry,
+            formula=atoms.get_chemical_formula(),
+            origin=result["origin"], source_dir=str(Path(result["source_dir"]).relative_to(self.project)),
+            input_hashes={Path(key).name: val for key, val in result["input_sha256"].items()
+                           if Path(key).parent == Path(result["input_dir"])},
+            method_profile_source=result["method_profile_source"], warnings=result["warnings"],
+        )
+        # Keep declared source metadata attached for the existing cross-role
+        # checks. The table's common reference must not mask a conflicting one.
+        spec = result["assessed_spec"]
+        point["energy_source"] = {field: spec[field] for field in (
+            "unit", "energy_unit", "energy_reference", "energy_kind", "state_id", "formula",
+            "adsorbate_indices_1based", "reference_state",
+            "system_ref", "support_id", "temperature_k", "charge", "sites", "site", "multiplicity",
+        ) if field in spec}
+        self.cache[key] = point
+        return point
+
+    def bind(self, state: Record, coefficients: object) -> Record:
+        if {"static_sources", "delta_static_ev", "delta_g_ev"} & state.keys():
+            raise ValueError("choose_archive_or_manual_static_energy")
+        if "vasp_static" not in state:
+            raise ValueError("vasp_harmonics_require_bound_static")
+        name = state["state_id"]
+        system = state.get("system_ref")
+        if not isinstance(system, str) or system not in self.table["supports"]:
+            raise ValueError("vasp_static_support_missing:" + str(system))
+        refs = _reference_coefficients(coefficients)
+        missing = refs.keys() - self.table["references"].keys()
+        if missing:
+            raise ValueError("vasp_static_reference_missing:" + ",".join(sorted(missing)))
+        row = dict(state)
+        adsorbed = dict(self._read(row.pop("vasp_static")), state_id=name, system_ref=system)
+        support = dict(self._read(self.table["supports"][system]), system_ref=system)
+        references = {
+            key: dict(self._read(self.table["references"][key]), state_id=key) for key in refs
+        }
+        # Use exact atom counts; a slab with the same reduced formula but a
+        # different thickness cannot be subtracted as the same support.
+        issue = "vasp_static_support_or_adsorbate_composition_mismatch"
+        expected = Counter(formula_counts(support["formula"], issue))
+        expected.update(formula_counts(state.get("net_formula"), issue))
+        if expected != formula_counts(adsorbed["formula"], issue):
+            raise ValueError(issue)
+        for key, value in dict(
+            unit="eV", method_profile=self.profile, method_version=self.table["method_version"],
+            temperature_k=self.temperature, energy_reference=self.table["energy_reference"],
+        ).items():
+            if row.setdefault(key, value) != value:
+                raise ValueError("vasp_static_context_mismatch:" + key)
+        if "converged" not in row:
+            row["converged"] = all(p["electronic_converged"] for p in (adsorbed, support, *references.values()))
+            row["convergence_basis"] = "static_electronic_only"
+        evidence = row.get("evidence")
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        if not isinstance(evidence, list) or not evidence:
+            raise ValueError("vasp_free_energy_correction_evidence_required")
+        points = [adsorbed, support, *references.values()]
+        row["evidence"] = [*evidence, *(p["artifact_sha256"] for p in points)]
+        if "vasp_adsorbate_harmonics" in row:
+            self._harmonics(row, adsorbed)
+        row["static_sources"] = dict(adsorbed=adsorbed, support=support, references=references)
+        row["delta_static_ev"] = math.fsum([
+            adsorbed["energy_ev"], -support["energy_ev"],
+            *(float(n) * references[key]["energy_ev"] for key, n in refs.items()),
+        ])
+        return row
+
+    def _poscar(self, result: Record) -> str:
+        # Read exactly the POSCAR bound by the assessment, not a neighbouring
+        # or later CONTCAR. Bind the composition check to the same byte digest.
+        poscar = Path(result["input_dir"]) / "POSCAR"
+        if poscar.is_symlink() or not poscar.resolve().is_relative_to(self.project):
+            raise ValueError(f"vasp_{result['stage']}_input_path_changed")
+        raw = poscar.read_bytes()
+        geometry = hashlib.sha256(raw).hexdigest()
+        if geometry != result["endpoint_structure"]["sha256"]:
+            raise ValueError(f"vasp_{result['stage']}_poscar_changed")
+        return raw.decode()
+
+    def _harmonics(self, row: Record, adsorbed: Record) -> None:
+        """Apply only the adsorbate F_vib, not a frequency-run energy or gas correction."""
+        if "delta_frequency_ev" in row or "adsorbate_harmonics" in row:
+            raise ValueError("choose_archive_or_manual_frequency_correction")
+        method = dict(method_profile=self.profile, method_version=self.table["method_version"])
+        result = self.assess(row.pop("vasp_adsorbate_harmonics"), method, "frequency")
+        if result["status"] != "accepted" or result["blockers"]:
+            raise ValueError("vasp_frequency_assessment_failed:" + ",".join(result["blockers"]))
+        if (not result["endpoint_structure"]["matches_output_frame"]
+                or not result["geometry"]["frequency_reference_verified"]
+                or result["endpoint_identity"]["changes"]
+                or not result["numerical_convergence"]["electronic"]):
+            raise ValueError("vasp_frequency_reference_unverified")
+        thermal = result["thermochemistry"]
+        if not thermal or thermal["model"] != "ASE.HarmonicThermo.adsorbate":
+            raise ValueError("vasp_adsorbate_harmonics_required")
+        if thermal["imaginary_corrections"] or not same_evidence_value(row.setdefault("imaginary_modes", 0), 0):
+            raise ValueError("vasp_frequency_minimum_not_verified")
+        spec = result["assessed_spec"]
+        for field, expected in {**method, "temperature_k": self.temperature}.items():
+            if not same_evidence_value(spec.get(field), expected):
+                raise ValueError("vasp_frequency_context_mismatch:" + field)
+        for field in ("state_id", "system_ref", "charge", "multiplicity", "energy_reference",
+                      "reference_state", "sites", "site", "adsorbate_indices_1based"):
+            for source in (spec, adsorbed["energy_source"]):
+                if field in source and not same_evidence_value(source[field], row.get(field)):
+                    raise ValueError("vasp_frequency_context_mismatch:" + field)
+
+        # Selective dynamics can differ between the two POSCARs. Match the
+        # ordered atoms and undisplaced cell/positions with the native frame check.
+        text = self._poscar(result)
+        atoms = _read_single_vasp(io.StringIO(text))
+        static = _read_single_vasp(io.StringIO(self.structures[adsorbed["geometry_hash"]]))
+        frame = dict(cell_ang=static.cell.array, positions_direct=static.get_scaled_positions(wrap=False))
+        if (static.get_chemical_symbols() != atoms.get_chemical_symbols()
+                or frequency_reference_blockers(frame, text)):
+            raise ValueError("vasp_frequency_static_geometry_mismatch")
+        mask = poscar_mask_text(text, project_lattice=True)
+        active = [i for i, flags in enumerate(mask, 1) if all(flags)]
+        indices = row.get("adsorbate_indices_1based")
+        issue = "vasp_frequency_requires_adsorbate_only_3n"
+        if (not isinstance(indices, list) or any(type(i) is not int for i in indices)
+                or sorted(indices) != active or 3 * len(active) != thermal["expected_modes"]
+                or Counter(atoms[i - 1].symbol for i in active) != formula_counts(row["net_formula"], issue)):
+            raise ValueError(issue)
+        row["adsorbate_harmonics"] = dict(
+            **thermal, **method, energy_unit="eV", active_indices_1based=active,
+            origin=result["origin"], source_dir=str(Path(result["source_dir"]).relative_to(self.project)),
+            artifact_sha256=result["summary"]["source_sha256"],
+            geometry_hash=result["endpoint_structure"]["sha256"],
+            static_geometry_hash=adsorbed["geometry_hash"],
+            minimum_frequency_cm1=min(m["cm1"] for m in result["electronic"]["modes"]),
+            low_frequency_treatment="harmonic_without_cutoff", scope="frozen_support_adsorbate_only",
+            method_profile_source=result["method_profile_source"], warnings=result["warnings"],
+        )
+        row["delta_frequency_ev"] = thermal["frequency_correction_ev"]
+        row["evidence"].append(thermal["correction_term"]["evidence_ref"])
