@@ -1501,10 +1501,24 @@ def test_workbench_recovery_replays_one_child_across_mcp(application, engine):
             }, 2)
         assert replay["status"] == "inputs_recovered" and not replay["submission_performed"], replay
         assert app.task(child)["event_id"] == event
-        for step in ("check", "prepare"):
-            response = action(f"{child}/{step}")
-            assert response["status"] == "prepared", response
+        recovered = app.task(child)
+        assert not (recovered.get("preparation_plan") or {}).get("check_id")
+        preview = action(f"{child}/check")
+        assert preview["status"] == "planned" and preview["source_mode"] == "preview", preview
+        assert not preview["prepare_executed"] and not preview["can_submit"]
+        assert preview["input_identity"][draft.name]["sha256"] == hashlib.sha256(original).hexdigest()
+        checked = app.task(child)
+        assert checked["event_id"] == event
+        assert checked.get("preparation_plan") == recovered.get("preparation_plan")
+        assert (Path(first["workdir"]) / draft.name).read_bytes() == original
+        prepared = action(f"{child}/prepare")
+        assert prepared["status"] == "prepared" and prepared["prepare_executed"], prepared
+        saved = app.task(child)
+        assert saved["event_id"] != event
+        assert saved["calculation_id"] == recovered["calculation_id"]
         rows = {row["task_id"]: row for row in client.get(url).json()["tasks"]}
+        assert rows[child]["checked_version"] == saved["preparation_plan"]["check_id"]
+        assert rows[child]["checked_version"]
         assert set(rows) == {"stable", "timed", child}
         assert rows[child]["lineage"]["parent_calculation_id"] == rows["timed"]["calculation_id"]
         assert rows[child]["can_submit"] and not rows[child].get("job_ids")
