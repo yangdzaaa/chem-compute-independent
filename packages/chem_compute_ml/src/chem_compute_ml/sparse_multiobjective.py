@@ -22,7 +22,13 @@ from chem_compute_ml.grouped_regression import (
     grouped_regression,
     missing_group_label,
 )
-from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
+from chem_compute_ml.matrix_regression import (
+    DescriptorMatrix,
+    candidate_metadata_matches,
+    digest,
+    electronic_features,
+    electronic_identity,
+)
 from chem_compute_ml.regression_acquisition import _pareto_ranks
 from chem_compute_ml.split_calibration import components
 
@@ -38,6 +44,13 @@ class SparseSubject(_Record):
     element: str | None = None
     species: str | None = None
     values: list[float] | None = Field(default=None, min_length=1, max_length=128)
+
+
+class _ElectronicSubject(SparseSubject):
+    """Internal only: never trust geometry hashes supplied on individual subjects."""
+
+    structure_sha256: str
+    electronic_observation_sha256: str
 
 
 class ReactionContext(_Record):
@@ -83,6 +96,7 @@ class SparseMultiobjective(_Record):
     subjects: list[SparseSubject] = Field(min_length=1, max_length=128)
     features: list[Column] | None = Field(default=None, min_length=1, max_length=128)
     feature_matrix: DescriptorMatrix | None = None
+    dataset: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
     layers: list[SparseLayer] = Field(min_length=2, max_length=8)
     objectives: dict[str, Literal["minimize", "maximize"]] = Field(default_factory=dict, min_length=2)
     energy_contrast: EnergyContrast | None = None
@@ -109,11 +123,13 @@ def _partition(subjects: list[SparseSubject]) -> dict[str, str]:
 
 def _descriptors(
     panel: SparseMultiobjective, subjects: list[SparseSubject],
-) -> tuple[list[JsonDict], dict[str, list[float]], JsonDict | None]:
+) -> tuple[list[JsonDict], dict[str, list[float]], JsonDict | None, list[SparseSubject]]:
     import numpy as np
 
     matrix = panel.feature_matrix
     if matrix is None:
+        if panel.dataset is not None:
+            raise ValueError("sparse_dataset_requires_matrix")
         if not panel.features or any(
             s.values is None or len(s.values) != len(panel.features) for s in subjects
         ):
@@ -124,7 +140,10 @@ def _descriptors(
     else:
         if panel.features or any(s.values is not None for s in subjects):
             raise ValueError("sparse_choose_one_feature_source")
-        features, spec = unpack(matrix)
+        convert: Callable[
+            [DescriptorMatrix, JsonDict | None], tuple[list[JsonDict], JsonDict, list[list[float | None]]]
+        ] = electronic_features
+        features, spec, values = convert(matrix, panel.dataset)
         if not spec.get("compatibility_policy") or set(matrix.samples) != {s.sample_id for s in subjects}:
             raise ValueError("sparse_matrix_identity_required")
         provenance = {row["id"]: row for row in matrix.provenance}
@@ -134,10 +153,21 @@ def _descriptors(
                 raise ValueError("sparse_matrix_source_mismatch:" + s.sample_id)
         vectors = {
             k: [float(x) for x in row if x is not None]
-            for k, row in zip(matrix.samples, matrix.values, strict=True)
+            for k, row in zip(matrix.samples, values, strict=True)
         }
         if any(len(v) != len(features) for v in vectors.values()):
             raise ValueError("missing_sparse_descriptor")
+        if panel.dataset is not None:
+            bound: list[SparseSubject] = []
+            matches: Callable[[JsonDict, JsonDict], bool] = candidate_metadata_matches
+            for subject in subjects:
+                sid = subject.sample_id
+                meta = panel.dataset["sample_metadata"][sid]
+                if meta.get("parent_id", subject.parent_id) != subject.parent_id or not matches(subject.model_dump(), meta):
+                    raise ValueError("sparse_dataset_metadata_mismatch:" + sid)
+                identity = electronic_identity(panel.dataset, provenance[sid], vectors[sid])
+                bound.append(_ElectronicSubject.model_validate(dict(subject.model_dump(), **identity)))
+            subjects = bound
     names = {c["name"].casefold() for c in features}
     reserved = set(SparseSubject.model_fields) | {"label", "target", "group", "fold"}
     reserved.update(layer.target.name.casefold() for layer in panel.layers)
@@ -147,7 +177,7 @@ def _descriptors(
     limit = float(np.finfo(np.float32).max)
     if any(abs(v) > limit for row in vectors.values() for v in row):
         raise ValueError("sparse_descriptor_exceeds_forest_range")
-    return features, vectors, spec
+    return features, vectors, spec, subjects
 
 
 def _observations(
@@ -470,6 +500,12 @@ def _evaluate(
             artifact["seen"][field] = sorted(set(seen) | {
                 getattr(s, field) for s in subjects if s.split != "train" or groups[s.sample_id] in train_groups
             })
+        if "electronic_scope" in artifact:
+            # A held subject may have no label in this layer, or be scored
+            # as a candidate only. It is still held out of every layer.
+            artifact["electronic_scope"]["held_structures"] = sorted({
+                s.structure_sha256 for s in subjects if isinstance(s, _ElectronicSubject) and s.split != "train"
+            })
         # Keep the fitted partitions unchanged, but bind the final exclusions.
         # They also cover relatives not observed at this fidelity.
         version = artifact["dataset_version"]
@@ -487,13 +523,13 @@ def _evaluate(
 def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
     panel = SparseMultiobjective.model_validate(raw)
     subjects = sorted(panel.subjects, key=lambda s: s.sample_id)
+    features, vectors, spec, subjects = _descriptors(panel, subjects)
     groups = _partition(subjects)
     training = [s.sample_id for s in subjects if s.split == "train"]
     order = {key: i for i, key in enumerate(sorted({groups[k] for k in training}))}
     for key in sorted(set(groups.values()) - order.keys()):
         order[key] = len(order)
     folds = {sid: order[group] for sid, group in groups.items()}
-    features, vectors, spec = _descriptors(panel, subjects)
     labels = _observations(panel, groups)
     layers = {
         layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds)
@@ -552,6 +588,11 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         scope="Shared family leave-one-out. Only measured training labels enter ranks. "
               "Fold-local median and standardized ridge (alpha=1). Sources declared, not reread.",
     )
+    if panel.feature_matrix is not None:
+        result["structure_groups"] = (
+            {s.sample_id: s.structure_sha256 for s in subjects if isinstance(s, _ElectronicSubject)}
+            if panel.dataset is not None else None
+        )
     if contrast and comparison:
         if contrast.include_ridge_equations:
             comparison["ridge_equations"] = _contrast_equations(

@@ -263,7 +263,7 @@ def _one_electronic(
             raise ValueError("invalid_saved_adsorption_study")
         if operation == "matrix_regression_v1":
             expanded["adsorption_study"] = study
-        elif operation == "multiobjective_matrix_v1":
+        elif operation in ("multiobjective_matrix_v1", "sparse_multiobjective_v1"):
             raise ValueError("joint_targets_require_descriptors_without_adsorption_study")
         elif operation == "predict_multiobjective_v1" or request.get("acquisition") or request.get("screen"):
             raise ValueError("saved_adsorption_study_not_blind_pool")

@@ -43,7 +43,7 @@ from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
 )
-from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert
+from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert, digest
 from chem_compute_ml.mlp_workflow import (
     MlpReadRequest,
     MlpWorkflowRequest,
@@ -450,6 +450,7 @@ def tools() -> list[ToolSpec]:
                 " for refreshed charges; retry_failed releases explicit failures only across all targets."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
+                "For structure-aware groups supply feature_matrix with dataset or its pinned electronic result. "
                 "Do not supply placeholder group, method or observation IDs. "
                 " Reports unscorable layers, grouped errors, paired baselines and measured-only Pareto ranks. "
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
@@ -653,7 +654,7 @@ def _evaluation_schema() -> JsonDict:
                 body, properties=fields, title="SavedElectronicRegression",
                 required=[k for k in body["required"] if k != "adsorption_study"],
             ))
-        if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit):
+        if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit, SparseMultiobjective):
             fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is PredictGrouped:
@@ -926,6 +927,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 electronic = None
                 if operation in (
                     "matrix_regression_v1", "predict_grouped_v1", "multiobjective_matrix_v1", "predict_multiobjective_v1",
+                    "sparse_multiobjective_v1",
                 ):
                     raw, electronic = reopen_electronic(project, raw)
                 if operation == "vasp_trajectory_labels_v1":
@@ -990,6 +992,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     )
                 if operation == "sparse_multiobjective_v1":
                     sparse_receipt = fit_sparse_multiobjective(raw)
+                    if electronic is not None:
+                        sparse_receipt.pop("receipt_sha256")
+                        sparse_receipt["reopened_electronic"] = electronic
+                        sparse_receipt["receipt_sha256"] = digest(sparse_receipt)
                     fitted = bool(sparse_receipt["fitted_layers"])
                     return _preview_result(
                         operation, mode, receipt=sparse_receipt, training_executed=fitted,

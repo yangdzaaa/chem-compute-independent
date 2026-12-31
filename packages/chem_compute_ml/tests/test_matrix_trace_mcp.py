@@ -28,6 +28,26 @@ def _training(inputs: JsonDict) -> JsonDict:
                  labels=labels, target=dict(name="gap", unit="eV", source="synthetic"), **inputs)
 
 
+def _sparse(inputs: JsonDict) -> JsonDict:
+    subjects = []
+    layers = []
+    for row in _training(inputs)["labels"]:
+        row.pop("label")
+        subjects.append(dict(row, split="test" if row["sample_id"] == "1" else "train"))
+    for key in ("fast", "slow"):
+        observations = [
+            dict(sample_id=sid, label=float(sid) + (0.05 if key == "fast" else 0),
+                 label_evidence=dict(kind="dft", method=key, artifact_sha256=digest([key, sid]),
+                                     unit="eV", observation_id=key + sid))
+            for sid in ("4", "3", "2", "1") if sid != "1" or key != "slow"
+        ]
+        layers.append(dict(key=key, target=dict(name="binding", source="fixture", unit="eV"),
+                           settings_hash=key, reference="gas", fidelity=key, observations=observations))
+    layers[1]["paired_baseline"] = "fast"
+    return dict(operation="sparse_multiobjective_v1", subjects=subjects, layers=layers, trees=4,
+                objectives=dict(fast="minimize", slow="minimize"), seed=3, export_model=True)
+
+
 def test_structure_aliases_cannot_define_independent_groups(
     workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -58,6 +78,18 @@ def test_structure_aliases_cannot_define_independent_groups(
     # the same aliases together, even in reverse descriptor order.
     saved_electronic = root / "electronic.json"
     saved_electronic.write_text(json.dumps(electronic))
+    sparse = _sparse(inputs)
+    assert "leakage" in ml(dict(sparse, **inputs))["message"]
+    pin = dict(receipt_path=str(saved_electronic), expected_file_sha256=hashlib.sha256(saved_electronic.read_bytes()).hexdigest())
+    assert "leakage" in ml(dict(sparse, feature_matrix=pin))["message"]
+    sparse["subjects"][0]["split"] = "train"
+    panel = ml(dict(sparse, feature_matrix=pin))["receipt"]
+    assert panel["receipt_sha256"] == digest({k: v for k, v in panel.items() if k != "receipt_sha256"})
+    assert panel["folds"]["1"] == panel["folds"]["4"]
+    assert len(set(panel["structure_groups"].values())) == 3
+    assert panel["layers"]["fast"]["count"] == 4
+    assert panel["layers"]["slow"]["observed_pairs"]["train"]["count"] == 3
+    assert panel["needs_labels"] == [dict(sample_id="1", missing_layers=["slow"])]
     feature = "dos.cell.total.unpolarized.states"
     view = ml(dict(operation="electronic_table_v1", receipt_path=str(saved_electronic),
                    expected_file_sha256=hashlib.sha256(saved_electronic.read_bytes()).hexdigest(),
@@ -184,6 +216,16 @@ def test_reopen_and_distinguish_observation_replay_from_geometry_overlap(
     revised = ml(dict(query, **altered, acquisition=acquire))["receipt"]["acquisition"]
     assert revised["cost"] == 4
     assert revised["electronic_review"]["known_structures"] == {"new1": "different_observation"}
+
+    # A held geometry must stay reserved in the sparse layer even if
+    # it has no expensive label at all and no interval was requested.
+    panel = ml(dict(_sparse(inputs), **inputs))["receipt"]
+    layer = panel["layers"]["slow"]
+    assert layer["training_groups"] == 3 and layer["test_count"] == 0
+    replay = ml(dict(query, artifact=layer["artifact"], expected_sha256=layer["artifact_sha256"],
+                     **altered, acquisition=acquire))["receipt"]["acquisition"]
+    assert replay["electronic_review"]["known_structures"] == {"new1": "held_structure"}
+    assert replay["excluded"]["held_structure"] == 1 and replay["cost"] == 3
 
     # Even a different electronic observation does not turn a reserved
     # geometry into independent training evidence.
