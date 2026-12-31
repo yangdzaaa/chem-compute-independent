@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import test_research_queue_entry as queue_cases
+from _mcp_router_helpers import load_chem_mcp_server
+from chem_compute_ops.research_plan_store import ResearchPlanStore
+
+project = queue_cases.project
+screening_arguments = queue_cases.screening_arguments
+
+
+def test_partial_workflow_resume_offers_only_selected_saved_stages(
+    project, screening_arguments, monkeypatch,
+):
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+    calls = []
+    queue_cases._observe_tool_calls(server, monkeypatch, calls)
+
+    def call(tool, arguments):
+        reply = server.invoke_mcp_tool("compute", tool, tools, arguments, execution_mode="assist")
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def workflow(action, **kwargs):
+        return call("chem_compute_project_workflow", {
+            "workflow_id": "compare", "project_root": str(project), "action": action, **kwargs,
+        })
+
+    def enqueue(label, limit):
+        result = call("chem_compute_research_orchestrate", {
+            **screening_arguments, "research_question": screening_arguments["research_question"] + label,
+            "execute": True, "dispatch_limit": limit,
+        })
+        assert result["status"] == "waiting"
+        return result["plan_id"]
+
+    first, second = enqueue(" A", 0), enqueue(" B", 1)
+    assert not calls
+    store = ResearchPlanStore(project)
+    first_before = store.read(first)
+    second_before = store.read(second)
+    assert len(second_before["latest_receipt"]["stage_receipts"]) == 1
+    created = workflow("create", plan_ids=[first, second], execute=True, max_seconds=600)
+    assert created["status"] == "created"
+    checkpoint = Path(created["workflow_dir"]) / "state.json"
+    saved = checkpoint.read_bytes()
+    assert workflow("pause_local", execute=True)["status"] == "local_operations_draining"
+    assert workflow("stop", execute=True)["status"] == "stop_requested"
+    monkeypatch.setattr("project_worker._start_workflow", lambda *a, **kw: pytest.fail("group launch"))
+    for action in ("start", "resume"):
+        for scope in ({"plan_ids": ["outside"]}, {"plan_ids": [second, second]},
+                      {"branches": [{}]}, {"task_id": "unrelated"}):
+            reply = workflow(action, **scope, execute=True)
+            assert reply["blockers"] == ["workflow_selection_mismatch"]
+            assert call(**reply["next_call"])["stop_requested"]
+
+    def selection(execute):
+        result = workflow("resume", plan_ids=[second], execute=execute)
+        assert result["status"] == ("blocked" if execute else "planned")
+        assert not result["side_effects_executed"] and result["unselected_count"] == 1
+        row, = result["selected_plans"]
+        assert row["plan_id"] == second
+        return row
+
+    preview = call(**selection(False)["next_call"])
+    assert preview["status"] == "waiting" and not preview["side_effects_executed"]
+    handoff = selection(True)["next_call"]
+    assert store.read(second) == second_before
+    assert not calls and handoff["arguments"]["dispatch_limit"] == 1
+    completed = call(**handoff)
+    assert completed["status"] == "completed"
+    assert completed["stage_receipts"][0] == second_before["latest_receipt"]["stage_receipts"][0]
+    assert call(**handoff)["status"] == "completed"
+    assert len(calls) == 1
+    assert selection(True) == {"plan_id": second, "status": "completed"}
+    status = workflow("status")
+    assert status["stop_requested"] and status["local_operations_paused"]
+    assert store.read(first) == first_before and checkpoint.read_bytes() == saved
+
+
+def test_selected_failed_plan_does_not_offer_an_old_waiting_token(project, screening_arguments):
+    server = load_chem_mcp_server()
+    from project_worker import workflow_control
+
+    def queued(label):
+        result = server.chem_compute_research_orchestrate({
+            **screening_arguments, "research_question": screening_arguments["research_question"] + label,
+            "execute": True, "dispatch_limit": 0,
+        })
+        return result["plan_id"]
+
+    first, second = queued(" A"), queued(" B")
+    key = {"project_root": str(project), "workflow_id": "interrupted"}
+    workflow_control({**key, "action": "create", "plan_ids": [first, second],
+                      "max_seconds": 600, "execute": True})
+    store = ResearchPlanStore(project)
+    latest = store.read(second)["latest_receipt"]
+    store.write_receipt(second, {**latest, "status": "blocked", "blockers": ["interrupted_stage"]})
+    response = workflow_control({**key, "action": "resume", "plan_ids": [second], "execute": False})
+    plan, = response["selected_plans"]
+    assert plan["status"] == "blocked" and plan["blockers"] == ["interrupted_stage"]
+    assert "next_call" not in plan

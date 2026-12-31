@@ -290,6 +290,10 @@ def workflow_control(arguments):
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("workflow_not_found")
     state = json.loads((directory / "state.json").read_text())
+    if action in {"start", "resume"}:
+        scoped = _selected_workflow_actions(arguments, state, project_root)
+        if scoped is not None:
+            return scoped
     if action == "acknowledge":
         from project_monitor_delivery import acknowledge_events
 
@@ -385,6 +389,79 @@ def workflow_control(arguments):
         with project_file_lock(directory.parent / "workflow-control"):
             return _start_workflow(directory)
     raise ValueError("workflow_action_invalid")
+
+
+def _selected_workflow_actions(arguments, state, project_root):
+    """Never lift a workflow-wide pause for a request scoped to fewer branches."""
+    branches = state["branches"]
+    selectors = [key for key in ("plan_ids", "branches", "recipe_batch") if key in arguments]
+    status_call = {
+        "tool": "chem_compute_project_workflow",
+        "arguments": {"action": "status", "workflow_id": arguments["workflow_id"],
+                      "project_root": str(project_root)},
+    }
+    mismatch = {
+        "status": "blocked", "blockers": ["workflow_selection_mismatch"],
+        "next_call": status_call, "side_effects_executed": False,
+    }
+    if "task_id" in arguments or "job_id" in arguments:
+        if len(branches) != 1 or not branches[0].get("stages"):
+            return mismatch
+        stage = branches[0]["stages"][branches[0]["index"]]
+        if (("task_id" in arguments and arguments["task_id"] != stage["task_id"])
+                or ("job_id" in arguments and arguments["job_id"] not in branches[0]["context"].get("job_ids", []))):
+            return mismatch
+    if not selectors:
+        return None
+    # Some clients resend the entire creation request. Keep that exact
+    # full-scope form, but never treat changed stages or recipes as a filter.
+    if len(selectors) != 1:
+        return mismatch
+    if "branches" in arguments:
+        stages = [row.get("stages") for row in arguments["branches"]]
+        return None if all(stages) and stages == [row.get("stages") for row in branches] else mismatch
+    if "recipe_batch" in arguments:
+        requested = recipe_batch_rows({**arguments, "project_root": str(project_root)})
+        return None if [row["request_sha256"] for row in requested] == [
+            row.get("request_sha256") for row in branches
+        ] else mismatch
+
+    ids = arguments["plan_ids"]
+    by_id = {row["plan_id"]: row for row in branches if row.get("plan_id")}
+    if (state.get("workflow_kind") != "research_queue" or not ids or len(set(ids)) != len(ids)
+            or not set(ids) <= by_id.keys()):
+        return mismatch
+    if len(ids) == len(branches):
+        return None
+    from chem_compute_ops.research_plan_store import ResearchPlanStore
+
+    store = ResearchPlanStore(project_root)
+    execute = arguments.get("execute") is True
+    selected = []
+    for plan_id in ids:
+        plan = store.read(plan_id)
+        if (not plan or plan.get("execution_backend") != "queue" or not plan.get("plan_content_sha256")
+                or plan["plan_content_sha256"] != by_id[plan_id].get("plan_content_sha256")):
+            return mismatch
+        receipt = plan.get("latest_receipt") or {}
+        item = {"plan_id": plan_id, "status": receipt.get("status", "unknown")}
+        if receipt.get("status") == "waiting" and receipt.get("resume_token"):
+            item["next_call"] = {
+                "tool": "chem_compute_research_continue",
+                "arguments": {"project_root": str(project_root), "plan_id": plan_id,
+                              "resume_token": receipt["resume_token"], "execute": execute, "dispatch_limit": 1},
+            }
+        elif receipt.get("status") != "completed":
+            item["blockers"] = receipt.get("blockers") or ["research_reconciliation_required"]
+            item["next_action"] = receipt.get("next_action")
+        selected.append(item)
+    return {
+        "status": "blocked" if execute else "planned", "action": arguments["action"],
+        **({"blockers": ["workflow_subset_requires_individual_continuation"]} if execute else {}),
+        "selected_plans": selected, "unselected_count": len(branches) - len(ids),
+        "side_effects_executed": False,
+        "next_action": "整组状态未改变。逐项调用所选等待计划的 next_call。无需重跑已完成步骤。",
+    }
 
 
 def _start_workflow(directory, *, repeat_create=False):

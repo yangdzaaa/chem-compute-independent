@@ -247,6 +247,12 @@ execution; do not create a second research executor. Old unbound tasks/plans rem
 
 For a queued local structure screen, `dispatch_limit=0` enqueues without running a stage.
 Use the saved plan and token with `execute=true` and `dispatch_limit=1` to advance one stage.
+For a stopped queue workflow with plans A and B, use `chem_compute_project_workflow`
+with the original `workflow_id`, `action=resume`, `plan_ids=[B]` (the saved ID), and
+`execute=false`. Inspect `selected_plans[0].next_call` for B alone. To advance B,
+call that `chem_compute_research_continue` with `execute=true`. A subset never restarts
+the group: even with `execute=true` on resume, the group action is blocked and returns
+individual calls for waiting plans. Keep all other plans paused.
 Replaying the same continuation returns its saved result. Inspect the completed screening
 stage's `result_summary.ranking` in eV and `selected_candidate_ids`. Pass its unchanged
 `candidate_prepare_preview` and one selected ID as `selected_candidate_id` to the candidate

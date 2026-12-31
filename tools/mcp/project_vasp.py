@@ -2006,7 +2006,7 @@ def _project_vasp_action_tools(actions):
                                   "description": "For acknowledge, the single completion.event_id handled on the original workflow thread. No stage is started."},
                     "start_on_create": {"type": "boolean", "description": "Start the saved workflow in the same call as create with execute=true. Identical retries reuse the checkpoint and deadline."},
                     "branches": {"type": "array", "items": {"type": "object"}},
-                    "plan_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": {"type": "string"}, "description": "Exact existing queue-backed research plans, initialized with execute=true and dispatch_limit=0. Reuses saved stages and submission receipts."},
+                    "plan_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": {"type": "string"}, "description": "Exact existing queue-backed research plans, initialized with execute=true and dispatch_limit=0. Reuses saved stages and submission receipts. On start/resume a strict subset returns selected_plans with individual research_continue calls; it never starts or unpauses the group."},
                     "recipe_batch": {"type": "object", "description": "Explicit recipe_id, shared_inputs and items (each overrides shared recipe inputs). The worker initializes and persists one queued research plan per item before executing stages.", "properties": {
                         "recipe_id": {"type": "string"}, "shared_inputs": {"type": "object"},
                         "research_question": {"type": "string"},
