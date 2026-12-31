@@ -1108,6 +1108,11 @@ class ProjectAnalysisService:
                     "parameters": {**settings, "review_only": True, "expected_sha256": receipt["sha256"]},
                 }}
             frames = [frame["coordinates"] if isinstance(frame, dict) else frame for frame in frames]
+            if (Path(request["output_path"]).suffix.lower() == ".extxyz"
+                    and document.get("schema_version") == "chem.compute.molecular-scene.v1"
+                    and isinstance(origin, dict) and "mode_motion" in origin):
+                indices = [parameters["frame_index"]] if "frame_index" in parameters else list(range(len(frames)))
+                return self._binary(request["output_path"], molecular.mode_scene_extxyz(document, indices))
             write(xyz_stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
             return self._binary(request["output_path"], xyz_stream.getvalue().encode())
         if format == "cube":

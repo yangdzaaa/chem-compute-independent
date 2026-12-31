@@ -553,3 +553,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 **从单谱峰查原子位移。** 用 `import` 保存带位移的分析 JSON，再以 `path` 请求 `ir` 或 `raman`。把所选 `sticks[].vibration_request`（也在 XLSX 的 Sticks 页）直接交给同一工具，可调 `amplitude_angstrom`、`frame_count`。按原数组列号回看，不拿缩放峰位查找相邻或简并模。查看 `source.mode_motion.atoms` 或导出场景 XLSX 的 Atom motion、Mode frames 页。零基 `source_atom_index` 是来源原子序，`mass_dalton` 缺失时不猜同位素。位移为笛卡尔量，按最大单原子位移缩放；以正向位移乘各帧 factor 得到相对平衡位置的偏移（Å）。两帧时直接显示正负极值。`cartesian_squared_fraction` 是该原子位移平方占比，不是光谱强度、动能或官能团归属。简并子空间内各向量可随基选择改变；零频可涉及平移或转动，不凭序号指认。
 
 **切换已存振动帧。** 对含 `mode_motion` 的场景执行 `load`，复用回执的 `mode_view`，在 `parameters` 内改零基 `frame_index`；可加 `selected_atoms:[0,2]` 按场景原子序显示位移平方份额，或设 `measurements:[[0,2]]` 测距。另给新 `output_path` 保存，再对新场景 `render` 或 `export_data`。XLSX 的 `display_*_angstrom` 为所选帧的坐标，`dx_angstrom` 等仍为正向极值位移，标签中的序号是场景索引而非同位素。
+
+**按原子序保留质量。** 保存振动场景后用 `export_data`，设 `format:"xyz"` 和 `output_path:"mode.extxyz"`，可按 `parameters.frame_index` 单选。扩展文件的 `source_index` 是来源零基序号，有完整输入证据时 `masses` 为 Da；普通 .xyz 不保留这些字段。显示振幅和帧因子仅复现图形，不是分子动力学轨迹。

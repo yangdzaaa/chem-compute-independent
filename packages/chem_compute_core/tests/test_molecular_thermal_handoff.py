@@ -6296,3 +6296,55 @@ def test_saved_motion_view_switches_phase_and_selected_atoms(analysis):
         assert call(operation="scene", path=path.name, parameters=params)["blockers"] == [
             "identified_angstrom_mode_scene_required"
         ]
+
+
+def test_paired_mode_extxyz_preserves_mapped_masses_and_selected_frame(analysis):
+    from ase.io import read
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "orca")
+    masses = (
+        " NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 13.00335 0 0 0\n"
+        " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 2.01410177812 0 0 0\n\n"
+    )
+    log = root / "mapped-frequency.out"
+    log.write_text(
+        masses
+        + (root / "ts.out")
+        .read_text()
+        .replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+        .replace("def2-SVP", "def2-SVP Freq")
+    )
+    hess = root / "mapped.hess"
+    hess.write_text(_mode_hess(True).replace("12.011", "13.00335").replace("1.008", "2.01410177812"))
+    mode_source = dict(
+        path=hess.name, expected_sha256=hashlib.sha256(hess.read_bytes()).hexdigest()
+    )
+    spec = dict(
+        engine="orca", path=log.name, level="FINAL", mode_source=mode_source, atom_map=[2, 0, 1]
+    )
+    result = call(
+        operation="output_summaries", parameters=dict(imaginary_review=True, sources=[spec])
+    )
+    mode = result["rows"][0]["imaginary_review"]
+    assert mode["status"] == "available", mode
+    req = mode["modes"][0]["vibration_request"]
+    req["parameters"].update(frame_count=4, amplitude_angstrom=0.2)
+    scene = call(**req)
+    assert scene["atomnos"] == [1, 6, 8]
+    export = dict(operation="export_data", document=scene, format="xyz")
+    call(**export, output_path="motion.extxyz")
+    all_frames = read(root / "motion.extxyz", index=":")
+    call(**export, parameters=dict(frame_index=3), output_path="motion-one.extxyz")
+    selected = read(root / "motion-one.extxyz")
+    for i, frame in [*enumerate(all_frames), (3, selected)]:
+        assert frame.get_masses().tolist() == [2.01410177812, 13.00335, 15.999]
+        assert frame.arrays["source_index"].tolist() == [2, 0, 1]
+        assert frame.positions.tolist() == scene["frames"][i]
+        assert frame.info["cc_frame_index"] == i and frame.info["cc_mode_index"] == 5
+        assert frame.info["cc_frequency_cm1"] == -100
+        assert frame.info["cc_interpretation"] == "display_offset_not_trajectory"
+    assert selected.info["cc_frame_factor"] == -1
+    call(**export, parameters=dict(frame_index=3), output_path="motion-plain.xyz")
+    assert "masses" not in read(root / "motion-plain.xyz").arrays

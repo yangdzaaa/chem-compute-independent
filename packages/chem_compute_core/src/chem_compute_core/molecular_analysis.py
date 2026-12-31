@@ -442,6 +442,60 @@ def saved_mode_source(document: dict[str, Any]) -> bool:
     )
 
 
+def mode_scene_extxyz(document: dict[str, Any], indices: list[int]) -> bytes:
+    """Round-trip scene coordinates and explicit masses without ASE's default 8-digit rounding."""
+    import re
+
+    from ase.data import chemical_symbols
+
+    from .molecular_scene import MolecularScene
+    from .project_structure_io import read_xyz_record
+
+    if not saved_mode_source(document):
+        raise ValueError("identified_angstrom_mode_scene_required")
+    source = document["source"]
+    motion = source["mode_motion"]
+    if (not re.fullmatch(r"analysis\.[0-9a-f]{64}", source["analysis_id"])
+            or not finite(source["amplitude_angstrom"]) or not all(map(finite, motion["frame_factors"]))):
+        raise ValueError("invalid_mode_display_metadata")
+    atoms = motion["atoms"]
+    order = [record["source_atom_index"] for record in atoms]
+    if (any(type(i) is not int for i in order) or sorted(order) != list(range(len(atoms)))
+            or any(row["atom_index"] != i or row["atomic_number"] != document["atomnos"][i]
+                   for i, row in enumerate(atoms))):
+        raise ValueError("mode_motion_atom_mismatch")
+    masses = [record.get("mass_dalton") for record in atoms]
+    labelled = any(mass is not None for mass in masses)
+    if labelled and not all(finite(mass) and mass > 0 for mass in masses):
+        raise ValueError("incomplete_mode_atomic_masses")
+    scene = MolecularScene.model_validate(document)
+    properties = "species:S:1:pos:R:3:source_index:I:1" + (":masses:R:1" if labelled else "")
+    images = []
+    for i in indices:
+        positions = scene.frames[i]
+        fields = dict(
+            Properties=properties, cc_analysis_id=source["analysis_id"], cc_mode_index=source["mode_index"],
+            cc_frequency_cm1=source["frequency_cm1"], cc_frame_index=i,
+            cc_display_amplitude_angstrom=source["amplitude_angstrom"],
+            cc_frame_factor=motion["frame_factors"][i], cc_interpretation="display_offset_not_trajectory",
+        )
+        header = " ".join(f"{k}={v}" for k, v in fields.items())
+        lines = [str(len(atoms)), header]
+        for j, position in enumerate(positions):
+            row = [chemical_symbols[scene.atomnos[j]], *map(str, position), str(order[j])]
+            if labelled:
+                row.append(str(masses[j]))
+            lines.append(" ".join(row))
+        image = ("\n".join(lines) + "\n").encode()
+        restored, _ = read_xyz_record(image, 0)
+        if (restored.numbers.tolist() != scene.atomnos or restored.positions.tolist() != positions
+                or restored.arrays["source_index"].tolist() != order
+                or (labelled and restored.get_masses().tolist() != masses)):
+            raise ValueError("mode_frame_round_trip_mismatch")
+        images.append(image)
+    return b"".join(images)
+
+
 def mode_view(document: dict[str, Any], digest: str, parameters: dict[str, Any]) -> dict[str, Any]:
     """Switch the displayed phase of a saved scene without re-importing or recomputing modes."""
     from ase.data import chemical_symbols
