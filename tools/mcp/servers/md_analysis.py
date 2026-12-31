@@ -317,6 +317,7 @@ def tools() -> list[ToolSpec]:
                         },required=["label","path","sha256"]),
                         "description":"Instead of trajectories, compare digest-pinned reduced profiles or saved interface results inside project_root. First condition is the reference; does not imply independent replicas."},
                     "profile_weighting":{"enum":["frame","elapsed"],"default":"frame"},
+                    "profile_rdf_progress_nm":{**edges,"minItems":2,"maxItems":2,"description":"Two existing shell edges. With saved_profiles pointing to bulk RDF report manifest.json receipts (save_resume_state=true), compare cumulative and per-segment shell g(r) and coordination up to the outer edge. Uses frame or elapsed weighting; never reads trajectories."},
                     "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. Required for multiple triples. All measured triples retained for replay."},
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
                     "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
@@ -1197,6 +1198,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     response=options.pop("response_detail","auto")
     saved = options.pop("saved_profiles", None)
     report = options.pop("profile_report", None)
+    progress = options.pop("profile_rdf_progress_nm", None)
+    if progress is not None and not saved:
+        raise ValueError("profile_rdf_progress_nm requires saved_profiles with pinned manifests")
     checkpoint = options.pop("resume_file", None)
     save_state = (report or {}).get("save_resume_state", False)
     if (checkpoint or save_state) and (
@@ -1240,12 +1244,21 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if saved:
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
                 raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
-            summary = compare_profiles(
-                saved_results(saved, paths.file), saved, destination, **comparison
-            )
+            if progress is not None:
+                from chem_compute_md.rdf_progress import recover
+
+                profiles, comparison["rdf_progress"] = recover(
+                    saved, paths.file, progress, comparison.get("profile_weighting", "frame")
+                )
+            else:
+                profiles = saved_results(saved, paths.file)
+            summary = compare_profiles(profiles, saved, destination, **comparison)
             from chem_compute_md.trajectory_sites import describe_comparison
 
             for row in summary["conditions"]:
+                if response == "compact" and report and "rdf_progress" in row:
+                    for run in row["rdf_progress"]["runs"]:
+                        run["segments_in_report"] = len(run.pop("points"))
                 describe_comparison(
                     row.get("msd_comparison", {}), row["selection"].get("msd_directional", {}), response
                 )

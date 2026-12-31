@@ -463,6 +463,7 @@ def compare_profiles(
     profile_hydrogen_triple: list[int] | None = None,
     single_run_sem: str = "block",
     save_resume_state: bool = False,
+    rdf_progress: list[Record] | None = None,
 ) -> Record:
     if static_geometry_format and not export_snapshots:
         raise ValueError("static_geometry_format requires export_snapshots")
@@ -512,6 +513,8 @@ def compare_profiles(
                 files.extend(snapshots)
         except (KeyError, TypeError, IndexError, AttributeError) as exc:
             raise ValueError(f"invalid saved profile or snapshot: {exc}") from exc
+        if rdf_progress is not None:
+            row["rdf_progress"] = rdf_progress[i]
         row["source"] = sources[i]
         row["shared_geometry"] = []
         for prior in rows:
@@ -602,6 +605,10 @@ def compare_profiles(
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
         if radial:
             files.extend(_population_files(rows))
+            if rdf_progress is not None:
+                from .rdf_progress import artifacts
+
+                files.extend(artifacts(rows))
         names = ("g_r", "coordination") if radial else ("C", "N")
         for key in () if motion_only or hydrogen else names:
             plot = _plot(rows, key)
