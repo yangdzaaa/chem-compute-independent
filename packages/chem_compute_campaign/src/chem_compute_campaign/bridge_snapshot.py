@@ -58,6 +58,39 @@ def _missing_kinetic_evidence(result: dict[str, Any]) -> bool:
     return False
 
 
+def _legacy_neb_conflict(item: dict[str, Any], previous: dict[str, Any]) -> bool:
+    """On upgrade, only revisit old NEB calculations carrying contradictory labels."""
+    data = item.get("handoff")
+    if not isinstance(data, dict):
+        return False
+    reports = [data.get("neb_qualification")]
+    steps = data.get("steps")
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, dict) and isinstance(step.get("neb"), dict):
+            reports.append(step["neb"].get("report"))
+    links = item.get("neb_from_task_ids")
+    if isinstance(links, dict):
+        for parent in links.values():
+            reports.append(previous[parent]["item"]["handoff"].get("neb_qualification"))
+    for report in reports:
+        if not isinstance(report, dict) or not isinstance(report.get("harmonic_barriers"), dict):
+            continue
+        from .periodic_handoff import _neb_primary_context, _temperature_issue
+
+        harmonic = report["harmonic_barriers"]
+        try:
+            _neb_primary_context(report, harmonic)
+            if item.get("task_family") == "periodic_review":
+                continue  # This receipt contains no rates. The linked consumer checks its own grid.
+            for i, row in enumerate(harmonic.get("temperature_rows", [])):
+                parts = {k: state["temperature_rows"][i] for k, state in harmonic["states"].items()}
+                if _temperature_issue(row, parts, context_only=True):
+                    return True
+        except (ValueError, KeyError, IndexError, TypeError):
+            return True
+    return False
+
+
 def _recorded_md_paths(record):
     handoff = record["item"].get("handoff")
     md = handoff.get("md_analysis") if isinstance(handoff, dict) else None
@@ -128,7 +161,7 @@ class Snapshot:
     def kinetic_evidence_checked(self) -> bool:
         # Keep the bridge scope stable. Older tokens need one record pass, not a
         # blanket solver refresh or a write to the original immutable manifest.
-        return bool(self.manifest and self.manifest.get("kinetic_evidence_policy") == "v1")
+        return bool(self.manifest and self.manifest.get("kinetic_evidence_policy") == "v2")
 
     def try_scoped_delta(self, task):
         manifest = self.manifest
@@ -710,7 +743,11 @@ class Snapshot:
             and old["result"]["status"] == "ok"
             and bound.get("_parent_digests", {}) == old["parents"]
             and same_input(item, old["item"])
-            and (self.kinetic_evidence_checked or not _missing_kinetic_evidence(old["result"]))
+            and (self.kinetic_evidence_checked or (
+                not _legacy_neb_conflict(item, self.previous or {})
+                and (self.manifest.get("kinetic_evidence_policy") == "v1"
+                     or not _missing_kinetic_evidence(old["result"]))
+            ))
         ):
             return old["result"], True
         return invoke({"task": bound}), False
@@ -880,7 +917,7 @@ class Snapshot:
             dict(
                 scope=self.scope,
                 source_gate_policy="v1",
-                kinetic_evidence_policy="v1",
+                kinetic_evidence_policy="v2",
                 shards=dict(sorted(shards.items())),
                 indices=dict(sorted(indices.items())),
                 total=len(self.records) + len(self.untouched),

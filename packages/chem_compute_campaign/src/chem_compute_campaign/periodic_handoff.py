@@ -593,12 +593,51 @@ def _check_neb_extensions(h: Mapping[str, object], comparison: Mapping[str, obje
     return True
 
 
-def _temperature_issue(row: dict[str, object], parts: dict[str, dict[str, object]]) -> str | None:
+def _neb_context_issue(source: Mapping[str, object], temperature: object) -> str | None:
+    """An optional alternate barrier must corroborate the explicit eV field, not replace it."""
+    if "temperature_k" in source and (
+        not _finite_number(source["temperature_k"]) or source["temperature_k"] != temperature
+    ):
+        return "temperature_k_mismatch"
+    units = [source[key] for key in ("unit", "energy_unit") if key in source]
+    kj = "harmonic_free_energy_barrier_kj_mol"
+    if kj in source:
+        from .bridge_thermochemistry import EV_TO_KJ_MOL
+
+        ev, molar = source.get("harmonic_free_energy_barrier_ev"), source[kj]
+        if not (_finite_number(ev) and _finite_number(molar)
+                and math.isclose(ev, molar / EV_TO_KJ_MOL, rel_tol=0, abs_tol=1e-9)):
+            return "barrier_conversion_mismatch"
+    if any(unit != "eV" and not (unit == "kJ/mol" and kj in source) for unit in units):
+        return "energy_unit_mismatch"
+    return None
+
+
+def _neb_primary_context(report: Mapping[str, object], harmonic: dict[str, object]) -> None:
+    temperature = harmonic["temperature_k"]
+    for name, source in (("report", report), ("harmonic", harmonic),
+                         ("endpoint", report.get("endpoint_comparison")),
+                         ("forward", harmonic.get("forward")), ("reverse", harmonic.get("reverse"))):
+        if isinstance(source, Mapping) and (issue := _neb_context_issue(source, temperature)):
+            raise ValueError(f"neb_reference_source_invalid:{temperature}:{name}:{issue}")
+    states = harmonic.get("states")
+    if isinstance(states, dict):
+        for name, state in states.items():
+            if isinstance(state, dict) and (issue := _neb_context_issue(state, temperature)):
+                raise ValueError(f"neb_reference_source_invalid:{temperature}:{name}:{issue}")
+
+
+def _temperature_issue(
+    row: dict[str, object], parts: dict[str, dict[str, object]], *, context_only: bool = False,
+) -> str | None:
     """Local failures in an auxiliary temperature must not supply rate constants."""
     for name, source in (("row", row), *parts.items(), ("forward", row.get("forward")),
                          ("reverse", row.get("reverse"))):
-        if isinstance(source, dict) and (issue := energy_evidence_issue(source)):
-            return f"neb_temperature_source_invalid:{name}:{issue}"
+        if isinstance(source, dict):
+            issue = None if context_only else energy_evidence_issue(source)
+            issue = issue or _neb_context_issue(source, row["temperature_k"])
+            if issue:
+                return f"neb_temperature_source_invalid:{name}:{issue}"
     return None
 
 
@@ -798,6 +837,7 @@ def _checked_neb_barriers(r: Mapping[str, object]) -> tuple[list[float], bool]:
     comparison = r["endpoint_comparison"]
     if not isinstance(h, dict) or not isinstance(comparison, dict):
         raise ValueError("invalid_neb_frequency_evidence")
+    _neb_primary_context(r, h)
     downhill_verified = _check_neb_extensions(h, comparison)
     _require_neb_numbers(h["temperature_k"], h["reaction_harmonic_free_energy_ev"],
                          comparison["reaction_free_energy_ev"], comparison["closure_error_ev"])
@@ -1565,6 +1605,7 @@ def review_periodic(data: object) -> dict[str, object]:
         if any(key in harmonic for key in ("states", "forward", "reverse")):
             _checked_neb_barriers(report)
         else:
+            _neb_primary_context(report, harmonic)
             _check_neb_extensions(harmonic, report["endpoint_comparison"])
         if any(k in report for k in _NEB_PATH_FIELDS):
             _check_neb_image_path(report)

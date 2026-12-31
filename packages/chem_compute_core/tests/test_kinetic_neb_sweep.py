@@ -281,3 +281,35 @@ def test_reuse_auxiliary_temperature_for_cantera_summary_without_retyping_barrie
     check = mapped["required_followups"][0]["parent_comparison"]
     assert check["grid_sha256"] == page["grid_sha256"] and check["condition_index"] == 0
     assert max(map(abs, check["coverage_difference"].values())) < 1e-7
+
+
+def test_temperature_series_checks_directional_units_and_local_temperature(invoke):
+    from scipy.constants import Avogadro
+
+    model = thermal_network()
+    harmonic = model["steps"][-1]["neb"]["report"]["harmonic_barriers"]
+    point = harmonic["temperature_rows"][2]["forward"]
+    point.update(energy_unit="kJ/mol", temperature_k=400)
+    molar = 0.82 * electron_volt * Avogadro / 1000
+    for change, reason in (
+        ({}, "energy_unit_mismatch"),
+        ({"harmonic_free_energy_barrier_kj_mol": molar + 1}, "barrier_conversion_mismatch"),
+        ({"harmonic_free_energy_barrier_kj_mol": molar, "temperature_k": 450}, "temperature_k_mismatch"),
+    ):
+        point.update(change)
+        page, = invoke(task("mixed", model))["required_followups"]
+        bad, valid = page["conditions"][:2]
+        assert bad["temperature_k"] == 400 and reason in bad["reason"]
+        assert "prediction" not in bad and "neb_barriers_ev" not in bad
+        assert valid["temperature_k"] == 300 and valid["status"] == "evaluated"
+    point["temperature_k"] = 400
+    model["page"] = dict(detail="full", offset=0, limit=1)
+    page, = invoke(task("converted", model))["required_followups"]
+    step = page["conditions"][0]["prediction"]["rates"][-1]
+    thermal = Boltzmann * 400
+    assert step["forward_s_inv"] == pytest.approx(
+        thermal / Planck * math.exp(-molar * 1000 / (Avogadro * thermal))
+    )
+    harmonic["reverse"]["temperature_k"] = 400
+    denied = invoke(task("reference-mismatch", model))
+    assert denied["status"] == "BLOCK" and "neb_reference_source_invalid" in str(denied["caveats"])

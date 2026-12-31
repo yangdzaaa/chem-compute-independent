@@ -2263,6 +2263,10 @@ signed state table is not a multi-temperature species reference.
 Read `conditions[].neb_barriers_ev` in network direction, not the baseline
 `neb_reference`. Full detail retains source-direction terms and the exact
 grid index. This uses fixed geometries, not temperature-relaxed structures.
+Explicit directional temperatures must agree with the row. Keep the original
+eV barrier; any accompanying `harmonic_free_energy_barrier_kj_mol` must convert
+to that same value. Never relabel the eV field as a molar quantity. A conflict
+in an auxiliary row withholds that temperature, not the other checked points.
 Missing, unresolved or thermodynamically inconsistent points fail locally;
 no interpolation, copied enthalpy or double counting of zero-point energy.
 
