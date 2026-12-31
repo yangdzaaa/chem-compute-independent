@@ -646,39 +646,28 @@ def _study_request(raw, *, partial_labels=False):
 
 
 def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=False):
-    if raw.get("feedback") is not None:
-        feedback = AcquisitionFeedback.model_validate(raw["feedback"])
-        request = {k: v for k, v in raw.items() if k != "feedback"}
-        batches = request.get("additional_batches") or []
-        if feedback.new_batches > len(batches):
-            raise ValueError("acquisition_feedback_requires_new_matrix_batches")
-        previous, prior_info = convert(
-            {
-                **request,
-                "additional_batches": batches[: len(batches) - feedback.new_batches],
-                "feedback": raw["feedback"].get("previous"),
-            },
-            joint_projection=joint_projection,
-        )
-        start = prior_info.get("feedback", {}).get(
-            "partial_from", len(batches) - feedback.new_batches
-        )
-        batch, info = convert(request, partial_from=start)
-        old_count = len(previous["rows"])
-        parent = fit_request(GroupedRegression.model_validate(previous))
-        info["feedback"] = bind_feedback(
-            parent, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"],
-            joint_projection=joint_projection,
-        )
-        info["feedback"]["partial_from"] = start
-        return batch, info
-    if raw.get("additional_batches"):
-        base = {k: v for k, v in raw.items() if k != "additional_batches"}
+    if raw.get("feedback") is not None or raw.get("additional_batches"):
+        # Recover the batch boundaries once. Re-converting every prefix used
+        # to re-read the same DOS exports and study tables in every round.
+        batches = raw.get("additional_batches") or []
+        rounds: list[tuple[int, AcquisitionFeedback]] = []
+        if raw.get("feedback") is not None:
+            feedback: AcquisitionFeedback | None = AcquisitionFeedback.model_validate(raw["feedback"])
+            partial_from = len(batches)
+            while feedback is not None:
+                partial_from -= feedback.new_batches
+                if partial_from < 0:
+                    raise ValueError("acquisition_feedback_requires_new_matrix_batches")
+                rounds.append((partial_from, feedback))
+                feedback = feedback.previous
+        base = {k: v for k, v in raw.items() if k not in ("additional_batches", "feedback")}
         batch, info = convert(base)
-        info["batch_hashes"] = [info["matrix_sha256"]]
-        if "study_scope" in info:
-            info["study_batches"] = [info.pop("study_scope")]
-        for index, extra in enumerate(raw["additional_batches"]):
+        offsets = [len(batch["rows"])]
+        if batches:
+            info["batch_hashes"] = [info["matrix_sha256"]]
+            if "study_scope" in info:
+                info["study_batches"] = [info.pop("study_scope")]
+        for index, extra in enumerate(batches):
             if (
                 not isinstance(extra, dict)
                 or "feature_matrix" not in extra
@@ -695,18 +684,28 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             if info["spec"] != next_info["spec"]:
                 raise ValueError("incompatible_matrix_batch")
             batch["rows"].extend(next_batch["rows"])
+            offsets.append(len(batch["rows"]))
             info["batch_hashes"].append(next_info["matrix_sha256"])
             if "study_scope" in next_info:
                 info["study_batches"].append(next_info["study_scope"])
             info["trainable_samples"].extend(next_info["trainable_samples"])
             info["provenance"].extend(next_info["provenance"])
-        info["matrix_sha256"] = digest(info["batch_hashes"])
-        info["dataset_sha256"] = digest(
-            [part.get("dataset") for part in [base, *raw["additional_batches"]]]
-        )
-        info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
-            batch["rows"]
-        )
+        if batches:
+            info["matrix_sha256"] = digest(info["batch_hashes"])
+            info["dataset_sha256"] = digest([part.get("dataset") for part in [base, *batches]])
+            info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
+                batch["rows"]
+            )
+        # Verify each exact parent and its incoming rows in chronological
+        # order, including status-only rounds with equal start/end offsets.
+        for index, current in reversed(rounds):
+            first, last = offsets[index], offsets[index + current.new_batches]
+            parent = fit_request(GroupedRegression.model_validate(dict(batch, rows=batch["rows"][:first])))
+            info["feedback"] = bind_feedback(
+                parent, batch["rows"][first:last], info["provenance"][first:last], current,
+                joint_projection=joint_projection,
+            )
+            info["feedback"]["partial_from"] = partial_from
         return batch, info
     if "adsorption_study" in raw:
         study = raw["adsorption_study"]

@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from itertools import count
+from unittest import mock
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
@@ -15,6 +16,8 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 from packages.chem_compute_ml.tests import test_multiobjective_support as joint
 from packages.chem_compute_ml.tests.test_acquisition_round_budget import Invoke, _query, matrix
 from packages.chem_compute_ml.tests.test_regression_chain import call as call
+
+from chem_compute_ml import matrix_regression
 
 _inputs: Callable[..., JsonDict] = joint._inputs
 _selection: Callable[..., JsonDict] = joint._selection
@@ -90,6 +93,30 @@ def test_carry_statuses_and_cost_through_same_pool_reentry(call: Invoke) -> None
     altered = deepcopy(last)
     altered["previous"]["outcomes"][0]["status"] = "running"
     assert "previous_feedback_mismatch" in call(dict(fit, feedback=altered))["message"]
+
+    # Repartition the initial training rows, then replay a partial label, a
+    # status-only round and a completed retry. Never skip the old bindings.
+    choice = third["selected"][0]
+    identity = {key: choice[key] for key in (
+        "sample_id", "task_id", "source_sha256", "material_id", "parent_id", "rotation_group",
+    )}
+    label = dict(fit["labels"][0], **identity)
+    fit.update(
+        feedback=dict(plan=third, expected_plan_sha256=third["plan_sha256"], previous=last),
+        feature_matrix=matrix(0, 4, 0), labels=fit["labels"][:4],
+        additional_batches=[
+            dict(feature_matrix=matrix(4, 5, 0), labels=fit["labels"][4:]),
+            *fit["additional_batches"], dict(feature_matrix=query["feature_matrix"], labels=[label]),
+        ],
+    )
+    with mock.patch.object(matrix_regression, "electronic_features", wraps=matrix_regression.electronic_features) as read:
+        replay = call(fit)["receipt"]["matrix"]
+    assert read.call_count == len(fit["additional_batches"]) + 1
+    assert replay["feedback"]["partial_from"] == 1
+    assert replay["feedback"]["completed"] == [choice["sample_id"]]
+    assert len(replay["trainable_samples"]) == 11
+    fit["additional_batches"][1]["labels"][0]["parent_id"] = "wrong"
+    assert "acquisition_feedback_source_or_split_mismatch" in call(fit)["message"]
 
 
 def test_refresh_is_inclusive_and_invalid_retry_does_not_discard_labels(call: Invoke) -> None:
