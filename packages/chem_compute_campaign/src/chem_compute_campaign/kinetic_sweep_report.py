@@ -169,9 +169,23 @@ def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None)
 
 def _identity(page: dict[str, Any], record: dict[str, Any]) -> str:
     # The solver grid alone cannot identify a bound adsorption receipt or its parents.
+    context = page.get("condition_context")
+    parents = record["parents"]
+    source = (context or {}).get("control_source")
+    if context and source and source.get("baseline_source_sha256") and parents == {
+        source["baseline_task_id"]: source["baseline_digest"]
+    }:
+        # Each review page has its own direct parent, but pages of one
+        # signed scan share its complete physical and upstream identity.
+        # Keep the exact page provenance on each exported row below.
+        context = {k: v for k, v in context.items() if k != "control_source"}
+        parents = dict(
+            baseline_source_sha256=source["baseline_source_sha256"],
+            system_ref=record["item"].get("system_ref"),
+        )
     payload = [
         page["grid_sha256"], page["total_conditions"], page["normalization"],
-        page.get("condition_context"), page.get("periodic_state"), record["parents"],
+        context, page.get("periodic_state"), parents,
     ]
     return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
@@ -253,6 +267,7 @@ def recorded_sweep(
     conflicts: set[int] = set()
     excluded = {}
     sources = {}
+    parent_pages: dict[int, dict[str, Any]] = {}
     for key in sorted(keys):
         record = records.get(key, {})
         page = _page(record)
@@ -280,6 +295,13 @@ def recorded_sweep(
                     conflicts.add(index)
             else:
                 rows[index] = row
+                if "control_source" in page:
+                    parent_pages[index] = page["control_source"]
+
+    if parent_pages and len(sources) > 1:
+        context.pop("control_source", None)
+        for index, source in parent_pages.items():
+            rows[index]["control_source"] = source
 
     missing = _gaps(sorted(rows), total)
     for index in conflicts:

@@ -1126,6 +1126,12 @@ perturbing its TS; the local response does not extrapolate across temperatures
 or establish the rate-determining mechanism. A near-zero net product rate,
 failed perturbation or unresolved steady review is not a zero derivative.
 
+For a paginated scan, submit one reviewed child per saved parent page,
+then put the other **child IDs** in `kinetic_sweep.page_ids`. Use
+`include_table:true` or CSV to see each row's `control_source` (original
+task and digest). A different upstream basis, grid or perturbation is
+listed in `excluded_pages`, never silently treated as another condition.
+
 For new solves, check `control_probe` in each selected row or its CSV.
 `baseline_net_per_site_s`, `lowered_net_per_site_s` and
 `raised_net_per_site_s` are signed target production rates at the first

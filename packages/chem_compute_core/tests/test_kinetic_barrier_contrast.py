@@ -296,3 +296,59 @@ def test_reversed_target_flux_does_not_become_zero_control():
     assert audit["baseline_net_per_site_s"]["B"] > 0
     pair = audit["channels"]["in"]
     assert pair["lowered"]["net_per_site_s"]["B"] > 0 > pair["raised"]["net_per_site_s"]["B"]
+
+
+def test_control_reports_rejoin_pages_only_on_common_input_grid(project_session, tmp_path):
+    from copy import deepcopy
+
+    from test_mcp_skill_discovery import guide
+
+    invoke, save = project_session
+    hit, = guide("--examples", "速率控制度", "--limit", "1")
+    task = guide("--example", hit["id"])["template"]["task"]
+    source, = task.pop("items")
+    review = source["handoff"].pop("steady_review")
+    inputs = []
+    for label, offset in [("first", 0), ("last", 2)]:
+        item = deepcopy(source)
+        item["task_id"] = label
+        item["handoff"]["page"] = dict(offset=offset, limit=2)
+        inputs.append(item)
+    inputs.append(dict(inputs[-1], task_id="other", system_ref="different-surface"))
+    original = invoke(dict(task, items=inputs, detail_ids=["first", "last"]))
+    first, = original["details"]["first"]["required_followups"]
+    changes = []
+    for label in ("first", "last"):
+        changes.append(dict(task_id="control-" + label, task_family="microkinetics",
+                            gate_status="PASS", depends_on=[label],
+                            barrier_from_task=dict(task_id=label, grid_sha256=first["grid_sha256"]),
+                            handoff=dict(model="open", steady_review=review)))
+    alternative = deepcopy(changes[-1])
+    alternative["task_id"] = "changed-step"
+    alternative["handoff"]["steady_review"]["step_ev"] *= 2
+    changes.append(alternative)
+    changes.append(dict(changes[1], task_id="other-control", system_ref="different-surface", depends_on=["other"],
+                        barrier_from_task=dict(task_id="other", grid_sha256=first["grid_sha256"])))
+    solved = invoke(dict(task, since_token=original["snapshot_token"], changes=changes))
+    assert not solved["failed"]
+    opts = dict(axis="temperature_k", metric="degree_of_rate_control", species="B",
+                transition_state="in", include_table=True, page_ids=["control-last"])
+    inspect = dict(task_id="control-first", kinetic_sweep=opts)
+    read = dict(task, since_token=solved["snapshot_token"], snapshot_page=dict(inspect=inspect))
+    reply = invoke(read)
+    assert reply["solver_invocations"] == 0
+    report = reply["kinetic_sweep"]
+    assert not report["excluded_pages"], report["excluded_pages"]
+    assert [r["index"] for r in report["table"]] == list(range(4))
+    assert [r["value"] for r in report["table"][::2]] == pytest.approx([.5, .5], abs=1e-7)
+    opts["page_ids"] = ["changed-step", "other-control"]
+    partial = invoke(read)["kinetic_sweep"]
+    assert partial["excluded_pages"] == {
+        "changed-step": "different_grid_or_reference", "other-control": "different_grid_or_reference",
+    }
+    assert [r["index"] for r in partial["table"]] == [0, 1]
+    opts["page_ids"] = ["control-last"]
+    save("joined.csv", task=read, format="csv")
+    with (tmp_path / "project" / "joined.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [json.loads(r["control_source"])["baseline_task_id"] for r in rows] == ["first"]*2 + ["last"]*2

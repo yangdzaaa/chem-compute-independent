@@ -521,6 +521,12 @@ def replay(task, invoke):
                 parents = {key: fingerprints[key] for key in graph[source]}
                 original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
             network, evidence = bind_hypothesis(child, original, parent)
+            if "steady_review" in child["handoff"]:
+                from .kinetic_sweep_report import _identity
+
+                evidence["baseline_source_sha256"] = _identity(
+                    parent, {"parents": {key: fingerprints[key] for key in graph[source]}},
+                )
             attempts += 1
             response = invoke({"task": dict(child, handoff=network)})
             if response["status"] == "ok":

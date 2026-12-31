@@ -40,6 +40,9 @@ def _condition(row: Row) -> tuple[Any, ...]:
 
 def _paired_barriers(original: Row, other: Row, base: Row, variant: Row) -> Row | None:
     """Resolve two materialized networks, a parent/child in either order, or siblings."""
+    if any("steady_review" in r["item"]["handoff"] and "barrier_from_task" in r["item"]
+           for r in (original, other)):
+        return None
     first = base["condition_context"].get("barrier_hypothesis")
     second = variant["condition_context"].get("barrier_hypothesis")
     if not first and not second:
