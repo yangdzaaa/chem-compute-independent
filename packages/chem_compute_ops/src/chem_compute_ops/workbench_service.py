@@ -409,7 +409,7 @@ class OperationStore:
         for _, payload in self._pending_records():
             task, action = payload.get("task_id"), payload.get("action")
             if not isinstance(task, str) or task not in task_ids or action not in (
-                "submit", "cancel", "collect", "recover",
+                "submit", "cancel", "collect", "analyze", "recover",
             ):
                 continue
             if process_is_alive(payload.get("owner_pid")) is False:
@@ -704,6 +704,20 @@ class WorkbenchService:
                 errors.append({"project_id": project_id, "project_root": item["root"], "error": str(exc)[:300]})
             if not project_rows:
                 continue
+            candidates = {row["task_id"] for row in project_rows if row.get("result_step")}
+            if candidates:
+                try:
+                    active = operations.pending_actions(candidates)
+                    for row in project_rows:
+                        pending = active.get(row["task_id"], {})
+                        if "collect" in pending:
+                            row["result_step"] = "collecting"
+                        elif "analyze" in pending:
+                            row["result_step"] = "analyzing"
+                except Exception as exc:
+                    for row in project_rows:
+                        row.pop("result_step", None)
+                    errors.append({"project_id": project_id, "project_root": item["root"], "error": str(exc)[:300]})
             # Keep the authority rows usable if optional observations are unavailable.
             try:
                 monitors = operations.monitor_records([row["task_id"] for row in project_rows])
@@ -1112,6 +1126,57 @@ def _overview_review(record: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _overview_result_step(record: dict[str, Any], scheduler: dict[str, Any]) -> str | None:
+    """Use the stored continuation, not an allocation state alone. Never authorize execution."""
+    if not record.get("calculation_id") or record.get("submission_uncertain"):
+        return None
+    if (record.get("context") or {}).get("backend") == "local":
+        if (not record.get("local_run_id") or record.get("local_terminal_confirmed") is not True
+                or record.get("local_process_status") != "completed"):
+            return None
+    else:
+        jobs = record.get("job_ids") or []
+        if not jobs or record.get("scheduler_terminal_confirmed") is not True:
+            return None
+        if len(jobs) == 1:
+            from .remote_slurm_monitor import confirmed_slurm_state
+
+            sample = record.get("last_observation") or {}
+            job = str(jobs[0])
+            raw = (sample.get("scheduler") or {}).get("jobs", {}).get("lookup_by_job", {}).get(job) or {}
+            if (scheduler.get("query_status") != "available" or confirmed_slurm_state(raw) != "COMPLETED"
+                    or str(raw.get("JobId") or raw.get("JobID") or job) != job
+                    or ("job_ids" in sample and sample["job_ids"] != jobs)):
+                return None
+        else:
+            members = scheduler.get("members") or []
+            if len(members) != len(jobs) or not all(
+                item.get("observation") == "confirmed" and item.get("state") == "COMPLETED" for item in members
+            ):
+                return None
+
+    from .project_task_store import task_recovery_card
+    from .task_record_storage import incomplete_collection_names
+
+    # Do not supply a filesystem root: this projection needs neither prepared input
+    # freshness probes nor a runnable next_call. Keep the bound project digest.
+    partial = incomplete_collection_names(record)
+    if record.get("analysis_id") and not partial:
+        return None
+    step = task_recovery_card({**record, "project_root": None})["next_action"]
+    if step == "collect":
+        if partial:
+            return "collect_missing"
+        if not record.get("output_identity"):
+            return "collect"
+    if (step == "analyze" and not partial and record.get("output_origin") == "collected"
+            and record.get("output_identity")):
+        return "analyze"
+    if step == "review" and record.get("action") == "collect" and record.get("status") == "blocked":
+        return "review_collection"
+    return None
+
+
 def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_seconds: float) -> dict[str, Any] | None:
     """Keep the response small; no input, output, parser-array or log hydration."""
     raw_record = payload.get("record")
@@ -1143,7 +1208,10 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
         error = (snapshot.get("errors_by_job") or {}).get(first)
         verified = observation.get("scheduler_identity_verified") is True and not error
         provenance["query_status"] = "unverified" if not verified else "failed" if failed else "available"
+    members = scheduler_member_fields(jobs, observation)
+    step = _overview_result_step(record, {**provenance, **members})
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
+            **({"result_step": step} if step else {}),
             **endpoint_fields(record), **_overview_review(record),
             "engine": context.get("engine") or record.get("engine"), "backend": context.get("backend"),
             "target": context.get("target"), "task_family": context.get("task_family"),
@@ -1159,7 +1227,7 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
             "scientific_qualification": record.get("qualification_ceiling") or "not_qualified",
             "blockers": list(record.get("blockers") or []),
             "scheduler": {"state": state, "job_id": first, "cluster": context.get("target"),
-                **provenance, **scheduler_member_fields(jobs, observation),
+                **provenance, **members,
                 "observed_at": observed_at, "stale": stale, "source": "recorded_observation",
                 "partition": raw_job.get("Partition") or "Not provided", "nodes": raw_job.get("NodeList") or "Not provided",
                 "requested": resources.get("requested") or context.get("resources") or "Not provided",

@@ -1548,3 +1548,45 @@ test("a lost new-task response follows the exact project preparation receipt, ne
     }
   }
 });
+
+test("hub locates the actual pending step across namesakes and keeps its filter when the step advances", async () => {
+  const {HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const a={id:"a",root:"/one/sample",name:"sample"}, b={...a,id:"b",root:"/two/sample"};
+  const task={task_id:"water",project_id:a.id,project_root:a.root,engine:"gaussian",title:"water",
+    calculation_id:"run.A",scheduler:{state:"COMPLETED",query_status:"available"},job_ids:["10"]};
+  const rows=[
+    {...task,result_step:"collect"}, {...task,project_id:b.id,project_root:b.root,calculation_id:"run.B",result_step:"analyze"},
+    {...task,task_id:"partial",title:"partial",result_step:"collect_missing"}, {...task,task_id:"transfer",result_step:"collecting"},
+    {...task,task_id:"parse",result_step:"analyzing"}, {...task,task_id:"blocked",result_step:"review_collection"},
+    {...task,task_id:"legacy"}, {...task,task_id:"unverified",scheduler:{state:"COMPLETED",query_status:"unverified"}},
+  ];
+  const opened=[];
+  const hub=new HubPane((project,key,calculation)=>opened.push([project.id,key,calculation]),()=>{},()=>{});
+  const update=()=>hub.update([a,b],{tasks:rows}); update();
+  assert.equal(hub.filters.get("collect").textContent,"待回收 2");
+  assert.equal(hub.filters.get("analyze").textContent,"待分析 1");
+  assert.match(hub.tasksNode.textContent,/回收待核对/);
+  hub.filters.get("collect").onclick();hub.search.value="gaussian";hub.search.oninput();
+  assert.match(hub.tasksNode.textContent,/待补齐/);
+  hub.search.value="gaussian water /one/sample 待回收";hub.search.oninput();
+  const open=()=>all(hub.tasksNode).filter(el=>el.className==="wb-hub-task-open");
+  assert.equal(open().length,1);
+  open()[0].onclick();
+  assert.deepEqual(opened,[["a","water","run.A"]]);
+  rows[0].result_step="analyze";update();
+  assert.equal(open().length,0);
+  assert.equal(hub.search.value,"gaussian water /one/sample 待回收");
+  assert.equal(hub.filter,"collect");
+  hub.search.value="gaussian /two/sample";hub.filters.get("analyze").onclick();
+  open()[0].onclick();
+  assert.deepEqual(opened[1],["b","water","run.B"]);
+  let version="run.A";const alerts=[];
+  const pane=new TasksPane(new Element("section"),{project:a,
+    get:async()=>({tasks:[{...task,calculation_id:version}]})},msg=>alerts.push(msg),()=>false,()=>{});
+  await pane.selectTask("water","run.A");
+  assert.equal(pane.taskId,"water");
+  version="new";
+  await pane.selectTask("water","run.A");
+  assert.equal(pane.taskId,null);
+  assert.match(alerts.pop(),/变化/);
+});

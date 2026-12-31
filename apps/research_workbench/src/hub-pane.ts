@@ -1,8 +1,20 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
 import { analysisAlert, jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
-type Filter = "all" | "running" | "pending" | "failed" | "unconverged" | "attention";
-const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["unconverged", "记录未收敛"], ["attention", "需处理"]];
+type Filter = "all" | "running" | "pending" | "failed" | "collect" | "analyze" | "unconverged" | "attention";
+const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["collect", "待回收"], ["analyze", "待分析"], ["unconverged", "记录未收敛"], ["attention", "需处理"]];
+// A completed allocation alone says nothing about a transfer or an analysis.
+function resultStep(task: HubTask): string {
+  switch (task.result_step) {
+    case "collect": return "待回收";
+    case "collect_missing": return "待回收 · 待补齐";
+    case "analyze": return "已回收 · 待分析";
+    case "collecting": return "回收中";
+    case "analyzing": return "分析中";
+    case "review_collection": return "回收待核对";
+    default: return "";
+  }
+}
 const missing = formatText;
 const taskId = (task: HubTask) => task.task_id || task.id || task.logical_task_id;
 const taskKey = (task: HubTask) => JSON.stringify([task.project_id, task.project_root, taskId(task)]);
@@ -38,8 +50,10 @@ export function categories(task: HubTask): Filter[] {
   if (states.some(state => ["running", "completing", "r", "cg"].includes(state))) result.push("running");
   if (states.some(state => ["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state))) result.push("pending");
   if (group ? group.failures.length : states.some(value => ["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(value))) result.push("failed");
+  if (task.result_step === "collect" || task.result_step === "collect_missing") result.push("collect");
+  if (task.result_step === "analyze") result.push("analyze");
   if (task.review?.findings?.includes("not_converged")) result.push("unconverged");
-  if (analysisAlert(task) || label === "记录身份待核对" || label === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (task.result_step === "review_collection" || analysisAlert(task) || label === "记录身份待核对" || label === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -66,7 +80,7 @@ function searchText(task: HubTask): string {
     snapshotOnly(task) ? "文件快照" : [stage, formatStatus(stage)].join(" "),
     group ? group.details : [state, formatStatus(state)].join(" "),
     group?.members.filter(m => m.observation === "confirmed").map(m => m.state).join(" "),
-    submissionLabel(task, group), analysisAlert(task), task.review?.findings, formatEndpointReview(task)].join(" ").toLocaleLowerCase();
+    submissionLabel(task, group), resultStep(task), analysisAlert(task), task.review?.findings, formatEndpointReview(task)].join(" ").toLocaleLowerCase();
 }
 
 /** Read-only cross-project projection. Workspace instances remain owned by
@@ -91,7 +105,7 @@ export class HubPane {
   private historicalTasksOpen = false;
   private readError = "";
 
-  constructor(readonly open: (project: Project, taskId?: string) => void, readonly refresh: () => Promise<void>, readonly added: (project: Project) => Promise<void>) {
+  constructor(readonly open: (project: Project, taskId?: string, calculationId?: string) => void, readonly refresh: () => Promise<void>, readonly added: (project: Project) => Promise<void>) {
     this.node.className = "wb-hub"; this.node.setAttribute("aria-label", "全部项目与任务总览");
     const heading = document.createElement("h1"); heading.textContent = "全部项目 / 运行中任务";
     const hint = document.createElement("p"); hint.className = "wb-help"; hint.textContent = "Agent 新建的项目会自动出现在这里；也可添加本机已有目录。状态来自已记录的调度器观察，采样时间在各任务中列出。项目文件、未保存草稿和任务历史保持独立。";
@@ -234,8 +248,9 @@ export class HubPane {
         const link = document.createElement("button"); link.className = "wb-hub-recent-task";
         const status = task.status || task.stage || task.phase;
         link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : jobGroup(task)?.summary || formatStatus(status)}`;
+        if (resultStep(task)) link.textContent += " · " + resultStep(task);
         link.title = rawValue(status) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`;
-        link.onclick = () => this.open(project, taskId(task)); link.disabled = project.availability === "unavailable";
+        link.onclick = () => this.open(project, taskId(task), task.calculation_id); link.disabled = project.availability === "unavailable";
         card.append(link);
       }
       (project.availability === "unavailable" ? unavailable : this.projectsNode).append(card);
@@ -246,7 +261,7 @@ export class HubPane {
   private taskCard(task: HubTask, project?: Project): HTMLElement {
     const card = document.createElement("article"); card.className = "wb-hub-task"; card.dataset.projectId = task.project_id; card.dataset.projectRoot = task.project_root; card.dataset.taskId = taskId(task);
     const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))}`; title.dataset.hubKey = taskKey(task);
-    title.onclick = () => { if (project) this.open(project, taskId(task)); }; title.disabled = !project || project.availability === "unavailable";
+    title.onclick = () => { if (project) this.open(project, taskId(task), task.calculation_id); }; title.disabled = !project || project.availability === "unavailable";
     const source = document.createElement("p"); source.className = "wb-hub-root"; source.textContent = `${task.project_name || project?.name || task.project_id} · ${task.project_root}`; source.title = task.project_root;
     const record = observation(task), schedulerEvidence = hasSchedulerEvidence(task);
     const stage = task.stage || task.phase || task.status;
@@ -267,6 +282,7 @@ export class HubPane {
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
+    if (resultStep(task)) values.splice(1, 0, ["结果进度", resultStep(task)]);
     if (group?.failures.length) {
       const terms = this.search.value.trim().split(/\s+/);
       const named = group.failures.filter(value => terms.includes(value.split(" ")[0]));

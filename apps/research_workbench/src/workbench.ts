@@ -87,14 +87,14 @@ class Workbench {
     this.message.className = "wb-message"; this.message.setAttribute("role", "status"); this.message.hidden = true;
     this.content.className = "wb-content";
     this.results.title = "Chem Compute 现有结果与图表工作区"; this.results.className = "wb-results"; this.results.hidden = true;
-    this.hub = new HubPane((project, taskId) => {
+    this.hub = new HubPane((project, taskId, calculationId) => {
       if (this.catalog.find(item => item.id === project.id)?.root !== project.root ||
           (this.workspaces.has(project.id) && this.workspaces.get(project.id)?.api.project.root !== project.root)) {
         this.notify("任务项目目录已变化，请刷新总览后核对。已保留原工作区和草稿。", true);
         return;
       }
       this.switchProject(project.id);
-      if (taskId && this.active?.api.project.id === project.id) this.show("tasks", taskId);
+      if (taskId && this.active?.api.project.id === project.id) this.show("tasks", taskId, calculationId);
     }, () => this.refreshHub(), async () => { await this.refreshHub(); });
     this.availability.className = "wb-project-availability"; this.availability.hidden = true;
     root.append(header, navigation, this.message, this.availability, this.hub.node, this.content, this.results);
@@ -242,7 +242,7 @@ class Workbench {
     this.analysis.href = analysis.href;
   }
 
-  private show(view: View, taskId?: string): void {
+  private show(view: View, taskId?: string, calculationId?: string): void {
     if (this.view === "tasks" && view !== "tasks") this.active?.tasks.leaveView();
     const enteringHub = view === "hub" && this.view !== "hub";
     this.view = view;
@@ -264,7 +264,7 @@ class Workbench {
     }
     if (view === "tasks") {
       // selectTask already requires a fresh list before it can choose a row.
-      if (taskId) void this.active.tasks.selectTask(taskId);
+      if (taskId) void this.active.tasks.selectTask(taskId, calculationId);
       else void this.active.tasks.refresh();
     }
     if (view === "results") this.updateResults();

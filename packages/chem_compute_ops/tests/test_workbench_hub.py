@@ -705,3 +705,68 @@ def test_single_job_identity_is_visible_on_hub_and_task_lists(hub, tmp_path, mon
             assert rows["bound"]["query_status"] == "available"
             if url == "/api/tasks":
                 assert "private diagnostic" not in response.text
+
+
+def test_overview_proposes_only_pending_outputs_for_one_confirmed_terminal_run(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "sample"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    monkeypatch.setattr(service, "start", lambda: None)
+    monkeypatch.setattr("chem_compute_ops.project_execution.source_observations_current",
+                        lambda *a: pytest.fail("overview must not re-read preparation sources"))
+    stamp = datetime.now(UTC).isoformat()
+    sample = {"scheduler_identity_verified": True, "job_ids": ["71"], "observed_at": stamp,
+              "scheduler": {"jobs": {"lookup_by_job": {"71": {"JobId": "71", "JobState": "COMPLETED"}}}}}
+    completed = {"last_observation": sample, "job_ids": ["71"], "status": "completed",
+                 "lifecycle_stage": "completed", "scheduler_terminal_confirmed": True,
+                 "preparation_plan": {"source_input_observations": {"sensitive": "never send"}}}
+    collected = {"output_identity": {"private.log": {"bytes": 20, "sha256": "a"*64}},
+                 "output_origin": "collected", "status": "collected", "lifecycle_stage": "collected"}
+    group = {**sample, "job_ids": ["71", "72"], "scheduler": {"jobs": {"lookup_by_job": {
+        "71": {"JobId": "71", "JobState": "COMPLETED"}, "72": {"JobId": "72", "JobState": "RUNNING"}}}}}
+    finished_group = {**group, "scheduler": {"jobs": {"lookup_by_job": {
+        job: {"JobId": job, "JobState": "COMPLETED"} for job in group["job_ids"]}}}}
+    for name, patch in {
+        "complete_batch": {"job_ids": ["71", "72"], "last_observation": finished_group},
+        "incomplete_batch": {"job_ids": ["71", "72"], "last_observation": sample},
+        "local_done": {"context": {"engine": "gaussian", "backend": "local"},
+                       "local_run_id": "local.1", "local_process_status": "completed",
+                       "local_terminal_confirmed": True, "job_ids": [], "last_observation": {}},
+        "ready": {}, "running": {"job_ids": ["71", "72"], "last_observation": group},
+        "unconfirmed": {"scheduler_terminal_confirmed": False},
+        "wrong": {"last_observation": {**sample, "scheduler_identity_verified": False}},
+        "other": {"last_observation": {**sample, "job_ids": ["80"]}},
+        "stopped": {"task_intent": {"goal": "halt here", "stop_after": "completed"}},
+        "uncertain": {"submission_uncertain": True}, "busy": {}, "saved": collected,
+        "partial": {**collected, "incomplete_collection": ["private.log", "missing.xyz"]},
+        "analyzed": {**collected, "analysis_id": "old", "parser_contract": "analysis"},
+        "parsing": collected, "blocked": {"status": "blocked", "action": "collect"},
+    }.items():
+        _seed_record(project, target="fixture", cpu=1, task_id=name, extra={
+            **completed, "calculation_id": "calculation."+name, **patch,
+        })
+    store = service.operations[project.id]
+    handles = [store.accept(action, name, {})[0]["operation_id"]
+               for action, name in [("collect", "busy"), ("analyze", "parsing")]]
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        response = client.get("/api/tasks")
+        assert response.status_code == 200
+        assert "private.log" not in response.text and "never send" not in response.text
+        rows = response.json()["tasks"]
+        assert len(rows) == 16
+        assert {row["task_id"]: row["result_step"] for row in rows if row.get("result_step")} == {
+            "local_done": "collect", "complete_batch": "collect",
+            "ready": "collect", "saved": "analyze", "partial": "collect_missing",
+            "busy": "collecting", "parsing": "analyzing", "blocked": "review_collection",
+        }
+        # When an operation fails before changing the task, the receipt alone must
+        # invalidate the overview cache; the recorded result still needs attention.
+        headers = {"If-None-Match": response.headers["etag"]}
+        assert client.get("/api/tasks", headers=headers).status_code == 304
+        for handle in handles:
+            store.update(handle, status="failed")
+        refreshed = client.get("/api/tasks", headers=headers)
+        assert refreshed.status_code == 200
+        steps = {row["task_id"]: row.get("result_step") for row in refreshed.json()["tasks"]}
+        assert steps["busy"] == "collect" and steps["parsing"] == "analyze"

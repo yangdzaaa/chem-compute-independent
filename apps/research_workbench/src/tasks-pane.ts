@@ -261,8 +261,14 @@ export class TasksPane {
   }
 
   get taskId(): string | null { return this.selectedId; }
-  async selectTask(id: string): Promise<void> {
+  async selectTask(id: string, calculationId?: string): Promise<void> {
     const revision = ++this.selectionRevision;
+    // Hide the previous action bar while resolving a run from the overview.
+    if (calculationId && this.selectedId) {
+      this.selectedId = null;
+      this.selectResult(null);
+      this.render();
+    }
     this.collection = "";
     this.compared.clear();
     this.filter.value = "";
@@ -270,6 +276,10 @@ export class TasksPane {
     await this.refresh();
     if (this.closed || revision !== this.selectionRevision || !this.listConfirmed) return;
     const selected = this.tasks.find(t => this.id(t) === id);
+    if (selected && calculationId && selected.calculation_id !== calculationId) {
+      this.notify("该任务的计算标识已变化，未打开替代任务。请刷新总览核对。", true);
+      return;
+    }
     if (selected) this.choose(selected);
     else {
       if (this.selectedId) {
