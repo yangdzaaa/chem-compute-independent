@@ -171,10 +171,10 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"water-nmr.out","kind":"nmr","method":"B3LYP","basis":"def2-SVP","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP","expected_sha256":"<日志摘要>","wavefunction_path":"water.fchk","wavefunction_sha256":"<波函数摘要>","assignment_evidence":"同源有序原子","native_assignments":[{"result_path":"water-charges.json","result_sha256":"<报告摘要>","index":0,"source_index":2}]}]}}}
 ```
 
-若已用 reaction_free_energies 保存单条件热表，可直接按完整物种选取同段 IR。把 reaction_sha256 换成该表保存时返回的摘要。图稿中的 members 保留每个原始模式编号；以 km/mol 列为准，不把 T**2 当作强度。若热表含多个条件，另需明确 case_ids 和 spectral_case_id，见[多温度 IR 示例](../chem-gaussian-real-compute-runbook/references/workflows.md)。
+若已用 reaction_free_energies 保存单条件热表，可直接按完整物种选取同段 IR。把 reaction_sha256 换成该表保存时返回的摘要。不填 bounds 时，以所选谱来源各构象缩放后振动范围的并集，两端各延伸五倍半高全宽，作为共同采样区间；可显式给出 options.bounds 指定局部窗口。图稿中的 members 保留每个原始模式编号；以 km/mol 列为准，不把 T**2 当作强度。若热表含多个条件，另需明确 case_ids 和 spectral_case_id，见[多温度 IR 示例](../chem-gaussian-real-compute-runbook/references/workflows.md)。
 
 ```json mcp=visualization_molecular_analysis case=thermal_table_ir
-{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"orca-thermal.plot.json","parameters":{"detail":"compact","ensemble":{"reaction_path":"orca-thermal.json","reaction_sha256":"<SHA-256>","species":"reactant","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101,"scale_factor":0.97}}}}}
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"orca-thermal.plot.json","parameters":{"detail":"compact","ensemble":{"reaction_path":"orca-thermal.json","reaction_sha256":"<SHA-256>","species":"reactant","kind":"ir","fwhm":15,"options":{"samples":101,"scale_factor":0.97}}}}}
 ```
 
 下例与 Gaussian 的 `candidate_bohr` 使用同一份水分子 XYZ（Å）。ORCA 输入声明 `Bohrs` 时坐标会换算为 Bohr。核对两边的候选编号、原子顺序和换回 Å 的几何。若同时声明 `Angs` 和 `Bohrs`，先修正关键词。候选编号相同只描述同一组输入几何与电子态，不能用来证明两个引擎共享同一波函数。

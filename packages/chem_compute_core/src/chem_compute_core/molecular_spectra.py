@@ -13,6 +13,7 @@ from .molecular_analysis import (
     EV_NM,
     VERSION,
     WAVENUMBER_EV,
+    default_spectrum_bounds,
     finite,
     identity,
     result_document,
@@ -705,11 +706,23 @@ def _thermal_sources(spec, read):
 
     inventory = complete(donor)
     conditions = donor["conditions"]
+    settings = dict(spec.get("options", {}))
+    if settings.get("bounds") is None and len(inventory) > 1:
+        # Project once on the union of all donor modes, rather than interpolating
+        # independent grids or using the first conformer's window.
+        width, scale = spec["fwhm"], settings.get("scale_factor", 1)
+        if not finite(width) or width <= 0 or not finite(scale) or scale <= 0:
+            raise ValueError("positive_spectrum_width_and_scale_required")
+        laser = settings.get("laser_wavelength_nm")
+        limit = 1e7 / laser if spec["kind"] == "raman" and finite(laser) and laser > 0 else math.inf
+        centers = [v * scale for row in inventory for v in row["frequencies_cm1"] if finite(v) and 0 < v < limit]
+        if centers:
+            settings["bounds"] = list(default_spectrum_bounds(centers, width))
     sources, weighted, groups = [], [], {}
     for key in targets:
         target = cases[key]
         complete(target)
-        options = dict(spec.get("options", {}))
+        options = dict(settings)
         if spec["kind"] == "raman":
             temperature = target["conditions"]["temperature_k"]
             if options.setdefault("temperature_k", temperature) != temperature:

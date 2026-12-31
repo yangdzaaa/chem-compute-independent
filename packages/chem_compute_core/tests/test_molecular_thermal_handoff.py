@@ -930,11 +930,13 @@ def test_pinned_table_selects_only_requested_ensemble_modes(analysis, vibrationa
     # Raman must reuse parsing but recalculate the Stokes factor per temperature.
     raman = deepcopy(spec)
     raman.update(kind="raman")
+    raman["options"].pop("bounds")
     raman["options"].update(laser_wavelength_nm=532, activity_convention="static")
     result = call(operation="spectra_batch", parameters=dict(ensemble=raman), plot_path="thermal-raman.plot.json")
     assert result["parsed_segments"] == 2 and result["processed_spectra"] == 4
     assert result["plot"]["status"] == "saved"
     for row, t in zip(result["rows"], [350, 350, 298.15, 298.15], strict=True):
+        assert row["parameters"]["bounds"] == pytest.approx([22, 463])
         factor = -math.expm1(-Planck * c * 100 * 100 / (Boltzmann * t))
         assert row["sticks"][0]["weight"] == pytest.approx((1e7 / 532 - 100)**4 * 8 / (100 * factor))
     assert [s["status"] for s in result["weighted"]] == ["available", "available"]
@@ -991,15 +993,23 @@ Mode   freq       eps      Int      T**2         TX        TY        TZ
 ---------------------------------------------------------------------
 """ + "".join(f"{i}: {n}.00 0.0001 {signal if i == 5 else 0}.0 0.1 ( 0.0 0.0 0.0 )\n"
               for i, n in enumerate([100, 200, 300, 400], 5))
-        path.write_text(path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n"))
+        raw = path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n")
+        path.write_text(raw.replace("400.00", "410.00") if name == "second.out" else raw)
     receipt = call(**args, output_path="orca-thermal.json")
     request = _example("orca", "thermal_table_ir")
     request["parameters"]["ensemble"]["reaction_sha256"] = receipt["sha256"]
     report = call(**request)
-    assert report["plot"]["status"] == "saved", report
+    assert report["plot"]["status"] == "saved", report["plot"]
     doc = call(tool="visualization_scientific_plot", operation="load", path=request["plot_path"])["document"]
     series, = doc["datasets"]
+    assert (series["points"][0]["x"], series["points"][-1]["x"]) == pytest.approx((22, 472.7))
     members = series["source"]["spectrum_parameters"]["members"]
     assert [m["sticks"][0]["mode_index"] for m in members] == [5, 5]
     assert [m["weight"] for m in members] == pytest.approx([.25, .75])
     assert sum(s["y"] for s in series["sticks"] if s["x"] == 97) == pytest.approx(8)
+    # Explicit ranges are display choices, not a request to infer missing peaks.
+    request.pop("plot_path")
+    request["parameters"]["ensemble"]["options"]["bounds"] = [70, 150]
+    explicit = call(**request)
+    group, = explicit["weighted"]
+    assert (group["points"][0]["x"], group["points"][-1]["x"]) == (70, 150)

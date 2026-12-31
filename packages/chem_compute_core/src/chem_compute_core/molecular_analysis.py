@@ -120,6 +120,10 @@ def frontier_orbitals(document: dict[str, Any]) -> dict[str, Any]:
         "definition": "occupied/unoccupied orbital gap per spin channel", "analysis_id": document["analysis_id"]}
 
 
+def default_spectrum_bounds(centers: list[float], fwhm: float) -> tuple[float, float]:
+    return min(centers) - 5 * fwhm, max(centers) + 5 * fwhm
+
+
 def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     axis: str = "eV", peak_shape: str = "gaussian", samples: int = 1001,
     bounds: list[float] | None = None, normalize: bool = False, scale_factor: float = 1,
@@ -187,7 +191,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     if not sticks:
         return {"status": "unavailable", "reason": "no_usable_spectral_data", "omitted": omitted}
     centers = [row["center"] if kind in {"nmr","epr"} else row["energy_ev"] if kind == "uv_vis" else row["frequency_cm1"] * scale_factor for row in sticks]
-    low, high = min(centers) - 5 * fwhm, max(centers) + 5 * fwhm
+    low, high = default_spectrum_bounds(centers, fwhm)
     if kind == "uv_vis":
         low = max(min(centers) / 10, low)
         if axis == "nm":
