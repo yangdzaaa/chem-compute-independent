@@ -24,7 +24,10 @@ from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
 from chem_compute_vasp.magnetic_seeds import compare_spin_seeds
-from chem_compute_vasp.modeling.electrochemistry import fixed_charge_work_function_series
+from chem_compute_vasp.modeling.electrochemistry import (
+    fixed_charge_work_function_series,
+    slab_work_function,
+)
 from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 from chem_mcp_shared import JsonDict
 
@@ -165,6 +168,7 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
     preparation = arguments.get("prepare_fragments")
     operations = (
         "fixed_charge_series",
+        "work_function",
         "prepare_elf",
         "prepare_lobster_reference",
         "inspect_elf",
@@ -173,6 +177,14 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
     )
     if sum(bool(arguments.get(key)) for key in operations) > 1:
         return {"status": "BLOCK", "blockers": ["choose_one_charge_post_operation"]}
+    if spec := arguments.get("work_function"):
+        try:
+            paths = [(workdir / spec.get(key, key.upper())).resolve() for key in ("outcar", "locpot")]
+            if any(not path.is_relative_to(workdir) or not path.is_file() for path in paths) or not _distinct_files(paths):
+                raise ValueError("distinct_outcar_locpot_required_under_workdir")
+            return slab_work_function(paths[0], paths[1], spec)
+        except (ImportError, OSError, ValueError, KeyError, IndexError, ArithmeticError) as exc:
+            return {"status": "BLOCK", "blockers": ["slab_work_function_failed"], "reason": str(exc)}
     if series := arguments.get("fixed_charge_series"):
         try:
             points = [
@@ -196,6 +208,8 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 vacuum_side=series["vacuum_side"],
                 reference_ev=series["reference_energy_ev"],
                 locpot_windows=series.get("locpot_windows"),
+                locpot_component=series.get("locpot_component", "scalar"),
+                max_range_ev=series.get("max_range_ev"),
                 target_potential_v=series.get("target_potential_v"),
                 curve=series if "target_potentials_v" in series else None,
             )

@@ -981,6 +981,20 @@ Apply this option to the target sample's complete `pair` input when the cells us
 
 ## 表面电势与电荷
 
+### LOCPOT surface work functions
+
+For a recovered slab, put its completed OUTCAR and [LOCPOT](https://vasp.at/wiki/index.php/LOCPOT) together. Use a potential suitable for [work functions](https://vasp.at/wiki/index.php/Computing_the_work_function), normally the ionic plus Hartree potential. Select the fractional lattice axis across the vacuum and non-overlapping windows on one or both sides. Example limits are illustrative, not automatic vacuum detection.
+
+```json mcp=vasp_charge_post_check case=slab_work_function
+{"server":"vasp","tool":"vasp_charge_post_check","arguments":{"workdir":"/path/to/slab","work_function":{"axis":"a","windows":{"lower":[0,0.25],"upper":[0.75,1]},"max_range_ev":0.05,"minimum_clearance_angstrom":0.5}}}
+```
+
+Read `distance_angstrom` and `planar_potential_ev` together. The distance follows the plane normal, not the tilted lattice vector. `origin_fraction` moves the periodic cut, not either input file. Use `native_fraction` to trace every point. A side needs at least two planes outside the slab and a potential range within the supplied tolerance. Compare `sides.lower` and `sides.upper` separately. Their work functions subtract the final OUTCAR Fermi energy, not an electrode reference. If a side fails, inspect the profile instead of using the other side as a substitute. Check which OUTCAR lattice, positions and grid records were available. Flatness alone cannot establish vacuum, electronic alignment or a converged slab.
+
+For two-channel LOCPOT choose `component` explicitly (`spin_up` or `spin_down`), and treat the result as channel-specific. Four-channel spinor potentials need separate interpretation. In a fixed-charge series use `locpot_component` and supply every point's own potential and fractional c-axis windows. Reusing one LOCPOT across charges does not establish independent vacuum levels. A supplied fallback is unused when native OUTCAR levels suffice unless explicitly selecting a spin channel.
+
+### Density cross-check and data sets
+
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.
 
 Check each plateau's `potential_definition`. VASP's effective `LVHAR` and `LVTOT` select different written quantities. Contradictory effective flags block the observation. A pair with one known potential definition and one unknown definition leaves its potential comparisons empty. [VASP LVHAR](https://vasp.at/wiki/LVHAR)

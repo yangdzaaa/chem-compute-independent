@@ -1134,6 +1134,20 @@ def neb_tools(_handlers) -> list[ToolSpec]:
     ]
 
 
+def _vacuum_windows() -> JsonDict:
+    return {
+        "type": "object", "additionalProperties": False, "minProperties": 1,
+        "properties": {
+            side: {
+                "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+                "minItems": 2, "maxItems": 2,
+            }
+            for side in ("upper", "lower")
+        },
+        "description": "Disjoint lower/upper fractional intervals [lo,hi) along the selected axis (c for series).",
+    }
+
+
 def family_gate_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -1231,7 +1245,7 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_charge_post_check",
-            description="Prepare or analyze charge-difference, ELF and LOBSTER inputs and results, or fit a fixed-charge work-function series.",
+            description="Prepare or analyze charge-difference, ELF and LOBSTER inputs and results, review each LOCPOT surface against OUTCAR Fermi, or fit a fixed-charge work-function series.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -1239,6 +1253,16 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Inspect a local ELFCAR grid and spin-channel ranges.",
                     },
+                    "work_function": object_schema({
+                        "outcar": {"type": "string", "default": "OUTCAR"},
+                        "locpot": {"type": "string", "default": "LOCPOT"},
+                        "axis": {"enum": ["a", "b", "c"], "default": "c"},
+                        "origin_fraction": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                        "component": {"enum": ["scalar", "spin_up", "spin_down"]},
+                        "windows": _vacuum_windows(),
+                        "max_range_ev": {"type": "number", "minimum": 0},
+                        "minimum_clearance_angstrom": {"type": "number", "minimum": 0},
+                    }, required=["windows", "max_range_ev"]),
                     "fixed_charge_series": {
                         "type": "object",
                         "properties": {
@@ -1257,20 +1281,9 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                                 "type": "number",
                                 "description": "Interpolate a trial charge only within the observed monotone potential range.",
                             },
-                            "locpot_windows": {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "properties": {
-                                    side: {
-                                        "type": "array",
-                                        "items": {"type": "number", "minimum": 0, "maximum": 1},
-                                        "minItems": 2,
-                                        "maxItems": 2,
-                                    }
-                                    for side in ("upper", "lower")
-                                },
-                                "description": "Explicit vacuum windows along the fractional c axis for a supplied LOCPOT fallback.",
-                            },
+                            "locpot_windows": _vacuum_windows(),
+                            "locpot_component": {"enum": ["scalar", "spin_up", "spin_down"]},
+                            "max_range_ev": {"type": "number", "minimum": 0},
                             "points": {
                                 "type": "array",
                                 "minItems": 2,

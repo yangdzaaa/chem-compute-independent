@@ -54,7 +54,9 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     vacuum_marker = re.compile(r"vacuum level on the upper side and lower side of the slab\s*[:=]?", re.I)
     fermi = upper = lower = nelect = None
     settings: dict[str, Any] = {}
-    consume_outcar, take_summary = outcar_collector(path.parent / "POSCAR", history_limit=1)
+    consume_outcar, take_summary = outcar_collector(
+        path.parent / "POSCAR", history_limit=1, capture_relaxation_step=True, capture_initial_geometry=True,
+    )
 
     def consume(text: str) -> None:
         nonlocal nelect, fermi, upper, lower
@@ -63,7 +65,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             if re.match(r"\s*vasp\.\d", line):
                 settings.clear()
                 nelect = fermi = upper = lower = None
-            if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
+            if ElectronicCycleTracker.ITERATION.search(line):
                 fermi = upper = lower = None
             if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
                 nelect = float(match[1])
@@ -72,7 +74,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             if re.search(r"\bEFERMI_REF\s*=", line):
                 raise ValueError("constant_potential_control_in_fixed_charge_series")
             for key, raw in re.findall(
-                r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
+                r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN|NGXF|NGYF|NGZF|LVHAR|LVTOT|LNONCOLLINEAR|LSORBIT)\s*=\s*([^\s;]+)", line
             ):
                 try:
                     settings[key] = float(raw)
@@ -93,7 +95,120 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             or not summary["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
     return {"fermi": fermi, "upper": upper, "lower": lower, "nelect": nelect,
-            "settings": settings, "sha256": source["source_sha256"]}
+            "settings": settings, "sha256": source["source_sha256"],
+            "frame": summary["final_ionic_step"], "input_cell": summary["initial_geometry"]["cell_ang"]}
+
+
+def _potential_profile(
+    point: dict[str, Any], locpot: Path, *, axis: str, component: str,
+    windows: dict[str, list[float]], origin: float, max_range: float | None, clearance: float = 0,
+) -> dict[str, Any]:
+    import numpy as np
+
+    from chem_compute_vasp.electronic_field import (
+        grid_sections,
+        observed_grid,
+        plane_geometry,
+        read_grid_header,
+    )
+    from chem_compute_vasp.endpoint_identity import image_distances
+
+    if not windows or any(not 0 <= start < stop <= 1 for start, stop in windows.values()):
+        raise ValueError("invalid_locpot_fractional_window")
+    if "lower" in windows and "upper" in windows and windows["lower"][1] > windows["upper"][0]:
+        raise ValueError("ordered_disjoint_locpot_windows_required")
+    if max_range is not None and not 0 <= max_range < math.inf:
+        raise ValueError("invalid_vacuum_plateau_tolerance")
+    idx = "abc".index(axis)
+    tag = point["settings"]
+    ionic_hartree = tag.get("LVHAR") in ("T", "TRUE", 1)
+    total_local = tag.get("LVTOT") in ("T", "TRUE", 1)
+    if ionic_hartree and total_local:
+        raise ValueError("conflicting_locpot_definitions")
+    if tag.get("LDIPOL") in ("T", "TRUE", 1) and tag.get("IDIPOL") != idx + 1:
+        raise ValueError("locpot_dipole_axis_mismatch")
+    if point["fermi"] is None or not math.isfinite(point["fermi"]):
+        raise ValueError("final_outcar_fermi_required")
+    identity: dict[str, Any] = {}
+    field = "total" if component == "scalar" else component
+    with observed_grid(locpot, identity) as stream:
+        structure, shape = read_grid_header(stream)
+        if any(key in tag and tag[key] != n for key, n in zip(("NGXF", "NGYF", "NGZF"), shape, strict=True)):
+            raise ValueError("locpot_outcar_fine_grid_mismatch")
+        if tag.get("NIONS", len(structure)) != len(structure):
+            raise ValueError("locpot_outcar_atom_count_mismatch")
+        frame = point["frame"]
+        cell = frame.get("cell_ang") or point.get("input_cell")
+        if cell is not None and not np.allclose(cell, structure.lattice.matrix, rtol=0, atol=2e-5):
+            raise ValueError("locpot_outcar_lattice_mismatch")
+        xyz = frame.get("positions_ang") if frame.get("force_table_is_final") else None
+        if xyz and (len(xyz) != len(structure) or np.max(image_distances(
+            structure.cart_coords - np.asarray(xyz), structure.lattice.matrix
+        )) > 2e-5):
+            raise ValueError("locpot_outcar_position_mismatch")
+        sections, count = grid_sections(stream, shape, idx, None, [field], field="potential")
+    if count == 2 and component == "scalar":
+        raise ValueError("two_channel_locpot_requires_explicit_spin_selection")
+    if field not in sections or (count == 2 and tag.get("ISPIN") == 1):
+        raise ValueError("locpot_channel_mismatch")
+
+    profile = np.asarray(sections[field]["profile"])
+    geometry = plane_geometry(structure, idx)
+    height = geometry["period_normal_angstrom"]
+    fractional = np.arange(len(profile)) / len(profile)
+    shifted = (fractional - origin) % 1
+    ions = (structure.frac_coords[:, idx] - origin) % 1
+    order = np.argsort(shifted)
+    sides: dict[str, Any] = {}
+    for side, (lo, hi) in windows.items():
+        selected = profile[(lo <= shifted) & (shifted < hi)]
+        # Check the nearest slab across the periodic cut as well.
+        distances = (ions.min() - hi, 1 + lo - ions.max()) if side == "lower" else (
+            lo - ions.max(), 1 + ions.min() - hi
+        )
+        gap = float(min(distances) * height)
+        vacuum = float(selected.mean()) if selected.size else None
+        span = float(np.ptp(selected)) if selected.size else None
+        reason = None
+        if gap < clearance - 1e-8 or (side == "upper" and ions.max() >= lo):
+            reason = "vacuum_window_overlaps_or_too_close_to_slab"
+        elif selected.size < 2 or not np.isfinite(selected).all():
+            reason = "insufficient_vacuum_planes"
+        elif span is not None and max_range is not None and span > max_range:
+            reason = "nonflat_vacuum_window"
+        sides[side] = {
+            "window": [lo, hi], "planes": int(selected.size), "clearance_angstrom": gap,
+            "range_ev": span, "vacuum_ev": vacuum, "reason": reason,
+            "work_function_ev": vacuum - point["fermi"] if not reason and vacuum is not None else None,
+        }
+    return {
+        **geometry, **identity, "grid": list(shape), "component": component,
+        "outcar_sha256": point["sha256"], "fermi_energy_ev": point["fermi"],
+        "origin_fraction": origin, "max_range_ev": max_range, "sides": sides,
+        "potential_definition": "ionic_hartree" if ionic_hartree else "total_local" if total_local else None,
+        "source_pairing": "caller_supplied", "vacuum_density_checked": False,
+        "outcar_lattice_checked": cell is not None, "outcar_positions_checked": bool(xyz),
+        "outcar_grid_checked": all(k in tag for k in ("NGXF", "NGYF", "NGZF")),
+        "potential_tags": {k: tag.get(k) for k in ("LVHAR", "LVTOT", "LDIPOL", "IDIPOL", "EFIELD")},
+        "distance_angstrom": (shifted[order] * height).tolist(),
+        "native_fraction": fractional[order].tolist(), "planar_potential_ev": profile[order].tolist(),
+    }
+
+
+def slab_work_function(outcar: Path, locpot: Path, spec: dict[str, Any]) -> dict[str, Any]:
+    """Review each surface separately; a flat region alone is not proof of vacuum."""
+    data = _potential_profile(
+        _fixed_charge_outcar(outcar), locpot, axis=spec.get("axis", "c"),
+        component=spec.get("component", "scalar"), windows=spec["windows"],
+        origin=spec.get("origin_fraction", 0), max_range=spec["max_range_ev"],
+        clearance=spec.get("minimum_clearance_angstrom", 0),
+    )
+    valid = sum(not side["reason"] for side in data["sides"].values())
+    return {
+        **data, "status": "review" if valid == len(data["sides"]) else "partial" if valid else "BLOCK",
+        "definition": "mean_local_potential_minus_final_outcar_fermi",
+        "scientific_qualification_status": "not_evaluated",
+    }
 
 
 def fixed_charge_work_function_series(
@@ -101,6 +216,7 @@ def fixed_charge_work_function_series(
     locpot_windows: dict[str, list[float]] | None = None,
     target_potential_v: float | None = None,
     curve: dict[str, Any] | None = None,
+    locpot_component: str = "scalar", max_range_ev: float | None = None,
 ) -> dict[str, Any]:
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
     import numpy as np
@@ -110,6 +226,9 @@ def fixed_charge_work_function_series(
     rows = []
     windows = locpot_windows or {}
     series_context = None
+    used_potentials: set[str] = set()
+    reference_lattice = None
+    reference_grid = None
     for start, stop in windows.values():
         if not 0 <= start < stop <= 1:
             raise ValueError("invalid_locpot_fractional_window")
@@ -129,18 +248,34 @@ def fixed_charge_work_function_series(
         elif context != series_context:
             raise ValueError("charge_series_inconsistent_settings:" + str(path))
         vacuum_source = "OUTCAR"
-        if (upper is None or lower is None) and locpot is not None:
-            from pymatgen.io.vasp.outputs import Locpot
-
-            profile = Locpot.from_file(locpot).get_average_along_axis(2)
-            fractional = np.arange(len(profile)) / len(profile)
-            side_values = {}
-            for side, (start, stop) in windows.items():
-                selected = profile[(start <= fractional) & (fractional < stop)]
-                if not selected.size or not np.isfinite(selected).all():
-                    raise ValueError(f"empty_or_nonfinite_locpot_vacuum_window:{side}")
-                side_values[side] = float(selected.mean())
-            upper, lower = side_values.get("upper"), side_values.get("lower")
+        evidence = {}
+        if locpot_component != "scalar" and locpot is None:
+            raise ValueError("explicit_spin_requires_locpot_for_every_point")
+        if (upper is None or lower is None or locpot_component != "scalar") and locpot is not None:
+            evidence = _potential_profile(
+                point, locpot, axis="c", component=locpot_component, windows=windows,
+                origin=0, max_range=max_range_ev,
+            )
+            digest = evidence["payload_sha256"]
+            if digest in used_potentials:
+                raise ValueError("distinct_charge_series_locpot_sources_required")
+            used_potentials.add(digest)
+            if reference_lattice is not None and not np.allclose(
+                reference_lattice, evidence["lattice_angstrom"], rtol=0, atol=1e-6,
+            ):
+                raise ValueError("charge_series_locpot_lattice_mismatch")
+            if reference_grid is not None and reference_grid != evidence["grid"]:
+                raise ValueError("charge_series_locpot_grid_mismatch")
+            reference_lattice = evidence["lattice_angstrom"]
+            reference_grid = evidence["grid"]
+            for name in ("distance_angstrom", "native_fraction", "planar_potential_ev"):
+                evidence.pop(name)
+            sides = evidence["sides"]
+            for side, result in sides.items():
+                if result["reason"] and vacuum_side in (side, "mean"):
+                    raise ValueError(result["reason"] + ":" + side)
+            upper = sides.get("upper", {}).get("vacuum_ev")
+            lower = sides.get("lower", {}).get("vacuum_ev")
             vacuum_source = str(locpot)
         needed_sides = {"upper": (upper,), "lower": (lower,), "mean": (upper, lower)}[vacuum_side]
         if any(value is None or not math.isfinite(value) for value in (fermi, *needed_sides)):
@@ -151,6 +286,7 @@ def fixed_charge_work_function_series(
             "charge_e": charge, "nelect": point["nelect"], "source_outcar": str(path), "fermi_energy_ev": fermi,
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
             "vacuum_source": vacuum_source, "outcar_sha256": point["sha256"],
+            **({"locpot_review": evidence} if evidence else {}),
             "work_function_ev": work_function, "potential_v": work_function - reference_ev,
         })
     neutral = None

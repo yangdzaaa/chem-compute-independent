@@ -1,10 +1,14 @@
 """Bounded reduction of VASP volumetric data in x-fastest file order."""
 
 import gzip
+import hashlib
 import zlib
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from itertools import chain, islice, product
 from math import isfinite, prod
+from pathlib import Path
+from typing import Any
 
 from chem_compute_core.project_field import (
     MAX_HEADER_BYTES,
@@ -19,12 +23,12 @@ MAX_EXPANDED_BYTES = 512_000_000
 
 
 class BoundedGridStream:
-    def __init__(self, stream):
+    def __init__(self, stream: Any) -> None:
         self.stream = stream
         self.expanded_bytes = 0
 
-    def readline(self, size=-1):
-        line = self.stream.readline(size)
+    def readline(self, size: int = -1) -> bytes:
+        line: bytes = self.stream.readline(size)
         self.expanded_bytes += len(line)
         if self.expanded_bytes > MAX_EXPANDED_BYTES:
             raise ValueError("expanded_grid_byte_limit")
@@ -32,7 +36,7 @@ class BoundedGridStream:
 
 
 @contextmanager
-def open_grid(path):
+def open_grid(path: Path) -> Iterator[Any]:
     if path.suffix.lower() == ".gz":
         try:
             with gzip.open(path, "rb") as stream:
@@ -44,7 +48,54 @@ def open_grid(path):
             yield stream
 
 
-def read_grid_header(stream):
+class _GridDigest:
+    def __init__(self, source: Any) -> None:
+        self.stream = source
+        self.digest = hashlib.sha256()
+
+    def readline(self, size: int = -1) -> bytes:
+        raw: bytes = self.stream.readline(size)
+        self.digest.update(raw)
+        return raw
+
+
+@contextmanager
+def observed_grid(path: Path, identity: dict[str, Any]) -> Iterator[Any]:
+    """Bind a complete native grid reduction to the bytes it consumed."""
+    from chem_compute_vasp.electronic_descriptors import file_stamp, incremental_digest, unchanged
+
+    stamp = file_stamp(path)
+    with open_grid(path) as stream:
+        reader = _GridDigest(stream)
+        yield reader
+        if reader.readline(1):
+            raise ValueError("grid_source_partially_read")
+    unchanged([(path, stamp)])
+    payload = reader.digest.hexdigest()
+    identity.update(
+        payload_sha256=payload, source_bytes=stamp[2],
+        source_sha256=incremental_digest(path, stamp) if path.suffix.lower() == ".gz" else payload,
+    )
+
+
+def plane_geometry(structure: Any, axis: int) -> dict[str, Any]:
+    """Normal increases with the selected fractional coordinate, also for skew cells."""
+    import numpy as np
+
+    lattice = structure.lattice.matrix
+    first, second = [i for i in range(3) if i != axis]
+    normal = np.cross(lattice[first], lattice[second])
+    area = float(np.linalg.norm(normal))
+    normal /= area
+    if normal @ lattice[axis] < 0:
+        normal = -normal
+    return {
+        "axis": "abc"[axis], "lattice_angstrom": lattice.tolist(), "plane_area_angstrom2": area,
+        "normal_cartesian": normal.tolist(), "period_normal_angstrom": float(normal @ lattice[axis]),
+    }
+
+
+def read_grid_header(stream: Any) -> tuple[Any, tuple[int, ...]]:
     import numpy as np
     from pymatgen.io.vasp.inputs import Poscar
 
@@ -75,10 +126,10 @@ def read_grid_header(stream):
     raise ValueError("field_grid_missing")
 
 
-def grid_blocks(stream, shape):
+def grid_blocks(stream: Any, shape: Sequence[int]) -> Iterator[Any]:
     import numpy as np
 
-    pending = []
+    pending: list[bytes] = []
     count = prod(shape)
     for offset in range(0, count, BLOCK_POINTS):
         length = min(count - offset, BLOCK_POINTS)
@@ -96,7 +147,7 @@ def grid_blocks(stream, shape):
         del pending[:length]
 
 
-def component_headers(stream, shape):
+def component_headers(stream: Any, shape: Sequence[int]) -> Iterator[int]:
     count = 0
     imaginary_part = False
     pending_metadata = False
@@ -154,7 +205,9 @@ def remaining_components(stream, shape):
     return count
 
 
-def grid_sections(stream, shape, axis, index, requested, *, field):
+def grid_sections(
+    stream: Any, shape: Sequence[int], axis: int, index: int | None, requested: Sequence[str], *, field: str,
+) -> tuple[dict[str, Any], int]:
     """Reduce only the requested components in one validated voxel pass."""
     import numpy as np
 
