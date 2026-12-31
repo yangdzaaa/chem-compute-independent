@@ -440,11 +440,12 @@ class _ProjectTaskActions:
         if not read_view and ("fields" in arguments or "if_task_version" in arguments):
             return self.blocked("task_projection_requires_read_view")
         revisions = []
+        include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
         def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
             if view == "results":
-                row = recorded_result_card(record)
+                row = recorded_result_card(record, include_next_call=include_call and not historical)
             elif view == "full":
                 row = record
             else:

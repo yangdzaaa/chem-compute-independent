@@ -752,10 +752,21 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
                              ("vasp_kpoints_mismatch", "kpoints_mismatch")):
         if warning in warnings:
             flags.append(finding)
-    if record.get("submission_uncertain"):
+    if record.get("submission_uncertain") or record.get("scheduler_exit_conflicts"):
         flags.append("reconcile")
-    if record.get("incomplete_collection"):
+    if failed_stage := _scheduler_failure_stage(record):
+        flags.append("scheduler_" + failed_stage)
+    if expected := incomplete_collection_names(record):
         flags.append("partial_collection")
+        # This is the known retry scope, not an instruction to fetch just
+        # the missing subset. The collector revalidates any reusable bytes.
+        bound_names = (
+            safe_file_identity(record.get("output_identity")) if record.get("output_origin") == "collected" else {}
+        )
+        review["collection"] = {
+            "expected_names": sorted(expected),
+            "without_recorded_identity": sorted(expected.difference(bound_names)),
+        }
     evidence = (record.get("operation_results") or {}).get("assess") or {}
     if (_assessment_matches_record(record, record.get("species_change"))
             or (record.get("action") == "assess" and evidence.get("original_species_status") == "changed")):
@@ -833,7 +844,7 @@ def _scheduler_failure_stage(record: JsonDict) -> str | None:
     return str(stage) if stage in {"failed", "timeout", "cancelled"} else None
 
 
-def recorded_result_card(record: JsonDict) -> JsonDict:
+def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -> JsonDict:
     """Stored evidence only. A newer file on disk requires a fresh analysis."""
     from chem_compute_ops.task_record_storage import task_record_ref
 
@@ -866,6 +877,8 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
         "source_rechecked": False,
         "can_promote_to_success": False,
     }
+    if include_next_call and "next_call" in card:
+        result["next_call"] = card["next_call"]
     context = record.get("context") or {}
     observation = record.get("last_observation") or {}
     for field in ("backend", "target"):

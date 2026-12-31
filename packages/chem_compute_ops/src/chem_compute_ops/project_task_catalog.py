@@ -69,7 +69,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
-                        "description": "Paths in each selected task, e.g. context.remote_workdir in full. "
+                        "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
                                        "Retains status and identity. Check missing_fields. Skips related documents.",
                     },
                     "if_task_version": {
@@ -99,7 +99,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     },
                     "review_filter": {
                         "type": "object", "additionalProperties": False, "minProperties": 1,
-                        "description": "Filter each results page. AND across fields, OR within values. Follow next_cursor even on empty pages. Total counts unfiltered records.",
+                        "description": "Filter each results page. AND across fields, OR within values. Follow next_cursor even on empty pages. Total counts unfiltered records. "
+                                       "findings includes scheduler_failed, scheduler_timeout, scheduler_cancelled, reconcile and partial_collection. "
+                                       "For partial collection check review.collection.expected_names against the original scope before retrying.",
                         "properties": {
                             **{k: {"type": "array", "minItems": 1, "maxItems": 100,
                                    "items": {"type": "string", "minLength": 1}}
