@@ -745,16 +745,16 @@ class WorkbenchService:
         self, project: WorkbenchProject, action: str, supplied: dict[str, Any]
     ) -> dict[str, Any]:
         project.assert_identity()
+        if action == "tasks" and not supplied.get("task_id"):
+            # The launch profile may come from the newest job. Only an
+            # explicit engine selector should narrow a mixed project listing.
+            supplied = {"engine": None, **supplied}
         arguments = self.arguments(project, supplied)
         return project.application.call(action, arguments)
 
     def call(
         self, project: WorkbenchProject, action: str, supplied: dict[str, Any]
     ) -> dict[str, Any]:
-        if action == "tasks" and not supplied.get("task_id"):
-            # The launch profile may come from the newest job. Only an
-            # explicit engine selector should narrow a mixed project listing.
-            supplied = {"engine": None, **supplied}
         result = self._application_call(project, action, supplied)
         if action == "tasks" and supplied.get("view") == "full":
             from .workbench_monitor import with_scientific_progress

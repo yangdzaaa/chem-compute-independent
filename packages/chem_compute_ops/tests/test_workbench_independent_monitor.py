@@ -168,3 +168,34 @@ def test_only_fresh_heartbeat_and_live_pid_defer_to_existing_worker(tmp_path):
     heartbeat["heartbeat_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     path.write_text(json.dumps(heartbeat))
     assert not _legacy_worker_is_live(project, monitor_id)
+
+
+def test_background_polling_uses_same_mixed_project_scope_as_reopened_list(tmp_path):
+    tasks = {
+        "array": {"task_id": "array", "job_ids": ["123_4"], "context": {"engine": "vasp", "target": "alpha"}},
+        "other": {"task_id": "other", "job_ids": ["134"], "context": {"engine": "orca", "target": "beta"}},
+    }
+    calls = []
+
+    def call(action, arguments):
+        if action == "tasks":
+            engine = arguments.get("engine")
+            return {"tasks": [task for task in tasks.values() if not engine or task["context"]["engine"] == engine]}
+        assert action == "status"
+        calls.append((arguments["task_id"], arguments["engine"], arguments["target"]))
+        return {"status": "running", "scheduler_terminal_confirmed": False}
+
+    root, evidence = tmp_path / "project", tmp_path / "evidence"
+    root.mkdir()
+    evidence.mkdir()
+    store = SqliteDurableStateStore(database_path=evidence / "test.sqlite3")
+    project = WorkbenchProject(root, ProjectFileStore(root, evidence, durable_store=store),
+                               SimpleNamespace(call=call, task=tasks.get), defaults={"engine": "orca", "target": "beta"})
+    service = WorkbenchService([project], stores={project.id: store}, evidence_root=evidence, static_root=root)
+    try:
+        assert len(service.call(project, "tasks", {"view": "full"})["tasks"]) == 2
+        assert service.call(project, "tasks", {"engine": "vasp"})["tasks"] == [tasks["array"]]
+        observe_projects(service)
+        assert calls == [("array", "vasp", "alpha"), ("other", "orca", "beta")]
+    finally:
+        service.close()
