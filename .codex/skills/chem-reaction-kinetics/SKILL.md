@@ -983,6 +983,18 @@ not transient samples or interpolated values. Film bulk influx and stored
 inventory are separate from reaction exchange. No current, efficiency
 or steady-state qualification is inferred.
 
+**脉冲周期内各基元步对产物周转的净贡献** · When
+`kinetic_protocol_options.step_exchange_available` is true, add
+`"include_step_exchange":true` inside `kinetic_protocol` above. Read
+`exchange_steps` for the written direction and connectivity evidence.
+Each `windows[].step_exchange` entry multiplies the recorded forward-minus-reverse
+extent by the selected reservoir species’ signed stoichiometric coefficient.
+The sum over TS gives that window’s net yield per reference site. A negative
+extent of an adsorption step can **produce** gas. These signed terms are
+not gross production, branching fractions or proof of a mechanism.
+Without recorded extents, net totals remain available; a new simulation
+with `potential_protocol.track_extents=true` would be needed for attribution.
+
 ### Independent conditions
 
 Discover `schema=condition_sweep` for independent conditions over temperature, potential, pH and reservoir activity. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid varies reservoir cases fastest, then pH, potential and temperature. Each named `reservoir_cases` row replaces the specified dimensionless activities for that condition and keeps the others at baseline. Set electron and proton conditions through CHE. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.

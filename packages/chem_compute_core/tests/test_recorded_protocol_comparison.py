@@ -85,3 +85,61 @@ def test_pulse_windows_from_saved_mcp_receipts(tmp_path):
         assert window["film"]["integrated_bulk_influx_per_site"] != pytest.approx(window["net_yield_per_site"])
         assert "kinetic_protocol" not in read("feed", species="CO*")
         assert "kinetic_protocol" not in read("pulse", species="H+", windows=[dict(first_stage=4, last_stage=5)])
+
+
+def test_pulse_step_exchange_from_summary(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    run = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
+    scope = dict(task_family="bridge_batch", project_id="test", source_ref="synthetic",
+                 batch_ref="segments", changes_only=True)
+    network = competition.__wrapped__()
+    network.pop("time_s")
+    network["species"]["N2"]["activity"] = 0.
+    # Two equal parallel channels written in opposite directions, 2 CO each.
+    adsorption = network["steps"][0]
+    adsorption.update(reactants={"CO": 2, "*": 2}, products={"CO*": 2})
+    network["steps"].append(dict(adsorption, ts="des", connectivity_evidence="des.irc",
+                                 reactants=adsorption["products"], products=adsorption["reactants"]))
+    stages = [
+        dict(duration_s=t, reservoir=dict(activities={"CO": a}, evidence="synthetic feed"))
+        for t, a in [(0.1, 1.), (0.2, 1.), (0.4, 0.)]
+    ]
+
+    def item(key, track):
+        protocol = dict(evidence="synthetic", stages=stages, detail="summary", track_extents=track)
+        return dict(task_id=key, task_family="microkinetics", gate_status="PASS",
+                    handoff=dict(network, potential_protocol=protocol))
+
+    response = run(dict(task=dict(scope, items=[item("tracked", True), item("plain", False)])))
+    assert response["status"] == "ok", response.get("rows")
+
+    def inspect(key, **options):
+        page = dict(inspect=dict(task_id=key, **options))
+        return run(dict(task=dict(scope, since_token=response["snapshot_token"], snapshot_page=page)))
+
+    query = dict(species="CO", surface_species="CO*", include_step_exchange=True,
+                 windows=[dict(first_stage=1, last_stage=2), dict(first_stage=3, last_stage=3)])
+    saved = inspect("tracked", kinetic_protocol=query)
+    assert "kinetic_protocol" in saved, saved.get("caveats")
+    assert saved["solver_invocations"] == saved["snapshot_io"]["written_bytes"] == 0
+    assert inspect("tracked")["kinetic_protocol_options"]["step_exchange_available"]
+    assert not inspect("plain")["kinetic_protocol_options"]["step_exchange_available"]
+    first, second = saved["kinetic_protocol"]["windows"]
+    assert first["net_yield_per_site"] < 0 < second["net_yield_per_site"]
+    for row in first, second:
+        # No film or other CO sink. Each channel accounts for half the surface change.
+        exchange = -row["surface_amount_change"]
+        assert row["net_yield_per_site"] == pytest.approx(exchange)
+        assert set(row["step_exchange"]) == {"tsC", "des"}
+        for ts, nu in [("tsC", -2), ("des", 2)]:
+            step = row["step_exchange"][ts]
+            assert step["stoichiometric_coefficient"] == nu
+            assert step["extent_per_site"] == pytest.approx(exchange / (2 * nu))
+            assert step["net_yield_per_site"] == pytest.approx(exchange / 2)
+            assert step["mean_rate_per_site_s"] == pytest.approx(exchange / (2 * row["duration_s"]))
+    plain = inspect("plain", kinetic_protocol=query)["kinetic_protocol"]
+    assert plain["step_exchange_unavailable"] == "reaction_extents_not_recorded"
+    assert "step_exchange" not in plain["windows"][0]
+    assert plain["windows"][0]["net_yield_per_site"] == pytest.approx(first["net_yield_per_site"])

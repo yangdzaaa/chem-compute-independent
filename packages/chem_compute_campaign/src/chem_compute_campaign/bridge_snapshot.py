@@ -573,8 +573,11 @@ class Snapshot:
             reply["kinetic_sweep_options"] = recorded_options(result, record)
         if (not request.keys() & projections and response.get("status") == "ok" and isinstance(result, dict)
                 and result.get("type") == "open_potential_protocol" and result.get("segments")):
+            from .kinetic_protocol_review import step_exchange_available
+
             first = result["segments"][0]["prediction"]
             reply["kinetic_protocol_options"] = dict(
+                step_exchange_available=step_exchange_available(result),
                 stage_count=len(result["segments"]), time_s=result["time_s"], indexing="one_based_inclusive",
                 species=sorted(result["yield_per_site"])[:12], surface_species=sorted(first["coverage"])[:12],
                 species_count=len(result["yield_per_site"]), surface_species_count=len(first["coverage"]),

@@ -23,6 +23,45 @@ class ProtocolReview(Input):
         description="Inclusive, one-based stages; omit for the whole trajectory.",
     )
     include_plot: bool = False
+    include_step_exchange: bool = Field(
+        default=False, description="Resolve each window's signed exchange by TS from recorded net extents.",
+    )
+
+
+def step_exchange_available(protocol: Row) -> bool:
+    pathway = protocol.get("reaction_pathway") or {}
+    if pathway.get("basis") != "integrated_forward_minus_reverse_per_reference_site":
+        return False
+    steps = {step["ts"] for step in pathway.get("reference_steps", [])}
+    return bool(steps) and all(
+        steps <= segment["prediction"].get("extent_per_site", {}).keys() for segment in protocol["segments"]
+    )
+
+
+def _step_exchange(review: Row, protocol: Row, key: str) -> None:
+    """Apply signed stoichiometry to the actual integrated extents, never to endpoint fluxes."""
+    if not step_exchange_available(protocol):
+        review["step_exchange_unavailable"] = "reaction_extents_not_recorded"
+        return
+    pathway = protocol["reaction_pathway"]
+    coefficients = {}
+    references = {}
+    for step in pathway["reference_steps"]:
+        coefficient = step["products"].get(key, 0) - step["reactants"].get(key, 0)
+        if coefficient:
+            coefficients[step["ts"]] = coefficient
+            references[step["ts"]] = {k: step[k] for k in ("products", "reactants", "connectivity_evidence")}
+    review.update(extent_basis=pathway["basis"], exchange_steps=references)
+    for window in review["windows"]:
+        segments = protocol["segments"][window["first_stage"] - 1:window["last_stage"]]
+        exchange = {}
+        for ts, nu in coefficients.items():
+            extent = math.fsum(seg["prediction"]["extent_per_site"][ts] for seg in segments)
+            exchange[ts] = dict(
+                stoichiometric_coefficient=nu, extent_per_site=extent, net_yield_per_site=nu * extent,
+                mean_rate_per_site_s=nu * extent / window["duration_s"],
+            )
+        window["step_exchange"] = exchange
 
 
 def _stage(segment: Row, duration: float, index: int, pick: ProtocolReview) -> Row:
@@ -157,6 +196,8 @@ def recorded_protocol(record: Row, pick: ProtocolReview, token: str) -> Row:
         review["second_minus_first"] = {k: answers[1][k] - answers[0][k] for k in (
             "net_yield_per_site", "mean_rate_per_site_s", "final_surface_amount", "surface_amount_change",
         ) if k in answers[0]}
+    if pick.include_step_exchange:
+        _step_exchange(review, protocol, pick.species)
     if pick.include_plot:
         review["plot"] = _plot(review, token, item["task_id"])
     return review
