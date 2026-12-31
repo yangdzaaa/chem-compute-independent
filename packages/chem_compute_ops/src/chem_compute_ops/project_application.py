@@ -118,6 +118,13 @@ class ProjectApplication:
                 action = "tasks"
             if action == "monitor" and "task_ids" in request:
                 return self._monitor_batch(request)
+            if action == "tasks" and (
+                request.get("view") == "results" or "fields" in request or request.get("record_ref")
+            ):
+                # These are already projected by the task authority. Enriching
+                # by task ID can splice a later job's logs and cancel action
+                # into an older event, or undo the caller's field selection.
+                return self._task_action(action, request)
             if action == "tasks" and request.get("view") in {None, "summary"} and not request.get("task_id"):
                 # The page already contains each record. Enrich that page once
                 # instead of loading every task again after reducing it to cards.

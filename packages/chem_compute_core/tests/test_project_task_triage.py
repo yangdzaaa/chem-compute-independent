@@ -96,3 +96,45 @@ def test_mixed_results_select_failed_partial_and_conflicting_then_retry_only_mis
     assert transfers == [["OUTCAR", "CONTCAR"], ["CONTCAR"]]
     assert select()["selection"]["task_ids"] == ["conflict"]
     assert latest_task(contexts["good"])["event_id"] == good
+
+
+def test_native_projection_agrees_with_mcp_without_rejoining_latest_job(project, monkeypatch):
+    from chem_compute_ops.project_application import ProjectApplication
+
+    server, args, _ = project
+    tools = server.build_tools("compute")
+    root = args["project_root"]
+    app = ProjectApplication(root, executor=lambda **kw: pytest.fail("remote"))
+    ref = save_task_event(args, action="status", result={
+        "status": "completed", "scheduler_terminal_confirmed": True, "job_id": "123",
+    })
+    save_task_event(args, action="status", result={
+        "status": "running", "scheduler_terminal_confirmed": False, "job_id": "124",
+        "scheduler_identity": {"job_id": "124"},
+        "logs": [{"name": "fixture", "status": "observed", "text": "later-task" * 1024}],
+    })
+    current = app.call("tasks", {"view": "summary"})["tasks"][0]
+    assert current["job_id"] == "124" and "cancel" in current["available_actions"]
+
+    def compare(**query):
+        response = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools,
+                                          dict(query, project_root=root), execution_mode="assist")
+        assert response["call_status"] == "ok"
+        native = app.call("tasks", query)
+        assert native == response["payload"]
+        return native
+
+    monkeypatch.setattr(app, "task", lambda *_: pytest.fail("redundant latest-task lookup"))
+    for view in ("summary", "results", "full"):
+        old = compare(view=view, record_ref=ref)["task"]
+        assert old["job_ids"] == ["123"] and "available_actions" not in old
+        if view != "full":
+            assert old["stage"] == "completed"
+            assert old["next_call"]["tool"] == "chem_compute_project_tasks"
+    for view in ("summary", "results"):
+        query = dict(view=view, task_ids=[args["task_id"]], fields=["stage"])
+        first = compare(**query)
+        row = first["tasks"][0]
+        assert row["job_ids"] == ["124"] and row["stage"] == "running"
+        assert "logs" not in row and "missing_fields" not in row
+        assert compare(**query, if_task_version=first["task_version"])["not_modified"]
