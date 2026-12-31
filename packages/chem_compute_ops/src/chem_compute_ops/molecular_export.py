@@ -189,7 +189,8 @@ def molecular_sheets(book, document):
         )
         table(
             "Comparisons",
-            ["left", "right", "status", "reason", "right_minus_left_kj_mol"],
+            ["left", "right", "status", "reason", "right_minus_left_kj_mol", "kind",
+             "forward_barrier_shift_kj_mol", "reverse_barrier_shift_kj_mol", "single_point_model", "analysis_ids"],
             document["comparisons"],
         )
         book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]

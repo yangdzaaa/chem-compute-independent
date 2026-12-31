@@ -1228,3 +1228,102 @@ def test_uv_raw_transitions_survive_density_changes_but_not_ignored_scales(analy
                    path="direct-uv.plot.json")["document"]["datasets"]
     assert direct["source"]["data_status"] == "partial"
     assert direct["source"]["spectrum_parameters"]["stick_id_field"] == "index"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_barrier_composite_roundtrip(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import physical_constants
+
+    root, call = analysis
+    batch(root, engine)
+    request = _example(engine, "irc_composite")
+    settings = request["parameters"]["prepare"]
+    solvation = " SCRF=(SMD,Solvent=Water)" if engine == "gaussian" else " CPCM(Water)"
+    for name in ("ts", "reactant", "product", "forward", "reverse"):
+        path = root / (name + ".out")
+        path.write_text(path.read_text().replace("def2-SVP", "def2-SVP" + solvation))
+    ready = call(**request)
+    assert ready["status"] == "endpoints_matched", ready
+    assert len(ready["jobs"]) == 3, list(ready)
+    levels = {"reactant": (1.08, -112.60), "ts": (1.4, -112.59), "product": (1.85, -112.62)}
+    probe = deepcopy(request)
+    probe["parameters"]["prepare"]["single_point_model"]["environment"] = "gas"
+    invalid = call(**probe)
+    assert invalid["single_points"]["status"] == "blocked" and not invalid["jobs"]
+    assert "comparison_request" not in ready and "reaction_request" in ready
+    review = _example(engine, "thermal_sources")
+    sources = review["parameters"]["sources"] = []
+    roles = []
+    for job in ready["jobs"]:
+        role = job["role"]
+        roles.append(role)
+        x, value = levels[role]
+        assert job["task_family"] == "sp" and job["atom_map"] == [1, 0, 2]
+        text = (root / job["input"]["path"]).read_text()
+        assert f"{x:.6f}" in text and job["candidate_id"] in text and solvation in text
+        assert "MP2" in text and "def2-TZVP" in text and "0 2\n" in text
+        (_, _, sample), geometry, _ = _outputs(engine, job["candidate_id"])
+        if engine == "gaussian":
+            assert "%chk" not in text
+            frame = geometry.replace("1 8 0 0 0 0", "1 6 0 0 0 0\n 2 8 0 2.8 0 0").replace(
+                "2 1 0 0.97", f"3 1 0 {x}")
+            route = next(line for line in text.splitlines() if line.startswith("#"))
+        else:
+            assert "NoAutoStart" in text
+            frame = geometry.replace(" O 0 0 0", " C 0 0 0\n O 2.8 0 0").replace("0.97", str(x))
+            route = text.splitlines()[0]
+        file = root / f"{role}-sp.out"
+        sample = sample.replace(geometry, frame).replace("-75.2", str(value)).replace("-75.0", "-112.5")
+        file.write_text(route + "\n" + sample.split("\n", 1)[1])
+        sources.append(dict(job["review_source"], path=file.name))
+    summaries = call(**review)
+    assert summaries["source_counts"] == {"available": 3, "blocked": 0}, summaries["rows"]
+    refs = settings["single_points"] = {role: row["thermal_source"]
+                                         for role, row in zip(roles, summaries["rows"], strict=True)}
+    swap = refs.pop("ts")
+    missing = call(**request)
+    assert [job["role"] for job in missing["jobs"]] == ["ts"] and "comparison_request" not in missing
+    assert missing["jobs"][0]["input"]["reused"]
+    refs["ts"] = refs["reactant"]
+    assert call(**request)["single_points"]["reason"] == "reviewed_stationary_sp_source_required:ts"
+    refs["ts"] = swap
+    done = call(**request)
+    assert done["jobs"] == [] and done["single_points"]["status"] == "ready_for_comparison"
+    comparison = done["comparison_request"]
+    result = call(**comparison, plot_path=f"{engine}-corrected.plot.json")
+    assert result["plot"]["status"] == "blocked"  # cases require explicit selection
+    difference, = result["comparisons"]
+    assert difference["status"] == "compared", result["runs"][1]["conformers"]
+    kj = physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
+    for key, change in (("right_minus_left_kj_mol", -.02), ("forward_barrier_shift_kj_mol", .01),
+                        ("reverse_barrier_shift_kj_mol", .03)):
+        assert difference[key]["transfer"] == pytest.approx(change * kj)
+    comparison["parameters"]["plot_reaction"] = dict(label="transfer", case_id="corrected")
+    drawn = call(**comparison, plot_path=f"{engine}-corrected.plot.json")
+    assert drawn["plot"]["status"] == "saved"
+    plot = call(tool="visualization_scientific_plot", operation="load", path=f"{engine}-corrected.plot.json")["document"]
+    assert "SP MP2/def2-TZVP" in plot["title"] and "corrected" in plot["title"]
+    assert plot["datasets"][1]["points"][0]["y"] == pytest.approx(.03 * kj)
+    workbook = f"{engine}-difference.xlsx"
+    call(operation="export_data", document=result, format="xlsx", output_path=workbook)
+    book = load_workbook(root / workbook, read_only=True)
+    keys, values = book["Comparisons"].values
+    summary = dict(zip(keys, values, strict=True))
+    assert json.loads(summary["reverse_barrier_shift_kj_mol"]) == difference["reverse_barrier_shift_kj_mol"]
+    book.close()
+    altered = deepcopy(comparison)
+    altered["parameters"]["cases"][1]["parameters"]["target"] = "1atm"
+    assert call(**altered)["comparisons"][0]["reason"] == "single_point_thermal_sources_or_conditions_differ"
+    ts = root / "ts-sp.out"
+    original = ts.read_text()
+    ts.write_text(original + "\n")
+    stale = call(**comparison)
+    assert stale["comparisons"][0]["status"] == "blocked"
+    assert stale["runs"][0]["status"] == "complete" and stale["runs"][1]["status"] == "blocked"
+    ts.write_text(original.replace("1.4 ", "1.85 "))
+    bad = call(**review)["rows"][roles.index("ts")]["thermal_source"]
+    refs["ts"] = bad
+    wrong = call(**call(**request)["comparison_request"])
+    assert wrong["runs"][1]["conformers"][-1]["reason"] == "single_point_geometry_mismatch"
+    assert wrong["comparisons"][0]["status"] == "blocked"

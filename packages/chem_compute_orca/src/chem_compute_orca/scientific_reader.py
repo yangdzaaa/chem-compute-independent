@@ -393,9 +393,10 @@ def read_scientific(
             record["custom_isotopes"] = bool(re.search(
                 r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment,
             ))
-            record["inputs"] = render_continuation(
-                record, "transition_state" if irc_role == "frequency" else irc_role, irc_prepare, segment,
-            )
+            role = "transition_state" if irc_role == "frequency" else irc_role
+            if irc_role in ("stationary", "frequency") and irc_prepare.get("phase") == "stationary_sp":
+                role = "stationary_sp"
+            record["inputs"] = render_continuation(record, role, irc_prepare, segment)
         return record
     if termination_evidence(segment)[1]:
         raise ValueError("ambiguous_restart_after_termination")

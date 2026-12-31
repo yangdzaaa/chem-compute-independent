@@ -63,21 +63,26 @@ def render_continuation(record, role, settings, segment):
     echoed_blocks = set(re.findall(r"(?im)^[ \t]*%(\w+)", echo))
     if {name.casefold() for name in echoed_blocks} - {"pal", "maxcore", "irc"}:
         raise ValueError("orca_irc_seed_has_unhandled_input_blocks")
-    if role == "optimization":
+    if role in {"optimization", "stationary_sp"}:
         from chem_compute_core.molecular_followup import followup_model, optimized_candidate
 
         from .electronic_methods import CORRELATED_METHODS
 
         high = followup_model(settings, CORRELATED_METHODS)
-        candidate = optimized_candidate(record, seed, settings)
-        record["optimized_candidate"] = candidate
+        if role == "stationary_sp":
+            if not high or record.get("geometry_constraints"):
+                raise ValueError("unconstrained_stationary_sp_model_required")
+            candidate = {"candidate_id": settings["title"]}
+        else:
+            candidate = optimized_candidate(record, seed, settings)
+            record["optimized_candidate"] = candidate
         routes = {"frequency": f"{method_basis} Freq NoAutoStart"}
         if high:
             tail = method_basis[len(f"{model['method']} {model['basis']}"):]
             routes["single_point"] = f"{high['method']} {high['basis']}{tail} SP NoAutoStart"
         return {
             name: conformer_input({**seed, "candidate_id": candidate["candidate_id"]}, {**settings, "keywords": route})
-            for name, route in routes.items()
+            for name, route in routes.items() if role == "optimization" or name == "single_point"
         }
     jobs = {}
     for direction in settings["stems"]:

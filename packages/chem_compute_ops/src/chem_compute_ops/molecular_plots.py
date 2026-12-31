@@ -133,9 +133,12 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
             ),
         ))
     conditions = run["conditions"]
+    suffix = f" · {run['id']}" if "id" in run else ""
+    if high := conditions.get("single_point_model"):
+        suffix += f" · SP {high['method']}/{high['basis']}"
     return ScientificPlot(
         figure_id=identity([report["analysis_id"], selection, "gibbs-levels-v1"]),
-        title=f"{row['label']} · {conditions['temperature_k']:g} K · {conditions['target']}",
+        title=f"{row['label']} · {conditions['temperature_k']:g} K · {conditions['target']}{suffix}",
         x_axis=PlotAxis(label="Stationary states", tick_labels={i: v[0] for i, v in enumerate(levels)},
                         major_step=1, bounds=(-.5, len(levels)-.5)),
         y_axis=PlotAxis(label="Relative Gibbs energy", unit="kJ/mol"), datasets=datasets,

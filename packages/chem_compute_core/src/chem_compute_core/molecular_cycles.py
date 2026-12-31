@@ -3,8 +3,10 @@
 import math
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from functools import partial
 from threading import Lock
+from typing import Any
 
 from scipy.constants import R, physical_constants
 
@@ -99,6 +101,34 @@ def _ensemble_models(run):
          c.get("rotational_symmetry_number"))
         for c in run["conformers"]
     ]
+
+
+def _single_point_shifts(
+    left: dict[str, Any], original: dict[str, Any], right: dict[str, Any], corrected: dict[str, Any],
+) -> dict[str, Any]:
+    """Isolate replacement of electronic energies; never difference unrelated pathways."""
+    if left["status"] != "complete" or right["status"] != "complete":
+        raise ValueError("complete_barriers_required_for_single_point_comparison")
+    thermal = deepcopy(corrected)
+    model = thermal.pop("single_point_model", None)
+    if not model or "single_point_model" in original or left["engine"] != right["engine"]:
+        raise ValueError("single_point_comparison_requires_base_then_corrected")
+    for species in thermal["species"].values():
+        for member in species["conformers"]:
+            member.pop("single_point")
+    if thermal != original:
+        raise ValueError("single_point_thermal_sources_or_conditions_differ")
+    if not left["reactions"] or any("ts" not in row for row in left["reactions"]):
+        raise ValueError("matched_barrier_comparison_required")
+    pairs = list(zip(left["reactions"], right["reactions"], strict=True))
+    return {
+        "status": "compared", "single_point_model": model, "analysis_ids": [left["analysis_id"], right["analysis_id"]],
+        **{key: {a["label"]: b[column] - a[column] for a, b in pairs} for key, column in (
+            ("right_minus_left_kj_mol", "delta_g_kj_mol"),
+            ("forward_barrier_shift_kj_mol", "forward_barrier_kj_mol"),
+            ("reverse_barrier_shift_kj_mol", "reverse_barrier_kj_mol"),
+        )},
+    }
 
 
 def evaluate(p, source, readers, *, cached_parse=None):
@@ -245,6 +275,15 @@ def evaluate(p, source, readers, *, cached_parse=None):
                     for u, v in zip(a["reactions"], b["reactions"], strict=True)
                 },
             )
+        except ERRORS as exc:
+            item["reason"] = str(exc)
+    for left, right in p.get("compare_single_point", []):
+        item = dict(left=left, right=right, status="blocked", kind="single_point_correction")
+        comparisons.append(item)
+        try:
+            original_run, original = by_key[left]
+            corrected_run, corrected = by_key[right]
+            item.update(_single_point_shifts(original_run, original, corrected_run, corrected))
         except ERRORS as exc:
             item["reason"] = str(exc)
     return dict(

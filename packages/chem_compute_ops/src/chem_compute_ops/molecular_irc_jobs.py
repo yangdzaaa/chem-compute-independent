@@ -362,6 +362,8 @@ def _next_jobs(service, request, settings, stem):
         "input_origin_marker": title, "directions": rows, "irc": handoff,
         "jobs": [], "source_reads": len(snapshots), "scientifically_qualified": False,
     }
+    if "single_point_model" in settings or "single_points" in settings:
+        result["single_points"] = {"status": "waiting_for_endpoints"}
     if set(sources) == set(ROLES):
         checked = assess_paths(handoff, lambda _, role: dict(evidence[role]))
         result["endpoint_check"] = {
@@ -374,6 +376,21 @@ def _next_jobs(service, request, settings, stem):
                        "ts": _handoff_source(source, parent_map)}
             if "thermal" in settings:
                 result["reaction_request"] = _reaction_request(request, settings, handoff, origins)
+            if "single_points" in result:
+                correction = result["single_points"] = {"status": "blocked"}
+                try:
+                    if "reaction_request" not in result:
+                        raise ValueError("stationary_sp_requires_explicit_thermal_conditions")
+                    base = result["reaction_request"]
+                    # Re-open the pinned inputs via the same analysis a user will run.
+                    # A revision change since the endpoint read must stop preparation.
+                    report = service.execute(base)["result"]
+                    if report["status"] != "complete":
+                        raise ValueError("complete_thermal_barrier_required_before_single_points")
+                    _prepare_stationary_points(service, result, settings, origins, stem, snapshot, reader)
+                except _OUTPUT_ERRORS as exc:
+                    correction["reason"] = str(exc)
+                result["source_reads"] = len(snapshots)
             if write_xyz:
                 result["structures"] = _stationary_xyz(service, stem, origins, checked, origin)
         return {"status": "ok", "result": result}
@@ -397,11 +414,73 @@ def _next_jobs(service, request, settings, stem):
     return {"status": "ok", "result": result}
 
 
-def _input_name(engine, name):
+def _prepare_stationary_points(
+    service: Any, result: dict[str, Any], settings: dict[str, Any], origins: dict[str, Any],
+    stem: str, snapshot: Any, reader: Any,
+) -> None:
+    """Never infer a TS graph. Use the three matched, thermally qualified Cartesian frames."""
+    from copy import deepcopy
+
+    base = result["reaction_request"]
+    engine = base["engine"]
+    model = settings.get("single_point_model")
+    if (not isinstance(model, dict) or not finite(model.get("max_rmsd_angstrom"))
+            or model["max_rmsd_angstrom"] <= 0
+            or model.keys() - {"method", "basis", "environment", "solvation_model", "max_rmsd_angstrom",
+                                "spin_tolerance"}):
+        raise ValueError("explicit_stationary_single_point_model_and_rmsd_required")
+    supplied = settings.get("single_points", {})
+    if not isinstance(supplied, dict) or supplied.keys() - origins.keys():
+        raise ValueError("stationary_single_point_roles_required")
+    corrected = deepcopy(base["parameters"])
+    corrected["single_point_model"] = model
+    plans = []
+    for role, origin in origins.items():
+        tag = identity(["stationary-sp.v1", engine, role, origin, settings["electronic_model"], model])
+        raw, _ = snapshot(origin["path"])
+        parsed = reader(
+            origin["path"], raw, segment_index=origin["segment_index"],
+            irc_role="frequency" if "optimization" in origin else "stationary",
+            irc_prepare={**settings, "phase": "stationary_sp", "title": tag},
+        )
+        if role in supplied:
+            ref = supplied[role]
+            if (not isinstance(ref, dict) or not ref.get("path") or not ref.get("expected_sha256")
+                    or type(ref.get("segment_index")) is not int or ref["segment_index"] < 0
+                    or not ref.get("expected_segment_sha256") or ref.get("candidate_id") != tag
+                    or ref.get("atom_map", origin["atom_map"]) != origin["atom_map"]):
+                raise ValueError("reviewed_stationary_sp_source_required:" + role)
+            corrected["species"][role]["conformers"][0]["single_point"] = {**ref, "atom_map": origin["atom_map"]}
+        else:
+            plans.append((role, tag, parsed["inputs"]["single_point"]))
+    correction = result["single_points"]
+    if not plans:
+        result["comparison_request"] = {
+            "operation": "reaction_free_energies", "project_root": base["project_root"],
+            "parameters": dict(cases=[
+                dict(id="thermal", engine=engine, parameters=base["parameters"]),
+                dict(id="corrected", engine=engine, parameters=corrected),
+            ], compare_single_point=[["thermal", "corrected"]]),
+        }
+        correction["status"] = "ready_for_comparison"
+        return
+    for role, tag, text in plans:
+        name = f"{stem}-{role}-sp-{tag[:10]}"
+        row: dict[str, Any] = dict(task_id=name, task_family="sp", role=role, atom_map=origins[role]["atom_map"],
+                                  candidate_id=tag, review_source=dict(engine=engine, level=model["method"], candidate_id=tag))
+        if _existing_attempt(service, engine, name, text, row):
+            correction.setdefault("awaiting", []).append(row)
+            continue
+        row["input"] = service._binary(_input_name(engine, name), text.encode())
+        result["jobs"].append(row)
+    correction["status"] = "inputs_ready" if result["jobs"] else "awaiting_output"
+
+
+def _input_name(engine: str, name: str) -> str:
     return name + {"gaussian": ".gjf", "orca": ".inp"}[engine]
 
 
-def _existing_attempt(service, engine, name, text, row):
+def _existing_attempt(service: Any, engine: str, name: str, text: str, row: dict[str, Any]) -> bool:
     record = service.read_task(name) if service.read_task else None
     if not record:
         return False
@@ -418,7 +497,7 @@ def _existing_attempt(service, engine, name, text, row):
     return False
 
 
-def _await_collection(service, engine, task_id, row, *, record=None):
+def _await_collection(service: Any, engine: str, task_id: str, row: dict[str, Any], *, record: Any = None) -> bool:
     if record is None and service.read_task:
         record = service.read_task(task_id)
     if not record or (record.get("context") or {}).get("engine") != engine:

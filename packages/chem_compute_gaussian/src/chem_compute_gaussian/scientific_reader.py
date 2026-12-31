@@ -319,7 +319,9 @@ def read_scientific(
         if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
             raise ValueError("gaussian_spectral_data_after_termination")
         return segment, source, {}
-    irc_seed = irc_prepare is not None and irc_role == "frequency"
+    sp_seed = (irc_prepare is not None and irc_prepare.get("phase") == "stationary_sp"
+               and irc_role in ("stationary", "frequency"))
+    irc_seed = irc_prepare is not None and irc_role == "frequency" and not sp_seed
     if ((irc_role in ("forward", "reverse", "transition_state") or irc_seed)
         and summary_level is None and parser is Gaussian and not scoped_segment):
         from .irc import endpoint_record
@@ -388,7 +390,7 @@ def read_scientific(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
             thermal_metadata=parsed,
         )
-        if irc_role == "optimization" and irc_prepare is not None:
+        if (irc_role == "optimization" or sp_seed) and irc_prepare is not None:
             from .irc import render_continuation
 
             _accepted_energy(parsed, "SCF")
@@ -396,7 +398,7 @@ def read_scientific(
             record["custom_isotopes"] = bool(re.search(
                 r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
             ))
-            record["inputs"] = render_continuation(record, irc_role, irc_prepare)
+            record["inputs"] = render_continuation(record, "stationary_sp" if sp_seed else irc_role, irc_prepare)
         tag = _candidate_title(segment)
         if irc_role == "stationary" and record.get("internal_frequency") and previous:
             parent = _internal_parent(previous, segment, selected, tag)

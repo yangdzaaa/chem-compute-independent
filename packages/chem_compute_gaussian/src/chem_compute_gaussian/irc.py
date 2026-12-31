@@ -585,12 +585,17 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
     cores, memory = settings["nprocshared"], settings["memory"]
     if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
         raise ValueError("valid_gaussian_irc_resources_required")
-    if role == "optimization":
+    if role in {"optimization", "stationary_sp"}:
         from chem_compute_core.molecular_followup import followup_model, optimized_candidate
 
         high = followup_model(settings, {"MP2", "MP3", "MP4", "MP4(DQ)", "MP4(SDQ)", "MP4(SDTQ)", "CCSD", "CCSD(T)"})
-        candidate = optimized_candidate(record, seed, settings)
-        record["optimized_candidate"] = candidate
+        if role == "stationary_sp":
+            if not high or record.get("geometry_constraints"):
+                raise ValueError("unconstrained_stationary_sp_model_required")
+            candidate = {"candidate_id": settings["title"]}
+        else:
+            candidate = optimized_candidate(record, seed, settings)
+            record["optimized_candidate"] = candidate
         routes = {"frequency": f"#p {chemistry} Freq"}
         if high:
             target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]
@@ -600,7 +605,7 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
                 **seed, "route": route, "title": candidate["candidate_id"],
                 "memory": memory, "nprocshared": cores,
             }).text
-            for name, route in routes.items()
+            for name, route in routes.items() if role == "optimization" or name == "single_point"
         }
     jobs = {}
     for direction, stem in settings["stems"].items():
