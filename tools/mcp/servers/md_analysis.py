@@ -569,6 +569,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "gromacs_energy":{"type":"array","minItems":1,"maxItems":32,"items":object_schema({
                         "path":{"type":"string","minLength":1},"expected_sha256":digest,
+                        "source_edr_sha256":digest | {"description":"Optional upstream EDR digest from analysis_result.thermo_inputs. Requires expected_sha256 for the local XVG. EDR not read locally."},
                     },required=["path"]),"description":"One trajectory of ordered gmx energy Grace XVGs relative to path (project root). Exact column legend: Temperature, Pressure, Volume, Density, Potential, Kinetic-En., Total-Energy, Conserved-En. or Enthalpy. Use a single physical unit per file. One identical boundary observation allowed."},
                     "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press or a supported energy column."},
                     "lammps_restarts":lammps_restarts,

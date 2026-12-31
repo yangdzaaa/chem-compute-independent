@@ -1025,6 +1025,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### 复核 GROMACS 生产段的能量和温压
 
+使用 `md_engine_gromacs_run`（`operation=analyze`、`analysis_kind=energy`）成功后，先回收 `analysis_result.output_path` 的原始 XVG，再把 `analysis_result.thermo_inputs` 传给 `md_analysis_energy_table`，补上本地项目根 `path`。如果使用数字、组合或非标准菜单选择，须另给单个支持的 `column`；命名选择也须与实际图例、单位一致。移动到项目子目录后只调整条目中的相对路径。工具会核验 XVG 的 `expected_sha256`；`source_edr_sha256` 留存上游 EDR 来源，不代表重新读过 EDR，也不表示远端文件已自动下载。
+
 同一条轨迹先后回收的 `gmx energy -xvg xmgrace` 文件，在 `md_analysis_energy_table` 用 `path` 指定项目根、`column` 给准确图例，例如 `"column":"Potential","gromacs_energy":[{"path":"part1.xvg"},{"path":"part2.xvg"}],"production_start_ps":1.0`。可为每段加 `expected_sha256`。纵轴单位取自文件标注，时间轴 fs/ps/ns 统一为 ps。支持单一物理单位的文件：Potential、Kinetic-En.、Total-Energy、Conserved-En.、Enthalpy（kJ/mol），Temperature（K），Pressure（bar），Volume（nm³），Density（kg/m³）。混合单位建议按量分别导出；不猜测无图例的 `-xvg none` 表。
 
 最多 32 段共 25 万个去重记录。按原时钟顺序，一条相同时间且所选列相同的边界记录仅计一次，不能拼接重置时钟、重复区间或独立重复。`production_start_ps` 是含端点绝对时刻。显式加 `"execute":true,"thermo_report":{"destination":"review"}` 写入新目录。读 `dynamics.csv` 中的段号、原始数据行号（均零基）、原时间、ps 和选择标记；`analysis.json` 保留来源哈希与时间单位。不等间隔只按实测行等权汇总并用散点展示，不填缺口或给自相关误差。采样统计取全部选中记录，长图保留分组极值；均匀存帧不证明已平衡或检查点连续。

@@ -26,6 +26,18 @@ _UNITS = {
 }
 
 
+def energy_inputs(name: str, digest: str, edr_digest: str, selection: str) -> JsonDict:
+    """Only suggest a column for an unambiguous, supported named selection."""
+    args: JsonDict = {
+        "gromacs_energy": [
+            {"path": name, "expected_sha256": digest, "source_edr_sha256": edr_digest}
+        ],
+    }
+    if selection in _UNITS:
+        args["column"] = selection
+    return args
+
+
 def _axis(labels: dict[str, str], column: str, unit: str) -> str:
     time = re.fullmatch(r"(?i:Time|t)\s*(?:\((fs|ps|ns)\)|\[(fs|ps|ns)\])", labels.get("xaxis", ""))
     if not time:
@@ -57,6 +69,8 @@ def summarize(
     previous = None
     duplicates = 0
     for number, spec in enumerate(segments):
+        if "source_edr_sha256" in spec and not spec.get("expected_sha256"):
+            raise ValueError("EDR provenance requires the corresponding XVG expected_sha256")
         path = resolve(spec["path"])
         artifact = project_xvg(path, "energy", spec.get("expected_sha256"))
         parsed = parse_md_artifacts(artifact, include_xvg_rows=True).data["files"][0]
@@ -89,6 +103,7 @@ def summarize(
                 segment=number,
                 path=spec["path"],
                 source_sha256=parsed["source_sha256"],
+                source_edr_sha256=spec.get("source_edr_sha256"),
                 time_unit=time_unit,
                 legend_index=index - 1,
                 row_count=len(rows),
@@ -139,7 +154,7 @@ def summarize(
         if uniform
         else dict(status="unavailable", reason="no_uniform_time_interval"),
         scientific_qualification_passed=False,
-        scope="One declared trajectory. Equal observed row weights, no interpolation. A matching boundary and clock do not prove checkpoint continuity, stationarity, or equilibration. Units from Grace headers.",
+        scope="One declared trajectory. Equal observed row weights, no interpolation. A matching boundary and clock do not prove checkpoint continuity, stationarity, or equilibration. Units from Grace headers. EDR identities, if supplied, are provenance only; only XVGs are read locally.",
     )
     if destination is not None:
         from .openmm_thermo_report import publish

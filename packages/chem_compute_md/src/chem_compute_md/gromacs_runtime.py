@@ -1548,6 +1548,20 @@ def _gromacs_analyze(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             else "未生成可用的分析文件。"
         ),
     }
+    if completed and analysis_kind == "energy":
+        from .gromacs_thermo import energy_inputs
+
+        observations["thermo_inputs"] = energy_inputs(
+            output_name,
+            present[0]["remote_sha256"],
+            input_identity["source"]["sha256"],
+            str(plan.get("analysis_selection") or ""),
+        )
+        observations["thermo_handoff_note"] = (
+            "After transferring the exact XVG, pass thermo_inputs to md_analysis_energy_table "
+            "with local project path and one supported legend as column. No local download "
+            "or validation of the measured column or units has been performed."
+        )
     return md_engine_boundary_payload(
         {
             "status": status,

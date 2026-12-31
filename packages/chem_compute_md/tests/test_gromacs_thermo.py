@@ -137,3 +137,68 @@ def test_single_unit_with_timestamp(tmp_path, column, header, unit):
     result = summarize(tmp_path.joinpath, [dict(path=path.name)], column, 2, None)
     assert result["mean"] == 52.5 and result["unit"] == unit
     assert result["time_range_ps"] == [2, 3]
+
+
+def test_engine_energy_receipt_to_local_analysis(tmp_path, monkeypatch):
+    from chem_compute_md import gromacs_runtime
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
+    from mcp_router_call import chem_compute_call_tool
+
+    path = tmp_path / "out.xvg"
+    spec = _write(path, [0, 1, 2], np.array([-3, -6, -9]), "ps", True)
+    edr = "b" * 64
+    observed = iter([edr, edr, "c" * 64])
+
+    def transport(**request):
+        assert request["tool_id"] == "md-gromacs-analyze"
+        assert "-xvg xmgrace" in request["remote_command"]
+        lines = [
+            f"CHEM_MD_INPUT before source {edr} 12",
+            f"CHEM_MD_INPUT after source {next(observed)} 12",
+            spec["expected_sha256"] + "  out.xvg",
+        ]
+        return dict(status="completed", stdout="\n".join(lines), exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", transport)
+
+    def analyze(selection):
+        args = dict(
+            remote_root=str(tmp_path),
+            remote_workdir=str(tmp_path / "inputs"),
+            operation="analyze",
+            analysis_source_path="prod.edr",
+            analysis_selection=selection,
+            analysis_kind="energy",
+            analysis_output_name="out.xvg",
+            execute=True,
+        )
+        reply = chem_compute_call_tool(
+            dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args)
+        )
+        assert "result" in reply, str(reply)[:500]
+        return reply["result"]
+
+    result = analyze("Potential")
+    assert result["analysis_performed"] and not result["collection_performed"]
+    inputs = result["analysis_result"]["thermo_inputs"]
+    assert inputs == dict(column="Potential", gromacs_energy=[spec | dict(source_edr_sha256=edr)])
+    assert "column" not in analyze("12")["analysis_result"]["thermo_inputs"]
+    assert "thermo_inputs" not in analyze("Potential")["analysis_result"]
+
+    def read():
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_energy_table",
+                arguments=dict(path=str(tmp_path), **inputs),
+            )
+        )
+
+    data = read()["result"]
+    assert data["mean"] == -6 and data["unit"] == "kJ/mol"
+    assert data["gromacs_energy"][0]["source_edr_sha256"] == edr
+    path.write_text(path.read_text() + "\n")
+    assert read()["status"] == "error"
