@@ -2036,8 +2036,9 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                                    "to original slab and adsorbate atoms. Relative to workdir.",
                 },
                 "candidate_iteration": {
-                    "type": "integer", "minimum": 1,
-                    "description": "指定离子步提取候选结构。Preview one explicitly SCF-converged force frame "
+                    "oneOf": [{"type": "integer", "minimum": 1}, {"const": "last_scf_converged"}],
+                    "description": "指定离子步或用 last_scf_converged 取本段最后电子收敛的完整力表结构。"
+                                   "Preview one explicitly SCF-converged force frame "
                                    "from workdir (not previous_workdir) as geometry only. No electronic restart.",
                 },
                 "previous_workdir": {

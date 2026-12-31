@@ -431,6 +431,14 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 前段看 `previous_run.step_review` 和 `previous_run.diagnosis.trajectory_health`，后段看顶层对应字段。步号、位移、力趋势、触顶率分别计算，不跨段相减或合并统计。`continuation_review.status="structure_matched"` 仅表示前段 CONTCAR 与后段 POSCAR 的晶胞、原子顺序、约束和周期等价坐标一致，不能证明沿用了电子参数或重启文件。`previous_terminal_force_geometry="unverified"` 时不要把前段最后一次力标在交接结构上。交接异常不改变后段单独的诊断。
 
+未收尾或末步电子失败时，取当前连续窗口最后一张明确电子收敛的完整力表，不用从几百步记录里反查：
+
+```json mcp=vasp_recovery_advice case=relax_last_scf_candidate
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/second","compact":true,"candidate_iteration":"last_scf_converged"}}
+```
+
+核对 `geometry_candidate.ionic_iteration`（OUTCAR 印出的离子步）与 `force_step`（完整力表序号，即此时的 `last_scf_converged_step`）；两者可能不同。看同一步的 `active_max_force_ev_per_ang` 和 `free_energy_ev`（离子能量段的 TOTEN，缺失时不拿电子迭代或其他步的能量替代）。不跨中断或换参数的窗口找旧结构。
+
 想回到第 2 步另作一份初始结构时，把该段目录作为 `workdir`：
 
 ```json mcp=vasp_recovery_advice case=relax_frame_candidate

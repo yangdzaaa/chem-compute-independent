@@ -160,6 +160,13 @@ def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, ite
         row["step"] == data["step"] and row["force_table_line"] == frame["force_table_line"] for row in rows
     ):
         return dict(result, reason="force_frame_unverified")
+    step = data["force_step"]
+    # Only an ion-electron footer bound to this same table can supply
+    # TOTEN. A missing footer need not invalidate a geometry-only preview.
+    result.update(
+        force_step=data["step"], active_max_force_ev_per_ang=frame["active_max_force_ev_per_ang"],
+        free_energy_ev=step["energies_ev"].get("free_energy_ev") if step["energy_footer_count"] == 1 else None,
+    )
     fixed = params.get("ISIF") in {"0", "1", "2"}
     if not data.get("cell_ang") or (not fixed and not data["cell_from_force_iteration"]):
         return dict(result, reason="force_frame_cell_unverified")

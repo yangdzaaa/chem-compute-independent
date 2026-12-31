@@ -384,6 +384,10 @@ class IonicHealth:
 
     def _frame(self, forces, cell):
         self.last_step = forces.steps
+        if self.converged:
+            # Never advertise an earlier frame under the new SCF step when
+            # its cell, mask or complete coordinates are unavailable.
+            self.last_converged_geometry = None
         if self.segments and not self.frames:
             # Keep consumers of the same observed force history on this boundary too.
             forces.history[-1]["segment_start"] = True
@@ -434,6 +438,7 @@ class IonicHealth:
             if self.capture_geometry and self.converged and cell and forces.mask and not forces.mask_warning:
                 self.last_converged_geometry = {
                     "step": forces.steps,
+                    "ionic_iteration": self.ionic,
                     "cell_ang": cell,
                     "positions_ang": forces.last_positions,
                     "free_mask": forces.mask,
@@ -570,8 +575,8 @@ class IonicHealth:
         force = last.get("active_max_force_ev_per_ang") if last else None
         geometry = self.last_converged_geometry
         current = bool(self.frames)
-        last_scf_step = next(
-            (r["step"] for r in reversed(contiguous_force_window(self.frames))
+        last_scf_frame = next(
+            (r for r in reversed(contiguous_force_window(self.frames))
              if r["scf_converged"] is True), None
         )
         self._finish()
@@ -618,5 +623,6 @@ class IonicHealth:
             "adsorbate_indices_1based": sorted(self.ads),
             "remaining_steps": remaining,
             "trajectory_advice": advice,
-            "last_scf_converged_step": last_scf_step,
+            "last_scf_converged_step": last_scf_frame["step"] if last_scf_frame else None,
+            "last_scf_converged_iteration": last_scf_frame["ionic_iteration"] if last_scf_frame else None,
         }

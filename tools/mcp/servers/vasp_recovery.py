@@ -884,7 +884,8 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
         "trajectory_health": {
             **{key: health.get(key) for key in (
                 "current_segment_has_frames", "latest_frame_confirmed", "endpoint_scf_converged",
-                "remaining_steps", "complete_steps", "last_scf_converged_step", "warning_counts",
+                "remaining_steps", "complete_steps", "last_scf_converged_step",
+                "last_scf_converged_iteration", "warning_counts",
             )},
             "parameters": segment.get("parameters"),
             "progress": segment.get("progress"),
@@ -899,7 +900,7 @@ def vasp_recovery_advice(
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
     step_forecast: JsonDict | None = None, compact: bool = False, include_static_recommendation: bool = False,
     ionic_iterations: list[int] | None = None, candidate_manifest_path: str | None = None,
-    previous_workdir: str | None = None, candidate_iteration: int | None = None,
+    previous_workdir: str | None = None, candidate_iteration: int | str | None = None,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -909,9 +910,7 @@ def vasp_recovery_advice(
     from servers.vasp_convergence import vasp_diagnose_convergence
 
     shared_iterations = ionic_iterations
-    if candidate_iteration and candidate_iteration not in (ionic_iterations or []):
-        ionic_iterations = [*(ionic_iterations or []), candidate_iteration]
-    locate = compact or bool(previous_workdir) or bool(ionic_iterations) or bool(candidate_manifest_path)
+    locate = compact or any((candidate_iteration, previous_workdir, ionic_iterations, candidate_manifest_path))
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
         "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration, "_compact_recovery": compact,
@@ -1100,9 +1099,12 @@ def vasp_recovery_advice(
             },
         }
     projection = _compact_diagnosis(diagnosis) if compact else diagnosis
+    resolved = health.get("last_scf_converged_iteration") if candidate_iteration == "last_scf_converged" else candidate_iteration
     if locate:
         from servers.vasp_force_identity import map_review_atoms
 
+        if isinstance(resolved, int) and resolved not in (ionic_iterations or []):
+            ionic_iterations = [*(ionic_iterations or []), resolved]
         review = _step_review(diagnosis, ionic_iterations, workdir)
         brief = projection if compact else _compact_diagnosis(diagnosis)
         recent = brief["trajectory_health"]["recent_force_frames"]
@@ -1130,7 +1132,12 @@ def vasp_recovery_advice(
     if candidate_iteration:
         from servers.vasp_force_identity import selected_candidate
 
-        result["geometry_candidate"] = selected_candidate(workdir, diagnosis, result["step_review"], candidate_iteration)
+        if isinstance(resolved, int) and resolved > 0:
+            candidate = selected_candidate(workdir, diagnosis, result["step_review"], resolved)
+        else:
+            (diagnosis.get("outcar_summary") or {}).pop("_selected_geometry", None)
+            candidate = {"status": "unavailable", "scope": "geometry_only", "reason": "no_confirmed_scf_iteration"}
+        result["geometry_candidate"] = {**candidate, "requested_iteration": candidate_iteration}
     if previous_workdir:
         from servers.vasp_force_identity import continuation_review
 

@@ -562,14 +562,27 @@ def outcar_collector(
                 relaxation.consume_line(line, forces)
                 if health is not None:
                     record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
-                    health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
+                    cell = relaxation.cell
+                    if health.params.get("ISIF") in {"3", "4", "5", "6", "7", "8"} and not relaxation.step.get(
+                        "cell_from_force_iteration"
+                    ):
+                        # Do not pair a fresh variable-cell force table with
+                        # the input or a previous iteration's lattice.
+                        cell = None
+                    health.consume(line, forces, cell, ElectronicCycleTracker.ITERATION.search(line),
                                    _finite_outcar_energy_number(record[1]) if record else None,
                                    parse_outcar_loop_seconds(line))
                     if health.capture_identity and health.bound is not None and "force_table_line" not in health.bound:
                         health.bound["force_table_line"] = relaxation.step.get("force_table_line")
-                        if requested_iteration and health.bound["ionic_iteration"] == requested_iteration:
+                        if requested_iteration and (
+                            health.bound["ionic_iteration"] == requested_iteration
+                            or (requested_iteration == "last_scf_converged" and health.bound["scf_converged"] is True)
+                        ):
                             selected_geometry.update(
                                 step=forces.steps,
+                                # This per-table dictionary receives its own
+                                # ionic footer later in the stream.
+                                force_step=relaxation.step,
                                 positions_ang=forces.last_positions,
                                 cell_ang=relaxation.step.get("cell_ang"),
                                 cell_from_force_iteration=relaxation.step.get("cell_from_force_iteration"),

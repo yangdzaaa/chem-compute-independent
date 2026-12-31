@@ -214,3 +214,57 @@ def test_recovered_threshold_requires_agreement_and_active_force_evidence(tmp_pa
     unknown = _call(workdir=str(folder), compact=True)
     assert unknown["failure_class"] == "convergence_unknown"
     assert "active_force_unavailable" in unknown["diagnosis"]["convergence"]["evidence"]["blockers"]
+
+
+def test_latest_review_uses_same_variable_cell_force_and_footer_not_the_pending_cycle(tmp_path):
+    import io
+
+    from ase.io import read
+
+    from .test_relaxation_progress import CELL
+
+    source = tmp_path / "run"
+    _run(source, [0., .2, .5], [.7, .23, .08], failures=(3,),
+         stop="Iteration 8( 1)\n free energy TOTEN = -7.75 eV\n")
+    (source / "CONTCAR").unlink()
+    path = source / "OUTCAR"
+    header, *steps = path.read_text().replace("ISIF = 2", "ISIF = 3").split(" POSITION")
+    for i in (3, 2, 1):
+        header = header.replace(f"Iteration {i}", f"Iteration {i+4}")
+        steps = [s.replace(f"Iteration {i}", f"Iteration {i+4}") for s in steps]
+    cells = [CELL.replace("5 0 0", f"{5 + i / 10} 0 0") for i in range(3)]
+    text = header + "".join(c + " POSITION" + s for c, s in zip(cells, steps, strict=True))
+    footer = "FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n free energy TOTEN = -1.5 eV"
+    parts = text.split(footer)
+    text = parts[0] + footer + parts[1] + footer.replace("-1.5", "-4.25") + parts[2] + footer + parts[3]
+    path.write_text(text)
+    args = skill_example("chem-vasp-real-compute-runbook", "vasp_recovery_advice",
+                         case="relax_last_scf_candidate")["arguments"]
+    args.update(workdir=str(source))
+    report = _call(**args)
+    health = report["diagnosis"]["trajectory_health"]
+    assert health["last_scf_converged_step"] == 2 and health["last_scf_converged_iteration"] == 6
+    selected = report["geometry_candidate"]
+    assert selected["status"] == "candidate", selected
+    assert selected["ionic_iteration"] == 6 and selected["force_step"] == 2
+    assert selected["active_max_force_ev_per_ang"] == .23 and selected["free_energy_ev"] == -4.25
+    [row] = report["step_review"]["frames"]
+    assert row["force_table_line"] == selected["force_table_line"] and row["scf_converged"]
+    preview = selected["preview"]
+    atoms = read(io.StringIO(preview["arguments"]["poscar_content"]), format="vasp")
+    assert atoms.cell[0, 0] == pytest.approx(5.1)
+    assert atoms.positions[1, 0] == pytest.approx(.2)
+    assert _call(preview["tool"], **preview["arguments"], workdir=str(tmp_path / "new"),
+                 periodic_boundary_flags=[True] * 3, kpoints=[2] * 3)["status"] == "preview"
+
+    path.write_text(text.split(" free energy TOTEN = -4.25")[0])
+    interrupted = _call(**args)["geometry_candidate"]
+    assert interrupted["status"] == "candidate" and interrupted["free_energy_ev"] is None
+    path.write_text(text.replace(cells[1], ""))
+    missing = _call(**dict(args, compact=False))
+    assert missing["geometry_candidate"]["reason"] == "force_frame_cell_unverified"
+    assert missing["diagnosis"]["trajectory_health"]["last_converged_geometry"] is None
+    assert missing["recovery_evidence"]["geometry_for_review"] == "POSCAR"
+    path.write_text(text.replace("Iteration 7", "Iteration 9").split("Iteration 8")[0])
+    gap = _call(**args)
+    assert gap["geometry_candidate"]["reason"] == "no_confirmed_scf_iteration"
