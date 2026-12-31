@@ -216,6 +216,7 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 "integrate_blue_moon",
                 "ipi_centroid",
                 "vibrations",
+                "compare_vibrations",
                 "displacement",
                 "export_window",
                 "select",

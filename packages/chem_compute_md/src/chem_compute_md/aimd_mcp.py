@@ -207,6 +207,26 @@ class Vibrations(EvidenceRequest):
     detail: WireDetail = "full"
 
 
+class VelocityReport(BaseModel):
+    model_config = Request.model_config
+
+    label: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$")
+    manifest_path: PathText
+    manifest_sha256: Digest
+
+
+class CompareVibrations(BaseModel):
+    model_config = Request.model_config
+
+    operation: Literal["compare_vibrations"]
+    reports: list[VelocityReport] = Field(min_length=2, max_length=6)
+    frequency_edges_thz: list[Annotated[float, Field(ge=0)]] = Field(
+        min_length=2, max_length=33,
+        description="Strictly increasing frequency edges. Include bin centers on the left; only the final band includes its right edge.",
+    )
+    destination: PathText | None = None
+
+
 class Displacement(EvidenceRequest):
     operation: Literal["displacement"]
     options: DisplacementOptions
@@ -394,6 +414,7 @@ REQUEST = TypeAdapter(
         | BlueMoonIntegration
         | RingPolymer
         | Vibrations
+        | CompareVibrations
         | Displacement
         | ExportWindow
         | Select
@@ -857,13 +878,13 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
         operation = REQUEST.validate_python(arguments["request"])
         writes = (
             isinstance(operation, (Ingest, ExportWindow))
-            or (isinstance(operation, (Select, Bind, RingPolymer, Vibrations)) and operation.destination is not None)
+            or (isinstance(operation, (Select, Bind, RingPolymer, Vibrations, CompareVibrations)) and operation.destination is not None)
             or (isinstance(operation, Select) and operation.cache_selection)
         )
         if writes != (arguments.get("execute") is True):
             raise ValueError("write_operations_require_execute_true_and_reads_require_false")
         store = (
-            None if isinstance(operation, (RingPolymer, BlueMoonIntegration, EngineRunInspection))
+            None if isinstance(operation, (RingPolymer, BlueMoonIntegration, EngineRunInspection, CompareVibrations))
             else paths.store(operation.store_path, create=isinstance(operation, Ingest))
         )
         result = _execute(operation, paths, store)
@@ -944,6 +965,11 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
 
 
 def _execute(operation, paths, store):
+    if isinstance(operation, CompareVibrations):
+        from .aimd_vibration_compare import compare
+
+        return compare(paths, operation)
+
     if isinstance(operation, EngineRunInspection):
         from .aimd_engine_run import inspect_engine_run
 

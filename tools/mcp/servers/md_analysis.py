@@ -1000,7 +1000,7 @@ def _aimd_tool() -> ToolSpec:
         description=(
             "Read local VASP, CP2K, closed PWscf or MLMD extxyz segments into a project-local cache. "
             "Operations: ingest, inspect, inspect_engine_run, frame, analyze, bias_evidence, integrate_blue_moon, "
-            "ipi_centroid, vibrations, displacement, export_window, select, label, bind. "
+            "ipi_centroid, vibrations, compare_vibrations, displacement, export_window, select, label, bind. "
             "Use execute=true to ingest segments, materialize selection pages or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
@@ -1025,6 +1025,7 @@ def _aimd_tool() -> ToolSpec:
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
             "Vibrations provides block VACF and grouped VDOS from reported or derived velocities. "
             "Use destination and execute=true for complete in-band velocity spectra (not IR) and editable plots. "
+            "Compare_vibrations sums in-band fractions on each stored native frequency grid; no trajectory needed. "
             "Optional spectral uncertainty reports per-bin standard errors across complete blocks. "
             "A frequency window preserves normalization over the full sampled band. "
             "Select image-resolved events with optional preceding witnesses and background strata, "

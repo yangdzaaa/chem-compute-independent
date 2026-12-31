@@ -16,6 +16,8 @@ def test_vibration_archive_stdio(tmp_path):
     async def invoke():
         async with _router(tmp_path) as client:
             await client.call_tool("chem_compute_list_servers", {"compact": True})
+            receipts = []
+            expectations = []
             for dt in (1, 2):
                 xyz = tmp_path / f"coords-{dt}.xyz"
                 vel = tmp_path / f"velocity-{dt}.xyz"
@@ -46,7 +48,10 @@ def test_vibration_archive_stdio(tmp_path):
                     segment.update(velocity_path=vel.name, velocity_unit="angstrom/ps")
                     spec["options"].pop("displacement_bound_angstrom")
                     spec["options"].update(
-                        velocity_source="reported", sampling_interval_fs=dt, mass_weighted=False
+                        velocity_source="reported",
+                        sampling_interval_fs=dt,
+                        mass_weighted=False,
+                        kinetic_degrees_of_freedom=6,
                     )
                 _ok(
                     await _call(
@@ -87,6 +92,13 @@ def test_vibration_archive_stdio(tmp_path):
                 assert (await _call(client, tmp_path, execute=True, **spec))["status"] != "ok"
                 manifest = Path(result["manifest_path"]).read_bytes()
                 assert hashlib.sha256(manifest).hexdigest() == result["manifest_sha256"]
+                receipts.append(
+                    dict(
+                        label=f"dt-{dt}",
+                        manifest_path=result["manifest_path"],
+                        manifest_sha256=result["manifest_sha256"],
+                    )
+                )
                 metadata = json.loads(manifest)
                 assert metadata["group_labels"] == ["H", "O"]
                 assert metadata["frequency_bins"] == 33 and metadata["lag_bins"] == 64
@@ -112,6 +124,10 @@ def test_vibration_archive_stdio(tmp_path):
                     [float(row["group_0_per_thz"]) + float(row["group_1_per_thz"]) for row in rows],
                     atol=1e-14,
                 )
+                grid = np.array(spectrum["frequencies_thz"])
+                expectations.append(
+                    (grid, density, density[(grid >= 44) & (grid < 100)].sum() * grid[1])
+                )
                 peak = rows[int(np.argmax(density))]
                 assert float(peak["frequency_thz"]) == 62.5
                 assert float(peak["wavenumber_cm_inverse"]) == pytest.approx(62.5e12 / 29979245800)
@@ -130,5 +146,56 @@ def test_vibration_archive_stdio(tmp_path):
                     np.testing.assert_allclose([p["x"] for p in pts], spectrum[x])
                     np.testing.assert_allclose([p["y"] for p in pts], spectrum[y])
                     assert (dest / f"{stem}.png").read_bytes().startswith(b"\x89PNG")
+
+            for pattern in ("*.xyz", "*.db"):
+                for file in tmp_path.glob(pattern):
+                    file.unlink()
+            settings = dict(reports=receipts, frequency_edges_thz=[0, 40, 44, 100, 250, 300])
+            preview = _ok(await _call(client, tmp_path, "compare_vibrations", **settings))
+            assert preview["access"] == "read_only" and "store_path" not in preview
+            assert preview["jointly_observed_bands"] == [True, False, True, True, False]
+            assert preview["common_upper_bound_thz"] == 250
+            assert preview["reports"][0]["kinetic_temperature_k"] is None
+            assert preview["reports"][1]["kinetic_temperature_k"] == pytest.approx(
+                archive["kinetic_temperature_k"]
+            )
+            assert preview["reports"][1]["kinetic_temperature_k"] > 0
+            assert {"velocity_source", "mass_weighted", "frequency_bin_width_thz"} <= set(
+                preview["varying_settings"]
+            )
+            saved = _ok(
+                await _call(
+                    client,
+                    tmp_path,
+                    "compare_vibrations",
+                    execute=True,
+                    destination="overlay",
+                    **settings,
+                )
+            )
+            assert saved["reports"] == preview["reports"]
+            overlay = json.loads((tmp_path / "overlay" / "velocity-power.plot.json").read_bytes())
+            for i, (row, dataset, expected) in enumerate(
+                zip(saved["reports"], overlay["datasets"], expectations, strict=True)
+            ):
+                assert row["normalization_bin_range_thz"] == [0, 500 / (i + 1)]
+                assert (
+                    row["bands"][1]["status"] == "no_bin_centers"
+                    and row["bands"][1]["power_fraction"] is None
+                )
+                assert row["bands"][2]["power_fraction"] == pytest.approx(expected[2])
+                np.testing.assert_allclose([p["x"] for p in dataset["points"]], expected[0])
+                np.testing.assert_allclose([p["y"] for p in dataset["points"]], expected[1])
+            assert saved["reports"][1]["bands"][-1]["power_fraction"] is None
+            (tmp_path / "report-1" / "analysis.json").write_text("{}")
+            refused = await _call(
+                client,
+                tmp_path,
+                "compare_vibrations",
+                execute=True,
+                destination="changed",
+                **settings,
+            )
+            assert refused["status"] != "ok" and not (tmp_path / "changed").exists()
 
     asyncio.run(invoke())
