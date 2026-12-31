@@ -8,7 +8,7 @@ import json
 import math
 from collections import Counter
 from copy import deepcopy
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import numpy as np
 from scipy.constants import Avogadro, Boltzmann, R, atm
@@ -663,6 +663,42 @@ def _exchange(row, reaction, p, ensembles, conformers):
     )
 
 
+def _verify_thermal_source(spec: dict[str, Any], record: dict[str, Any], role: str) -> None:
+    """Validate caller pins on every use, including cached or shared parses."""
+    if "expected_sha256" in spec and spec["expected_sha256"] != record["sha256"]:
+        raise ValueError(role + "_source_revision_mismatch")
+    if "expected_segment_sha256" in spec and (
+        not spec["expected_segment_sha256"]
+        or spec["expected_segment_sha256"] != record["segment"].get("segment_sha256")
+    ):
+        raise ValueError(role + "_segment_revision_mismatch")
+    if "candidate_id" in spec and (
+        not spec["candidate_id"] or spec["candidate_id"] != record.get("echoed_candidate_id")
+    ):
+        prefix = "" if role in ("frequency", "stationary") else role + "_"
+        raise ValueError(prefix + "candidate_title_missing_or_mismatched")
+
+
+def _single_point_alignment(
+    point: dict[str, Any], mapping: list[int], numbers: list[int], reference: list[list[float]], limit: float,
+) -> float:
+    """Check all fixed-nuclei orientations, including the ones before the energy."""
+    if any(type(index) is not int for index in mapping) or sorted(mapping) != list(range(len(numbers))):
+        raise ValueError("single_point_atom_map_not_bijective")
+    maximum = 0.0
+    for atoms, positions in point["frames"]:
+        if len(atoms) != len(numbers) or [atoms[i] for i in mapping] != numbers:
+            raise ValueError("single_point_state_or_atoms_mismatch")
+        coords = np.asarray(positions, dtype=float)
+        if coords.shape != (len(atoms), 3) or not np.isfinite(coords).all():
+            raise ValueError("single_point_state_or_atoms_mismatch")
+        distance = _rmsd(numbers, coords[mapping], reference)
+        if not finite(distance) or distance > limit:
+            raise ValueError("single_point_geometry_mismatch")
+        maximum = max(maximum, distance)
+    return maximum
+
+
 def _bind_frequency(frequency, optimized, reference):
     if (
         frequency["sha256"] == optimized["sha256"]
@@ -776,10 +812,19 @@ def reaction_batch(engine, version, p, source, reader):
         if isinstance(cache[key], str):
             raise ValueError(cache[key])
         record = {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
+        if role in ("stationary", "single_point"):
+            _verify_thermal_source(spec, record, kind)
         if kind == "frequency":
             reference = spec["optimization"]
             optimized = read(reference, "optimization")
-            record["optimization"] = _bind_frequency(record, optimized, reference)
+            if role == "stationary":
+                _verify_thermal_source(reference, optimized, "optimization")
+            binding = _bind_frequency(record, optimized, reference)
+            if role == "stationary":
+                binding["spin_check"] = check_spin(optimized, p.get("spin_tolerance"))
+                if "candidate_id" in reference:
+                    binding["candidate_id"] = reference["candidate_id"]
+            record["optimization"] = binding
         return record
 
     conformers = []
@@ -827,11 +872,6 @@ def reaction_batch(engine, version, p, source, reader):
                     row["optimization"] = record["optimization"]
                 if "candidate_id" in conf:
                     row["candidate_id"] = conf["candidate_id"]
-                    if (
-                        not row["candidate_id"]
-                        or record.get("echoed_candidate_id") != row["candidate_id"]
-                    ):
-                        raise ValueError("candidate_title_missing_or_mismatched")
                 row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
                 if "smiles" in spec:
                     from ase.data import chemical_symbols
@@ -990,28 +1030,14 @@ def reaction_batch(engine, version, p, source, reader):
                     point = read(conf["single_point"], "single_point")
                     model = p["single_point_model"]
                     limit = model["max_rmsd_angstrom"]
-                    source_numbers, source_xyz = point["frames"][-1]
-                    mapping = conf["single_point"].get("atom_map", list(range(len(source_numbers))))
-                    if (
-                        any(type(index) is not int for index in mapping)
-                        or sorted(mapping) != list(range(len(source_numbers)))
-                        or len(source_xyz) != len(source_numbers)
-                    ):
-                        raise ValueError("single_point_atom_map_not_bijective")
-                    z = [source_numbers[i] for i in mapping]
-                    xyz = np.asarray([source_xyz[i] for i in mapping], dtype=float)
+                    if not point["frames"] or point["state"] != record["state"]:
+                        raise ValueError("single_point_state_or_atoms_mismatch")
+                    if not finite(limit) or limit <= 0:
+                        raise ValueError("single_point_geometry_mismatch")
+                    mapping = conf["single_point"].get("atom_map", list(range(len(numbers))))
+                    distance = _single_point_alignment(point, mapping, numbers, coordinates, limit)
                     if expected_masses is not None:
                         check_isotopes(expected_masses, point, mapping)
-                    if (
-                        z != spec["atomnos"]
-                        or point["state"] != record["state"]
-                        or xyz.shape != (len(z), 3)
-                        or not np.isfinite(xyz).all()
-                    ):
-                        raise ValueError("single_point_state_or_atoms_mismatch")
-                    distance = _rmsd(z, xyz, record["frames"][-1][1])
-                    if not finite(limit) or limit <= 0 or not finite(distance) or distance > limit:
-                        raise ValueError("single_point_geometry_mismatch")
                     delta = point["energy_hartree"] - record["electronic"]
                     row.update(
                         single_point={
@@ -1032,6 +1058,9 @@ def reaction_batch(engine, version, p, source, reader):
                             "basis": model["basis"],
                             "environment": model["environment"],
                             "atom_map": mapping,
+                            "frame_count": len(point["frames"]),
+                            **({"candidate_id": conf["single_point"]["candidate_id"]}
+                               if "candidate_id" in conf["single_point"] else {}),
                             "spin_check": check_spin(point, model.get("spin_tolerance", p.get("spin_tolerance"))),
                         },
                         single_point_rmsd_angstrom=distance,

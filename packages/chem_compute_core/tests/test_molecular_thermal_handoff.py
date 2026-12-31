@@ -1,0 +1,198 @@
+"""Candidate -> independent Opt/Freq/MP2 -> corrected energy -> portable table."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+from copy import deepcopy
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from jsonschema import validate
+from openpyxl import load_workbook
+
+TOOL = "visualization_molecular_analysis"
+
+
+def _outputs(engine, candidate):
+    """Synthetic OH doublet; the input title comes from the actual writer."""
+    if engine == "gaussian":
+        geometry = (
+            " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+            " Number Number Type X Y Z\n -----\n 1 8 0 0 0 0\n 2 1 0 0.97 0 0\n -----\n"
+        )
+        prefix = f"\n\n {candidate}\nCharge = 0 Multiplicity = 2\n" + geometry
+        scf = " SCF Done: E(UHF) = -75.0\n S**2 before annihilation 0.7540, after 0.7500\n"
+        end = " Normal termination of Gaussian 16\n"
+        opt = "#p HF/def2-SVP Opt" + prefix + scf + "Optimization completed.\nStationary point found.\n" + end
+        freq = (
+            "#p HF/def2-SVP Freq" + prefix + scf + " Frequencies -- 3500.00\n"
+            "Temperature 298.15 Kelvin. Pressure 1.00 Atm.\n"
+            "Sum of electronic and thermal Free Energies= -74.99\n" + end
+        )
+        sp = "#p MP2/def2-TZVP SP" + prefix + scf + " EUMP2 = -75.2\n" + end
+    else:
+        geometry = "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n O 0 0 0\n H 0.97 0 0\n\n"
+        prefix = f"\n# {candidate}\nTotal Charge Charge .... 0\nMultiplicity Mult .... 2\n" + geometry
+        scf = " *** SCF CONVERGED AFTER 5 CYCLES ***\n Expectation value of <S**2> : 0.7500\n"
+        end = "****ORCA TERMINATED NORMALLY****\n"
+        opt = (
+            "! HF def2-SVP Opt" + prefix + scf + "THE OPTIMIZATION HAS CONVERGED\n"
+            "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\nFINAL SINGLE POINT ENERGY -75.0\n"
+            "OPTIMIZATION RUN DONE\n" + end
+        )
+        modes = "".join(f"{i}: {v}.00 cm**-1\n" for i, v in enumerate([0] * 5 + [3500]))
+        freq = (
+            "! HF def2-SVP Freq" + prefix + scf + "VIBRATIONAL FREQUENCIES\n" + modes
+            + "NORMAL MODES\nTemperature ... 298.15 K\nPressure ... 1.00 atm\n"
+            "Final Gibbs free energy ... -74.99 Eh\nFINAL SINGLE POINT ENERGY -75.0\n" + end
+        )
+        sp = "! MP2 def2-TZVP SP" + prefix + scf + "MP2 TOTAL ENERGY: -75.2 Eh\nFINAL SINGLE POINT ENERGY -75.2\n" + end
+    return (opt, freq, sp), geometry, end
+
+
+@pytest.fixture(scope="module")
+def analysis(tmp_path_factory):
+    root = tmp_path_factory.mktemp("thermal-project")
+    evidence = tmp_path_factory.mktemp("thermal-evidence")
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+    })
+    ids = itertools.count(2)
+
+    def invoke(name, **kw):
+        return call_mcp_tool(process, name, kw, next(ids))
+
+    try:
+        initialize_mcp(process)
+        assert "visualization" in invoke("chem_compute_list_servers", compact=True)["servers"]
+        catalog = invoke("chem_compute_list_tools", server="visualization", tool=TOOL, detail="input")
+        schema = catalog["tools"][0]["inputSchema"]
+
+        def call(**kw):
+            args = dict(kw, project_root=str(root))
+            validate(args, schema)
+            receipt = invoke("chem_compute_call_tool", server="visualization", tool=TOOL, arguments=args)
+            assert receipt["call_status"] == "ok", receipt
+            return receipt["result"]["result"]
+
+        yield root, call
+    finally:
+        process.communicate(timeout=20)
+
+
+def _example(engine, case):
+    skill = "chem-gaussian-real-compute-runbook" if engine == "gaussian" else "chem-orca"
+    return skill_example(skill, TOOL, case=case)["arguments"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_thermal_source_reused_and_exported_through_stdio(analysis, engine):
+    root, call = analysis
+    (root / "oh.xyz").write_text("2\nOH\nO 0 0 0\nH 0.97 0 0\n")
+    setup = dict(route="# HF/def2-SVP Opt", nprocshared=1, memory="512MB") if engine == "gaussian" else (
+        dict(keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
+    )
+    seed, = call(
+        operation="conformer_inputs", engine=engine, source_path="oh.xyz", output_stem="oh-" + engine,
+        parameters=dict(smiles="[OH]", charge=0, multiplicity=2, rmsd_angstrom=0.01, degeneracies=[1], **setup),
+    )["candidates"]
+    key = seed["candidate_id"]
+    assert key in (root / seed["artifact"]["path"]).read_text()
+    review = _example(engine, "thermal_sources")
+    sources = review["parameters"]["sources"]
+    raw, geometry, end = _outputs(engine, key)
+    paths = [root / source["path"] for source in sources]
+    for path, text in zip(paths, raw, strict=True):
+        path.write_text(text)
+    summary = call(**review)
+    assert summary["source_counts"] == {"available": 3, "blocked": 0}
+    opt, freq, sp = [row["thermal_source"] for row in summary["rows"]]
+    assert all(item["candidate_id"] == key for item in (opt, freq, sp))
+    request = _example(engine, "thermal_correction")
+    conf = request["parameters"]["species"]["OH"]["conformers"][0]
+    conf.update(freq)
+    conf["optimization"].update(opt)
+    conf["single_point"].update(sp)
+    result = call(**request)
+    row, = result["conformers"]
+    assert result["status"] == "complete" and result["parse_count"] == 3
+    assert row["optimization"]["spin_check"]["observed"] == 0.75
+    assert row["candidate_id"] == row["single_point"]["candidate_id"] == row["optimization"]["candidate_id"] == key
+    assert row["electronic_shift_hartree"] == pytest.approx(-0.2)
+    assert row["g_hartree"] == pytest.approx(-75.19)
+    assert result["reactions"][0]["delta_g_kj_mol"] == pytest.approx(0)
+    for fmt in ("json", "xlsx"):
+        file = root / f"{engine}-thermal.{fmt}"
+        saved = call(operation="export_data", document=result, format=fmt, output_path=file.name)
+        assert saved["sha256"] == hashlib.sha256(file.read_bytes()).hexdigest()
+    assert json.loads((root / f"{engine}-thermal.json").read_text())["conformers"] == [row]
+    book = load_workbook(root / f"{engine}-thermal.xlsx")
+    headings, values = book["Conformers"].values
+    exported = dict(zip(headings, values, strict=True))
+    assert exported["g_hartree"] == pytest.approx(-75.19)
+    assert exported["candidate_id"] == key and sp["expected_sha256"] in exported["single_point"]
+    assert opt["expected_sha256"] in exported["optimization"]
+    book.close()
+
+    # A changed file must fail even when the same segment and energy remain readable.
+    paths[0].write_text(raw[0] + "\n")
+    assert call(**request)["conformers"][0]["reason"] == "optimization_source_revision_mismatch"
+    pinned = deepcopy(review)
+    pinned["parameters"]["sources"][0]["segment_index"] = 0
+    pinned["parameters"]["sources"].append(dict(sources[0], **opt))
+    reread = call(**pinned)
+    assert reread["parsed_source_count"] == 3
+    assert reread["rows"][-1]["reason"] == "reviewed_source_revision_mismatch"
+    assert "thermal_source" not in reread["rows"][-1]
+    paths[0].write_text(raw[0])
+    paths[2].write_text(raw[2].replace("0.97", "1.59").replace(end, geometry + end))
+    assert call(**request)["conformers"][0]["reason"] == "single_point_source_revision_mismatch"
+    conf["single_point"] = call(**review)["rows"][2]["thermal_source"]
+    rejected = call(**request)
+    assert rejected["conformers"][0]["reason"] == "single_point_geometry_mismatch"
+    assert rejected["status"] == "blocked" and "delta_g_kj_mol" not in rejected["reactions"][0]
+    paths[2].write_text(raw[2])
+    conf["single_point"] = sp
+    assert call(**request)["reactions"] == result["reactions"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_thermal_pins_and_spin_are_checked_per_case_even_on_cache_hits(analysis, engine):
+    root, call = analysis
+    key = "1" * 64
+    raw, _, _ = _outputs(engine, key)
+    request = _example(engine, "thermal_correction")
+    params = request["parameters"]
+    member = params["species"]["OH"]["conformers"][0]
+    for item, sample in zip((member["optimization"], member, member["single_point"]), raw, strict=True):
+        (root / item["path"]).write_text(sample)
+    cases = [dict(id="baseline", engine=engine, parameters=params)]
+    reasons = []
+    for role in ("optimization", "frequency", "single_point"):
+        for field, reason in (("expected_sha256", role + "_source_revision_mismatch"),
+                              ("expected_segment_sha256", role + "_segment_revision_mismatch"),
+                              ("candidate_id", ("" if role == "frequency" else role + "_")
+                               + "candidate_title_missing_or_mismatched")):
+            model = deepcopy(params)
+            candidate = model["species"]["OH"]["conformers"][0]
+            source = candidate if role == "frequency" else candidate[role]
+            source[field] = "0" * 64
+            cases.append(dict(id=f"{role}-{field}", engine=engine, parameters=model))
+            reasons.append(reason)
+    query = dict(operation="reaction_free_energies", parameters=dict(cases=cases, workers=2))
+    panel = call(**query)
+    assert panel["parsed_sources"] == 3
+    assert panel["runs"][0]["status"] == "complete"
+    assert [run["conformers"][0]["reason"] for run in panel["runs"][1:]] == reasons
+    assert call(**query)["reused_sources"] == 3
+    opt = root / member["optimization"]["path"]
+    opt.write_text(raw[0].replace("0.7500", "1.7500"))
+    assert call(**request)["conformers"][0]["reason"] == "spin_missing_or_outside_tolerance"
+    opt.write_text(raw[0])
+    freq = root / member["path"]
+    freq.write_text(raw[1].replace("3500.00", "-3500.00"))
+    assert call(**request)["conformers"][0]["reason"] == "stationary_point_modes_invalid"
+    freq.write_text(raw[1])
+    assert call(**request)["status"] == "complete"

@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Callable
 from itertools import pairwise
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -112,9 +114,10 @@ def _recovery(result, reason):
     return []
 
 
-def _rmsd(numbers, left, right):
+def _rmsd(numbers: list[int], left: ArrayLike, right: ArrayLike) -> float:
     a, b = Atoms(numbers=numbers, positions=left), Atoms(numbers=numbers, positions=right)
-    minimize_rotation_and_translation(a, b)
+    align: Callable[[Atoms, Atoms], None] = minimize_rotation_and_translation
+    align(a, b)
     return float(np.sqrt(np.mean(np.sum((a.positions - b.positions) ** 2, axis=1))))
 
 
@@ -177,7 +180,7 @@ def species_changes(
     }
 
 
-def check_spin(record, tolerance):
+def check_spin(record: dict[str, Any], tolerance: float | None) -> dict[str, Any]:
     target = (record["state"][1] ** 2 - 1) / 4
     value = record.get("s2")
     result = dict(expected=target, observed=value, tolerance=tolerance)

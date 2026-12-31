@@ -327,6 +327,16 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 将已有 Multiwfn 结果作为谱线归属的附加证据时，在 `spectra_batch` 单项给 `wavefunction_path`、`wavefunction_sha256` 和 `assignment_evidence`，在 `native_assignments` 各项给 `result_path`、`result_sha256` 和谱线 `index`。文件替换导致摘要不符时，先复核波函数与报告的来源，再更新归属项。
 
+下面用 OH 双重态的优化、独立频率和 MP2 单点作自参照。先核对三行输出，把 `thermal_source` 按顺序合并进第二例的 `optimization`、构象本身和 `single_point`。保留简并度与各项显式容差。若优化的 FINAL 能量尚未核实，先检查收敛后的最终求能和终止标志。摘要变动、自旋和能量表核查见[分子交接](../chem-gaussian-real-compute-runbook/references/workflows.md#复用已核对的优化频率和单点输出)。
+
+```json mcp=visualization_molecular_analysis case=thermal_sources
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"orca","path":"oh-opt.out","level":"FINAL"},{"engine":"orca","path":"oh-freq.out","level":"FINAL"},{"engine":"orca","path":"oh-sp.out","level":"MP2"}]}}}
+```
+
+```json mcp=visualization_molecular_analysis case=thermal_correction
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"orca","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.out","optimization":{"path":"oh-opt.out","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.out"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}
+```
+
 构象精修后可用独立频率输出做热化学。`reaction_free_energies` 中构象的 `path` 和 `segment_index` 指向频率段，`optimization={"path":"opt.out","segment_index":0,"max_rmsd_angstrom":0.001}` 指向完成的优化段。同一文件可选不同计算段。必要时在 `optimization.atom_map` 按频率原子顺序列出零基优化源行。高精度 `single_point.atom_map` 同样按目标原子顺序列出零基单点源行。`candidate_id` 对照频率或合并日志输入回显的候选注释。`reference="1M"` 要求来源输出的压力与该温度下理想气体等效压力一致。若输出为 1 atm，设 `reference="1atm"` 并按目标标准态换算。
 
 在 `spectra_batch` 的 `parameters.comparisons` 提供 `left`、`right`（零基光谱位置）、`pairs`（XLSX Sticks 表的零基索引）和 `assignment_evidence`。仅计算同类、同轴已配对谱线的位移，可用 `max_abs_delta` 检查阈值。Multiwfn `family="crosscheck"` 用 `parameters.detail="compact"` 看电荷求和、轨道网格范数、RDG 映射和产物摘要，回查原子细项用 `full`。

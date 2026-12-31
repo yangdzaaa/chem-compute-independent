@@ -47,6 +47,9 @@ def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
     workers = p.get("workers", 1)
+    handoff = p.get("include_thermal_sources", False)
+    if type(handoff) is not bool:
+        raise ValueError("include_thermal_sources_requires_boolean")
     if not sources or type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("sources_and_one_to_four_workers_required")
     page = None
@@ -80,6 +83,10 @@ def summaries(service, request):
         }
         result = parsed.copy()
         try:
+            if result["status"] == "available" and "expected_sha256" in spec and (
+                "sha256" not in result or spec["expected_sha256"] != result["sha256"]
+            ):
+                raise ValueError("reviewed_source_revision_mismatch")
             if (
                 result["status"] == "available"
                 and "expected_segment_sha256" in spec
@@ -96,6 +103,17 @@ def summaries(service, request):
             ):
                 raise ValueError("candidate_title_missing_or_mismatched")
             row.update(result)
+            # A manifest of stream parts has no single file for thermal reuse.
+            # Bind the observed segment, not the default (moving) last job.
+            if handoff and result["status"] == "available" and "sha256" in result:
+                ref = dict(
+                    path=spec["path"], segment_index=result["segment"],
+                    expected_sha256=result["sha256"],
+                    expected_segment_sha256=result["reviewed_segment"]["sha256"],
+                )
+                if result.get("echoed_candidate_id"):
+                    ref["candidate_id"] = result["echoed_candidate_id"]
+                row["thermal_source"] = ref
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
         return row
@@ -106,7 +124,9 @@ def summaries(service, request):
     operation_keys = {}
     for key, spec in unique.items():
         parsing_spec = (
-            {k: v for k, v in spec.items() if k not in ("candidate_id", "expected_segment_sha256")}
+            {k: v for k, v in spec.items() if k not in (
+                "candidate_id", "expected_sha256", "expected_segment_sha256",
+            )}
             if isinstance(spec, dict)
             else spec
         )

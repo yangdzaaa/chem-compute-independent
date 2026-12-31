@@ -238,6 +238,22 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 ## 构象热力学与光谱
 
+### 复用已核对的优化、频率和单点输出
+
+以下 OH 双重态用独立的优化、频率和 MP2 单点作自参照，只核对交接与记账。示例方法与容差不构成推荐。先执行 `output_summaries`，将三个 `rows[].thermal_source` 分别合并进第二例构象的 `optimization`、构象本身和 `single_point`，保留各处的容差与简并度。若从 `conformer_inputs` 开始，可在首例每个来源填写实际回显的 `candidate_id`。只在单文件结果可用时给出交接对象，分片清单或失败行不能作为完整日志传递。
+
+```json mcp=visualization_molecular_analysis case=thermal_sources
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"gaussian","path":"oh-opt.log","level":"SCF"},{"engine":"gaussian","path":"oh-freq.log","level":"SCF"},{"engine":"gaussian","path":"oh-sp.log","level":"MP2"}]}}}
+```
+
+```json mcp=visualization_molecular_analysis case=thermal_correction
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.log","optimization":{"path":"oh-opt.log","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.log"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}
+```
+
+交接对象将 `segment_index`、整文件 `expected_sha256`、所选段 `expected_segment_sha256` 和能识别的候选回显一起交给下游。它们标识输入，不代表驻点或方法合格。遇到 `*_revision_mismatch` 时重新核对改动的文件和计算段，不能只替换摘要。设有 `spin_tolerance` 时，独立优化也要有符合要求的末步自旋证据。若 `single_point_geometry_mismatch`，检查单点作业中每张定核坐标表的原子顺序与几何，不能用后来追加的末帧替代求能结构。
+
+只对通过的构象核查 `electronic_shift_hartree`（单点能减频率参考电子能）和 `g_hartree`，不能重复加热修正。将完整 `molecular.reaction.v1` 文档传给 `export_data` 的 `document`，选择 `format="xlsx"` 和项目相对 `output_path`，在 Conformers 页核对修正值及各段来源。自参照的 ΔG = 0 不能证明方法准确。[ORCA 6.1 热化学与电子能修正](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)
+
 设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。

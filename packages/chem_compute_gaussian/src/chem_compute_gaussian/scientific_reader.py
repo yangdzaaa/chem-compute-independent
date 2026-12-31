@@ -1,6 +1,7 @@
 """Lossless last-segment scientific quantities for shared analysis documents."""
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
@@ -25,7 +26,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v39"
+VERSION = "gaussian.scientific-reader.v40"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -264,6 +265,8 @@ def read_scientific(
         segment, previous, scope = selected_segment(text, segment_index, include_previous=bool(irc_role))
         selected = int(scope["segment_index"])
         source = {**scope}
+        if irc_role in ("stationary", "frequency", "optimization", "single_point"):
+            source["segment_sha256"] = hashlib.sha256(segment.encode()).hexdigest()
         parser = Gaussian
     if parser is Gaussian and contains_orca_output(segment):
         raise ValueError("gaussian_log_contains_orca_output")
