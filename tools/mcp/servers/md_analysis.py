@@ -898,6 +898,7 @@ def tools() -> list[ToolSpec]:
                 },
                 "lammps_current":object_schema({
                     **dump_segment,
+                    "prepared_fixed_charge_sha256":digest | {"description":"Project data binding for sorted IDs, atom types and fixed charges at six significant digits. All frames must retain identical recorded charges."},
                     "particles":{"type":"integer","minimum":2,"maximum":250000},
                     "production_start_ps":{"type":"number","minimum":0},
                     "by_atom_type":{"type":"boolean"},

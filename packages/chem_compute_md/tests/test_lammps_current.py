@@ -142,7 +142,7 @@ def test_current_stdio(tmp_path):
     asyncio.run(invoke())
 
 
-def test_project_handoff(tmp_path):
+def test_project_handoff(tmp_path, monkeypatch):
     from chem_compute_md.lammps_project import (
         LammpsProjectEngine,
         inspect_deck,
@@ -184,10 +184,66 @@ def test_project_handoff(tmp_path):
     source = adapter.parse(tmp_path, args)["lammps_current"]
     assert source == {
         key: fixture[key] for key in ("particles", "expected_last_step", "native")
-    } | dict(trajectory=str(path))
+    } | dict(
+        trajectory=str(path),
+        prepared_fixed_charge_sha256=plan["input_data"]["prepared_fixed_charge_sha256"],
+    )
     series, info = current_inputs(tmp_path.joinpath, source)
     assert info["step_range"] == [0, 155]
     np.testing.assert_allclose(series["observable"][8:], _expected()[:24])
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def measure(binding):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_transport_properties",
+                arguments=dict(
+                    project_root=str(tmp_path),
+                    temperature_k=300,
+                    method="green_kubo",
+                    property="conductivity",
+                    max_lag=8,
+                    lammps_current=binding,
+                ),
+            )
+        )
+
+    bound = measure(source)
+    assert bound["status"] == "ok", str(bound)[:500]
+    assert (
+        bound["result"]["current_source"]["prepared_fixed_charge_sha256"]
+        == source["prepared_fixed_charge_sha256"]
+    )
+    raw = path.read_text()
+    for changed in (
+        raw.replace(" 0.8 ", " 0.4 ").replace(" -0.8 ", " -0.4 "),
+        raw.replace("\n2 2 ", "\n3 2 "),
+        raw.replace("\n1 1 ", "\n1 2 "),
+    ):
+        path.write_text(changed)
+        bad = measure(source)
+        assert bad["status"] == "error" and "prepared LAMMPS" in str(bad)
+    path.write_text(raw.replace(" 0.8 ", " 0.4 ").replace(" -0.8 ", " -0.4 "))
+    unbound = source.copy()
+    del unbound["prepared_fixed_charge_sha256"]
+    alternate = measure(unbound)
+    assert np.max(np.abs(bound["result"]["running_estimate"])) > 0
+    np.testing.assert_allclose(
+        alternate["result"]["running_estimate"],
+        np.array(bound["result"]["running_estimate"]) * 0.25,
+    )
+    # Compare fixed-charge assignments at dump precision, without substituting the data values.
+    precise = data.replace(" 0.8 ", " 0.80000027 ").replace(" -0.8 ", " -0.80000027 ")
+    plan["input_data"] = inspect_lammps_data(precise.encode(), plan)
+    path.write_text(raw)
+    rounded = adapter.parse(tmp_path, args)["lammps_current"]
+    recorded, _ = current_inputs(tmp_path.joinpath, rounded)
+    np.testing.assert_array_equal(recorded["observable"], series["observable"])
     plan["records_current"] = False
     assert "lammps_current" not in adapter.parse(tmp_path, args)
 

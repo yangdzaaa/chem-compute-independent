@@ -373,6 +373,7 @@ def inspect_lammps_data(content, protocol):
         not np.isfinite(atoms.arrays["masses"]).all() or np.any(atoms.arrays["masses"] <= 0)
     ):
         raise ValueError("LAMMPS data contains invalid masses")
+    from chem_compute_md.lammps_current import fixed_charge_digest
     from chem_compute_md.trajectory_sources import lammps_id_type_sha256
 
     order = np.argsort(ids)
@@ -380,6 +381,11 @@ def inspect_lammps_data(content, protocol):
         status="parsed",
         id_type_sha256=lammps_id_type_sha256(ids[order].tolist(), types[order].tolist())
         if np.all(types > 0)
+        else None,
+        prepared_fixed_charge_sha256=fixed_charge_digest(
+            zip(ids[order], types[order], strict=True), charges[order]
+        )
+        if charges is not None and np.all(types > 0) and np.any(charges)
         else None,
         sha256=hashlib.sha256(content).hexdigest(),
         atoms=len(ids),
@@ -551,6 +557,10 @@ class LammpsProjectEngine(NativeProjectEngine):
             and handoff["lammps_production"]["fixed_cell"]
         ):
             analysis_inputs["lammps_current"] = dict(**trace, particles=data["atoms"])
+            if data.get("prepared_fixed_charge_sha256"):
+                analysis_inputs["lammps_current"]["prepared_fixed_charge_sha256"] = data[
+                    "prepared_fixed_charge_sha256"
+                ]
         return {
             "status": "ok",
             "output_parsed": True,

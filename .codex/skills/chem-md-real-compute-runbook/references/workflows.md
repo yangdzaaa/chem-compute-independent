@@ -783,6 +783,8 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 **用 LAMMPS 的实测速度计算电导率。** 已回收含 `dump frames all custom 5 a.dump id type x y z q vx vy vz` 的等间隔全体系轨迹时，优先直接传入项目分析给出的 `lammps_current`。这是待核对的读取参数，不是电流已经验证的结论。旧记录可复制项目返回的 `trajectory`、`native` 和 `expected_last_step` 并补全 `particles`。有续段时在 `continuations` 按时间列出各段这三项。`particles` 用核对后的体系总原子数，不能只传溶质或单种离子；需恒定周期盒、固定电荷且体系电中性。不用位置差分代替速度，不把压浴或只含位置的轨迹交给该入口。
 
+若回执含 `prepared_fixed_charge_sha256` 请一并保留。按升序 ID 逐粒子核对类型与 data 中的静态电荷（六位有效数字，兼容普通文本 dump），再逐帧检查原始 q 不变；电流始终使用 dump 中保存的值，不从准备输入补值。未提供该字段的手工来源只验证轨迹内部一致性。同样中性的另一套力场不等价。
+
 ```json mcp=md_analysis_transport_properties case=lammps_current
 {
   "project_root":".","method":"green_kubo","property":"conductivity","temperature_k":300,

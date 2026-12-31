@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
@@ -19,6 +19,14 @@ from .thermo_log import _conversion
 from .trajectory_stream import _identity
 
 Array = NDArray[np.float64]
+
+
+def fixed_charge_digest(order: Iterable[tuple[int, int]], charges: Array) -> str:
+    """Compare project data to ordinary LAMMPS custom dumps at their default precision."""
+    digest = hashlib.sha256()
+    for (atom_id, atom_type), q in zip(order, charges, strict=True):
+        digest.update(f"{atom_id} {atom_type} {q or 0:.6g}\n".encode("ascii"))
+    return digest.hexdigest()
 
 
 def _box(read: Callable[[], str]) -> Array:
@@ -107,6 +115,7 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
     groups: dict[str, array[float]] = {}
     members: dict[str, NDArray[np.int64]] = {}
     charges = None
+    prepared = source.get("prepared_fixed_charge_sha256")
     previous = None
     box = None
     identity = None
@@ -132,6 +141,10 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
                     box, identity, charges = cell, order, values[:, 0].copy()
                     if not np.any(charges) or abs(math.fsum(charges)) > 1e-6:
                         raise ValueError("require a neutral system with nonzero charges")
+                    if prepared and fixed_charge_digest(order, charges) != prepared:
+                        raise ValueError(
+                            "dump differs from prepared LAMMPS IDs, types or fixed charges"
+                        )
                     if source.get("by_atom_type"):
                         types = np.asarray([v for _, v in order])
                         labels = np.unique(types)
@@ -222,6 +235,12 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         current_unit="e nm/ps",
         scope="All fixed charges times recorded velocities, not a current density. Time from step times dt; position images do not determine velocities. Check full-system selection, clock, equilibrium, ensemble and sampling separately.",
     )
+    if prepared:
+        info["prepared_fixed_charge_sha256"] = prepared
+        info["prepared_charge_check"] = (
+            "Sorted IDs, types and fixed charges matched data at six significant digits. "
+            "Currents use measured dump values, unchanged and checked in every frame."
+        )
     if groups:
         result["current_contributors"] = {key: selected(a) for key, a in groups.items()}
         info["contributor_basis"] = (
