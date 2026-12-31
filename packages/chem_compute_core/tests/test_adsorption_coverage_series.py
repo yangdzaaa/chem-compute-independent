@@ -80,6 +80,9 @@ def test_coverage_mcp_chooses_no_unrequested_isomer_or_missing_count(tmp_path):
         isolated = call_mcp_tool(process, FREE, only, 5)["che_profile"]["coverage_energy_table"]
         row, = isolated["rows"]
         assert row["average_static_ev"] == pytest.approx(-0.2) and row["incremental_static_ev"] is None
+        profile["coverage_series"]["plot"] = "incremental_g_ev"
+        missing = call_mcp_tool(process, FREE, only, 7)["che_profile"]["coverage_energy_table"]["plot"]
+        assert missing["status"] == "unavailable" and "document" not in missing
         profile["coverage_series"]["sites_per_adsorbate"] = 2
         rejected = call_mcp_tool(process, FREE, only, 6)
         assert "coverage_exceeds_declared_site_capacity" in str(rejected.get("blockers"))
@@ -101,3 +104,84 @@ def test_coverage_mcp_chooses_no_unrequested_isomer_or_missing_count(tmp_path):
             row["sites"] = {"another": 1}
         with pytest.raises(ValueError):
             che_profile(case, data["che_profile"])
+
+
+def test_coverage_scatter_from_archive_and_reopen(tmp_path):
+    import csv
+
+    tmp_path = tmp_path / "project"
+    tmp_path.mkdir()
+
+    data = configurations(tmp_path)
+    profile = data["che_profile"]
+    cfg = profile["coverage_series"]
+    cfg["plot"] = "incremental_g_ev"
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path.parent / "data"))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        first = call_mcp_tool(process, FREE, data, 2)
+        assert first["status"] == "ok", first.get("blockers")
+        plot = first["che_profile"]["coverage_energy_table"]["plot"]
+        document = plot["document"]
+        assert document["kind"] == "scatter"
+        assert "Incremental" in document["y_axis"]["label"]
+        curve, = document["datasets"]  # no silent reference overlay
+        assert curve["source"]["point_sources"]["H2*"]["increment_status"] == "choose_previous_configuration"
+        assert [p["y"] for p in curve["points"]] == [pytest.approx(.06), pytest.approx(.11), None, None]
+
+        cfg["predecessors"] = {"H2*": "alt"}
+        profile["conditions"].append(profile["reference"])
+        reply = call_mcp_tool(process, FREE, data, 3)
+        plot = reply["che_profile"]["coverage_energy_table"]["plot"]
+        document = plot["document"]
+        biased, reference = document["datasets"]
+        assert [p["x"] for p in biased["points"]] == [.25, .25, .5, 1.]
+        assert biased["points"][2]["y"] == pytest.approx(-.19)
+        assert reference["points"][2]["y"] == pytest.approx(-.34)
+        inputs = biased["source"]["input_identity"]["coverage"]
+        row = next(x for x in inputs["baseline"]["rows"] if x["state_id"] == "alt")
+        origin = row["static_sources"]["adsorbed"]
+        assert origin["source_dir"] == "alt"
+        assert biased["source"]["point_sources"]["H2*"]["from_state"] == "alt"
+        assert biased["points"][-1]["y"] is None
+        cfg["plot"] = "average_g_ev"
+        average = call_mcp_tool(process, FREE, data, 4)["che_profile"]["coverage_energy_table"]["plot"]
+        assert average["figure_identity"] != plot["figure_identity"]
+        assert average["document"]["datasets"][0]["points"][2]["y"] == pytest.approx(-.04)
+
+        def invoke(i, operation, **kwargs):
+            args = dict(operation=operation, path="coverage.plot.json", project_root=str(tmp_path), **kwargs)
+            req = dict(server="visualization", tool="visualization_scientific_plot", arguments=args)
+            return call_mcp_tool(process, "chem_compute_call_tool", req, i)["result"]
+
+        saved = invoke(5, "save", document=document)
+        assert saved.get("figure_identity") == plot["figure_identity"], saved
+        (tmp_path / "alt" / "OUTCAR").unlink()
+        reopened = invoke(6, "load")
+        assert reopened["document"] == document
+        rendered = invoke(7, "export", output_stem="coverage", formats=["svg"])
+        assert rendered.get("status") == "exported", rendered
+        assert (tmp_path / "coverage.svg").stat().st_size > 1000
+        table = invoke(8, "export", output_stem="coverage", format="csv")
+        assert table.get("figure_identity") == saved["figure_identity"], table
+        with (tmp_path / "coverage.csv").open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 8
+        assert rows[2]["point_id"] == "H2*" and float(rows[2]["y"]) == pytest.approx(-.19)
+        assert rows[2]["source.from_state"] == "alt"
+        assert rows[3]["y"] == "" and rows[3]["source.increment_status"] == "missing_previous_count"
+        assert rows[2]["source.artifact_sha256"] == biased["source"]["point_sources"]["H2*"]["artifact_sha256"]
+        assert rows[2]["source.potential_v"] == "0.15" and rows[6]["source.potential_v"] == "0.0"
+        assert rows[2]["source.scale"] == "RHE" and rows[2]["source.metric"] == "incremental_g_ev"
+        assert rows[2]["figure_identity"] == plot["figure_identity"]
+
+        edited = reopened["document"]
+        edited["title"] = "Revised title"
+        saved_edit = invoke(9, "save", document=edited, base_sha256=reopened["sha256"])
+        revised = invoke(10, "export", output_stem="revised", format="csv")
+        assert revised["figure_identity"] == saved_edit["figure_identity"] != saved["figure_identity"]
+        edited["datasets"][0]["points"][2]["y"] = -1
+        invoke(11, "save", document=edited, base_sha256=saved_edit["sha256"])
+        blocked = invoke(12, "export", output_stem="changed", format="csv")
+        assert "coverage_plot_source_mismatch" in str(blocked)
+        assert not (tmp_path / "changed.csv").exists()

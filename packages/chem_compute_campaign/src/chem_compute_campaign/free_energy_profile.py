@@ -689,6 +689,12 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
             {name: (value.electrons, value.protons) for name, value in config.counts.items()},
             series, reference.model_dump(), config.reference_ref, temperature,
         )
+        if config.coverage_series.plot:
+            from .free_energy_coverage_plot import coverage_plot
+
+            chart["coverage_energy_table"]["plot"] = coverage_plot(
+                chart["coverage_energy_table"], lookup, config, baseline["method_profile"],
+            )
     if config.potential_comparison is not None:
         chart["potential_comparison"] = compare_potentials(
             config.potential_comparison, series, temperature,

@@ -2,7 +2,7 @@
 
 import math
 from collections import defaultdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from chem_compute_core.energy_evidence import same_evidence_value
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +22,11 @@ class CoverageSeries(BaseModel):
     sites_per_adsorbate: Positive
     site_basis_ref: str = Field(pattern=r"\S")
     adsorbate_counts: dict[str, Positive] = Field(min_length=1, max_length=24)
+    plot: Literal["cell_g_ev", "average_g_ev", "incremental_g_ev"] | None = Field(
+        default=None, description="Editable scatter of one Gibbs metric against occupied fraction "
+        "for the explicit CHE conditions only. Save coverage_energy_table.plot.document "
+        "with visualization_scientific_plot; export format=csv for source points.",
+    )
     predecessors: dict[str, str] = Field(
         default_factory=dict, description="State ID to selected state at exactly one fewer adsorbate. "
         "Required for an increment if several previous configurations were selected.",
@@ -129,4 +134,4 @@ def coverage_table(
         ))
     return dict(status="partial" if partial else "ok", scope="selected_configurations_not_ground_state_search",
                 unit="eV", temperature_k=temperature, reference_ref=reference_ref, support=support,
-                selection=cfg.model_dump(), rows=output, missing_states=missing)
+                selection=cfg.model_dump(exclude_none=True), rows=output, missing_states=missing)

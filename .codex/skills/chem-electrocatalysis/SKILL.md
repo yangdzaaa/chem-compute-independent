@@ -201,6 +201,25 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 属于指定构型，不表示自动找到了最低能排布、过渡态或平衡覆盖度。
 不同晶胞尺寸、位点规则或温度分开制表。
 
+**出图和交接**：在 `coverage_series` 内加 `"plot":"incremental_g_ev"`
+（或选 `average_g_ev`、`cell_g_ev` 之一）。读取
+`che_profile.coverage_energy_table.plot.document`，不要取外层的路径或能级图。
+横轴为已占位点比例，纵轴为所选自由能（eV），同一覆盖度的不同构型各保留一点。
+只画 `conditions` 的显式工况；参考条件如也要画，加入该列表。缺前态的增量留空，
+所有增量都缺失时无图。用 `visualization_scientific_plot` 的 `save` 将该文档
+存到项目相对路径 `coverage.plot.json`；可用 `load` 重开、改样式后按返回的
+`sha256` 作为 `base_sha256` 保存。以下为导出参数片段（另给同一 `project_root`）：
+
+```json
+{"operation":"export","path":"coverage.plot.json","output_stem":"coverage","format":"csv"}
+```
+
+得到 `coverage.csv`，另一次把 `"format":"csv"` 换成 `"formats":["svg","pdf"]`
+出图。源表按保存的输入重验原始坐标和来源，不采用显示偏移、缩放或隐藏设置，
+不重新读取 OUTCAR，也不证明原文件没有更新。用 `point_id` 在首组
+`source.input_identity.coverage.baseline.rows` 中回查对应 `state_id`、校正与原始档案；
+改动点值后不能冒充原计算表导出。
+
 ### 从裸面起算第一步，不另填零能量态
 
 沿用上面已核验的合成例，在 `che_profile` 中加入

@@ -30,7 +30,7 @@ def tools() -> list[ToolSpec]:
         "project_root": {"type": "string"}, "path": {"type": "string"},
         "task_id": {"type": "string"}, "figure_id": {"type": "string"},
         "task": {"type": "object", "description": "Same read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep."},
-        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep only: editable plot (default) or CSV table at path."},
+        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
@@ -228,6 +228,16 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 document = plots.process(document, arguments["dataset_id"], SpectrumProcessing.model_validate(arguments["processing"]))
                 return {"status": "saved", **plots.save(path, document, base_sha256=revision)}
             stem = arguments.get("output_stem") or str(Path(path).with_suffix("")) + "." + document.identity()[:12]
+            if operation == "export" and arguments.get("format") == "csv":
+                from chem_compute_campaign.free_energy_coverage_plot import coverage_csv
+
+                if arguments.get("formats"):
+                    raise ValueError("choose_coverage_csv_or_image_formats")
+                output = stem + ".csv"
+                result = files.save(output, {"type": "file", "format": "text",
+                    "content": coverage_csv(document), "base_sha256": arguments.get("base_sha256")})
+                return {"status": "exported", "path": output, "sha256": result["hash"],
+                        "figure_identity": document.identity(), "source_revision": revision}
             return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview", formats=arguments.get("formats"))}
         elif operation == "save":
             document = ScientificPlot.model_validate(arguments["document"])
