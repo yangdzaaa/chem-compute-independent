@@ -161,12 +161,14 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
 
         # Synthetic headers exercise the element/order checks, not licensed potential data.
         potential = project / "POTCAR"
-        potential.write_text(
-            "".join(
+
+        def headers(elements):
+            return "".join(
                 f"TITEL = PAW_PBE {s} 01Jan2000\nVRHFIN ={s}: s1\nEnd of Dataset\n"
-                for s in ("Cu", "C", "O")
+                for s in elements
             )
-        )
+
+        original = headers(["Cu", "C", "O"])
         full = destination.with_name("co-checked")
         inputs = dict(
             write_args,
@@ -175,6 +177,28 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
             project_root=str(project),
             workdir=str(full),
         )
+        for explicit in (True, False):
+            missing = dict(inputs)
+            if not explicit:
+                missing.pop("potcar_path")
+            for write in (False, True):
+                rejected = run(compiler, **dict(missing, write=write))
+                assert rejected["status"] == "BLOCK"
+                assert rejected["blockers"] == [
+                    "potcar_source_missing" if explicit else "inline_poscar_preview_requires_deferred_potcar"
+                ]
+                assert not rejected["files_written"] and not full.exists()
+        for invalid, blocker in (
+            (headers(["Cu", "O", "C"]), "potcar_symbol_order_mismatch"),
+            (original.removesuffix("End of Dataset\n"), "potcar_dataset_terminator_mismatch"),
+        ):
+            potential.write_text(invalid)
+            for write in (False, True):
+                rejected = run(compiler, **dict(inputs, write=write))
+                assert rejected["status"] == "BLOCK" and blocker in rejected["blockers"]
+                assert not rejected["files_written"] and not full.exists()
+                assert "TITEL" not in str(rejected)
+        potential.write_text(original)
         compiled = run(compiler, **inputs)
         assert compiled["status"] == "compiled", compiled.get("blockers")
         assert (full / "POSCAR").read_text() == poscar

@@ -472,7 +472,7 @@ def _read_input_sources(
                 }
             ) from None
         exists = source_path.exists()
-        if (name == "POTCAR" and inline_poscar is not None and not arguments.get("write")
+        if (name == "POTCAR" and inline_poscar is not None
                 and not exists and (arguments.get(field) or not native_tasks)):
             reason = "potcar_source_missing" if arguments.get(field) else "inline_poscar_preview_requires_deferred_potcar"
             raise _InputCompilationBlocked({
@@ -672,40 +672,16 @@ def _readback_compiled_inputs(
     workdir,
     defer_potcar,
     write,
-    poscar_path,
-    potcar_path,
+    order,
     potential_family,
-    native_potcar,
-    potcar_assembly,
-    copied_files,
+    require_complete,
     planned,
     family,
 ):
-    from servers.vasp_input_checks import (
-        vasp_potcar_verify_order,
-        vasp_validate_input_set,
-        verify_potcar_order_bytes,
-    )
+    from servers.vasp_input_checks import vasp_potcar_verify_order, vasp_validate_input_set
     from servers.vasp_input_contracts import build_vasp_input_bundle_submit_handoff
 
     if not write:
-        # Only inspect the bytes selected for this plan. The destination may
-        # contain a different, perfectly valid calculation.
-        if "POSCAR" not in planned or "POTCAR" not in planned:
-            return None, None, None
-        order = verify_potcar_order_bytes(
-            {**arguments, "require_complete": (
-                arguments.get("poscar_content") is not None or native_potcar or potcar_assembly is not None
-            )},
-            planned["POSCAR"], planned["POTCAR"],
-            poscar_path=poscar_path if "POSCAR" in copied_files else None,
-            potcar_path=potcar_path,
-        )
-        if order["status"] != "ok":
-            raise _InputCompilationBlocked({
-                "status": "BLOCK", "blockers": order["problems"], "potcar_order": order,
-                "files_written": False, "can_promote_to_success": False,
-            })
         return None, order, None
 
     input_summary = (
@@ -729,7 +705,7 @@ def _readback_compiled_inputs(
                 "potcar_path": str(checked_potcar),
                 "potential_family": potential_family,
                 "potential_mapping": arguments.get("potential_mapping"),
-                "require_complete": native_potcar or potcar_assembly is not None,
+                "require_complete": require_complete,
             }
         )
         if checked_poscar.exists()
@@ -766,6 +742,10 @@ def _validate_and_publish_inputs(
     incar_template_metadata,
     incar_annotation_warnings,
     missing_incar_parameter_reasons,
+    *,
+    poscar_path,
+    potcar_path,
+    require_complete,
 ):
     if write:
         try:
@@ -837,6 +817,22 @@ def _validate_and_publish_inputs(
                 "missing_incar_parameter_reasons": missing_incar_parameter_reasons,
             }
         ) from None
+    # Check the same planned bytes in preview and write mode, before creating
+    # the destination. A post-publication failure would leave a mixed deck.
+    order = None
+    if "POSCAR" in planned and "POTCAR" in planned:
+        from servers.vasp_input_checks import verify_potcar_order_bytes
+
+        order = verify_potcar_order_bytes(
+            {**arguments, "require_complete": require_complete},
+            planned["POSCAR"], planned["POTCAR"],
+            poscar_path=poscar_path, potcar_path=potcar_path,
+        )
+        if order["status"] != "ok":
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": order["problems"], "potcar_order": order,
+                "files_written": False, "can_promote_to_success": False,
+            })
     publication = None
     if write:
         try:
@@ -852,7 +848,7 @@ def _validate_and_publish_inputs(
             ) from None
         except AuthorizationTicketRootPolicyError as exc:
             raise _InputCompilationBlocked({"status": "BLOCK", "blockers": [exc.code]}) from None
-    return publication
+    return publication, order
 
 
 def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
@@ -1049,7 +1045,8 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         ibrion = incar_values(planned["INCAR"].decode("utf-8", "replace")).get("IBRION")
         if ibrion in {"5", "6"}:
             review = displacement_review(planned["POSCAR"].decode("utf-8", "replace"), ibrion)
-    publication = _validate_and_publish_inputs(
+    require_complete = inline_poscar is not None or native_potcar or potcar_assembly is not None
+    publication, order = _validate_and_publish_inputs(
         arguments,
         workdir_path,
         workdir,
@@ -1061,18 +1058,18 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         incar_template_metadata,
         incar_annotation_warnings,
         missing_incar_parameter_reasons,
+        poscar_path=poscar_path if "POSCAR" in copied_files else None,
+        potcar_path=potcar_path,
+        require_complete=require_complete,
     )
     input_summary, potcar_summary, submit_handoff = _readback_compiled_inputs(
         arguments,
         workdir,
         defer_potcar,
         write,
-        poscar_path,
-        potcar_path,
+        order,
         potential_family,
-        native_potcar,
-        potcar_assembly,
-        copied_files,
+        require_complete,
         planned,
         family,
     )

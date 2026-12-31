@@ -290,7 +290,7 @@ Available operations include:
 1. 调用本地 `vasp_recommend_task_settings`，给出 `workdir`、`backend="local"`、`task_family="adsorption"`，将选中的**完整** `candidates[i]` 对象赋给 `modeling_candidate`。若选的是裸板生成结果，则用 `task_family="slab"`。不要同时传 `structure_path`、自填分组或依赖结构路径的磁序。工具不会读取同目录的 POSCAR 代替候选。
 2. 建模程序可能将三维模拟胞记为全周期。确认 a、b 是物理周期方向且沿 c 跨越真空后，传 `periodic_boundary_flags=[true,true,false]`，并按目标精度给出 `maximum_reciprocal_spacing_inv_angstrom`。核对 `modeling_source.snapshot_pbc`、`output_sha256`（结构快照）与从 1 开始的基底、吸附物行号。角色自定义或法向不符时先核对原子映射或使用显式文件。
 3. 将 `application_plan.preview_parameters` 整体传给 `vasp_input_bundle_compile`，补上项目根 `project_root` 和全新目录 `workdir`。确认 `structure_identity.source_sha256` 等于推荐的 `structure_sha256`（内联 POSCAR 字节，不是快照摘要）。保持元素块顺序，逐块核对赝势。如果需要新约束，`preview_requires_vaspkit_402` 只表示计划，预览 POSCAR 尚未写入新冻结标记。已有冻结组应显示 `preserve_existing`。Cu 示例应有 27 个 Cu、CO 两行，底层固定 9 个 Cu，CO 不固定。
-4. 检查网格、偶极设置和 INCAR 逐项依据。只有获准后再物化。沿用 `defer_potcar=true` 时只有部分输入，不能提交。另行核对合法 POTCAR、哈希、完整输入及预检。候选摘要只能检查结构内容，不能证明来源或科学资格。
+4. 检查网格、偶极设置和 INCAR 逐项依据。只有获准后再物化。沿用 `defer_potcar=true` 时只有部分输入，不能提交。另行核对合法 POTCAR、哈希、完整输入及预检。提供本地势文件时，预览和写入均会在发布前检查计划的元素块顺序。若出现 `potcar_symbol_order_mismatch`，按 POSCAR 的元素块顺序重新组装势文件，不要为匹配势文件而重排原子行。候选摘要只能检查结构内容，不能证明来源或科学资格。
 
 For elasticity, `strain_matrices` changes meaning between generation and fitting.
 Check the [matrix conventions](scientific-operations.md#elastic-matrix-conventions)
