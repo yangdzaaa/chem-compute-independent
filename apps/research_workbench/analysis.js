@@ -117,17 +117,36 @@ function changeProject(){
   clearResults();
   $("status").textContent = draft ? "已恢复本项目草稿" : "";
   $("result").textContent = active ? "请选择操作。" : "请选择项目和操作。";
-  const url = new URL(location.href);
-  for (const key of ["task","file","history"]) {
-    if (active && entry.get("project") === active && entry.get(key)) url.searchParams.set(key, entry.get(key));
-    else url.searchParams.delete(key);
-  }
-  if (active) url.searchParams.set("project",active);
-  else url.searchParams.delete("project");
-  history.replaceState(null,"",url);
-  url.searchParams.delete("file"); url.searchParams.delete("history");
-  $("workbench").href = "./" + url.search;
+  updateReadLink();
   updateControls();
+}
+// Rebuild only the confirmed, read-only selector. Form edits, exports and
+// failed reads must never become actions when the tab is reopened.
+function updateReadLink(){
+  const url = new URL(location.href);
+  url.search = "";
+  const params = url.searchParams;
+  if (active) params.set("project",active);
+  const local = path => path && !/^(?:[\\/]|[a-z]:)/i.test(path) && !path.split(/[\\/]/).includes("..");
+  if (analysisBinding) {
+    const {task_id,source_path,engine,segment_index} = analysisBinding;
+    if (local(task_id) && !source_path) params.set("task",task_id);
+    if (!task_id && local(source_path) && /\.(log|out|fchk?|hess)$/i.test(source_path)) {
+      params.set("file",source_path);
+      params.set("engine",engine);
+      if (segment_index != null) params.set("segment_index",segment_index);
+    }
+  } else if (revision) {
+    if (local(revision.path) && /\.json$/i.test(revision.path)) params.set("file",revision.path);
+  } else if (active && entry.get("project") === active) {
+    for (const key of ["task","file","history","engine","segment_index"]) {
+      if (entry.has(key) && local(entry.get(key))) params.set(key,entry.get(key));
+    }
+  }
+  history.replaceState(null,"",url);
+  const back = new URL(url);
+  for (const key of ["file","history","engine","segment_index"]) back.searchParams.delete(key);
+  $("workbench").href = "./" + back.search;
 }
 $("project").addEventListener("change",changeProject);
 for (const id of ["path","document"]) $(id).addEventListener("input",updateControls);
@@ -202,6 +221,9 @@ function requestBody(){
         (analysisBinding.task_id && analysisBinding.task_id !== $("task").value.trim()) ||
         (analysisBinding.source_path && analysisBinding.source_path !== body.source_path))
       throw new Error("来源已切换，请先重新读取。");
+    if (body.segment_index !== undefined && body.segment_index !== analysisBinding.segment_index)
+      throw new Error("来源段号已切换，请先重新读取。");
+    delete body.segment_index;
     delete body.source_path;
     body.analysis_binding = analysisBinding;
   }
@@ -231,6 +253,7 @@ async function refreshRestoredDocument(project, path, receipt, epoch) {
     }
     savedText = $("document").value = JSON.stringify(data.document,null,2);
     revision = {path, hash:data.sha256};
+    updateReadLink();
     $("status").textContent = "历史版本已恢复，编辑内容已同步";
   } catch {
     if (active === project && epoch === generation) {
@@ -312,7 +335,8 @@ async function execute(body,automaticLog=false){
       if (result.analysis_binding) {
         const binding = result.analysis_binding;
         if (binding.project_id !== project || binding.analysis_id !== loaded.analysis_id || binding.engine !== loaded.engine ||
-            binding.task_id !== body.task_id || binding.source_path !== (body.operation === "import" ? body.source_path : undefined))
+            binding.task_id !== body.task_id || binding.segment_index !== body.segment_index ||
+            binding.source_path !== (body.operation === "import" ? body.source_path : undefined))
           throw new Error("来源与当前项目不一致。");
         analysisBinding = binding;
         $("task").value = binding.task_id || "";
@@ -322,9 +346,14 @@ async function execute(body,automaticLog=false){
       if (["orca","gaussian"].includes(loaded.engine)) $("engine").value = loaded.engine;
       savedText = $("document").value = JSON.stringify(loaded,null,2);
       revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256} : null;
+      if (revision && body.operation === "load") {
+        $("source").value = $("task").value = "";
+        updateReadLink();
+      } else if (result.analysis_binding) updateReadLink();
     } else if (result.sha256 && body.operation==="save") {
       revision = {path:body.path,hash:result.sha256};
       savedText = $("document").value;
+      updateReadLink();
     }
     const artifacts=result.artifacts || result.result?.artifacts || (result.result?.path ? [result.result] : []);
     for(const artifact of artifacts){
@@ -409,6 +438,14 @@ void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
       $("operation").value = "field"; $("source").value = file;
     } else if (/\.(log|out|fchk?|hess)$/i.test(file)) {
       $("operation").value = "import"; $("source").value = file;
+      if (entry.has("segment_index")) {
+        const index = entry.get("segment_index");
+        if (!/^\d+$/.test(index) || !Number.isSafeInteger(Number(index))) {
+          $("status").textContent = "日志段号无效，请核对来源。";
+          return;
+        }
+        $("options").value = JSON.stringify({segment_index:Number(index)});
+      }
       $("engine").value = explicit ? engine : /\.(out|hess)$/i.test(file) ? "orca" : "gaussian";
     } else { $("status").textContent = "请选择已保存的分析文档、计算输出或 CUBE 文件。"; return; }
     chooseOperation(); submit(requestBody,!explicit && /\.(log|out)$/i.test(file));

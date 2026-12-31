@@ -16,7 +16,7 @@ async function open(query, failures=[], data={ atomnos:[1] }) {
   }
   const location = new URL("http://localhost/analysis.html?project=A&" + query);
   const context = vm.createContext({ location, URL, URLSearchParams, Option: class {},
-    history: { replaceState() {} }, document: { getElementById: get },
+    history: { replaceState(_data,_title,url) { location.href = url.href; } }, document: { getElementById: get },
     window: { addEventListener() {}, confirm: () => false },
     fetch: async (url, init) => {
       if (!init) return { json: async () => ({ projects: ["A","B"].map(id => ({id, name:"same", root:id})) }) };
@@ -25,7 +25,7 @@ async function open(query, failures=[], data={ atomnos:[1] }) {
       const error = failures.shift();
       if (error) return {ok:false,status:400,json:async()=>({error})};
       const doc = { analysis_id:"analysis.a", engine:body.engine || "orca", data };
-      const binding = { project_id:"A", engine:doc.engine, analysis_id:doc.analysis_id };
+      const binding = { project_id:url.split("/")[3], engine:doc.engine, analysis_id:doc.analysis_id, segment_index:body.segment_index };
       const result = body.operation === "from_task" ? { result:doc, analysis_binding:{...binding, task_id:body.task_id} }
         : body.operation === "import" ? { document:doc, analysis_binding:{...binding, source_path:body.source_path} }
         : body.operation === "load" ? { document:doc, sha256:"version1" } : { result:{} };
@@ -248,4 +248,58 @@ test("unknown log with empty native summary is not presented as a completed anal
   assert.match(unknown.get("status").textContent,/未识别/);
   assert.equal(unknown.get("document").value,"");
   assert.equal(unknown.calls.length,1);
+});
+
+test("reopen follows the last successful read per project, never a previous task or export action", async () => {
+  const {get,context}=await open("task=old&history=1&output_path=no");
+  const url=()=>context.location.searchParams;
+  const file="day 2/run + b#.out";
+  get("operation").value="import";
+  get("engine").value="gaussian";
+  get("source").value=file;
+  await context.execute(context.requestBody());
+  assert.equal(url().get("file"),file);
+  assert.equal(url().get("engine"),"gaussian");
+  for (const key of ["task","history","output_path"]) assert.equal(url().has(key),false);
+  assert.equal(get("workbench").href,"./?project=A");
+  get("project").value="B";context.changeProject();
+  assert.equal(url().has("file"),false);
+  await context.execute({operation:"from_task",task_id:"new"});
+  assert.equal(url().get("task"),"new");
+  assert.equal(get("workbench").href,"./?project=B&task=new");
+  get("project").value="A";context.changeProject();
+  const reopened=await open(url().toString());
+  assert.equal(reopened.calls[0].body.source_path,file);
+  assert.equal(reopened.calls[0].body.engine,"gaussian");
+  await context.execute({operation:"load",path:"copy.json"});
+  assert.equal(url().get("file"),"copy.json");
+  assert.equal(get("source").value,"");
+  const previous=context.location.href;
+  context.fetch=async()=>({ok:false,status:400,json:async()=>({error:"missing"})});
+  await context.execute({operation:"import",source_path:"other.log",engine:"gaussian"});
+  assert.equal(context.location.href,previous);
+});
+
+test("a specific log segment reopens intact and never duplicates the bound selector", async () => {
+  const {get,context}=await open("file=first.log");
+  get("source").value="series.log";
+  get("options").value='{"segment_index":0}';
+  await context.execute(context.requestBody());
+  const fresh=await open(context.location.searchParams.toString());
+  assert.equal(fresh.calls[0].body.segment_index,0);
+  fresh.get("operation").value="tables";
+  const body=fresh.context.requestBody();
+  assert.equal(body.analysis_binding.segment_index,0);
+  assert.equal(body.segment_index,undefined);
+  fresh.get("options").value='{"segment_index":1}';
+  assert.throws(()=>fresh.context.requestBody(),/来源/);
+  assert.equal((await open("file=bad.log&segment_index=x")).calls.length,0);
+});
+
+test("absolute and parent-relative paths never become bookmarks even on a malformed success", async () => {
+  const {context}=await open("task=old");
+  for (const path of ["/private/one.json","C:\\data\\two.json","../three.json"]) {
+    await context.execute({operation:"load",path});
+    assert.equal(context.location.search,"?project=A");
+  }
 });
