@@ -3390,6 +3390,30 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
     misleading = inspect(sources=by_title)
     assert misleading["followup_review"]["status"] == "blocked"
     assert misleading["rows"][0]["reason"] == "candidate_title_missing_or_mismatched"
+
+    def review_sheet(document, name):
+        file = f"{stem}-{name}.xlsx"
+        call(operation="export_data", document=document, output_path=file, format="xlsx")
+        workbook = load_workbook(root / file, read_only=True)
+        columns, *entries = workbook["Followup links"].values
+        workbook.close()
+        return [dict(zip(columns, values, strict=True)) for values in entries]
+
+    (rejected,) = review_sheet(misleading, "blocked")
+    assert (
+        rejected["status"] == "blocked"
+        and rejected["reason"] == misleading["followup_review"]["reason"]
+    )
+    assert not rejected["role"] and not rejected["degeneracy"]
+    lines = review_sheet(summary, "all")
+    assert [line["output"] for line in lines] == [None, 2, 4, None, 3, 1]
+    assert [line["degeneracy"] for line in lines] == [1, 1, 1, 3, 3, 3]
+    assert [line["role"] for line in lines[:3]] == ["optimization", "frequency", "single_point"]
+    assert lines[0]["source_candidate_id"] == "0" * 64 and lines[0]["candidate_id"] == first
+    assert lines[0]["max_rmsd_angstrom"] == 0.001 and lines[0]["energy_hartree"] is None
+    assert lines[2]["energy_hartree"] == pytest.approx(-75.2)
+    assert lines[4]["expected_sha256"] == summary["rows"][2]["sha256"]
+    assert all(line["scientifically_qualified"] is False for line in lines)
     members = result["conformers"]
     assert [m["candidate_id"] for m in members] == [first, second]
     assert [m["degeneracy"] for m in members] == [1, 3]
@@ -3459,7 +3483,10 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
         evidence = [json.loads(row[headers.index("followup_summary")]) for row in rows]
         workbook.close()
         assert all(item["sha256"] == saved["sha256"] for item in evidence)
-        assert [item["use_single_point"] for item in evidence] == [False] * (index * 2) + [True, True]
+        assert [item["use_single_point"] for item in evidence] == [False] * (index * 2) + [
+            True,
+            True,
+        ]
 
     def invalid_summary(**updates):
         changed = deepcopy(request)

@@ -60,6 +60,41 @@ def _population_tables(
     return summaries, populations
 
 
+def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    """One line per source, including a parent not listed in this child batch."""
+    links = document["followup_review"]
+    context = {"analysis_id": document["analysis_id"], "status": links["status"], "reason": links.get("reason"),
+               "engine": links.get("engine"), "scientifically_qualified": False}
+    if links["status"] != "linked":
+        yield context
+        return
+    for index, (match, member) in enumerate(zip(links["matches"], links["conformers"], strict=True)):
+        title = member["candidate_id"]
+        if title != match["candidate_id"]:
+            raise ValueError("followup_export_candidate_mismatch")
+        for role in ("optimization", "frequency", "single_point"):
+            if role == "single_point" and role not in member:
+                continue
+            ref = member if role == "frequency" else member[role]
+            evidence = {}
+            if role != "optimization":
+                output = match["outputs"][role]
+                if type(output) is not int or not 1 <= output <= len(document["rows"]):
+                    raise ValueError("followup_export_output_mismatch")
+                row = document["rows"][output - 1]
+                if (ref.get("candidate_id") != title or row.get("status") != "available"
+                        or any(ref.get(k) != row["thermal_source"].get(k) for k in (
+                            "path", "candidate_id", "expected_sha256", "expected_segment_sha256",
+                            "segment_index", "atom_map"))):
+                    raise ValueError("followup_export_output_mismatch")
+                evidence = {"output": output, "level": row["level"], "energy_hartree": row.get("energy_hartree")}
+            yield {
+                **ref, **evidence, **context, "role": role, "conformer_index": index,
+                "source_candidate_id": ref.get("candidate_id"), "candidate_id": title,
+                "degeneracy": member["degeneracy"],
+            }
+
+
 def molecular_sheets(book, document):
     def table(name: str, columns: list[str], rows: Iterable[dict[str, Any]]) -> None:
         sheet = book.create_sheet(name)
@@ -647,6 +682,15 @@ def molecular_sheets(book, document):
             ],
             output_rows,
         )
+        if "followup_review" in document:
+            table(
+                "Followup links",
+                ["status", "reason", "engine", "conformer_index", "candidate_id", "degeneracy",
+                 "role", "output", "path", "segment_index", "source_candidate_id", "atom_map",
+                 "max_rmsd_angstrom", "level", "energy_hartree", "expected_sha256", "expected_segment_sha256",
+                 "task_id", "task_analysis_id", "calculation_id", "scientifically_qualified", "analysis_id"],
+                _followup_rows(document),
+            )
         if reviews:
             table(
                 "Optimization review",
