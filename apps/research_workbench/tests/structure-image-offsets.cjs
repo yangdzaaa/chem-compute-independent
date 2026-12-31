@@ -27,6 +27,7 @@ exports.checkOffsets = async function (page, checkpoint = async () => {}) {
   const check = async (count, distance) => {
     await frames();
     assert.match(await page.locator(".wb-selection-info").innerText(), /H #2 .*offset \[-1,0,0\]/);
+    assert.deepEqual(await stage.locator(".wb-periodic-site-note:visible").allTextContents(), ["#2 [-1,0,0]"]);
     const readings = await stage.locator(".wb-measurement-label, .axis-label").allTextContents();
     assert.deepEqual(readings.filter(t => /^\d+\.\d+/.test(t)), Array(count).fill(distance + " Å"));
   };
@@ -41,10 +42,16 @@ exports.checkOffsets = async function (page, checkpoint = async () => {}) {
   await button("重做").click(); await check(2, "1.8000");
   await checkpoint("redo", "1.8000 Å");
 
+  const labels = page.getByLabel("原子标签", { exact: true });
+  await labels.selectOption("Symbol"); await frames();
+  assert.equal(await stage.locator(".wb-periodic-site-note:visible").count(), 0);
+  await labels.selectOption("Index"); await check(2, "1.8000");
+
   // An explicit pick of the home cell is not a minimum-image request.
   await button("清除测量").click();
   // Bringing the sidebar control into view may scroll the whole stage.
   await frames();
+  assert.equal(await stage.locator(".wb-periodic-site-note").count(), 0);
   const [moved, home] = await centers();
   await pick([home[0] - (home[0] - moved[0]) * 8 / 6.2, home[1]]);
   await frames();

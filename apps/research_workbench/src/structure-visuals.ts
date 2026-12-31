@@ -122,6 +122,7 @@ export async function exportPng(viewer: NativeViewer, options: ImageOptions): Pr
     const position = new Vector3();
     tjs.scene.traverse((object: any) => {
       if (!object.isCSS2DObject || !object.element) return;
+      if (object.userData.periodicSiteNote && !options.labels) return;
       for (let parent = object; parent; parent = parent.parent) if (!parent.visible) return;
       const style = getComputedStyle(object.element);
       if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return;
@@ -131,7 +132,8 @@ export async function exportPng(viewer: NativeViewer, options: ImageOptions): Pr
       const fontSize = parseFloat(style.fontSize) || 14;
       const scale = height / size.y;
       context.font = `${style.fontWeight} ${fontSize * scale}px ${style.fontFamily}`;
-      const x = (position.x + 1) * width / 2, y = (1 - position.y) * height / 2;
+      const offsetY = object.userData.periodicSiteNote ? parseFloat(style.marginTop) * scale : 0;
+      const x = (position.x + 1) * width / 2, y = (1 - position.y) * height / 2 + offsetY;
       const textWidth = context.measureText(text).width, padding = 3 * scale;
       if (style.backgroundColor !== "rgba(0, 0, 0, 0)") { context.fillStyle = style.backgroundColor; context.fillRect(x - textWidth / 2 - padding, y - fontSize * scale / 2 - padding, textWidth + 2 * padding, fontSize * scale + 2 * padding); }
       context.fillStyle = style.color; context.textAlign = "center"; context.textBaseline = "middle";

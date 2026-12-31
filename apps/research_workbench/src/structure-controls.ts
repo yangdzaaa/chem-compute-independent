@@ -272,6 +272,9 @@ export class StructureControls {
     avr.applyState({ backgroundColor: this.background.value, atomLabelType: this.labels.value }, { redraw: "labels" });
     avr.cellManager.showCell = this.cell.checked; avr.cellManager.showAxes = this.axes.checked;
     this.viewer.guiManager.atomLegend && (this.viewer.guiManager.atomLegend.style.display = "none");
+    for (const child of this.measurements.children) {
+      if (child.userData.periodicSiteNote) child.visible = this.labels.value === "Index";
+    }
     this.elementLegend.hidden = !this.legend.checked;
     this.stage.style.background = this.background.value;
     this.stage.classList.toggle("wb-dark-stage", this.background.value === "#202734");
@@ -395,6 +398,21 @@ export class StructureControls {
     label.title = sites.map(site => `${atoms.attributes.atom.chem_compute_site_id[site.index]} + [${site.offset}]`).join(" → ");
     const object = new CSS2DObject(label); object.position.copy(positions.reduce((sum, p) => sum.add(p), new Vector3()).divideScalar(positions.length));
     this.measurements.add(line, object);
+    // WEAS highlights the real site. Identify only the measured copies,
+    // once per image even when several measurements share the endpoint.
+    sites.forEach((site, i) => {
+      if (!site.offset.some(Boolean)) return;
+      const text = `#${site.index + 1} [${site.offset}]`;
+      if (this.measurements.getObjectByName(text)) return;
+      const tag = document.createElement("span");
+      tag.className = "wb-measurement-label wb-periodic-site-note";
+      tag.textContent = text;
+      Object.assign(tag.style, { marginTop: "-22px", fontSize: "11px", whiteSpace: "nowrap", pointerEvents: "none" });
+      const note = new CSS2DObject(tag);
+      note.name = text; note.userData.periodicSiteNote = true;
+      note.position.copy(positions[i]); note.visible = this.labels.value === "Index";
+      this.measurements.add(note);
+    });
     if (announce) this.notify(`跨胞测量：${value} · ${sites.map(site => `#${site.index + 1}+[${site.offset}]`).join(" → ")}`);
   }
   private clearMeasurements(): void {
