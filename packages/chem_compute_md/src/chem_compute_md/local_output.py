@@ -37,6 +37,7 @@ def parse_md_artifacts(
     energy_column: str | None = None,
     msd_fit_parameters: MsdFitParameters | None = None,
     msd_series_index: int | None = None,
+    include_msd_series: bool = False,
 ) -> ParsedResult:
     if msd_series_index is not None and (
         msd_fit_parameters is None or type(msd_series_index) is not int or msd_series_index < 0
@@ -203,6 +204,10 @@ def parse_md_artifacts(
                 series_index=msd_series_index,
             )
             diagnostic = summary["msd_fit_diagnostics"]
+            # Internal handoff only: avoid fitting or matching a decimated plot.
+            if include_msd_series and "slope" in diagnostic:
+                column = diagnostic["header_evidence"]["series_index"] + 1
+                summary["msd_points"] = [[r[0], r[column]] for r in raw_rows]
             sources = diagnostic.get("header_evidence", {}).get("unit_source", {})
             if (
                 include_plot_data

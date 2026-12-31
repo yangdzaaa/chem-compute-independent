@@ -497,11 +497,25 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_diffusion_from_msd",
-            description="Fit declared lag and MSD arrays or an inline Grace XVG series. Check labels against units and dimensions. Descriptive candidate D only, no diffusion or sampling qualification.",
+            description="Fit declared lag and MSD arrays, inline Grace XVG, or project xvg_files. Compare file slopes only with matching support and distinct declared replica lineages. Check labels against units and dimensions. Descriptive candidate D only, no diffusion or sampling qualification.",
             input_schema=object_schema(
                 {
                     "time": {"type": "array", "items": {"type": "number"}},
                     "msd": {"type": "array", "items": {"type": "number"}},
+                    "project_root": {"type":"string","minLength":1},
+                    "xvg_files": {
+                        "type":"array", "minItems":1, "maxItems":16,
+                        "description":"Read complete project MSD files. Top-level units are defaults; fit bounds always use top-level time_unit. Compare one physical observable per call. Supply both stable parent trajectory_ref and independent replica_id for conditional SEM.",
+                        "items": object_schema({
+                            "path":{"type":"string","minLength":1},
+                            "expected_sha256":digest,
+                            "replica_id":{"type":"string","minLength":1,"maxLength":96,"pattern":r"\S"},
+                            "trajectory_ref":{"type":"string","minLength":1,"maxLength":256,"pattern":r"\S"},
+                            "time_unit":{"enum":["fs","ps","ns","s"]},
+                            "msd_unit":{"enum":["nm^2","angstrom^2","m^2"]},
+                            "xvg_series_index":{"type":"integer","minimum":0,"maximum":31},
+                        }, required=["path"]),
+                    },
                     "xvg_text": {
                         "type": "string", "minLength": 1, "maxLength": 1_000_000,
                         "description": "Complete XY/NXY text including original headers. Numeric rows must already be in the supplied lag and MSD units.",
@@ -542,8 +556,14 @@ def tools() -> list[ToolSpec]:
             ) | {"oneOf": [
                 {"required": ["time", "msd"], "not": {"anyOf": [
                     {"required": ["xvg_text"]}, {"required": ["xvg_series_index"]},
+                    {"required": ["project_root"]}, {"required": ["xvg_files"]},
+                ]}},
+                {"required": ["project_root","xvg_files"], "not": {"anyOf": [
+                    {"required": ["time"]}, {"required": ["msd"]},
+                    {"required": ["xvg_text"]}, {"required": ["finite_size"]},
                 ]}},
                 {"required": ["xvg_text"], "not": {"anyOf": [
+                    {"required": ["project_root"]}, {"required": ["xvg_files"]},
                     {"required": ["time"]}, {"required": ["msd"]},
                 ]}},
             ]},
@@ -1290,6 +1310,18 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     parameters = MsdFitParameters.model_validate(
         {k: arguments[k] for k in fields if k in arguments}
     )
+    if "xvg_files" in arguments or "project_root" in arguments:
+        from chem_compute_md.msd_xvg_files import compare_files
+
+        if not arguments.get("project_root") or not arguments.get("xvg_files") or {
+            "time", "msd", "xvg_text", "finite_size"
+        }.intersection(arguments):
+            raise ValueError("ambiguous_msd_file_input")
+        result = compare_files(
+            arguments["xvg_files"], _project_paths(arguments["project_root"]).file,
+            parameters, arguments.get("xvg_series_index"),
+        )
+        return md_boundary_payload(dict(readiness=readiness, **result))
     source: JsonDict = {}
     if "xvg_text" in arguments:
         if {"time", "msd"}.intersection(arguments):

@@ -98,6 +98,25 @@ def _axis_identity(text: str) -> str:
     return _SUFFIX.sub(canonical, _plain(text))
 
 
+def msd_series_identity(evidence: dict[str, Any]) -> tuple[str, ...]:
+    """Compare observable and projection labels independently of converted units."""
+    labels = evidence["labels"]
+    index = evidence["series_index"]
+    legend = _plain(labels.get(f"s{index}", ""))
+    native = re.match(r"^(D\[.*?\])\s*=", legend)
+    group = native[1] if native else legend or f"s{index}"
+    # Keep the component in the axis declaration. Removing the entire label
+    # would equate e.g. MSD (xy) with MSD (xz) at the same dimensionality.
+    axis = _plain(labels.get("yaxis", ""))
+    return (_plain(labels.get("title", "")), _unit_free_axis(axis), group)
+
+
+def _unit_free_axis(text: str) -> str:
+    return _SUFFIX.sub(
+        lambda m: "" if _unit(next(v for v in m.groups() if v is not None)) else m[0], text
+    ).strip()
+
+
 def describes_msd(text: str) -> bool:
     return bool(_MSD.search(_plain(text)))
 
