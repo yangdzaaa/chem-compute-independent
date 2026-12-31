@@ -5733,3 +5733,170 @@ def test_reaction_solvent_footprint_is_scoped_to_equation(analysis, engine):
     assert valid["delta_g_kj_mol"] == pytest.approx(
         runs["explicit"]["reactions"][0]["delta_g_kj_mol"]
     )
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_reaction_balance_distinguishes_declarations_and_reservoir_terms(analysis, engine):
+    from chem_compute_core.molecular_reactions import KJ
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    request = batch(root, engine)
+    p = request["parameters"]
+    del p["species"]["ts"]
+    # Synthetic nonlinear 2 CHO -> C2H2O2 has one fewer solution particle.
+    p["species"]["dimer"] = dict(
+        atomnos=[6, 8, 1] * 2,
+        charge=0,
+        multiplicity=1,
+        role="minimum",
+        conformers=[dict(path="dimer.out", degeneracy=1)],
+    )
+    dimer = (
+        (root / "reactant.out")
+        .read_text()
+        .replace("-112.5", "-224.96")
+        .replace("-112.46", "-224.91")
+    )
+    if engine == "gaussian":
+        dimer = dimer.replace("Multiplicity = 2", "Multiplicity = 1").replace(
+            " 3 1 0 1.08 0 0\n",
+            " 3 1 0 1.08 0 0\n 4 6 0 0 1.5 0\n 5 8 0 2.8 1.5 0\n 6 1 0 1.08 1.5 0\n",
+        )
+        dimer = dimer.replace(
+            "Frequencies -- 400",
+            "Frequencies -- 400 500 600\n Frequencies -- 700 800 900\n Frequencies -- 1000 1100 1200",
+        )
+    else:
+        dimer = dimer.replace("Mult .... 2", "Mult .... 1").replace(
+            " H 1.08 0 0\n", " H 1.08 0 0\n C 0 1.5 0\n O 2.8 1.5 0\n H 1.08 1.5 0\n"
+        )
+        modes = "".join(f"{i}: {max(0, i - 5) * 100}.00 cm**-1\n" for i in range(18))
+        dimer = (
+            dimer.split("VIBRATIONAL FREQUENCIES")[0]
+            + "VIBRATIONAL FREQUENCIES\n"
+            + modes
+            + "NORMAL MODES"
+            + dimer.split("NORMAL MODES")[1]
+        )
+    (root / "dimer.out").write_text(dimer)
+    broken = deepcopy(p["species"]["product"])
+    broken["conformers"][0]["path"] = "missing.out"
+    p["species"]["broken"] = broken
+    p["reactions"] = [
+        dict(label="associate", reactants={"reactant": 2}, products={"dimer": 1}),
+        dict(label="unequal", reactants={"reactant": 2}, products={"product": 1}),
+        dict(label="missing", reactants={"reactant": 1}, products={"broken": 1}),
+        dict(label="unknown", reactants={"reactant": 1}, products={"absent": 1}),
+    ]
+    stem = "balance-" + engine
+    call(**request, output_path=stem + ".json")
+    report = json.loads((root / (stem + ".json")).read_text())
+    valid, unbalanced, missing, unknown = report["reactions"]
+    terms = valid["balance"]["terms"]
+    assert valid["status"] == "complete", (valid, report["conformers"][3])
+    assert [item["signed_coefficient"] for item in terms] == [-2, 1]
+    assert valid["included_standard_shift_kj_mol"] == pytest.approx(
+        -report["conformers"][0]["standard_shift_hartree"] * KJ
+    )
+    assert (
+        terms[0]["used"] == 2
+        and terms[0]["g_hartree"] == report["ensembles"]["reactant"]["g_hartree"]
+    )
+    assert math.fsum(item["signed_g_hartree"] for item in terms) * KJ == pytest.approx(
+        valid["delta_g_kj_mol"]
+    )
+    assert terms[0]["included_standard_shift_kj_mol"] == pytest.approx(
+        -2 * report["conformers"][0]["standard_shift_hartree"] * KJ
+    )
+    assert valid["delta_h_kj_mol"] is None and "signed_h_hartree" not in terms[0]
+    assert unbalanced["balance"]["declared_atom_count_delta"] == {"6": -1, "8": -1, "1": -1}
+    for rejected, original in zip((unbalanced, missing, unknown), p["reactions"][1:], strict=True):
+        assert rejected["declared_reaction"] == original and rejected["status"] == "blocked"
+        assert "delta_g_kj_mol" not in rejected
+        assert all("signed_g_hartree" not in term for term in rejected["balance"]["terms"])
+    assert "g_hartree" not in missing["balance"]["terms"][1]
+    assert "declared_charge_delta" not in unknown["balance"]
+    call(operation="export_data", path=stem + ".json", format="xlsx", output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    columns, *rows = book["Reaction terms"].values
+    assert rows[0][columns.index("signed_g_hartree")] == pytest.approx(terms[0]["signed_g_hartree"])
+    assert (
+        rows[2][columns.index("g_hartree")] is not None
+        and rows[2][columns.index("signed_g_hartree")] is None
+    )
+    assert rows[5][columns.index("g_hartree")] is None
+    assert rows[-1][columns.index("ensemble_status")] == "undefined_species"
+    book.close()
+
+    p["environment"] = "Water"
+    p["solvation_model"] = "CPCM"
+    solv = "SCRF=(CPCM,Solvent=Water)" if engine == "gaussian" else "CPCM(Water)"
+    for name in ("reactant", "second", "product"):
+        path = root / (name + ".out")
+        text = path.read_text().replace("def2-SVP", "def2-SVP " + solv)
+        if name == "product":
+            text = (
+                text.replace("Charge .... 0", "Charge .... -1")
+                .replace("Mult .... 2", "Mult .... 1")
+                .replace("Charge = 0 Multiplicity = 2", "Charge = -1 Multiplicity = 1")
+            )
+        path.write_text(text)
+    del p["species"]["broken"], p["species"]["dimer"]
+    p["species"]["product"].update(charge=-1, multiplicity=1)
+    ref = dict(
+        source="synthetic fixture",
+        label="electrode",
+        electron_ev_at_zero_v=-4.2,
+        temperature_k=298.15,
+        standard_state="1M",
+        solvent="Water",
+    )
+    p["reactions"] = [
+        dict(
+            label="reduce",
+            exchange=dict(
+                kind="reduction",
+                initial="reactant",
+                final="product",
+                electrons=1,
+                protons=0,
+                reference=ref,
+            ),
+        )
+    ]
+    incomplete = deepcopy(p)
+    del incomplete["reactions"][0]["exchange"]["reference"]["electron_ev_at_zero_v"]
+    panel = call(
+        operation="reaction_free_energies",
+        parameters=dict(
+            cases=[
+                dict(id="model", engine=engine, parameters=p),
+                dict(id="missing", engine=engine, parameters=incomplete),
+            ]
+        ),
+    )
+    model, absent = [r["reactions"][0] for r in panel["runs"]]
+    assert (
+        model["balance"]["scope"] == "molecular_exchange_terms_only"
+        and model["balance"]["declared_charge_delta"] == -1
+    )
+    assert model["reduction_potential_v"] is None and model["cycle_delta_g_ev"] is not None
+    assert absent["status"] == "blocked" and "cycle_delta_g_ev" not in absent
+    call(operation="export_data", document=panel, format="xlsx", output_path=stem + "-cycle.xlsx")
+    book = load_workbook(root / (stem + "-cycle.xlsx"), read_only=True)
+    columns, available, blocked = book["Cycles"].values
+    assert available[columns.index("electrons")] == 1 and available[columns.index("protons")] == 0
+    assert available[columns.index("cycle_delta_g_ev")] == pytest.approx(model["cycle_delta_g_ev"])
+    assert (
+        available[columns.index("reduction_potential_v")] is None
+        and blocked[columns.index("cycle_delta_g_ev")] is None
+    )
+    cols, *items = book["Reaction terms"].values
+    assert [(x[cols.index("id")], x[cols.index("role")]) for x in items] == [
+        ("model", "initial"),
+        ("model", "final"),
+        ("missing", "initial"),
+        ("missing", "final"),
+    ]
+    book.close()

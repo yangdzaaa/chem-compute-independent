@@ -561,6 +561,55 @@ def _reaction_solvents(row: dict[str, Any], participants: set[str], conformers: 
             raise ValueError("mixed_reaction_solvation_keywords")
 
 
+def _molecular_terms(
+    reaction: dict[str, Any], species: dict[str, Any], ensembles: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep declared terms even on rejection. No reservoir or transition state is a molecular side."""
+    exchange = reaction.get("exchange")
+    items = []
+    if exchange is None:
+        for role, sign in (("reactants", -1), ("products", 1)):
+            if not isinstance(reaction[role], dict):
+                raise ValueError("positive_stoichiometry_required")
+            for name, count in reaction[role].items():
+                items.append((role, name, sign * count if type(count) is int and count > 0 else None))
+    else:
+        for role, sign in (("initial", -1), ("final", 1), ("reference_initial", 1), ("reference_final", -1)):
+            if role in exchange:
+                items.append((role, exchange[role], sign))
+    terms: list[dict[str, Any]] = []
+    inventory: Counter[int] = Counter()
+    charge = 0
+    known = (bool(reaction["reactants"]) and bool(reaction["products"]) if exchange is None
+             else len(items) == (2 if "reference" in exchange else 4))
+    for role, name, coefficient in items:
+        spec = species.get(name, {})
+        group = ensembles.get(name, {})
+        term: dict[str, Any] = dict(
+            role=role, species=name, signed_coefficient=coefficient,
+            ensemble_status=group.get("status", "undefined_species"), used=group.get("used"), requested=group.get("requested"),
+        )
+        terms.append(term)
+        if not spec or coefficient is None or type(spec.get("charge")) is not int or not spec.get("atomnos"):
+            known = False
+            continue
+        atoms = Counter(spec["atomnos"])
+        term.update(declared_charge=spec["charge"], declared_atom_counts={str(z): n for z, n in atoms.items()})
+        charge += coefficient * spec["charge"]
+        inventory.update({z: coefficient * n for z, n in atoms.items()})
+        for field in ("g_hartree", "h_hartree"):
+            if finite(group.get(field)):
+                term[field] = group[field]
+    balance: dict[str, Any] = {
+        "scope": "molecular_exchange_terms_only" if exchange is not None else "products_minus_reactants",
+        "terms": terms,
+    }
+    if known:
+        balance["declared_charge_delta"] = charge
+        balance["declared_atom_count_delta"] = {str(z): n for z, n in inventory.items() if n}
+    return balance
+
+
 def _reaction(row, reaction, species, ensembles, conformers):
     check_isotopes = any(
         "isotope_masses_amu" in species[name]
@@ -1524,12 +1573,27 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     for reaction in p.get("reactions", []):
         row = {"label": reaction["label"], "status": "blocked"}
         try:
+            row["balance"] = _molecular_terms(reaction, species, ensembles)
             if "exchange" in reaction:
                 _exchange(row, reaction, p, ensembles, conformers)
             else:
                 _reaction(row, reaction, species, ensembles, conformers)
+            # A rejected equation retains its inputs, not evaluated signed contributions.
+            for term in row["balance"]["terms"]:
+                coefficient = term["signed_coefficient"]
+                if "g_hartree" in term:
+                    term.update(signed_g_hartree=coefficient * term["g_hartree"],
+                                included_standard_shift_kj_mol=coefficient * shift * KJ)
+                if "h_hartree" in term:
+                    term["signed_h_hartree"] = coefficient * term["h_hartree"]
+            if "delta_g_kj_mol" in row:
+                row["included_standard_shift_kj_mol"] = math.fsum(
+                    term["included_standard_shift_kj_mol"] for term in row["balance"]["terms"]
+                )
         except ERRORS as exc:
             row["reason"] = str(exc)
+        if row["status"] == "blocked":
+            row["declared_reaction"] = deepcopy(reaction)
         reactions.append(row)
     if not reactions and not only:
         raise ValueError("reactions_required")

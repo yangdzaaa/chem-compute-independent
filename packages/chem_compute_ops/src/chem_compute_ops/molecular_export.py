@@ -158,6 +158,32 @@ def molecular_sheets(book, document):
                   "from_mo_index", "from_spin_index", "to_mo_index", "to_spin_index",
                   "cclib_coefficient", "unparsed_etsecs", "analysis_id"], entries())
 
+    def reaction_terms(runs: list[dict[str, Any]]) -> None:
+        entries = []
+        for run in runs:
+            conditions = run.get("conditions", {})
+            for reaction in run.get("reactions", []):
+                balance = reaction.get("balance", {})
+                for term in balance.get("terms", []):
+                    entries.append({
+                        **term, "id": run.get("id"), "engine": run.get("engine"), "label": reaction["label"],
+                        "reaction_status": reaction["status"], "reason": reaction.get("reason"),
+                        **{key: conditions.get(key) for key in
+                           ("temperature_k", "reference", "target", "environment", "solvation_model")},
+                        **{key: balance.get(key) for key in ("scope", "declared_charge_delta", "declared_atom_count_delta")},
+                        "analysis_id": run.get("analysis_id"),
+                    })
+        if entries:
+            table(
+                "Reaction terms",
+                ["id", "engine", "label", "reaction_status", "reason", "scope", "role", "species",
+                 "signed_coefficient", "ensemble_status", "used", "requested", "declared_charge", "declared_atom_counts",
+                 "g_hartree", "signed_g_hartree", "h_hartree", "signed_h_hartree",
+                 "included_standard_shift_kj_mol", "declared_charge_delta", "declared_atom_count_delta",
+                 "temperature_k", "reference", "target", "environment", "solvation_model", "analysis_id"],
+                entries,
+            )
+
     def path_table(runs: Iterable[dict[str, Any]]) -> None:
         from chem_compute_core.molecular_irc import irc_witnesses
 
@@ -290,7 +316,9 @@ def molecular_sheets(book, document):
                 "analysis_ids",
                 "temperature_k", "reactants", "products", "ts", "delta_g_kj_mol", "delta_h_kj_mol",
                 "forward_barrier_kj_mol", "reverse_barrier_kj_mol", "kind", "participants", "analysis_id",
-                "solvation_keywords_by_species",
+                "solvation_keywords_by_species", "declared_reaction", "electrons", "protons", "ph",
+                "reference_ph", "reference_mode", "delta_delta_g_ev", "cycle_delta_g_ev",
+                "included_standard_shift_kj_mol",
             ],
             ({**r, **context(run)} for run in runs for r in run.get("reactions", [])),
         )
@@ -323,6 +351,7 @@ def molecular_sheets(book, document):
                           for change in group.get("population_changes", [])) else [])],
                 ({**item, **row} for item in document["comparisons"] for row in item.get("population_changes", [])),
             )
+        reaction_terms(runs)
         path_table(runs)
         book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]
         if runs and all(run.get("conditions", {}).get("ensemble_only") for run in runs):
@@ -997,7 +1026,7 @@ def molecular_sheets(book, document):
             "protons",
             "analysis_ids",
             "reason",
-            "solvation_keywords_by_species",
+            "solvation_keywords_by_species", "declared_reaction", "reference_conditions", "included_standard_shift_kj_mol",
         ],
         document["reactions"],
     )
@@ -1109,6 +1138,7 @@ def molecular_sheets(book, document):
             }.items()
         ),
     )
+    reaction_terms([document])
     path_table([document])
     fragments = []
     for row in rows:
