@@ -311,7 +311,14 @@ Available operations include:
 {"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"backend":"local","workdir":"/project","task_family":"adsorption","candidate_manifest_path":"poses/adsorption_candidates.json","periodic_boundary_flags":[true,true,false],"candidate_batch":{"min_adsorbate_slab_distance":2.0,"adsorbate_source_bond_pairs":[]}}}
 ```
 
-`adsorbate_source_bond_pairs` 按原吸附物文件的零基顺序输入，单原子用空数组；有原始成键信息时可省略。按 `results` 的清单顺序复核接触距离、真空和冻结层，`invalid`、`review` 不产生编译参数。来自不同母结构或吸附物帧的候选不能当作一组位点对照。复核每项 `recommendation` 的网格和 INCAR 建议，只有预览参数中明确转交的覆盖项才会实际覆盖模板。结构优化步数默认由任务模板提供；显式选 `method_profile="relax"` 时，若推荐 `NSW` 与任务模板不同，预览会带上该值。需另选步数时，仅更新预览的 `incar_overrides.NSW` 并补充依据，保留其他覆盖项，写后检查 INCAR 生效值。只把 `preview` 项的 `application_plan.preview_parameters` 交给编译器，每项使用独立的新目录。该筛选只检查初态几何和映射，不预测弛豫能、稳定性或活性。
+`adsorbate_source_bond_pairs` 按原吸附物文件的零基顺序输入，单原子用空数组；有原始成键信息时可省略。按 `results` 的清单顺序复核接触距离、真空和冻结层，`invalid`、`review` 不产生编译参数。来自不同母结构或吸附物帧的候选不能当作一组位点对照。复核每项 `recommendation` 的网格和 INCAR 建议，只有预览参数中明确转交的覆盖项才会实际覆盖模板。结构优化步数默认由任务模板提供；显式选 `method_profile="relax"` 时，若推荐 `NSW` 与任务模板不同，预览会带上该值。需另选步数时，仅更新预览的 `incar_overrides.NSW` 并补充依据，保留其他覆盖项，写后检查 INCAR 生效值。逐项处理时，只把 `preview` 项的 `application_plan.preview_parameters` 交给编译器，每项使用独立的新目录。该筛选只检查初态几何和映射，不预测弛豫能、稳定性或活性。
+
+### 同一批初态共用参数和依据
+
+1. 从上一步取 `batch_preview_parameters`（通用入口在 `recommendation_result` 下）。若只优化部分位点，缩减 `adsorption_batch.manifest_indices`，使用原清单零基下标，不按通过筛选后的顺序重编号。被筛掉、换帧或失效的项不能直接加回。
+2. 把整份参数传给 `vasp_input_bundle_compile`，补 `project_root` 和项目内尚不存在的绝对 `workdir`，父目录应已存在。保留 `write=false`。默认 `defer_potcar=true` 只能生成部分输入。若有本地合法且已核实的同序势文件，改为 `defer_potcar=false` 并给一个 `potcar_path`。不要在清单或对话中粘贴势文件正文。
+3. 一次复核 `common` 中的 INCAR、KPOINTS，各项不同的内容看 `results`。各位点共用一份 `incar_overrides` 和中文 `parameter_reasons`；按 `missing_incar_parameter_reasons` 补齐后重新预览。若位点需要不同磁序或不同设置，改用单项方案。确认全部文件摘要和所选几何，再由用户明确批准本地写入。
+4. 保持最终预览的参数，传 `expected_batch_sha256=batch_sha256` 和 `write=true`。摘要绑定选择和拟写文件，不是授权凭证。编译器在临时目录逐项写入、回读，通过后一起发布到 `workdir/inputs/<results[i].directory>`。核实 `input_check`；`partial` 不具备提交条件，`compiled` 也只表示本地输入生成和检查完成。不得据此提交作业。已有目的目录不会覆盖。
 
 For elasticity, `strain_matrices` changes meaning between generation and fitting.
 Check the [matrix conventions](scientific-operations.md#elastic-matrix-conventions)

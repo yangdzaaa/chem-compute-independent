@@ -109,6 +109,36 @@ def vasp_structure_selection_properties() -> JsonDict:
     }
 
 
+def _adsorption_batch_schema() -> JsonDict:
+    return {
+        "type": "object", "additionalProperties": False,
+        "description": (
+            "Local only. Reuse batch_preview_parameters from the VASP adsorption recommendation. "
+            "Select passing rows by their original manifest indices. Supply project_root and a new "
+            "workdir under it. Use one parameter_reasons map and explicit potcar_path or defer_potcar."
+        ),
+        "required": ["candidate_manifest_path", "candidate_manifest_sha256", "settings", "manifest_indices"],
+        "properties": {
+            "candidate_manifest_path": {"type": "string", "minLength": 1},
+            "candidate_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "manifest_indices": {
+                "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 0},
+            },
+            "settings": {
+                "type": "object", "additionalProperties": False,
+                "required": ["candidate_batch", "periodic_boundary_flags"],
+                "properties": {
+                    **periodic_sampling_properties(),
+                    "candidate_batch": vasp_structure_selection_properties()["candidate_batch"],
+                    "method_profile": {"type": "string"},
+                    "system_type": {"type": "string"},
+                },
+            },
+        },
+    }
+
+
 def periodic_sampling_properties() -> JsonDict:
     return {
         "periodic_boundary_flags": _periodic_boundary_schema(),
@@ -2120,6 +2150,12 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
+                    "project_root": {"type": "string", "minLength": 1},
+                    "adsorption_batch": _adsorption_batch_schema(),
+                    "expected_batch_sha256": {
+                        "type": "string", "pattern": "^[0-9a-f]{64}$",
+                        "description": "Required for adsorption batch write. Pin the final reviewed preview including parameter reasons and destination.",
+                    },
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
                     "expected_structure_sha256": {

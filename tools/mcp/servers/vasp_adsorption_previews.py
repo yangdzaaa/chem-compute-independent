@@ -136,10 +136,25 @@ def adsorption_previews(
         status: sum(row["status"] == status for row in results)
         for status in ("preview", "invalid", "review")
     }
+    manifest_sha = hashlib.sha256(raw).hexdigest()
+    batch_preview = None
+    if counts["preview"]:
+        batch_preview = {
+            "task_family": "adsorption", "write": False, "defer_potcar": True,
+            "adsorption_batch": {
+                "candidate_manifest_path": str(manifest),
+                "candidate_manifest_sha256": manifest_sha,
+                "manifest_indices": [item["manifest_index"] for item in passing],
+                "settings": {key: arguments[key] for key in (
+                    "candidate_batch", "periodic_boundary_flags", "maximum_reciprocal_spacing_inv_angstrom",
+                    "method_profile", "system_type",
+                ) if key in arguments},
+            },
+        }
     return {
         "tool": "vasp_recommend_task_settings", "backend": "local", "task_family": "adsorption",
         "workdir": str(workdir), "candidate_manifest_path": str(manifest),
-        "candidate_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "candidate_manifest_sha256": manifest_sha, "batch_preview_parameters": batch_preview,
         "status": "REVIEW" if counts["preview"] else "BLOCK",
         "blockers": [] if counts["preview"] else ["no_candidate_ready_for_preview"],
         "summary": counts, "results": results, "side_effect_level": "P0_readonly",

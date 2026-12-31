@@ -1,11 +1,13 @@
 """Real MCP route from native adsorption seeds to geometry-screened relaxation previews."""
 
+import hashlib
 import json
 from itertools import count
 from pathlib import Path
 
 from packages.chem_compute_core.tests._mcp_test_helpers import (
     call_mcp_tool,
+    import_vasp_server,
     initialize_mcp,
     mcp_request,
     skill_example,
@@ -13,7 +15,7 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 )
 
 
-def test_native_surface_batch_to_independent_previews(tmp_path):
+def test_native_surface_batch_to_independent_previews(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     slab = project / "POSCAR.slab"
@@ -94,6 +96,7 @@ def test_native_surface_batch_to_independent_previews(tmp_path):
             assert preview["structure_identity"]["source_sha256"] == row["structure_sha256"]
             assert not target.exists()
         assert [path.read_bytes() for path in paths] == original
+        _check_group_publication(run, project, result["batch_preview_parameters"], paths, monkeypatch)
         _check_ionic_limits(run, project, args, rows[1], paths[1])
         pending = run(recommend, **dict(args, candidate_batch={}))
         assert pending["summary"]["review"] == 3
@@ -191,3 +194,83 @@ def _check_ionic_limits(run, project, args, default_row, bridge):
             assert receipt["status"] == "partial", receipt.get("blockers")
             assert Incar.from_file(folder / "INCAR")["NSW"] == expected
             assert (folder / "POSCAR").read_bytes() == bridge.read_bytes()
+
+
+def _check_group_publication(run, project, seed, paths, monkeypatch):
+    tool = "vasp_input_bundle_compile"
+    dest = project / "approved"
+    args = dict(seed, workdir=str(dest), project_root=str(project))
+    batch = args["adsorption_batch"]
+    assert batch["manifest_indices"] == [1, 2]
+    refused = run(tool, **dict(args, adsorption_batch=dict(batch, manifest_indices=[0, 2])))
+    assert refused["status"] == "BLOCK" and not dest.exists()
+    draft = run(tool, **args)
+    assert draft["status"] == "preview" and not dest.exists()
+    assert set(draft["common"]) == {"INCAR", "KPOINTS"}
+    assert all("INCAR" not in row and "KPOINTS" not in row for row in draft["results"])
+    assert run(tool, **dict(args, write=True, expected_batch_sha256=draft["batch_sha256"]))[
+        "blockers"
+    ] == ["missing_incar_parameter_reasons"]
+    args["parameter_reasons"] = {
+        key: f"同批合成吸附初态使用已审核的 {key} 模板值。"
+        for key in draft["missing_incar_parameter_reasons"]
+    }
+    deferred = run(tool, **args)
+    assert deferred["batch_sha256"] != draft["batch_sha256"]
+    partial = project / "partial"
+    subset = dict(args, workdir=str(partial), adsorption_batch=dict(batch, manifest_indices=[1]))
+    preview = run(tool, **subset)
+    receipt = run(tool, **dict(subset, write=True, expected_batch_sha256=preview["batch_sha256"]))
+    assert receipt["status"] == "partial" and receipt["deferred_inputs"] == ["POTCAR"]
+    assert not list(partial.rglob("POTCAR"))
+    assert [d.name for d in (partial / "inputs").iterdir()] == ["01_bridge"]
+
+    potcar = project / "synthetic-potential"
+    data = "".join(
+        f"TITEL = PAW_PBE {sym} 01Jan2000\nVRHFIN ={sym}: s1\nEnd of Dataset\n" for sym in ("Cu", "O")
+    )
+    args.update(defer_potcar=False, potcar_path=str(potcar))
+    potcar.write_text(data.rsplit("End of Dataset", 1)[0])
+    assert "potcar_dataset_terminator_mismatch" in run(tool, **args)["blockers"]
+    potcar.write_text(data)
+    full = run(tool, **args)
+    assert full["status"] == "preview" and not dest.exists()
+    args.update(write=True, expected_batch_sha256=full["batch_sha256"])
+    potcar.write_text(data + "\n")
+    assert run(tool, **args)["blockers"] == ["adsorption_batch_preview_missing_or_changed"]
+    potcar.write_text(data)
+    assert run(tool, **dict(args, incar_overrides={"NSW": 77}))["status"] == "BLOCK"
+    original = paths[2].read_bytes()
+    paths[2].write_bytes(original + b"\n")
+    assert run(tool, **args)["status"] == "BLOCK" and not dest.exists()
+    paths[2].write_bytes(original)
+
+    # Inject a local write failure on the second site after the first was
+    # compiled. Neither a final deck nor the private staging tree may remain.
+    local = import_vasp_server()
+    from servers import vasp_input_compiler
+
+    publish = vasp_input_compiler._publish_vasp_compiled_inputs
+    attempts = []
+
+    def fail_second(directory, files):
+        attempts.append(directory.name)
+        if len(attempts) == 2:
+            raise OSError("simulated second site failure")
+        return publish(directory, files)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vasp_input_compiler, "_publish_vasp_compiled_inputs", fail_second)
+        failed = local.vasp_input_bundle_compile(args)
+        assert failed["status"] == "BLOCK" and attempts == ["01_bridge", "02_hollow"]
+    assert not dest.exists() and not list(project.glob(".vasp-staging-*"))
+    result = run(tool, **args)
+    assert result["status"] == "compiled" and not result["can_promote_to_success"]
+    assert "TITEL" not in str(result) and "submit_handoff" not in str(result)
+    for row in result["results"]:
+        assert row["input_check"] == "ok"
+        folder = dest / "inputs" / row["directory"]
+        assert (folder / "POSCAR").read_bytes() == paths[row["manifest_index"]].read_bytes()
+        for name, digest in row["file_sha256"].items():
+            assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
+    assert run(tool, **args)["blockers"] == ["local_output_exists"]

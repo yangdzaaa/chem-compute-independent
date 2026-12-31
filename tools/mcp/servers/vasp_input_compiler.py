@@ -864,7 +864,7 @@ def _validate_and_publish_inputs(
     return publication, order
 
 
-def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
+def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> JsonDict:
     # Keep the lexical path until link checks; resolve() would hide aliases.
     from servers.vasp_incar_profiles import normalize_profile
     from servers.vasp_input_checks import (
@@ -1064,7 +1064,7 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
                 planned["POSCAR"].decode("utf-8", "replace"), ibrion,
                 planned_fixed_indices=fixed if not write else None,
             )
-    require_complete = inline_poscar is not None or native_potcar or potcar_assembly is not None
+    require_complete = batch_child or inline_poscar is not None or native_potcar or potcar_assembly is not None
     publication, order = _validate_and_publish_inputs(
         arguments,
         workdir_path,
@@ -1163,15 +1163,30 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         **({"potcar_assembly": potcar_assembly} if potcar_assembly is not None else {}),
         "input_summary": input_summary,
         "submit_handoff": submit_handoff,
+        **({"batch_file_sha256": {
+            name: hashlib.sha256(raw).hexdigest() for name, raw in planned.items()
+        }} if batch_child else {}),
         **({"publication": publication} if write else {}),
     }
 
 
-def vasp_input_bundle_compile(arguments: JsonDict) -> JsonDict:
+def _checked_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> JsonDict:
     try:
-        return _compile_input_bundle(arguments)
+        return _compile_input_bundle(arguments, batch_child=batch_child)
     except _InputCompilationBlocked as exc:
         return exc.result
+
+
+def vasp_input_bundle_compile(arguments: JsonDict) -> JsonDict:
+    if "adsorption_batch" in arguments:
+        from servers.vasp_adsorption_batch import compile_adsorption_batch
+
+        return compile_adsorption_batch(
+            arguments, lambda child: _checked_input_bundle(child, batch_child=True),
+        )
+    if "expected_batch_sha256" in arguments:
+        return {"status": "BLOCK", "blockers": ["adsorption_batch_required"], "files_written": False}
+    return _checked_input_bundle(arguments)
 
 
 def apply_selective_dynamics_policy_to_poscar(
