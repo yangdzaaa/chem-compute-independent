@@ -10,10 +10,11 @@ import numpy as np
 from ase import Atoms, units
 from ase.cell import Cell
 from ase.data import atomic_numbers
-from ase.geometry import find_mic, minkowski_reduce
+from ase.geometry import minkowski_reduce
 
 from .aimd_models import TrajectorySourceError
 from .aimd_sampling_export import _write_new_bundle
+from .aimd_sampling_interface import _images
 from .aimd_trajectory import _fingerprint, _receipt
 
 _TITLE = re.compile(
@@ -129,7 +130,7 @@ def _centroid(beads, options):
         section = slice(start, start + atom_batch)
         positions = np.asarray([bead.positions[section] for bead in beads])
         raw_links = np.roll(positions, -1, axis=0) - positions
-        links, distances = find_mic(raw_links.reshape(-1, 3), reduced, options.pbc)
+        links, distances = _images(raw_links.reshape(-1, 3), reduced, options.pbc)
         if np.any(distances > bound):
             return None, "ring_link_exceeds_bound"
         links = links.reshape(raw_links.shape)

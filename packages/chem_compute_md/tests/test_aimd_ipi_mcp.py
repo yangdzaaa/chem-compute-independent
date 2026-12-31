@@ -195,3 +195,18 @@ def test_ipi_long_stream_decodes_only_the_requested_centroid_window(tmp_path):
             assert result["units"] == {"positions": "angstrom", "cell": "angstrom", "time": "fs"}
 
     asyncio.run(run())
+
+
+def test_slab_bead_links_do_not_wrap_across_a_tilted_open_axis():
+    from chem_compute_md.aimd_ipi import BeadFrame, _centroid
+    from chem_compute_md.aimd_mcp import RingPolymerOptions
+
+    cell = np.array([[6, 0, 0], [0, 6, 0], [30, 0, 8]], dtype=float)
+    options = RingPolymerOptions(
+        first_saved_step=0, first_time_fs=0, timestep_fs=1,
+        pbc=(True, True, False), max_link_distance_angstrom=2.2,
+    )
+    beads = [BeadFrame(0, ("H",), cell, np.array([[x, 0, z]])) for x, z in ((0.1, 2), (6, 4))]
+    center, error = _centroid(beads, options)
+    assert error is None
+    assert center[0] == pytest.approx([0.05, 0, 3])

@@ -10,12 +10,12 @@ import numpy as np
 import scipy
 from ase import units
 from ase.data import atomic_masses, atomic_numbers
-from ase.geometry import find_mic, minkowski_reduce
+from ase.geometry import minkowski_reduce
 from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import periodogram
 
 from .aimd_models import VibrationOptions
-from .aimd_sampling_interface import _distances, _indices
+from .aimd_sampling_interface import _distances, _images, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
 
@@ -42,7 +42,7 @@ def _interval_displacement(left, right, pbc, bound, affine, check_cell):
     if np.any(needs_image):
         if not any(pbc):
             return None, "observed_step_exceeds_displacement_bound"
-        displacement, lengths = find_mic(raw[needs_image], basis, pbc)
+        displacement, lengths = _images(raw[needs_image], basis, pbc)
         if np.any(lengths > bound):
             return None, "observed_step_exceeds_displacement_bound"
         raw[needs_image] = displacement

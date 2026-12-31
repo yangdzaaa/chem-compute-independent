@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
 from ase.geometry import find_mic
+from numpy.typing import ArrayLike, NDArray
 
 from .aimd_models import InterfaceOptions
 from .interface import _vectors
@@ -20,12 +22,18 @@ def _indices(indices, symbols, expected: Literal["O", "H"] | None = None):
     return np.asarray(indices, dtype=int)
 
 
-def _images(displacements, cell, pbc):
+def _images(
+    displacements: NDArray[np.float64], cell: ArrayLike, pbc: Sequence[bool]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     if all(pbc):
         vectors = _vectors(displacements, np.asarray(cell))
-        return vectors, np.linalg.norm(vectors, axis=-1)
-    # For partial periodicity ASE uses its general minimum-image algorithm.
-    return find_mic(displacements, cell, pbc)
+        return vectors, np.asarray(np.linalg.norm(vectors, axis=-1))
+    # A tilted open vector can move ASE's wrapped starting point many
+    # periodic repeats away from the nearest image. Let ASE complete only
+    # the periodic subspace with orthogonal vectors before its local search.
+    periodic_cell = np.where(np.asarray(pbc)[:, None], cell, 0.0)
+    vectors, lengths = find_mic(displacements, periodic_cell, pbc)
+    return vectors, np.asarray(lengths)
 
 
 def _distances(positions, cell, pbc, first, second):

@@ -4312,3 +4312,49 @@ def test_interface_discard_preserves_decimal_aimd_window_endpoint(tmp_path):
                 assert result["time_ps"] == [(100 + i) / 10000 for i in range(first, 8)]
 
     asyncio.run(run())
+
+
+def test_slab_motion_and_interface_ignore_tilt_of_nonperiodic_vector(tmp_path):
+    xyz = tmp_path / "slab.xyz"
+    xyz.write_text("".join(
+        f"2\ni={i}, time={i * 100}\nPt 0 0 0\nO {x} 0 {2 * (i + 1)}\n"
+        for i, x in enumerate((0.1, 6.0, 5.9))
+    ))
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for tilt in (0, 30):
+                # Shear the open direction by five in-plane repeats. Neither
+                # the periodic translations nor the Cartesian coordinates change.
+                store = f"slab-{tilt}.db"
+                segment = _segment(xyz, last=2, pbc=[True, True, False])
+                segment["fixed_cell_angstrom"] = [[6, 0, 0], [0, 6, 0], [tilt, 0, 8]]
+                _ok(await _call(
+                    client, tmp_path, "ingest", store_path=store, execute=True, segments=[segment],
+                ))
+                motion = _ok(await _call(
+                    client, tmp_path, "displacement", store_path=store, options=dict(
+                        atoms=[1], molecules={"oxygen": [1]}, surface_atoms=[0],
+                        surface_cutoff_angstrom=2.1, max_displacement_angstrom=2.2,
+                        max_interval_fs=100, msd_lag_edges_fs=[100, 200, 300],
+                    ),
+                ))
+                assert motion["contiguous_intervals"] == 2, motion["exclusions"]
+                assert motion["blocks"][0]["molecules"]["oxygen"]["observed_anchor_layers"] == {
+                    "interface": 1, "outside": 2,
+                }
+                bins = motion["lag_msd"]["bins"]
+                assert [b["element_msd_angstrom2"]["O"] for b in bins] == pytest.approx(
+                    [4.01, 16.04]
+                )
+                velocities = _ok(await _call(
+                    client, tmp_path, "vibrations", store_path=store, options=dict(
+                        velocity_source="coordinate_difference", atoms=[1], sample_limit=1,
+                        displacement_bound_angstrom=2.2,
+                    ),
+                ))
+                assert velocities["samples"][0]["velocities_angstrom_per_fs"][0] == pytest.approx(
+                    [-0.001, 0, 0.02]
+                )
+
+    asyncio.run(run())

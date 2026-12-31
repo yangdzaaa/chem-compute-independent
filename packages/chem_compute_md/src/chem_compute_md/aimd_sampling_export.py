@@ -1069,9 +1069,12 @@ def _representatives(
     cached = None
     if frame_page is not None:
         offset, limit = frame_page
+        page_schema = SELECTION_PAGE_SCHEMA
+        if any(metadata["pbc"]) and not all(metadata["pbc"]):
+            page_schema += ":periodic_subspace_mic"
         evidence = _digest(
             [
-                SELECTION_PAGE_SCHEMA,
+                page_schema,
                 request.model_dump(mode="json", exclude={"static_steps"}),
                 feedback_evidence if feedback_evidence is not None else (feedback, disagreement),
                 sorted(prior_event_manifests),

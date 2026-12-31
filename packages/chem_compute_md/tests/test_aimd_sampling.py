@@ -733,3 +733,17 @@ def test_physical_lag_bins_preserve_observable_off_grid_times():
     bins = correlation.report()["bins"]
     assert [row["pairs"] for row in bins] == [1, 2, 1]
     assert all(row["pearson"] is None for row in bins)
+
+
+@pytest.mark.parametrize("pbc", [(True, True, False), (False, True, False)])
+def test_open_axes_contribute_no_images_even_for_oblique_cells(pbc):
+    from chem_compute_md.aimd_sampling_events import pair_geometry
+
+    cell = [[6, 0, 0], [0, 6, 0], [0, 30, 8]]
+    for z in (2.0, 7.9):
+        structure = dict(
+            cell_angstrom=cell, positions_angstrom=[[0, 0, 0], [0, 6.1, z]],
+        )
+        distance, shift = pair_geometry(structure, [0, 1], pbc)
+        assert distance == pytest.approx(np.hypot(0.1, z))
+        assert shift == [0, -1, 0]

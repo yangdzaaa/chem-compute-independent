@@ -1583,6 +1583,8 @@ Use `displacement` for endpoint motion by element or declared molecule. Specify 
 }
 ```
 
+For slabs or wires, declare periodicity by **cell vector** in `segments[].pbc`, e.g. `[true,true,false]` for an open third axis. Only periodic translations contribute to minimum images for pair events, motion, coordinate-derived velocities and bounded bead links. Tilting a nonperiodic vector does not create a new periodic neighbor. Rebuild previous partial-periodicity selection pages before comparing events.
+
 For time-lag MSD, set `msd_lag_edges_fs` and inspect the observed lag and pair count in each half-open bin. The calculation gives equal weight to each eligible saved pair. Dense portions of an irregular trajectory can contribute more pairs. A moving reference defined by `drift_reference_atoms` subtracts their mass-weighted unwrapped translation from each active increment. The affine-corrected option uses fractional increments in the interval's midpoint lattice. Report the reference and affine convention with the result. This convention measures motion relative to the lattice, and diffusion estimates under a fluctuating cell depend on the unwrapping convention. Narrow the step window, maximum lag or atom selection if the history or pair budget is exceeded. [Bullerjahn et al., 2023](https://doi.org/10.1021/acs.jctc.3c00308)
 
 ```json mcp=md_analysis_aimd case=variable-cell-lag-msd
