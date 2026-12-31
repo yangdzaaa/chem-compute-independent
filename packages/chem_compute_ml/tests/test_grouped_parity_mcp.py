@@ -160,6 +160,7 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
     for item in batch["rows"]:
         if item["split"] == "calibration":
             item["element"] = "Ag"
+    batch["rows"][-1]["values"] = [12., -24., 400., 3.]
     alternate = dict(batch, seed=123, trees=5, select_k=4, rows=list(reversed(batch["rows"])))
     with _server(tmp_path) as ml:
         response = ml(batch)
@@ -189,6 +190,10 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
             high = max(max(a.values()), max(b.values()), max(float(r["label"]) for r in rows))
             marks = [node for node in svg.iter() if node.find("{*}title") is not None]
             assert len(marks) == count * 2
+            if scope == "independent_test":
+                extreme = next(r for r in rows if r["sample_id"] == batch["rows"][-1]["sample_id"])
+                assert len(json.loads(extreme["comparison_outside_selected_features"])) == 4
+                assert "1 more outside selected ranges" in figure["export"]["content"]
             for index, row in enumerate(rows):
                 sid = row["sample_id"]
                 assert row["unit"] == "eV" and row["scope"] == scope
@@ -310,3 +315,28 @@ def test_filtered_review_keeps_original_metrics_and_distinguishes_label_spread(t
         saved["tests"][0]["upper"] += 1.
         altered = _save(tmp_path / "drift.json", fit)
         assert "saved_regression_interval_drift" in ml(dict(query, **altered))["message"]
+
+
+def test_two_group_saved_predictions_are_descriptive_not_an_explanation(tmp_path: Path) -> None:
+    batch = _transfer()
+    batch.pop("coverage")
+    batch["rows"] = [{k: v for k, v in r.items() if k != "split"} for r in batch["rows"][:4]]
+    with _server(tmp_path) as ml:
+        fit = ml(batch)["receipt"]
+        query = dict(operation="grouped_parity_v1", scope="out_of_fold", **_save(tmp_path / "two.json", fit))
+        output = ml(dict(query, export_format="svg"))
+        assert not output["training_executed"] and not output["independent_validation"]
+        figure = output["receipt"]
+        assert figure["single_training_group_folds"] == [0, 1]
+        assert "one training group" in figure["export"]["content"]
+        sheet = ml(dict(query, export_format="csv"))["receipt"]
+        assert sheet["points_sha256"] == figure["points_sha256"]
+        rows = list(csv.DictReader(io.StringIO(sheet["export"]["content"])))
+        assert len(rows) == 4 and {r["training_groups"] for r in rows} == {"1"}
+        assert {r["sample_id"]: float(r["prediction"]) for r in rows} == {
+            r["sample_id"]: r["prediction"] for r in fit["predictions"]
+        }
+        explain = ml(dict(operation="feature_explanation_v1", regression=batch, scope="out_of_fold",
+                          regression_receipt=fit, expected_regression_receipt_sha256=digest(fit),
+                          source_kind="synthetic", permutation_repeats=0, bootstrap_repeats=0, ablate=False))
+        assert "insufficient_training_groups" in explain["message"]

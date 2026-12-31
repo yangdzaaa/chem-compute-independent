@@ -183,6 +183,7 @@ def _points(
         )
     for plan, fold in zip(plans, folds, strict=True):
         train = x[plan.train]
+        training_groups = len(set(groups[plan.train]))
         median = float(np.median(y[plan.train]))
         selected = select(train, y[plan.train], batch.select_k)
         if (
@@ -218,7 +219,7 @@ def _points(
                 **(origins[i] if origins else {}),
                 **({"structure_sha256": sample.structure_sha256} if has_structure else {}),
                 element=sample.element, species=sample.species, group=str(groups[i]), fold=plan.name,
-                label=sample.label, prediction=row["prediction"], training_median=median,
+                label=sample.label, prediction=row["prediction"], training_median=median, training_groups=training_groups,
                 prediction_minus_label=row["prediction"] - sample.label,
                 absolute_error=abs(row["prediction"] - sample.label),
                 training_median_absolute_error=abs(median - sample.label),
@@ -518,6 +519,10 @@ def grouped_parity(
             overall["training_median"]["group_mae"] - link["previous_median_errors"]["group_mae"]
         )
         report["feedback_round"] = link
+    single_group_folds = sorted({row["fold"] for row in points if row["training_groups"] == 1})
+    if single_group_folds:
+        report["single_training_group_folds"] = single_group_folds
+        report["limitation"] += " Some folds trained on one group only. Descriptive errors, not transfer evidence."
     if review:
         report["review"] = _residual_review(points, receipt["request"]["rows"], by_group, report, **review)
     if export_format:
@@ -640,6 +645,8 @@ def _point_origin(row: JsonDict, unit: str) -> str:
         f' · request index: {row["request_index"]} · parent overlap: {row["parent_in_training"]}'
         f' · element: {row["training_element_status"]}'
     )
+    if row["training_groups"] == 1:
+        origin += " · trained on one group only"
     if row.get("task_id"):
         origin += f' · task: {escape(row["task_id"])}'
     if row.get("observation_id"):
@@ -652,11 +659,14 @@ def _point_origin(row: JsonDict, unit: str) -> str:
 
 
 def _outside(row: JsonDict, prefix: str = "") -> str:
+    # Keep large holdout plots readable; the point data and CSV are unabridged.
+    columns = row[prefix + "outside_selected_features"]
+    omitted = max(0, len(columns) - 3)
     return "".join(
         f' · {escape(item["name"])}: {item["value"]:.8g} {escape(item["unit"])}'
         f' outside [{item["train_min"]:.8g}, {item["train_max"]:.8g}]'
-        for item in row[prefix + "outside_selected_features"]
-    )
+        for item in columns[:3]
+    ) + (f" · {omitted} more outside selected ranges" if omitted else "")
 
 
 def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
@@ -697,13 +707,14 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
     height = 808 if "intervals" in report else 780
+    status = "one training group in some folds · descriptive only" if report.get("single_training_group_folds") else actual["status"]
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" viewBox="0 0 720 {height}" '
         'font-family="sans-serif" fill="#163149" font-size="14">',
         f'<metadata>{report["points_sha256"]}</metadata>',
         f'<rect width="720" height="{height}" fill="white"/>',
         f'<text x="50" y="38" font-size="22">{heading} · {report["scope"]}</text>',
-        f'<text x="50" y="65">{model["rows"]} rows · {model["groups"]} groups · {actual["status"]}</text>',
+        f'<text x="50" y="65">{model["rows"]} rows · {model["groups"]} groups · {status}</text>',
         f'<text x="50" y="87">Group MAE: {model["group_mae"]:.5g}  ·  '
         f'training median: {baseline["group_mae"]:.5g} {escape(target["unit"])}</text>',
         '<g text-anchor="middle">',

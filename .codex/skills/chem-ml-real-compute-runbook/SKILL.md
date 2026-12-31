@@ -1236,6 +1236,10 @@ A gain over the training median in these folds alone does not justify screening.
 }
 ```
 
+- `training_groups` counts connected groups behind each saved prediction.
+  If `single_training_group_folds` is present, some OOF points had just one
+  training group. Inspect these errors descriptively, not as evidence for
+  transfer. This replay does not qualify the fit for feature explanation.
 - For `independent_test`, check `intervals` separately from selected-feature ranges and element transfer. When empirical bounds were retained, full and review CSV rows include `interval_lower`, `interval_upper` in target units, `interval_covered` and `interval_group_covered`. One miss fails the whole connected group. The SVG gives group counts and point tooltips. Model B uses `comparison_interval_*`; check each nominal level. Coverage is unweighted over the original test population even with evaluation weights or a short review. These are arithmetic checks on saved diagnostics, **not** recalibration or a coverage claim under distribution shift. Insufficient calibration leaves point errors but no bounds. Training OOF rows never inherit independent-test intervals.
 - To return **only a short CSV for human review**, omit `export_format` and add
   `"review":{"min_absolute_error":0.5,"limit":10,"label_tolerance":0.05}` to that request.
@@ -1281,7 +1285,8 @@ A gain over the training median in these folds alone does not justify screening.
   For each checked primary point, `descriptor_records` links its source files
   by full digest, one-based table position and logical record (including header).
   SVG tooltips show short digest prefixes and the reference value, with selected
-  feature values and fold-training limits for out-of-range inputs. Match the
+  feature values and fold-training limits for up to three out-of-range inputs
+  per model. The CSV retains all out-of-range columns. Match the
   CSV by `points_sha256` and sample ID; do not identify a file by prefix alone.
   Where label evidence was declared, use `observation_id` and
   `label_artifact_sha256`, not the descriptor digest, to trace the observation.

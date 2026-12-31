@@ -264,7 +264,9 @@ def evaluations(batch, groups, scope, *, comparison=None, descriptive=False):
         raise ValueError("insufficient_evaluation_groups: require at least two")
     for plan in plans:
         fit_groups = set(groups[plan.train])
-        if len(fit_groups) < 2:
+        # A two-group OOF fit can have saved predictions from a single
+        # complementary group. Only descriptive playback may display them.
+        if not fit_groups or (len(fit_groups) < 2 and not (descriptive and scope == "out_of_fold")):
             raise ValueError(f"insufficient_training_groups: {plan.name} requires at least two")
         if scope != "training" and fit_groups.intersection(groups[plan.held]):
             raise ValueError(f"evaluation_group_leakage: {plan.name}")
