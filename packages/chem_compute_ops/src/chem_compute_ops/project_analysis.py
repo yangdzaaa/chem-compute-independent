@@ -323,6 +323,7 @@ class ProjectAnalysisService:
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import (
                 ensemble_templates,
+                frequency_upgrade_template,
                 representative_selections,
                 single_point_selection,
                 summaries,
@@ -341,6 +342,8 @@ class ProjectAnalysisService:
                     receipt["followup_status"] = links["status"]
                     if links["status"] == "linked":
                         receipt["ensemble_templates"] = ensemble_templates(links, receipt)
+                        if "single_point_model" not in links:
+                            receipt["single_point_template"] = frequency_upgrade_template(receipt["path"], receipt["sha256"])
                     else:
                         receipt["followup_reason"] = links["reason"]
                         if links["status"] == "partial":
@@ -500,6 +503,7 @@ class ProjectAnalysisService:
             if isinstance(document, dict) and document.get("schema_version") == "molecular.summary.v1":
                 from chem_compute_ops.molecular_summaries import (
                     ensemble_templates,
+                    frequency_upgrade_template,
                     representative_selections,
                     single_point_selection,
                 )
@@ -513,6 +517,8 @@ class ProjectAnalysisService:
                     templates = ensemble_templates(links, {"path": request["path"], "sha256": digest})
                     if templates:
                         loaded["ensemble_templates"] = templates
+                        if "single_point_model" not in links:
+                            loaded["single_point_template"] = frequency_upgrade_template(request["path"], digest)
             if isinstance(document, dict) and document.get("schema_version") in (
                     "molecular.reaction.v1", "molecular.cycles.v1"):
                 from chem_compute_ops.molecular_summaries import ensemble_actions

@@ -4893,10 +4893,10 @@ def test_fast_nmr_reuses_thermal_sites_not_printed_rows(analysis, engine):
     assert unknown["reason"] == "unique_nmr_followup_or_explicit_mapped_members_required"
 
 
-def _partial_panel(root, call, engine):
+def _partial_panel(root, call, engine, suffix="-partial-sp"):
     planned = []
     sources = []
-    stem = engine + "-partial-sp"
+    stem = engine + suffix
     spec = _example(engine, "thermal_sources")["parameters"]["sources"][0]
     parents = []
     for i, distance in enumerate(("0.97", "1.02")):
@@ -5104,3 +5104,103 @@ def test_complete_only_unresolved_single_points(analysis, engine):
     path = root / sources[1]["path"]
     path.write_text(path.read_text() + "\n")
     assert prepare()["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine",["gaussian","orca"])
+def test_reopen_frequency_only_summary_for_selected_sp(analysis, engine):
+    root, call = analysis
+    stem = engine + "-archive-upgrade"
+    planned, sources, policy = _partial_panel(root, call, engine, suffix="-frequency-panel")
+    low = []
+    for item in planned:
+        parameters = deepcopy(item["followup_parameters"])
+        model = parameters.pop("single_point_model")
+        (freq,) = call(
+            operation="conformer_inputs",
+            engine=engine,
+            source_path=parameters["optimization_source"]["path"],
+            output_stem=stem,
+            parameters=parameters,
+        )["candidates"]
+        low.append(freq)
+    saved = call(
+        operation="output_summaries",
+        output_path=stem + ".json",
+        parameters=dict(
+            sources=sources[2::-2],
+            detail="compact",
+            include_thermal_sources=True,
+            followup_review=dict(policy, candidates=low),
+        ),
+    )
+    assert saved["followup_status"] == "linked"
+    original = root / saved["path"]
+    before = original.read_bytes()
+    loaded = call(operation="load", path=saved["path"])
+    assert "candidates" not in loaded["document"]["followup_review"]
+    assert "single_point_template" not in loaded["document"]
+    request = loaded["single_point_template"]
+    assert request == saved["single_point_template"]
+    assert call(**request)["blockers"] == [
+        "frequency_summary_requires_model_resources_and_rmsd_limit"
+    ]
+    options = request["parameters"]["followup_review"]
+    resources = {
+        k: v
+        for k, v in parameters.items()
+        if k in ("nprocs", "maxcore_mb", "memory", "nprocshared")
+    }
+    options.update(single_point_completion=model, resources=resources, max_rmsd_angstrom=0.0005)
+    assert call(**request, output_path=saved["path"])["status"] == "blocked"
+    review = call(**request)["followup_review"]
+    assert [s["frequency_output"] for s in review["single_point_inventory"]] == [2, 1]
+    assert all(s["status"] == "missing" for s in review["single_point_inventory"])
+    request["parameters"]["sources"].append(sources[1])
+    partial = call(**request, output_path=stem + "-partial.json")
+    selection = partial["single_point_selection"]
+    assert selection["frequency_outputs"] == [1]
+    response = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=partial["path"],
+        output_stem=stem + "-high",
+        parameters=dict(single_point_selection=selection),
+    )
+    (job,) = response["candidates"]
+    assert job["candidate_id"] == planned[1]["candidate_id"]
+    assert set(job["artifacts"]) == {"single_point"}
+    assert (
+        job["artifacts"]["single_point"]["sha256"]
+        == planned[1]["artifacts"]["single_point"]["sha256"]
+    )
+    resume = response["resume_template"]
+    (old,) = resume["parameters"]["sources"]
+    assert old["path"] == sources[1]["path"] and old["expected_sha256"]
+    resume["parameters"]["sources"].append(sources[3])
+    returned = call(**resume, output_path=stem + "-ready.json")
+    assert returned["followup_status"] == "linked"
+    result = call(operation="load", path=returned["path"])["document"]["followup_review"]
+    assert result["frequency_summary"] == options["frequency_summary"]
+    assert result["conformers"][0]["optimization"]["max_rmsd_angstrom"] == 0.001
+    assert result["single_point_inventory"][0]["max_rmsd_angstrom"] == 0.0005
+    assert [c["degeneracy"] for c in result["conformers"]] == [1, 2]
+    assert [c["single_point"]["path"] for c in result["conformers"]] == [
+        sources[1]["path"],
+        sources[3]["path"],
+    ]
+    assert original.read_bytes() == before
+    # A newly hashed report must still carry the actual original segment bindings.
+    bad = json.loads(before)
+    del bad["followup_review"]["conformers"][0]["optimization"]["expected_segment_sha256"]
+    original.write_text(json.dumps(bad))
+    assert call(**request)["blockers"] == ["frequency_summary_revision_mismatch"]
+    options["frequency_summary"]["expected_sha256"] = hashlib.sha256(
+        original.read_bytes()
+    ).hexdigest()
+    assert call(**request)["blockers"] == ["pinned_optimization_path_segment_and_digests_required"]
+    original.write_bytes(before)
+    options["frequency_summary"]["expected_sha256"] = saved["sha256"]
+    target = root / sources[0]["path"]
+    target.write_text(target.read_text() + "\n")
+    blocked = call(**request)["followup_review"]
+    assert blocked["status"] == "blocked" and "conformers" not in blocked

@@ -458,6 +458,93 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
 
 
 
+
+def frequency_upgrade_template(path: str, digest: str) -> dict[str, Any]:
+    """Model and resources for new jobs are choices; never copy them from an untrusted document."""
+    return {"operation": "output_summaries", "parameters": {
+        "sources": [], "include_thermal_sources": True,
+        "followup_review": {"frequency_summary": {"path": path, "expected_sha256": digest}},
+    }}
+
+
+def _frequency_plan(service: Any, policy: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Reopen a frequency-only review without inventing old input files or their digests."""
+    pin = policy["frequency_summary"]
+    if (not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}
+            or set(policy) != {"frequency_summary", "single_point_completion", "resources", "max_rmsd_angstrom"}
+            or not isinstance(policy["single_point_completion"], dict)):
+        raise ValueError("frequency_summary_requires_model_resources_and_rmsd_limit")
+    raw, digest = service._source(pin["path"])
+    if digest != pin["expected_sha256"]:
+        raise ValueError("frequency_summary_revision_mismatch")
+    document = json.loads(raw)
+    links = document.get("followup_review") if isinstance(document, dict) else None
+    if (not isinstance(links, dict) or document.get("schema_version") != "molecular.summary.v1"
+            or links.get("status") != "linked"
+            or "single_point_model" in links or not ensemble_templates(links, {"path": pin["path"], "sha256": digest})):
+        raise ValueError("linked_frequency_only_summary_required")
+    engine = links["engine"]
+    required = {"gaussian": {"memory", "nprocshared"}, "orca": {"maxcore_mb", "nprocs"}}
+    resources = policy["resources"]
+    if not isinstance(resources, dict) or set(resources) != required[engine]:
+        raise ValueError("explicit_followup_resources_required")
+    molecule = links["molecule"]
+    low = dict(links["electronic_model"])
+    common = {**resources, **{k: molecule[k] for k in ("smiles", "charge", "multiplicity")}}
+    if "spin_tolerance" in low:
+        common["spin_tolerance"] = low.pop("spin_tolerance")
+    common["electronic_model"] = low
+    level = "SCF" if engine == "gaussian" else "FINAL"
+    task_keys = ("task_id", "task_analysis_id", "calculation_id")
+    source_keys = {"path", "segment_index", "expected_sha256", "expected_segment_sha256", "candidate_id", "atom_map"}
+    planned: list[dict[str, Any]] = []
+    frequencies: dict[int, dict[str, Any]] = {}
+    weights: dict[str, int] = {}
+    rows = document.get("rows")
+    if (not isinstance(rows, list) or not rows or not isinstance(links.get("matches"), list)
+            or not isinstance(links.get("conformers"), list)
+            or not len(rows) == len(links["conformers"]) == len(links["matches"])):
+        raise ValueError("complete_frequency_inventory_required")
+    for member, match in zip(links["conformers"], links["matches"], strict=True):
+        output = match["outputs"]["frequency"]
+        if type(output) is not int or not 1 <= output <= len(rows) or output in frequencies:
+            raise ValueError("frequency_summary_output_mismatch")
+        row = rows[output - 1]
+        title = member["candidate_id"]
+        reference = row.get("thermal_source")
+        required_pins = ("path", "expected_sha256", "expected_segment_sha256")
+        for role, ref in (("frequency", reference), ("optimization", member.get("optimization"))):
+            if (not isinstance(ref, dict) or type(ref.get("segment_index")) is not int
+                    or not all(ref.get(k) for k in required_pins)):
+                raise ValueError(f"pinned_{role}_path_segment_and_digests_required")
+        if (not isinstance(reference, dict) or row.get("path") != reference["path"]
+                or row.get("segment") != reference["segment_index"]
+                or row.get("sha256") != reference["expected_sha256"]
+                or row.get("reviewed_segment", {}).get("sha256") != reference["expected_segment_sha256"]):
+            raise ValueError("frequency_summary_output_mismatch")
+        data = {**reference, **{key: row[key] for key in task_keys if row.get(key)}}
+        if (row["engine"] != engine or row["status"] != "available" or row["level"] != level
+                or row.get("echoed_candidate_id") != title or match["candidate_id"] != title
+                or title in weights or reference.keys() - source_keys
+                or data != {k: v for k, v in member.items() if k not in ("optimization", "degeneracy")}):
+            raise ValueError("frequency_summary_output_mismatch")
+        source = {"engine": engine, "level": level, "candidate_id": title}
+        parent = member["optimization"]
+        opt = {k: parent[k] for k in source_keys if k in parent}
+        planned.append({
+            "candidate_id": title, "followup_parameters": {**common, "optimization_source": opt},
+            "review_sources": {"frequency": source}, "archived_frequency": data,
+            "optimization_rmsd_limit": parent["max_rmsd_angstrom"],
+            **{"optimization_" + key: parent[key] for key in task_keys if key in parent},
+        })
+        frequencies[output] = {**source, **data}
+        weights[title] = member["degeneracy"]
+    return {
+        "candidates": planned, "degeneracies": weights, "max_rmsd_angstrom": policy["max_rmsd_angstrom"],
+        "single_point_completion": policy["single_point_completion"],
+    }, [frequencies[i] for i in sorted(frequencies)]
+
+
 def _completion_settings(settings: dict[str, Any], model: Any) -> dict[str, Any]:
     """Allow a frequency-only plan to acquire one explicit correlated model."""
     if model is True and "single_point_model" in settings:
@@ -582,7 +669,8 @@ def selected_single_points(service: Any, request: dict[str, Any], reserve: Follo
             or len(set(selected)) != len(selected)):
         raise ValueError("distinct_unresolved_frequency_outputs_required")
     candidates = []
-    for item, slot in zip(policy["candidates"], checked["single_point_inventory"], strict=True):
+    plan = _frequency_plan(service, policy)[0] if "frequency_summary" in policy else policy
+    for item, slot in zip(plan["candidates"], checked["single_point_inventory"], strict=True):
         if slot["frequency_output"] not in selected:
             continue
         settings = _completion_settings(item["followup_parameters"], policy["single_point_completion"])
@@ -608,6 +696,10 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     from chem_compute_core.molecular_analysis import finite
     from chem_compute_core.molecular_followup import child_sources, validated_followup
 
+    original = policy
+    archived = isinstance(policy, dict) and "frequency_summary" in policy
+    if archived:
+        policy, _ = _frequency_plan(service, policy)
     completion = isinstance(policy, dict) and "single_point_completion" in policy
     if (not isinstance(policy, dict)
             or set(policy) - {"single_point_completion"} != {"candidates", "degeneracies", "max_rmsd_angstrom"}):
@@ -689,14 +781,15 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         if len(models) > 1:
             raise ValueError("followup_review_requires_one_molecule_and_model")
         expected = child_sources(engine, title, inputs, settings)
-        if (original_roles != set(item["artifacts"])
+        if ((not archived and original_roles != set(item["artifacts"]))
                 or item["review_sources"] != {key: expected[key] for key in original_roles}):
             raise ValueError("followup_input_roles_mismatch")
         paired = {}
         indices = {}
         point_output = None
         for role, deck in inputs.items():
-            if role in original_roles and hashlib.sha256(deck.encode()).hexdigest() != item["artifacts"][role]["sha256"]:
+            if (not archived and role in original_roles
+                    and hashlib.sha256(deck.encode()).hexdigest() != item["artifacts"][role]["sha256"]):
                 raise ValueError("followup_input_revision_mismatch")
             matched = children.pop((engine, title, expected[role]["level"]), None)
             if matched is None:
@@ -716,6 +809,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             task = {key: row[key] for key in ("task_id", "task_analysis_id", "calculation_id") if row.get(key)}
             paired[role] = {**row["thermal_source"], **task}
             indices[role] = index
+        if archived and paired["frequency"] != item["archived_frequency"]:
+            raise ValueError("frequency_summary_output_mismatch")
         parent = settings["optimization_source"]
         binding = {
             key: item["optimization_" + key]
@@ -730,7 +825,7 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             parent = {k: v for k, v in parent.items() if v is not None}
         member = {
             **paired["frequency"], "degeneracy": weights[title],
-            "optimization": {**parent, "max_rmsd_angstrom": limit},
+            "optimization": {**parent, "max_rmsd_angstrom": item["optimization_rmsd_limit"] if archived else limit},
         }
         if "single_point" in paired:
             member["single_point"] = paired["single_point"]
@@ -746,7 +841,7 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
                     "single_point_output": indices.get("single_point"), "max_rmsd_angstrom": limit, **status,
                 })
                 for role, pin in paired.items():
-                    if role != "single_point" or status["status"] == "retained":
+                    if (role == "single_point" and status["status"] == "retained") or (role == "frequency" and not archived):
                         retained.append({**expected[role], **pin})
         conformers.append(member)
         matches.append({"candidate_id": title, "outputs": indices})
@@ -755,7 +850,7 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if completion and any(slot["status"] != "retained" for slot in inventory):
         return {
             "status": "partial", "reason": "single_points_incomplete", "engine": engine,
-            "single_point_inventory": inventory, "completion_policy": policy, "retained_sources": retained,
+            "single_point_inventory": inventory, "completion_policy": original, "retained_sources": retained,
             "unassigned_failed_outputs": unassigned, "scientifically_qualified": False,
         }
     if unassigned:
@@ -770,7 +865,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         levels["electronic_model"]["spin_tolerance"] = settings["spin_tolerance"]
     return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
             "molecule": molecule, **levels, "scientifically_qualified": False,
-            **({"single_point_inventory": inventory} if completion else {})}
+            **({"single_point_inventory": inventory} if completion else {}),
+            **({"frequency_summary": original["frequency_summary"]} if archived else {})}
 
 
 def ensemble_templates(links: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
@@ -967,6 +1063,12 @@ def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
+    policy = p.get("followup_review")
+    if isinstance(policy, dict) and "frequency_summary" in policy:
+        _, pinned = _frequency_plan(service, policy)
+        if request.get("output_path") and Path(request["output_path"]) == Path(policy["frequency_summary"]["path"]):
+            raise ValueError("frequency_summary_requires_new_output_path")
+        sources = [*pinned, *sources]
     workers = p.get("workers", 1)
     handoff = p.get("include_thermal_sources", False)
     if type(handoff) is not bool:
