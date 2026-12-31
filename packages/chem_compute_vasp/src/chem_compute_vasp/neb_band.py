@@ -7,7 +7,7 @@ from itertools import pairwise
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
 from chem_compute_vasp.neb_band_reader import tangent_projection
-from chem_compute_vasp.text_output import ElectronicCycleTracker
+from chem_compute_vasp.neb_progress import electronic_stop
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
@@ -269,12 +269,7 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
         row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable",
                    outcar_run=image.get("outcar_run", "unverified"),
                    terminal_ionic_accuracy_reported=image.get("terminal_ionic_accuracy_reported"))
-        markers = image.get("electronic_markers", [])
-        row["electronic_stop"] = (
-            "failure_reported" if any(ElectronicCycleTracker.failure_marker(line) for line in markers)
-            else "ediff_reported" if any("EDIFF is reached" in line for line in markers)
-            else "unconfirmed"
-        )
+        row["electronic_stop"] = electronic_stop(image.get("electronic_markers", []))
         row["newer_cycle_seen"] = image.get("newer_cycle_seen")
         rows.append(row)
         if history:

@@ -488,3 +488,29 @@ def test_partial_outputs_cannot_fall_back_to_geometry_only_staging(tmp_path):
     (root / "01/OUTCAR").write_text(frame(1, -2))
     with pytest.raises(staging.VaspNebContinuationStagingError, match="continuation_checkpoint"):
         staging.VaspNebContinuationStagingService().plan(staging._request(root, tmp_path))
+
+
+@pytest.mark.parametrize("failure", ["prior", "earlier_scf", "matched", "newer", "unconfirmed"])
+def test_monitor_only_vetoes_energy_peak_on_matched_scf_failure(failure):
+    def marker(label):
+        if label == failure:
+            return " aborting loop because EDIFF was not reached\n"
+        return "" if failure == "unconfirmed" else " aborting loop because EDIFF is reached\n"
+
+    text = (
+        frame(1, -2) + marker("prior")
+        + " Iteration 2( 9)\n" + marker("earlier_scf")
+        + frame(2, -1).replace(" POSITION", marker("matched") + " POSITION")
+        + " Iteration 3( 1)\n" + marker("newer")
+    )
+    first = read(text)
+    second = image_progress("02", {"OUTCAR": frame(2, -3), "OSZICAR": " 2 F= -3 E0= -3\n"}, False)
+    summary = summarize_band([first, second])
+    assert first["energy_ev"] == -1 and summary["max_optimizer_force_ev_per_ang"] == .07
+    if failure == "matched":
+        assert "highest_internal_images" not in summary
+        assert summary["electronic_failure_images"] == ["01"]
+    else:
+        assert summary["highest_internal_images"] == ["01"]
+        assert not summary["electronic_failure_images"]
+    assert summary["electronic_unconfirmed_images"] == (["01", "02"] if failure == "unconfirmed" else ["02"])

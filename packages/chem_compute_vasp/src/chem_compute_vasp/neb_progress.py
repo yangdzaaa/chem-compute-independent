@@ -15,7 +15,7 @@ from chem_compute_vasp.neb_band_reader import (
     optimizer_summary,
     oszicar_matches,
 )
-from chem_compute_vasp.text_output import collect_outcar_error_markers
+from chem_compute_vasp.text_output import ElectronicCycleTracker, collect_outcar_error_markers
 from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
 
 
@@ -31,6 +31,13 @@ def _perpendicular(frame: str) -> float | None:
         return None
     value = float(values[2])
     return value if value >= 0 else None
+
+
+def electronic_stop(markers: list[str]) -> str:
+    """Describe one electronic iteration, not all cycles in a tail."""
+    if any(ElectronicCycleTracker.failure_marker(line) for line in markers):
+        return "failure_reported"
+    return "ediff_reported" if any("EDIFF is reached" in line for line in markers) else "unconfirmed"
 
 
 def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict[str, Any]:
@@ -102,6 +109,7 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     elif last:
         electronic = int(last[2])
 
+    stop = "unconfirmed"
     force = projected = None
     verified = False
     if footer and completed:
@@ -112,6 +120,10 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
             begin = relevant[0].start() if relevant else 0
             end = next((m.start() for m in iterations if int(m[1]) > completed), len(out))
             cycle = out[begin:end]
+            if relevant:
+                # An earlier SCF failure or a newer unfinished step does
+                # not belong to the energy in the last OSZICAR footer.
+                stop = electronic_stop(out[relevant[-1].start():end].splitlines())
             newer = out[end:].partition("TOTAL-FORCE")[2]
             if "TOTEN" in newer or "FORCES: max atom" in newer:
                 errors.append("oszicar_outcar_step_mismatch")
@@ -141,7 +153,7 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     return dict(image_id=image_id, started=True if current or electronic or footer else None,
                 perpendicular_force_ev_per_ang=projected, force_step_aligned=verified,
                 ionic_step=current, completed_ionic_steps=completed, electronic_step=electronic,
-                energy_ev=energy, neb_optimizer_max_force_ev_per_ang=force,
+                energy_ev=energy, electronic_stop=stop, neb_optimizer_max_force_ev_per_ang=force,
                 last_loop_seconds=loop, errors=errors, oszicar_truncated=truncated,
                 **evidence)
 
@@ -264,7 +276,12 @@ def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
         result["max_optimizer_force_ev_per_ang"] = max(r["neb_optimizer_max_force_ev_per_ang"] for r in rows)
     if steps and None not in steps and len(steps) > 1:
         result["lagging_images"] = [r["image_id"] for r in rows if r["completed_ionic_steps"] == min(steps)]
-    if aligned and all(r["energy_ev"] is not None for r in rows):
+    failures = [r["image_id"] for r in rows if r.get("electronic_stop") == "failure_reported"]
+    result["electronic_failure_images"] = failures
+    result["electronic_unconfirmed_images"] = [
+        r["image_id"] for r in rows if r.get("electronic_stop", "unconfirmed") == "unconfirmed"
+    ]
+    if aligned and not failures and all(r["energy_ev"] is not None for r in rows):
         peak = max(r["energy_ev"] for r in rows)
         result["highest_internal_images"] = [r["image_id"] for r in rows if r["energy_ev"] == peak]
     return result

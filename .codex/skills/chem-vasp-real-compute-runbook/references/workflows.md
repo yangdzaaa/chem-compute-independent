@@ -568,7 +568,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
 
-用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。仅在图像步数一致、日志无异常且都有 LOOP 实测时间时，参考 fastest_last_loop_images 和 slowest_last_loop_images。连续采样须核对同一作业、同一分配及时间顺序。相同离子步内电子步增量少不能证明停滞，需结合日志更新时间和 LOOP+ 复核。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
+用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。仅在图像步数一致、日志无异常且都有 LOOP 实测时间时，参考 fastest_last_loop_images 和 slowest_last_loop_images。连续采样须核对同一作业、同一分配及时间顺序。相同离子步内电子步增量少不能证明停滞，需结合日志更新时间和 LOOP+ 复核。仅在同一已完成步比较内部峰位。`electronic_failure_images` 非空时保留逐像读数，不列能量峰；`electronic_unconfirmed_images` 表示尾部没有该步末轮电子收敛证据，不能据峰位认定已收敛。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
 
 查看 `image_electronic_steps` 和 `electronic_step_range`，逐图核对 `oszicar_electronic_step` 与 `outcar_electronic_step`。后者可能已进入下一电子步，前者只计完整记录。核实日志明确写出 ScaLAPACK 关闭，再用同一作业两次观测的 `scf_step_deltas` 判断推进。短尾缺号、静默或仅进入主循环均不能判定停滞或收敛。
 
