@@ -227,7 +227,28 @@ inputs set `mode="preflight"` and e.g. `point_keys=["host","candidate-006","cand
 inside `elastic_stress_series`. Recheck all points together after repair.
 No CSV, job directory or submission is created by this read-only tool.
 
-For a convergence series, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
+For a fixed-geometry convergence scan without reference structures, use the local
+POSCAR shortcut in the runbook (`local_mesh_scan`; ≤10,000 atoms, ≤8 MB). Supply `structure_path`
+(absolute or relative to the series workdir) and the three physical
+`periodic_boundary_flags` instead of a snapshot or manually transcribed masks.
+Use `expected_settings.mesh` for an encut scan or `expected_settings.ENCUT`
+for a kpoints scan. For encut_kpoints, supply a request_id and
+`values={"encut":[400,450],"kpoints":[[3,3,3],[5,5,5]]}` plus a positive
+`interaction_tolerance_ev_per_atom`. Only the mesh scan supports a partially
+periodic cell. Fixed settings carry over to each preview. The default mesh is
+Gamma centered with zero shift; use `scheme="Monkhorst"` or an explicit
+`shift` inside expected_settings to change it. Keep the source file unchanged
+and check point keys before writing any individual bundle. A CONTCAR here is
+a geometry source only, not evidence of convergence.
+
+On acceptance, `points[].structure_sha256` identifies the modeling snapshot
+(including its ID); it is not the byte hash of the input file. Use only
+`structure_source.expected_structure_sha256` for that pin. A failed point
+can carry preview arguments for the same key. Check the prior method,
+potentials and settings before reusing them in a new directory; without the
+fixed mesh or cutoff, see `preview_unavailable`. Do not overwrite a prior run.
+
+For a convergence series using snapshots, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
 
 For a cutoff scan, give `values` in eV and tolerance in eV per atom. VASP can report the executed cutoff as `ENMAX` within the XML parameters. Compare `executed_scan_settings.ENCUT` to the requested point and collected INCAR. This is separate from an individual potential's recommended cutoff. Recover mismatched INCAR and XML before reusing a point. A single point cannot establish a plateau.
 

@@ -93,6 +93,14 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 间距也可逐轴传入，真空方向填 `null`，例如上例可用 `[null,null,0.15]`。周期方向填 `null` 时保留模板起始值。核对返回的三轴上限和实际间距，再交给收敛检查。
 
+手头有 POSCAR 时，可直接做固定结构的截断能、K 点或两者交叉收敛测试，不用抄坐标和冻结方向。例如下例中 b 为非周期方向，截断能按研究体系另行核定。
+
+```json mcp=vasp_task_family_check case=local_mesh_scan
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/grid","task_family":"convergence","mode":"preflight","modeling_request":{"structure_path":"POSCAR","periodic_boundary_flags":[true,false,true],"axis":"kpoints","values":[[3,1,3],[4,1,4],[5,1,5]]},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.001,"expected_settings":{"ENCUT":480,"ISMEAR":0,"SIGMA":0.05}}}}
+```
+
+将每个 `points[].input_bundle_arguments` 原样送到 `vasp_input_bundle_compile` 预览。按点核对实际 INCAR、KPOINTS 及结构摘要，默认不写入。仅在确认参数及依据后按原流程另行写入；延后 POTCAR 的输入不完整，不能直接运行。回收时沿用原请求，将 `structure_source.expected_structure_sha256` 填入 `modeling_request.expected_structure_sha256`，切换到 `mode=acceptance`。查看[固定参数和收敛序列说明](references/workflows.md#缺陷与收敛序列)。
+
 用 `vasp_task_family_check` 做收敛预检。把原始快照填入下例的 `modeling_request.source_structure`，保持其 `pbc` 和内容哈希。按实际周期轴替换 `values`，核对每点的 `input_bundle_arguments`。真空向始终只取一个零偏移点。收齐 `point-000` 起的各点后切换到 `mode=acceptance`，检查实际网格、电子收敛与 `details.differing_settings`。固定几何序列不要混用电子数或磁初态。
 
 ```json mcp=vasp_task_family_check case=fixed_force_series

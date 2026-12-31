@@ -606,7 +606,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_family_check",
-            description="VASP preflight or acceptance evidence including cell_relax, ci_neb, dimer, frequency, ts_frequency, aimd, dft_u, hse, optics, wannier90, gw, bse and interfaces. Frequency acceptance requires expected_frequency_modes. Supply temperature_k for harmonic corrections.",
+            description="POSCAR 收敛测试: 截断能 ENCUT、K点网格批量静态输入预览 (convergence)。VASP preflight or acceptance evidence including cell_relax, ci_neb, dimer, frequency, ts_frequency, aimd, dft_u, hse, optics, wannier90, gw, bse and interfaces. Frequency acceptance requires expected_frequency_modes. Supply temperature_k for harmonic corrections.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -876,6 +876,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "(values with two encut and two kpoints levels). Fixed-geometry encut, kpoints and "
                             "encut_kpoints scans without surface references accept selective_dynamics_flags "
                             "(N x 3 direct-axis booleans, true for mobile). Fully fixed atoms must match the snapshot. "
+                            "For one of those fixed scans use structure_path (absolute or relative to workdir) "
+                            "and periodic_boundary_flags in place of source_structure and flags. Pin with "
+                            "expected_structure_sha256. For single-axis preflight supply the other parameter "
+                            "in analysis_parameters.expected_settings (mesh or ENCUT). "
                             "Preflight previews bundles. Acceptance checks each generated directory. "
                             "Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz."
                         ),

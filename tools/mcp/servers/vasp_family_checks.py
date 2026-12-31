@@ -645,6 +645,10 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             raise ValueError("convergence_requires_local_collected_point_directories")
         if "method_readback" in arguments:
             raise ValueError("convergence_use_analysis_parameters_expected_settings")
+        if "structure_path" in arguments["modeling_request"]:
+            from servers.vasp_scan_source import inspect_local_scan
+
+            return inspect_local_scan(arguments)
         return inspect_periodic_workflow(
             Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
             arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
