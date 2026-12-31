@@ -288,3 +288,93 @@ def test_mixed_replay_checks_declared_structure_before_intervals(tmp_path: Path)
         audit = report["candidate_table"]
         assert audit["records"][0]["structure_sha256"] == rows[0]["structure_sha256"]
         assert audit["review"][0]["structure"] is None and audit["review_features"] == query["features"]
+
+
+def test_nitride_blind_transfer_reuses_pinned_chemistry_without_overwriting_predictions(tmp_path: Path) -> None:
+    # Same bond length, three cases: unseen metal, independent Ti, another
+    # source for an existing geometry. None of the three is a measured label.
+    def key(text: str) -> str:
+        return sha256(text.encode()).hexdigest()
+
+    rows: list[JsonDict] = []
+    for i in range(15):
+        sample = f"nitride-{i}"
+        x = 1.8 + .03 * (i % 8)
+        rows.append(dict(
+            sample_id=sample, material_id=sample, parent_id="p" + sample, rotation_group="r" + sample,
+            split="train" if i < 8 else "calibration" if i < 12 else "test",
+            task_id="t" + sample, source_sha256=key("src" + sample), structure_sha256=key("geo" + sample),
+            element=("Ti" if i % 2 == 0 else "Zr") if i < 12 else "Nb", species="N",
+            reference="vacuum", settings_hash="nitride-PBE", bond=x, bond_unit="angstrom",
+            work=4.5 + (x - 1.8) * 3 + (0 if i < 12 else 1.2), work_unit="eV",
+        ))
+    for name, metal in (("blind", "Nb"), ("fresh", "Ti"), ("alias", "Ti")):
+        rows.append(dict(
+            rows[2], sample_id=name, task_id=name, element=metal, material_id=name, parent_id="p" + name,
+            rotation_group="r" + name, source_sha256=key("src" + name), split="candidate", work="",
+            structure_sha256=rows[2]["structure_sha256"] if name == "alias" else key(name),
+        ))
+    settings: JsonDict = dict(
+        operation="grouped_regression_v1", seed=11, trees=9, folds=3, coverage=.75, export_model=True,
+        features=[dict(name="bond", unit="angstrom", source="geo")],
+        target=dict(name="work", unit="eV", source="dft"),
+        rows=dict(csv_path=str(tmp_path / "slabs.csv"), include_candidates=True),
+    )
+    _write(settings, rows)
+    with _server(tmp_path) as ml:
+        stored = ml(settings)
+        saved = _save(tmp_path / "work.json", stored)
+        parity = ml(dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv", **saved))["receipt"]
+        assert parity["transfer"]["element_rows"] == dict(seen=0, unseen=3, unknown=0)
+        assert parity["transfer"]["overlapping_parent_rows"] == 0
+        holdout = list(csv.DictReader(io.StringIO(parity["export"]["content"])))
+        assert {r["sample_id"] for r in holdout} == {r["sample_id"] for r in rows[12:15]}
+        labels = {r["sample_id"]: r["work"] for r in rows[12:15]}
+        errors = [abs(float(r["prediction"]) - labels[r["sample_id"]]) for r in holdout]
+        assert parity["overall"]["model"]["row_mae"] == pytest.approx(fmean(errors))
+        query: JsonDict = dict(
+            operation="predict_grouped_v1", artifact=saved, expected_sha256=stored["receipt"]["artifact_sha256"],
+            candidates=dict(
+                csv_path=settings["rows"]["csv_path"], expected_file_sha256=settings["rows"]["expected_file_sha256"],
+                target=settings["target"], from_training_table=True, export_format="csv",
+            ),
+            interval_policy="supported_only", cache_policy="use",
+        )
+        result = ml(query)
+        assert result["prediction_executed"] and not result["training_executed"]
+        report = result["receipt"]
+        assert all(d["status"] == "inside" for d in report["domain"])
+        assert [d["training_element_status"] for d in report["domain"]] == ["unseen", "seen", "seen"]
+        unseen, fresh, alias = report["predictions"]
+        assert unseen["prediction"] == fresh["prediction"] == alias["prediction"]
+        assert "lower" in fresh and "lower" not in alias and "lower" not in unseen
+        assert "known_structure" in alias["interval_evidence"]["reasons"]
+        assert "element_species_absent_from_train" in unseen["interval_evidence"]["reasons"]
+        exported = list(csv.DictReader(io.StringIO(report["candidate_table"]["export"]["content"])))
+        assert exported[0]["training_element_status"] == "unseen" and exported[0]["interval_status"] == "withheld"
+
+        # A stale copy of the Ti context must not hide Nb transfer in an
+        # otherwise supported neighborhood, nor invalidate the unrelated Ti.
+        ti = {k: rows[2][k] for k in ("element", "species", "settings_hash", "reference")}
+        changed = ml(dict(query, interval_contexts=dict(blind=ti, fresh=ti)))["receipt"]
+        conflict, supported, _ = changed["predictions"]
+        assert "lower" not in conflict and conflict["prediction"] == unseen["prediction"]
+        assert conflict["interval_evidence"]["conflicting_fields"] == ["element"]
+        assert "candidate_csv_context_conflict" in conflict["interval_evidence"]["reasons"]
+        assert supported == fresh
+
+        # Apply the same checks to a standalone candidate export without
+        # inventing an element from the species column or the sample ID.
+        external = [{k: v for k, v in r.items() if k not in ("work", "work_unit", "split")} for r in rows[-3:]]
+        external.append(dict(external[1], sample_id="Ti-missing", element="", structure_sha256=key("other"),
+                             source_sha256=key("source"), task_id="other"))
+        pool = dict(csv_path=str(tmp_path / "new.csv"))
+        _write({"rows": pool}, external)
+        query.update(features=settings["features"], candidates=dict(pool, target=settings["target"]))
+        other = ml(query)["receipt"]
+        assert other["predictions"][:3] == report["predictions"]
+        assert other["domain"][-1]["training_element_status"] == "unknown"
+        assert "missing_candidate_context" in other["predictions"][-1]["interval_evidence"]["reasons"]
+        external[0]["bond_unit"] = "nm"
+        _write({"rows": query["candidates"]}, external)
+        assert "grouped_csv_unit_mismatch" in ml(query)["message"]

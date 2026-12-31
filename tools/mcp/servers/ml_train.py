@@ -363,6 +363,8 @@ def tools() -> list[ToolSpec]:
                 " its feature order. Optional candidates.export_format=csv exports this page with source"
                 " records, target units and descriptor support under candidate_table.export. "
                 "Independent candidate CSVs may pair poscar_path with poscar_sha256 and reference with settings_hash. "
+                "Keep declared structure_sha256, element and species. With supported_only and no interval_contexts "
+                "reuse complete CSV context; conflicts with manually supplied metadata withhold that interval only. "
                 "candidates.review_sample_ids returns project-only lookup and training neighbors; never exports local paths. "
                 "Set candidates.review_only=true instead of paging for those IDs only; cache_policy=use "
                 "can reuse the same full pool in one running process. "
@@ -888,7 +890,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             table = restored["candidate_table"]
                             predictor = partial(
                                 predict, candidate_csv_sha256=table["file_sha256"],
-                                known_csv_structures={r["sample_id"] for r in table["records"] if r.get("structure_partitions")},
+                                csv_records={r["sample_id"]: r for r in table["records"]},
                             )
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")

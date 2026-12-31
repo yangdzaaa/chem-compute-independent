@@ -502,7 +502,7 @@ def _check_runtime_versions(artifact: dict[str, object]) -> None:
         raise ValueError("dependency_version_mismatch")
 
 
-def predict(raw, *, cache=None, candidate_csv_sha256=None, known_csv_structures=None):
+def predict(raw, *, cache=None, candidate_csv_sha256=None, csv_records=None):
     view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
     if view.page_offset and view.page_size is None:
         raise ValueError("prediction_page_offset_requires_page_size")
@@ -518,7 +518,7 @@ def predict(raw, *, cache=None, candidate_csv_sha256=None, known_csv_structures=
             raise ValueError("artifact_digest_mismatch")
         return _predict(
             request, bind_pool=bind_pool, candidate_csv_sha256=candidate_csv_sha256,
-            known_csv_structures=known_csv_structures,
+            csv_records=csv_records,
         )
 
     if view.cache_policy == "bypass":
@@ -549,7 +549,7 @@ def predict(raw, *, cache=None, candidate_csv_sha256=None, known_csv_structures=
     return _page_prediction(analysis, view, status, checksum)
 
 
-def _qualify_intervals(request, predictions, domains, metadata, provenance, calibration):
+def _qualify_intervals(request, predictions, domains, metadata, provenance, calibration, *, csv_records=None):
     """Filter numeric bounds to candidates with matching declared evidence."""
     pool = {row["sample_id"] for row in predictions}
     if request.interval_contexts.keys() - pool:
@@ -575,6 +575,15 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         domain = by_id.get(key, {})
         context = request.interval_contexts.get(key)
         reasons = []
+        recorded = (csv_records or {}).get(key, {})
+        fields = ("element", "species", "reference", "settings_hash")
+        conflicts = []
+        if recorded and context is not None:
+            conflicts = [k for k in fields if recorded.get(k) and getattr(context, k) != recorded[k]]
+            if conflicts:
+                reasons.append("candidate_csv_context_conflict")
+        if not request.interval_contexts and all(is_identifier(recorded.get(k)) for k in fields):
+            context = IntervalContext.model_validate({k: recorded[k] for k in fields})
         if calibration.get("status") != "empirical":
             reasons.append("calibration_unavailable")
         if domain.get("status") != "inside":
@@ -587,15 +596,18 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
             reasons.append("missing_candidate_context")
         else:
             declared = context.model_dump()
+            # The pinned table takes precedence for support diagnostics.
+            # Contradictory input never receives a numeric interval.
+            declared.update({k: recorded[k] for k in conflicts})
             if not candidate_metadata_matches(declared, metadata.get(key, {})):
                 raise ValueError(f"interval_candidate_metadata_mismatch:{key}")
-            reference = {"reference": context.reference, "settings_hash": context.settings_hash}
+            reference = {k: declared[k] for k in ("reference", "settings_hash")}
             if (
                 reference != artifact.get("label_context")
                 or any(value.lower() in {"unknown", "none", "?", "n/a"} for value in reference.values())
             ):
                 reasons.append("label_reference_or_settings_unmatched")
-            pair = (context.element, context.species)
+            pair = (declared["element"], declared["species"])
             if pair not in train:
                 reasons.append("element_species_absent_from_train")
             if pair not in calibrated:
@@ -606,10 +618,11 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         prediction["interval_evidence"] = {
             "status": "withheld" if reasons else "empirical_radius",
             "reasons": reasons,
+            **({"conflicting_fields": conflicts} if conflicts else {}),
         }
 
 
-def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None, known_csv_structures=None):
+def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None, csv_records=None):
     import numpy as np
 
     artifact = request.artifact
@@ -875,16 +888,19 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
             known = set(artifact["seen"].get("structure_sha256", []))
             for row, src in zip(result["domain"], provenance, strict=True):
                 row["seen_structure"] = src["structure_sha256"] in known if known else None
-        if known_csv_structures:
+        if csv_records:
             for row in result["domain"]:
-                if row["sample_id"] in known_csv_structures:
+                recorded = csv_records[row["sample_id"]]
+                if recorded.get("structure_partitions"):
                     row["seen_structure"] = True
+                if "training_element_status" in recorded:
+                    row["training_element_status"] = recorded["training_element_status"]
         feature_support(artifact.get("feature_domain", {}), values, result["domain"])
         result["domain_scope"] = (
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."
         )
     _qualify_intervals(
-        request, predictions, result.get("domain", []), candidate_context, provenance, calibration
+        request, predictions, result.get("domain", []), candidate_context, provenance, calibration, csv_records=csv_records,
     )
     if local_rows:
         if forest:
@@ -907,8 +923,9 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
             item["domain"] = domains.get(key, {"status": "unverified"})
             axis = artifact.get("leave_out_by")
             if forest and axis:
+                csv_category = (csv_records or {}).get(key, {}).get(axis)
                 labels = {candidate_context.get(key, {}).get(axis),
-                          getattr(request.interval_contexts.get(key), axis, None)}
+                          csv_category or getattr(request.interval_contexts.get(key), axis, None)}
                 for plan in (request.acquisition, request.screen):
                     if plan:
                         labels.update(getattr(row, axis, None) for row in plan.rows if row.sample_id == key)

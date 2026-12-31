@@ -60,6 +60,9 @@ class _Origin(BaseModel):
 
 
 class _PoolOrigin(_Origin):
+    element: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    species: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     poscar_path: str | None = None
     poscar_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     reference: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -233,17 +236,7 @@ def expand_pool(
         checked = check_training_table(receipt, table, content)
         if not checked.get("candidate_records"):
             raise ValueError("candidate_csv_no_mixed_training_table")
-        # Preserve the archived table audit. Only add partition hits after its
-        # exact replay; these are declared keys, not verified POSCAR bytes.
-        partitions: dict[str, set[str]] = {}
-        for sample in batch.rows:
-            if sample.structure_sha256:
-                partitions.setdefault(sample.structure_sha256, set()).add(sample.split or "train")
-        records = [
-            dict(record, structure_partitions=sorted(partitions[record["structure_sha256"]]))
-            if record.get("structure_sha256") in partitions else record
-            for record in checked["candidate_records"]
-        ]
+        records = checked["candidate_records"]
         samples = receipt["request"]["candidates"]
         audit = dict(
             rows=len(records), rows_sha256=digest(samples), file_sha256=checked["file_sha256"],
@@ -263,9 +256,16 @@ def expand_pool(
                 if not (origin.poscar_path and origin.poscar_sha256 and resolve_poscar):
                     raise ValueError("candidate_csv_poscar_pair_required:" + origin.sample_id)
                 structure = resolve_poscar(origin.poscar_path, origin.poscar_sha256)
+                if origin.structure_sha256 and origin.structure_sha256 not in (
+                    origin.poscar_sha256, structure["structure_fingerprint"],
+                ):
+                    raise ValueError("candidate_csv_poscar_identity_mismatch:" + origin.sample_id)
                 structures[origin.sample_id] = structure
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
         records = _family_records(batch, list(origins), geometry=links)
+    # Project after validating the archived mixed-table audit: don't change
+    # its stored rows, or mistake a declared key for verified POSCAR bytes.
+    _project_support(records, batch)
     if structures:
         audit["checked_poscars"] = len(structures)
     if table.review_only:
@@ -284,6 +284,33 @@ def expand_pool(
         scope="Declared family links across the full pool, not feature support or independent validation.",
     )
     return dict(request, candidates=[dict(sample_id=s["sample_id"], values=s["values"]) for s in samples]), audit
+
+
+def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
+    # Portable numeric prediction does not require the optional structure stack.
+    try:
+        from ase.data import atomic_numbers
+    except ImportError:
+        atomic_numbers = {}
+
+    partitions: dict[str, set[str]] = {}
+    elements = set()
+    for row in batch.rows:
+        if row.structure_sha256:
+            partitions.setdefault(row.structure_sha256, set()).add(row.split or "train")
+        if row.split in (None, "train"):
+            elements.add(row.element)
+    complete = all(e and atomic_numbers.get(e) for e in elements)
+    for record in records:
+        structure = record.get("structure_sha256")
+        if structure and structure in partitions:
+            record.setdefault("structure_partitions", sorted(partitions[structure]))
+        element = record.get("element")
+        if element or record.get("species"):
+            record["training_element_status"] = (
+                "unknown" if not atomic_numbers.get(element) else
+                "seen" if element in elements else "unseen" if complete else "unknown"
+            )
 
 
 def _review(
@@ -417,12 +444,16 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
     data = io.StringIO(newline="")
     writer = csv.writer(data)
     keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
-    structural = ("poscar_sha256", "structure_fingerprint") if audit.get("checked_poscars") else ()
+    structural = ["poscar_sha256", "structure_fingerprint"] if audit.get("checked_poscars") else []
+    if any(row.get("structure_sha256") for row in audit["records"]):
+        structural.append("structure_sha256")
+    context = any("training_element_status" in row for row in audit["records"])
     writer.writerow([
         "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
         *structural,
+        *(["element", "species", "training_element_status", "interval_status", "interval_reasons"] if context else []),
     ])
     for index, (row, prediction, domain) in enumerate(zip(
         audit["records"], receipt["predictions"], receipt["domain"], strict=True,
@@ -430,6 +461,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
         if not row["sample_id"] == prediction["sample_id"] == domain["sample_id"]:
             raise ValueError("candidate_export_identity_mismatch")
         overlap = row["training_family_overlap"]
+        evidence = prediction.get("interval_evidence", {})
         writer.writerow([
             row.get("csv_record_number", index),
             *("id:" + row[key] if row[key] else "" for key in keys),
@@ -439,6 +471,11 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
             json.dumps(row["linked_partitions"]), domain["status"], json.dumps(domain["outside_features"]),
             domain["nearest_distance"], "sha256:" + audit["file_sha256"], "sha256:" + receipt["artifact_sha256"],
             *("sha256:" + row[k] if row.get(k) else "" for k in structural),
+            *([
+                *("id:" + row[k] if row.get(k) else "" for k in ("element", "species")),
+                row.get("training_element_status", "unknown"), evidence.get("status", "not_assessed"),
+                json.dumps(evidence.get("reasons", [])),
+            ] if context else []),
         ])
         if data.tell() > MAX_TABLE_BYTES:
             raise ValueError("candidate_export_too_large_use_smaller_page")
