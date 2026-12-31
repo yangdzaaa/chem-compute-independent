@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from collections import Counter
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -302,7 +303,75 @@ def _transport_handoff(points: list[dict[str, Any]], temperatures: np.ndarray, s
     }
 
 
-def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str, Any]:
+_Row = dict[str, Any]
+_MeshReader = Callable[[Path, list[float], _Row], _Row]
+
+
+def _mesh_series(
+    root: Path, spec: _Row, temperatures: list[float], read_mesh: _MeshReader
+) -> tuple[list[_Row], list[_Row]]:
+    """Convert the unpressurized harmonic terms only. QHA adds static energy and pressure."""
+    from phonopy.physical_units import get_physical_units
+
+    factor = get_physical_units().EvTokJmol
+    ready: list[_Row] = []
+    retry: list[_Row] = []
+    reference = None
+    seen: set[str] = set()
+    for point in spec["volume_points"]:
+        try:
+            if (
+                not all(k in point for k in ("mesh_file", "mesh_source_sha256", "static_energy_ev"))
+                or any(k in point for k in (*_THERMAL_FIELDS, "imaginary_mode_count"))
+            ):
+                raise ValueError("phonon_qha_expected_mesh_digest_and_static_energy_without_manual_arrays")
+            source = Path(point["mesh_file"])
+            path = root / source
+            if source.is_absolute() or ".." in source.parts or path.resolve() != path:
+                raise ValueError("phonon_qha_mesh_must_be_local_without_symlinks")
+            digest = point["mesh_source_sha256"].lower()
+            if digest in seen:
+                raise ValueError("phonon_qha_duplicate_mesh")
+            mesh = read_mesh(path, temperatures, {
+                "mesh_source_sha256": digest, "bind_primitive_lattice": True, "_qha_identity": True,
+                "soft_mode_threshold_thz": spec.get("mesh_soft_mode_threshold_thz", 0),
+            })
+            if mesh.get("blockers"):
+                raise ValueError(mesh["blockers"][0])
+            volume = float(abs(np.linalg.det(mesh["primitive_lattice_angstrom"])))
+            count = point["unit_cell_atoms"]
+            if (not math.isfinite(volume) or volume <= 0 or count != mesh["_natom"]
+                    or not math.isclose(volume, point["volume_angstrom3"], rel_tol=1e-6)):
+                raise ValueError("phonon_qha_volume_or_cell_count_mismatch")
+            sites = mesh["_points"]
+            if not isinstance(sites, list) or len(sites) != count or any(
+                not isinstance(site, dict) or not isinstance(site.get("symbol"), str) or not site["symbol"]
+                or type(site.get("mass")) not in (float, int) or not math.isfinite(site["mass"])
+                or site["mass"] <= 0 for site in sites
+            ):
+                raise ValueError("phonon_qha_mesh_species_or_masses_missing")
+            identity = ([(site["symbol"], site["mass"]) for site in sites], mesh["mesh"], mesh["_sampling"])
+            if reference is not None and identity != reference:
+                raise ValueError("phonon_qha_mesh_species_masses_or_sampling_mismatch")
+            reference = identity
+            seen.add(digest)
+            rows = mesh["thermal_rows"]
+            ready.append({
+                **{key: value for key, value in point.items() if key != "mesh_file"},
+                "mesh_source_sha256": digest, "imaginary_mode_count": 0,
+                "excluded_gamma_zero_modes": mesh["excluded_gamma_zero_modes"],
+                "free_energy_kj_mol": [r["helmholtz_ev"] * factor for r in rows],
+                "entropy_j_mol_k": [r["entropy_ev_k"] * factor * 1000 for r in rows],
+                "heat_capacity_j_mol_k": [r["heat_capacity_ev_k"] * factor * 1000 for r in rows],
+            })
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError) as exc:
+            retry.append({"source_ref": point["source_ref"], "reason": str(exc)})
+    return ready, retry
+
+
+def solve_qha(
+    spec: dict[str, Any], *, workdir: Path | None = None, mesh_reader: _MeshReader | None = None
+) -> dict[str, Any]:
     """Run Phonopy's QHA over same-cell volume points.
 
     Static energies are eV per cell. Phonon free energies are kJ/mol of the
@@ -352,6 +421,11 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
     if reference_ref and point_references and point_references[0] != reference_ref:
         raise ValueError("phonon_qha_reference_state_mismatch")
     collected = None
+    from_mesh = "mesh_soft_mode_threshold_thz" in spec or any(
+        "mesh_file" in p or "mesh_source_sha256" in p for p in points
+    )
+    if from_mesh and "force_series" in spec:
+        raise ValueError("phonon_qha_mesh_and_force_series_are_distinct_inputs")
     if "force_series" in spec:
         if workdir is None:
             raise ValueError("phonon_qha_force_series_requires_workdir")
@@ -378,6 +452,15 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
         any(key in point for key in ("force_directory", "force_plan_sha256", "born_sha256")) for point in points
     ):
         raise ValueError("phonon_qha_collected_options_require_force_series")
+    elif from_mesh:
+        if workdir is None or mesh_reader is None:
+            raise ValueError("phonon_qha_mesh_requires_local_reader")
+        threshold = spec.get("mesh_soft_mode_threshold_thz", 0)
+        if not 0 <= threshold < math.inf:
+            raise ValueError("phonon_qha_mesh_soft_threshold_invalid")
+        points, retry = _mesh_series(workdir, spec, temperatures.tolist(), mesh_reader)
+        if retry:
+            return {"status": "blocked", "retry_points": retry, "scientific_qualification_status": "not_evaluated"}
     # The lattice is part of each unit-cell structure, so one file cannot
     # substantiate multiple distinct volumes in the same series.
     known_hashes = [point["structure_sha256"].lower() for point in points if point.get("structure_sha256")]
@@ -449,6 +532,8 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
             {key: row[key] for key in ("static_xml_sha256", "force_xml_sha256", "nac")} for row in collected
         ],
     }
+    if from_mesh:
+        payload["mesh_soft_mode_threshold_thz"] = spec.get("mesh_soft_mode_threshold_thz", 0)
     source_sha256 = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -552,6 +637,15 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
             "reference": "volume_points_same_composition_and_unit_cell",
         },
     }
+    if from_mesh:
+        result["mesh_input"] = {
+            "normalization": "per_primitive_cell", "static_energy_identity": "caller_declared",
+            "soft_mode_threshold_thz": spec.get("mesh_soft_mode_threshold_thz", 0),
+            "mesh_convergence_verified": False,
+        }
+        for row, point in zip(result["volume_point_sources"], points, strict=True):
+            row.update(mesh_source_sha256=point["mesh_source_sha256"],
+                       excluded_gamma_zero_modes=point["excluded_gamma_zero_modes"])
     if point_references or reference_ref:
         result["reference_ref"] = reference_ref or point_references[0]
     result["energy_reference"] = energy_reference

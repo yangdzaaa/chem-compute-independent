@@ -1521,6 +1521,9 @@ def _phonon_qha_schema() -> JsonDict:
             "heat_capacity_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
             "imaginary_mode_count": {"type": "integer", "minimum": 0},
             "reference_ref": {"type": "string", "minLength": 1},
+            "mesh_file": {"type": "string", "minLength": 1, "description":
+                          "Relative phonopy mesh.yaml of the same primitive cell as the static energy and volume."},
+            "mesh_source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             "force_directory": {"type": "string", "minLength": 1},
             "force_plan_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
             "born_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
@@ -1536,6 +1539,7 @@ def _phonon_qha_schema() -> JsonDict:
             },
             "pressure_gpa": {"type": "number"},
             "eos": eos,
+            "mesh_soft_mode_threshold_thz": {"type": "number", "minimum": 0},
             "force_series": force_series,
             "comparison_mesh": native["properties"]["mesh"],
             "comparison_tolerance_ev_per_cell": {"type": "number", "exclusiveMinimum": 0},

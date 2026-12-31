@@ -505,7 +505,7 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
             or not isinstance(points, list) or type(mesh["nqpoint"]) is not int
             or len(points) != mesh["nqpoint"] or type(atoms) is not int or atoms < 1):
         raise ValueError("invalid_mesh_dimensions")
-    weights, bands, positions = [], [], set()
+    weights, bands, positions = [], [], {}
     for point in points:
         if not isinstance(point["q-position"], list) or not isinstance(point["band"], list):
             raise ValueError("invalid_q_point_or_mode_coverage")
@@ -517,7 +517,7 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
             raise ValueError("invalid_q_point_or_mode_coverage")
         if modes.count(0) > (3 if not any(q) else 0):
             raise ValueError("unresolved_zero_modes")
-        positions.add(q)
+        positions[q] = weight
         weights.append(weight)
         bands.append(modes)
     if sum(weights) != math.prod(grid):
@@ -535,6 +535,13 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                 or str(mesh.get("length_unit", "angstrom")).lower() != "angstrom"):
             raise ValueError("phonopy_mesh_primitive_lattice_missing")
         result["primitive_lattice_angstrom"] = lattice.tolist()
+    if options.get("_qha_identity"):
+        # These are observations from the same hash-checked bytes, not a second read.
+        result["_points"] = mesh.get("points")
+        result["_sampling"] = positions
+        result["_natom"] = atoms
+        if result["imaginary_modes"]:
+            return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
     if result["imaginary_modes"]:
         projections = []
         for point in points:
@@ -720,7 +727,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
         try:
             from chem_compute_vasp.modeling.phonon_qha import solve_qha
 
-            return solve_qha(spec, workdir=workdir)
+            return solve_qha(spec, workdir=workdir, mesh_reader=_mesh_thermal)
         except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError) as exc:
             return {"status": "unavailable", "reason": str(exc), "scientific_qualification_status": "not_evaluated"}
     if spec := arguments.get("native_force_series"):
