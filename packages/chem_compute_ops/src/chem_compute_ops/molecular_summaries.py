@@ -274,14 +274,14 @@ FollowupWriter = Callable[[str, bytes], dict[str, Any]]
 
 
 @contextmanager
-def staged_followup_outputs(service: Any) -> Iterator[FollowupWriter]:
+def staged_followup_outputs(service: Any, *, purpose: str = "optimization_followup") -> Iterator[FollowupWriter]:
     # Detect pre-existing conflicts across the whole selection. The normal
     # revision-aware writer still checks each file against concurrent changes.
     pending: dict[str, tuple[bytes, dict[str, Any]]] = {}
 
     def reserve(path: str, contents: bytes) -> dict[str, Any]:
         if path in pending:
-            raise ValueError("duplicate_optimization_followup_path")
+            raise ValueError(f"duplicate_{purpose}_path")
         try:
             existing = service.files.get(path, content=False)
         except ProjectFileError as exc:
@@ -289,7 +289,7 @@ def staged_followup_outputs(service: Any) -> Iterator[FollowupWriter]:
                 raise
         else:
             if existing.get("hash") != hashlib.sha256(contents).hexdigest():
-                raise ValueError("optimization_followup_path_conflict:" + path)
+                raise ValueError(f"{purpose}_path_conflict:{path}")
         receipt: dict[str, Any] = {}
         pending[path] = (contents, receipt)
         return receipt

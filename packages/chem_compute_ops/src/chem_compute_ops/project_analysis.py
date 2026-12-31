@@ -39,12 +39,17 @@ class ProjectAnalysisService:
     def conformer_inputs(self,request,writers):
         from chem_compute_core.molecular_candidates import candidates
 
+        from .molecular_summaries import staged_followup_outputs
+
         params=request["parameters"]
         engine=request["engine"]
+        if "preview_scene" in params and (params.get("review_only") is not True
+                or "optimization_selection" in params or "optimization_source" in params):
+            raise ValueError("candidate_scene_requires_review_only")
         if "optimization_selection" in params or "optimization_source" in params:
             from chem_compute_core.molecular_followup import followup_inputs
 
-            from .molecular_summaries import selected_followups, staged_followup_outputs
+            from .molecular_summaries import selected_followups
 
             with staged_followup_outputs(self) as save:
                 if "optimization_selection" in params:
@@ -60,18 +65,19 @@ class ProjectAnalysisService:
         if params.get("review_only", False) is not False or "selection" in params or "screening_energy_unit" in params:
             from chem_compute_core.molecular_candidates import reviewed_candidates
 
-            rows, metadata = reviewed_candidates(raw, digest, params, sd=sd)
+            rows, metadata = reviewed_candidates(raw, digest, params, sd=sd, source_path=request["source_path"])
         else:
             rows = list(candidates(raw, params, sd=sd))
         rejected = 0
-        for row in rows:
-            if row.get("status") == "blocked":
-                rejected += 1
-            elif not metadata.get("review_only") and "duplicate_of" not in row:
-                text=writers[engine](row,params)
-                stem=request["output_stem"]+"-"+row["candidate_id"][:16]
-                row["artifact"]=self._binary(stem+"."+suffix,text.encode())
-                del row["coordinates"]
+        with staged_followup_outputs(self, purpose="conformer_input") as reserve:
+            for row in rows:
+                if row.get("status") == "blocked":
+                    rejected += 1
+                elif not metadata.get("review_only") and "duplicate_of" not in row:
+                    text=writers[engine](row,params)
+                    stem=request["output_stem"]+"-"+row["candidate_id"][:16]
+                    row["artifact"]=reserve(stem+"."+suffix,text.encode())
+                    del row["coordinates"]
         status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"
         return {"status":"ok","result":{**metadata,"engine":engine,"source_sha256":digest,"status":status,
                 "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}

@@ -350,8 +350,103 @@ def _screening_energy(comment: str, unit: str) -> dict[str, Any]:
     return {"value": value, "printed": token, "unit": unit, "unit_source": "printed" if printed else "caller"}
 
 
+def _representative_indices(indices: Any, unique: dict[int, dict[str, Any]]) -> list[int]:
+    if (
+        not isinstance(indices, list)
+        or not indices
+        or any(type(i) is not int or i not in unique for i in indices)
+        or len(set(indices)) != len(indices)
+    ):
+        raise ValueError("distinct_reviewed_representatives_required")
+    return indices
+
+
+def _preview_scene(
+    rows: list[dict[str, Any]],
+    options: dict[str, Any],
+    smiles: str,
+    path: str | None,
+    digest: str,
+    revision: str,
+) -> dict[str, Any]:
+    """Use the reviewed deck atom order and graph; do not infer bonds or a path between frames."""
+    from rdkit import Chem
+
+    from .molecular_analysis import trajectory
+    from .molecular_scene import MolecularScene, SceneAtomStyle
+
+    coordinate = options.get("coordinate")
+    if coordinate is not None and (
+        not isinstance(coordinate, list) or any(type(i) is not int for i in coordinate)
+    ):
+        raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
+    first = rows[0]
+    frames = [
+        [list(map(float, line.split()[1:])) for line in row["coordinates"].splitlines()]
+        for row in rows
+    ]
+    measured = trajectory(
+        {"analysis_id": revision, "data": {"atomnos": first["atomnos"], "atomcoords": frames}},
+        coordinate=coordinate,
+    )
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    sources = []
+    for i, row in enumerate(rows):
+        value = measured["frames"][i]["coordinate"]
+        if coordinate and (value is None or not math.isfinite(value)):
+            raise ValueError("undefined_conformer_coordinate:" + str(row["frame_index"]))
+        row["scene_index"] = i
+        sources.append(
+            {
+                **{
+                    k: row[k]
+                    for k in (
+                        "frame_index",
+                        "frame_sha256",
+                        "candidate_id",
+                        "atom_map",
+                        "screening_energy",
+                        "declared_native_frame",
+                        "sd_record",
+                        "degeneracy",
+                    )
+                    if k in row
+                },
+                "coordinate": value,
+            }
+        )
+    labels = {i: molecule.GetAtomWithIdx(i).GetSymbol() + str(i) for i in coordinate or []}
+    scene = MolecularScene(
+        scene_id=identity(["candidate-scene-v1", revision, options, path]),
+        title="Conformer candidates (not a trajectory)",
+        atomnos=first["atomnos"],
+        frames=frames,
+        bonds=sorted(_bonds(molecule)),
+        measurements=[coordinate] if coordinate else [],
+        atoms=SceneAtomStyle(labels=labels, selected_atoms=coordinate or []),
+        source=dict(
+            source_path=path,
+            source_sha256=digest,
+            review_sha256=revision,
+            frame_sources=sources,
+            coordinate_unit=measured["coordinate_unit"],
+            coordinate_atoms=coordinate,
+            length_unit="angstrom",
+            smiles=smiles,
+            charge=first["charge"],
+            multiplicity=first["multiplicity"],
+        ),
+    )
+    return scene.model_dump(mode="json")
+
+
 def reviewed_candidates(
-    raw: bytes, digest: str, parameters: dict[str, Any], *, sd: bool = False,
+    raw: bytes,
+    digest: str,
+    parameters: dict[str, Any],
+    *,
+    sd: bool = False,
+    source_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Pin selection to the physical frames and the exact reviewed candidate inventory."""
     from .project_structure_io import sd_frame_offsets, xyz_frame_offsets
@@ -389,6 +484,15 @@ def reviewed_candidates(
     selection = {"review_sha256": revision, "frame_indices": list(unique)}
     metadata = {"selection": selection, "frame_count": len(rows), "review_only": preview}
     if preview:
+        if "preview_scene" in parameters:
+            options = parameters["preview_scene"]
+            if not isinstance(options, dict) or options.keys() - {"coordinate", "frame_indices"}:
+                raise ValueError("invalid_conformer_scene_options")
+            shown = _representative_indices(options.get("frame_indices", list(unique)), unique)
+            metadata["scene"] = _preview_scene(
+                [unique[i] for i in shown], options, parameters["smiles"], source_path, digest, revision,
+            )
+            selection["frame_indices"] = shown
         for row in rows:
             row.pop("coordinates", None)
         return rows, metadata
@@ -396,12 +500,6 @@ def reviewed_candidates(
     request = parameters["selection"]
     if not isinstance(request, dict) or request.get("review_sha256") != revision:
         raise ValueError("candidate_review_revision_mismatch")
-    indices = request.get("frame_indices")
-    if (
-        not isinstance(indices, list) or not indices
-        or any(type(i) is not int or i not in unique for i in indices)
-        or len(set(indices)) != len(indices)
-    ):
-        raise ValueError("distinct_reviewed_representatives_required")
+    indices = _representative_indices(request.get("frame_indices"), unique)
     selection["frame_indices"] = indices
     return [unique[i] for i in indices], metadata

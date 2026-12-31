@@ -325,3 +325,124 @@ def test_symmetry_review_avoids_repeating_methyl_label_permutations(modeling):
     (selected,) = submit()["candidates"]
     assert selected["candidate_id"] == a["candidate_id"]
     assert len(list(root.glob("methyl-*.gjf"))) == 1
+
+
+def test_preview_conformer_scene_aligns_physical_indices_torsion_and_written_input(modeling):
+    from rdkit.Chem import rdMolTransforms
+
+    root, invoke = modeling
+    raw = _sd("CCCC")
+    molecule = read_sd_record(raw)[0]
+    blocks = []
+    for angle in (180, 60, -60):
+        rdMolTransforms.SetDihedralDeg(molecule.GetConformer(), 0, 1, 2, 3, angle)
+        blocks.append(Chem.MolToMolBlock(molecule).encode() + b"$$$$\n")
+    (root / "isomers.sdf").write_bytes(blocks[0] + blocks[0] + blocks[1] + blocks[2])
+    options = dict(
+        smiles="CCCC",
+        charge=0,
+        multiplicity=1,
+        review_only=True,
+        rmsd_angstrom=0.05,
+        preview_scene=dict(frame_indices=[3, 0], coordinate=[0, 1, 2, 3]),
+    )
+
+    def call(**args):
+        return invoke(
+            "visualization", "visualization_molecular_analysis", project_root=str(root), **args
+        )
+
+    request = dict(
+        operation="conformer_inputs",
+        engine="orca",
+        source_path="isomers.sdf",
+        parameters=options,
+        output_stem="isomer",
+    )
+    checked = call(**request)
+    assert checked["status"] == "complete", checked
+    assert not list(root.glob("isomer-*.inp"))
+    scene = checked["scene"]
+    assert scene["measurements"] == [[0, 1, 2, 3]] and len(scene["bonds"]) == 13
+    assert scene["source"]["review_sha256"] == checked["selection"]["review_sha256"]
+    assert scene["source"]["source_sha256"] == checked["source_sha256"]
+    rows = scene["source"]["frame_sources"]
+    assert [r["frame_index"] for r in rows] == checked["selection"]["frame_indices"] == [3, 0]
+    assert [r["coordinate"] for r in rows] == pytest.approx([300, 180], abs=0.05)
+    assert scene["source"]["coordinate_unit"] == "degree"
+    assert rows[0]["frame_sha256"] == hashlib.sha256(blocks[2]).hexdigest()
+    assert checked["candidates"][3]["scene_index"] == 0
+    assert (
+        "scene_index" not in checked["candidates"][1]
+        and "scene_index" not in checked["candidates"][2]
+    )
+    save = call(operation="save", path="staggered.json", document=scene)
+    assert save["status"] == "saved", save
+    restored = call(operation="load", path="staggered.json")["document"]
+    assert restored["frames"] == scene["frames"]
+    result = call(
+        operation="render", path="staggered.json", output_stem="staggered", formats=["svg"]
+    )
+    assert result["status"] == "exported" and (root / "staggered.svg").stat().st_size > 500
+    assert f'{rows[0]["coordinate"]:.3f} °' in (root / "staggered.svg").read_text()
+    options["preview_scene"]["frame_indices"] = [1]
+    assert call(**request)["status"] == "blocked"
+    options.update(review_only=False, keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
+    assert call(**request)["status"] == "blocked" and not list(root.glob("isomer-*.inp"))
+    del options["preview_scene"]
+    options["selection"] = checked["selection"]
+    outputs = call(**request)["candidates"]
+    assert [row["frame_index"] for row in outputs] == [3, 0]
+    for i, row in enumerate(outputs):
+        text = (root / row["artifact"]["path"]).read_text()
+        assert rows[i]["candidate_id"] in text
+        lines = text.split("* xyz 0 1\n")[1].splitlines()[:14]
+        for line, expected in zip(lines, scene["frames"][i], strict=True):
+            assert list(map(float, line.split()[1:])) == pytest.approx(expected)
+
+
+def test_selection_conflict_on_later_deck_does_not_leave_partial_batch(modeling):
+    from rdkit.Chem import rdMolTransforms
+
+    root, invoke = modeling
+    molecule = read_sd_record(_sd("CCCC"))[0]
+    source = root / "batch.sdf"
+    with source.open("wb") as stream:
+        for angle in (180, 60):
+            rdMolTransforms.SetDihedralDeg(molecule.GetConformer(), 0, 1, 2, 3, angle)
+            stream.write(Chem.MolToMolBlock(molecule).encode() + b"$$$$\n")
+
+    def prepare(**options):
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path=source.name,
+            engine="gaussian",
+            output_stem="batch",
+            parameters=dict(
+                smiles="CCCC",
+                charge=0,
+                multiplicity=1,
+                rmsd_angstrom=0.05,
+                nprocshared=1,
+                memory="512MB",
+                **options,
+            ),
+        )
+
+    selection = prepare(review_only=True)["selection"]
+    assert selection["frame_indices"] == [0, 1]
+    route = "# HF/def2-SVP Opt"
+    prior = prepare(selection={**selection, "frame_indices": [1]}, route=route)["candidates"][0]
+    existing = root / prior["artifact"]["path"]
+    expected = existing.read_bytes()
+    conflict = prepare(selection=selection, route="# B3LYP/def2-SVP Opt")
+    assert conflict["status"] == "blocked", conflict
+    assert conflict["blockers"] == ["conformer_input_path_conflict:" + existing.name]
+    assert list(root.glob("batch-*.gjf")) == [existing] and existing.read_bytes() == expected
+    retry = prepare(selection=selection, route=route)
+    assert retry["status"] == "complete"
+    assert retry["candidates"][1]["artifact"]["reused"]
+    assert len(list(root.glob("batch-*.gjf"))) == 2
