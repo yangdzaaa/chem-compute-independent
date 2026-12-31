@@ -78,6 +78,21 @@ class ProjectAnalysisService:
             rows, metadata = reviewed_candidates(raw, digest, params, sd=sd, source_path=request["source_path"])
         else:
             rows = list(candidates(raw, params, sd=sd))
+        writer = writers[engine]
+        if "template_source" in params:
+            allowed = {"template_source", "smiles", "charge", "multiplicity", "rmsd_angstrom",
+                       "expected_sha256", "atom_maps", "degeneracies", "skip_invalid_frames",
+                       "symmetry_aware", "review_only", "selection", "preview_scene", "screening_energy_unit"}
+            spec = params["template_source"]
+            if (engine != "orca" or params.keys() - allowed or not isinstance(spec, dict)
+                    or spec.keys() - {"path", "expected_sha256"} or not isinstance(spec.get("path"), str)
+                    or Path(spec["path"]).suffix.lower() != ".inp"):
+                raise ValueError("one_orca_template_without_setting_overrides_required")
+            template, revision = self._source(spec["path"])
+            if ("expected_sha256" in spec or not metadata.get("review_only")) and spec.get("expected_sha256") != revision:
+                raise ValueError("candidate_template_revision_mismatch")
+            writer, metadata["template_audit"] = writers["orca_template"](template, params)
+            metadata["template_source"] = {"path": spec["path"], "expected_sha256": revision}
         rejected = 0
         occupied: set[str] = set()
         with staged_followup_outputs(self, purpose="conformer_input") as reserve:
@@ -94,7 +109,7 @@ class ProjectAnalysisService:
                             raise ValueError("candidate_checkpoint_name_conflict:" + name)
                         occupied.add(name.casefold())
                         row["checkpoint_output"] = name
-                    text=writers[engine](row,params)
+                    text=writer(row,params)
                     if checkpoint:
                         # Check the proposed sibling without reading a large CHK.
                         # A different launch directory needs a separate check.

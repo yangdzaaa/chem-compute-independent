@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
@@ -56,7 +56,93 @@ def replace_positions(parsed: dict[str, Any], positions_angstrom: Iterable[Seque
     return "".join(parts)
 
 
+def conformer_template(
+    content: bytes,
+    settings: dict[str, Any],
+) -> tuple[Callable[[dict[str, Any], dict[str, Any]], str], dict[str, Any]]:
+    """Bind one self-contained inline ORCA input to reviewed deck order, once per batch."""
+    from chem_compute_core.molecular_candidates import candidates
+
+    text = content.decode("utf-8")
+    parsed = inspect_input(text)
+    audit = audit_input(text)
+    if audit["blockers"]:
+        raise ValueError(",".join(audit["blockers"]))
+    visible = re.sub(r"#[^\r\n]*", "", text)
+    blocks = {key.casefold() for key in re.findall(r"%(\w+)", visible)}
+    if (
+        audit["dependencies"]
+        or not parsed["atoms"]
+        or blocks - {"pal", "maxcore", "geom", "freq", "scf", "cpcm"}
+        or re.search(
+            r"(?im)^\s*[@$]|\b(?:moread|autostart|restart|moinp|inhessname|hess_filename)\b",
+            visible,
+        )
+    ):
+        raise ValueError("orca_template_requires_self_contained_inline_job")
+    if (
+        not audit["keywords"].strip()
+        or not audit["maxcore_mb"]
+        or not (parsed["pal_matches"] or PAL_SHORTHAND.search(audit["keywords"]))
+    ):
+        raise ValueError("orca_template_explicit_keywords_and_resources_required")
+    if any(audit[key] != settings[key] for key in ("charge", "multiplicity")):
+        raise ValueError("orca_template_electronic_state_mismatch")
+
+    # Comparing element sequences alone misses switches between inequivalent
+    # centres of the same element, including indexed constraints.
+    scale = angstrom_per_unit(parsed["input_length_unit"])
+    atoms = parsed["atoms"]
+    coordinates = "\n".join(
+        symbol + " " + " ".join(str(component * scale) for component in position)
+        for symbol, position in atoms
+    )
+    xyz = f"{len(atoms)}\ntemplate\n{coordinates}\n"
+    list(
+        candidates(
+            xyz.encode(),
+            {k: settings[k] for k in ("smiles", "charge", "multiplicity")},
+            single_frame=True,
+        )
+    )
+    title = re.compile(r"(?m)^[ \t]*#[ \t]*([a-f0-9]{64})[ \t]*\r?$")
+    tags = list(title.finditer(text))
+    if len(tags) > 1:
+        raise ValueError("orca_template_multiple_candidate_tags")
+    newline = "\r\n" if "\r\n" in text else "\n"
+
+    def render(candidate: dict[str, Any], _: dict[str, Any]) -> str:
+        coords = [
+            list(map(float, line.split()[1:])) for line in candidate["coordinates"].splitlines()
+        ]
+        generated = replace_positions(parsed, coords)
+        label: str = candidate["candidate_id"]
+        if tags:
+            return title.sub(lambda match: match[0].replace(match[1], label), generated)
+        offset: int = parsed["geometry_match"].start()
+        return generated[:offset] + "# " + label + newline + generated[offset:]
+
+    return render, {
+        key: audit[key]
+        for key in (
+            "keywords",
+            "input_length_unit",
+            "charge",
+            "multiplicity",
+            "nprocs",
+            "maxcore_mb",
+            "solvent_requests",
+            "constraints_requested",
+            "optimization_requested",
+            "frequency_requested",
+            "scan_requested",
+        )
+    }
+
+
 def conformer_input(candidate: dict[str, Any], settings: dict[str, Any]) -> str:
+    if not isinstance(settings.get("keywords"), str):
+        raise ValueError("orca_explicit_keywords_required")
     cores, memory = settings["nprocs"], settings["maxcore_mb"]
     if any(type(v) is not int or v < 1 for v in (cores, memory)):
         raise ValueError("positive_orca_resources_required")
@@ -157,7 +243,7 @@ def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[
     nprocs = list(re.finditer(r"\bnprocs\s+(\d+)(?=\s|$)", pal[0][0], re.I)) if len(pal) == 1 else []
     maxcore = list(re.finditer(r"%maxcore\s+(\d+)(?=\s|$)", visible, re.I))
     blockers = []
-    if not keywords:
+    if not any(keyword[1].strip() for keyword in keywords):
         blockers.append("orca_explicit_keywords_required")
     # Count malformed declarations too. A valid sibling must not hide a
     # second xyz/xyzfile block with an unparseable charge or multiplicity.

@@ -745,3 +745,137 @@ def test_gaussian_custom_basis_and_ecp_reach_prepare_preview(modeling):
         failed = make("badcards", **args)
         assert failed["status"] == "blocked", failed
     assert not list(root.glob("badcards-*.gjf"))
+
+
+def test_orca_deck_template_preserves_blocks_units_and_original_labels(modeling):
+    from ase.units import Bohr
+    from chem_compute_orca.inputs import inspect_input
+    from rdkit.Chem import rdMolTransforms
+
+    root, invoke = modeling
+    source = root / "alcohols.sdf"
+    mol = read_sd_record(_sd("CCCO"))[0]
+    # Template uses deck order. SD records use a three-cycle.
+    atoms = mol.GetAtoms()
+    coords = "\r\n".join(
+        atom.GetSymbol()
+        + "  "
+        + " ".join(f"{v / Bohr:.12f}" for v in point)
+        + f"  # original site {i}"
+        for i, (atom, point) in enumerate(
+            zip(atoms, mol.GetConformer().GetPositions(), strict=True)
+        )
+    )
+    header = (
+        "# a user note\r\n! HF def2-SVP Opt Freq Bohrs CPCM(Water)\r\n"
+        "%maxcore 256\r\n%pal nprocs 2 end\r\n%scf\r\n  MaxIter 250\r\nend\r\n"
+        "%freq\r\n  Temp 298.15, 350.00\r\nend\r\n"
+    )
+    old = "a" * 64
+    template = root / "custom.inp"
+    template.write_bytes(
+        (header + "# " + old + "\r\n* xyz 0 1\r\n" + coords + "\r\n*\r\n").encode()
+    )
+    original = template.read_bytes()
+    with source.open("wb") as stream:
+        for angle in (180, 60):
+            rdMolTransforms.SetDihedralDeg(mol.GetConformer(), 0, 1, 2, 3, angle)
+            moved = Chem.RenumberAtoms(mol, [1, 2, 0, *range(3, 12)])
+            stream.write(Chem.MolToMolBlock(moved).encode() + b"$$$$\n")
+    order = [2, 0, 1, *range(3, 12)]
+
+    def create(stem, **kwargs):
+        options = dict(
+            smiles="CCCO", charge=0, multiplicity=1, atom_maps=[order, order], rmsd_angstrom=0.01
+        )
+        options.update(kwargs)
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path=source.name,
+            engine="orca",
+            output_stem=stem,
+            parameters=options,
+        )
+
+    review = create(
+        "pick", review_only=True, preview_scene={}, template_source={"path": template.name}
+    )
+    assert review["status"] == "complete", review
+    assert not list(root.glob("pick-*.inp"))
+    assert review["template_audit"]["nprocs"] == 2
+    assert review["template_audit"]["maxcore_mb"] == 256
+
+    def pin():
+        return {
+            "path": template.name,
+            "expected_sha256": hashlib.sha256(template.read_bytes()).hexdigest(),
+        }
+
+    ref = review["template_source"]
+    assert ref == pin()
+    out = create("copy", template_source=ref, selection=review["selection"])
+    assert out["status"] == "complete", out
+    assert out["template_source"] == ref
+    assert len(out["candidates"]) == 2 and template.read_bytes() == original
+    for index, row in enumerate(out["candidates"]):
+        path = root / row["artifact"]["path"]
+        deck = path.read_bytes().decode()
+        assert deck.startswith(header + "# " + row["candidate_id"] + "\r\n* xyz 0 1\r\n")
+        assert old not in deck and deck.count("# original site") == 12
+        parsed = inspect_input(deck)
+        for (_, position), xyz in zip(
+            parsed["atoms"], review["scene"]["frames"][index], strict=True
+        ):
+            assert [v * Bohr for v in position] == pytest.approx(xyz)
+        pre = invoke(
+            "project",
+            "chem_compute_project_prepare",
+            project_root=str(root),
+            task_id="copy-" + str(index),
+            engine="orca",
+            backend="local",
+            task_family="opt_freq",
+            input_path=path.name,
+            execute=False,
+            receipt_detail="full",
+            resources=dict(nodes=1, ntasks=2, mem="1G", partition="local", walltime="00:10:00"),
+        )
+        assert pre["status"] == "planned" and not pre["prepare_executed"], pre
+        assert pre["input_identity"][path.name]["sha256"] == row["artifact"]["sha256"]
+        audit = pre["input_audit"]
+        assert (
+            audit["input_length_unit"] == "bohr"
+            and audit["frequency_requested"]
+            and audit["optimization_requested"]
+        )
+        assert audit["solvent_requests"] == [{"model": "CPCM", "solvent": "Water"}]
+    assert create("badcopy", template_source=ref, nprocs=1)["status"] == "blocked"
+    swapped = coords.splitlines()
+    swapped[0], swapped[1] = swapped[1], swapped[0]
+    for wrong in [
+        original.replace(b"* xyz 0 1", b"* xyz 0 3"),
+        original.replace(coords.encode(), "\r\n".join(swapped).encode()),
+        original.replace(b"\r\nO  ", b"\r\nN  "),
+        original.replace(b"! HF def2-SVP Opt Freq Bohrs CPCM(Water)", b"! # no keywords"),
+        b'%moinp "old.gbw"\r\n' + original.replace(b"! HF", b"! MOREAD HF"),
+        b'%base "all"\r\n' + original,
+        original + b"$new_job\r\n" + original,
+    ]:
+        assert wrong != original
+        template.write_bytes(wrong)
+        assert create("badcopy", template_source=pin())["status"] == "blocked"
+    template.write_bytes(original + b"# annotation\r\n")
+    assert create("badcopy", template_source=ref)["blockers"] == [
+        "candidate_template_revision_mismatch"
+    ]
+    assert not list(root.glob("badcopy-*.inp"))
+    template.write_bytes(original.replace(("# " + old + "\r\n").encode(), b""))
+    options = dict(review["selection"], frame_indices=[0])
+    fresh = create("untagged", template_source=pin(), selection=options)
+    (child,) = fresh["candidates"]
+    assert ("# " + child["candidate_id"] + "\r\n* xyz").encode() in (
+        root / child["artifact"]["path"]
+    ).read_bytes()

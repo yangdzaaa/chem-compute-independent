@@ -149,9 +149,11 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
             _ANALYSIS_SERVICES[key] = service
         if arguments.get("operation")=="conformer_inputs":
             from chem_compute_gaussian.input_validation import conformer_input as gaussian
-            from chem_compute_orca.inputs import conformer_input
+            from chem_compute_orca.inputs import conformer_input, conformer_template
 
-            return service.conformer_inputs(arguments,{"orca":conformer_input,"gaussian":gaussian})
+            return service.conformer_inputs(arguments, {
+                "orca": conformer_input, "gaussian": gaussian, "orca_template": conformer_template,
+            })
         return service.execute(arguments)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         return {"status": "blocked", "blockers": [str(exc)], "error_code": getattr(exc, "code", type(exc).__name__)}
