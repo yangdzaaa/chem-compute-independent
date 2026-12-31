@@ -77,9 +77,23 @@ const WorkbenchTaskScope = (() => {
       return series.length || diagnostic ? [{ ...item, series }] : [];
     });
     const raw_results = (projection.raw_results || []).filter(item => owners(item).includes(taskId));
-    const referenced = new Set([...energy_path, ...energy_series.flatMap(item => item.points), ...raw_results]
-      .map(item => item.structure_ref?.ref_id).filter(Boolean));
-    const structures = (projection.structures || []).filter(item => owners(item).includes(taskId) || referenced.has(item.structure_id));
+    // Old snapshots may have only a reference. It cannot override an
+    // explicit owner, or link a different calculation into the selected task.
+    const referenced = new Map();
+    function remember(item, inherited) {
+      const id = item.structure_ref?.ref_id;
+      if (!id) return;
+      if (!referenced.has(id)) referenced.set(id, new Set());
+      referenced.get(id).add(item.calculation_id || inherited?.calculation_id || null);
+    }
+    for (const row of [...energy_path, ...raw_results]) remember(row);
+    for (const series of energy_series) for (const point of series.points) remember(point, series);
+    const structures = (projection.structures || []).filter(item => {
+      const bound = owners(item);
+      if (bound.length) return bound.includes(taskId);
+      const calculations = referenced.get(item.structure_id);
+      return calculations && (!item.calculation_id || calculations.has(null) || calculations.has(item.calculation_id));
+    });
     // Unbound legacy notices remain available in the all-task view only.
     const noticesApply = (projection.notice_task_ids || []).includes(taskId);
     return { ...projection, energy_path, energy_series, figures, raw_results, structures,
@@ -145,6 +159,25 @@ const WorkbenchTaskScope = (() => {
     const annotate = (item, inherited = {}) => ({ ...item, result_version: currentness(item, projection, inherited, tasks) });
     const rows = (items, status = false) => (items || []).map(item => annotate(item)).filter(item =>
       status && ["operation_status", "scheduler_job_status", "warning", "blocker"].includes(item.type) ? mode !== "history" : allowed(item.result_version));
+    const structures = rows(projection.structures);
+    const byId = new Map();
+    for (const item of structures) {
+      if (item.structure_id) byId.set(item.structure_id, byId.has(item.structure_id) ? null : item);
+    }
+    // Validate both chart and table navigation, including in the all-task
+    // and historical views. Leave the data point itself visible.
+    function matches(row, id, inherited) {
+      const target = byId.get(id);
+      if (!target) return false;
+      const calculation = row.calculation_id || inherited?.calculation_id;
+      if (calculation && target.calculation_id && calculation !== target.calculation_id) return false;
+      const from = owners(row, owners(inherited)), to = owners(target);
+      return !from.length || !to.length || from.some(task => to.includes(task));
+    }
+    function checked(row, inherited) {
+      return row.structure_ref && !matches(row, row.structure_ref.ref_id, inherited)
+        ? { ...row, structure_ref: null } : row;
+    }
     // Keep holes and split versions into separate traces; filtering alone would join across a missing state.
     function seriesVersions(series, inherited = {}) {
       const parent = { ...inherited, ...series, task_ids: owners(series, owners(inherited)), calculation_id: series.calculation_id || inherited.calculation_id };
@@ -167,8 +200,18 @@ const WorkbenchTaskScope = (() => {
         return { ...series, series_id: `${series.series_id}:${group}`, label: `${series.label} · ${versionLabel(accepted[0].result_version)}${group.startsWith("historical:") ? ` ${group.slice(-8)}` : ""}`, points: masked };
       });
     }
-    const energy_path = rows(projection.energy_path);
+    const energy_path = rows(projection.energy_path).map(row => checked(row));
     const energy_series = (projection.energy_series?.length ? projection.energy_series : [{ series_id: "default", label: "反应路径", points: projection.energy_path || [] }]).flatMap(series => seriesVersions(series));
+    const byCalculation = new Map();
+    for (const series of energy_series) {
+      series.points = series.points.map(point => checked(point, series));
+      for (const point of series.points) {
+        const source = point.calculation_ref?.ref_id, id = point.structure_ref?.ref_id;
+        if (!source || !id) continue;
+        if (!byCalculation.has(source)) byCalculation.set(source, id);
+        else if (byCalculation.get(source) !== id) byCalculation.set(source, null);
+      }
+    }
     const figures = distinctFigures(projection.figures).flatMap(figure => {
       if (figure.data_status === "unavailable" || conflictingSnapshot(figure)) {
         const version = currentness(figure, projection, {}, tasks);
@@ -195,7 +238,12 @@ const WorkbenchTaskScope = (() => {
       }
       return String(item.label).includes("候选") ? item : {...item, label:`${item.label} · 候选值`};
     });
-    return { ...projection, energy_path, energy_series, figures, raw_results, structures: rows(projection.structures) };
+    const linked = raw_results.map(row => {
+      if (row.structure_ref) return checked(row);
+      const id = byCalculation.get(row.source);
+      return id && matches(row, id) ? { ...row, structure_ref: {ref_id:id, ref_type:"structure"} } : row;
+    });
+    return { ...projection, energy_path, energy_series, figures, raw_results: linked, structures };
   }
 
   function resultRows(projection) {

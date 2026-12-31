@@ -271,3 +271,37 @@ test("structure choices distinguish repeated snapshots with a per-task sequence 
   assert.match(labels[2], /观察 2 · 最新/);
   assert.equal(items[0].choice_label, undefined);
 });
+
+test("a stale row cannot import another task's structure or cross calculation boundaries", () => {
+  const first={task_ids:["alpha"],calculation_id:"one",geometry_role:"initial",structure_id:"first"};
+  const other={task_ids:["beta"],calculation_id:"two",geometry_role:"observed",structure_id:"other"};
+  const row={task_ids:["alpha"],calculation_id:"one",structure_ref:{ref_id:"other"},source:"one"};
+  const p={tasks:[{task_id:"alpha",current_calculation_id:"one"},{task_id:"beta",current_calculation_id:"two"}],
+    structures:[first,other],raw_results:[row],energy_path:[row]};
+  const selected=scope.selectResultVersion(scope.selectProjection(p,"alpha"));
+  assert.deepEqual(selected.structures.map(item=>item.structure_id),["first"]);
+  assert.equal(scope.structureSelection(selected.structures,null),"first");
+  for(const view of [selected,scope.selectResultVersion(p)]) {
+    assert.equal(view.raw_results[0].structure_ref,null);
+    assert.equal(view.energy_path[0].structure_ref,null);
+    assert.equal(view.energy_series[0].points[0].structure_ref,null);
+  }
+  for(const patch of [{task_ids:[]},{task_ids:["alpha"]},{calculation_id:"one"}]) {
+    const view=scope.selectResultVersion({...p,structures:[first,{...other,...patch}]});
+    assert.equal(view.raw_results[0].structure_ref,null);
+  }
+  const legacy={...other,task_ids:[],calculation_id:"one"};
+  const view=scope.selectResultVersion(scope.selectProjection({...p,structures:[legacy]},"alpha"));
+  assert.equal(view.raw_results[0].structure_ref.ref_id,"other");
+  assert.equal(row.structure_ref.ref_id,"other");
+});
+
+test("implicit result links require one unambiguous matching structure", () => {
+  const a={structure_id:"a",task_ids:["a"]},b={structure_id:"b",task_ids:["b"]};
+  const read=(...ids)=>scope.selectResultVersion({structures:[a,b],raw_results:[{source:"x",task_ids:["a"]}],
+    energy_path:ids.map((id,i)=>({point_id:String(i),structure_ref:{ref_id:id},calculation_ref:{ref_id:"x"}}))}).raw_results[0].structure_ref;
+  assert.equal(read("a").ref_id,"a");
+  assert.equal(read("b"),undefined);
+  assert.equal(read("a","b"),undefined);
+  assert.equal(read("b","a"),undefined);
+});

@@ -1183,3 +1183,43 @@ test("copy a sealed molecular input with live references, preserving drafts and 
     assert.equal(writes.length,2);
   }
 });
+
+test("structure comparison reads only the registered task pair and rejects changed identities", async () => {
+  const root="/one/sample", a="a".repeat(64), b="b".repeat(64);
+  const item={task_id:"same",calculation_id:"one",project_root:root,engine:"vasp",output_origin:"collected",
+    context:{local_bundle_dir:root+"/sealed",workdir:root+"/out"},input_files:{POSCAR:{sha256:a}},
+    output_identity:{CONTCAR:{sha256:b}},review:{analysis_id:"local",observations:{max_force_ev_per_ang:0},
+      findings:["incomplete_endpoint"]}};
+  const model={engine:"vasp",cell:[[5,0,0],[0,5,0],[0,0,5]],pbc:[true,true,true],symbols:["Si","Si"]};
+  const first={...model,path:"sealed/POSCAR",source_sha256:a,positions:[[0,0,0],[0,0,1.5]]};
+  const last={...model,path:"out/CONTCAR",source_sha256:b,positions:[[0,0,0],[0,0,2]]};
+  const seen=[];
+  let detail=item;
+  const api={project:{root},get:async(kind,path)=>{
+    if (kind==="tasks")return path ? {task:detail} : {tasks:[item]};
+    assert.equal(kind,"structures");seen.push(path);
+    return path===first.path ? first : last;
+  }};
+  const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("same");
+  assert.deepEqual(seen,[]);
+  assert.match(pane.detail.textContent,/对照输入与回收结构/);
+  await pane.compareStructures(item);
+  const text=pane.artifactDialog.textContent;
+  assert.deepEqual(seen,["sealed/POSCAR","out/CONTCAR"]);
+  assert.match(text,/原子数 2 → 2/);assert.match(text,/最大坐标差 0.5 Å · Si #2/);
+  assert.match(text,/末帧未确认.*全部最大力 0 eV\/Å/);
+  pane.artifactDialog.close();
+  for(const patch of [{project_root:"/two/sample"},{context:{workdir:root+"/../other"}},{output_identity:{}},{calculation_id:null},{output_origin:"unknown"}])
+    assert.equal(pane.structurePair({...item,...patch}),undefined);
+  last.source_sha256=a;await pane.compareStructures(item);
+  assert.match(pane.artifactDialog.textContent,/登记版本不符/);
+  assert.doesNotMatch(pane.artifactDialog.textContent,/最大坐标差/);
+  pane.artifactDialog.close();last.source_sha256=b;
+  detail={...item,calculation_id:"changed"};await pane.compareStructures(item);
+  assert.match(pane.artifactDialog.textContent,/任务已变化/);
+  assert.doesNotMatch(pane.artifactDialog.textContent,/最大坐标差/);
+  for(const invalid of [{symbols:["C","Si"]},{symbols:["Si"]},{cell:[[1,0,0],[0,5,0],[0,0,5]]},
+    {positions:[[0,0,0],[0,0,NaN]]},{metadata:{partial_occupancy:true}}])
+    assert.equal(presentation.compareSites(first,{...last,...invalid}).rows.length,0);
+});

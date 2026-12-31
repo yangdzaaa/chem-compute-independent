@@ -817,3 +817,27 @@ export function jobGroup(task: Record<string, any>) {
     task.scheduler?.query_status === "failed" ? "上次查询未成功，先核实状态" : "";
   return { summary, details, members, failures, uncertain, reason };
 }
+
+/** Compare registered coordinates by row. Do not infer atom identity or unwrap a trajectory. */
+export function compareSites(first: import("./structure-visuals").Structure, last: import("./structure-visuals").Structure) {
+  const rows: { site: string; before: number[]; after: number[]; distance: number }[] = [];
+  const triple = (point: number[]) => Array.isArray(point) && point.length === 3 && point.every(Number.isFinite);
+  for (const row of [first, last]) {
+    if (!row.symbols.length || row.positions.length !== row.symbols.length || !row.positions.every(triple) ||
+        row.cell.length !== 3 || !row.cell.every(triple) || row.pbc.length !== 3 || !row.pbc.every(Boolean) ||
+        row.metadata?.partial_occupancy || row.metadata?.is_ordered === false)
+      return { rows, note: "结构不完整或占据未确认，不计算位移。" };
+  }
+  if (first.symbols.length !== last.symbols.length || first.symbols.some((s, i) => s !== last.symbols[i]))
+    return { rows, note: "原子数或元素顺序不同，不计算位移。" };
+  if (first.cell.some((v, i) => v.some((x, j) => x !== last.cell[i][j])))
+    return { rows, note: "晶胞已改变，不直接比较笛卡尔位移。" };
+  first.positions.forEach((before, i) => {
+    const after = last.positions[i];
+    const distance = Math.hypot(...before.map((x, j) => x - after[j]));
+    rows.push({site: first.symbols[i] + " #" + (i + 1), before, after, distance});
+  });
+  rows.sort((a, b) => b.distance - a.distance);
+  return { rows, note: "最大坐标差 " + measurement(rows[0].distance) + " Å · " + rows[0].site +
+    "。按原子序号比较笛卡尔坐标，未校正跨周期边界或同元素换序，不代表实际运动路径。" };
+}

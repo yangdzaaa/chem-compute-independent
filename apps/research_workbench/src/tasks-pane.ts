@@ -1,7 +1,7 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { download } from "./structure-visuals";
-import { comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { download, type Structure } from "./structure-visuals";
+import { compareSites, comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -683,6 +683,12 @@ export class TasksPane {
         toolbar.append(choose);
       }
     }
+    if (this.structurePair(task)) {
+      const compare = document.createElement("button"); compare.textContent = "对照输入与回收结构";
+      compare.disabled = !this.listConfirmed || this.api.project.availability === "unavailable";
+      compare.onclick = () => void this.compareStructures(task);
+      toolbar.append(compare);
+    }
     const source = sealedInput(task, this.api.project?.root);
     if (source) {
       const copy = document.createElement("button"); copy.textContent = "复制输入为新文件";
@@ -837,6 +843,94 @@ export class TasksPane {
       button.onclick = () => void this.selectTask(id);
       this.detail.append(button);
     }
+  }
+
+  private structurePair(task: Task) {
+    const root = this.api.project?.root;
+    if (!root || !task.calculation_id || task.engine !== "vasp" ||
+        task.project_root !== root || !["collected", "local_import"].includes(task.output_origin)) return;
+    const file = (folder: unknown, name: string, sha: unknown) => {
+      if (typeof folder !== "string" || !folder.startsWith(root + "/") ||
+          typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) return;
+      const path = folder.slice(root.length + 1) + "/" + name;
+      if (validRelative(path)) return { path, sha };
+    };
+    const context = task.context;
+    const first = file(context?.local_bundle_dir || context?.workdir, "POSCAR",
+      (task.input_files || task.input_identity)?.POSCAR?.sha256);
+    const last = file(context?.workdir, "CONTCAR", task.output_identity?.CONTCAR?.sha256);
+    if (first && last) return { first, last, run: this.runKey(task), origin: task.output_origin };
+  }
+
+  private async compareStructures(task: Task): Promise<void> {
+    const pair = this.structurePair(task);
+    if (!pair || this.artifactDialog) return;
+    const key = this.id(task), revision = this.selectionRevision;
+    const dialog = document.createElement("dialog"), title = document.createElement("h3");
+    dialog.className = "wb-export-dialog";
+    title.textContent = "输入与回收结构 · " + key;
+    dialog.setAttribute("aria-label", title.textContent);
+    const note = document.createElement("p"), close = document.createElement("button");
+    note.textContent = "正在核对两份结构与当前计算记录…";
+    close.textContent = "关闭对照"; close.onclick = () => dialog.close();
+    dialog.onclose = () => { dialog.remove(); if (this.artifactDialog === dialog) this.artifactDialog = undefined; };
+    dialog.append(title, note, close);
+    this.artifactDialog = dialog; this.host.append(dialog); dialog.showModal();
+    try {
+      const read = async ({path, sha}: {path: string; sha: string}) => {
+        const row = await this.api.get<Structure>("structures", path);
+        if (row.path !== path || row.source_sha256 !== sha || row.engine !== "vasp")
+          throw new Error(path + " 与任务登记版本不符，请核对原文件。");
+        return row;
+      };
+      const [first, last] = await Promise.all([read(pair.first), read(pair.last)]);
+      if (!dialog.open) return;
+      const current = (await this.api.get<{task: Task}>("tasks", key)).task;
+      if (!dialog.open) return;
+      const matches = (row?: Task) => row && this.id(row) === key &&
+        JSON.stringify(this.structurePair(row)) === JSON.stringify(pair);
+      if (this.closed || revision !== this.selectionRevision || !this.listConfirmed || this.selectedId !== key ||
+          !matches(current) || !matches(this.tasks.find(row => this.id(row) === key)))
+        throw new Error("任务已变化，未展示旧版本，请刷新。");
+      note.textContent = "已核验 · " + task.calculation_id + " · " + first.path + " → " + last.path +
+        " · 原子数 " + first.symbols.length + " → " + last.symbols.length;
+      const evidence = document.createElement("p");
+      const review = current.review;
+      const observed = review?.analysis_id && review.observations;
+      const force = observed && (Number.isFinite(observed.max_force_ev_per_ang) || activeReading(observed) !== undefined)
+        ? resultValues(observed) : "";
+      evidence.textContent = ["回收结构不代表收敛。以下为单独记录，并非该结构的逐原子受力。",
+        reviewNotes(review), force, progressReading(current)?.text || (!force && "无已核对受力记录")].filter(Boolean).join(" · ");
+      dialog.append(evidence);
+      const result = compareSites(first, last);
+      const summary = document.createElement("p");
+      summary.textContent = result.note;
+      dialog.append(summary);
+      if (!result.rows.length) return;
+      const table = document.createElement("table"), wrap = document.createElement("div");
+      wrap.className = "wb-review-table"; wrap.append(table);
+      const head = table.createTHead().insertRow();
+      for (const label of ["原子序号", "输入 XYZ (Å)", "回收 XYZ (Å)", "坐标差模 (Å) ↓"]) {
+        const cell = document.createElement("th"); cell.textContent = label; head.append(cell);
+      }
+      const body = table.createTBody(), prev = document.createElement("button"), next = document.createElement("button");
+      const page = document.createElement("span");
+      prev.textContent = "上一页"; next.textContent = "下一页";
+      const show = (start: number) => {
+        body.replaceChildren();
+        for (const row of result.rows.slice(start, start + 50)) {
+          const line = body.insertRow();
+          for (const value of [row.site, row.before.join("  "), row.after.join("  "), measurement(row.distance)])
+            line.insertCell().textContent = value;
+        }
+        wrap.scrollTop = 0;
+        page.textContent = (start + 1) + "–" + Math.min(start + 50, result.rows.length) + " / " + result.rows.length;
+        prev.disabled = !start; next.disabled = start + 50 >= result.rows.length;
+        prev.onclick = () => show(start - 50); next.onclick = () => show(start + 50);
+      };
+      show(0); dialog.append(wrap);
+      if (result.rows.length > 50) dialog.append(prev, next, page);
+    } catch (error) { note.textContent = "结构对照不可用 · " + errorText(error); }
   }
 
   private async copyInput(task: Task, source: NonNullable<ReturnType<typeof sealedInput>>): Promise<void> {
