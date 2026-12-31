@@ -1028,3 +1028,78 @@ test("comparison CSV neutralises untrusted text without escaping negative numeri
     assert.match(csv.split("\r\n")[1],/^"project","'.*",-1,/);
   }
 });
+
+test("hub combines local update date, translated states and engine without confusing jobs, literal paths or roots", () => {
+  const {HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const first={id:"a",name:"sample",root:"/lab/study  2020-01-01 A/sample"};
+  const second={id:"b",name:"sample",root:"/lab/study 2020-01-01 A/sample"};
+  const firstRow={project_id:"a",project_name:"sample",project_root:first.root,task_id:"scan",stage:"analyzed",engine:"orca",
+    updated_at:new Date(2025,3,2,0,15).toISOString(),scheduler:{observed_at:new Date(2025,2,29).toISOString()}};
+  const secondRow={...firstRow,project_id:"b",project_root:second.root,updated_at:new Date(2025,3,1,23,29).toISOString()};
+  const moved={...firstRow,project_root:"/old/sample",task_id:"archived"};
+  const mixed={...firstRow,task_id:"mixed",stage:"running",engine:"gaussian",job_ids:["510_1","510_2","510_3"],
+    scheduler:{state:"COMPLETED",members:["COMPLETED","RUNNING","TIMEOUT"].map((state,i)=>({
+      job_id:"510_"+(i+1),state,terminal:i!==1,observation:"confirmed"}))}};
+  const opened=[];
+  const hub=new HubPane((project,id)=>opened.push([project.id,id]),()=>assert.fail("unexpected refresh"),()=>{});
+  hub.update([first,second],{tasks:[firstRow,secondRow,mixed,moved]});
+  function find(text){
+    hub.search.value=text;hub.search.oninput();
+    return all(hub.tasksNode).filter(el=>el.className==="wb-hub-task-open");
+  }
+  assert.equal(find("scan  已分析 ORCA 2025-04-02 00:15").length,1);
+  assert.equal(hub.filters.get("all").textContent,"全部任务 1");
+  find("scan 已分析 orca 2025-04-02")[0].onclick();
+  assert.deepEqual(opened,[["a","scan"]]);
+  assert.equal(find("scan 2025-03-29").length,0,"sample date is not task update time");
+  assert.equal(find(first.root).length,2,"repeated spaces and date in project name stay literal");
+  assert.equal(find(second.root).length,1);
+  assert.equal(find("scan "+first.root).length,1);
+  assert.equal(find(first.root+" 已分析 2025-04-02").length,1);
+  assert.equal(find("scan "+second.root+" 2025-04-02").length,0);
+  assert.ok(find("archived")[0].disabled,"old root must not open under a new project");
+  assert.equal(find("510_3 超时 运行中 GAUSSIAN").length,1);
+  assert.equal(find("TIMEOUT gaussian").length,1);
+  hub.filters.get("failed").onclick();
+  assert.equal(find("510_2 running").length,1);
+  assert.equal(find("已分析").length,0);
+  hub.filters.get("all").onclick();
+  const early={...firstRow,task_id:"early",updated_at:"2025-04-03T00:00:00+11:00"};
+  const later={...firstRow,task_id:"later",updated_at:"2025-04-02T16:00:00Z"};
+  hub.update([first],{tasks:[early,later]});
+  assert.match(find("")[0].textContent,/later/);
+  assert.match(all(hub.projectsNode).find(el=>el.className==="wb-hub-recent-task").textContent,/later/);
+});
+
+test("mount receipt opens only its current root without clearing a later path draft or inheriting a task", async () => {
+  let answer;
+  const posted=[];
+  const opened=[];
+  const {HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{
+    requestJson:(url,method,body)=>new Promise(resolve=>{answer=resolve;posted.push([url,method,body.path]);})
+  });
+  const hub=new HubPane((item,id)=>opened.push([item.root,id]),()=>{},()=>{});
+  const project={id:"moved",name:"sample",root:"/lab/new sample"};
+  hub.update([{...project,root:"/old/sample",id:"old"},project],{tasks:[]});
+  hub.search.value="old";hub.search.oninput();
+  const form=all(hub.node).find(el=>el.tagName==="form");
+  const submit=()=>form.onsubmit({preventDefault(){}});
+  const open=()=>all(hub.addResult).find(el=>el.textContent==="打开此项目");
+  hub.path.value=project.root;
+  submit();submit();
+  hub.path.value="/lab/another";
+  answer({project,status:"added"});await settle();
+  assert.deepEqual(posted,[["/api/projects","POST",project.root]]);
+  assert.equal(hub.path.value,"/lab/another");
+  assert.equal(hub.search.value,"old");
+  assert.deepEqual(opened,[]);
+  open().onclick();
+  assert.deepEqual(opened,[[project.root,undefined]]);
+  for (const changed of [{...project,availability:"unavailable"},{...project,root:"/different/sample"}]){
+    hub.path.value=project.root;
+    submit();answer({project,status:"already_mounted"});await settle();
+    hub.update([changed],{tasks:[]});open().onclick();
+    assert.match(hub.addResult.textContent,/暂不可用或已变化/);
+    assert.equal(opened.length,1);
+  }
+});

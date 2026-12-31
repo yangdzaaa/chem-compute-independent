@@ -106,7 +106,13 @@ class Workbench {
     if (requested && catalog.some(project => project.id === requested && project.availability !== "unavailable")) {
       this.switchProject(requested);
       if (requestedTask && this.active) { this.show("tasks"); void this.active.tasks.selectTask(requestedTask); }
-    } else this.show("hub");
+    } else {
+      this.show("hub");
+      if (requested) {
+        const original = catalog.find(project => project.id === requested);
+        this.notify(`原链接的项目暂不可用：${original?.root || requested}${requestedTask ? " · 任务：" + requestedTask : ""}。恢复原目录后可刷新页面重试。若目录已移动，可添加新路径；不会自动迁移原任务或切换到同名项目。`, true);
+      }
+    }
     this.hub.update(this.catalog, this.overview); this.hub.connection(initialError);
     this.connectEvents();
     const pollHub = () => { if (!this.refreshing) void this.refreshHub(); };
@@ -224,7 +230,9 @@ class Workbench {
       else analysis.searchParams.delete("task");
       if (selected.history) analysis.searchParams.set("history", "1");
     }
-    if (current.href !== location.href) history.replaceState(null, "", current);
+    // Preserve an unavailable startup link for retry. A deliberate project
+    // selection replaces it; the analysis link never inherits an old task.
+    if (this.active && current.href !== location.href) history.replaceState(null, "", current);
     this.analysis.href = analysis.href;
   }
 
