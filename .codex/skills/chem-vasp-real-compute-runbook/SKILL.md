@@ -103,7 +103,13 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
 
-已有逐轴约束按原样保留。链、管壁与无可动支撑层的单层不自动固定。二维支撑层从最大周期间隙之后沿正倒格法向分组，层内投影容差 0.35 Å。最大间隙并列时需人工指定层的起点。核对朝向、重构、层数及吸附物身份，再决定是否使用预览里的零基约束组。吸附体系需提供 `adsorbate_indices` 或 `slab_indices`。
+自由起伏单层用普通 `relax`。下例以 a 为真空向，即使原子分成不同高度，也不会仅凭二维周期假定存在支撑层或需要偶极修正。看到 `layer_constraints_require_confirmed_slab` 时，若确有基底，可传 `slab_indices`，或明确选用 `task_family=slab` 或 `system_type=slab` 并复核分层。偶极修正另按[体系电荷和偶极矩](https://vasp.at/wiki/LDIPOL)核实，必要时在编译的 `incar_overrides` 中明确指定。
+
+```json mcp=vasp_recommend_task_settings case=free_sheet
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/sheet","structure_path":"CONTCAR","task_family":"relax","periodic_boundary_flags":[false,true,true],"maximum_reciprocal_spacing_inv_angstrom":0.32}}
+```
+
+已有逐轴约束按原样保留。链、管壁与无可动支撑层的单层不自动固定，即使另有吸附物或指定了笛卡尔法向。确需完全固定支撑层时，在源结构中显式给出逐原子约束。二维支撑层从最大周期间隙之后沿正倒格法向分组，层内投影容差 0.35 Å。最大间隙并列时需人工指定层的起点。核对朝向、重构、层数及吸附物身份，再决定是否使用预览里的零基约束组。吸附体系需提供 `adsorbate_indices` 或 `slab_indices`。
 
 显式结构接口 `vasp_input_render` 使用 `request.canonical_structure.periodic_boundary_flags`，同时提供三个非共面的晶格矢量和明确的 `kpoints`。物理真空方向仍有周期镜像，须另测胞间隔。用 `vasp_input_restore` 和原始 `receipt_sha256` 核对结构标记和渲染内容。该回执仅验证内存渲染，不授权执行。
 
@@ -373,7 +379,7 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 
-按需估计剩余离子步数时，先为同一抽样过程的独立初态固定分组。用各历史作业 `diagnosis.outcar_summary.source_sha256` 替换示例摘要，`sibling` 仅填与当前工作目录同级的目录名。旋转、同源构型和续算沿用一个 `parent_id`，每个母体最多选一条轨迹，保留失败和未完成记录。任何一组缺少有效终点时不拿其他结果补位。没有可比历史就省略 `step_forecast`。
+按需估计剩余离子步数时，先为同一抽样过程的独立初态固定分组。用各历史作业 `diagnosis.outcar_summary.source_sha256` 替换示例摘要，`sibling` 仅填与当前工作目录同级的目录名。旋转、同元素原子换序、同源构型和续算沿用一个 `parent_id`，每个母体最多选一条轨迹，保留失败和未完成记录。任何一组缺少有效终点时不拿其他结果补位。没有可比历史就省略 `step_forecast`。
 
 ```json mcp=vasp_recovery_advice case=step_history
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/current","step_forecast":{
@@ -390,7 +396,7 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
  ]}}}
 ```
 
-只在同一固定晶胞、参数和约束的连续弛豫上解释 `remaining_steps`。同时读 `landmark`、`validation_hits` 和 `validation_size`。区间从下一个离子步算起，验证命中率不足时查看 `reason` 并继续原监控。小样本命中率不能保证当前任务收敛。
+只在同一固定晶胞、参数和约束的连续弛豫上解释 `remaining_steps`。同时读 `landmark`、`validation_hits` 和 `validation_size`。区间从下一个离子步算起，验证命中率不足时查看 `reason` 并继续原监控。小样本命中率不能保证当前任务收敛。`nonindependent_trajectories` 提示可能重复，先核对初态来源和分组。高对称结构的几何特征可能相同，不能据此认定两次计算完全等价。
 
 对 [IBRION=2 的线搜索](https://vasp.at/wiki/Structure_optimization#Conjugate_gradient)，保留同次计算的 `vasp.out`。确认每步 F 与 OUTCAR 对齐后，`trajectory_advice.comparable_windows` 按 `trial:` 标记取相邻两组各最多 6 步，分别给出活动力最大值和活动力向量二范数的中位数。对照原始逐步交替与同类优化步的变化，先查 SCF、POTIM 和结构往复。日志缺失、错步或跨段时不按奇偶推算。窗口不改变收敛判据。
 

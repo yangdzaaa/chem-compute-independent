@@ -199,3 +199,51 @@ def test_legacy_gap_reads_unprinted_fermi_level_from_same_snapshot(public):
     assert result["status"] == "completed"
     assert result["analysis_summary"]["fermi_energy_source"] == "DOSCAR"
     assert result["analysis_summary"]["fermi_energy_ev"] == 2.5
+
+
+def test_free_sheet_does_not_inherit_substrate_constraints_or_dipole(public):
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    root, run, call = public
+    source = root / "sheet"
+    source.mkdir()
+    target = root / "sheet-preview"
+    geometry = "buckled sheet\n1\n20 0 0\n0 3 0\n0 1 3\nSi\n2\nDirect\n.98 0 0\n.02 .333 .333\n"
+    (source / "CONTCAR").write_text(geometry + "\n0 0 0\n0 0 0\n")
+    (source / "POSCAR").write_text(geometry.replace(".98", ".18"))
+
+    def recommend(**changes):
+        return run("vasp_recommend_task_settings", "free_sheet", workdir=str(source), **changes)
+
+    def compile_preview(plan):
+        result = call("chem_compute_call_tool", {
+            "server": "vasp", "tool": "vasp_input_bundle_compile",
+            "arguments": dict(plan, workdir=str(target)),
+        })["result"]
+        assert result["status"] == "preview"
+        assert result["structure_identity"]["planned_sha256"] == hashlib.sha256(geometry.encode()).hexdigest()
+        assert result["kpoints_plan"]["verification"]["actual"]["mesh"] == [1, 7, 7]
+        return result
+
+    free = recommend()
+    assert free["system_type"] == "2d"
+    for report in (free, recommend(system_type="monolayer")):
+        assert "layer_constraints_require_confirmed_slab" in report["warnings"]
+        assert report["recommendation"]["selective_dynamics"]["fixed_atom_indices"] == []
+        plan = report["application_plan"]["preview_parameters"]
+        assert "selective_dynamics_policy" not in plan
+        assert plan["incar_overrides"] == {}
+    preview = compile_preview(free["application_plan"]["preview_parameters"])
+    assert not {"LDIPOL", "IDIPOL"} & incar_values(preview["files"]["INCAR"]["content"]).keys()
+
+    identified = recommend(slab_indices=[1, 2])["application_plan"]["preview_parameters"]
+    assert identified["incar_overrides"] == {}
+    tags = {"LDIPOL": ".TRUE.", "IDIPOL": "1"}
+    supported = compile_preview(dict(identified, incar_overrides=tags))
+    assert supported["selective_dynamics_policy"]["planned_menu"] == ["04", "402", "1", "1", "1", "all"]
+    assert tags.items() <= incar_values(supported["files"]["INCAR"]["content"]).items()
+    for args in ({"system_type": "slab"}, {"task_family": "slab"}):
+        plan = recommend(**args)["application_plan"]["preview_parameters"]
+        assert plan["incar_overrides"] == tags
+        assert plan["selective_dynamics_policy"] == identified["selective_dynamics_policy"]
+    assert not target.exists()

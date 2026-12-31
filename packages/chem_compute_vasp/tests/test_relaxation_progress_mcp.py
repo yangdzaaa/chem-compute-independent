@@ -241,3 +241,42 @@ def test_advice_separates_observed_counts_from_forecasts(tmp_path):
             assert "bond_atom_index_invalid" in failed["blockers"]
 
     asyncio.run(run())
+
+
+def test_same_species_reordering_cannot_turn_a_calibration_case_into_a_holdout(tmp_path):
+    def sample(name, x, y, length, *, terminal=True):
+        folder = tmp_path / name
+        record = _history_folder(folder, x, length, terminal=terminal)
+        for filename in ("POSCAR", "CONTCAR") if terminal else ("POSCAR",):
+            path = folder / filename
+            path.write_text(path.read_text().replace("1 1\n", "1 2\n") + f"{y} 0 .2 T T T\n")
+        out = folder / "OUTCAR"
+        out.write_text(out.read_text().replace(
+            f"{x} 0 .2\n\n", f"{x} 0 .2\n{y} 0 .2\n\n",
+        ).replace(" ----\n free energy", f" {5*y} 0 1 0 0 0\n ----\n free energy"))
+        record["outcar_sha256"] = hashlib.sha256(out.read_bytes()).hexdigest()
+        return record
+
+    sample("current", 0., .4, 5, terminal=False)
+    rows = [sample(f"case-{i}", i/25, .4, n) for i, n in enumerate((6, 9, 8, 11, 10), 1)]
+    plan = dict(parent_id="live", coverage=.8, calibration=rows[:4], validation=rows[4:])
+
+    async def run():
+        async with stdio_client(router_stdio_parameters(tmp_path)) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+
+            async def forecast():
+                response = await session.call_tool("chem_compute_call_tool", {
+                    "server": "vasp", "tool": "vasp_recovery_advice",
+                    "arguments": {"workdir": str(tmp_path / "current"), "step_forecast": plan},
+                })
+                receipt = response.structuredContent["result"]
+                return receipt["diagnosis"]["trajectory_health"]["remaining_steps"]
+
+            assert (await forecast())["prediction_interval"] == [1, 6]
+            plan["validation"] = [sample("permuted", .4, 1/25, 6)]
+            result = await forecast()
+            assert result["prediction_interval"] is None, result
+            assert result["reason"] == "nonindependent_trajectories"
+
+    asyncio.run(run())

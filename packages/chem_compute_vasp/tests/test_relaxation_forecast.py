@@ -50,3 +50,42 @@ def test_identity_collision_across_any_split_is_not_independent(field):
 def test_coverage_is_a_fraction(invalid):
     with pytest.raises(ValueError, match="coverage"):
         estimate(*case(), invalid)
+
+
+def test_symmetric_slab_permutation_and_selective_motion():
+    from ase.build import bulk
+    from chem_compute_vasp.relaxation_forecast import _geometry_key
+
+    atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))
+    free = ((True, True, True),) * len(atoms)
+    pinned = ((False, False, False), *free[1:])
+
+    def key(frame, masks=free):
+        return _geometry_key(frame, frame.get_chemical_symbols(), masks)
+
+    perfect = key(atoms)
+    assert perfect == key(atoms[::-1])
+    atoms.positions[0, 0] += .05
+    assert perfect != key(atoms) == key(atoms[::-1])
+    assert key(atoms, pinned) == key(atoms[::-1], pinned[::-1])
+    assert key(atoms, pinned) != key(atoms[::-1], pinned)
+
+
+@pytest.mark.parametrize("spacing", [2.500005, 2.555555, 3.168])
+def test_translated_parent_at_distance_half_bin_or_neighbour_cutoff(spacing):
+    from ase import Atoms
+    from chem_compute_vasp.relaxation_forecast import _geometry_key
+
+    atoms = Atoms("Cu", positions=[[0, 0, 0]], cell=[spacing, 2.6, 2.6], pbc=True).repeat((4, 4, 4))
+    masks = ((True, True, False),) * 32 + ((True, True, True),) * 32
+
+    def key():
+        return _geometry_key(atoms, atoms.get_chemical_symbols(), masks)
+
+    initial = key()
+    scaled = atoms.get_scaled_positions()
+    scaled[:, 0] += .125
+    atoms.set_scaled_positions((scaled % 1).round(6))
+    assert key() == initial
+    atoms.positions[0, 0] += .01
+    assert key() != initial

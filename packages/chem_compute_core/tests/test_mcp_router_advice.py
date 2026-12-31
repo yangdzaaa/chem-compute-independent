@@ -205,7 +205,8 @@ def test_recommendation_uses_slab_lattice_index_for_dipole_mesh_and_vacuum(tmp_p
             assert rec["incar"]["IDIPOL"]["recommended"] == expected
             assert rec["kpoints"]["mesh"] == mesh
             assert direct["structure_summary"]["vacuum_thickness"] == 18
-            assert rec["selective_dynamics"]["mobile_atom_indices"] == [3]
+            assert rec["selective_dynamics"]["mobile_atom_indices"] == [1, 2, 3]
+            assert "no_mobile_support_layer_review_constraints" in direct["warnings"]
             delegated = call_mcp_tool(process, "chem_compute_recommend_engine_settings", {
                 **values, "engine": "vasp",
             })

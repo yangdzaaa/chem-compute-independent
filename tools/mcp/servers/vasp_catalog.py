@@ -27,7 +27,7 @@ def _expected_moments_schema() -> JsonDict:
 
 def _step_forecast_schema() -> JsonDict:
     parent = {"type": "string", "minLength": 1, "pattern": r"\S",
-              "description": "Use the same parent ID for restarts, rotations and siblings of one start."}
+              "description": "Use the same parent ID for restarts, rotations and atom reorderings of one start."}
     sample = object_schema({
         "sibling": {"type": "string", "minLength": 1, "pattern": r"^[^/\\:]+$",
                     "description": "Name of an adjacent local run directory, not a path."},
@@ -832,7 +832,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_neb_runtime_recovery",
-            description="Inspect a recorded remote NEB task and comparable launches. Explicit execute permits one guarded clean retry after a confirmed early SIGSEGV.",
+            description="Inspect a recorded remote NEB task and comparable launches. Explicit execute permits one guarded clean retry after a confirmed early SIGSEGV. An ionic footer in the job log requires continuation review, not a startup retry.",
             input_schema=object_schema({
                 "project_root": {"type": "string", "minLength": 1},
                 "task_id": {"type": "string", "minLength": 1},
@@ -1863,7 +1863,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "task_family": {"type": "string"},
-                    "system_type": {"type": "string"},
+                    "system_type": {
+                        "type": "string",
+                        "description": "For a supported model specify slab or slab_adsorbate. Two periodic axes alone do not establish a support or a dipole correction.",
+                    },
                     **periodic_sampling_properties(),
                     "structure_path": {
                         "type": "string",

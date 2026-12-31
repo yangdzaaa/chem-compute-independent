@@ -209,8 +209,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             flags = candidate_flags
             assumptions.append("provisional_sampling_only_confirm_lattice_periodicity")
         if not arguments.get("system_type") and boundary["source"] == "explicit":
-            system_type = ("molecule", "wire-1d", "slab_adsorbate" if family == "adsorption"
-                           else "slab", "bulk")[sum(flags)]
+            # Two periodic directions establish the mesh, not a substrate or net dipole.
+            planar = {"slab": "slab", "adsorption": "slab_adsorbate"}.get(family, "2d")
+            system_type = ("molecule", "wire-1d", planar, "bulk")[sum(flags)]
         elif not arguments.get("system_type"):
             system_type = "unconfirmed"
         if arguments.get("surface_axis") and boundary["source"] == "explicit":
@@ -232,7 +233,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
         boundary=boundary,
-        legacy_axis=legacy_axis and flags is not None,
+        legacy_flags=flags if legacy_axis else None,
     )
     warnings.extend(selective["warnings"])
     assumptions.extend(selective["assumptions"])
@@ -574,14 +575,13 @@ def vasp_recommend_selective_dynamics(
     atom_indices_index_base: int,
     fixed_layer_count: int,
     boundary: JsonDict | None = None,
-    legacy_axis: bool = False,
+    legacy_flags: list[bool] | None = None,
 ) -> JsonDict:
     warnings: list[str] = []
     assumptions: list[str] = []
     atom_count = int(poscar.get("atom_count") or 0)
     all_indices = list(range(1, atom_count + 1))
     coordinates = poscar.get("cartesian") if isinstance(poscar.get("cartesian"), list) else []
-    axis_index = {"x": 0, "y": 1, "z": 2}[surface_axis]
     if poscar.get("selective_dynamics") and poscar.get("selective_flags_ok"):
         existing = poscar["selective_flags"]
         return {
@@ -649,8 +649,10 @@ def vasp_recommend_selective_dynamics(
 
     normalized_adsorbate_indices = normalize_indices(adsorbate_indices)
     normalized_slab_indices = normalize_indices(slab_indices)
-    declared = (boundary or {}).get("periodic_boundary_flags")
-    if not legacy_axis and (declared is None or sum(declared) != 2):
+    model_flags = legacy_flags or (boundary or {}).get("periodic_boundary_flags")
+    planar = boundary and model_flags is not None and sum(model_flags) == 2
+    support = family in {"slab", "adsorption"} or system_type.startswith("slab") or slab_indices
+    if not boundary or model_flags is None or not planar or not support:
         return {
             "recommendation": {
                 "strategy": "no_automatic_layer_constraints",
@@ -658,7 +660,7 @@ def vasp_recommend_selective_dynamics(
                 "requires_user_review": True,
                 "reason": "Bottom layers require an identified slab normal and support.",
             },
-            "warnings": ["layer_constraints_require_confirmed_slab"] if slab_indices else [],
+            "warnings": ["layer_constraints_require_confirmed_slab"] if slab_indices or planar else [],
             "assumptions": [],
         }
     valid_adsorbate = sorted(
@@ -679,22 +681,21 @@ def vasp_recommend_selective_dynamics(
             if 1 <= idx <= atom_count and idx not in excluded
         }
     )
-    axis_rows = []
-    if declared is not None and boundary:
-        axis_index = declared.index(False)
-        start = boundary["start_after_gap_fractional"][axis_index]
-        height = boundary["height_angstrom"][axis_index]
-        for idx in slab_candidates:
-            value = poscar["fractional"][idx - 1][axis_index]
-            axis_rows.append((idx, ((value % 1.0 - start) % 1.0) * height))
+    axis_index = model_flags.index(False)
+    start = boundary["start_after_gap_fractional"][axis_index]
+    height = boundary["height_angstrom"][axis_index]
+    if legacy_flags is not None:
+        # Unwrap across the cell edge but keep the requested Cartesian orientation.
+        if poscar["lattice"][axis_index]["xyz".index(surface_axis)] < 0:
+            height = -height
+        assumptions.append("bottom_slab_layer_selected_by_lowest_unwrapped_surface_axis_coordinate")
+    else:
         surface_axis = "abc"[axis_index]
         assumptions.append("project_from_largest_periodic_gap_along_positive_reciprocal_normal")
-    else:
-        for idx in slab_candidates:
-            coord = coordinates[idx - 1]
-            if isinstance(coord, list) and len(coord) >= 3:
-                axis_rows.append((idx, float(coord[axis_index])))
-        assumptions.append("bottom_slab_layer_selected_by_lowest_surface_axis_coordinate")
+    axis_rows = []
+    for idx in slab_candidates:
+        value = poscar["fractional"][idx - 1][axis_index]
+        axis_rows.append((idx, ((value % 1.0 - start) % 1.0) * height))
     axis_rows.sort(key=lambda item: item[1])
     unique_levels: list[float] = []
     fixed = []
@@ -703,16 +704,15 @@ def vasp_recommend_selective_dynamics(
             unique_levels.append(value)
         if len(unique_levels) <= fixed_layer_count:
             fixed.append(idx)
-    if declared and boundary and not boundary["unique_largest_gap"][axis_index]:
+    if not boundary["unique_largest_gap"][axis_index]:
         warnings.append("ambiguous_periodic_gap_review_layer_origin")
         fixed = []
-    if declared and (family == "adsorption" or system_type == "slab_adsorbate") and not (
+    if (family == "adsorption" or system_type == "slab_adsorbate") and not (
         valid_adsorbate or slab_indices
     ):
         warnings.append("identify_support_before_fixing_adsorption_layers")
         fixed = []
-    if not slab_candidates or (len(fixed) == len(slab_candidates)
-                               and not (legacy_axis and valid_adsorbate)):
+    if len(fixed) == len(slab_candidates):
         warnings.append("no_mobile_support_layer_review_constraints")
         fixed = []
     if ("adsorbate_indices_out_of_range_ignored" in warnings

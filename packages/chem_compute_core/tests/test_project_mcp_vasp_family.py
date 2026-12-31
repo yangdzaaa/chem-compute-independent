@@ -1425,9 +1425,10 @@ def test_vasp_recommend_task_settings_returns_evidence_backed_selective_dynamics
         assert payload["side_effect_level"] == "P0_readonly"
         assert payload["can_apply_automatically"] is False
         selective = payload["recommendation"]["selective_dynamics"]
-        assert selective["strategy"] == "fix_bottom_slab_layers"
-        assert selective["fixed_atom_indices"] == [1, 2]
-        assert selective["mobile_atom_indices"] == [3]
+        assert selective["strategy"] == "no_automatic_layer_constraints"
+        assert selective["fixed_atom_indices"] == []
+        assert selective["mobile_atom_indices"] == [1, 2, 3]
+        assert "no_mobile_support_layer_review_constraints" in payload["warnings"]
         assert selective["requires_user_review"] is True
         assert payload["recommendation"]["incar"]["NSW"]["recommended"] == "80"
         assert payload["recommendation"]["kpoints"]["mesh"][2] == 1
@@ -1453,7 +1454,8 @@ def test_vasp_recommend_task_settings_returns_evidence_backed_selective_dynamics
         )
         zero_based_selective = zero_based["recommendation"]["selective_dynamics"]
         assert zero_based_selective["adsorbate_indices"] == [3]
-        assert zero_based_selective["mobile_atom_indices"] == [3]
+        assert zero_based_selective["mobile_atom_indices"] == [1, 2, 3]
+        assert zero_based_selective["fixed_atom_indices"] == []
         assert "input_atom_indices_are_zero_based_and_converted_to_one_based" in (
             zero_based["assumptions"]
         )

@@ -545,3 +545,24 @@ def test_explicit_receipt_binds_physical_boundary_without_changing_3d_bytes():
     payload["kpoints"]["shift"] = [0, .5, 0]
     with pytest.raises(ValueError, match="vacuum_axis_b"):
         fixture["render"](payload)
+
+
+@pytest.mark.parametrize(("height", "bottom"), [(20, 1), (-20, 2)])
+def test_legacy_cartesian_normal_unwraps_layers_and_keeps_explicit_flags(tmp_path, height, bottom):
+    vasp = import_vasp_server()
+    source = tmp_path / "POSCAR"
+    args = {"workdir": str(tmp_path), "task_family": "adsorption", "surface_axis": "x"}
+    header = f"support\n1\n{height} 1 0\n0 3 0\n0 0 3\nSi H\n2 1\n"
+    source.write_text(header + "Direct\n.95 0 0\n.05 .5 .5\n.15 .5 .5\n")
+    unknown = vasp.vasp_recommend_task_settings(args)
+    assert "identify_support_before_fixing_adsorption_layers" in unknown["warnings"]
+    assert unknown["recommendation"]["selective_dynamics"]["fixed_atom_indices"] == []
+    args["adsorbate_indices"] = [3]
+    result = vasp.vasp_recommend_task_settings(args)
+    assert result["recommendation"]["selective_dynamics"]["fixed_atom_indices"] == [bottom]
+    assert result["application_plan"]["preview_parameters"] is None
+
+    source.write_text(header + "Selective dynamics\nDirect\n.95 0 0 F F F\n.95 .5 .5 F F F\n.05 .5 .5 T T T\n")
+    explicit = vasp.vasp_recommend_task_settings(args)["recommendation"]["selective_dynamics"]
+    assert explicit["strategy"] == "preserve_existing"
+    assert explicit["fixed_atom_indices"] == [1, 2] and explicit["mobile_atom_indices"] == [3]

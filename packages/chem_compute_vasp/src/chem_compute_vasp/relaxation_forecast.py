@@ -6,13 +6,21 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from chem_compute_vasp.calculation_analysis import _read_endpoint, incar_values
-from chem_compute_vasp.endpoint_identity import image_distances
+from chem_compute_vasp.endpoint_identity import _distance_rows, image_distances
 from chem_compute_vasp.force_metrics import poscar_mask_text
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import numpy as np
+    from ase import Atoms
+    from numpy.typing import NDArray
 
 
 @dataclass(frozen=True)
@@ -134,15 +142,56 @@ def observation(
             or not np.isfinite(initial).all() or not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0)
             or np.max(image_distances(initial @ atoms.cell - atoms.positions, atoms.cell)) > 2e-5):
         raise ValueError("trajectory_input_mismatch")
-    # Distances survive a common translation and cell symmetries. Sample
-    # corresponding anchors in atom order to keep the comparison linear.
-    # A collision only withholds an estimate, it never proves independence.
-    anchors = sorted({0, len(initial) // 2, len(initial) - 1})
-    distances = [
-        np.rint(image_distances((initial - initial[i]) @ atoms.cell, atoms.cell) * 1e5)
-        .astype(np.int64).tolist()
-        for i in anchors
-    ]
-    cohort = _digest([out["version_line"], declared, params, potentials, grid, cell.tolist(),
-                      atoms.get_chemical_symbols(), poscar_mask_text(poscar, project_lattice=True)])
-    return Observation(parent.strip(), out["source_sha256"], _digest(distances), cohort, step)
+    masks = poscar_mask_text(poscar, project_lattice=True)
+    symbols = atoms.get_chemical_symbols()
+    atoms.set_scaled_positions(initial)
+    cohort = _digest([out["version_line"], declared, params, potentials, grid, cell.tolist(), symbols, masks])
+    return Observation(parent.strip(), out["source_sha256"], _geometry_key(atoms, symbols, masks), cohort, step)
+
+
+def _distance_bins(distances: NDArray[np.float64]) -> list[int]:
+    """Resolve round-off at half bins before rounding to the existing 1e-5 Å grid."""
+    import numpy as np
+
+    return [int(value) for value in np.rint(np.round(distances * 1e5, 5))]
+
+
+def _geometry_key(atoms: Atoms, symbols: list[str], masks: tuple[tuple[bool, bool, bool], ...]) -> str:
+    """Veto repeated starts, not a proof of structural equivalence."""
+    import numpy as np
+
+    tags = list(zip(symbols, masks, strict=True))
+    groups = Counter(tags)
+    # Never pick the first atom from interchangeable sites. Refine crowded
+    # groups using local distances; the search radius is for indexing only.
+    signatures = [_digest(tag) for tag in tags]
+    if min(groups.values()) > 3:
+        from ase.neighborlist import natural_cutoffs, neighbor_list
+
+        neighbours: list[list[tuple[str, int]]] = [[] for _ in tags]
+        cutoffs: Callable[[Atoms, float], list[float]] = natural_cutoffs
+        pairs: Callable[
+            [str, Atoms, list[float]], tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]
+        ] = neighbor_list
+        # Query slightly beyond the cutoff, then apply ASE's strict boundary
+        # at 1e-10 Å to discard translation-dependent floating-point noise.
+        radii = np.asarray(cutoffs(atoms, 1.2))
+        rows, cols, distances = pairs("ijd", atoms, (radii + 1e-10).tolist())
+        inside = np.round(distances, 10) < np.round(radii[rows] + radii[cols], 10)
+        for i, j, distance in zip(rows[inside], cols[inside], _distance_bins(distances[inside]), strict=True):
+            neighbours[i].append((signatures[j], distance))
+        signatures = [_digest([tag, sorted(row)]) for tag, row in zip(tags, neighbours, strict=True)]
+    # Use at most three complete anchor rows, sorting neighbours and anchors.
+    # For highly symmetric starts with no small orbit keep the local signature
+    # multiset alone: a collision withholds an estimate rather than admitting a duplicate.
+    counts = Counter(signatures)
+    centers: list[int] = []
+    for key in sorted(counts, key=lambda item: (counts[item], item)):
+        if len(centers) + counts[key] > 3:
+            break
+        centers.extend(i for i, signature in enumerate(signatures) if signature == key)
+    fingerprints = sorted(
+        _digest(sorted(zip(tags, _distance_bins(row), strict=True)))
+        for row in _distance_rows(atoms, centers)
+    )
+    return _digest([sorted(signatures), fingerprints])
