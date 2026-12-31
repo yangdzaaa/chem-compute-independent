@@ -530,6 +530,10 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 从集群回收原始 XVG 后，给出 `gromacs_lambda_states` 和各文件的 `state_index`。状态索引按 GROMACS 运行输入顺序，向量数值和分量顺序与 XVG 显示的标签一致。工具核对温度、采样态和外态列，并保留文件 SHA-256 和实际时间范围。可用原生标记的单分量导数或完整的多分量导数接 TI。BAR 需要每对相邻窗两个方向的外态能量列，返回逐对估计和区间，跨窗总误差需另评共享样本的协方差。MBAR 需要每个采样窗都能回评所有状态，通常使用 `calc-lambda-neighbors=-1`。同温、同系综和相同压强设定下，每帧共同的能量基线在态间相消。核对集群各窗的拓扑、热力学条件和重启来源。 [GROMACS 2022 MDP 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
 
+**由固定态流水线回收。** 每个 λ 状态在独立工作目录用原生产参数调用 `md_engine_gromacs_run` 的 `collect`。如果输出有 `dhdl_inputs`，它是**单个状态**的一组窗口。输入清单中的 MDP 摘要须匹配本次生产参数，TPR 须匹配回收摘要，XVG 须匹配该副本的输出清单。缺清单、启用 PLUMED、退火等情形不自动交接。回收摘要不等于本地已下载或已核对拓扑与哈密顿量。
+
+把各目录原始 XVG 转到同一项目不同子目录后，用一份相同的 `gromacs_lambda_states`，合并各状态的 `gromacs_dhdl_windows` 列表，只在各 `path` 前加本地子目录，保留 `expected_sha256`、`production` 和 `production_binding_sha256`。给 `md_analysis_free_energy` 加 `project_root`、`method` 和实测文件声明的 `temperature_k`。工具逐份核对 XVG、状态编号、分量名及完整路径顺序；不拼接带此绑定的文件。TI/BAR 每态选一条，MBAR 只有在确认同态窗口确为独立重复后才分别补 `replica_id`，种子号本身不能证明独立性。
+
 以 `time_range_ps` 裁去平衡段。均匀采样可选 `gromacs_decorrelate`，按每个副本中相关性最强的已记录导数或能量差下采样。查看 `sampling`，有需要时启用 `include_sample_indices` 回查原始数值行。独立的 MBAR 重复窗须提供不同 `replica_id`。同一重复的原生 XVG 续算文件放在同一窗口的 `continuations`，不能当作另一个副本。可用回收清单的 `expected_sha256` 和已核实的 `expected_last_time_ps` 检出文件替换和截短。查看 `missing_state_indices` 补缺窗，查看 `missing_target_indices` 补外态回评。纯回评态可显式列入 `gromacs_unsampled_target_indices`，以 `gromacs_dhdl.result_state_indices` 映射矩阵行列。
 
 对原生 XVG 的 `expected_last_time_ps` 同时核对时间输出精度和末帧间隔，偏差达到最后一个间隔的一半时拒绝。按实际保存频率给出 `max_sample_gap_ps`。工具会计入相邻时间戳的存储舍入误差。若 `gromacs_decorrelate` 报时钟无法分辨或采样不均匀，回查各副本原始步号和完整记录，恢复精度或补齐断档后再分析。

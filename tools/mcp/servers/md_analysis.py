@@ -736,6 +736,10 @@ def tools() -> list[ToolSpec]:
                         "state_index": {"type": "integer", "minimum": 0},
                         "replica_id": {"type": "string", "minLength": 1, "maxLength": 96},
                         "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "production":object_schema({
+                            "seed":{"type":"integer"},"tpr_sha256":digest,"mdp_sha256":digest,
+                        },required=["seed","tpr_sha256","mdp_sha256"]) | {"description":"From collect.dhdl_inputs only. Retain the corresponding production_binding_sha256 and XVG digest. Native window, no continuations."},
+                        "production_binding_sha256":digest,
                         "expected_last_time_ps": {
                             "type": "number",
                             "description": "Check against the last native XVG time. Printing precision cannot excuse a difference of half the final recording interval or more.",

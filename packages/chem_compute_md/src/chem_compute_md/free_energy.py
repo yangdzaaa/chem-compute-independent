@@ -337,7 +337,8 @@ def _read_gromacs_dhdl_windows(windows):
     used_columns = set()
     for window in windows:
         if "lambda" not in window or {
-            "replica_id", "expected_sha256", "expected_last_time_ps", "continuations"
+            "replica_id", "expected_sha256", "expected_last_time_ps", "continuations",
+            "production", "production_binding_sha256",
         }.intersection(window):
             raise ValueError("Column-based DHDL TI requires a scalar lambda per window")
         path = window["path"]

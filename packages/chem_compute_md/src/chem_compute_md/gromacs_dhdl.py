@@ -303,6 +303,17 @@ def read_dhdl_window(
         components, labels, data, unit, source = _window_rows(
             window, states, temperature, width_budget
         )
+        if "production" in window or "production_binding_sha256" in window:
+            from .gromacs_dhdl_handoff import binding
+
+            if (
+                not {"production", "expected_sha256", "production_binding_sha256"} <= window.keys()
+                or "continuations" in window
+                or binding(window, states, components) != window["production_binding_sha256"]
+            ):
+                raise ValueError("DHDL production binding differs from XVG, schedule or components")
+            source["production"] = window["production"]
+            source["production_binding_sha256"] = window["production_binding_sha256"]
         times = data[:, 0]
         # GROMACS 2022 writes time to four decimal places.
         time_rounding = 0.00005 * (0.001 if unit == "fs" else 1)

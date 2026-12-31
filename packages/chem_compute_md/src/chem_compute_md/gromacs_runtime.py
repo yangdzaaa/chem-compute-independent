@@ -1260,6 +1260,10 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         # Read only the small saved manifests. The collection above already
         # hashes each requested trajectory, which may be many GB.
         for replica in plan["pipeline"]["replicas"]:
+            if replica.get("dhdl_path"):
+                from .gromacs_dhdl_handoff import input_observation
+
+                lines.append(input_observation(replica))
             receipt = quote_linux(replica["production_prefix"] + ".trajectory.sha256")
             lines.append(
                 f"if [ -f {receipt} ] && [ ! -L {receipt} ]; then "
@@ -1307,6 +1311,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         if status == "ok":
             status = "BLOCK"
     replica_results = []
+    dhdl: JsonDict = {}
     if plan.get("pipeline"):
         outputs = {}
         bound: dict[tuple[int, str], list[str]] = {}
@@ -1345,6 +1350,10 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                     status = "BLOCK"
                     break
         if status == "ok":
+            if plan["pipeline"].get("alchemical_output"):
+                from .gromacs_dhdl_handoff import handoff
+
+                dhdl = handoff(plan["pipeline"], collected, str(execution.get("stdout") or ""))
             for row, replica in zip(replica_results, plan["pipeline"]["replicas"], strict=True):
                 if current := replica.get("current_plan"):
                     inputs = dict(current)
@@ -1388,6 +1397,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             "collection_performed": status == "ok",
             "blockers": blockers,
             **({"replica_results": replica_results} if plan.get("pipeline") else {}),
+            **dhdl,
             "scientific_warnings": _gromacs_scientific_warnings(),
         },
         evidence_ceiling="developer_tool_md_gromacs_artifact_manifest_only",

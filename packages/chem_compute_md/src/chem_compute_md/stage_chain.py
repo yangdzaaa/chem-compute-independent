@@ -312,7 +312,9 @@ def stage_plan(options, coordinate, topology):
         clock = _current_clock(settings["production"], stage["start_step"], stage["end_step"])
         velocity_step = int(clock["max_step_gap"])
         last_velocity = stage["end_step"] - stage["end_step"] % velocity_step
-        production_digest = hashlib.sha256((mdp["production"].rstrip() + "\n").encode()).hexdigest()
+    production_digest = hashlib.sha256((mdp["production"].rstrip() + "\n").encode()).hexdigest()
+    if dhdl and plumed is None and set(settings["production"].get("annealing", "no").split()) == {"no"}:
+        dhdl["source_mdp_sha256"] = production_digest
     plumed_file = None
     plumed_outputs = []
     if plumed is not None:
