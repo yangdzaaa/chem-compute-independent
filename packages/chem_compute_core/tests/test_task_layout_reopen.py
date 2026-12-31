@@ -200,3 +200,36 @@ def test_import_only_checkpoint_follows_selected_files_and_new_directory_entries
     assert more["migration_ref"] != both["migration_ref"]
     assert _tasks(project, **selection)["imported_records"] == more["imported_records"]
     assert _tasks(project)["total"] == 3
+
+
+def test_record_paths_follow_project_not_process_directory_after_move(project, monkeypatch, tmp_path):
+    import json
+
+    from chem_compute_ops.task_record_migration import read_imported_document
+
+    _, args, _ = project
+    root = Path(args["project_root"])
+    old = "legacy/result.json"
+    new = "04_分析/reopened/result.json"
+    source = root / old
+    source.parent.mkdir()
+    expected = _legacy_task(source.parent, "alpha", 1)
+    raw = json.dumps(expected).encode()
+    source.write_bytes(raw)
+    done = _tasks(project, view="organize", execute=True, legacy_record_paths=[old],
+                  layout_moves=[dict(source="legacy", destination="04_分析/reopened", reason="review")])
+    assert done["status"] == "organized"
+    ref = done["imported_records"][0]["record_ref"]
+    other = tmp_path / "different-cwd"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    for name in (old, new):
+        decoy = other / name
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text(json.dumps(_legacy_task(source.parent, "beta", 2)))
+        assert _tasks(project, view="full", record_ref=name)["record"] == expected
+    # Neither the old nor current path is available on disk now.
+    (root / new).unlink()
+    for name in (old, new, str(root / old), str(root / new), ref):
+        assert _tasks(project, view="full", record_ref=name)["record"] == expected
+        assert read_imported_document(args, name) == raw

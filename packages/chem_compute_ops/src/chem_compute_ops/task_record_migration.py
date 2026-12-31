@@ -117,13 +117,14 @@ def read_imported_document(arguments: dict[str, Any], reference: str) -> bytes:
             raise ValueError("legacy_document_project_mismatch")
         key = DurableStateKey(scope=FILE_SCOPE, entity_id=entity_id)
     else:
-        key = _file_key(project, str(Path(reference).absolute()))
+        path = str(Path(project) / reference)
+        key = _file_key(project, path)
     backend = _task_authority_store(arguments, read_only=True)
     source = backend.read(key)
     if source is None and not reference.startswith("chem-file://"):
         prefix = hashlib.sha256(project.encode()).hexdigest() + ":"
         source = next((row for row in backend.read_scope(FILE_SCOPE, entity_prefix=prefix, limit=10_000)
-                       if row.payload.get("current_path") == str(Path(reference).absolute())), None)
+                       if row.payload.get("current_path") == path), None)
     if source is None:
         raise ValueError("legacy_document_missing")
     blob = backend.read(DurableStateKey(scope=BLOB_SCOPE, entity_id=source.payload["sha256"]))

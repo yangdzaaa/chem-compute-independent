@@ -1772,11 +1772,19 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
     """Read a database reference or an existing legacy file without exporting."""
     project = Path(configured_authorization_context(arguments)["project_root"]).resolve()
     if not reference.startswith("chem-task://"):
-        if Path(reference).is_file():
-            return _read_task_record(Path(reference), project)
+        # Relative refs use the same root as legacy_record_paths. A process
+        # working directory can contain a different copy of the same project.
+        path = Path(reference)
+        if not path.is_absolute():
+            if path.anchor or ".." in path.parts:
+                raise ValueError("task_record_invalid")
+            path = project / path
+            assert_no_reparse_path(project, path)
+        if path.is_file():
+            return _read_task_record(path, project)
         from chem_compute_ops.task_record_migration import read_imported_document
 
-        return _task_record_for_project(json.loads(read_imported_document(arguments, reference)), project)
+        return _task_record_for_project(json.loads(read_imported_document(arguments, str(path))), project)
     task_id, event_id = parse_task_record_ref(reference, str(project))
     return _read_task_revision({**arguments, "task_id": task_id}, project, event_id)[0]
 
