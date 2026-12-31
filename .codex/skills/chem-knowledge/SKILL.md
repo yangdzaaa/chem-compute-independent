@@ -76,6 +76,8 @@ python3 -B guide.py --example chem-reaction-kinetics:chem_compute_campaign_plan_
 
 `--examples` 查本次安装的各技能主文档与 references 下的 Markdown 示例，按标题、参数或工具名返回简短定位；安装了离线词表时也可用“均方位移扩散”等中文术语匹配英文接口。`--example` 用完整 `id` 取单个 `template`，不会执行。按返回的 `server` 和 `tool` 用 `chem_compute_list_tools` 查询 `detail=full`，核对当前参数。以真实项目记录替换示例标识；`server=compute` 的模板为该工具参数，明确给出其他域的模板为 `chem_compute_call_tool` 请求。若 `server=null`，该示例仅给域内参数：先按 `next_call` 检索工具，核对返回行中的全名及域名，再把模板放在对应域请求的 `arguments` 中；多域同名时不要猜选。不要直接运行带示例路径或写操作的模板。
 
+有明确标注的案例才返回 `template_kind`：`fragment` 是已有请求的局部补丁，不能独立调用；`fixture` 是合成样例；`recorded` 要替换本项目已有记录的引用。取单个示例时先读 `usage`。未标注不代表能直接运行。
+
 ## 项目内只读检索
 
 分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions`、`quality` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符、投影方向无效或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。订阅回执、来源版本或许可字段缺失时，保持待核查状态。

@@ -5,6 +5,8 @@ to save four observations (two temperatures, driven and equilibrium reservoirs).
 A, B and C are labelled pools with the same composition; the TS evidence strings
 and constant free energies are fixtures, not claims about CO chemistry.
 
+**Fixture:** Run in an empty test project; this creates a synthetic batch.
+
 ```json mcp=chem_compute_campaign_plan_followups case=branch-rate-control
 {
   "task": {
@@ -90,6 +92,8 @@ Replace the token with the returned `snapshot_token`. For your own data
 match the batch identifiers and choose a recorded product and TS. Reuse
 this task in `visualization_scientific_plot` with `operation:from_kinetic_sweep`
 and the same project, a CSV path and `format:csv` to export.
+
+**Recorded:** Use the snapshot token returned by branch-rate-control.
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-branch-control
 {

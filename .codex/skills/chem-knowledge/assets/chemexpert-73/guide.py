@@ -59,6 +59,8 @@ def ranked(cards, query, skill="", task="", *, examples=False):
             continue
         heading = norm(" ".join([code, card["title"], card["keywords"], card["field"]]))
         text = norm(card["text"])
+        if examples and "usage" in card:
+            text += " " + norm(card["usage"])
         score = 0
         if aliases:
             # Keep parameter names intact for literal searches. Only alias
@@ -356,7 +358,13 @@ def skill_sections(examples, selected):
                 server = "compute" if name.startswith("chem_compute_") else None
                 if content.get("tool") == name and "server" in content:
                     server = content["server"]
+                # Only report author-declared roles. A JSON object and a valid
+                # route do not establish that a complete network was supplied.
+                lead = text[:item.start()].rstrip().rsplit("\n", 1)[-1]
+                role = re.fullmatch(r"\*\*(Fragment|Fixture|Recorded):\*\* (.+)", lead)
+                usage = dict(template_kind=role[1].lower(), usage=role[2]) if role else {}
                 cards[code] = dict(
+                    **usage,
                     skill=skill, title=heading, keywords=f"{name} {case}", field=case, refs=[],
                     tool=name, server=server, text=payload,
                     path=str(relative), line=text.count("\n", 0, item.start()) + 1,
@@ -393,6 +401,10 @@ def navigate(args, parser):
     for key in keys if args.list else keys[:args.limit]:
         card = cards[key]
         row = {k: card[k] for k in ("skill", "title", "path", "line", "tool", "server") if k in card}
+        if "template_kind" in card:
+            row["template_kind"] = card["template_kind"]
+            if target:
+                row["usage"] = card["usage"]
         row.update(id=key, source="skill_example" if examples else "skill_decision", notice=note)
         if target:
             if examples:
@@ -410,7 +422,10 @@ def navigate(args, parser):
     else:
         print(note)
         for row in items:
-            print(f"{row['id']}  {row['title']}  [{row['path']}:{row['line']}]", row.get("tool", ""))
+            print(f"{row['id']}  {row['title']}  [{row['path']}:{row['line']}]", row.get("tool", ""),
+                  row.get("template_kind", ""))
+            if "usage" in row:
+                print(row["usage"])
             if target:
                 print(json.dumps(row["template"], ensure_ascii=False, indent=2) if examples else row["text"])
 

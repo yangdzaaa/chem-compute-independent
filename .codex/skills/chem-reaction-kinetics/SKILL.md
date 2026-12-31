@@ -320,6 +320,8 @@ On `invalid_lattice_checkpoint_inventory_event`, recover the original checkpoint
 
 For rates at a fixed potential, use `document.network.potential_response` with the unshifted reference MKM, matched surface-state and transition-state grand energies in eV, the potential scale, and evidence per grid point. The same interpolation as the open MKM yields both directional standard-state rates. Spatial mapping then applies activities and the assignment factor once. If you declare `local_balance`, supply the grand-energy change at the **run** potential and reservoir activities. Pair-energy parameters still need their own evidence at those conditions. A target outside the supplied bracket, a reference mismatch or a request for verified constant-potential evidence blocks the run.
 
+**Fixture:** 电位插值：固定电位下的合成格点动力学，未验证恒电位势垒。
+
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_fixed_potential
 {
   "task":{"task_id":"potential-check","task_family":"microkinetics","gate_status":"PASS","handoff":{
@@ -859,6 +861,8 @@ In an open network, use `lateral_interactions` for a quadratic mean-field excess
 
 Supply a complete reversible open network for this finite-layer fragment. The example uses the neutral reservoir `CO` and one adsorbed `CO*` species. For an electrochemical condition, also supply its CHE convention or tabulated potential response.
 
+**Fragment:** Add to the matching complete open network.
+
 ```json mcp=chem_compute_campaign_plan_followups case=film-lateral
 {
   "task": {
@@ -887,6 +891,8 @@ Set `potential_protocol.track_extents=true` to integrate net forward minus rever
 
 Complete the following feed-step fragment with the surface network and two zero-activity product reservoirs. For the synthetic test the two release steps share the same adsorbed precursor. Correct an undeclared or surface product name and resubmit the same protocol if validation blocks it.
 
+**Fragment:** Requires the surface network and both named product reservoirs.
+
 ```json mcp=chem_compute_campaign_plan_followups case=product-feed-step
 {
   "task": {
@@ -908,6 +914,8 @@ Complete the following feed-step fragment with the surface network and two zero-
 
 For a film coupled to an electrochemical stage sequence, inspect `film_inventory` across the complete sequence. Its signed reaction exchange and integrated bulk influx must account for the final minus initial film inventory in molecules per reference site. Supply unchanged film capacity and exchange coefficient across stages. Set a distinct evidence-backed stage bulk activity if the inlet changes with the potential. An explicit `exchange_s_inv=0` closes that layer to the bulk while retaining exchange with the surface. Such a layer conserves its inventory plus the amount transferred to the surface by reaction.
 
+**Fragment:** Requires the matching open network and named reservoirs.
+
 ```json mcp=chem_compute_campaign_plan_followups case=reservoir-step
 {
   "task": {
@@ -925,6 +933,8 @@ For a film coupled to an electrochemical stage sequence, inspect `film_inventory
   }
 }
 ```
+
+**Fragment:** Requires a complete network and matched electrochemical convention.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-step
 {
@@ -1005,6 +1015,8 @@ Keep the returned `snapshot_token`. Do **not** resend the network or copy
 predictions to assemble a curve. Reuse the exact project, source and batch
 identifiers and substitute that token for `since_token` below.
 
+**Recorded:** Use a matching saved batch, snapshot token and recorded page IDs.
+
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-sweep
 {"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"curve",
   "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
@@ -1044,6 +1056,8 @@ selectivity or unrecorded release rates are inferred from coverages.
 
 For the example above replace the project path, batch identity and token
 below with the same ones used for inspection. This is a local file write.
+
+**Recorded:** Use the active project, output path, saved batch and snapshot token.
 
 ```json mcp=visualization_scientific_plot case=recorded-coverage-csv
 {"server":"visualization","tool":"visualization_scientific_plot","arguments":{
@@ -1090,6 +1104,8 @@ and `voltage-4`, both referring to the same signed parent. Keep
 `steady_review.products` and the second initial coverage. For endpoint
 comparison without perturbation controls, omit both `product` and
 `step_ev` from the review. Substitute the resulting token here:
+
+**Recorded:** Use a matching saved batch, snapshot token and product set.
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-product-split
 {"task":{"task_family":"bridge_batch","project_id":"kinetics","batch_ref":"sinks",
@@ -1159,6 +1175,8 @@ is a thermodynamic limiting step or a proof of steady-state uniqueness.
 
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
+**Fragment:** Requires the CHE convention, adsorption and both release channels.
+
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep
 {
   "task": {
@@ -1174,6 +1192,8 @@ Supply `steady_review` alongside `condition_sweep` to run a stationary product c
   }
 }
 ```
+
+**Fragment:** Requires a matching open network with the CO reservoir.
 
 ```json mcp=chem_compute_campaign_plan_followups case=reservoir-grid
 {
@@ -1193,6 +1213,8 @@ Supply `steady_review` alongside `condition_sweep` to run a stationary product c
 }
 ```
 
+**Fragment:** Requires the corresponding CHE network and reference conditions.
+
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-grid
 {
   "task": {
@@ -1206,7 +1228,19 @@ Supply `steady_review` alongside `condition_sweep` to run a stationary product c
 }
 ```
 
+### Potential-response fragments · 恒电位核验与电位响应
+
+A caller-supplied grand-free-energy grid supports interpolation on its declared potential reference. Set `potential_response.require_verified_constant_potential=true` when independently verified constant-potential barriers are required. The grid alone leaves that requirement blocked.
+
+**Fragment:** 恒电位核验：仅合入已有 potential_response；用户能量表不能证明恒电位势垒，打开此开关应阻断。
+
+```json mcp=chem_compute_campaign_plan_followups case=require-constant-potential
+{"task": {"handoff": {"potential_response": {"require_verified_constant_potential": true}}}}
+```
+
 Supply the species, reservoirs and reaction steps for the energy table when using this potential-response fragment. The stated potential scale and standard state must match the energy data.
+
+**Fragment:** Open network required. For a complete spatial fixture see `spatial_fixed_potential` above.
 
 ```json mcp=chem_compute_campaign_plan_followups case=potential-interpolation-review
 {
@@ -1229,6 +1263,8 @@ Supply the species, reservoirs and reaction steps for the energy table when usin
   }
 }
 ```
+
+### Molecular conformer ensemble
 
 Use `molecular_thermal.conformer_ensemble=true` to transfer a complete stationary conformer ensemble onto the explicitly aligned electronic energy of one source conformer. Supply the producer report (or its molecular batch dependency), the matching temperature case, the required environment and the anchor SHA-256. When several source conformers use the same file digest, add the producer's `segment_index` to identify the anchor. The members need distinct verified stationary identities, a common charge, multiplicity and electronic method, and matching mapped isotope identity where present. Inspect `isotope_evidence_status` before using the result for isotope-specific predictions. The ensemble Gibbs contribution relative to the anchor is reported separately. Declare a repeated conformer's multiplicity through its degeneracy in the producer input. Independent H/S evidence remains required for those quantities. Rebind to a matching producer case when the temperature changes.
 
@@ -1581,11 +1617,7 @@ Both `periodic_review` and the kinetic consumer recheck a supplied thermal profi
 
 For cost attribution, replay `allocation-observations` in the [orchestration workflows](../chem-real-compute-orchestration/references/workflows.md) through `chem_compute_campaign_evidence_matrix`. The two cumulative observations describe one allocation worth 2 core-hours. Match any allocation segments to that job, directory and allocation epoch, excluding step records. A conflicting task in a nested analysis or collection result blocks attribution. Recover the matching receipt. If a submission acknowledgement is contradictory or uncertain, reconcile the task, directory and job before retrying. Scheduler acceptance, successful parsing and scientific qualification are separate observations.
 
-For a periodic saddle whose interpretation depends on verified relaxation towards both endpoints, apply this fragment to its existing NEB binding. The bridge checks the two direction records and their distinct OUTCAR digests, along with thermal closure and both nonnegative activation free energies in eV. In an exploratory run the response reports whether downhill evidence was supplied and checked. For strict replay, obtain both producer receipts and replace the failed binding before retry. A caller-supplied grand-free-energy grid supports interpolation on its declared potential reference. Set `potential_response.require_verified_constant_potential=true` when independently verified constant-potential barriers are required. The grid alone leaves that requirement blocked.
-
-```json mcp=chem_compute_campaign_plan_followups case=require-constant-potential
-{"task": {"handoff": {"potential_response": {"require_verified_constant_potential": true}}}}
-```
+For a periodic saddle whose interpretation depends on verified relaxation towards both endpoints, apply the `strict-neb-directions` fragment below to its existing NEB binding. The bridge checks the two direction records and their distinct OUTCAR digests, along with thermal closure and both nonnegative activation free energies in eV. In an exploratory run the response reports whether downhill evidence was supplied and checked. For strict replay, obtain both producer receipts and replace the failed binding before retry.
 
 Set `tolerance_ev` to a positive finite number justified by the endpoint evidence. The example uses 0.00001 eV for a synthetic replay. A boolean or numeric string blocks the handoff. Inspect `rates[].neb_evidence` for the source direction, endpoint identities, tolerance and `network_reaction_ev`. The solver keeps the producer's barrier in the selected direction and uses the network reaction energy to close the reverse barrier. `reverse_barrier_adjustment_ev` is the signed difference from the corresponding source barrier. Compare that difference with kBT before interpreting rate changes. To reverse the channel swap reactants and products, set `neb.direction="reverse"` and keep the original source endpoints. On a mismatch, review the source minima, thermal corrections and reference states before retrying.
 
@@ -1652,6 +1684,8 @@ does not verify the source geometry, constraints or method. Keep the
 original artifacts for those checks.
 
 For a discrete NEB maximum, check both electronic barriers before applying thermal corrections. Supply a nonblank method version and distinct endpoint identities. If any mode in a state's spectrum supplies a numerical frequency or energy, include both columns for all modes of that state. Exact zero frequency needs a separate treatment. The bridge recomputes the zero-point energy from the real modes, excluding the imaginary saddle mode. Check `rates[].neb_evidence.zero_point_from_modes_checked` for all three states. Historical mode indices alone can establish the excluded index but cannot verify the numerical zero-point correction.
+
+**Fragment:** Use on an existing periodic NEB step with independent downhill receipts.
 
 ```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
 {

@@ -133,3 +133,24 @@ def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
         )
         diagnostics = fit["result"]["msd_fit_diagnostics"]
         assert diagnostics["candidate_diffusion_cm2_s"] == pytest.approx(1e-8)
+
+        # A valid tool route cannot turn an opt-in patch into a complete model.
+        (partial,) = guide("--examples", "恒电位核验", "--limit", "1")
+        assert partial["template_kind"] == "fragment"
+        fragment = guide("--example", partial["id"])
+        assert "不能证明" in fragment["usage"]
+        patch = fragment["template"]["task"]["handoff"]["potential_response"]
+        assert patch == {"require_verified_constant_potential": True}
+        (complete,) = guide("--examples", "电位插值", "--limit", "1")
+        assert complete["template_kind"] == "fixture"
+        args = guide("--example", complete["id"])["template"]
+        response = call_mcp_tool(process, complete["tool"], args, 13)
+        assert response["status"] == "ok", str(response)[:400]
+        result = response["required_followups"][0]
+        provenance = result["rates"][0]["provenance"]["potential_response"]
+        assert provenance["constant_potential_verified"] is False
+        args["task"]["handoff"]["document"]["network"]["potential_response"].update(patch)
+        blocked = call_mcp_tool(process, complete["tool"], args, 14)
+        assert blocked["status"] == "BLOCK" and "no_verified_constant_potential" in repr(
+            blocked["caveats"]
+        )

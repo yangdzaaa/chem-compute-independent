@@ -84,6 +84,9 @@ def test_exact_example_only_on_demand(guides, question, case):
     root, call = guides
     (hit,) = call("--examples", question, "--limit", "1")
     assert hit["server"] == "compute" and hit["id"].endswith(":" + case)
+    if case == "recorded-sweep":
+        assert hit["template_kind"] == "recorded" and "usage" not in hit
+        assert "snapshot token" in call("--example", hit["id"])["usage"]
     assert "template" not in hit and len(json.dumps(hit, ensure_ascii=False)) < 512
     source = (root / hit["path"]).read_text(encoding="utf-8").splitlines()
     assert f"mcp={hit['tool']} case={case}" in source[hit["line"] - 1]
