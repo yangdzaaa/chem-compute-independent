@@ -157,3 +157,22 @@ test("cancellation receipts distinguish pending scheduler effects, missing ackno
     assert.equal(receipt.pending, false);
   }
 });
+
+test("CSV uses only a verified MSD candidate and preserves the actual lag window and source", () => {
+  const fit={status:"estimated",profile_id:"md.msd.linear-fit-diagnostics.v1", qualification:"not_evaluated",
+    slope:0.006,slope_unit:"nm^2/ps",candidate_diffusion_cm2_s:1e-5, sample_count:7, fit_count:4,
+    actual_fit_window:[1235,1238],source_sha256:"a".repeat(64)};
+  const obs={analysis_kind:"msd",msd_fit_status:"estimated",msd_fit_diagnostics:fit,candidate_diffusion_cm2_s:1e-5};
+  const task={task_id:"lag",engine:"md",analysis_id:"analysis",calculation_id:"calc",
+    output_identity:{"lag.xvg":{sha256:fit.source_sha256}},review:{analysis_id:"analysis",observations:obs}};
+  assert.ok(exportsObject.hasAnalysisValues(task));
+  const csv=exportsObject.comparisonCsv("project",[task]);
+  assert.match(csv,/候选 D \(cm²\/s\).*实际拟合滞后起点 \(ps\).*实际拟合滞后终点 \(ps\)/);
+  assert.match(csv,/0\.00001,1235,1238,4,7,"a{64}".*科学资格未评估/);
+  for (const change of [{slope:1}, {source_sha256:"f".repeat(64)}, {actual_fit_window:[1,0]},
+    {qualification:"accepted"}, {profile_id:null}]) {
+    obs.msd_fit_diagnostics={...fit,...change};
+    assert.ok(!exportsObject.hasAnalysisValues(task));
+    assert.doesNotMatch(exportsObject.comparisonCsv("project",[task]).split("\r\n")[1],/候选 D|0\.00001/);
+  }
+});

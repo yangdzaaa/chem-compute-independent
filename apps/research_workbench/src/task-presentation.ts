@@ -84,6 +84,30 @@ function agrees(a: number, b: number): boolean {
   return magnitude(a) && magnitude(b) && Math.abs(a - b) <= Math.max(a, b) * 1e-12;
 }
 
+function consistentFit(obs: Record<string, any>): Record<string, any> | undefined {
+  const d = obs.msd_fit_diagnostics;
+  const value = obs.candidate_diffusion_cm2_s ?? d?.candidate_diffusion_cm2_s;
+  if (!d || !magnitude(value) || (obs.msd_fit_status && obs.msd_fit_status !== "estimated")) return;
+  const window = d.actual_fit_window;
+  if (d.status !== "estimated" || d.slope_unit !== "nm^2/ps" || !magnitude(d.slope) ||
+      !agrees(d.candidate_diffusion_cm2_s, value) || !agrees(d.slope / 6 * .01, value) ||
+      !Number.isSafeInteger(d.fit_count) || !Number.isSafeInteger(d.sample_count) ||
+      d.fit_count < 3 || d.fit_count > d.sample_count || d.sample_count > 250000 ||
+      (d.r_squared != null && (!magnitude(d.r_squared) || d.r_squared > 1)) ||
+      !Array.isArray(window) || window.length !== 2 || !window.every(magnitude) || window[0] >= window[1] ||
+      typeof d.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(d.source_sha256)) return;
+  return d;
+}
+
+function exportFit(task: Record<string, any>): Record<string, any> | undefined {
+  const obs = task.review.observations;
+  if (obs.analysis_kind !== "msd" || obs.msd_fit_status !== "estimated") return;
+  const d = consistentFit(obs);
+  if (d?.profile_id !== "md.msd.linear-fit-diagnostics.v1" || d.qualification !== "not_evaluated") return;
+  const sources = Object.keys(task.output_identity || {}).filter(name => /\.xvg$/i.test(name));
+  if (sources.length === 1 && task.output_identity[sources[0]]?.sha256 === d.source_sha256) return d;
+}
+
 function diffusionReading(obs: Record<string, any>): string {
   const d = obs.msd_fit_diagnostics;
   const value = obs.candidate_diffusion_cm2_s ?? d?.candidate_diffusion_cm2_s;
@@ -95,14 +119,8 @@ function diffusionReading(obs: Record<string, any>): string {
     if (obs.analysis_kind === "msd" || obs.msd_fit_status) return missing;
     return label + "（记录值，拟合区间与来源未核实）";
   }
+  if (!consistentFit(obs)) return missing;
   const window = d.actual_fit_window;
-  if (d.status !== "estimated" || d.slope_unit !== "nm^2/ps" || !magnitude(d.slope) ||
-      !agrees(d.candidate_diffusion_cm2_s, value) || !agrees(d.slope / 6 * .01, value) ||
-      !Number.isSafeInteger(d.fit_count) || !Number.isSafeInteger(d.sample_count) ||
-      d.fit_count < 3 || d.fit_count > d.sample_count || d.sample_count > 250000 ||
-      (d.r_squared != null && (!magnitude(d.r_squared) || d.r_squared > 1)) ||
-      !Array.isArray(window) || window.length !== 2 || !window.every(magnitude) || window[0] >= window[1] ||
-      typeof d.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(d.source_sha256)) return missing;
   return label + " · 实际滞后 " + measurement(window[0]) + "–" + measurement(window[1]) +
     " ps · 选中 " + d.fit_count + "/" + d.sample_count + " 点 · SHA-256 " +
     d.source_sha256.slice(0,12) + " · 科学资格未评估";
@@ -168,7 +186,7 @@ export function hasAnalysisValues(task: Record<string, any>): boolean {
   if (!task.analysis_id || !task.calculation_id || task.analysis_id !== review?.analysis_id || !review.observations ||
       review.source_issue || task.stale || task.submission_uncertain || task.pending_operations?.analyze ||
       review.findings?.includes("no_bound_analysis")) return false;
-  return comparisonFields.some(([, key]) => comparisonNumber(review.observations, key) !== undefined);
+  return !!exportFit(task) || comparisonFields.some(([, key]) => comparisonNumber(review.observations, key) !== undefined);
 }
 
 function csvCell(value: unknown): string {
@@ -183,11 +201,16 @@ export const comparisonNotice = "仅导出已记录的分析值，未重读文�
 
 export function comparisonCsv(project: string, tasks: Record<string, any>[]): string {
   const headers = ["项目 ID", "任务 ID", "引擎", "计算 ID", "分析 ID", "能量定义", "能量范围",
-    ...comparisonFields.map(([label]) => label), "记录摘要", "标签与复核项", "说明"];
+    ...comparisonFields.map(([label]) => label), "候选 D (cm²/s)", "实际拟合滞后起点 (ps)", "实际拟合滞后终点 (ps)",
+    "拟合点数", "总样本数", "XVG SHA-256", "记录摘要", "标签与复核项", "说明"];
   const rows = tasks.map(task => {
-    const obs = task.review.observations;
+    const obs = task.review.observations, fit = exportFit(task);
+    const unbound = !fit && (obs.candidate_diffusion_cm2_s ?? obs.msd_fit_diagnostics?.candidate_diffusion_cm2_s) != null;
+    const summary = resultValues(unbound ? {...obs, msd_fit_status: "unavailable"} : obs);
     return [project, task.task_id, taskEngine(task), task.calculation_id, task.analysis_id, obs.energy_label, obs.energy_scope,
-      ...comparisonFields.map(([, key]) => comparisonNumber(obs, key)), resultValues(obs),
+      ...comparisonFields.map(([, key]) => comparisonNumber(obs, key)),
+      fit?.candidate_diffusion_cm2_s, fit?.actual_fit_window[0], fit?.actual_fit_window[1],
+      fit?.fit_count, fit?.sample_count, fit?.source_sha256, summary,
       [reviewNotes(task.review), formatEndpointReview(task, true)].filter(Boolean).join(" · "), comparisonNotice];
   });
   return "\ufeff" + [headers, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";

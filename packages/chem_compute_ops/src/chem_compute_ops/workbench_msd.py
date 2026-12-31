@@ -110,7 +110,17 @@ def _check_display(d: Mapping[str, Any], plot: Mapping[str, Any]) -> bool:
     for points in (line, residuals):
         if points[0][0] != start or points[-1][0] != end:
             return False
-    if not all(math.isclose(slope * x + intercept, y, rel_tol=1e-12) for x, y in line):
+    # The producer fits relative lags, then reports an absolute intercept.
+    # Inverting that subtraction loses bits, enough to invalidate a near-zero
+    # residual. Verify the reported intercept in the original direction.
+    first = line[0][1]
+    if not math.isclose(first - slope * start, intercept, rel_tol=1e-12):
+        return False
+
+    def predicted(lag: float) -> float:
+        return float(slope * (lag - start) + first)
+
+    if not math.isclose(predicted(end), line[1][1], rel_tol=1e-12):
         return False
     if count <= 512 and not math.isclose(
         math.hypot(*(v[1] for v in residuals)) / math.sqrt(count), d["residual_rmse"], rel_tol=1e-10
@@ -149,7 +159,7 @@ def _check_display(d: Mapping[str, Any], plot: Mapping[str, Any]) -> bool:
             and (p["fit_end"] < right or end == right)
             and (p["fit_start"] > left or p["fit_end"] < right or count == n)
             and all(start <= x <= end for x in shared)
-            and all(math.isclose(shared[x] - (slope*x + intercept), error, rel_tol=1e-10)
+            and all(math.isclose(shared[x] - predicted(x), error, rel_tol=1e-10)
                     for x, error in residuals if x in shared)
         )
     if len(selected) != count or (selected[0][0], selected[-1][0]) != (start, end):
@@ -158,7 +168,7 @@ def _check_display(d: Mapping[str, Any], plot: Mapping[str, Any]) -> bool:
     errors = []
     log_pairs = []
     for x, y in selected:
-        err = y - (slope * x + intercept)
+        err = y - predicted(x)
         if x in residual_by_x and not math.isclose(err, residual_by_x.pop(x), rel_tol=1e-10):
             return False
         errors.append(err)

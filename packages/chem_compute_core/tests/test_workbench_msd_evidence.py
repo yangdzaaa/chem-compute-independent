@@ -377,3 +377,33 @@ def test_untrusted_raw_xvg_y_does_not_break_other_metrics(tmp_path: Path) -> Non
     figures = project(tmp_path, data)["figures"]
     assert [f["y_axis_unit"] for f in figures if f["series"]] == ["eV"]
     assert any(f["data_status"] == "unavailable" for f in figures)
+
+
+@pytest.mark.parametrize("offset", [0, 1234])
+def test_residuals_follow_the_producers_relative_lag_origin(tmp_path: Path, offset: int) -> None:
+    from chem_compute_md.msd_fit import MsdFitParameters, xvg_msd_fit
+
+    data = fitted_result(tmp_path)
+    rows = [[float(offset + i), i / 10] for i in range(5)]
+    start, end = float(offset + 1), float(offset + 4)
+    data["msd_parameters"].update(msd_fit_start_ps=start, msd_fit_end_ps=end,
+                                  msd_max_lag_ps=end, analysis_end_ps=end + 1)
+    plot = data["plot_data"]
+    plot.update(row_count=len(rows), sampled=False)
+    plot["series"][0]["points"] = rows
+    data["parser_parameters"] = {}
+    fit = data["msd_fit_diagnostics"] = xvg_msd_fit(
+        rows, source_sha256=plot["source_sha256"], sample_count=len(rows), legends={},
+        parameters=MsdFitParameters(dimensions=3, time_unit="ps", msd_unit="nm^2",
+                                    fit_start=start, fit_end=end),
+    )
+    assert fit["status"] == "estimated"
+    sign(data)
+    assert verified_msd_fit(data) == fit
+    assert fit["candidate_diffusion_cm2_s"] == pytest.approx(.1 / 6 * .01)
+    for key, replacement in (("slope", .11), ("actual_fit_window", [start + 1, end]), ("intercept", 1.0)):
+        old = fit[key]
+        fit[key] = replacement
+        sign(data)
+        assert verified_msd_fit(data) is None
+        fit[key] = old
