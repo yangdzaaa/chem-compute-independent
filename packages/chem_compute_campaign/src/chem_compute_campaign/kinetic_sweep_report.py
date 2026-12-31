@@ -50,7 +50,14 @@ def _page(record: dict[str, Any]) -> dict[str, Any] | None:
     return page
 
 
-def recorded_options(page: dict[str, Any]) -> dict[str, Any]:
+def _review_products(context: dict[str, Any], record: dict[str, Any]) -> list[str] | None:
+    # Older pages stored the product basis only on the owning handoff.
+    handoff = record.get("item", {}).get("handoff", {})
+    names: list[str] | None = context.get("review_products") or (handoff.get("steady_review") or {}).get("products")
+    return names
+
+
+def recorded_options(page: dict[str, Any], record: dict[str, Any] | None = None) -> dict[str, Any]:
     """Only inspect the anchor page. A grid declaration is not a saved observation."""
     context = page.get("condition_context")
     if not context:
@@ -71,6 +78,23 @@ def recorded_options(page: dict[str, Any]) -> dict[str, Any]:
             option = SweepPlot.model_validate(dict(metric=metric, species=names[0], axis=next(iter(axes))))
             label, unit = option.value_axis()
             metrics[metric] = dict(label=label, unit=unit, species=names[:12], species_count=len(names))
+    products = _review_products(context, record or {})
+    if axes and products and len(products) >= 2 and len(products) == len(set(products)):
+        option = SweepPlot.model_validate(dict(
+            metric="net_product_selectivity", species=products[0], products=products, axis=next(iter(axes)),
+        ))
+        for row in rows:
+            review = row["prediction"].get("steady_review", {})
+            if set(products) != (review.get("selectivity") or {}).keys():
+                continue
+            split = option.project(row).get("split", {})
+            if split.get("fractions") and split.get("sampled_endpoints_support"):
+                label, unit = option.value_axis()
+                metrics[option.metric] = dict(
+                    label=label, unit=unit, species=products[:12], species_count=len(products),
+                    basis=option.split_basis()["basis"], product_source="steady_review.products",
+                )
+                break
     for metric in CONTROL_METRICS:
         pairs = sorted({
             (species, ts) for row in rows
@@ -153,8 +177,7 @@ def recorded_sweep(
     identity = _identity(base, records[anchor])
     context = dict(base["condition_context"], source_sha256=identity)
     if options.metric == "net_product_selectivity" and not context.get("review_products"):
-        handoff = records[anchor].get("item", {}).get("handoff", {})
-        context["review_products"] = (handoff.get("steady_review") or {}).get("products")
+        context["review_products"] = _review_products(context, records[anchor])
     options = options.resolved(context)
     if options.potential_scale:
         context["potential_scale"] = options.potential_scale

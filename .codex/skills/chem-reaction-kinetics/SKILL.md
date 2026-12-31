@@ -1094,7 +1094,15 @@ receipt. Keep the receipt with the files. No solver is invoked. A missing
 snapshot or an entirely unavailable selection does not replace an artifact.
 Use new paths unless deliberately revising with `base_sha256`.
 
-### Which product leads at each sampled condition?
+### Which product leads? · 电位扫描后比较产物选择性：哪种产物占优？
+
+If you already have the batch, inspect a saved page by task ID first.
+`metrics.net_product_selectivity` appears when at least one reviewed
+molar split can be read with the recorded product set. Choose `species`
+from its list, leaving `products` absent to retain **all** reviewed
+products even when the preview is truncated. This says nothing about
+unseen pages, gross rates, or current. A missing preview does not
+exclude a separate explicit projection of the measured net rates.
 
 Use the signed H* table and `adsorption-che-grid` network above. At 300 K,
 try `potentials_v:[-0.08,0,0.08,0.4]` vs SHE at `ph_values:[0,2]`.
@@ -1105,7 +1113,7 @@ and `voltage-4`, both referring to the same signed parent. Keep
 comparison without perturbation controls, omit both `product` and
 `step_ev` from the review. Substitute the resulting token here:
 
-**Recorded:** Use a matching saved batch, snapshot token and product set.
+**Recorded:** 复用分流结果，核对净产率与生成通量；按实际项目替换批次、快照、页名及目标产物。
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-product-split
 {"task":{"task_family":"bridge_batch","project_id":"kinetics","batch_ref":"sinks",
@@ -1164,6 +1172,8 @@ as a first-order propagated uncertainty at fixed state energies, not a
 confidence interval. Missing covariance, unrecorded gradients or a changed
 basis retain the change but not a fabricated uncertainty; see
 `comparison.uncertainty_status`.
+
+### Control and condition grids
 
 For **degree of rate control (DRC)** and **degree of selectivity control (DSC)**,
 use [the runnable two-product benchmark](references/product-control.md).

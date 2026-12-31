@@ -1,5 +1,6 @@
 """Observed product splits are not gross turnover or measured Faradaic efficiencies."""
 
+import csv
 import math
 from copy import deepcopy
 from itertools import count
@@ -8,16 +9,22 @@ import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 from test_che_candidate_replay import analytical, components, item, network
 from test_kinetic_conditions import redox
+from test_mcp_skill_discovery import guide
 
 TOOL = "chem_compute_campaign_plan_followups"
 
 
 @pytest.fixture(scope="module")
-def service(tmp_path_factory):
+def project(tmp_path_factory):
     root = tmp_path_factory.mktemp("product-splits")
     project = root / "project"
     project.mkdir()
-    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(root / "evidence"))
+    return project
+
+
+@pytest.fixture(scope="module")
+def service(project):
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(project.parent / "evidence"))
     with start_mcp_server("compute", env_overrides=env) as server:
         initialize_mcp(server)
         assert call_mcp_tool(server, "chem_compute_list_servers", {}, 2)["status"] == "ok"
@@ -52,7 +59,7 @@ def test_reversible_release_is_not_net_production(service):
     assert plot["datasets"][0]["points"][0]["y"] == pytest.approx(rate["reverse_flux_per_site_s"])
 
 
-def test_analytical_competing_sinks_match_paged_branch_comparison(service):
+def test_analytical_competing_sinks_match_paged_branch_comparison(service, project):
     receipt = service(components(), "chem_compute_project_free_energy")
     model = network(receipt)
     model["steady_review"].pop("product")
@@ -70,7 +77,21 @@ def test_analytical_competing_sinks_match_paged_branch_comparison(service):
         jobs.append(child)
     result = service(dict(scope, items=jobs))
     assert result["status"] == "ok" and not result["failed"], result.get("rows")
-    params = dict(task_prefix="voltage-", metric="net_product_selectivity", species="H2", axis="potential_v")
+    hit, = guide("--examples", "电位扫描后比较产物选择性", "--limit", "1")
+    assert hit["template_kind"] == "recorded" and hit["tool"] == TOOL
+    assert guide("--examples", "哪种产物占优", "--limit", "1") == [hit]
+    assert guide("--examples", "净产率与生成通量", "--limit", "1") == [hit]
+    template = guide("--example", hit["id"])["template"]["task"]
+    template["since_token"] = result["snapshot_token"]
+    request = template["snapshot_page"]["inspect"]
+    selection = request.pop("kinetic_sweep")
+    observed = service(template)
+    assert observed["solver_invocations"] == observed["snapshot_io"]["written_bytes"] == 0
+    options = observed["kinetic_sweep_options"]["metrics"][selection["metric"]]
+    assert options["basis"] == "molar_net_production_of_listed_products"
+    assert options["species"] == ["H2", "C2H6"] and options["species_count"] == 2
+    request["kinetic_sweep"] = selection
+    params = {k: v for k, v in selection.items() if not k.startswith("include_")}
 
     def read(**options):
         inspect = dict(task_id="voltage-0", kinetic_sweep=params | options)
@@ -85,6 +106,16 @@ def test_analytical_competing_sinks_match_paged_branch_comparison(service):
     assert compact["failed_indices"] == [6, 7]
     assert compact["series"][0]["leading_product_counts"] == {"H2": 2, "C2H6": 1}
     detailed = read(include_plot=True, include_table=True)
+    assert detailed == service(template)["kinetic_sweep"]
+    args = dict(operation="from_kinetic_sweep", project_root=str(project), path="split.csv",
+                task=template, format="csv")
+    spec = dict(server="visualization", tool="visualization_scientific_plot", arguments=args)
+    saved = service(spec, "chem_compute_call_tool")["result"]
+    assert saved["kinetic_sweep"]["solver_invocations"] == 0
+    with (project / "split.csv").open() as stream:
+        exported = list(csv.DictReader(stream))
+    assert [r["leader"] for r in exported[::2]] == ["H2", "C2H6", "H2", ""]
+    assert exported[-1]["value"] == "" and exported[-1]["reason"]
     assert detailed["value_unit"] == "fraction"
     assert detailed["basis"] == "molar_net_production_of_listed_products"
     assert detailed["plot"]["omitted_indices"] == [6, 7]
@@ -239,3 +270,24 @@ def test_resolution_limited_leaders_preserve_point_estimates_and_weight_the_floo
     old = molar.project(dict(prediction=pred))["split"]
     assert old["leader"] is None and old["lead_status"] == "flux_resolution_not_recorded"
     assert old["fractions"] == pred["steady_review"]["selectivity"]
+
+
+def test_discovery_needs_recorded_review_not_just_a_planned_denominator():
+    from chem_compute_campaign.kinetic_sweep_report import recorded_options
+
+    products = [f"product-{i}" for i in range(14)]
+    record = dict(item=dict(handoff=dict(steady_review=dict(products=products))))
+    prediction = dict(reservoir_production_per_site_s=dict.fromkeys(products, 1.0),
+                      steady_window="within_tolerance", residual_within_tolerance=True)
+    point = dict(status="evaluated", temperature_k=300, prediction=prediction)
+    page = dict(condition_context=dict(time_s=1), conditions=[point], offset=0,
+                total_conditions=1, attempted_conditions=1)
+    metric = "net_product_selectivity"
+    assert metric not in recorded_options(page, record)["metrics"]
+    prediction["steady_review"] = dict(
+        status="consistent_sampled_endpoints", selectivity=dict.fromkeys(products, 1/len(products)),
+    )
+    preview = recorded_options(page, record)["metrics"][metric]
+    assert preview["species"] == products[:12] and preview["species_count"] == 14
+    prediction["steady_review"]["selectivity"].pop(products[-1])
+    assert metric not in recorded_options(page, record)["metrics"]

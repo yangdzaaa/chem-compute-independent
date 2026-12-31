@@ -567,7 +567,7 @@ class Snapshot:
                 and result.get("type") == "open_condition_sweep"):
             from .kinetic_sweep_report import recorded_options
 
-            reply["kinetic_sweep_options"] = recorded_options(result)
+            reply["kinetic_sweep_options"] = recorded_options(result, record)
         if "kinetic_sweep" in request:
             from .kinetic_sweep_report import RecordedSweep, recorded_sweep
 
