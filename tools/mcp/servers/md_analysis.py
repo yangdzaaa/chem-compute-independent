@@ -299,6 +299,7 @@ def tools() -> list[ToolSpec]:
                     "profile_report": object_schema({
                         "destination":{"type":"string","minLength":1},
                         "label":{"type":"string","minLength":1,"maxLength":80},
+                        "save_resume_state":{"type":"boolean","default":False,"description":"For successful XTC/TRR streaming analyses, save the full packed checkpoint (32 MiB before compression) in the report and return resume_file instead of inline state."},
                         "export_snapshots":{"type":"boolean","default":False},
                         "static_geometry_format":{"enum":["vasp","cp2k","qe"],"description":"With export_snapshots, also publish one geometry per selected frame (max 128 per run). Not an input deck or computed label."},
                         "vasp_species_order":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":118,"uniqueItems":True,"description":"Required for VASP only, group sites stably in this species order and record both permutations."},
@@ -364,11 +365,13 @@ def tools() -> list[ToolSpec]:
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Retain signed slopes rather than pooling positive candidates alone. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density","msd","rdf","hydrogen"],"description":"For hydrogen-bond residence without a surface choose hydrogen with hbonds and stride 1. Supply a time grid for XTC/TRR only. Native and AIMD use their declared frame spacing. Bulk RDF with rdf_sites and rdf_edges_nm requires no surface. XTC/TRR streams; native DCD, LAMMPS and AIMD inputs use bounded full reads up to five million atom positions before cropping. For bulk self MSD use msd with either msd_directional.mobile_atoms or molecules for mass-weighted centers; omit surface, carbon, nitrogen and edges. Default full. Native and AIMD accept full, rdf, msd or hydrogen. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
-                    "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
+                    "resume_file":object_schema({"path":{"type":"string","minLength":1},"sha256":digest},required=["path","sha256"]) | {
+                        "description":"Use the prior profile_report.resume_file with project_root, the full ordered XTC/TRR paths and matching settings. No inline checkpoint in this mode. To commit progress set profile_report.save_resume_state=true in a new report and execute=true."},
+                    "resume_state":{"type":"object","description":"Streaming XTC/TRR only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
+                    "resume_encoding":{"enum":["json","gzip_base64"],"description":"Streaming XTC/TRR only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
                         "enum": ["full", "delta"],
-                        "description": "Density only. Return changed per-replica states and removed seeds against the supplied resume_state. Single-run state is omitted only when unchanged.",
+                        "description": "Streaming XTC/TRR only. Return changed per-replica states and removed seeds against the supplied resume_state. Single-run state is omitted only when unchanged.",
                     },
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
@@ -1194,6 +1197,14 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     response=options.pop("response_detail","auto")
     saved = options.pop("saved_profiles", None)
     report = options.pop("profile_report", None)
+    checkpoint = options.pop("resume_file", None)
+    save_state = (report or {}).get("save_resume_state", False)
+    if (checkpoint or save_state) and (
+        saved or options.get("detail") not in {"density", "rdf", "msd", "hydrogen"}
+        or {"native", "aimd", "resume_encoding", "resume_response"}.intersection(options)
+        or (checkpoint and "resume_state" in options)
+    ):
+        raise ValueError("resume_file requires streaming XTC/TRR without competing state transport")
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
     comparison: JsonDict = {
@@ -1206,7 +1217,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         raise ValueError("bulk RDF does not use MSD options")
     if bool(report) != execute:
         raise ValueError("profile_report requires execute=true; no other writes supported")
-    if report or saved:
+    if checkpoint and not report and comparison:
+        raise ValueError("profile options require saved_profiles or profile_report")
+    if report or saved or checkpoint:
         from chem_compute_md.interface_report import compare_profiles, saved_results
 
         if not project:
@@ -1240,8 +1253,12 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                 status="ok", readiness=readiness, profile_report=summary,
                 scientific_qualification_passed=False,
             ))
-        if not report.get("label", "").strip():
+        if report and not report.get("label", "").strip():
             raise ValueError("a fresh profile_report requires a label")
+        if checkpoint:
+            from chem_compute_md.trajectory_state import load_checkpoint
+
+            options["resume_state"] = load_checkpoint(paths.file(checkpoint["path"]), checkpoint["sha256"])
         for group in [options, *options.get("replicas", [])]:
             group["paths"] = [str(paths.file(p)) for p in group["paths"]]
         if "topology" in options:
@@ -1301,8 +1318,17 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "rdf_sites","rdf_edges_nm","hbonds",
         ) if k in options}
         result["profile_report"] = compare_profiles(
-            [result], [{"label":report["label"]}], destination, selection=selection, **comparison
+            [result], [{"label":report["label"]}], destination, selection=selection,
+            save_resume_state=save_state, **comparison
         )
+    if checkpoint or save_state:
+        updated = result.pop("resume_state", None)
+        if "resume_file" in result.get("profile_report", {}):
+            result["checkpoint_status"] = "saved"
+        elif checkpoint and updated == options["resume_state"]:
+            result["checkpoint_status"] = "unchanged"
+        else:
+            result["checkpoint_status"] = "not_saved"
     if resume_response == "delta" and "resume_state" in result:
         prior = options.get("resume_state") or {}
         updated = result.pop("resume_state")

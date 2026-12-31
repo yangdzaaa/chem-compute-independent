@@ -6,6 +6,9 @@ import hashlib
 import io
 import json
 import zlib
+from pathlib import Path
+
+from chem_compute_core.runtime_support import JsonDict
 
 ENCODING = "gzip_base64"
 ANALYSIS_REFS = ("topology_ref", "force_field_ref", "method_profile_ref", "sampling_ref")
@@ -25,7 +28,7 @@ def json_state_numbers(value):
     return value
 
 
-def pack_state(state):
+def pack_state(state: JsonDict) -> JsonDict:
     source = json.dumps(state, separators=(",", ":"), allow_nan=False).encode()
     if len(source) > MAX_RAW_BYTES:
         raise ValueError("packed MD state exceeds 32 MiB uncompressed")
@@ -37,7 +40,7 @@ def pack_state(state):
     )
 
 
-def unpack_state(envelope):
+def unpack_state(envelope: JsonDict) -> JsonDict:
     payload = envelope.get("payload")
     count = envelope.get("bytes_uncompressed")
     if (
@@ -61,4 +64,30 @@ def unpack_state(envelope):
         ) from exc
     if not isinstance(state, dict):
         raise ValueError("packed MD state must contain an object")
+    return state
+
+
+def load_checkpoint(path: Path, sha256: str) -> JsonDict:
+    """Read one digest-pinned envelope, checking both outer bytes and each inner state."""
+    limit = MAX_ENCODED_BYTES + 1024
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("resume_file SHA-256 mismatch or oversized checkpoint")
+    envelope = json.loads(data)
+    if not isinstance(envelope, dict):
+        raise ValueError("expected a packed resume_file")
+    state = unpack_state(envelope)
+    members = [state] if "state_sha256" in state else list(state.values())
+    if not members:
+        raise ValueError("empty resume_file")
+    for item in members:
+        if not isinstance(item, dict):
+            raise ValueError("invalid resume_file state")
+        values = {key: value for key, value in item.items() if key != "state_sha256"}
+        digest = hashlib.sha256(
+            json.dumps(values, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        if digest != item.get("state_sha256"):
+            raise ValueError("invalid resume_file member digest")
     return state

@@ -462,6 +462,7 @@ def compare_profiles(
     profile_edges_nm: list[float] | None = None,
     profile_hydrogen_triple: list[int] | None = None,
     single_run_sem: str = "block",
+    save_resume_state: bool = False,
 ) -> Record:
     if static_geometry_format and not export_snapshots:
         raise ValueError("static_geometry_format requires export_snapshots")
@@ -578,6 +579,17 @@ def compare_profiles(
             "Check topology identity, sampling, drift, and replica independence.",
         )
     if destination is not None:
+        if save_resume_state:
+            from .trajectory_state import pack_state
+
+            if len(raw)!=1 or not raw[0].get("resume_state"):
+                raise ValueError("save_resume_state requires one fresh streaming analysis")
+            state_bytes=json.dumps(pack_state(raw[0]["resume_state"]),separators=(",",":")).encode()
+            files.append(("resume-state.json",state_bytes))
+            summary["resume_file"]=dict(
+                path=str(destination / "resume-state.json"),
+                sha256=hashlib.sha256(state_bytes).hexdigest(),
+            )
         if msd_comparison:
             from .msd_report import msd_files
 
