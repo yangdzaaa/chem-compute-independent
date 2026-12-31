@@ -60,3 +60,25 @@ class MolecularCenters:
                 raise ValueError("inconsistent periodic bond cycle")
         centers = np.add.reduceat(whole * self.weights, self.offsets, axis=1)
         return np.concatenate((centers, selected[:, len(self.indices) :]), axis=1)
+
+
+def expand_blocks(blocks: list[dict[str, Any]], atoms: int) -> Iterable[dict[str, Any]]:
+    """Resolve zero-based local templates without storing a graph per molecule in receipts."""
+    previous_stop = 0
+    for block in blocks:
+        count, start = block["count"], block["start_index"]
+        masses = block["masses_da"]
+        size = len(masses)
+        stop = start + size * count
+        if count < 1 or size < 1 or not previous_stop <= start < stop <= atoms:
+            raise ValueError("require ordered nonoverlapping molecular blocks within topology")
+        previous_stop = stop
+        bonds = block["bonds"]
+        if size == 1 and not bonds:
+            for i in range(start, stop):
+                yield dict(atom_index=i, masses_da=masses)
+        elif {a for edge in bonds for a in edge} == set(range(size)):
+            for i in range(start, stop, size):
+                yield dict(bonds=[[i + a, i + b] for a, b in bonds], masses_da=masses)
+        else:
+            raise ValueError("molecular block bonds must span exactly the local atom indices")

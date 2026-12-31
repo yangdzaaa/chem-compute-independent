@@ -845,6 +845,15 @@ def run_openmm(arguments):
         umbrellas = _distance_grid(grid, seeds)
     elif "distance_umbrella" in arguments:
         umbrellas = [DistanceUmbrella.model_validate(arguments["distance_umbrella"])]
+    msd_plan = None
+    if "msd_handoff" in arguments:
+        from chem_compute_md.openmm_msd import MolecularMSD
+
+        if amber or umbrellas:
+            raise ValueError("msd_handoff requires unbiased GRO/TOP runs")
+        msd_plan = MolecularMSD.model_validate(arguments["msd_handoff"]).prepare(
+            prepared, topology_info, protocol
+        )
     if umbrellas:
         from chem_compute_md.trajectory_sources import umbrella_atom_order
 
@@ -870,6 +879,7 @@ def run_openmm(arguments):
             qualification_boundary="Topology and protocol preview only",
             export_final_frame=export,
             export_final_gro=export_gro,
+            **({"msd_plan": msd_plan} if msd_plan else {}),
             **({"distance_umbrella": umbrellas[0].model_dump()} if len(umbrellas) == 1 else {}),
             **({"distance_umbrella_grid": grid} if grid is not None else {}),
             initial_velocities=initialization,
@@ -964,6 +974,10 @@ def run_openmm(arguments):
         result["verification_only"] = True
     if grid is not None and complete:
         result["analysis_inputs"] = _analysis_inputs(grid, runs)
+    if msd_plan and complete:
+        from chem_compute_md.openmm_msd import analysis_inputs
+
+        result["analysis_inputs"] = analysis_inputs(msd_plan, runs)
     if "charge_audit" in topology_info:
         result["charge_audit"] = topology_info["charge_audit"]
     return result

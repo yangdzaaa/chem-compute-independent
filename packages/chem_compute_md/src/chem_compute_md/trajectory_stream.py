@@ -910,7 +910,7 @@ def density(
         "residence_events",
         "msd_block_max_lag_frames",
         "msd_directional",
-        *({"molecules"} if centers is not None else set()),
+        *({"molecules", "molecule_blocks"} if centers is not None else set()),
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -1091,11 +1091,12 @@ def density(
         ):
             raise ValueError("MSD fit_ps must contain increasing nonnegative times")
     msd_ids = tracers + drift
+    positions = len(msd_ids) if centers is None else len(centers.offsets) + len(drift)
     if lag is not None and (
-        tick or not 1 <= lag <= min(64, width - 1) or width * len(msd_ids) > 16384
+        tick or not 1 <= lag <= min(64, width - 1) or width * positions > 16384
     ):
         raise ValueError(
-            "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
+            "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions or mass centers"
         )
     if width < 1 or (not msd_only and len(edges) < 2):
         raise ValueError("invalid block or grid")
@@ -1841,8 +1842,9 @@ def density(
             result["block_msd"].update(
                 observable="molecular_com_self_msd",
                 mobile_selection="molecule_centers",
-                molecules=options["molecules"],
             )
+            group_key = "molecules" if "molecules" in options else "molecule_blocks"
+            result["block_msd"][group_key] = options[group_key]
             component = result["block_msd"]["directional"]
             component["origin_molecule_pairs_per_block"] = component.pop("origin_atom_pairs_per_block")
     if elapsed_rdf:

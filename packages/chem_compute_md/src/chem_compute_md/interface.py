@@ -1,6 +1,6 @@
 """Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -131,7 +131,7 @@ def _profile(z, edges, area, block, times=None, elapsed_times=None, *, counts):
 
 
 def _molecule_graphs(
-    specs: list[JsonDict], atoms: int
+    specs: Iterable[JsonDict], atoms: int
 ) -> Iterator[tuple[list[int], NDArray[np.float64], Any]]:
     import networkx as nx
 
@@ -724,6 +724,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "msd_block_max_lag_frames",
             "msd_directional",
             "molecules",
+            "molecule_blocks",
             "block_frames",
             "extract",
             "isolate_failures",
@@ -737,14 +738,22 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 f"msd detail does not use density or full options: {sorted(extra_options)}"
             )
         direction = options.setdefault("msd_directional", {})
-        if (
-            ("mobile_atoms" in direction) == ("molecules" in options)
-            or not (direction.get("mobile_atoms") or options.get("molecules"))
-            or "msd_block_max_lag_frames" not in options
-        ):
-            raise ValueError(
-                "msd detail requires mobile_atoms or molecules, not both, and msd_block_max_lag_frames"
+        selections = [
+            spec[key]
+            for spec, key in (
+                (direction, "mobile_atoms"), (options, "molecules"), (options, "molecule_blocks")
             )
+            if key in spec
+        ]
+        if len(selections) != 1 or not selections[0] or "msd_block_max_lag_frames" not in options:
+            raise ValueError(
+                "msd detail requires msd_block_max_lag_frames and one of mobile_atoms, "
+                "molecules or molecule_blocks, not both atom and molecular selections"
+            )
+        if "molecule_blocks" in options:
+            count = sum(b["count"] for b in options["molecule_blocks"])
+            if count * options["block_frames"] > 16384:
+                raise ValueError("block MSD accepts at most 16384 mass centers per block")
     if "native" in options and "aimd" in options:
         raise ValueError("choose either native or aimd trajectory input")
     if ("native" in options or "aimd" in options) and (
@@ -1210,10 +1219,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         from chem_compute_md.trajectory_stream import density
 
         centers = None
-        if msd_only and "molecules" in options:
-            from chem_compute_md.msd_sites import MolecularCenters
+        if msd_only and ("molecules" in options or "molecule_blocks" in options):
+            from chem_compute_md.msd_sites import MolecularCenters, expand_blocks
 
-            centers = MolecularCenters(_molecule_graphs(options["molecules"], top.n_atoms))
+            mobile_groups = options.get("molecules") or expand_blocks(
+                options["molecule_blocks"], top.n_atoms
+            )
+            centers = MolecularCenters(_molecule_graphs(mobile_groups, top.n_atoms))
         result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection,
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
@@ -1229,6 +1241,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 sites[
                     (atom.residue.name, atom.name, atom.element.symbol if atom.element else None)
                 ] += 1
+            if "molecule_blocks" in block:
+                # Ranges and local template order identify every index without
+                # copying a long flat vector into each replica and curve.
+                block.pop("mobile_atom_indices")
             block["mobile_site_summary"] = [
                 dict(residue_name=residue, atom_name=name, element=element, count=count)
                 for (residue, name, element), count in sites.items()

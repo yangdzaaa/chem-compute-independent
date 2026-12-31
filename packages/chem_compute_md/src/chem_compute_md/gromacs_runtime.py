@@ -118,6 +118,7 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 def tools() -> list[ToolSpec]:
     from pydantic import TypeAdapter
 
+    from chem_compute_md.openmm_msd import MolecularMSD
     from chem_compute_md.openmm_run import DistanceUmbrella, OpenMMProtocol
     from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol, RestraintWindow
 
@@ -175,6 +176,9 @@ def tools() -> list[ToolSpec]:
                     "output_dir": {"type": "string"},
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
+                    "msd_handoff": MolecularMSD.model_json_schema() | {
+                        "description": "Unbiased GRO/TOP only. Resolve one molecule type to compact mass and bond blocks. Once all seeds finish, pass analysis_inputs to md_analysis_interface for molecular COM self MSD. max_segments=0 recovers existing runs without propagation."
+                    },
                     "distance_umbrella": DistanceUmbrella.model_json_schema(),
                     "distance_umbrella_grid": object_schema({
                         "distance_pair": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}},

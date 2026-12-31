@@ -401,6 +401,17 @@ def tools() -> list[ToolSpec]:
                         required=["offset", "limit"],
                     ),
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
+                    "molecule_blocks": {
+                        "type":"array","minItems":1,
+                        "description":"For detail=msd only. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one mass per local atom. Preserve the OpenMM handoff unchanged.",
+                        "items": object_schema({
+                            "name":{"type":"string","minLength":1},
+                            "start_index":{"type":"integer","minimum":0},
+                            "count":{"type":"integer","minimum":1},
+                            "bonds":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},
+                            "masses_da":{"type":"array","minItems":1,"items":{"type":"number","exclusiveMinimum":0}},
+                        }, required=["name","start_index","count","bonds","masses_da"]),
+                    },
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
@@ -444,6 +455,7 @@ def tools() -> list[ToolSpec]:
                 {"required":["detail","paths","topology","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
                  "properties":{"detail":{"const":"msd"}},
                  "oneOf":[
+                     {"required":["molecule_blocks"]},
                      {"required":["molecules"],"properties":{"molecules":{"minItems":1}}},
                      {"required":["msd_directional"],"properties":{"msd_directional":{"required":["mobile_atoms"]}}},
                  ]},

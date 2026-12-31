@@ -64,6 +64,7 @@ def _curve(run: Record, basis: str, component: str) -> Record:
         mobile_selection=block.get("mobile_selection", "carbon_and_nitrogen"),
         mobile_site_summary=block.get("mobile_site_summary"),
         molecules=block.get("molecules"),
+        molecule_blocks=block.get("molecule_blocks"),
         drift_reference_atom_indices=direction["drift_reference_atom_indices"],
     )
 
@@ -90,7 +91,7 @@ def compare_msd(
         weighting = "equal replica means; within each run, observed origin pairs per lag"
     elif basis and component and not (marker or layer_nm or cohort):
         members = [_curve(run, basis, component) for run in runs]
-        if any(m["molecules"] for m in members):
+        if any(m["molecules"] or m["molecule_blocks"] for m in members):
             scope = "Molecular COM traces require the same bond graphs and masses to pool."
         elif all(m["mobile_selection"] == "carbon_and_nitrogen" for m in members):
             scope = "All selected C/N atoms, not residence conditioned."
@@ -117,7 +118,9 @@ def compare_msd(
     )
     first = members[0]
     if not region:
-        if any(m["molecules"] != first["molecules"] for m in members):
+        if any(
+            m[k] != first[k] for m in members for k in ("molecules", "molecule_blocks")
+        ):
             return dict(result, status="different_molecular_selection")
         if any(
             m["mobile_atom_indices"] != first["mobile_atom_indices"]
@@ -130,7 +133,10 @@ def compare_msd(
             mobile_selection=first["mobile_selection"],
             mobile_site_summary=first["mobile_site_summary"],
             molecules=first["molecules"],
-            observable="molecular_com_self_msd" if first["molecules"] else "atom_self_msd",
+            molecule_blocks=first["molecule_blocks"],
+            observable="molecular_com_self_msd"
+            if first["molecules"] or first["molecule_blocks"]
+            else "atom_self_msd",
         )
     if any(
         m.get("drift_reference_atom_indices") != first.get("drift_reference_atom_indices")

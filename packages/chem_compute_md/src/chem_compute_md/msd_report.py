@@ -58,6 +58,11 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             origins = curve.get("origin_pairs")
             retained = curve.get("retained_origin_fraction")
             other = curve.get("other_cohort_msd_nm2")
+            blocks = curve.get("molecule_blocks") or []
+            atom_count = len(curve.get("mobile_atom_indices") or []) or sum(
+                b["count"] * len(b["masses_da"]) for b in blocks
+            )
+            molecule_count = len(curve.get("molecules") or []) or sum(b["count"] for b in blocks)
             for k, (t, y) in enumerate(zip(curve["lag_ps"], curve["msd_nm2"], strict=True)):
                 error = errors[k] if errors is not None else None
                 writer.writerow(
@@ -86,8 +91,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         retained[k] if retained else None,
                         other[k] if other else None,
                         curve.get("mobile_selection"),
-                        len(curve.get("mobile_atom_indices") or []) or None,
-                        len(curve.get("molecules") or []) or None,
+                        atom_count or None,
+                        molecule_count or None,
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.
@@ -153,6 +158,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             title += f" ({len(motion['mobile_atom_indices'])} tracer atoms)"
         if motion.get("molecules"):
             title += f" ({len(motion['molecules'])} molecular COMs)"
+        if motion.get("molecule_blocks"):
+            title += f" ({sum(b['count'] for b in motion['molecule_blocks'])} molecular COMs)"
         if "marker" in motion:
             lo, hi = motion["layer_nm"]
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"

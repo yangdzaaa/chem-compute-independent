@@ -1,0 +1,202 @@
+"""Resolve repeated water masses and constraints once; replay existing TRRs by seed."""
+
+import asyncio
+import csv
+from pathlib import Path
+
+import numpy as np
+import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_md.tests.test_aimd_mcp import _router
+
+ENGINE = "md_engine_openmm_run"
+
+
+def _inputs(root):
+    args = skill_example("chem-md-real-compute-runbook", ENGINE, case="local_checkpoint")
+    args.pop("export_final_frame")
+    for key in ("coordinate", "topology", "output_dir"):
+        args[key] = str(root / args[key])
+    # Molecule type deliberately differs from residue. Edges are constraints
+    # only, and hydrogen masses are different from default elemental masses.
+    Path(args["coordinate"]).write_text(
+        "water\n6\n"
+        "    1HOH      O    1   1.950   0.230   0.500\n"
+        "    1HOH     H1    2   2.050   0.230   0.500\n"
+        "    1HOH     H2    3   1.917   0.324   0.500\n"
+        "    2HOH      O    4   0.900   1.220   1.500\n"
+        "    2HOH     H1    5   1.000   1.220   1.500\n"
+        "    2HOH     H2    6   0.867   1.314   1.500\n 2 2 2\n"
+    )
+    Path(args["topology"]).write_text(
+        "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\n"
+        "OW 8 16 0.0 A 0.3166 0.65\nHW 1 1 0.0 A 0 0\n"
+        "[ moleculetype ]\nWATBOX 2\n[ atoms ]\n"
+        "1 OW 1 HOH O 1 -0.8476 16\n2 HW 1 HOH H1 1 0.4238 2\n3 HW 1 HOH H2 1 0.4238 2\n"
+        "[ constraints ]\n1 2 1 0.1\n1 3 1 0.1\n2 3 1 0.1633\n"
+        "[ system ]\nfixture\n[ molecules ]\nWATBOX 2\n"
+    )
+    return args
+
+
+def _reference(md, paths):
+    parts = []
+    for path in paths:
+        with md.open(path) as reader:
+            xyz, _, _, cell = reader.read()[:4]
+        # Orthorhombic control: MIC each bond in fractional coordinates,
+        # then compute changes in fractional COM times the arrival lengths.
+        lengths = np.diagonal(cell.astype(float), axis1=1, axis2=2)
+        frac = xyz.astype(float).reshape(-1, 2, 3, 3) / lengths[:, None, None]
+        origin = frac[:, :, 0]
+        bonds = frac[:, :, 1:] - origin[:, :, None]
+        com = origin + (bonds - np.rint(bonds)).sum(axis=2) / 10
+        delta = np.diff(com, axis=0)
+        displacement = (delta - np.rint(delta)) * lengths[1:, None]
+        path_xyz = np.cumsum(np.concatenate([np.zeros_like(com[:1]), displacement]), axis=0)
+        parts.append([((path_xyz[i:] - path_xyz[:-i]) ** 2).sum(axis=-1).mean() for i in (1, 2, 3)])
+    return np.mean(parts, axis=0)
+
+
+def test_openmm_msd_stdio(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    args = _inputs(tmp_path)
+    plan = dict(
+        molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3, fit_ps=[0.002, 0.006]
+    )
+
+    async def invoke():
+        async with _router(tmp_path) as session:
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def engine(**updates):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-engine", tool=ENGINE, arguments=args | updates),
+                )
+                result = reply.structuredContent
+                assert result.get("result"), str(result)[:600]
+                return result["result"]
+
+            preview = await engine(execute=False, msd_handoff=plan)
+            template = dict(
+                name="WATBOX",
+                start_index=0,
+                count=2,
+                masses_da=[16, 2, 2],
+                bonds=[[0, 1], [0, 2], [1, 2]],
+            )
+            assert preview.get("msd_plan", {}).get("molecule_blocks") == [template], str(preview)[
+                :600
+            ]
+            for overrides in [
+                dict(molecule_type="HOH"),
+                dict(block_frames=10),
+                dict(fit_ps=[0.002, 0.005]),
+            ]:
+                invalid = await engine(msd_handoff=plan | overrides)
+                assert invalid["status"] == "BLOCK"
+            biased = await engine(
+                msd_handoff=plan, distance_umbrella=dict(distance_pair=[0, 3], center=0.7, k=50)
+            )
+            assert "unbiased" in biased["diagnostic"]
+            output = Path(args["output_dir"])
+            assert not output.exists()
+            partial = await engine(msd_handoff=plan)
+            assert partial["status"] == "partial" and "analysis_inputs" not in partial, str(
+                partial
+            )[:600]
+            done = await engine()
+            assert done["status"] == "ok", str(done)[:600]
+
+            def snapshot():
+                return {p: p.stat().st_mtime_ns for p in output.rglob("*")}
+
+            before = snapshot()
+            replay = await engine(max_segments=0, msd_handoff=plan)
+            assert (
+                replay["verification_only"]
+                and not replay["execution_performed"]
+                and not replay["files_written"]
+            )
+            assert snapshot() == before
+            inputs = replay["analysis_inputs"]
+            assert (
+                inputs["molecule_blocks"] == [template]
+                and "molecule_blocks" not in inputs["replicas"][0]
+            )
+            assert (
+                inputs["replicas"][0]["openmm_binding"]
+                == done["replicas"][1]["interface_inputs"]["openmm_binding"]
+            )
+            reply = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool="md_analysis_interface", arguments=inputs),
+            )
+            content = reply.structuredContent
+            assert content["status"] == "ok", str(content)[:600]
+            result = content["result"]
+            estimates = []
+            for segment, row in zip([inputs, *inputs["replicas"]], result["replicas"], strict=True):
+                assert row["openmm_binding"]["status"] == "verified"
+                block = row["block_msd"]
+                assert "mobile_atom_indices" not in block and "molecules" not in block
+                assert block["directional"]["origin_molecule_pairs_per_block"] == [6, 4, 2]
+                reference = _reference(md, segment["paths"])
+                np.testing.assert_allclose(block["nonaffine_msd_nm2"], reference, atol=1e-14)
+                estimates.append(reference)
+            motion = result["msd_comparison"]
+            assert motion["observable"] == "molecular_com_self_msd"
+            assert motion["fit_lag_ps"] == pytest.approx([0.002, 0.004, 0.006])
+            np.testing.assert_allclose(motion["msd_nm2"], np.mean(estimates, axis=0), atol=1e-14)
+            np.testing.assert_allclose(
+                motion["sem_nm2"], abs(estimates[0] - estimates[1]) / 2, atol=1e-14
+            )
+            assert not result["scientific_qualification_passed"]
+            report = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=inputs
+                    | dict(
+                        project_root=str(tmp_path),
+                        execute=True,
+                        profile_report=dict(label="Water", destination="review"),
+                    ),
+                ),
+            )
+            reviewed = report.structuredContent
+            assert reviewed["status"] == "ok", str(reviewed)[:600]
+            condition = reviewed["result"]["profile_report"]["conditions"][0]
+            assert condition["msd_comparison"] == motion
+            with (tmp_path / "review/msd.csv").open() as stream:
+                table = list(csv.DictReader(stream))
+            assert len(table) == 9
+            assert {(r["mobile_atom_count"], r["mobile_molecule_count"]) for r in table} == {
+                ("6", "2")
+            }
+            assert "2 molecular COMs" in (tmp_path / "review/msd-0.plot.json").read_text()
+
+    asyncio.run(invoke())
+
+
+def test_disjoint_repeated_templates():
+    from chem_compute_md.msd_sites import expand_blocks
+
+    ion = dict(name="ion", count=1, start_index=0, masses_da=[7], bonds=[])
+    water = dict(name="water", count=2, start_index=1, masses_da=[16, 2, 2], bonds=[[0, 1], [0, 2]])
+    resolved = list(expand_blocks([ion, water], 7))
+    assert resolved[0]["atom_index"] == 0
+    assert resolved[1]["bonds"] == [[1, 2], [1, 3]]
+    assert resolved[2]["bonds"] == [[4, 5], [4, 6]]
+    for changes in [
+        dict(start_index=0),
+        dict(start_index=2),
+        dict(bonds=[[0, 1], [0, 3]]),
+        dict(bonds=[]),
+    ]:
+        with pytest.raises(ValueError):
+            list(expand_blocks([ion, water | changes], 7))

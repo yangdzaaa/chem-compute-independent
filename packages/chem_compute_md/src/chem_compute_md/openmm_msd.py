@@ -1,0 +1,121 @@
+"""Compact molecular self-MSD handoff from a resolved, unbiased GRO/TOP run."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from chem_compute_core.runtime_support import JsonDict
+from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from .openmm_run import OpenMMProtocol
+
+
+class MolecularMSD(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    molecule_type: str = Field(min_length=1, description="Exact TOP moleculetype, not residue name")
+    block_frames: int = Field(ge=2)
+    msd_block_max_lag_frames: int = Field(ge=1, le=64)
+    fit_ps: list[float] | None = Field(default=None, min_length=2, max_length=2)
+
+    def prepare(
+        self, prepared: tuple[Any, Any, str], topology: JsonDict, protocol: OpenMMProtocol
+    ) -> JsonDict:
+        """Check all occurrences against resolved masses, bonds and constrained pairs."""
+        import numpy as np
+        from openmm import XmlSerializer, unit  # type: ignore[import-untyped]
+
+        from .interface import _molecule_graphs
+        from .msd_sites import expand_blocks
+        from .online import _fit_mask, analysis_times
+
+        groups = [b for b in topology["atom_blocks"] if b["name"] == self.molecule_type]
+        if not groups:
+            raise ValueError(f"no TOP molecule type {self.molecule_type!r}")
+        frames = protocol.production_steps // protocol.output_stride
+        count = sum(b["count"] for b in groups)
+        lag = self.msd_block_max_lag_frames
+        if not lag < self.block_frames <= frames or self.block_frames * count > 16384:
+            raise ValueError(
+                "require lag < block_frames <= production frames and at most 16384 "
+                "mass centers per block"
+            )
+        direction = {}
+        if self.fit_ps is not None:
+            if not 0 <= self.fit_ps[0] < self.fit_ps[1]:
+                raise ValueError("require increasing nonnegative fit_ps")
+            dt = protocol.dt_ps * protocol.output_stride
+            steps = np.arange(1, lag + 1, dtype=np.int64) * protocol.output_stride
+            times = analysis_times(steps, dict(dt_ps=protocol.dt_ps), relative=True)
+            _fit_mask(times, dt, self.fit_ps, verified=True)
+            direction["fit_ps"] = self.fit_ps
+
+        _, top, xml = prepared
+        system = XmlSerializer.deserialize(xml)
+        owner: dict[int, int] = {}
+        pairs: dict[int, set[tuple[int, int]]] = {}
+        for group in groups:
+            size = group["atoms_per_molecule"]
+            for index in range(group["start_index"], group["stop_exclusive"], size):
+                pairs[index] = set()
+                owner.update(dict.fromkeys(range(index, index + size), index))
+
+        def add_pair(a: int, b: int) -> None:
+            start = owner.get(a)
+            if start != owner.get(b):
+                raise ValueError("bond or constraint crosses requested TOP molecule boundary")
+            if start is not None:
+                pairs[start].add((min(a, b) - start, max(a, b) - start))
+
+        for a, b in top.topology.bonds():
+            add_pair(a.index, b.index)
+        for i in range(system.getNumConstraints()):
+            a, b, _ = system.getConstraintParameters(i)
+            add_pair(a, b)
+
+        templates: list[JsonDict] = []
+        for group in groups:
+            size = group["atoms_per_molecule"]
+            first = group["start_index"]
+            for index in range(first, group["stop_exclusive"], size):
+                masses = [
+                    system.getParticleMass(i).value_in_unit(unit.dalton)
+                    for i in range(index, index + size)
+                ]
+                bonds = [list(pair) for pair in sorted(pairs[index])]
+                if index == first:
+                    templates.append(
+                        dict(
+                            name=self.molecule_type,
+                            start_index=first,
+                            count=group["count"],
+                            masses_da=masses,
+                            bonds=bonds,
+                        )
+                    )
+                if masses != templates[0]["masses_da"] or bonds != templates[0]["bonds"]:
+                    raise ValueError("inconsistent molecular masses or bonds for same TOP type")
+        # Validate connectivity, including constraint-only waters, once per type.
+        example = dict(templates[0], count=1, start_index=0)
+        atoms = len(example["masses_da"])
+        next(_molecule_graphs(expand_blocks([example], atoms), atoms))
+        return dict(
+            detail="msd",
+            block_frames=self.block_frames,
+            msd_block_max_lag_frames=lag,
+            msd_directional=direction,
+            molecule_blocks=templates,
+        )
+
+
+def analysis_inputs(plan: JsonDict, runs: list[JsonDict]) -> JsonDict:
+    """All seeds have the same resolved TOP, clock, and complete production schedule."""
+    first, *others = [run["interface_inputs"] for run in runs]
+    inputs: JsonDict = first | plan
+    if others:
+        inputs["replicas"] = [
+            {k: row[k] for k in ("seed", "paths", "expected_last_step", "openmm_binding")}
+            for row in others
+        ]
+    return inputs
