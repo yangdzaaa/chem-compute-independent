@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from itertools import islice
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chem_mcp_shared import (
     B_DRIVE_MAIN_PYTHON,
@@ -25,6 +26,9 @@ from chem_mcp_shared import (
     object_schema,
     run_process,
 )
+
+if TYPE_CHECKING:
+    from chem_compute_vasp.electronic_descriptors import VerifiedFile
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 MAIN_SCRIPTS = B_DRIVE_MAIN_SCRIPTS
@@ -1583,7 +1587,7 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def _checked_followup_geometry(
     root: Path, request: JsonDict, files: JsonDict,
-) -> tuple[Path, object]:
+) -> VerifiedFile:
     """Bind a selected native structure without replacing the evaluated frame by guesswork."""
     import numpy as np
     from chem_compute_ops.project_authorization import assert_no_reparse_path
@@ -1615,8 +1619,9 @@ def _checked_followup_geometry(
         delta -= np.rint(delta) * flags
     if not np.all(np.linalg.norm(delta @ a.lattice.matrix, axis=1) <= 1e-5):
         raise ValueError("selected_structure_coordinates_mismatch")
-    if expected.selective_dynamics is not None and not np.array_equal(
-        expected.selective_dynamics, selected.selective_dynamics,
+    if expected.selective_dynamics is not None and (
+        selected.selective_dynamics is None
+        or not np.array_equal(expected.selective_dynamics, selected.selective_dynamics)
     ):
         raise ValueError("selected_structure_constraints_mismatch")
     files["POSCAR"] = text

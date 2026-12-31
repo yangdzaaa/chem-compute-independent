@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 from chem_compute_vasp.band_path import read_line_path
-from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+from chem_compute_vasp.electronic_descriptors import VerifiedFile, unchanged, verified_file
 from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
 from chem_compute_vasp.periodic_sampling import grid_problems, periodic_flags
 
@@ -804,7 +804,7 @@ def batch(root, options, *, cache=None):
                 raise ValueError("transport_analysis_requires_transport_backend")
             if "relaxation_time_fs" in item and kind != "boltztrap2":
                 raise ValueError("caller_relaxation_time_requires_boltztrap2")
-            stamps = (
+            stamps: tuple[VerifiedFile, ...] = (
                 verified_file(
                     root, item, 1_000_000 if kind == "many_body_input" else 512_000_000,
                     incremental=cache is not None or options.get("incremental", False),

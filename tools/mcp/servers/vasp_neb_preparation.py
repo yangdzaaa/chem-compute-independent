@@ -74,7 +74,7 @@ def _endpoint_review(
         return LocalStructureSnapshot.from_payload(
             structure_id=label + "-" + source["source_sha256"],
             species=first["atom_symbols"], lattice_angstrom=cell,
-            fractional_coordinates=coordinates, pbc=tuple(pbc), constraints=[fixed] if fixed else [],
+            fractional_coordinates=coordinates, pbc=(pbc[0], pbc[1], pbc[2]), constraints=[fixed] if fixed else [],
         ).model_dump(mode="json")
 
     return {

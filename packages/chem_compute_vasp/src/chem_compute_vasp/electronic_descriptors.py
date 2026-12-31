@@ -6,6 +6,7 @@ import json
 import math
 import zlib
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock, local
@@ -15,24 +16,27 @@ from xml.etree.ElementTree import ParseError
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
 from chem_compute_vasp.electronic_sources import check_sources
 
+FileStamp = tuple[int, int, int, int, int]
+VerifiedFile = tuple[Path, FileStamp]
 
-def file_stamp(path):
+
+def file_stamp(path: Path) -> FileStamp:
     st = path.stat()
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def unchanged(stamps):
+def unchanged(stamps: Iterable[VerifiedFile]) -> None:
     for path, stamp in stamps:
         if file_stamp(path) != stamp:
             raise ValueError("source_changed_during_read")
 
 
-def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
+def checked_path(root: Path, sample: Mapping[str, Any], limit: int = 128_000_000) -> Path:
     return verified_file(root, sample, limit)[0]
 
 
 @lru_cache(maxsize=4096)
-def digest_at(path, stamp):
+def digest_at(path: Path, stamp: FileStamp) -> str:
     with path.open("rb") as stream:
         result = hashlib.file_digest(stream, "sha256").hexdigest()
     unchanged([(path, stamp)])
@@ -42,7 +46,7 @@ def digest_at(path, stamp):
 _DIGEST_LOCKS = tuple(Lock() for _ in range(64))
 
 
-def incremental_digest(path, stamp):
+def incremental_digest(path: Path, stamp: FileStamp) -> str:
     """Serialize cold hashes of the same file revision within one process."""
     with _DIGEST_LOCKS[hash((path, stamp)) % len(_DIGEST_LOCKS)]:
         return digest_at(path, stamp)
@@ -60,7 +64,9 @@ def ordered_map(func, items, workers, chunk_size=None):
                 yield from pool.map(func, block)
 
 
-def verified_file(root, sample, limit=128_000_000, *, incremental=False):
+def verified_file(
+    root: Path, sample: Mapping[str, Any], limit: int = 128_000_000, *, incremental: bool = False,
+) -> VerifiedFile:
     path = (root / sample["path"]).resolve()
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("missing_or_oversized_local_file")
