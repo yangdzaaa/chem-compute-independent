@@ -59,7 +59,9 @@ def test_hydrogen_archive_stdio(tmp_path):
             for path in [*tmp_path.glob("*.trr"), tmp_path / "water.gro"]:
                 path.unlink()
             report = await call(
-                saved_profiles=sources, profile_report=dict(destination="comparison")
+                saved_profiles=sources,
+                residence_horizon_ps=0.625,
+                profile_report=dict(destination="comparison"),
             )
             assert report["detail"] == "hydrogen"
             dest = tmp_path / "comparison"
@@ -68,6 +70,24 @@ def test_hydrogen_archive_stdio(tmp_path):
             assert [float(r["time_occupancy"]) for r in rows] == pytest.approx([5 / 9, 4 / 9])
             assert rows[0]["left_censored"] == rows[0]["right_censored"] == "1"
             assert float(rows[0]["mean_complete_residence_ps"]) == 0.75
+            # First: one observed exit at .75 and an entry at the last frame;
+            # second: complete durations .25 and .75. No partial initial spell.
+            assert [float(r["restricted_mean_ps"]) for r in rows] == [0.625, 0.4375]
+            assert [float(r["survival_at_horizon"]) for r in rows] == [1, 0.5]
+            assert [int(r["known_entry_right_censored"]) for r in rows] == [1, 0]
+            assert "entry_follow_up" not in json.dumps(report)
+            refreshed = json.loads((dest / "profile-0.json").read_text())
+            assert (
+                refreshed["replicas"][0]["hydrogen_residence"][0]["residence_at_horizon"][
+                    "horizon_ps"
+                ]
+                == 0.625
+            )
+            for row in report["conditions"]:
+                assert (
+                    row["runs"][0]["hydrogen_residence"]["residence_at_horizon"]["horizon_ps"]
+                    == 0.625
+                )
             with (dest / "hydrogen-lags.csv").open() as stream:
                 table = list(csv.DictReader(stream))
             assert len(table) == 20
@@ -125,6 +145,13 @@ def test_archived_hydrogen_seeds(tmp_path):
         review()
     with pytest.raises(ValueError, match="D-H-A"):
         review(profile_hydrogen_triple=[3, 1, 0])
+    unsupported = review(profile_hydrogen_triple=[0, 1, 3], residence_horizon_ps=1.25)
+    assert all(
+        row["hydrogen_residence"]["residence_at_horizon"]["status"] == "insufficient_follow_up"
+        for row in unsupported["runs"]
+    )
+    with pytest.raises(ValueError, match="hydrogen triple"):
+        review(profile_hydrogen_pair=[0, 1], residence_horizon_ps=0.25)
     paired = review(profile_hydrogen_pair=[0, 1])
     for i, run in enumerate(paired["runs"]):
         original = result["replicas"][i]["hydrogen_residence"][0]["lag_correlations"]
@@ -136,6 +163,26 @@ def test_archived_hydrogen_seeds(tmp_path):
     result["replicas"][1]["hydrogen_residence"][1]["lag_correlations"]["continuous_survival"][0] = 0
     with pytest.raises(ValueError, match="without occupied"):
         review(profile_hydrogen_triple=[0, 2, 3])
+
+
+def test_old_or_inconsistent_entry_histogram(tmp_path):
+    source = analyze_segments(**_water(tmp_path))
+    source["hydrogen_entry_follow_up"]["0,1,3"]["counts"] = [2]
+
+    def recut():
+        return compare_profiles(
+            [source],
+            [dict(label="Water")],
+            None,
+            profile_hydrogen_triple=[0, 1, 3],
+            residence_horizon_ps=0.75,
+        )
+
+    with pytest.raises(ValueError, match="inconsistent hydrogen entry"):
+        recut()
+    del source["hydrogen_entry_follow_up"]
+    with pytest.raises(ValueError, match="lacks entry"):
+        recut()
 
 
 def test_single_bond_without_lag_request(tmp_path):

@@ -109,11 +109,61 @@ def select_bond(summary: Record, runs: list[Record], triple: list[int] | None) -
             raise ValueError("need one measured D-H-A triple matching profile_hydrogen_triple")
         bond = matches[0]
         _validate(run, bond)
-        row["hydrogen_residence"] = bond
+        row["hydrogen_residence"] = bond.copy()
         if row["hydrogen_network"]["geometry"] != runs[0]["hydrogen_network"]["geometry"]:
             raise ValueError("different hydrogen geometry criteria within a replica group")
         selected.append(dict(detail="hydrogen", hydrogen_residence=matches))
     return dict(summary, detail="hydrogen", triple=triple, hydrogen_dynamics=combine(selected))
+
+
+def replay_horizon(summary: Record, runs: list[Record], horizon: float) -> None:
+    """Re-evaluate an observed-entry horizon, never using lag origins as spells."""
+    from .time_statistics import survival_from_follow_up
+
+    for row, run in zip(summary["runs"], runs, strict=True):
+        bond = row["hydrogen_residence"]
+        original = next(b for b in run["hydrogen_residence"] if b["triple"] == bond["triple"])
+        key = ",".join(map(str, bond["triple"]))
+        data = run.get("hydrogen_entry_follow_up", {}).get(key)
+        if not data:
+            raise ValueError("hydrogen profile lacks entry follow-up; reread the trajectory")
+        times, counts, censored = data["exit_ps"], data["counts"], data["censored_ps"]
+        span = run["observed_duration_ps"]
+        if (
+            len(times) != len(counts)
+            or len(censored) > 1
+            or any(type(n) is not int or not 1 <= n <= run["frames"] for n in counts)
+            or sum(counts) + len(censored) > run["frames"]
+            or any(not 0 < t <= span for t in times)
+            or any(not 0 <= t <= span for t in censored)
+        ):
+            raise ValueError("inconsistent hydrogen entry follow-up")
+        prior = original["residence_survival"]
+        replay = survival_from_follow_up(times, censored, counts)
+        for key in (
+            "entry_events",
+            "exits_observed",
+            "known_entry_right_censored",
+            "horizon_ps",
+            "restricted_mean_ps",
+            "survival_at_horizon",
+        ):
+            value = replay[key]
+            if not (
+                math.isclose(value, prior[key], rel_tol=1e-12)
+                if type(value) is float
+                else value == prior[key]
+            ):
+                raise ValueError("inconsistent hydrogen entry follow-up")
+        bond["residence_at_horizon"] = survival_from_follow_up(
+            times, censored, counts, horizon_ps=horizon
+        )
+        # Refresh the selected archived triple, not the source receipt or any
+        # unselected triple whose reported horizon has not been recomputed.
+        run["hydrogen_residence"] = [
+            bond if item is original else item for item in run["hydrogen_residence"]
+        ]
+    summary["residence_horizon_ps"] = horizon
 
 
 def hydrogen_files(rows: list[Record], pair_runs: list[list[Record]]) -> list[tuple[str, bytes]]:
@@ -129,7 +179,21 @@ def hydrogen_files(rows: list[Record], pair_runs: list[list[Record]]) -> list[tu
         "right_censored",
         "mean_complete_residence_ps",
     ]
-    summary.writerow([*keys, "observed_duration_ps", *fields, "lower_ps", "upper_ps"])
+    follow_up = (
+        (
+            "requested_horizon_ps",
+            "observed_follow_up_limit_ps",
+            "entry_events",
+            "exits_observed",
+            "known_entry_right_censored",
+            "restricted_mean_ps",
+            "survival_at_horizon",
+            "status",
+        )
+        if any("residence_horizon_ps" in row for row in rows)
+        else ()
+    )
+    summary.writerow([*keys, "observed_duration_ps", *fields, "lower_ps", "upper_ps", *follow_up])
     if pair_runs:
         curves.writerow(
             [
@@ -170,6 +234,7 @@ def hydrogen_files(rows: list[Record], pair_runs: list[list[Record]]) -> list[tu
                         run["observed_duration_ps"],
                         *(bond[k] for k in fields),
                         *bounds,
+                        *(bond["residence_at_horizon"].get(k) for k in follow_up),
                     ]
                 )
             if not series:

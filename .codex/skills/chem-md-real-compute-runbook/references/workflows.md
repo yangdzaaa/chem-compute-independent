@@ -272,6 +272,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `profile-0.json` 保留所有三元组的统计，不含轨迹和续算状态。用 `saved_profiles` 及相应 `profile_sha256` 重新选三元组或叠加条件，无须再读轨迹。重画时用新目录，不再传轨迹参数或报告标签。自行核对跨条件的原子编号、几何阈值及采样分辨率，不能把重叠的滞后原点当独立重复。
 
+新氢键档案还为各三元组保存已观察到进入的完成时长频表和右删失随访时间。给 `saved_profiles` 加同一个 `residence_horizon_ps`（例如 0.625）及 `profile_hydrogen_triple`，即可在不重读轨迹时按新时限重算 Kaplan–Meier 存留比例与限制平均驻留时间，查看 `runs[].hydrogen_residence.residence_at_horizon` 或 `hydrogen.csv`。初始就在场的左删失段不计；尾段若观察到进入但尚未离开，按末次观测右删失。超出该副本实际随访范围时返回 `insufficient_follow_up` 而非外推。与下方按所有占据起点计算的滞后相关不同，不跨受体合并，也不假设各段独立。
+
 **同一 D–H 的原配对保留率。** 若同时测了 `[[0,1,3],[0,1,6]]` 等多组受体且有滞后统计，可用 `profile_hydrogen_pair=[0,1]` 替换 `profile_hydrogen_triple`，也可直接重开上述存档。对每条轨迹和每个实际滞后，先合计有实测终点的 D–H–A 占据起点数，再分别计算原受体连续保持或在终点仍成键（可中途断开）的比例。一次观测同时有两个受体，按两组原配对计数。即使始终有氢键，换了受体也不算保留。结果不是任一受体成键的概率或交换速率，不推测缺帧中的过程。
 
 核对 `conditions[].runs[].measured_acceptors` 和 `same_acceptor`。`hydrogen.csv` 保留逐受体驻留，`hydrogen-same-acceptor-lags.csv` 列出占据起点分母、两个分子与比值。分母为零时比值留空、图中省略。不同条件或副本不合并。

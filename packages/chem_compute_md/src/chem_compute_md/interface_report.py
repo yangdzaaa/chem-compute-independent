@@ -550,6 +550,7 @@ def compare_profiles(
     profile_edges_nm: list[float] | None = None,
     profile_hydrogen_triple: list[int] | None = None,
     profile_hydrogen_pair: list[int] | None = None,
+    residence_horizon_ps: float | None = None,
     single_run_sem: str = "block",
     save_resume_state: bool = False,
     rdf_progress: list[Record] | None = None,
@@ -580,6 +581,8 @@ def compare_profiles(
         raise ValueError("profile_hydrogen_pair requires hydrogen detail without profile_hydrogen_triple")
     if not hydrogen and profile_hydrogen_triple is not None:
         raise ValueError("profile_hydrogen_triple requires hydrogen detail")
+    if residence_horizon_ps is not None and (not hydrogen or profile_hydrogen_pair is not None):
+        raise ValueError("saved residence horizon requires a hydrogen triple profile")
     radial = raw[0].get("detail") == "rdf"
     if any((item.get("detail") == "rdf") != radial for item in raw) or (radial and msd_comparison):
         raise ValueError("compare bulk RDF separately from density or MSD profiles")
@@ -603,6 +606,10 @@ def compare_profiles(
                 profile_hydrogen_triple,
                 profile_hydrogen_pair,
             )
+            if residence_horizon_ps is not None:
+                from .hydrogen_profile import replay_horizon
+
+                replay_horizon(row, profile["replicas"], residence_horizon_ps)
             if profile_hydrogen_pair is not None and destination is not None:
                 pair_runs.append(profile["replicas"])
             if profile_alignment:

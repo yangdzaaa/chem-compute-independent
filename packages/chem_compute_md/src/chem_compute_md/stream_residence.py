@@ -121,7 +121,7 @@ def read_event_page(trace: JsonDict, selection: JsonDict, offset: int, limit: in
 
 
 def _report(
-    trace: JsonDict, horizon: float | None = None
+    trace: JsonDict, horizon: float | None = None, *, retain_follow_up: bool = False
 ) -> Iterator[tuple[str, JsonDict, JsonDict]]:
     last = trace["last"]
     right: dict[str, list[float | None]] = {}
@@ -139,6 +139,8 @@ def _report(
             right_censored=len(current),
             residence_survival=survival_from_follow_up(exits, follow_up, counts),
         )
+        if retain_follow_up:
+            result["entry_follow_up"] = dict(exit_ps=exits, counts=counts, censored_ps=follow_up)
         if horizon is not None:
             result["residence_at_horizon"] = survival_from_follow_up(
                 exits, follow_up, counts, horizon_ps=horizon
@@ -374,9 +376,15 @@ def report_hydrogen(
         for triple in options["hbonds"]["triples"]:
             key = ",".join(map(str, triple))
             trace = state["hydrogen"][key]
-            row = next((entry for _, _, entry in _report(trace, horizon)), None)
+            retain = result.get("detail") == "hydrogen"
+            rows = _report(trace, horizon, retain_follow_up=retain)
+            row = next((entry for _, _, entry in rows), None)
             if row is None:
                 row = _empty_residence(resolution=True, horizon=horizon)
+                if retain:
+                    row["entry_follow_up"] = dict(exit_ps=[], counts=[], censored_ps=[])
+            if retain:
+                result.setdefault("hydrogen_entry_follow_up", {})[key] = row.pop("entry_follow_up")
             row["triple"] = triple
             duration = result["observed_duration_ps"]
             row["time_occupancy"] = row["site_time_ps"] / duration if duration else None

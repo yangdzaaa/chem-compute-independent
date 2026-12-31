@@ -495,7 +495,7 @@ def tools() -> list[ToolSpec]:
                         "required": ["kind", "index"],
                         "description": "Density residence transition selection. Index follows hydrogen triples, shell molecules, spatial bins, or conditioned species. For species, site_index selects within its sites array.",
                     },
-                    "residence_horizon_ps": {"type": "number", "exclusiveMinimum": 0, "description": "Density. Query observed-entry survival and restricted mean residence at a common horizon in ps without replaying the source."},
+                    "residence_horizon_ps": {"type": "number", "exclusiveMinimum": 0, "description": "Density or hydrogen, including saved hydrogen triple profiles with entry follow-up. Query observed-entry survival and restricted mean residence at a common horizon in ps without replaying the source."},
                     "residence_event_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},
@@ -1279,6 +1279,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         ):
             raise ValueError("snapshot_elements requires fresh classical export_snapshots with external topology")
         if saved:
+            if "residence_horizon_ps" in options:
+                comparison["residence_horizon_ps"] = options.pop("residence_horizon_ps")
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
                 raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
             if progress is not None:
@@ -1379,6 +1381,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
             "rdf_sites","rdf_edges_nm","hbonds","orientation","molecule_blocks_sha256",
         ) if k in options}
+        if options.get("detail") == "hydrogen" and "residence_horizon_ps" in options and "profile_hydrogen_pair" not in comparison:
+            comparison["residence_horizon_ps"] = options["residence_horizon_ps"]
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection,
             save_resume_state=save_state, **comparison
@@ -1423,6 +1427,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             describe_groups(run.get("block_msd", {}), group_spec, response)
     replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
     for run in result.get("replicas",[result]):
+        run.pop("hydrogen_entry_follow_up",None)
         if options.get("detail") == "rdf" and "rdf" in run:
             describe_groups(run["rdf"], options["rdf_sites"], response)
         if response == "compact" and (report or {}).get("export_snapshots") and "profile_report" in result:

@@ -73,6 +73,7 @@ def capture_profile(
                 "validated_step_clock",
                 "duplicates_removed",
                 "sampling_tick_ps",
+                "hydrogen_entry_follow_up",
                 "orientation_observations",
                 "charge_profile",
             )
@@ -391,6 +392,7 @@ def summarize(
                     "transport",
                     "rdf",
                     "hydrogen_residence",
+                    "hydrogen_entry_follow_up",
                     "time_ps",
                     "aligned",
                 )
