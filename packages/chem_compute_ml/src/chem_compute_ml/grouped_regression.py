@@ -288,6 +288,27 @@ def _group_error(rows: list[JsonDict]) -> JsonDict:
     )
 
 
+def _test_transfer(
+    tests: list[JsonDict], training: list[Sample], selected: list[str],
+) -> list[JsonDict]:
+    """Separate unseen elements from marginal extrapolation of final model inputs."""
+    elements = {r.element for r in training}
+    columns = set(selected)
+    bins: dict[tuple[bool, bool], list[JsonDict]] = defaultdict(list)
+    for row in tests:
+        row["unseen_training_element"] = row["element"] not in elements
+        outside = [key for key in row["outside_features"] if key in columns]
+        row["outside_selected_features"] = outside
+        bins[row["unseen_training_element"], bool(outside)].append(row)
+    return [
+        dict(
+            unseen_training_element=unseen, outside_selected_marginals=outside,
+            rows=len(items), **_group_error(items),
+        )
+        for (unseen, outside), items in sorted(bins.items())
+    ]
+
+
 def _candidate_stability(winners: list[tuple[str, bool]]) -> JsonDict:
     if not winners:
         return {"status": "not_evaluated"}
@@ -302,8 +323,8 @@ def _candidate_stability(winners: list[tuple[str, bool]]) -> JsonDict:
     )
 
 
-def _strata(records):
-    bins = {}
+def _strata(records: list[JsonDict]) -> list[JsonDict]:
+    bins: dict[tuple[str | None, str | None], list[JsonDict]] = {}
     for r in records:
         bins.setdefault((r["element"], r["species"]), []).append(r)
     reports = []
@@ -1137,8 +1158,12 @@ def grouped_regression(
         calibration = intervals(
             [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
         )
-        if include_test_predictions:
-            result["test_predictions"] = [row for row in predictions if row["split"] == "test"]
+        tests = [row for row in predictions if row["split"] == "test"]
+        result["test_transfer"] = _test_transfer(tests, rows, result["selected_features"])
+        # A missing interval is not a missing point prediction. Keep the rows
+        # available to independent explanations even without an exported model.
+        if include_test_predictions or "tests" not in calibration:
+            result["test_predictions"] = tests
         if "radius" in calibration:
             for candidate in result["candidates"]:
                 candidate.update(
@@ -1147,9 +1172,9 @@ def grouped_regression(
                 )
         result.update(
             calibration=calibration,
-            test_group_validation=_group_error([r for r in predictions if r["split"] == "test"]),
-            test_strata=_strata([r for r in predictions if r["split"] == "test"]),
-            test_metrics=_metrics([r for r in predictions if r["split"] == "test"]),
+            test_group_validation=_group_error(tests),
+            test_strata=_strata(tests),
+            test_metrics=_metrics(tests),
             split="Explicit train/calibration/test with material, parent and rotation isolation",
             interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",
         )

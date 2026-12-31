@@ -46,7 +46,7 @@ from chem_compute_ml.portable_forest import versions
 from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 15
+_REVISION = 16
 _SHAP_BACKGROUND_LIMIT = 100
 _INTERACTION_COLUMN_LIMIT = 16
 _INTERACTION_SAMPLE_LIMIT = 16
@@ -1127,6 +1127,9 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget, tuning=No
             input_preparation=request.feature_preparation,
             independent_group_identity="connected material, parent and rotation identifiers",
             reference_prediction_rows_checked=prediction_checks,
+            reference_prediction_status=(
+                "not_supplied" if reference is None else "matched" if prediction_checks else "unavailable"
+            ),
             regression_receipt_independently_pinned=request.expected_regression_receipt_sha256
             is not None
             and reference is not None,

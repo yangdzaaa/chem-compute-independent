@@ -395,13 +395,16 @@ def check_reference(reference, scope, fitted_rows, fitted_predictions, selected,
         calibration = reference.get("calibration", {})
         if not isinstance(calibration, dict):
             raise ValueError("invalid_reference_calibration")
-        test_predictions = calibration.get("tests", [])
-        if scope == "training":
-            records = artifact_predictions
+        if scope == "independent_test" and (
+            "tests" in calibration or "test_predictions" in reference or "test_transfer" in reference
+        ):
+            records = calibration.get("tests", reference.get("test_predictions"))
+            if not isinstance(records, list) or len(records) != len(fitted_rows):
+                raise ValueError("incomplete_reference_test_predictions")
         else:
-            records = test_predictions or artifact_predictions
-        if not records:
-            return 0
+            records = artifact_predictions
+            if not records:
+                return 0
         if reference.get("selected_features") != [names[i] for i in selected]:
             raise ValueError("reference_final_selection_drift")
     _match_predictions(
