@@ -1,6 +1,7 @@
 """From recorded signed minima + mapped NEBs to directly saved path tables and figures."""
 
 import csv
+import json
 from copy import deepcopy
 from itertools import count
 
@@ -133,7 +134,17 @@ def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
         def call(tool, args):
             return call_mcp_tool(process, tool, args, next(ids))
 
-        table = call("chem_compute_project_free_energy", minima())
+        inputs = minima()
+        for i, state in enumerate(inputs["states"]):
+            sources = state["static_sources"]
+            state["evidence"][:3] = ["f"*64]
+            for label, point in (("ads", sources["adsorbed"]), ("slab", sources["support"]),
+                                 ("gas", sources["references"]["H2"])):
+                frame = f"{label}-{i}" if label != "gas" else label
+                point.update(artifact_sha256="f"*64, frame_id=frame)
+                state["evidence"].append(frame)
+        table = call("chem_compute_project_free_energy", inputs)
+        assert table["status"] == "ok", table.get("caveats")
         scope = dict(task_family="bridge_batch", project_id="test", batch_ref="minima-only",
                      source_ref="synthetic", changes_only=True)
         item = dict(task_id="minima", task_family="periodic_review", gate_status="PASS",
@@ -165,6 +176,13 @@ def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
         assert len(rows) == 6 and rows[-1]["reason"] == "missing_minima"
         assert rows[1]["forward_barrier_ev"] == rows[1]["reverse_barrier_ev"] == ""
         assert rows[1]["relative_g_ev"] == "" and float(rows[1]["reaction_free_energy_ev"]) == pytest.approx(.04)
+        for row in rows[:5:2]:
+            terms = json.loads(row["static_components"])
+            idx = next(i for i, state in enumerate(inputs["states"]) if state["state_id"] == row["name"])
+            assert [t["frame_id"] for t in terms] == [f"ads-{idx}", f"slab-{idx}", "gas"]
+            assert [t["coefficient"] for t in terms] == [1, -1, -.5]
+            assert sum(t["energy_ev"] * t["coefficient"] for t in terms) == pytest.approx(float(row["delta_static_ev"]))
+        assert report["common_support_frame"] is False
         mapping["reference_state"] = "incompatible"
         assert "kinetic_channel_context_mismatch" in str(call(TOOL, dict(task=task)).get("caveats"))
         mapping.pop("reference_state")

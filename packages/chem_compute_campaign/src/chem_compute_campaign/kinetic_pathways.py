@@ -28,11 +28,31 @@ class SurfacePath(Input):
         return self
 
 
+def _components(row: Row) -> list[Row]:
+    """Keep each frame attached to its checked energy, role and signed coefficient."""
+    static = row["static_sources"]
+    ledger = []
+    for role, name, coefficient, source in (
+        ("adsorbed", row["state_id"], 1, static["adsorbed"]),
+        ("support", row["system_ref"], -1, static["support"]),
+        *(("reference", key, value, static["references"][key])
+          for key, value in row["reference_stoichiometry"].items()),
+    ):
+        term = {k: source[k] for k in (
+            "energy_ev", "energy_kind", "energy_reference", "artifact_sha256", "frame_id", "geometry_hash",
+            "method_version", "source_dir",
+        ) if k in source}
+        if isinstance(origin := source.get("origin"), dict):
+            term["origin"] = {k: origin[k] for k in ("task_id", "calculation_id", "local_archive") if k in origin}
+        ledger.append(dict(role=role, name=name, coefficient=coefficient, **term))
+    return ledger
+
+
 def _state(row: Row, zero: float, task_id: str) -> Row:
     point = row["static_sources"]["adsorbed"]
     return dict(
         role="minimum", name=row["state_id"], task_id=task_id, artifact_sha256=point["artifact_sha256"],
-        relative_g_ev=row["delta_g_ev"] - zero, status="recorded",
+        relative_g_ev=row["delta_g_ev"] - zero, status="recorded", static_components=_components(row),
         reference_sha256={k: v["artifact_sha256"] for k, v in row["static_sources"]["references"].items()},
         **{k: row[k] for k in ("reference_corrections", "adsorbate_harmonics") if k in row},
         **{k: row[k] for k in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev",
@@ -90,8 +110,12 @@ def path_report(
     origin = rows[zero_state]
     # The periodic binder checks temperature, units, energy type and shared static
     # sources. A bare difference of unlike adsorption references is not a hop.
-    for key in {name for p in paths for name in p.states} & rows.keys():
+    support_frames = set()
+    selected = {name for p in paths for name in p.states} & rows.keys()
+    for key in selected | {zero_state}:
         row = rows[key]
+        support = row["static_sources"]["support"]
+        support_frames.add((support["artifact_sha256"], support.get("frame_id")))
         if (any(row[k] != origin[k] for k in ("charge", "sites", "reference_state", "reference_stoichiometry"))
                 or Formula(row["net_formula"]).count() != Formula(origin["net_formula"]).count()
                 or not math.isclose(row["delta_reference_ev"], origin["delta_reference_ev"], rel_tol=0, abs_tol=1e-9)):
@@ -105,7 +129,10 @@ def path_report(
         status=status, pathways=routes, zero_state=zero_state, zero_g_ev=zero, reference_task_id=source,
         system_ref=origin["system_ref"], temperature_k=origin["temperature_k"], unit="eV",
         reference_state=origin["reference_state"], method_profile=origin["method_profile"],
-        support_sha256=origin["static_sources"]["support"]["artifact_sha256"],
+        common_support_frame=len(support_frames) == 1,
+        zero_support_sha256=origin["static_sources"]["support"]["artifact_sha256"],
+        zero_support_frame_id=origin["static_sources"]["support"].get("frame_id"),
+        zero_frame_id=origin["static_sources"]["adsorbed"].get("frame_id"),
         zero_artifact_sha256=origin["static_sources"]["adsorbed"]["artifact_sha256"],
         reservoir_origin=table.get("che_profile", {}).get("reference"),
         basis="signed_minima_and_directionally_bound_harmonic_barriers" if transitions else "signed_minima_only",

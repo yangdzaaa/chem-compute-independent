@@ -1961,7 +1961,10 @@ Reuse the same `task` in `visualization_scientific_plot` with `operation:"save"`
 `project_root` and `path:"paths.plot.json"` (no document). Repeat with
 `format:"csv",path:"paths.csv"` for the per-path source table. Match
 `figure_identity`; use `load` or `export` on the JSON. Separated plateaus are
-indexed by position in each path, not aligned chemical identities.
+indexed by position in each path, not aligned chemical identities. For each
+minimum, sum `coefficient × energy_ev` in `static_components` to audit the
+electronic term. Check frame IDs as well as hashes: equal support energies
+need not come from the same recorded frame.
 
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
