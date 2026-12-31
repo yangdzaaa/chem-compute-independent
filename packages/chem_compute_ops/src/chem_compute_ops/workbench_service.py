@@ -311,8 +311,7 @@ class OperationStore:
                     break
                 before = (rows[-1].recorded_at.isoformat(), rows[-1].key.entity_id)
 
-    def recover(self) -> None:
-        # A lost HTTP response must never cause an automatic resubmission.
+    def _pending_records(self) -> Iterator[tuple[DurableStateRecord, dict[str, Any]]]:
         for record in self._unfinished():
             try:
                 payload = self._payload(record, record.key.entity_id.rsplit(":", 1)[-1])
@@ -320,8 +319,30 @@ class OperationStore:
                 # Leave mismatched or newer records untouched. An explicit
                 # get still reports the mismatch without hiding valid peers.
                 continue
-            if payload.get("status") not in {"accepted", "running"}:
+            if payload.get("status") in {"accepted", "running"}:
+                yield record, payload
+
+    def pending_actions(self, task_ids: set[str]) -> dict[str, dict[str, dict[str, str]]]:
+        """Project only live receipt handles, never request arguments, PID or results."""
+        pending: dict[str, dict[str, dict[str, str]]] = {}
+        if not task_ids:
+            return pending
+        for _, payload in self._pending_records():
+            task, action = payload.get("task_id"), payload.get("action")
+            if not isinstance(task, str) or task not in task_ids or action not in (
+                "submit", "cancel", "collect", "recover",
+            ):
                 continue
+            if process_is_alive(payload.get("owner_pid")) is False:
+                continue
+            pending.setdefault(task, {}).setdefault(action, {
+                "operation_id": payload["operation_id"], "status": payload["status"],
+            })
+        return pending
+
+    def recover(self) -> None:
+        # A lost HTTP response must never cause an automatic resubmission.
+        for record, payload in self._pending_records():
             if process_is_alive(payload.get("owner_pid")) is not False:
                 continue
             # A concurrent completion always wins over this startup snapshot.

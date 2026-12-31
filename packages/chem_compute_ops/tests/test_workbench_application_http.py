@@ -433,3 +433,34 @@ def test_task_cancel_never_expands_into_batch_and_retains_uncertain_receipt(setu
     final = reopened.get(receipt["operation_id"])
     assert final["status"] == "uncertain"
     assert final["result"]["status"] == "cancel_unconfirmed"
+
+
+@pytest.mark.parametrize("action", ["submit", "cancel", "collect", "recover"])
+def test_reopened_task_reuses_inflight_operation_without_disabling_other_tasks(setup, action):
+    service, project, application = setup
+    store = OperationStore(service.operations[project.id].store, project.id)
+
+    def listing(name, arguments):
+        assert name == "tasks"
+        rows = [{"task_id": task_id, "available_actions": [action, "status"], "can_submit": True,
+                 "action_reasons": {"prepare": "already prepared"}} for task_id in ("first", "other")]
+        return {"task": rows[0]} if arguments.get("task_id") else {"tasks": rows}
+
+    application.call = listing
+    # The browser closed after enqueue but before the POST response arrived.
+    receipt, _ = store.accept(action, "first", {})
+    handle = receipt["operation_id"]
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        base = f"/api/projects/{project.id}/tasks/"
+        first, other = client.get(base).json()["tasks"]
+        assert first["pending_operations"][action] == {"operation_id": handle, "status": "accepted"}
+        assert "重复" in first["action_reasons"][action]
+        assert first["action_reasons"]["prepare"] == "already prepared"
+        assert "status" not in first["action_reasons"]
+        assert action not in other["action_reasons"] and "pending_operations" not in other
+        assert store.transition_accepted(handle, status="running")
+        detail = client.get(base + "first").json()["task"]
+        assert detail["pending_operations"][action] == {"operation_id": handle, "status": "running"}
+        store.update(handle, status="completed")
+        refreshed = client.get(base + "first").json()["task"]
+        assert action not in refreshed["action_reasons"] and "pending_operations" not in refreshed

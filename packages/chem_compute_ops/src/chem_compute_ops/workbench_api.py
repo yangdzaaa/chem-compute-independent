@@ -292,7 +292,23 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             observations = {}
             for task in rows:
                 task["monitor"] = {"stale": True, "status": "unknown", "error": "monitor_read_failed"}
+        # Reopening the browser loses its in-memory POST handles. Surface
+        # durable receipts without queuing another action or blocking reads.
+        try:
+            pending = await run_in_threadpool(
+                service.operations[project.id].pending_actions,
+                {row["task_id"] for row in rows if row.get("available_actions") and not history},
+            )
+        except Exception as exc:
+            result["operation_read_error"] = type(exc).__name__
+            pending = {}
         for task in rows:
+            if active := pending.get(task["task_id"]):
+                task["pending_operations"] = active
+                task["action_reasons"] = {
+                    **(task.get("action_reasons") or {}),
+                    **{name: "服务已受理该操作。请勿重复发起。可查询状态或刷新任务。" for name in active},
+                }
             record = observations.get(task["task_id"])
             scheduler = task.setdefault("scheduler", {})
             observed_at = scheduler.get("observed_at")
