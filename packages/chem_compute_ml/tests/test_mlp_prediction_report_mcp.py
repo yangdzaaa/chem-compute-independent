@@ -147,3 +147,59 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         assert replace(images)["value"]["rmse_delta"]["stress_component_rmse_ev_per_angstrom3"] is None
         del images[0].arrays["MACE_forces"]
         assert replace(images)["code"] == "missing_extxyz_prediction"
+
+
+def test_entire_split_report_rejoins_mother_trajectory(tmp_path: Path) -> None:
+    from packages.chem_compute_ml.tests.test_mlp_indexed_extxyz import _revision, _trajectory
+
+    file = _trajectory(tmp_path / "test.extxyz", split="test")
+    labels = file.pop("bindings")
+    file["select_by_source_index"] = True
+    with _server(tmp_path) as ml:
+        head = ml(_revision(dict(file, bindings=labels[:128])))
+        dataset = ml(_revision(dict(file, bindings=labels[128:]), previous=head["receipt"]))
+        base = dict(operation="inspect", receipt=dataset["receipt"], dataset_split="test")
+        chunks: list[str] = []
+        ids: list[str] = []
+        for offset in range(0, 141, 16):
+            page = ml(dict(base, section="dataset_prediction_extxyz", offset=offset))["value"]
+            chunks.append(page["extxyz"])
+            ids.extend(item["frame_id"] for item in page["items"])
+        assert len(set(ids)) == 141 and len(chunks) == 9
+        text = "".join(chunks)
+        path = tmp_path / "all.extxyz"
+        query = dict(
+            base, section="dataset_prediction_summary",
+            predictions=dict(_score(path, text, .09, "MACE"), energy_reference="zero"),
+            baseline=dict(_score(tmp_path / "base.extxyz", text, .04, "ase"), energy_reference="zero"),
+        )
+        result = ml(query)
+        assert "value" in result, str(result)[:500]
+        value = result["value"]
+        assert value["scope"] == "entire_split" and value["total"] == 141 and "items" not in value
+        report = value["reports"]["predictions"]
+        assert report["groups"] == 1 and report["scope_status"] == "single_group_descriptive_only"
+        assert "records" not in report
+        metrics = report["metrics"]["test"]["overall"]
+        assert metrics["frames"] == 141
+        predictions = read(path, index=":")
+        assert isinstance(predictions, list)
+        # Independent reference in prediction-file order, not dataset order.
+        indices = np.asarray([int(name.split("-")[1]) for name in ids[::-1]])
+        error = (np.asarray([a.info["MACE_energy"] for a in predictions]) + .02 * indices) / 2
+        pooled = np.sqrt(np.mean(error ** 2))
+        assert metrics["energy_rmse_ev_per_atom"] == pytest.approx(pooled)
+        assert pooled != pytest.approx(np.mean([
+            np.sqrt(np.mean(error[::-1][i:i+16] ** 2)) for i in range(0, 141, 16)
+        ]))
+        worst = report["largest_absolute_errors"]["energy_error_ev_per_atom"]
+        index = int(np.argmax(np.abs(error)))
+        assert worst["split_index"] == 140 - index and worst["value"] == pytest.approx(error[index])
+        page = ml(dict(base, section="dataset_export", offset=worst["split_index"], limit=1))["value"]
+        assert page["items"][0]["frame_id"] == worst["frame_id"] == f"step-{indices[index]}"
+        assert page["items"][0]["label_sha256"] == worst["label_sha256"]
+        assert value["rmse_delta"]["stress_complete"]
+        assert ml(dict(query, offset=16))["status"] == "blocked"
+        assert ml(dict(query, section="dataset_prediction_errors"))["code"] == "extxyz_frame_count_mismatch"
+        short = dict(_score(path, chunks[0], .09, "MACE"), energy_reference="zero")
+        assert ml(dict(query, predictions=short))["code"] == "extxyz_frame_count_mismatch"

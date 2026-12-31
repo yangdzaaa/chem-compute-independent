@@ -442,6 +442,16 @@ group counts apply only to this page. Do not average page RMSEs or count a traje
 as independent across pages. Model origin, support and training independence cannot
 be verified from transferred predictions alone. Do not tune on test labels.
 
+For a **pooled** report, append all label-free pages from one pinned split in
+offset order. Score the concatenated file or concatenate all its prediction files
+(one file per model, up to 8 MB each). With the same request above change only
+`section` to `"dataset_prediction_summary"`. This requires every frame of the
+selected validation or test split (up to 512 frames; offset 0, limit ignored).
+Inspect `reports.predictions.largest_absolute_errors`: `split_index` is zero-based
+in export order, not prediction file order. Use it as the offset with limit 1
+for `dataset_export` on that same split and receipt. The reported energy residual
+keeps its sign even though its magnitude determines the largest deviation.
+
 For an external MACE comparison, first use `revise_dataset` to publish the
 common, leakage-checked split. Read one split at a time from the revision
 receipt with `mlp_read_receipt`. Verify each `extxyz_sha256` and append pages

@@ -1,4 +1,4 @@
-"""Check an external ExtXYZ evaluation against one original held-out page."""
+"""Check an external ExtXYZ evaluation against an original held-out page or split."""
 
 from __future__ import annotations
 
@@ -157,3 +157,19 @@ def paired_errors(current: JsonDict, baseline: JsonDict, split: str) -> JsonDict
         },
         stress_complete=complete,
     )
+
+
+def compact_errors(report: JsonDict, split: str) -> None:
+    """Retain exact pooled metrics and locators, not every trajectory breakdown."""
+    report["metrics"] = {split: {"overall": report["metrics"][split]["overall"]}}
+    records = report.pop("records")
+    worst = {}
+    for metric in ("energy_error_ev_per_atom", "force_rmse_ev_per_angstrom", "stress_rmse_ev_per_angstrom3"):
+        available = [(i, row) for i, row in enumerate(records) if row[metric] is not None]
+        if available:
+            index, row = max(available, key=lambda pair: abs(pair[1][metric]))
+            worst[metric] = dict(
+                frame_id=row["frame_id"], label_sha256=row["label_sha256"], split_index=index,
+                parent_id=row["parent_id"], trajectory_id=row["trajectory_id"], value=row[metric],
+            )
+    report["largest_absolute_errors"] = worst

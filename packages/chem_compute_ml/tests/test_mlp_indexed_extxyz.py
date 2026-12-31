@@ -61,13 +61,13 @@ def _server(project: Path) -> Iterator[Invoke]:
         process.wait(timeout=10)
 
 
-def _trajectory(path: Path, frames: int = 141) -> JsonDict:
+def _trajectory(path: Path, frames: int = 141, *, split: str = "train") -> JsonDict:
     images = []
     single_point: Callable[..., SinglePointCalculator] = SinglePointCalculator
     for index in range(frames):
         atoms = Atoms("NaCl", positions=[[0, 0, 0], [2 + index * 0.001, 0, 0]], pbc=True, cell=[9]*3)
         atoms.info.update(
-            aimd_frame_id=f"step-{index}", trajectory_id="mother-a", split="train",
+            aimd_frame_id=f"step-{index}", trajectory_id="mother-a", split=split,
             origin_trajectory_ref="mother-a", forces_units="eV/angstrom",
         )
         force = (index - 40) * 0.001
@@ -79,7 +79,7 @@ def _trajectory(path: Path, frames: int = 141) -> JsonDict:
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     return dict(path=str(path), sha256=sha, bindings=[
         dict(
-            frame_id=f"step-{i}", parent_id="parent-a", trajectory_id="mother-a", split="train",
+            frame_id=f"step-{i}", parent_id="parent-a", trajectory_id="mother-a", split=split,
             source=dict(
                 evidence_kind="synthetic", source_ref=path.name, source_sha256=sha,
                 source_frame_index=i, source_version="synthetic.v1", method_ref="analytic",

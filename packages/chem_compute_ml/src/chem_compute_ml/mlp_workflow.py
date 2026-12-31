@@ -376,6 +376,7 @@ class InspectOperation(MlpInput):
         "dataset_mace_extxyz",
         "dataset_prediction_extxyz",
         "dataset_prediction_errors",
+        "dataset_prediction_summary",
         "force_calibration_strata",
         "calibration_stratum_coverage",
         "manifest",
@@ -398,11 +399,14 @@ class InspectOperation(MlpInput):
     def _dataset_options(self):
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
-        if (self.predictions is not None) != (self.section == "dataset_prediction_errors") or (
+        score = self.section in {"dataset_prediction_errors", "dataset_prediction_summary"}
+        if (self.predictions is not None) != score or (
             self.baseline is not None and self.predictions is None
         ):
-            raise ValueError("predictions are required only for dataset_prediction_errors")
-        if self.section in {"dataset_prediction_extxyz", "dataset_prediction_errors"}:
+            raise ValueError("predictions are required only for prediction errors or summary")
+        if self.section == "dataset_prediction_summary" and self.offset:
+            raise ValueError("prediction summary requires the entire split, not a page")
+        if score or self.section == "dataset_prediction_extxyz":
             if self.dataset_split not in ("validation", "test"):
                 raise ValueError("prediction comparison requires validation or test")
             return self
@@ -1355,13 +1359,41 @@ def _dataset_diff(request, before, after, old_directory, new_directory):
     }
 
 
+def _prediction_split(request, revision, directory):
+    """Keep only the selected partition, reading one mixed label shard at a time."""
+    from chem_compute_ml.mlp_dataset import MAX_DATASET_BYTES
+
+    shards = revision["shards"]
+    split = request.dataset_split
+    if sum(_dataset_count(ref, split) for ref in shards.values()) > 512:
+        raise MlpError("prediction_split_exceeds_512_frames")
+    items, size = [], 0
+    for bucket, ref in sorted(shards.items()):
+        if not _dataset_count(ref, split):
+            continue
+        document, count = read_dataset_shards(revision, directory, _decode, buckets=(bucket,))
+        size += count
+        if size > MAX_DATASET_BYTES:
+            raise MlpError("mlp_dataset_capacity_exceeded")
+        for key, entry in sorted(document["entries"].items()):
+            if entry["frame"]["split"] == split:
+                items.append({**_dataset_item(key, entry), "frame": entry["frame"]})
+        del document
+    return dict(total=len(items), items=items, dataset_sha256=revision["dataset_sha256"], shard_bytes_read=size)
+
+
 def _dataset_detail(project, scope, request, revision):
     path = worker_local_input(request.receipt.path, project_root=project, artifact_read_root=scope)
     with PinnedOutputDirectory(path.parent) as directory:
         if request.compare_dataset is None:
-            page = _dataset_page(request, revision, directory)
+            summary = request.section == "dataset_prediction_summary"
+            page = (_prediction_split if summary else _dataset_page)(request, revision, directory)
             if request.predictions:
-                from chem_compute_ml.mlp_prediction_report import paired_errors, prediction_report
+                from chem_compute_ml.mlp_prediction_report import (
+                    compact_errors,
+                    paired_errors,
+                    prediction_report,
+                )
 
                 if not page["items"]:
                     raise MlpError("empty_prediction_page")
@@ -1375,11 +1407,17 @@ def _dataset_detail(project, scope, request, revision):
                     page["rmse_delta"] = paired_errors(
                         reports["predictions"], reports["baseline"], request.dataset_split,
                     )
-                for item in page["items"]:
-                    item.pop("frame")
+                if summary:
+                    page.pop("items")
+                    for report in reports.values():
+                        compact_errors(report, request.dataset_split)
+                else:
+                    for item in page["items"]:
+                        item.pop("frame")
                 page.update(
                     split=request.dataset_split, reports=reports,
-                    scope="selected_page", independent_validation=False, model_executed=False,
+                    scope="entire_split" if summary else "selected_page",
+                    independent_validation=False, model_executed=False,
                     limitation="Declared models and held-out split only; training independence, support "
                                "and estimator origin are not verified. No model selection.",
                 )
@@ -1996,7 +2034,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
                 value = result.get("manifest", {}).get("frames")
             elif section in {
                 "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz",
-                "dataset_prediction_extxyz", "dataset_prediction_errors",
+                "dataset_prediction_extxyz", "dataset_prediction_errors", "dataset_prediction_summary",
             } and "shards" in result:
                 value = _dataset_detail(project, scope, request, result)
             elif section == "force_calibration_strata":
