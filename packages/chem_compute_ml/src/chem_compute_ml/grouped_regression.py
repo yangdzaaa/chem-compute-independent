@@ -39,6 +39,10 @@ class Column(_Record):
     name: str
     unit: str
     source: str
+    descriptor_recipe_sha256: str | None = Field(
+        default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda value: value is None,
+        description="Per-column descriptor definition and method, independent of sample/file identity.",
+    )
 
 
 class Candidate(_Record):

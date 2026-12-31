@@ -13,6 +13,7 @@ from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES
 from chem_compute_ml.matrix_regression import (
     DescriptorMatrix,
     _observation_source,
+    digest,
     electronic_features,
 )
 
@@ -129,9 +130,17 @@ def project_table(
     spin_density = "spin_chgdiff" in data["feature_source"].values()
     complete = status == "ok" and not spin_density
     csv_status = "unverified" if status == "ok" and spin_density else status
+    recipes: dict[str, str] = {}
     if complete:
-        validate: Callable[..., object] = electronic_features
-        validate(DescriptorMatrix.model_validate(matrix), data)
+        validate: Callable[..., tuple[list[JsonDict], JsonDict, object]] = electronic_features
+        _, spec, _ = validate(DescriptorMatrix.model_validate(matrix), data)
+        # Use the normalized descriptor/method contract, never a sample
+        # digest. A DOS column does not depend on optional companion files.
+        dos = digest({k: v for k, v in spec.items() if k != "electronic"})
+        full = digest(spec)
+        for name in names:
+            recipe = dos if data["feature_source"][name] == "dos" else full
+            recipes[name] = digest([recipe, name])
     metadata: tuple[str, ...] = ("sample_id", "task_id", "source_sha256", "parent_id")
     if complete:
         # Carry the checked POSCAR byte key separately from the XML. A new
@@ -143,6 +152,7 @@ def project_table(
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     header = [*metadata, "status", *names, *(f+"_unit" for f in names), *(f+"_missing_reason" for f in missing)]
+    header.extend(name + "_recipe_sha256" for name in recipes)
     if len(set(map(str.casefold, header))) != len(header):
         raise ValueError("electronic_table_column_collision")
     writer.writerow([_cell(name) for name in header])
@@ -153,6 +163,7 @@ def project_table(
         writer.writerow([
             *(_cell(record[k]) for k in metadata), csv_status,
             *(cells[f]["value"] for f in names), *units, *(_cell(cells[f]["missing_reason"]) for f in missing),
+            *recipes.values(),
         ])
     content = output.getvalue()
     if len(content.encode()) > MAX_TABLE_BYTES:
@@ -164,7 +175,8 @@ def project_table(
         inspection_only_components=["spin_chgdiff"] if spin_density else [],
         complete_dataset_checked=complete, training_ready=False, observations_only=True,
         rows=[rows[key] for key in ids], features=[
-            dict(name=f, unit=data["feature_units"][f], source=data["feature_source"][f]) for f in names
+            dict(name=f, unit=data["feature_units"][f], source=data["feature_source"][f],
+                 **({"descriptor_recipe_sha256": recipes[f]} if complete else {})) for f in names
         ],
         missing_count=sum(cell["value"] is None for row in rows.values() for cell in row["cells"].values()),
         export=dict(format="csv", media_type="text/csv", content=content, sha256=sha256(content.encode()).hexdigest()),

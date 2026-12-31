@@ -433,7 +433,12 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - 已核对的完整表另带 `structure_sha256`（原结构文件字节摘要，不是 XML 摘要）。
   用独立的标签 CSV 做普通回归时，可将单来源导出表按 `rows.descriptor_tables`
   关联，例如用 `source="dos"`、`columns={"vasp_states":"dos.cell.total.unpolarized.states"}`，
-  并在 `features` 中声明同一来源、对应别名及原单位。按精确样本号和主表母体核对；
+  从 `receipt.features` 复制完整列定义，只把 `name` 换成别名。保留
+  `descriptor_recipe_sha256` 和 CSV 中原名对应的 `<列名>_recipe_sha256`；
+  它们用于核对描述符定义、方法与能标，DOS 包括能窗、轨道选择与自旋列，不是某个样本的文件摘要。
+  新样本允许有不同原始文件，不能把改过积分窗口的同名列代回旧拟合。
+  老表没有配方摘要只能按原声明读取，无法据此验证方法一致；如需核对请从完整回执重新导表。
+  按精确样本号和主表母体核对；
   同一结构的不同计算保留各自标签但不得拆为独立组。不同文件摘要不能证明结构不同。
   多个来源都声明结构键时请先核对是否采用同一标识，不能直接混用不同格式的摘要。
 

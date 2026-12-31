@@ -132,7 +132,8 @@ def _parse(
     names = [column.name for column in columns]
     units = {f"{column.name}_unit": column.unit for column in columns}
     declared = {f"{c.name}_source": c.source for c in columns} if isinstance(table, DescriptorCsv) else {}
-    reserved = _METADATA | QUALIFICATION_FIELDS | set(units) | set(declared)
+    recipes = {f"{c.name}_recipe_sha256": c.descriptor_recipe_sha256 for c in features if c.descriptor_recipe_sha256}
+    reserved = _METADATA | QUALIFICATION_FIELDS | set(units) | set(declared) | set(recipes)
     if isinstance(table, CandidateCsv):
         reserved |= metadata
     if len(set(map(str.casefold, names))) != len(names) or set(map(str.casefold, names)) & {
@@ -151,9 +152,9 @@ def _parse(
         required = {"sample_id", *units} if pool else _REQUIRED
         if mixed:
             required = required | {"split", *units}
-        if missing := (required | set(names)) - keys:
+        if missing := (required | set(names) | set(recipes)) - keys:
             raise ValueError(f"grouped_csv_missing_column:{min(missing)}")
-        if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared):
+        if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared) - set(recipes):
             raise ValueError(f"grouped_csv_undeclared_column:{min(extra)}")
         for row in stream:
             if len(samples) >= 4096:
@@ -167,6 +168,9 @@ def _parse(
             for name in units.keys() & keys:
                 if record[name] != units[name]:
                     raise ValueError(f"grouped_csv_unit_mismatch:{name}:line_{stream.line_num}")
+            for name, recipe in recipes.items():
+                if record[name] != recipe:
+                    raise ValueError(f"descriptor_recipe_mismatch:{name}:line_{stream.line_num}")
             for name in declared.keys() & keys:
                 if record[name] != declared[name]:
                     raise ValueError(f"descriptor_source_mismatch:{name}:line_{stream.line_num}")
@@ -191,6 +195,7 @@ def _parse(
     return samples, dict(
         file_sha256=table.expected_file_sha256, rows=len(samples), rows_sha256=digest(samples),
         checked_unit_columns=sorted(units.keys() & keys), source_verified=False,
+        **({"checked_recipe_columns": sorted(recipes)} if recipes else {}),
         **({"checked_source_columns": sorted(declared.keys() & keys)} if declared else {}),
     )
 
@@ -224,7 +229,7 @@ def _joined_rows(
         selected = [by_name[name] for name in src.columns]
         if any(col.source != src.source for col in selected):
             raise ValueError("descriptor_table_source_mismatch:" + src.source)
-        physical = [Column(name=src.columns[c.name], source=c.source, unit=c.unit) for c in selected]
+        physical = [c.model_copy(update={"name": src.columns[c.name]}) for c in selected]
         try:
             observations, checked = _parse(physical, src, content(src), [])
         except ValueError as exc:

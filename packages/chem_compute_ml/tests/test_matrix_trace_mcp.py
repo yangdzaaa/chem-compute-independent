@@ -609,3 +609,55 @@ def test_reopen_multiple_studies_and_trace_worst_parent_fold(
     second_path = Path(saved[1]["receipt_path"])
     second_path.write_bytes(second_path.read_bytes() + b" ")
     assert "digest_mismatch" in ml(explain)["message"]
+
+
+def test_saved_dos_column_cannot_change_energy_window_at_prediction(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, ml, _, route = workflow
+    root = project / "dos-recipe-transfer"
+    root.mkdir()
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    args = import_module("test_electronic_adsorption").inputs(root)
+    del args["dataset"]["study"]
+    for spec in args["dataset"]["files"].values():
+        del spec["energy"]
+    feature = "dos.cell.total.unpolarized.states"
+
+    def pin(path: Path) -> JsonDict:
+        return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def save(path: Path, result: JsonDict) -> JsonDict:
+        path.write_text(json.dumps(result))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def project_dos(samples: list[str], width: float, name: str) -> tuple[JsonDict, JsonDict]:
+        args["dos_batch"]["window_ev"] = [-width, width]
+        electronic = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+        snapshot = save(root / "post.json", electronic)
+        view = ml(dict(operation="electronic_table_v1", features=[feature], samples=samples, **snapshot))["receipt"]
+        path = root / name
+        path.write_bytes(view["export"]["content"].encode())
+        return dict(**pin(path), columns={"states": feature}, source="dos"), dict(view["features"][0], name="states")
+
+    src, column = project_dos(["3", "1", "2"], 1., "train.csv")
+    labels = root / "labels.csv"
+    labels.write_text("sample_id,material_id,parent_id,y,y_unit\n1,m1,Fe,1,eV\n2,m2,Co,3,eV\n3,m3,Ni,7,eV\n")
+    target = dict(name="y", source="synthetic", unit="eV")
+    fit = ml(dict(operation="grouped_regression_v1", features=[column], target=target,
+                  rows=dict(**pin(labels), descriptor_tables=[src]), seed=3, folds=3, trees=5,
+                  export_model=True))["receipt"]
+    primary = root / "candidates.csv"
+    primary.write_text("sample_id,parent_id\n4,Cu\n")
+    other, fresh = project_dos(["4"], 1., "pool.csv")
+    assert fresh == column and other["expected_file_sha256"] != src["expected_file_sha256"]
+    pool = dict(**pin(primary), descriptor_tables=[other], target=target)
+    query = dict(operation="predict_grouped_v1", artifact=save(root / "fit.json", fit),
+                 expected_sha256=fit["artifact_sha256"], features=[column], candidates=pool, cache_policy="use")
+    assert ml(query)["receipt"]["domain"][0]["outside_features"] == ["states"]
+    assert ml(query)["receipt"]["cache_status"] == "hit"
+    altered, changed = project_dos(["4"], .5, "pool.csv")
+    assert changed["descriptor_recipe_sha256"] != column["descriptor_recipe_sha256"]
+    pool["descriptor_tables"] = [altered]
+    for policy in ("use", "bypass"):
+        assert "descriptor_recipe_mismatch" in ml(dict(query, cache_policy=policy))["message"]
