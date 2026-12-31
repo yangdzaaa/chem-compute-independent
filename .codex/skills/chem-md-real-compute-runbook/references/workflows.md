@@ -278,6 +278,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**相同配位数是否意味着邻居不变？** 对下例的单个参考离子，给 `rdf_sites` 增加 `"coordination_cutoff_nm":0.25, "neighbor_exchange":true`（半径须等于实际的正值 RDF 边界），`stride=1`，`sampling_tick_ps` 与 `max_interval_ps` 均填实际保存间隔，建议同时给 `step_interval`。限 XTC/TRR。按持久原子索引判断进出；若要追踪水，每个水只选一个 O，而不是三个原子。内边界严格小于，只有最终边界含等号。核对各副本 `rdf.neighbor_exchange` 或报告 `neighbor-exchange.csv`：`turnover_intervals` 是同时有进入和离开的观测间隔，`first_turnover` 给前后保留帧号、时间和示例原子，可用 `extract` 回取。首末截断的驻留不计作完整事件；采样间隔内的反复进出不可分辨，不能以此认定连续交换机理或把驻留当独立样本。
+
 **体相 RDF 与配位数。** 对等间隔 XTC/TRR，直接给 `md_analysis_interface` 两个零基原子组、从零起的半径边界（nm），不用准备表面和分层。下例是 1 个示意离子和 3 个水氧位点，实际索引由拓扑确定。
 
 ```json mcp=md_analysis_interface case=bulk_rdf

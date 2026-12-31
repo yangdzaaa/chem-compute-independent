@@ -265,6 +265,20 @@ def _population(runs: list[Record], weighting: str, edges: Vector, pairs: int, n
             atol=1e-12,
         ):
             raise ValueError("coordination population inconsistent with native RDF counts")
+        exchange = radial.get("neighbor_exchange")
+        if exchange is not None and (
+            nref != 1
+            or exchange["intervals"] != run["frames"] - 1
+            or exchange["entries"] - exchange["exits"]
+            != exchange["right_censored"] - exchange["left_censored"]
+            or not np.isclose(
+                exchange["site_time_ps"],
+                sum(radial["elapsed"]["pair_time_ps"][: index + 1]),
+                rtol=1e-9,
+                atol=1e-12,
+            )
+        ):
+            raise ValueError("inconsistent RDF exchange intervals, counts or exposure")
         probabilities.append(values)
     numbers = sorted({n for p in probabilities for n in p})
     samples = np.asarray([[p.get(n, 0.0) for n in numbers] for p in probabilities])
@@ -389,6 +403,10 @@ def summarize(
     if profile.get("detail") == "rdf":
         if sem != "block":
             raise ValueError("RDF reports support between-replica SEM only")
+        for meta, run in zip(summary["runs"], runs, strict=True):
+            if "neighbor_exchange" in run["rdf"]:
+                meta["neighbor_exchange"] = run["rdf"]["neighbor_exchange"]
+                meta["reference_atom"] = run["rdf"]["reference"][0]
         return dict(summary, **_radial(runs, weighting, target_edges))
     if profile.get("detail") in ("msd", "alignment"):
         if target_edges is not None or weighting != "frame" or sem != "block":

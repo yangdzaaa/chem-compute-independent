@@ -374,6 +374,7 @@ def pair_counts(
     per_frame: bool = False,
     same_group: bool = False,
     population: tuple[float, dict[str, Any], NDArray[np.float64] | None] | None = None,
+    exchange: dict[str, Any] | None = None,
 ) -> NDArray[np.int64]:
     """Group frame pairs in bounded tiles, using the same MIC for both readers."""
     bins = len(edges) - 1
@@ -384,6 +385,8 @@ def pair_counts(
     c, n = np.asarray(carbon), np.asarray(nitrogen)
     for start in range(0, len(xyz), batch):
         sl = slice(start, start + batch)
+        if exchange is not None:
+            membership = np.empty((len(xyz[sl]), choices), dtype=bool)
         if population is not None:
             cutoff, state, times = population
             occupancy = np.zeros((len(xyz[sl]), len(c)), dtype=np.int64)
@@ -398,6 +401,8 @@ def pair_counts(
             distances = np.linalg.norm(vectors(diffs, cell[sl]), axis=-1)
             if population is not None:
                 inside = distances <= cutoff if cutoff == edges[-1] else distances < cutoff
+                if exchange is not None:
+                    membership[:, j] = inside
                 # A tile can straddle a reference site. Count the zero-neighbor
                 # sites as well, and finish the histogram only after all tiles.
                 starts = np.r_[0, np.flatnonzero(np.diff(i)) + 1]
@@ -414,6 +419,10 @@ def pair_counts(
             from .bulk_rdf import observe_population
 
             observe_population(state, occupancy, carbon, None if times is None else times[sl])
+            if exchange is not None and times is not None:
+                from .stream_residence import observe_rdf_exchange
+
+                observe_rdf_exchange(exchange, membership, times[sl], n)
     return hist
 
 
@@ -458,6 +467,11 @@ def observe_rdf(
         if cutoff not in r[1:]:
             raise ValueError("coordination_cutoff_nm must equal a positive RDF upper edge")
         population = (cutoff, stats.setdefault("coordination_population", {}), times)
+    exchange = None
+    if options.get("rdf_sites", {}).get("neighbor_exchange"):
+        if len(ref) != 1 or population is None or times is None:
+            raise ValueError("neighbor_exchange needs one RDF reference, a cutoff and timed XTC/TRR")
+        exchange = stats.setdefault("neighbor_exchange", {})
     samples = pair_counts(
         xyz,
         cell,
@@ -468,6 +482,7 @@ def observe_rdf(
         per_frame=times is not None,
         same_group=same,
         population=population,
+        exchange=exchange,
     )
     hist = samples if times is None else samples.sum(axis=0)
     inverse_volume = 1 / np.linalg.det(cell)

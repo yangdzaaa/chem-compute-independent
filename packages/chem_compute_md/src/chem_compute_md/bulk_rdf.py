@@ -120,6 +120,10 @@ def summarize(
             states=rows,
             note="Atom neighbors per reference, not molecules. First examples use zero-based retained frame and topology indices; not independent observations or residence times.",
         )
+    if "neighbor_exchange" in stats:
+        from .stream_residence import report_rdf_exchange
+
+        result["neighbor_exchange"] = report_rdf_exchange(stats["neighbor_exchange"])
     if duration is not None:
         integral = stats["rdf_elapsed"]["integral"]
         result["elapsed"] = dict(

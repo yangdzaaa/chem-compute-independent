@@ -194,20 +194,31 @@ def report_joint_residence(trace, layers, horizon=None):
     return [entries.get(layer) or _empty_residence(resolution, horizon) for layer in range(layers)]
 
 
-def _observe_shell_exchange(exchange, membership, times, composition, last):
+def _membership_changes(
+    exchange: JsonDict,
+    membership: NDArray[np.bool_],
+    times: NDArray[np.float64],
+    last: JsonDict | None,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]]:
     if last is not None:
-        membership = np.vstack([[label is not None for label in last["labels"]], membership])
+        prior = np.asarray([label is not None for label in last["labels"]], dtype=bool)
+        membership = np.vstack([prior, membership])
         times = np.r_[last["time"], times]
-    exposure = np.diff(times)
     before, after = membership[:-1], membership[1:]
     entries, exits = ~before & after, before & ~after
-    counts = before @ composition
-    exchange["intervals"] = exchange.get("intervals", 0) + len(exposure)
+    exchange["intervals"] = exchange.get("intervals", 0) + len(before)
     exchange["entries"] = exchange.get("entries", 0) + int(np.count_nonzero(entries))
     exchange["exits"] = exchange.get("exits", 0) + int(np.count_nonzero(exits))
     exchange["turnover_intervals"] = exchange.get("turnover_intervals", 0) + int(
         np.count_nonzero(entries.any(axis=1) & exits.any(axis=1))
     )
+    return times, before, entries, exits
+
+
+def _observe_shell_exchange(exchange, membership, times, composition, last):
+    times, before, _, _ = _membership_changes(exchange, membership, times, last)
+    exposure = np.diff(times)
+    counts = before @ composition
     exchange["CN_atom_time_ps"] = (
         np.asarray(exchange.get("CN_atom_time_ps", [0, 0])) + exposure @ counts
     ).tolist()
@@ -547,3 +558,63 @@ def summarize_replica_horizon(runs, horizon):
                 )
             output["species"].append(dict(name=replicas[0]["name"], layers=layers))
     return output
+
+
+def observe_rdf_exchange(
+    trace: JsonDict,
+    inside: NDArray[np.bool_],
+    times: NDArray[np.float64],
+    neighbors: NDArray[np.int64],
+) -> None:
+    """Columns follow the ordered neighbor list, never a nearest-distance ranking."""
+    # Most solvent sites never enter a small shell. Align the active columns
+    # from the previous tile with just the sites touched during this tile.
+    touched = inside.any(axis=0)
+    previous = np.asarray(trace.get("columns", []), dtype=np.intp)
+    touched[previous] = True
+    columns = np.flatnonzero(touched)
+    inside = inside[:, columns]
+    neighbors = neighbors[columns]
+    fields = {"labels": None, "starts": None, "entry_gaps": 0.0}
+    if "last" in trace:
+        positions = np.searchsorted(columns, previous)
+        last = trace["last"]
+        for key, default in fields.items():
+            values = [default] * len(columns)
+            for i, j in enumerate(positions):
+                values[j] = last[key][i]
+            last[key] = values
+
+    counts = trace.setdefault("exchange", {})
+    offset = counts.get("intervals", 0)
+    grid, _, entries, exits = _membership_changes(counts, inside, times, trace.get("last"))
+    if counts["turnover_intervals"] and "first_turnover" not in counts:
+        i = int(np.flatnonzero(entries.any(axis=1) & exits.any(axis=1))[0])
+        counts["first_turnover"] = dict(
+            before_frame=offset + i,
+            after_frame=offset + i + 1,
+            before_ps=float(grid[i]),
+            after_ps=float(grid[i + 1]),
+            example_entering_atom=int(neighbors[entries[i]].min()),
+            example_leaving_atom=int(neighbors[exits[i]].min()),
+        )
+    # Use one state label so the residence estimator combines observed spells,
+    # while retaining each atom's start and censoring separately.
+    labels = (["inside" if flag else None for flag in row] for row in inside)
+    _observe(trace, labels, times, resolution=True)
+    live = np.flatnonzero(inside[-1])
+    trace["columns"] = columns[live].tolist()
+    for key in fields:
+        trace["last"][key] = [trace["last"][key][i] for i in live]
+
+
+def report_rdf_exchange(trace: JsonDict) -> JsonDict:
+    stats = next((result for _, _, result in _report(trace)), None)
+    if stats is None:
+        stats = _empty_residence(resolution=True)
+    return dict(
+        **trace["exchange"],
+        **stats,
+        complete_spells=stats["residence_survival"]["exits_observed"],
+        scope="Observed atom entries and exits, not continuous pathways. Turnover intervals have both. First/last spells can be censored. Left-held exposure; atoms and spells may be correlated.",
+    )

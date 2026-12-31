@@ -344,6 +344,48 @@ def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
     if not groups:
         return []
     files = [("coordination-population.csv", stream.getvalue().encode())]
+    transitions = io.StringIO(newline="")
+    fields = [
+        "intervals",
+        "entries",
+        "exits",
+        "turnover_intervals",
+        "left_censored",
+        "right_censored",
+        "complete_spells",
+        "mean_complete_residence_ps",
+    ]
+    examples = [
+        "before_frame",
+        "after_frame",
+        "before_ps",
+        "after_ps",
+        "example_entering_atom",
+        "example_leaving_atom",
+    ]
+    writer = csv.writer(transitions)
+    for row in rows:
+        for run in row["runs"]:
+            exchange = run.get("neighbor_exchange")
+            if exchange is None:
+                continue
+            if transitions.tell() == 0:
+                writer.writerow([
+                    "condition", "seed", "reference_atom", "cutoff_nm", "inclusive",
+                    "sampling_tick_ps", "observed_duration_ps", *fields,
+                    "lower_ps", "upper_ps", *examples,
+                ])
+            policy = row["coordination_population"]
+            bounds = exchange["mean_complete_residence_bounds_ps"] or [None, None]
+            example = exchange.get("first_turnover", {})
+            writer.writerow([
+                row["label"], run.get("seed"), run["reference_atom"],
+                policy["cutoff_nm"], policy["inclusive"],
+                run["sampling_tick_ps"], run["observed_duration_ps"],
+                *(exchange[k] for k in fields), *bounds, *(example.get(k) for k in examples),
+            ])
+    if transitions.tell():
+        files.append(("neighbor-exchange.csv", transitions.getvalue().encode()))
     for idx, ((cutoff, inclusive), datasets) in enumerate(groups.items()):
         slug = "coordination-population" + (f"-{idx}" if len(groups) > 1 else "")
         relation = "<=" if inclusive else "<"

@@ -820,6 +820,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 allowed.update({"sampling_tick_ps", "max_interval_ps"})
             if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
                 raise ValueError("rdf detail requires rdf_sites and rdf_edges_nm")
+            if options["rdf_sites"].get("neighbor_exchange") and (
+                native_bulk
+                or not options.get("sampling_tick_ps")
+                or options.get("max_interval_ps") != options["sampling_tick_ps"]
+            ):
+                raise ValueError("neighbor_exchange requires XTC/TRR with max_interval_ps equal to sampling_tick_ps")
         if native_bulk:
             if "native" in options and "aimd" in options:
                 raise ValueError("select only one of native and aimd")
