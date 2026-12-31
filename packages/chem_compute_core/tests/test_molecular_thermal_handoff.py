@@ -3628,13 +3628,17 @@ def test_pair_followup_outputs_from_analyzed_tasks_keep_original_parent_binding(
         }
     saved = collect(candidate, output_path=stem + "-linked.json")
     assert saved["followup_status"] == "linked", saved
+    linked = call(operation="load", path=saved["path"])["document"]["followup_review"]
+    parent = linked["conformers"][0]["optimization"]
+    assert parent["task_analysis_id"] == observed[opt]
+    assert "calculation_id" not in parent or parent["calculation_id"]
     corrected = saved["ensemble_templates"]["corrected"]
     settings = corrected["parameters"]
     settings.update(temperature_k=298.15, reference="1atm", target="1atm")
     settings["species"]["molecule"]["rmsd_angstrom"] = 0.01
     settings["single_point_model"]["max_rmsd_angstrom"] = 0.0001
     ensemble = call(operation="reaction_free_energies", **corrected)
-    assert ensemble["status"] == "complete", ensemble
+    assert ensemble["status"] == "complete", ensemble.get("conformers", ensemble)
     (row,) = ensemble["conformers"]
     for task, entry in (
         (opt, row["optimization"]),

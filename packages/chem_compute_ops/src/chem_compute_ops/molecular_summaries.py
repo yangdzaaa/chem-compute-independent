@@ -524,6 +524,9 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             if "task_id" not in binding:
                 raise ValueError("task_analysis_identity_mismatch")
             parent = _summary_task_source(service, {**parent, "engine": engine, **binding})
+            # A local analysis import may have no calculation ID. Do not turn
+            # its absent optional identity into an explicit null assertion.
+            parent = {k: v for k, v in parent.items() if v is not None}
         member = {
             **paired["frequency"], "degeneracy": weights[title],
             "optimization": {**parent, "max_rmsd_angstrom": limit},
