@@ -312,3 +312,79 @@ def test_interrupted_monitor_does_not_promote_an_uncommitted_snapshot(tmp_path, 
             assert event.get("snapshot_sha256") is None and "snapshot_ref" not in event
             assert result["snapshot"] is None
         assert not result["can_promote_to_success"]
+
+
+def test_numeric_array_alias_survives_disconnect_and_replays_exact_terminal(tmp_path, monkeypatch):
+    """A real worker projection must retain the same member across controller eviction."""
+    from test_remote_slurm_monitor import SACCT_HEADER, sacct_row, scontrol_row
+
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_COMPUTE_TASK_AUTHORITY_DSN": ""}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    state = fixtures.monitor_state()
+    state.update(project_root=str(project), deadline=time() + 300)
+    state["settings"].update(target="fixture", monitor_kind="slurm", workdirs=[], job_ids=["127", "123_5"])
+    tool = "chem_compute_background_monitor"
+    args = dict(project_root=str(project), monitor_id=state["monitor_id"])
+    directory = background._monitor_directory(args, state["monitor_id"])
+    directory.mkdir(parents=True)
+
+    def sample(member):
+        def execute(*, tool_id, **kwargs):
+            if "scontrol" in tool_id:
+                if member is not None:
+                    return dict(status="failed", exit_code=1, stdout="", stderr="Invalid job id specified")
+                index = "4" if tool_id.endswith(":127") else "5"
+                body = scontrol_row("127" if index == "4" else "128", "RUNNING", array_job_id="123", array_task_id=index)
+            else:
+                body = "\n".join([SACCT_HEADER, sacct_row(member, "COMPLETED", raw_job_id="127"),
+                                  sacct_row("123_5", "COMPLETED", raw_job_id="128")])
+            return dict(status="completed", exit_code=0, stdout=body)
+        return lambda options: remote_slurm_monitor.remote_slurm_monitor_snapshot({**options, "_executor": execute})
+
+    background.monitor_tick(directory, state, sample(None))
+    assert state["last_summary"]["job_states"] == {"127": "RUNNING", "123_5": "RUNNING"}
+    def disconnect(_):
+        raise TimeoutError
+
+    background.monitor_tick(directory, state, disconnect)
+    background._atomic_json(directory / "state.json", state)
+    state = background._read_state(directory)
+    background.monitor_tick(directory, state, sample("123_6"))
+    assert state["terminal_jobs"] == {"123_5": "COMPLETED"}
+    background.monitor_tick(directory, state, sample("123_4"))
+    assert state["terminal_jobs"] == {"127": "COMPLETED", "123_5": "COMPLETED"}
+    assert state["completion_reason"] == "all_jobs_terminal"
+    background._atomic_json(directory / "state.json", state)
+    background._atomic_json(directory / "process.json", {"pid": os.getpid()})
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        events = call_mcp_tool(server, tool, dict(args, action="events"), 2)["events"]
+        terminal = [e for e in events if e["event_type"] == "terminal"]
+        assert sorted(e["details"]["job_id"] for e in terminal) == ["123_5", "127"]
+        event = next(e for e in terminal if e["details"]["job_id"] == "127")
+        replay = call_mcp_tool(server, tool, dict(args, action="snapshot", event_id=event["event_id"]), 3)
+        row = replay["snapshot"]["jobs"]["lookup_by_job"]["127"]
+        assert (row["ArrayJobId"], row["ArrayTaskId"], row["JobIdRaw"]) == ("123", "4", "127")
+        assert not replay["can_promote_to_success"]
+
+
+@pytest.mark.parametrize("conflict", [
+    {"SchedulerJobId": "129"}, {"SchedulerJobId": None}, {"JobIdRaw": "129"}, {"JobId": "129"},
+    {"ArrayJobId": "127"}, {"JobID": "123_5"}, {"ArrayTaskId": "1-4"},
+])
+def test_numeric_member_requires_unambiguous_scheduler_alias(tmp_path, conflict):
+    state = fixtures.monitor_state()
+    state["settings"].update(monitor_kind="slurm", workdirs=[], job_ids=["127"])
+    row = dict(JobId="127", ArrayJobId="123", ArrayTaskId="4", SchedulerJobId="127", JobState="COMPLETED")
+    row.update(conflict)
+    background.monitor_tick(tmp_path, state, lambda _: {
+        "status": "completed", "jobs": {"lookup_by_job": {"127": row}},
+    })
+    assert not state["terminal_jobs"]
+    assert not state.get("slurm_array_members")
+    assert not any(e["event_type"] == "terminal" for e in background._load_events(tmp_path))

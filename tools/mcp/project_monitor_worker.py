@@ -137,7 +137,10 @@ def monitor_tick(
         return state
     if _reload_monitor_settings(directory, state) and observation_revision != state.get("observation_revision"):
         return state
-    snapshot = reconcile_monitor_jobs(state["settings"], snapshot)
+    snapshot = reconcile_monitor_jobs(
+        state["settings"], snapshot,
+        array_members=state.setdefault("slurm_array_members", {}) if settings.get("monitor_kind") == "slurm" else None,
+    )
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         _apply_scientific_profile(state, snapshot)
         snapshot["scientific_progress"] = _vasp_scientific_progress(

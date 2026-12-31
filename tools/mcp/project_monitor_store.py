@@ -132,6 +132,10 @@ def _reset_observation(state: JsonDict, new: JsonDict, *, missed_change: bool) -
     state["terminal_jobs"] = {
         job: value for job, value in (state.get("terminal_jobs") or {}).items() if job in retained
     }
+    if "slurm_array_members" in state:
+        state["slurm_array_members"] = {
+            job: member for job, member in state["slurm_array_members"].items() if job in retained
+        }
     if state.get("completion_reason") == "all_jobs_terminal" and not requested.issubset(state["terminal_jobs"]):
         for field in ("completion_reason", "delivery_deadline", "transport_finished_at", "delivery_finished_at", "task_complete"):
             state.pop(field, None)

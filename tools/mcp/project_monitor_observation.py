@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
@@ -19,7 +20,21 @@ from quantum_job_status import _PENDING, allocation_job_id
 from servers.remote_slurm_monitor import cancelled_before_start
 
 
-def reconcile_monitor_jobs(settings: JsonDict, snapshot: JsonDict) -> JsonDict:
+def _numeric_array_member(key: str, row: JsonDict) -> str | None:
+    """Only an exact Slurm allocation number may name an array element."""
+    parent = str(row.get("ArrayJobId") or "")
+    member = str(allocation_job_id(row))
+    if (parent == key or not re.fullmatch(r"[0-9]+_[0-9]+", member)
+            or str(row.get("ArrayTaskId")) in {"4294967294", "4294967295"}
+            or row.get("JobId") != key or row.get("SchedulerJobId") != key
+            or row.get("JobIdRaw", key) != key):
+        return None
+    return member
+
+
+def reconcile_monitor_jobs(
+    settings: JsonDict, snapshot: JsonDict, *, array_members: dict[str, str] | None = None,
+) -> JsonDict:
     """Separate conflicting replies before status, notifications and terminal caching."""
     jobs = snapshot.get("jobs") or {}
     lookup = jobs.get("lookup_by_job") or {}
@@ -31,15 +46,24 @@ def reconcile_monitor_jobs(settings: JsonDict, snapshot: JsonDict) -> JsonDict:
         row = lookup.get(key)
         if not isinstance(row, dict):
             continue
+        parent = str(row.get("ArrayJobId") or "")
+        numeric_alias = (settings.get("monitor_kind") == "slurm" and key.isdecimal()
+                         and parent.isdecimal() and parent not in {"4294967294", "4294967295"})
+        alias = _numeric_array_member(key, row) if numeric_alias else None
         if target and snapshot.get("target") and snapshot["target"] != target:
             reason = "monitor_target_mismatch"
-        elif (row.get("JobId") or row.get("JobID")) and allocation_job_id(row) != key:
+        elif ((numeric_alias and not alias)
+              or (array_members and key in array_members and array_members[key] != alias)
+              or ((row.get("JobId") or row.get("JobID")) and allocation_job_id(row) != key and not alias)):
             reason = "scheduler_job_identity_mismatch"
         elif paths and row.get("WorkDir") and row["WorkDir"] not in paths:
             reason = "monitor_job_directory_mismatch"
         elif errors.get(key):
             reason = "scheduler_conflicting_observations"
         else:
+            # Keep the binding through transport loss and controller eviction.
+            if alias and array_members is not None:
+                array_members[key] = alias
             continue
         rejected[key] = row
         previous = errors.get(key)
