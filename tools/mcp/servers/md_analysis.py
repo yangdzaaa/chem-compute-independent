@@ -676,6 +676,15 @@ def tools() -> list[ToolSpec]:
                         "time_column": {"type": "integer", "minimum": 0},
                         "dudlambda_column": {"type": "integer", "minimum": 0},
                         "time_unit": {"enum": ["ps", "fs"]},
+                        "continuations": {
+                            "type":"array","minItems":1,"maxItems":127,
+                            "items": object_schema({
+                                "path":{"type":"string","minLength":1},
+                                "time_unit":{"enum":["ps","fs"]},
+                                "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                            },required=["path"]),
+                            "description":"Ordered native XVG continuations of this same state and replica. Each needs a full header. Require max_sample_gap_ps. Exact suffix overlaps counted once. Time unit defaults to first file. expected_last_time_ps applies to joined window.",
+                        },
                         "state_index": {"type": "integer", "minimum": 0},
                         "replica_id": {"type": "string", "minLength": 1, "maxLength": 96},
                         "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

@@ -518,7 +518,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 从集群回收原始 XVG 后，给出 `gromacs_lambda_states` 和各文件的 `state_index`。状态索引按 GROMACS 运行输入顺序，向量数值和分量顺序与 XVG 显示的标签一致。工具核对温度、采样态和外态列，并保留文件 SHA-256 和实际时间范围。原生标记的单分量导数可接 TI。BAR 需要每对相邻窗两个方向的外态能量列，返回逐对估计和区间，跨窗总误差需另评共享样本的协方差。MBAR 需要每个采样窗都能回评所有状态，通常使用 `calc-lambda-neighbors=-1`。同温、同系综和相同压强设定下，每帧共同的能量基线在态间相消。核对集群各窗的拓扑、热力学条件和重启来源。 [GROMACS 2022 MDP 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
 
-以 `time_range_ps` 裁去平衡段。均匀采样可选 `gromacs_decorrelate`，按每个副本中相关性最强的已记录导数或能量差下采样。查看 `sampling`，有需要时启用 `include_sample_indices` 回查原始数值行。独立的 MBAR 重复窗须提供不同 `replica_id`。同一重复的续算应先合并为连续、单调的 XVG。回退、重复时间点或记录断档时，核对检查点与时间，重导后再试。可用回收清单的 `expected_sha256` 和已核实的 `expected_last_time_ps` 检出文件替换和截短。查看 `missing_state_indices` 补缺窗，查看 `missing_target_indices` 补外态回评。纯回评态可显式列入 `gromacs_unsampled_target_indices`，以 `gromacs_dhdl.result_state_indices` 映射矩阵行列。
+以 `time_range_ps` 裁去平衡段。均匀采样可选 `gromacs_decorrelate`，按每个副本中相关性最强的已记录导数或能量差下采样。查看 `sampling`，有需要时启用 `include_sample_indices` 回查原始数值行。独立的 MBAR 重复窗须提供不同 `replica_id`。同一重复的原生 XVG 续算文件放在同一窗口的 `continuations`，不能当作另一个副本。可用回收清单的 `expected_sha256` 和已核实的 `expected_last_time_ps` 检出文件替换和截短。查看 `missing_state_indices` 补缺窗，查看 `missing_target_indices` 补外态回评。纯回评态可显式列入 `gromacs_unsampled_target_indices`，以 `gromacs_dhdl.result_state_indices` 映射矩阵行列。
 
 对原生 XVG 的 `expected_last_time_ps` 同时核对时间输出精度和末帧间隔，偏差达到最后一个间隔的一半时拒绝。按实际保存频率给出 `max_sample_gap_ps`。工具会计入相邻时间戳的存储舍入误差。若 `gromacs_decorrelate` 报时钟无法分辨或采样不均匀，回查各副本原始步号和完整记录，恢复精度或补齐断档后再分析。
 
@@ -535,6 +535,25 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
   "include_sample_indices": true
 }
 ```
+
+**多段续算不必抄表。** 下例第 0 窗第一段用 ps，第二段用 fs，第三段恢复 ps。每一段都要有完整原生表头、相同温度、同一 λ 态和相同列定义，至少两行数据。首段和续段分别可给 `expected_sha256`；`expected_last_time_ps` 指合并后的终点。续段不写单位时沿用首段。每个续算窗口必填 `max_sample_gap_ps`，按保存频率核验所有段，先核验再裁时间范围。最多 128 段；合并后每窗最多 25 万行，所有窗口含重复记录合计最多 200 万个数值。
+
+```json mcp=md_analysis_free_energy case=gromacs_dhdl_restart
+{
+  "method":"mbar", "temperature_k":300,
+  "gromacs_lambda_states":[[0],[0.5],[1]],
+  "gromacs_dhdl_windows":[
+    {"state_index":0,"path":"initial.xvg",
+     "continuations":[{"path":"more.xvg","time_unit":"fs"},{"path":"last.xvg"}],
+     "max_sample_gap_ps":1,"time_range_ps":[1,6],"expected_last_time_ps":7},
+    {"state_index":1,"path":"middle.xvg","time_range_ps":[1,6]},
+    {"state_index":2,"path":"end.xvg","time_range_ps":[1,6]}
+  ],
+  "include_sample_indices":true
+}
+```
+
+仅在时间与所有数值列完全一致时去掉跨文件重复前缀，冲突、重置或没有新增记录则停下核对原始输出。按合并后的时间序列做分块或去相关，不跨缺口补点。`gromacs_dhdl.windows[].segments` 记录各段哈希、去重数及原始数值行至合并行的对应关系。BAR/MBAR 可用 `include_sample_indices` 查看各段保留的零基数值行号，不计注释和表头。连续时钟不证明重启因果链，也不证明副本独立、平衡或自由能收敛。
 
 原生 TI 和 BAR 都报告末态减初态的自由能差。以下反向窗口按 1 → 0.5 → 0 积分，核对 `result_state_indices`、`uncertainty.lambda_values` 和导数列 `derivative_column`。带状态标记的 XVG 需按原生方式读取，以免误把势能列当成导数。若导数标签与窗身份不符，检查原始 MDP 和文件来源，必要时重新导出。无状态索引的均值、`ti_windows` 和纯数值 TI 仍从最小 λ 积分到最大 λ。分块区间不涵盖 λ 网格误差，短轨迹只用于流程验证。[GROMACS 自由能积分公式](https://manual.gromacs.org/2022.2/reference-manual/algorithms/free-energy-calculations.html#equation-eqdela)
 

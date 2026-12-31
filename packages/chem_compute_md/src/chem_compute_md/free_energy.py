@@ -255,7 +255,7 @@ def _read_gromacs_dhdl_windows(windows):
     used_columns = set()
     for window in windows:
         if "lambda" not in window or {
-            "replica_id", "expected_sha256", "expected_last_time_ps"
+            "replica_id", "expected_sha256", "expected_last_time_ps", "continuations"
         }.intersection(window):
             raise ValueError("Column-based DHDL TI requires a scalar lambda per window")
         path = window["path"]
@@ -350,22 +350,37 @@ def _native_dhdl_sampling(window, required, *, decorrelate, replica_samples=None
         # Compare the data entering MBAR before thinning. Changing an XVG
         # title, shifting the clock or permuting legend columns must not
         # turn an existing series into another independent simulation.
-        digest = hashlib.sha256()
-        varying = False
-        for target in required:
-            if target == window.state:
-                continue
-            values = window.differences_kj_mol[target][indices].astype("<f8", copy=False)
-            values[values == 0] = 0.0
-            digest.update(values)
-            varying |= bool(np.any(values != values[0]))
-        identity = (window.state, digest.hexdigest())
-        window.source["selected_delta_h_sha256"] = identity[1]
-        # Identical constant contrasts alone do not identify a simulation.
-        if varying:
-            if identity in replica_samples:
-                raise ValueError("reused nonconstant MBAR sample sequence within a lambda state")
-            replica_samples.add(identity)
+        # Also compare individual continuation segments (including the
+        # repeated prefix). Repackaging a segment as a new replica does
+        # not create another independent sample.
+        sequences = [indices]
+        first = window.source["first_xvg_row"]
+        for segment in window.source.get("segments", []):
+            start_row = segment["first_joined_row"] - segment["overlap_rows_removed"]
+            a = max(0, start_row - first)
+            b = min(len(indices), segment["last_joined_row"] + 1 - first)
+            if b - a >= 2 and b - a < len(indices):
+                sequences.append(indices[a:b])
+        identities = set()
+        for i, sequence in enumerate(sequences):
+            digest = hashlib.sha256()
+            varying = False
+            for target in required:
+                if target == window.state:
+                    continue
+                values = window.differences_kj_mol[target][sequence].astype("<f8", copy=False)
+                values[values == 0] = 0.0
+                digest.update(values)
+                varying |= bool(np.any(values != values[0]))
+            identity = (window.state, digest.hexdigest())
+            if i == 0:
+                window.source["selected_delta_h_sha256"] = identity[1]
+            # Identical constant contrasts alone do not identify a simulation.
+            if varying:
+                identities.add(identity)
+        if identities.intersection(replica_samples):
+            raise ValueError("reused nonconstant MBAR sample sequence within a lambda state")
+        replica_samples.update(identities)
     if not decorrelate:
         return indices, dict(status="not_decorrelated", retained_sample_count=len(indices))
     try:
@@ -472,15 +487,16 @@ def estimate_gromacs_dhdl(spec):
     for entry in entries:
         window = read_dhdl_window(entry, states, temperature, width_budget=budget)
         budget -= window.source["cells_read"]
-        file_id = window.source.pop("file_identity")
-        digest = window.source["sha256"]
-        if file_id in file_ids or digest in digests:
-            raise ValueError("DHDL windows must refer to distinct source outputs")
+        for source in window.source.get("segments", [window.source]):
+            file_id = source.pop("file_identity")
+            digest = source["sha256"]
+            if file_id in file_ids or digest in digests:
+                raise ValueError("DHDL windows must refer to distinct source outputs")
+            file_ids.add(file_id)
+            digests.add(digest)
         if windows and window.components != windows[0].components:
             raise ValueError("GROMACS XVG lambda component names and order differ between windows")
         windows.append(window)
-        file_ids.add(file_id)
-        digests.add(digest)
     windows.sort(key=lambda window: window.state)
     sampled = sorted(set(range(len(states))) - target_states)
     present = {window.state for window in windows}
@@ -497,7 +513,7 @@ def estimate_gromacs_dhdl(spec):
         )
     if len(present) < len(windows):
         if method != "mbar":
-            raise ValueError("DHDL TI and BAR expect one file per sampled state")
+            raise ValueError("DHDL TI and BAR expect one window per sampled state")
         replica_keys = {(window.state, window.source["replica_id"]) for window in windows}
         if len(replica_keys) != len(windows) or any(
             not window.source["replica_id"] for window in windows
@@ -537,9 +553,16 @@ def estimate_gromacs_dhdl(spec):
             if spec.get("include_sample_indices", False):
                 start, _ = window.source["time_range_ps"]
                 first_local_row = np.searchsorted(window.time_ps, start)
-                window.source["selected_xvg_rows"] = (
-                    indices[id(window)] - first_local_row + window.source["first_xvg_row"]
-                ).tolist()
+                rows = indices[id(window)] - first_local_row + window.source["first_xvg_row"]
+                if "segments" in window.source:
+                    for segment in window.source["segments"]:
+                        first = segment["first_joined_row"]
+                        start, stop = np.searchsorted(rows, [first, segment["last_joined_row"] + 1])
+                        segment["selected_xvg_rows"] = (
+                            rows[start:stop] - first + segment["first_xvg_row"]
+                        ).tolist()
+                else:
+                    window.source["selected_xvg_rows"] = rows.tolist()
         if method == "bar":
             result = _gromacs_bar(windows, indices, temperature, blocks)
         else:
