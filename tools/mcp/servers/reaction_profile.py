@@ -88,7 +88,10 @@ def tools() -> list[ToolSpec]:
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "description": "Required state labels, reference labels and evidence labels for each proposed pathway. A control is verified only by a node with evidence_ref and verified=true.",
+                            "description": "Name states and references for each pathway. Use distinct evidence "
+                            "labels for barriers, solvation and experimental controls. Each requires "
+                            "verified=true and a nonblank evidence_ref. A label can serve the same role "
+                            "in several hypotheses.",
                             "required": ["name", "required_labels"],
                             "properties": {
                                 "name": {"type": "string", "minLength": 1},
@@ -128,7 +131,9 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
             "type": "array", "items": {"type": "object"},
             "description": "Use unique labels. For G or H tables supply explicit energy_hartree "
             "and a common positive temperature_k. Declared energy units must be Hartree and "
-            "reference_state must be shared. Never infer thermal values from SCF.",
+            "reference_state must be shared. Never infer thermal values from SCF. A withdrawn "
+            "reference or inconsistent trajectory cannot supply a target state. Optional mapped "
+            "trajectory endpoints use atomic_numbers and zero-based bonds in a common atom order.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},
         "reference_requirements": {
@@ -417,15 +422,19 @@ def _energy_layers(node: JsonDict) -> tuple[JsonDict, JsonDict, JsonDict, bool, 
 
 
 def _excluded(node: JsonDict) -> bool:
+    from chem_compute_campaign.free_energy_checks import (
+        reaction_identity_issue,
+        reaction_source_layers,
+    )
+
     # A dissociated product may be the intended node on this reaction path.
-    if _selected_source_conflicts(node) or species_metric_issue(node) or energy_evidence_issue(
-        node, allow_dissociation=True
-    ):
+    if (_selected_source_conflicts(node) or species_metric_issue(node) or reaction_identity_issue(node)
+            or energy_evidence_issue(node, allow_dissociation=True)):
         return True
     if any(
         source.get("connectivity_verified", True) is not True
         or (source.get("dissociated") and node.get("identity_valid") is not True)
-        for source in energy_source_layers(node)
+        for source in reaction_source_layers(node)
     ):
         return True
     layers = _energy_layers(node)
@@ -439,6 +448,7 @@ def _excluded(node: JsonDict) -> bool:
     else:
         return False
     return (selected.get("connectivity_verified", True) is not True
+            or reaction_identity_issue(selected) is not None
             or species_metric_issue(selected) is not None
             or (bool(selected.get("dissociated")) and node.get("identity_valid") is not True)
             or energy_evidence_issue(selected, allow_dissociation=True) is not None)
@@ -474,17 +484,26 @@ def _thermal_node(node: JsonDict) -> bool:
 
 def _selected_source_conflicts(node: JsonDict) -> bool:
     """Check the declared quantity only. A separate parsed SCF can differ from G."""
-    source = node.get("energy_source")
-    if not isinstance(source, dict):
-        return False
-    for key in ("method", "energy_kind", "temperature_k", "reference_state", "geometry_hash",
-                "charge", "multiplicity", "atom_order", "constraints", "settings"):
-        if key in node and key in source and not _reference_matches(key, node[key], source[key]):
-            return True
-    if "energy_hartree" in source:
-        value = source["energy_hartree"]
-        if not _finite_number(value) or value != normalize_nodes([node])[0]["energy_hartree"]:
-            return True
+    from chem_compute_campaign.free_energy_checks import reaction_source_layers
+
+    fields = ("method", "energy_kind", "temperature_k", "reference_state", "geometry_hash",
+              "charge", "multiplicity", "atom_order", "constraints", "settings", "frame_id")
+    seen = {k: node[k] for k in fields if k in node}
+    selected = node.get("energy_source")
+    quantity = reaction_source_layers(selected) if isinstance(selected, dict) else []
+    for source in reaction_source_layers(node)[1:]:
+        for key in fields:
+            # A separately parsed SCF is not the thermal quantity selected for the table.
+            if (key in ("temperature_k", "energy_kind") and _thermal_node(node)
+                    and not any(source is item for item in quantity)):
+                continue
+            if key in source and not _reference_matches(key, seen.setdefault(key, source[key]), source[key]):
+                return True
+    for layer in quantity:
+        if "energy_hartree" in layer:
+            value = layer["energy_hartree"]
+            if not _finite_number(value) or value != normalize_nodes([node])[0]["energy_hartree"]:
+                return True
     return False
 
 
@@ -578,6 +597,11 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
 
 
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.free_energy_checks import (
+        reaction_identity_issue,
+        reaction_source_layers,
+    )
+
     nodes = arguments.get("nodes") or []
     identifiers = [node["label"] for node in nodes if "label" in node]
     identifiers.extend(arguments.get("required_labels") or [])
@@ -593,6 +617,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             status="BLOCK", side_effect_level="P0_readonly",
         )
     counts = Counter(str(node["label"]) for node in nodes if node.get("label"))
+    by_label = {node["label"]: node for node in nodes if node.get("label")}
     labels = set(counts)
     duplicate_labels = {label for label, count in counts.items() if count > 1}
     unusable = {
@@ -609,25 +634,27 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
         if not isinstance(expected, dict):
             conflicts[label] = ["invalid_reference_requirement"]
             continue
-        matches = [node for node in nodes if node.get("label") == label]
         fields = {"method", "charge", "multiplicity", "energy_kind", "geometry_hash", *expected}
         if expected.get("energy_kind") != "electronic":
             fields.add("temperature_k")
-        if len(matches) != 1:
-            conflicts[label] = ["ambiguous" if matches else "absent"]
+        if counts[label] != 1:
+            conflicts[label] = ["ambiguous" if counts[label] else "absent"]
         else:
-            sources = energy_source_layers(matches[0])
+            node = by_label[label]
+            sources = reaction_source_layers(node)
             mismatch = sorted(
                 key
                 for key in fields
                 if any(not _reference_matches(key, expected.get(key), source.get(key))
-                       for source in sources if source is matches[0] or key in source)
+                       for source in sources if source is node or key in source)
                 or (key == "geometry_hash" and any(
                     source.get("geometry_changed", False) is not False for source in sources
                 ))
             )
             if mismatch:
                 conflicts[label] = mismatch
+            elif label in unusable:
+                conflicts[label] = [reaction_identity_issue(node) or "reference_unusable"]
     labels.difference_update(conflicts)
     hypotheses = []
     coverage = {}
@@ -640,13 +667,28 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     declared = {}
     evidence_gaps = {}
     reference_users: dict[str, list[str]] = {label: [] for label in requirements}
+    roles: dict[str, set[str]] = {}
+    for hypothesis in arguments.get("hypotheses", []):
+        for field in ("barriers", "solvation", "controls"):
+            for label in hypothesis.get(field) or []:
+                roles.setdefault(label, set()).add(field)
+    ambiguous = {label: sorted(fields) for label, fields in roles.items() if len(fields) > 1}
+    # Existing barrier estimates need not have modes. A claimed saddle with
+    # explicit mode evidence must not silently pass as a minimum or vice versa.
+    invalid_saddles = {
+        label for label, fields in roles.items()
+        if "barriers" in fields and label in by_label and any(
+            "imaginary_modes" in layer and (type(layer["imaginary_modes"]) is not int or layer["imaginary_modes"] != 1)
+            for layer in reaction_source_layers(by_label[label])
+        )
+    }
     for hypothesis in arguments.get("hypotheses", []):
         name = hypothesis["name"]
         if name in declared:
             raise ValueError("duplicate_hypothesis_name")
         states = list(dict.fromkeys(hypothesis["required_labels"]))
         references = list(dict.fromkeys(hypothesis.get("references") or []))
-        for label in references:
+        for label in dict.fromkeys([*references, *(s for s in states if s in requirements)]):
             reference_users.setdefault(label, []).append(name)
         needed = list(dict.fromkeys([*states, *references]))
         declared[name] = set(needed)
@@ -657,7 +699,8 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
         review = {}
         for field in ("barriers", "solvation", "controls"):
             expected = list(dict.fromkeys(hypothesis.get(field) or []))
-            absent = [label for label in expected if label not in verified]
+            absent = [label for label in expected if label not in verified or label in ambiguous
+                      or (field == "barriers" and label in invalid_saddles)]
             review[field] = {
                 "status": "not_specified"
                 if not expected
@@ -726,7 +769,13 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
                 for label, count in distinguishing.most_common()
             ],
             "unverified_evidence": evidence_gaps,
+            "ambiguous_evidence_roles": ambiguous,
+            "invalid_barrier_modes": sorted(invalid_saddles),
             "excluded_nodes": sorted(unusable),
+            "identity_issues": {
+                label: reason for label in sorted(unusable)
+                if (reason := reaction_identity_issue(by_label[label]))
+            },
             "node_inventory": "not_evaluated"
             if not required
             else "incomplete"

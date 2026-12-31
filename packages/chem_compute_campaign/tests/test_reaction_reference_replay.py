@@ -1,0 +1,238 @@
+"""Cross-consumer checks on mapped products, independent controls and shared references."""
+
+from copy import deepcopy
+from itertools import count, permutations
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from chem_compute_campaign.result_cost import evaluate_efficiency
+
+FREE = "chem_compute_project_free_energy"
+FOLLOW = "chem_compute_campaign_plan_followups"
+MATRIX = "chem_compute_campaign_evidence_matrix"
+MISSING = "reaction_profile_missing_nodes"
+TABLE = "reaction_profile_energy_table"
+
+
+@pytest.fixture(scope="module")
+def invoke(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("reaction"))
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=root, CHEM_COMPUTE_EVIDENCE_ROOT=root,
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = count(2)
+
+        def call(name, args):
+            return call_mcp_tool(server, name, args, next(ids))
+
+        assert call("chem_compute_list_servers", {"compact": True})["status"] == "ok"
+        for name in (FREE, FOLLOW, MATRIX, MISSING, TABLE):
+            domain = "reaction-profile" if name in (MISSING, TABLE) else "compute"
+            schema = call("chem_compute_list_tools", dict(server=domain, tool=name, detail="full"))
+            assert schema["tools"][0]["inputSchema"]["properties"]
+
+        def route(name, args):
+            if name in (MISSING, TABLE):
+                spec = dict(server="reaction-profile", tool=name, arguments=args)
+                return call("chem_compute_call_tool", spec)["result"]
+            return call(name, args)
+
+        yield route
+
+
+def pathways():
+    doc = skill_example("chem-reaction-kinetics", MISSING, case="path-evidence")["arguments"]
+    doc["nodes"].append(dict(label="C", verified=True, evidence_ref="C.log"))
+    return doc
+
+
+def mapped():
+    return skill_example("chem-electrocatalysis", FREE, case="mapped-peroxide")
+
+
+@pytest.mark.parametrize(("numbers", "bonds", "issue"), [
+    ([8, 8, 1, 1], [[0, 2], [1, 3]], "dissociated"),
+    ([8, 8, 1, 1], [[1, 2], [1, 3]], "water_formed"),
+    ([8, 8, 1, 1], [[0, 1], [1, 2], [1, 3]], "hydrogen_transfer"),
+    ([8, 8, 1], [[0, 1], [0, 2]], "missing_hydrogen"),
+    ([8, 1, 8, 1], [[0, 1], [0, 2], [1, 3]], "atom_order_changed"),
+    ([8, 8, True, 1], [], "atom_mapping_unverified"),
+    ([8, 8, 1, 1], [[0, 4]], "atom_mapping_unverified"),
+])
+def test_mapped_product_matches_before_consumption(invoke, numbers, bonds, issue):
+    doc = mapped()
+    assert invoke(FREE, doc)["rows"][0]["delta_g_ev"] == pytest.approx(-0.875)
+    trajectory = doc["states"][0]["trajectory"]
+    # Stale graph_preserved cannot override a changed endpoint.
+    trajectory["final"].update(atomic_numbers=numbers, bonds=bonds)
+    rejected = invoke(FREE, doc)
+    assert rejected["status"] == "blocked" and rejected["blockers"] == [f"target_{issue}:peroxide"]
+    inventory = pathways()
+    inventory["nodes"][1].update(trajectory=trajectory)
+    response = invoke(MISSING, inventory)
+    assert response["missing"] == ["P"] and response["identity_issues"] == {"P": f"target_{issue}:P"}
+    trajectory["final"] = deepcopy(trajectory["initial"])
+    assert invoke(MISSING, inventory)["mechanism_evidence"] == "ready_for_review"
+
+
+def test_anchor_motion_is_distinct_from_chemical_change_and_site_assignment(invoke):
+    inventory = pathways()
+    node = inventory["nodes"][0]
+    node.update(site="top", endpoint_contact_state="no_contact")
+    assert invoke(MISSING, inventory)["identity_issues"] == {node["label"]: "target_surface_contact_lost"}
+    doc = skill_example("chem-electrocatalysis", FREE, case="adsorption-backfill")
+    row = doc["states"][0]
+    t = row["trajectory"]
+    t.update(events=[dict(frame=1, changes=["anchor_switch", "site_migration"])],
+             endpoint_contact_state="contacted")
+    t["final"]["site"] = "bridge"
+    assert invoke(FREE, doc)["status"] == "ok"
+    row["site"] = "top"
+    assert "target_site_mismatch" in str(invoke(FREE, doc)["blockers"])
+    row["site"] = "bridge"
+    good = invoke(FREE, doc)
+    assert good["status"] == "ok"
+    for change in (dict(events=[dict(frame=1, changes=["possible_proton_transfer"])]),
+                   dict(endpoint_contact_state="no_contact"), dict(final=dict(bonds=[], short=[[1, 2]]))):
+        copy = deepcopy(doc)
+        copy["states"][0]["trajectory"].update(change)
+        assert invoke(FREE, copy)["status"] == "blocked"
+    task = skill_example("chem-reaction-kinetics", FOLLOW, case="adsorption-che-grid")
+    task["task"]["handoff"]["periodic_state"]["free_energy"] = good
+    signed = good["rows"][0]
+    for change in (dict(charge=True), dict(sites={"M": True}), dict(sites={"other": 1}),
+                   dict(endpoint_contact_state="no_contact"), dict(acceptance_withdrawn=True)):
+        signed["energy_source"] = change
+        result = invoke(FOLLOW, task)
+        assert result["status"] == "BLOCK" and not result["required_followups"]
+    del signed["energy_source"]
+    assert invoke(FOLLOW, task)["required_followups"][0]["evaluated_conditions"] == 4
+
+
+def test_raw_observation_does_not_restore_withdrawn_reference(invoke):
+    doc = skill_example("chem-electrocatalysis", FREE, case="adsorption-backfill")
+    refs = doc["states"][0]["static_sources"]["references"]
+    original = refs["H2"]
+    for kind in ("total_energy", "e_0_energy"):
+        point = dict(original, energy_kind=kind, source={"acceptance_withdrawn": True})
+        request = dict(task=dict(task_id="ref", gate_status="PASS", task_family="periodic_review", handoff=point))
+        obs = invoke(FOLLOW, request)["required_followups"][0]
+        key = "energy_ev" if kind == "total_energy" else "energy_sigma0_ev"
+        assert obs[key] == original["energy_ev"]
+        assert obs["acceptance_withdrawn"] and not obs["original_species_metric_eligible"]
+        assert not obs["scientific_qualification_passed"]
+        if kind == "total_energy":
+            refs["H2"] = obs
+            assert invoke(FREE, doc)["status"] == "blocked"
+        point["electronic_converged"] = False
+        assert invoke(FOLLOW, request)["status"] == "BLOCK"
+    refs["H2"] = original
+    assert invoke(FREE, doc)["status"] == "ok"
+
+
+def test_static_summary_retains_limits_on_original_species(invoke):
+    summary = dict(completed=True, source_sha256="a" * 64, error_markers=[], energy_sigma0_ev=-1)
+    assessment = dict(stage="static", status="accepted", scientific_qualification_passed=True,
+                      electronic=dict(last_cycle_converged=True, energy_sigma0_ev=-1), summary=summary)
+    request = dict(task=dict(task_id="sample", gate_status="PASS", task_family="periodic_review",
+                             handoff=assessment))
+    assert invoke(FOLLOW, request)["required_followups"][0]["scientific_qualification_passed"]
+    for change in (dict(acceptance_withdrawn=True), dict(original_species_metric_eligible=False),
+                   dict(identity_retained=False), dict(accepted=0)):
+        assessment["summary"] = summary | change
+        observation = invoke(FOLLOW, request)["required_followups"][0]
+        assert observation["energy_sigma0_ev"] == -1
+        assert not observation["scientific_qualification_passed"]
+        assert not observation["original_species_metric_eligible"]
+    assessment["summary"] = summary | dict(electronic_converged=False)
+    assert invoke(FOLLOW, request)["status"] == "BLOCK"
+
+
+def test_three_paths_share_one_reference_and_have_separate_controls(invoke):
+    doc = pathways()
+    names = ["path-A", "path-B", "path-C"]
+    doc["hypotheses"] = [dict(doc["hypotheses"][0], name=n) for n in names]
+    ref = doc["nodes"][2]
+    for change in (dict(acceptance_withdrawn=True), dict(source={"accepted": False}),
+                   dict(source={"accepted": 1}), dict(summary={"acceptance_withdrawn": True}),
+                   dict(parsed={"geometry_hash": "different"}), dict(energy_source={"charge": False})):
+        dirty = deepcopy(doc)
+        dirty["nodes"][2].update(change)
+        result = invoke(MISSING, dirty)
+        assert result["status"] == "BLOCK" and result["missing"] == ["ref"]
+        assert result["affected_hypotheses"] == {"ref": names}
+        assert result["reference_usage"]["ref"] == dict(
+            hypotheses=names, verified=False, requirements_matched=False,
+        )
+        table = invoke(TABLE, dict(nodes=[dict(dirty["nodes"][2], energy_hartree=-2)],
+                                   reference_requirements=dirty["reference_requirements"]))
+        assert table["status"] == "BLOCK" and not table["table"]
+    ref["attempts"] = [dict(acceptance_withdrawn=True)]
+    result = invoke(MISSING, doc)
+    assert result["status"] == "PASS" and result["mechanism"] == "not_evaluated"
+    for key in ("barriers", "solvation", "controls"):
+        missing = deepcopy(doc)
+        del missing["hypotheses"][1][key]
+        partial = invoke(MISSING, missing)
+        assert partial["status"] == "REVIEW" and partial["mechanism_evidence"] == "insufficient_evidence"
+        assert partial["hypotheses"][1]["review"][key]["status"] == "not_specified"
+    for n in (0, 2, True):
+        invalid = deepcopy(doc)
+        next(r for r in invalid["nodes"] if r["label"] == "TS")["imaginary_modes"] = n
+        result = invoke(MISSING, invalid)
+        assert result["status"] == "REVIEW" and result["invalid_barrier_modes"] == ["TS"]
+    doc["hypotheses"][0].update(barriers=["R"], controls=["R"], solvation=["R"])
+    ambiguous = invoke(MISSING, doc)
+    assert ambiguous["ambiguous_evidence_roles"] == {"R": ["barriers", "controls", "solvation"]}
+    assert ambiguous["status"] == "REVIEW" and ambiguous["mechanism"] == "not_evaluated"
+
+
+def test_reuse_denominator_and_withdrawal_scope(invoke):
+    doc = skill_example("chem-reaction-kinetics", MATRIX, case="reference-replacement")
+    first, second, _ = doc["efficiency"]["reuse"]
+    assert invoke(MATRIX, doc)["efficiency"]["verified_reuse"]["final_rate"] == 0.5
+    second["replaced"] = True
+    doc["efficiency"]["reuse"].extend([deepcopy(first), dict(first, demand_id="other", source_system_id="independent")])
+    assert invoke(MATRIX, doc)["efficiency"]["verified_reuse"]["yes"] == 3
+    doc["tasks"] = [dict(system_id="radical", task_id="old", attempt=1, acceptance_withdrawn=True,
+                         result_id=first["result_id"], withdrawal_source_ref="review", state="DONE",
+                         submitted=True, accepted=True, gate_status="PASS")]
+    withdrawn = invoke(MATRIX, doc)["efficiency"]
+    assert withdrawn["verified_reuse"]["n"] == 3 and withdrawn["verified_reuse"]["yes"] == 1
+    doc["tasks"][0]["system_id"] = "other"
+    assert invoke(MATRIX, doc)["efficiency"]["verified_reuse"]["yes"] == 3
+    doc["tasks"][0]["scheduler_state"] = "RUNNING"
+    assert invoke(MATRIX, doc)["efficiency"]["verified_reuse"]["pending"] == 1
+    doc["tasks"] = []
+    second["source"] = dict(summary={"acceptance_withdrawn": True})
+    assert invoke(MATRIX, doc)["efficiency"]["verified_reuse"]["yes"] == 1
+    del second["source"]
+    del second["result_id"]
+    pending = invoke(MATRIX, doc)["efficiency"]
+    assert pending["reuse"]["yes"] == 3 and pending["verified_reuse_with_result_id"] == 2
+    assert pending["verified_reuse"]["bounds"] == [2 / 3, 1]
+    assert pending["verified_reuse"]["final_rate"] is None
+    assert evaluate_efficiency([], dict(closed=True, reuse=[]))["verified_reuse"]["final_rate"] is None
+
+
+def test_reuse_rejects_ambiguous_geometry_and_ineligible_species_in_any_order():
+    first = dict(demand_id="a", result_id="r", source_system_id="p", eligible=True, verified=True,
+                 replaced=True, geometry_hash="g", settings={"mask": [True]})
+    second = dict(first, demand_id="b", settings={"mask": [1]})
+    third = dict(first, demand_id="c", result_id="independent")
+    for rows in permutations([first, second, third]):
+        result = evaluate_efficiency([], dict(closed=True, reuse=rows))
+        assert result["reuse_source_conflicts"] == ["a", "b"]
+        assert result["verified_reuse"]["bounds"] == [1 / 3, 1]
+    for change in (dict(original_species_metric_eligible=False), dict(source={"geometry_hash": "other"}),
+                   dict(identity_retained=False), dict(state="withdrawn"), dict(electronic_converged=False)):
+        result = evaluate_efficiency([], dict(closed=True, reuse=[first | change]))
+        assert result["verified_reuse"]["final_rate"] == 0
+    pending = evaluate_efficiency([], dict(closed=True, reuse=[dict(first, accepted_s=11, observed_s=10)]))
+    assert pending["verified_reuse"]["pending"] == 1
+    unchecked = evaluate_efficiency([], dict(closed=True, reuse=[dict(first, replaced=False, verified=None)]))
+    assert unchecked["reuse"]["pending"] == unchecked["verified_reuse"]["pending"] == 1
+    with pytest.raises(ValueError, match="ambiguous_reuse"):
+        evaluate_efficiency([dict(system_id="a", state="DONE", accepted=True, attempt=1, result_id="fresh")],
+                            dict(reuse=[first]))

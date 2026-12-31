@@ -47,6 +47,25 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 在状态和比较层使用 `electronic` 或 `gibbs`，原始电子能类型写在各静态来源内。电子能比较需明确给零振动项。Gibbs 计算允许有依据的零修正，见 `zero_frequency_correction_states`，模型不会据此确认做过振动计算。缺修正或末态物种改变时，先单独读取已收敛的电子能，再依据实际物种补齐所需项。
 
+## 过氧化氢的原子映射和氢归属
+
+下面用合成数据检查完整 H₂O₂。两个端点的 `atomic_numbers` 按相同顺序列出整张分子图，`bonds` 用从 0 开始的索引。若轨迹只记录吸附物的全体系索引，应提供对应的完整原子顺序，不能直接套用局部编号。按原始帧核对原子映射和周期边界后，再比较连接图。
+
+```json mcp=chem_compute_project_free_energy case=mapped-peroxide
+{
+  "method_profile":"synthetic", "temperature_k":298,
+  "reference_stoichiometry":{"peroxide":{"H2":-1,"O2":-1}},
+  "states":[{"state_id":"peroxide","method_profile":"synthetic","temperature_k":298,
+    "net_formula":"H2O2","charge":0,"unit":"eV","delta_static_ev":-1,
+    "delta_frequency_ev":0.125,"delta_reference_ev":0,"evidence":["synthetic graph"],
+    "trajectory":{"identity":"graph_preserved","retain_original_label":true,
+      "initial":{"atomic_numbers":[8,8,1,1],"bonds":[[0,1],[0,2],[1,3]]},
+      "final":{"atomic_numbers":[8,8,1,1],"bonds":[[0,1],[0,2],[1,3]]}}}]
+}
+```
+
+预期合计 −0.875 eV。删掉末态 O–O 键得到两个片段，改为 `[[1,2],[1,3]]` 时可识别水分子片段，两种情况分别返回 `target_dissociated` 和 `target_water_formed`。保留原始完整态与重排后的观测量，重排态单独命名并重新核对物种。换锚和位点迁移可保持内部连接，若声明了特定位点，还要核对末态 `site`。接触丢失不能单独证明解离。用独立 DFT 终态验证模型的结构判定。
+
 ## 混合候选批次与氢吸附参考
 
 单独复核已收敛且带有 `dissociated=true` 的 `total_energy` 时，`periodic_review` 可返回电子能并标注 `original_species_metric_eligible=false`。下例中将 H₂ 静态参照单独按此条件送审，保留该数值和来源后原样回填，应阻断 H₂ 参照的使用。换回已核对的完整分子参照才能继续。SCF 失败或缺少输出时没有可回填的电子能。
