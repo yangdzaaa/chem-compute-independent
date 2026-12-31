@@ -517,9 +517,14 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
   if ((label === "提交" || label === "提交预览") && outcome === "planned") {
     return { text: "提交预览已生成，未提交作业。", severity: "success", pending: false };
   }
+  if (label === "恢复 / 下一轮" && outcome === "planned")
+    return { text: "仅预览恢复方案，未创建下一轮，未提交。", severity: "success", pending: false };
   if (label === "恢复 / 下一轮" && ["inputs_recovered", "prepared"].includes(outcome) &&
       result.submission_performed === false && result.task_id) {
-    return { text: `已恢复输入：${result.task_id}，未提交。请打开下一轮，检查输入后再提交。`, severity: "success", pending: false };
+    if (result.recovery_reused === true)
+      return { text: `复用已有下一轮：${result.task_id}，本次未提交。打开该任务核对当前状态。`, severity: "success", pending: false };
+    const step = outcome === "inputs_recovered" ? "已恢复输入" : "已准备下一轮";
+    return { text: `${step}：${result.task_id}，未提交。请打开下一轮核对准备状态。`, severity: "success", pending: false };
   }
   const scheduler = Array.isArray(result.scheduler_states) ? result.scheduler_states.map(formatStatus).join("、") : "";
   return { text: `${label}：已完成${scheduler ? ` · ${scheduler}` : ""}。${label === "读取日志" ? "日志已更新到下方“日志与产物”。" : label === "查询状态" ? "下方显示最近一次实际查询结果。" : ""}`, severity: "success", pending: false };

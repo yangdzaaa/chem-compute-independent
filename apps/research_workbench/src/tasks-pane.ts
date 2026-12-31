@@ -24,6 +24,27 @@ function sealedInput(task: Task, root: string) {
     return { path, name, sha, extension, engine };
 }
 
+// Recovering original files can produce a "prepared" lifecycle stage without a submission plan.
+function recoveryStep(task: Task) {
+  if (!task.lineage?.parent_task_id || !task.lineage.parent_calculation_id) return;
+  if (task.submission_uncertain)
+    return { label: "提交待核对", guide: "先用“核对提交”查明原回执，不要重复提交。" };
+  if (task.pending_operations?.submit || task.pending_operations?.prepare)
+    return { label: "操作中", guide: "等待本次操作回执，不要重复操作。" };
+  if (task.job_ids?.length || task.job_id || task.local_run_id) {
+    const state = task.backend === "local" ? formatStatus(task.local_process_status || task.phase)
+      : jobGroup(task)?.summary || (task.scheduler?.identity_verified === true
+        ? formatStatus(task.scheduler.state) : "作业状态待核对");
+    return { bound: true, label: "已绑定 · " + state, guide: "查看原运行记录，不要重复提交。" };
+  }
+  if (task.checked_version && !task.check_stale && task.available_actions?.includes("submit") &&
+      !taskActionReason(task, "submit"))
+    return { label: "已有检查版本", guide: "可沿用当前检查版本，点“预览提交”核对计划，不会提交。" };
+  if (task.phase === "prepared" && !task.checked_version && task.lineage.recovery_mode === "original" &&
+      task.available_actions?.includes("prepare") && !taskActionReason(task, "prepare"))
+    return { label: "已恢复输入 · 待准备", guide: "在本任务点“准备新运行”生成检查版本。“检查已保存输入”只读，不更新版本。" };
+}
+
 function taskStage(task: Task): string {
   return snapshotOnly(task) ? "文件快照" : formatStatus(task.phase || task.stage || task.status);
 }
@@ -83,7 +104,10 @@ const actions = [
 const missing = formatText;
 interface OperationView { label: string; previewVersion?: string; envelope: Record<string, any>; pending: boolean; timer?: ReturnType<typeof setTimeout> }
 
+interface RecoveryOrigin { parent: string; childCalculation: string; filter: string; page: number; open: boolean }
+
 export class TasksPane {
+  private recoveryOrigin?: RecoveryOrigin;
   private tasks: Task[] = [];
   private selectedId: string | null = null;
   private loading: Promise<void> | null = null;
@@ -144,12 +168,13 @@ export class TasksPane {
     this.filter.type = "search";
     this.filter.placeholder = "任务、作业号、标签或异常";
     this.filter.setAttribute("aria-label", "筛选任务");
-    this.filter.oninput = () => { this.compared.clear(); this.page = 0; this.render(); };
+    this.filter.oninput = () => { this.selectionRevision++; this.compared.clear(); this.page = 0; this.render(); };
     this.count.setAttribute("aria-live", "polite");
     toolbar.append(refresh, this.filter, this.count);
     for (const group of ["待回收", "已回收", "已回收有分析值", "中断与恢复"]) {
       const button = document.createElement("button");
       button.onclick = () => {
+        this.selectionRevision++;
         this.collection = this.collection === group ? "" : group;
         this.compared.clear();
         if (this.collection === "中断与恢复" || this.collection === "已回收有分析值") this.comparison.open = true;
@@ -348,7 +373,8 @@ export class TasksPane {
     });
   }
 
-  private choose(task: Task): void {
+  private choose(task: Task, origin?: RecoveryOrigin): void {
+    this.recoveryOrigin = origin;
     this.selectionRevision++;
     this.selectedId = this.id(task);
     this.selectResult(this.selectedId);
@@ -439,14 +465,14 @@ export class TasksPane {
     const recovery = this.collection === "中断与恢复";
     const exporting = this.collection === "已回收有分析值";
     const update = exporting ? this.comparisonTools(rows) : undefined;
-    const children = new Map<string, string[]>();
+    const children = new Map<string, Task[]>();
     if (recovery) {
       for (const row of this.tasks) {
         const parent = row.lineage?.parent_task_id, calculation = row.lineage?.parent_calculation_id;
         if (!parent || !calculation || parent === this.id(row)) continue;
         const key = JSON.stringify([taskEngine(row), parent, calculation]);
-        const ids = children.get(key) || [];
-        ids.push(this.id(row)); children.set(key, ids);
+        const relatives = children.get(key) || [];
+        relatives.push(row); children.set(key, relatives);
       }
     }
     const progress = page.map(progressReading);
@@ -480,8 +506,12 @@ export class TasksPane {
       cell.append(button);
       if (recovery) {
         const key = JSON.stringify([taskEngine(t), this.id(t), t.calculation_id]);
-        for (const value of [taskEngine(t) || "—", taskStage(t), interruption(t), this.recoveryAdvice(t, children.get(key) || [])])
+        const next = children.get(key) || [];
+        for (const value of [taskEngine(t) || "—", taskStage(t), interruption(t)])
           row.insertCell().textContent = value;
+        const advice = row.insertCell();
+        advice.textContent = this.recoveryAdvice(t, next.map(item => this.id(item)));
+        if (this.listConfirmed) for (const item of next) advice.append(this.relativeLink(t, item, false));
         continue;
       }
       const obs = t.review?.observations || {};
@@ -640,7 +670,9 @@ export class TasksPane {
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
-      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState)}`;
+      const stage = snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState);
+      const step = recoveryStep(task);
+      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${step && !step.bound ? step.label : stage}`;
       if (task.backend !== "local" && task.scheduler?.query_status === "unverified" && !jobGroup(task))
         button.textContent += " · 记录身份待核对";
       const alert = analysisAlert(task);
@@ -805,6 +837,12 @@ export class TasksPane {
       group ? `作业组 · ${group.summary} · ${formatLocalTime(observation.observed_at || observation.updated_at)}` :
       !jobId ? formatStatus(task.phase || task.status) :
       `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
+    const nextStep = this.listConfirmed && !this.receiptsUnavailable &&
+      this.api.project?.availability !== "unavailable" && !pending?.pending && recoveryStep(task);
+    if (nextStep) {
+      const label = nextStep.bound ? "已绑定 · " + headline.textContent : nextStep.label;
+      headline.textContent = `下一轮 ${this.id(task)} · ${label}。${nextStep.guide}`;
+    }
     const alert = analysisAlert(task);
     if (alert) headline.textContent += " · 已存分析：" + alert;
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);
@@ -844,24 +882,67 @@ export class TasksPane {
     this.renderOperation();
   }
 
+  private linked(parent: Task, child: Task): boolean {
+    return !!parent.calculation_id && parent.calculation_id === child.lineage?.parent_calculation_id &&
+      this.id(parent) === child.lineage.parent_task_id && taskEngine(parent) === taskEngine(child);
+  }
+
   private addRelatives(task: Task): void {
     if (!this.listConfirmed) return;
-    const linked = (parent: Task, child: Task) =>
-      parent.calculation_id && parent.calculation_id === child.lineage?.parent_calculation_id &&
-      this.id(parent) === child.lineage.parent_task_id && taskEngine(parent) === taskEngine(child);
     for (const row of this.tasks) {
-      const id = this.id(row);
-      if (!id || id === this.id(task)) continue;
-      const source = linked(row, task);
-      if (!source && !linked(task, row)) continue;
-      const mode = (source ? task : row).lineage.recovery_mode;
-      const input = mode === "original" ? "原始输入" : mode === "final_geometry" ? "最终结构" : "恢复";
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = [source ? "返回来源任务" : "打开下一轮", input, id, formatStatus(row.phase || row.status)].join(" · ");
-      button.onclick = () => void this.selectTask(id);
-      this.detail.append(button);
+      if (!this.id(row) || this.id(row) === this.id(task)) continue;
+      if (this.linked(row, task)) this.detail.append(this.relativeLink(row, task, true));
+      else if (this.linked(task, row)) this.detail.append(this.relativeLink(task, row, false));
     }
+  }
+
+  private relativeLink(parent: Task, child: Task, back: boolean): HTMLButtonElement {
+    const button = document.createElement("button");
+    const mode = child.lineage.recovery_mode;
+    const input = mode === "original" ? "原始输入" : mode === "final_geometry" ? "最终结构" : "恢复";
+    const row = back ? parent : child;
+    button.type = "button";
+    button.textContent = [back ? "返回来源任务" : "打开下一轮", input, this.id(row), recoveryStep(row)?.label || taskStage(row)].join(" · ");
+    button.disabled = this.api.project?.availability === "unavailable";
+    button.onclick = async () => {
+      const revision = ++this.selectionRevision;
+      const origin = !back && this.collection === "中断与恢复" ? {
+        parent: this.runKey(parent), childCalculation: child.calculation_id, filter: this.filter.value,
+        page: this.page, open: this.comparison.open
+      } : undefined;
+      await this.refresh();
+      if (this.closed || revision !== this.selectionRevision || !this.listConfirmed ||
+          this.api.project?.availability === "unavailable") return;
+      // A restored project can reuse task IDs. Re-resolve both ends, not just the clicked ID.
+      const from = this.tasks.find(t => this.id(t) === this.id(parent));
+      const next = this.tasks.find(t => this.id(t) === this.id(child));
+      if (!from || !next || !this.linked(from, next) || next.lineage.recovery_mode !== mode ||
+          this.runKey(from) !== this.runKey(parent) || this.runKey(next) !== this.runKey(child)) {
+        const selected = back ? child : parent, current = back ? next : from;
+        if (this.selectedId === this.id(selected) && current && this.runKey(current) !== this.runKey(selected)) {
+          this.selectedId = null;
+          this.selectResult(null);
+          this.render();
+        }
+        this.notify("来源或下一轮任务已变化，未跳转。请重新核对。", true);
+        return;
+      }
+      const saved = this.recoveryOrigin;
+      // Explicit preparation changes checked_version, not the child's calculation.
+      // Keep the return filter only for that same child; the click still checks both full versions above.
+      const restore = back && saved?.parent === this.runKey(from) && next.calculation_id &&
+        saved.childCalculation === next.calculation_id ? saved : undefined;
+      this.collection = restore ? "中断与恢复" : "";
+      this.filter.value = restore?.filter || "";
+      this.page = restore?.page || 0;
+      this.comparison.open = !!restore?.open;
+      this.compared.clear();
+      if (restore && !this.filtered().includes(from)) {
+        this.collection = ""; this.filter.value = ""; this.page = 0; this.comparison.open = false;
+      }
+      this.choose(back ? from : next, origin);
+    };
+    return button;
   }
 
   private structurePair(task: Task) {
@@ -1333,13 +1414,17 @@ export class TasksPane {
         if (!window.confirm(`取消任务 ${key} 已登记的集群作业 ${job}？`)) return;
         actionArguments.job_id = job;
       }
+      const previewRecovery = action === "recover" && actionArguments.execute === false;
       if (action === "recover" && !Object.prototype.hasOwnProperty.call(actionArguments, "recovery_mode")) {
         const sources = ["本次原始输入", "已回收的最终结构"];
+        const children = this.tasks.filter(row => this.id(row) !== key && this.linked(task, row)).map(row => this.id(row));
         const choice = await InputDialog.getItem({
-          title: "从选定父计算创建新运行",
-          label: `父计算：${task.calculation_id || task.run_id || task.current_run_id || this.id(task)}。新运行使用独立目录，父输入和产物保持原样。` +
-            (jobGroup(task) ? "此操作按整项计算准备输入，不会只重试某个作业成员，也不会提交。" : ""),
-          items: sources, current: 0, okLabel: "创建新运行", cancelLabel: "取消"
+          title: previewRecovery ? "预览恢复方案" : "从选定父计算创建新运行",
+          label: `父计算：${task.calculation_id || task.run_id || task.current_run_id || key}。` +
+            (children.length ? `已有下一轮：${children.join("、")}。可取消并打开已有任务核对。` : "") +
+            (previewRecovery ? "只预览，不创建下一轮，不提交。" : "新运行使用独立目录，保留父输入和产物，不提交。") +
+            (jobGroup(task) ? "范围为整项计算，不是单个作业成员。" : ""),
+          items: sources, current: 0, okLabel: previewRecovery ? "预览恢复方案" : "创建新运行", cancelLabel: "取消"
         });
         if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||
             this.operations.get(key)?.pending) return;
@@ -1355,7 +1440,11 @@ export class TasksPane {
           throw new Error("任务来源、运行或操作条件已变化。未执行，请刷新后核对。");
         if (action === "recover") {
           if (this.recoveryWarning(current) !== priorRecovery) throw new Error("恢复回执已变化，未执行。请先刷新核对。");
-          if (priorRecovery && !window.confirm(`${priorRecovery}\n确认从 ${key} 继续创建：${actionArguments.new_task_id || "另一项独立运行"}？`)) return;
+          if (priorRecovery) {
+            const prompt = previewRecovery ? `确认仅预览 ${key} 的恢复方案？` :
+              `确认从 ${key} 继续创建：${actionArguments.new_task_id || "另一项独立运行"}？`;
+            if (!window.confirm(`${priorRecovery}\n${prompt}`)) return;
+          }
         }
         if (!artifacts && action !== "cancel" && this.dirty()) throw new Error("新增未保存输入草稿，未执行。");
       }

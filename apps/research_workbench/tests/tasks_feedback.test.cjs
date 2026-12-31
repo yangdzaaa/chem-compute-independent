@@ -1321,3 +1321,96 @@ test("a single unverified observation remains searchable without claiming a task
   assert.deepEqual([...categories({...row,scheduler:{state:"RUNNING",query_status:"unverified"}})],["attention"]);
   assert.deepEqual([...categories({...row,backend:"local",local_process_status:"running"})],["running"]);
 });
+
+test("opening an existing preparation from timeout review rechecks both ends before switching", async () => {
+  const parent = {task_id:"late",title:"water",engine:"orca",calculation_id:"calc.A",phase:"timeout",
+    scheduler_terminal_confirmed:true,scheduler:{state:"TIMEOUT",identity_verified:true},
+    task_card:{failure_codes:["scheduler_time_limit"]},available_actions:["recover"]};
+  const child = {task_id:"again",title:"water",engine:"orca",calculation_id:"calc.B",phase:"prepared",
+    lineage:{parent_task_id:"late",parent_calculation_id:"calc.A",recovery_mode:"original"}};
+  const nodes = el => [el,...el.children.flatMap(nodes)];
+  for (const change of ["target","parent","relation","correct","direct"]) {
+    let tasks = [parent, child], writes = 0;
+    const notices = [];
+    const pane = new TasksPane(new Element("section"),{project:{id:"demo"},get:async()=>({tasks}),
+      request:async()=>{writes++;}},msg=>notices.push(msg),()=>false,()=>{});
+    await pane.refresh();
+    pane.filter.value = "water"; pane.filter.oninput();
+    pane.collectionFilters.get("中断与恢复").onclick();
+    if (change!=="direct") nodes(pane.compareTable).find(el=>el.tagName==="button" && el.textContent==="late").onclick();
+    const open = nodes(change==="direct" ? pane.compareTable : pane.detail).find(el=>el.tagName==="button" && el.textContent.startsWith("打开下一轮"));
+    if (change==="target") tasks = [parent,{...child,calculation_id:"replacement"}];
+    if (change==="parent") tasks = [{...parent,calculation_id:"replacement"},child];
+    if (change==="relation") tasks = [parent,{...child,lineage:{...child.lineage,parent_task_id:"elsewhere"}}];
+    open.onclick(); await settle();
+    if (change!=="correct" && change!=="direct") {
+      assert.notEqual(pane.taskId,"again",change);
+      if (change==="parent") assert.equal(pane.taskId,null);
+      assert.match(notices.join(" "),/变化/);
+    } else {
+      assert.equal(pane.taskId,"again");
+      if (change==="direct") {
+        tasks = [parent,{...child,checked_version:"new-ready-plan",can_submit:true}];
+        await pane.refresh();
+      }
+      nodes(pane.detail).find(el=>el.tagName==="button" && el.textContent.startsWith("返回来源任务")).onclick();
+      await settle();
+      assert.equal(pane.taskId,"late");
+      assert.equal(pane.comparison.open,change==="direct");
+    }
+    assert.equal(pane.collection,"中断与恢复");
+    assert.equal(pane.filter.value,"water");
+    assert.equal(writes,0);
+  }
+});
+
+test("recovery plans, restored bytes, reviewed preparations and bound runs are not interchangeable", async () => {
+  const feedback = result => presentation.operationFeedback("恢复 / 下一轮", {status:"completed",result}).text;
+  assert.match(feedback({status:"planned",submission_performed:false}), /仅预览.*未创建.*未提交/);
+  assert.match(feedback({status:"inputs_recovered",task_id:"again",recovery_reused:true,submission_performed:false}),
+    /复用.*again.*本次未提交/);
+  const source = {task_id:"late",phase:"timeout",engine:"gaussian",calculation_id:"original"};
+  const input = {task_id:"again",phase:"prepared",engine:"gaussian",calculation_id:"retry",
+    lineage:{parent_task_id:"late",parent_calculation_id:"original",recovery_mode:"original"},
+    checked_version:null,check_status:"not_checked",available_actions:["status","history","check","prepare"],
+    can_submit:false,job_ids:[]};
+  const ready = {...input,checked_version:"review",check_status:"ready",can_submit:true,
+    available_actions:[...input.available_actions,"submit"]};
+  let row = input;
+  const pane = new TasksPane(new Element("section"),{get:async()=>({tasks:[source,row]})},()=>{},()=>false,()=>{});
+  await pane.selectTask("late");
+  assert.match(pane.detail.textContent,/打开下一轮.*again.*已恢复输入.*待准备/);
+  await pane.selectTask("again");
+  assert.match(pane.detail.textContent,/准备新运行.*检查已保存输入.*只读/);
+  row = ready; await pane.refresh();
+  assert.match(pane.detail.textContent,/沿用.*预览提交/);
+  row = {...ready,submission_uncertain:true}; await pane.refresh();
+  assert.match(pane.detail.textContent,/核对提交.*不要重复/);
+  assert.doesNotMatch(pane.detail.textContent,/沿用.*预览提交/);
+  row = {...ready,job_ids:["fake"],job_id:"fake",scheduler:{state:"RUNNING",identity_verified:true}}; await pane.refresh();
+  assert.match(pane.detail.textContent,/已绑定.*运行中/);
+  assert.doesNotMatch(pane.detail.textContent,/沿用.*预览提交/);
+});
+
+test("recovery source picker makes a preview distinct from creating another run", async () => {
+  const source = {task_id:"late",phase:"timeout",engine:"gaussian",calculation_id:"original",
+    available_actions:["recover"]};
+  const child = {...source,task_id:"saved",calculation_id:"child",phase:"prepared",
+    lineage:{parent_task_id:"late",parent_calculation_id:"original",recovery_mode:"original"}};
+  const old = {...child,task_id:"unrelated",lineage:{...child.lineage,parent_calculation_id:"older"}};
+  const pane = new TasksPane(new Element("section"),{get:async()=>({tasks:[source,child,old]})},()=>{},()=>false,()=>{});
+  await pane.selectTask("late");
+  const saved = chooseInput, choices = [];
+  try {
+    chooseInput = async options => { choices.push(options); return {button:{accept:false}}; };
+    pane.argumentsEditor.value = '{"execute":false}';
+    await pane.act(source,"recover");
+    pane.argumentsEditor.value = '{}';
+    await pane.act(source,"recover");
+    assert.match(choices[0].okLabel,/预览/);
+    assert.match(choices[0].label,/不创建.*不提交/);
+    assert.match(choices[1].okLabel,/创建/);
+    assert.match(choices[1].label,/已有下一轮.*saved/);
+    assert.doesNotMatch(choices[1].label,/unrelated/);
+  } finally { chooseInput=saved; }
+});
