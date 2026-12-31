@@ -357,7 +357,9 @@ class ProjectAnalysisService:
                     links = summary["followup_review"]
                     receipt["followup_status"] = links["status"]
                     if links["status"] == "linked":
-                        receipt["ensemble_templates"] = ensemble_templates(links, receipt)
+                        templates = ensemble_templates(links, receipt)
+                        if templates:
+                            receipt["ensemble_templates"] = templates
                         if "single_point_model" not in links:
                             receipt["single_point_template"] = frequency_upgrade_template(receipt["path"], receipt["sha256"])
                     else:

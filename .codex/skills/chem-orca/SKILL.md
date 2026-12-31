@@ -557,3 +557,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 **按原子序保留质量。** 保存振动场景后用 `export_data`，设 `format:"xyz"` 和 `output_path:"mode.extxyz"`，可按 `parameters.frame_index` 单选。扩展文件的 `source_index` 是来源零基序号，有完整输入证据时 `masses` 为 Da；普通 .xyz 不保留这些字段。显示振幅和帧因子仅复现图形，不是分子动力学轨迹。
 
 **有质量列的构象输入。** `conformer_inputs` 会在 `mass_record` 保留扩展 XYZ 的原序质量和打印精度。标准质量按文件精度和 ASE 当前/历史默认值对照；不同并不自动等于特定同位素。核对 `nondefault_source_indices` 和 `atom_map`，必要时先 `review_only:true`。常规构象输入不会把来源质量写入量化输入；非默认质量时，只有明确同意舍弃这些质量、仅转几何，才将该文件回执的 `source_sha256` 填到 `parameters.geometry_only_mass_sha256`。同位素计算不要这样确认。若继续从预览场景转出并复查，选 .extxyz；不要把旧文件的确认沿用到新导出。
+
+**优化后只做高层单点。** 对已收敛优化的 `followup_request` 或 `conformer_inputs.parameters.optimization_selection`，在 `parameters` 同级字段设置 `followup_kind:"single_point"`，给出与原介质一致的 `single_point_model`（例如气相 `{"method":"MP2","basis":"def2-TZVP","environment":"gas"}`）。沿用已审核的电荷、多重度、原子映射、资源与原始段，不重复生成频率任务。回收时在 `output_summaries` 使用各候选的 `review_sources.single_point` 加实际路径，设 `include_thermal_sources:true`，`followup_review` 仅给原 `candidates` 和自行确认的 `max_rmsd_angstrom`。核实最终结构和电子能后仍不能据此认定极小值、过渡态或自由能；需频率及热化学证据时使用原流程。

@@ -2456,6 +2456,25 @@ def test_optimization_three_cycle_maps_child_rows_to_printed_parent_indices(anal
         text = (root / artifact["path"]).read_text()
         assert text.index("O 0.000000") < text.index("F 1.430000") < text.index("H -0.260000")
 
+    # A point-only child is in deck order, not printed optimization order.
+    request = mapped["followup_request"]
+    request["parameters"]["followup_kind"] = "single_point"
+    (point,) = call(**request)["candidates"]
+    point_log = root / f"{engine}-HOF-MP2.out"
+    point_log.write_text(
+        _hof_output(engine, _outputs(engine, point["candidate_id"])[0][2], [0, 1, 2])
+    )
+    checked = call(
+        operation="output_summaries",
+        parameters=dict(
+            sources=[dict(point["review_sources"]["single_point"], path=point_log.name)],
+            include_thermal_sources=True,
+            followup_review=dict(candidates=[point], max_rmsd_angstrom=0.001),
+        ),
+    )
+    assert checked["followup_review"]["status"] == "linked", checked["followup_review"]
+    assert checked["followup_review"]["single_point_inventory"][0]["rmsd_angstrom"] < 1e-6
+
 
 def _only_ensemble(root, engine, temperature=298.15):
     params = _example(engine, "thermal_correction")["parameters"]
@@ -6435,3 +6454,85 @@ def test_candidate_explicit_mass_handoff_and_printed_defaults(analysis):
     )
     repeated = call(**exported["candidate_preview_template"], engine="orca")
     assert repeated["candidates"][0]["mass_record"]["nondefault_source_indices"] == [0]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_selected_optimization_only_sp_reopens_no_frequency_or_thermal_claim(analysis, engine):
+    root, call = analysis
+    opts = _example(engine, "optimized_inputs")["parameters"]
+    del opts["optimization_source"]
+    high = opts.pop("single_point_model")
+    opts.update(charge=0, multiplicity=2, geometry_review=dict(rmsd_angstrom=0.001))
+    src = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    stem = engine + "-sp-only"
+    parent = root / (stem + ".log")
+    (opt, freq, sp), _, end = _outputs(engine, "a" * 64)
+    start = " Frequencies --" if engine == "gaussian" else "VIBRATIONAL FREQUENCIES"
+    tail = freq[freq.index(start) :].replace(
+        "Eh\nFINAL SINGLE POINT ENERGY -75.0\n****ORCA", "Eh\n****ORCA"
+    )
+    combined = opt.replace("SVP Opt", "SVP Opt Freq").removesuffix(end) + tail
+    sep = "--Link1--\n" if engine == "gaussian" else "INPUT FILE\n"
+    parent.write_text(sep.join([combined, sp.replace("0.97", "1.42")]))
+    selections = [dict(src, path=parent.name, segment_index=i) for i in [0, 1]]
+    saved = call(
+        operation="output_summaries",
+        output_path=stem + ".json",
+        output_stem=stem,
+        parameters=dict(sources=selections, optimization_review={engine: opts}),
+    )
+    reviewed = call(operation="load", path=saved["path"])
+    select = reviewed["representative_selections"][engine]
+    assert select["outputs"] == [1]
+    args = dict(
+        operation="conformer_inputs", engine=engine, source_path=saved["path"], output_stem=stem
+    )
+    params = dict(
+        optimization_selection=select, followup_kind="single_point", single_point_model=high
+    )
+    result = call(**args, parameters=params)
+    (job,) = result["candidates"]
+    assert set(job["artifacts"]) == {"single_point"} and job["multiplicity"] == 2
+    input_path = root / job["artifacts"]["single_point"]["path"]
+    content = input_path.read_text()
+    assert "MP2" in content and "0 2" in content and "0.9700" in content and "Freq" not in content
+    assert not list(root.glob(stem + "-*-frequency.*"))
+    source = job["review_sources"]["single_point"]
+    path = root / (stem + "-sp.out")
+    output = _outputs(engine, job["candidate_id"])[0][2]
+    path.write_text(output)
+    review = dict(
+        operation="output_summaries",
+        parameters=dict(
+            sources=[dict(source, path=path.name)],
+            include_thermal_sources=True,
+            followup_review=dict(candidates=[job], max_rmsd_angstrom=0.001),
+        ),
+    )
+    linked = call(**review, output_path=stem + "-returned.json")
+    assert linked["followup_status"] == "linked" and "ensemble_templates" not in linked, linked
+    reopened = call(operation="load", path=linked["path"])
+    assert "ensemble_templates" not in reopened
+    pairing = reopened["document"]["followup_review"]
+    assert pairing["scope"] == "electronic_energy_only_not_thermochemistry"
+    item = pairing["single_point_inventory"][0]
+    assert item["rmsd_angstrom"] == pytest.approx(0) and item["energy_hartree"] == -75.2
+    call(operation="export_data", path=linked["path"], format="xlsx", output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    head, first, last = book["Followup links"].values
+    assert first[head.index("role")] == "optimization" and first[head.index("segment_index")] == 0
+    assert (
+        last[head.index("role")] == "single_point" and last[head.index("energy_hartree")] == -75.2
+    )
+    assert last[head.index("degeneracy")] is None
+    book.close()
+    path.write_text(output.replace("0.97", "1.42"))
+    assert call(**review)["followup_review"]["reason"] == "single_point_geometry_mismatch"
+    path.write_text(output)
+    request = reviewed["document"]["rows"][0]["optimization"]["followup_request"]
+    request["parameters"].update(followup_kind="single_point", single_point_model=high)
+    assert call(**request)["candidates"][0]["artifacts"]["single_point"]["reused"]
+    request["parameters"]["multiplicity"] = 4
+    assert call(**request)["status"] == "blocked"
+    parent.write_text(parent.read_text() + "\n")
+    assert call(**review)["followup_review"]["reason"] == "optimization_source_revision_mismatch"

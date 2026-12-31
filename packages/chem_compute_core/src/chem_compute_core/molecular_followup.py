@@ -67,7 +67,12 @@ def validated_followup(
     resources = {"gaussian": {"memory", "nprocshared"}, "orca": {"nprocs", "maxcore_mb"}}[engine]
     allowed = {"optimization_source", "electronic_model", "single_point_model", "smiles", "spin_tolerance",
                "charge", "multiplicity"} | resources
-    if "followup_kind" in params:
+    if params.get("followup_kind") == "single_point":
+        point = params.get("single_point_model")
+        if not isinstance(point, dict) or point.keys() - {"method", "basis", "environment", "solvation_model"}:
+            raise ValueError("explicit_single_point_model_required")
+        allowed.add("followup_kind")
+    elif "followup_kind" in params:
         if params["followup_kind"] != "nmr" or "single_point_model" in params:
             raise ValueError("choose_nmr_or_thermal_followup")
         if not {"charge", "multiplicity"} <= params.keys():
@@ -96,7 +101,10 @@ def validated_followup(
     record = reader(path, raw, segment_index=selected, irc_role="optimization", irc_prepare=params)
     record["sha256"] = digest
     verify_thermal_source(pin, record, "optimization")
-    return record["optimized_candidate"], record["inputs"]
+    inputs = record["inputs"]
+    if params.get("followup_kind") == "single_point":
+        inputs = {"single_point": inputs["single_point"]}
+    return record["optimized_candidate"], inputs
 
 
 def save_followup(

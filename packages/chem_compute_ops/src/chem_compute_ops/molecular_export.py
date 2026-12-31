@@ -73,6 +73,8 @@ def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
         if title != match["candidate_id"]:
             raise ValueError("followup_export_candidate_mismatch")
         for role in ("optimization", "frequency", "single_point"):
+            if role == "frequency" and links.get("scope") == "electronic_energy_only_not_thermochemistry":
+                continue
             if role == "single_point" and role not in member:
                 continue
             ref = member if role == "frequency" else member[role]
@@ -91,7 +93,7 @@ def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
             yield {
                 **ref, **evidence, **context, "role": role, "conformer_index": index,
                 "source_candidate_id": ref.get("candidate_id"), "candidate_id": title,
-                "degeneracy": member["degeneracy"],
+                "degeneracy": member.get("degeneracy"),
             }
 
 

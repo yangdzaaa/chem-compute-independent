@@ -412,7 +412,9 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
 
     params = request["parameters"]
     selection = params["optimization_selection"]
-    if (set(params) != {"optimization_selection"} or not isinstance(selection, dict)
+    point_only = params.get("followup_kind") == "single_point"
+    allowed = {"optimization_selection", "followup_kind", "single_point_model"} if point_only else {"optimization_selection"}
+    if (params.keys() - allowed or not isinstance(selection, dict)
             or set(selection) != {"outputs", "expected_sha256"} or "segment_index" in request or "task_id" in request):
         raise ValueError("explicit_optimization_summary_selection_required")
     raw, digest = service._source(request["source_path"])
@@ -437,6 +439,11 @@ def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupW
             raise ValueError(f"output_{output}_not_ready_for_{engine}_followup")
         proposal = review["followup_request"]
         options = proposal["parameters"]
+        if point_only:
+            if options.get("followup_kind") not in (None, "single_point"):
+                raise ValueError("incompatible_saved_followup_kind")
+            options = _completion_settings(options, params.get("single_point_model", True))
+            options = {**options, "followup_kind": "single_point"}
         pin = options["optimization_source"]
         if (proposal["engine"] != engine or pin["path"] != entry["path"] or pin["segment_index"] != entry["segment"]
                 or pin["expected_sha256"] != entry["sha256"]
@@ -610,9 +617,19 @@ def _review_children(
             raise ValueError(kind + "_geometry_required")
         return record
 
-    frequency = read(member, "frequency")
-    parent = read(member["optimization"], "optimization")
-    _bind_frequency(frequency, parent, member["optimization"])
+    point_only = settings.get("followup_kind") == "single_point"
+    if point_only:
+        parent = read(member["optimization"], "optimization")
+        z, reference = parent["frames"][-1]
+        order = member["optimization"].get("atom_map", list(range(len(z))))
+        z, reference = [z[i] for i in order], [reference[i] for i in order]
+        state = parent["state"]
+    else:
+        frequency = read(member, "frequency")
+        parent = read(member["optimization"], "optimization")
+        _bind_frequency(frequency, parent, member["optimization"])
+        z, reference = frequency["frames"][-1]
+        state = frequency["state"]
     if output is None:
         return {"status": "missing", "reason": "missing_single_point_output"}
     evidence = {k: output[k] for k in (
@@ -629,9 +646,8 @@ def _review_children(
                 or selection["level"] != settings["single_point_model"]["method"]
                 or point["energy_hartree"] != output["energy_hartree"]):
             raise ValueError("single_point_energy_geometry_segment_mismatch")
-        if point["state"] != frequency["state"]:
+        if point["state"] != state:
             raise ValueError("single_point_state_or_atoms_mismatch")
-        z, reference = frequency["frames"][-1]
         mapping = ref.get("atom_map", list(range(len(z))))
         distance = _single_point_alignment(point, mapping, z, reference, limit)
         return {**evidence, "status": "retained", "rmsd_angstrom": distance, "energy_selection": selection}
@@ -714,7 +730,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if archived:
         policy, _ = _frequency_plan(service, policy)
     completion = isinstance(policy, dict) and "single_point_completion" in policy
-    if (not isinstance(policy, dict)
+    point_only = isinstance(policy, dict) and set(policy) == {"candidates", "max_rmsd_angstrom"}
+    if not point_only and (not isinstance(policy, dict)
             or set(policy) - {"single_point_completion"} != {"candidates", "degeneracies", "max_rmsd_angstrom"}):
         raise ValueError("explicit_followup_review_required")
     planned = policy["candidates"]
@@ -728,8 +745,11 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     keys = [item["candidate_id"] for item in planned]
     if len(set(keys)) != len(keys):
         raise ValueError("duplicate_optimized_geometry_selected")
-    weights = policy["degeneracies"]
-    if (not isinstance(weights, dict) or set(weights) != set(keys)
+    if any((item["followup_parameters"].get("followup_kind") == "single_point") != point_only for item in planned):
+        raise ValueError("single_point_only_review_without_degeneracies_required" if not point_only
+                         else "explicit_followup_review_required")
+    weights = policy.get("degeneracies", {})
+    if not point_only and (not isinstance(weights, dict) or set(weights) != set(keys)
             or any(type(n) is not int or n < 1 for n in weights.values())):
         raise ValueError("explicit_candidate_degeneracies_required")
     limit = policy["max_rmsd_angstrom"]
@@ -778,7 +798,9 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         original_roles = {"frequency", "single_point"} if "single_point_model" in settings else {"frequency"}
         if completion:
             settings = _completion_settings(settings, policy["single_point_completion"])
-        engine = item["review_sources"]["frequency"]["engine"]
+        if point_only:
+            original_roles = {"single_point"}
+        engine = item["review_sources"]["single_point" if point_only else "frequency"]["engine"]
         # Do not trust saved child paths or execute a supplied operation.
         job = {"engine": engine, "parameters": settings, "output_stem": "review"}
         candidate, inputs = validated_followup(job, service._source, service.readers[engine][1])
@@ -836,6 +858,14 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             # A local analysis import may have no calculation ID. Do not turn
             # its absent optional identity into an explicit null assertion.
             parent = {k: v for k, v in parent.items() if v is not None}
+        if point_only:
+            member = {"candidate_id": title, "optimization": parent, "single_point": paired["single_point"]}
+            check = _review_children(service, engine, settings, member, limit, point_output, allow_rejection=False)
+            inventory.append({"candidate_id": title, "single_point_output": indices["single_point"],
+                              "max_rmsd_angstrom": limit, **check})
+            conformers.append(member)
+            matches.append({"candidate_id": title, "outputs": indices})
+            continue
         member = {
             **paired["frequency"], "degeneracy": weights[title],
             "optimization": {**parent, "max_rmsd_angstrom": item["optimization_rmsd_limit"] if archived else limit},
@@ -876,9 +906,12 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     }
     if "spin_tolerance" in settings:
         levels["electronic_model"]["spin_tolerance"] = settings["spin_tolerance"]
+    if point_only:
+        molecule.pop("role")
     return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
             "molecule": molecule, **levels, "scientifically_qualified": False,
-            **({"single_point_inventory": inventory} if completion else {}),
+            **({"single_point_inventory": inventory} if completion or point_only else {}),
+            **({"scope": "electronic_energy_only_not_thermochemistry"} if point_only else {}),
             **({"frequency_summary": original["frequency_summary"]} if archived else {})}
 
 
