@@ -548,12 +548,12 @@ def solve_qha(
                              for index, count in enumerate(imaginary) if count],
         }
     qha = QHA(
-        volumes,
-        energies,
-        temperatures,
-        heat_capacity,
-        entropy,
-        free_energy,
+        volumes.tolist(),
+        energies.tolist(),
+        temperatures.tolist(),
+        heat_capacity.tolist(),
+        entropy.tolist(),
+        free_energy.tolist(),
         pressure=pressure,
         eos=eos,
         t_max=spec.get("t_max"),
