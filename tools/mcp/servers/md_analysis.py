@@ -503,6 +503,13 @@ def tools() -> list[ToolSpec]:
                     "time": {"type": "array", "items": {"type": "number"}},
                     "msd": {"type": "array", "items": {"type": "number"}},
                     "project_root": {"type":"string","minLength":1},
+                    "execute":{"type":"boolean"},
+                    "msd_report": object_schema({
+                        "destination":{"type":"string","minLength":1},
+                        "compact":{"type":"boolean"},
+                    }, required=["destination"]) | {
+                        "description":"Optional analysis JSON, fit CSV and editable MSD overlay in a new project directory. Requires xvg_files and execute=true. Compact omits per-series arrays from the reply."
+                    },
                     "xvg_files": {
                         "type":"array", "minItems":1, "maxItems":16,
                         "description":"Read complete project MSD files. Top-level units are defaults; fit bounds always use top-level time_unit. Compare one physical observable per call. Supply both stable parent trajectory_ref and independent replica_id for conditional SEM.",
@@ -1310,6 +1317,9 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     parameters = MsdFitParameters.model_validate(
         {k: arguments[k] for k in fields if k in arguments}
     )
+    report = arguments.get("msd_report")
+    if bool(report) != arguments.get("execute",False) or (report and "xvg_files" not in arguments):
+        raise ValueError("msd_report requires xvg_files and execute=true")
     if "xvg_files" in arguments or "project_root" in arguments:
         from chem_compute_md.msd_xvg_files import compare_files
 
@@ -1317,10 +1327,19 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
             "time", "msd", "xvg_text", "finite_size"
         }.intersection(arguments):
             raise ValueError("ambiguous_msd_file_input")
+        paths = _project_paths(arguments["project_root"])
+        try:
+            destination = paths.destination(report["destination"]) if report else None
+        except FileExistsError as exc:
+            raise ValueError("MSD destination_already_exists") from exc
         result = compare_files(
-            arguments["xvg_files"], _project_paths(arguments["project_root"]).file,
+            arguments["xvg_files"], paths.file,
             parameters, arguments.get("xvg_series_index"),
         )
+        if destination is not None and report and result["status"]=="ok":
+            from chem_compute_md.msd_xvg_report import write_xvg_report
+
+            result = write_xvg_report(destination, result, readiness, report.get("compact",False))
         return md_boundary_payload(dict(readiness=readiness, **result))
     source: JsonDict = {}
     if "xvg_text" in arguments:

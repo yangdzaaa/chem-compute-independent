@@ -344,6 +344,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 逐份查 replicas 的来源哈希、原始单位、表头、display 和 msd_fit_diagnostics；显示点可能抽样，不可重拟合。trajectory_ref 指未裁剪的母轨迹，同一条轨迹的所有续段、时间窗与改名副本都必须用同一个标识；replica_id 对应独立初始化的副本，均不能从文件名猜。两者缺失、重复，或有效拟合网格、曲线标识不一致时仅保留各自结果。单位归一后拟合区间的信号完全相同时也不计算副本 SEM。replica_summary 等权统计有符号斜率；任一非正斜率时不报合并 D。只有来源确实独立且比较条件一致时 SEM 才有意义；工具不能从 XVG 证明轨迹独立、平衡或扩散区间合格。单条轨迹无法据此估计副本误差。
 
+默认只读。在上例加 `"execute":true,"msd_report":{"destination":"msd-review","compact":true}` 写入项目内新目录。查看 msd-0.png 和可编辑 msd-0.plot.json，每六条曲线一页，统一横轴 ps、纵轴 nm²。图中标号从 1 起，对照 manifest.json 的文件和源哈希。可用的共同拟合端点用竖线标出，不代表窗内逐点网格相同。图形抽样保留局部极值和拟合端点；无插值或合并误差棒。msd-fits.csv 是按完整原始窗计算的斜率与候选 D；源单位和诊断在 analysis.json，compact 仅精简返回。文件已有、来源校验失败或遇到单位冲突时不写入。
+
 完整轨迹与流式续算用同一个 `step_clock` 核对滞后点。改拟合窗或旧状态记录的滞后点与当前时钟不符时，从第一段重读。只存有低精度时间戳时，区间边缘的帧归属可能仍然不明。
 
 `md_analysis_energy_table` 遇到 `xvg_metadata_conflict` 时，先按原始数据段拆分和核对表头。只有横轴冲突时，仍可查看所选列的数值摘要，`time_window` 留空。MSD 各滞后点共享时间原点，不能当作平稳能量样本估计有效样本量。

@@ -12,7 +12,7 @@ import numpy as np
 from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
 from numpy.typing import NDArray
 
-from .local_output import parse_md_artifacts
+from .local_output import _compact_plot_points, parse_md_artifacts
 from .msd_fit import (
     _MSD_CM2,
     _TIME_SECONDS,
@@ -26,9 +26,14 @@ Record = dict[str, Any]
 Array = NDArray[np.float64]
 
 
+def _ratio(native: float, target: float) -> Decimal:
+    """Form the exact decimal ratio before applying a unit conversion."""
+    return Decimal(str(native)) / Decimal(str(target))
+
+
 def _native_parameters(spec: Record, common: MsdFitParameters) -> MsdFitParameters:
     unit = spec.get("time_unit", common.time_unit)
-    scale = Decimal(str(_TIME_SECONDS[common.time_unit])) / Decimal(str(_TIME_SECONDS[unit]))
+    scale = _ratio(_TIME_SECONDS[common.time_unit], _TIME_SECONDS[unit])
     return MsdFitParameters(
         dimensions=common.dimensions,
         time_unit=unit,
@@ -83,23 +88,25 @@ def _read(
     low, high = inclusive_lag_bounds(params.fit_start, params.fit_end)
     start = int(np.searchsorted(points[:, 0], low))
     stop = int(np.searchsorted(points[:, 0], high, side="right"))
-    shown = np.unique(
-        np.r_[
-            np.linspace(0, len(points) - 1, min(len(points), MAX_DISPLAY_POINTS), dtype=int),
-            start,
-            stop - 1,
-        ]
+    shown = parsed["msd_points"]
+    while len(shown) > MAX_DISPLAY_POINTS:
+        shown = _compact_plot_points(shown)
+    # Preserve extrema as well as the actual fit endpoints, never fit the
+    # display sample. Re-sort on the already validated strict native clock.
+    shown = sorted(
+        dict([*shown, parsed["msd_points"][start], parsed["msd_points"][stop - 1]]).items()
     )
     row["display"] = dict(
-        points=points[shown].tolist(),
+        points=[list(p) for p in shown],
         sampled=len(shown) < len(points),
         time_unit=params.time_unit,
         msd_unit=params.msd_unit,
     )
     # Convert only the *already fitted* support. Distinct grids outside the
     # requested interval are irrelevant. No resampling, smoothing or extrapolation.
-    scale_time = _TIME_SECONDS[params.time_unit] / _TIME_SECONDS["ps"]
-    scale_msd = _MSD_CM2[params.msd_unit] / _MSD_CM2["nm^2"]
+    scale_time = float(_ratio(_TIME_SECONDS[params.time_unit], _TIME_SECONDS["ps"]))
+    scale_msd = float(_ratio(_MSD_CM2[params.msd_unit], _MSD_CM2["nm^2"]))
+    row["display"].update(time_to_ps=scale_time, msd_to_nm2=scale_msd)
     with np.errstate(all="raise"):
         support = points[start:stop] * np.array([scale_time, scale_msd])
         slope = diagnostic["slope"] * (scale_msd / scale_time)

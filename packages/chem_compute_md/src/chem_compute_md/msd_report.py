@@ -152,22 +152,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         if "marker" in motion:
             lo, hi = motion["layer_nm"]
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"
-        plot = ScientificPlot.model_validate(
-            dict(
-                figure_id=f"msd-{i}",
-                title=f"{condition['label']}: {title}",
-                x_axis=dict(label="Lag", unit="ps"),
-                y_axis=dict(label="Mean squared displacement", unit="nm²"),
-                style=_style() | dict(show_legend=len(series) <= 9),
-                datasets=datasets,
-                guides=[
-                    dict(guide_id=f"fit-{k}", axis="x", value=t)
-                    for k, t in enumerate((support[0], support[-1]))
-                ]
-                if support
-                else [],
-            )
-        )
+        plot = msd_plot(f"msd-{i}", f"{condition['label']}: {title}", datasets, support)
         files.extend(
             [
                 (f"msd-{i}.plot.json", plot.model_dump_json().encode()),
@@ -176,3 +161,28 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         )
     files.append(("msd.csv", stream.getvalue().encode()))
     return files
+
+
+def msd_plot(
+    figure_id: str, title: str, datasets: list[Record], support: list[float] | None
+) -> ScientificPlot:
+    """Plot observed ps / nm² samples. Vertical guides use common measured endpoints only."""
+    return ScientificPlot.model_validate(
+        dict(
+            figure_id=figure_id,
+            title=title,
+            x_axis=dict(label="Lag", unit="ps"),
+            y_axis=dict(label="Mean squared displacement", unit="nm²"),
+            style=_style()
+            | dict(
+                show_legend=len(datasets) <= 9, legend_font=dict(family="DejaVu Sans", size_pt=12)
+            ),
+            datasets=datasets,
+            guides=[
+                dict(guide_id=f"fit-{k}", axis="x", value=t)
+                for k, t in enumerate((support[0], support[-1]))
+            ]
+            if support
+            else [],
+        )
+    )

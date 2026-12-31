@@ -68,6 +68,9 @@ def test_msd_xvg_source_and_recovery(tmp_path):
 
 
 def test_project_file_replica_fits(tmp_path):
+    import csv
+    import json
+
     import numpy as np
 
     args = example("xvg_replicas") | dict(project_root=str(tmp_path))
@@ -92,10 +95,10 @@ def test_project_file_replica_fits(tmp_path):
             schema = await session.call_tool("chem_compute_list_tools", dict(route, detail="full"))
             assert "xvg_files" in schema.structuredContent["tools"][0]["inputSchema"]["properties"]
 
-            async def call(*files, status="ok"):
+            async def call(*files, status="ok", **extra):
                 response = await session.call_tool(
                     "chem_compute_call_tool",
-                    dict(route, arguments=args | dict(xvg_files=list(files))),
+                    dict(route, arguments=args | dict(xvg_files=list(files)) | extra),
                 )
                 payload = response.structuredContent
                 assert payload["status"] == status, str(payload)[:900]
@@ -114,6 +117,39 @@ def test_project_file_replica_fits(tmp_path):
             assert row["msd_fit_diagnostics"]["actual_fit_window"] == [1000, 4000]
             assert row["display"]["points"][-1] == [4000, 3.2]
             assert row["source_sha256"] == hashlib.sha256(b.read_bytes()).hexdigest()
+            output = tmp_path / "report"
+            options = dict(msd_report=dict(destination="report", compact=True))
+            await call(first, second, status="error", **options)
+            options["execute"] = True
+            await call(first, second | dict(time_unit="ns"), status="blocked", **options)
+            assert not output.exists()
+            saved = await call(first, second, **options)
+            assert "display" not in saved["replicas"][0]
+            manifest = saved["report"]
+            for name, digest in manifest["file_sha256"].items():
+                assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
+            assert (output / "msd-0.png").read_bytes().startswith(b"\x89PNG")
+            plot = json.loads((output / "msd-0.plot.json").read_text())
+            assert [guide["value"] for guide in plot["guides"]] == pytest.approx([1000, 4000])
+            for i, series in enumerate(plot["datasets"], 1):
+                assert [point["x"] for point in series["points"]] == pytest.approx(
+                    np.arange(5) * 1000
+                )
+                assert [point["y"] for point in series["points"]] == pytest.approx(
+                    np.arange(5) * i * 0.004
+                )
+                assert (
+                    series["source"]["source_sha256"] == result["replicas"][i - 1]["source_sha256"]
+                )
+            with (output / "msd-fits.csv").open() as stream:
+                table = list(csv.DictReader(stream))
+            assert len(table) == 3 and table[-1]["file_number"] == "mean"
+            assert float(table[-1]["candidate_replica_sem_cm2_s"]) == pytest.approx(0.5e-8)
+            assert (
+                json.loads((output / "analysis.json").read_text())["result"]["replicas"]
+                == result["replicas"]
+            )
+            await call(first, second, status="error", **options)
             assert (await call(first))["replica_summary_status"] == "single_file"
             assert (await call(dict(path="a.xvg"), second))[
                 "replica_summary_status"
@@ -140,7 +176,7 @@ def test_project_file_replica_fits(tmp_path):
             assert negative["replica_summary"]["candidate_diffusion_cm2_s"] is None
 
             # More than the inline transport limit. Include a short transient
-            # missed by the display grid and a second column from another group.
+            # between uniform samples and a column from another group.
             times = np.arange(40_001) / 10
             msd = 4e-6 * times
             msd[12001:12009] += 0.002
@@ -156,6 +192,7 @@ def test_project_file_replica_fits(tmp_path):
             file = dict(path=long.name, time_unit="ps", xvg_series_index=1)
             large = (await call(file))["replicas"][0]
             assert large["display"]["sampled"] and large["fit_count"] == 30001
+            assert any(1200 < t < 1201 and m > 0.006 for t, m in large["display"]["points"])
             fit = times >= 1000
             slope, _ = np.linalg.lstsq(
                 np.column_stack([times[fit], np.ones(fit.sum())]), msd[fit], rcond=None
