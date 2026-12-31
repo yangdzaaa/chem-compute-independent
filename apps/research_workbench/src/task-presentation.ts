@@ -535,6 +535,8 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
   if (["accepted", "queued", "pending", "running"].includes(status)) return { text: envelope.observation_error ? `${label}：进度读取暂时中断，正在重试。${formatDiagnostic(envelope.observation_error)}。服务端操作仍可能继续，请勿重复发起。` : `${label}：${status === "accepted" ? "服务已接收，正在处理…" : "正在处理…"}`, severity: "pending", pending: true };
   const outcome = String(result.status || status).toLowerCase();
   const reason = formatDiagnostic([envelope.error, result.blockers, result.error, result.diagnostics, result.scheduler?.errors]);
+  if (label === "检查并准备任务" && (status === "uncertain" || result.persistence_status === "failed"))
+    return { text: "准备回执待核对。请刷新“最近准备记录”，勿重复创建。", severity: "warning", pending: false };
   if (label === "恢复 / 下一轮" && (status === "uncertain" || result.persistence_status === "failed")) {
     return { text: "恢复结果待核对。请刷新任务，查看是否已生成下一轮，勿重复创建。", severity: "warning", pending: false };
   }

@@ -1500,3 +1500,51 @@ test("metric download cannot finish under a namesake project, another selection 
     assert.equal(downloads.length,0,change);
   }
 });
+
+test("a lost new-task response follows the exact project preparation receipt, never another POST", async () => {
+  for (const result of ["ready","missing","wrong","explicit","rejected"]) {
+    const calls=[];
+    const project={id:"p.demo",root:"/a/shared"};
+    let row, op;
+    const api={project,get:async()=>({tasks:row?[row]:[]}),url:path=>path,
+      request:async(url,method,body)=>{
+        calls.push([url,method,body]);
+        if (method==="POST") {
+          if (result==="rejected") throw Object.assign(new Error("invalid input"),{status:400});
+          const request=body.request_id;
+          const id=require("node:crypto").createHash("sha256").update(project.id+":"+request).digest("hex").slice(0,32);
+          const task="workbench-"+id.slice(0,16);
+          row={task_id:task,calculation_id:"calc",checked_version:"check",engine:"gaussian",project_root:project.root};
+          op={operation_id:id,project_id:result==="wrong"?"p.other":project.id,request_id:request,status:"completed",
+            action:"prepare",task_id:task,result:{status:"prepared",task_id:task,check_id:"check",calculation_id:"calc"}};
+          throw new Error("lost response");
+        }
+        if(result==="missing")throw Object.assign(new Error("unknown"),{status:404});
+        return op;
+      }};
+    const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+    pane.selectInput("inputs/water.gjf");
+    if(result==="explicit")pane.preparationEditor.value='{"request_id":"prior"}';
+    await pane.createTask();await settle();
+    assert.equal(calls.filter(c=>c[1]==="POST").length,1);
+    if(result==="explicit"){
+      assert.equal(calls[0][2].arguments.request_id,"prior");
+      assert.equal(calls[0][2].request_id,undefined);
+      assert.equal(calls.length,1);
+    } else if(result==="rejected"){
+      assert.equal(calls.length,1);assert.match(pane.operationSummary.textContent,/invalid input/);continue;
+    } else {
+      assert.ok(calls[0][2].request_id);
+      assert.equal(calls[1][0],"/api/operations/"+op.operation_id+"?project_id=p.demo");
+    }
+    if(result==="ready"){
+      const open=all(pane.createdLink).find(el=>el.tagName==="button");
+      assert.ok(open&&!open.disabled);
+      await open.onclick();assert.equal(pane.taskId,row.task_id);
+    } else {
+      assert.match(pane.operationSummary.textContent,/最近准备记录.*勿重复/);
+      assert.doesNotMatch(pane.operationSummary.textContent,/已完成|提交作业/);
+      assert.equal(pane.createdLink.children.length,0);
+    }
+  }
+});

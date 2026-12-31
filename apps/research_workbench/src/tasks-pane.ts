@@ -5,6 +5,12 @@ import { analysisAlert, compareSites, comparisonCsv, comparisonNotice, metricCom
 
 type Task = Record<string, any>;
 
+// OperationStore.delivery_id binds a fresh client-generated ID to one project.
+async function receiptId(project: string, delivery: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(project + ":" + delivery));
+  return Array.from(new Uint8Array(hash, 0, 16), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function validRelative(path: string): boolean {
   return !path.includes("\\") && path.split("/").every(part => !!part && part !== "." && part !== "..");
 }
@@ -1420,10 +1426,27 @@ export class TasksPane {
       const arguments_ = { input_path: path, ...args };
       this.selectedId = null; this.selectResult(null);
       operation = this.beginOperation("__create__", "检查并准备任务");
-      const result = await this.api.request<{ operation_id: string }>(this.api.url("tasks"), "POST", {
-        engine: this.engine.value, arguments: arguments_
-      });
-      this.followOperation(result.operation_id, "__create__", operation);
+      const project = this.api.project?.id;
+      const delivery = project && !("request_id" in args) ? globalThis.crypto?.randomUUID?.() : undefined;
+      try {
+        const result = await this.api.request<{ operation_id: string }>(this.api.url("tasks"), "POST", {
+          engine: this.engine.value, arguments: arguments_, ...(delivery ? {request_id: delivery} : {})
+        });
+        this.followOperation(result.operation_id, "__create__", operation);
+      } catch (error) {
+        const status = (error as {status?: number})?.status;
+        if (status && status < 500) throw error;
+        // Never retry preparation on a lost reply. A caller-supplied ID might identify
+        // an older, conflicting request; only follow a fresh ID generated for this click.
+        if (delivery && project) {
+          const id = await receiptId(project, delivery);
+          this.followOperation(id, "__create__", operation, {project, delivery});
+        } else {
+          operation.envelope = {status: "uncertain", error: errorText(error)};
+          operation.pending = false;
+          this.render();
+        }
+      }
     } catch (error) { this.failOperation("__create__", operation, "检查并准备任务", error); }
   }
 
@@ -1515,8 +1538,7 @@ export class TasksPane {
         if (!delivery || (status && status < 500)) throw error;
         // OperationStore.accept binds this freshly generated delivery ID to
         // one project. Recover a lost response by GET; never replay the POST.
-        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(project + ":" + delivery));
-        id = Array.from(new Uint8Array(hash, 0, 16), byte => byte.toString(16).padStart(2, "0")).join("");
+        id = await receiptId(project!, delivery);
       }
       this.followOperation(id, key, operation);
     } catch (error) { this.failOperation(key, operation, label, error); }
@@ -1538,7 +1560,8 @@ export class TasksPane {
     this.operations.set(key, failed); this.render(); this.notify(errorText(error), true);
   }
 
-  private followOperation(id: string, key: string, state: OperationView): void {
+  private followOperation(id: string, key: string, state: OperationView,
+                          preparation?: {project: string; delivery: string}): void {
     state.envelope = { operation_id: id, status: "accepted" }; this.renderOperation();
     const poll = async () => {
       if (this.closed || this.operations.get(key) !== state) return;
@@ -1546,6 +1569,12 @@ export class TasksPane {
         const scope = this.api.project?.id ? `?project_id=${encodeURIComponent(this.api.project.id)}` : "";
         const result = await this.api.request<Record<string, any>>(`/api/operations/${encodeURIComponent(id)}${scope}`);
         if (this.closed || this.operations.get(key) !== state) return;
+        if (preparation && (preparation.project !== this.api.project.id || result.project_id !== preparation.project ||
+            result.request_id !== preparation.delivery || result.operation_id !== id || result.action !== "prepare" ||
+            result.task_id !== "workbench-" + id.slice(0, 16))) {
+          state.envelope = {operation_id: id, status: "uncertain"};
+          state.pending = false; this.render(); return;
+        }
         state.envelope = result; state.pending = operationFeedback(state.label, result).pending;
         this.renderOperation();
         if (!state.pending) { await this.refresh(); return; }
