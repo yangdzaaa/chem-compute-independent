@@ -41,7 +41,7 @@ def compare_recovery_inputs(source: Path, initial: Path, final: Path, declared: 
     from chem_compute_vasp.calculation_analysis import incar_values
 
     root = initial.parent.parent
-    if (not count or count > 32 or source.resolve() == root.resolve()
+    if (not count or count > 32 or source.is_symlink() or root.is_symlink() or source.resolve() == root.resolve()
             or initial != root / "00/POSCAR" or final != root / f"{count + 1:02d}/POSCAR"):
         raise ValueError("neb_recovery_path_invalid")
     names = ["POSCAR", "KPOINTS", "POTCAR", *(f"{i:02d}/POSCAR" for i in range(count + 2))]
@@ -78,7 +78,7 @@ def compare_recovery_inputs(source: Path, initial: Path, final: Path, declared: 
     if any(after.get(k) != v for k, v in declared.items()):
         blockers.append("neb_recovery_declared_incar_mismatch")
     for key in changes:
-        if key == "LSCALAPACK" and after.get(key, "").upper() in {"F", ".FALSE."}:
+        if key == "LSCALAPACK" and after.get(key, "").upper() in {"F", "FALSE", ".FALSE."}:
             continue
         if key == "NPAR" and re.fullmatch(r"[1-9][0-9]*", after.get(key, "")):
             continue

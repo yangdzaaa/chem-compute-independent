@@ -7,6 +7,7 @@ from itertools import pairwise
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
 from chem_compute_vasp.neb_band_reader import tangent_projection
+from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
 def _structure(text):
@@ -162,6 +163,12 @@ def _aligned_history(rows):
         entry = {"step": step}
         if None not in forces:
             entry["max_optimizer_force_ev_per_ang"] = max(forces)
+            times = [item.get("ionic_loop_seconds") for item in values]
+            if None not in times:
+                shortest, longest = min(times), max(times)
+                entry.update(step_min_seconds=shortest, step_max_seconds=longest,
+                             slowest_images=[r["image_id"] for r, s in zip(rows, times, strict=True) if s == longest],
+                             fastest_images=[r["image_id"] for r, s in zip(rows, times, strict=True) if s == shortest])
         if None not in moments:
             entry["magnetization_range_mu_b"] = [min(moments), max(moments)]
             if len(moments) > 1:
@@ -243,7 +250,12 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     for image_id, image in sorted(snapshot["images"].items())[1:-1]:
         # A failed frame check suppresses its summary in this result only.
         history = [dict(entry) for entry in image.get("history", [])]
-        row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable")
+        for item in history:
+            line = image.get("timings", {}).get(str(item["step"]), "")
+            if line and (sample := parse_outcar_loop_seconds(line)) and sample[0] == "LOOP+":
+                item["ionic_loop_seconds"] = sample[1]
+        row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable",
+                   outcar_run=image.get("outcar_run", "unverified"))
         rows.append(row)
         if history:
             row.update(history[-1])
@@ -269,7 +281,18 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     magnets = [r.get("magnetization_mu_b") for r in rows]
     threshold = float(tags.get("EDIFFG", "0"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
-    return dict(status="ok" if complete else "partial", images=rows, band_history=_aligned_history(rows),
+    aligned = _aligned_history(rows)
+    timed = [h for h in aligned if "step_max_seconds" in h]
+    matched = complete and len(timed) == len(aligned) and bool(timed)
+    counts: dict[str, int] = {}
+    for item in timed:
+        for name in item["slowest_images"]:
+            counts[name] = counts.get(name, 0) + 1
+    timing = dict(source="OUTCAR LOOP+ real time", all_logs_closed=all(r["outcar_run"] == "closed" for r in rows),
+                  matched_steps=len(timed), last_step=timed[-1]["step"] if timed else None,
+                  slowest_counts=counts, mean_step_max_seconds=(
+                      sum(h["step_max_seconds"] for h in timed)/len(timed) if matched else None))
+    return dict(status="ok" if complete else "partial", images=rows, band_history=aligned, timing=timing,
                 unverified_atom_projections={r["image_id"]: r["projection_status"] for r in rows
                                              if r["projection_status"] != "verified_against_optimizer_max"},
                 local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms),

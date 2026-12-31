@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from statistics import median
 
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
+from chem_compute_vasp.neb_band_reader import _ITER, _frames, ionic_history, outcar_run
+from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
 def retry_inputs(directory: Path, record: dict, strategy: str):
+    if strategy not in {"stack", "combined", "disable_scalapack"}:
+        raise ValueError("invalid_neb_retry_strategy")
     context = record["context"]
     path = NebCandidatePath.model_validate(context["neb_path"])
     reviewed = review_neb_candidate_path(path)
@@ -21,6 +26,8 @@ def retry_inputs(directory: Path, record: dict, strategy: str):
     expected = {"INCAR", "KPOINTS", "POTCAR", "POSCAR", *images}
     if set(identity) != expected or not re.fullmatch("[0-9a-f]{64}", identity["POTCAR"]["sha256"]):
         raise ValueError("neb_parent_identity_incomplete")
+    if {p.name for p in directory.iterdir() if p.name.isdigit()} != {n.split("/")[0] for n in images}:
+        raise ValueError("neb_parent_images_changed")
     contents = {}
     for name in sorted(expected - {"POTCAR"}):
         src = directory / name
@@ -28,7 +35,8 @@ def retry_inputs(directory: Path, record: dict, strategy: str):
                 or not 0 < src.stat().st_size <= 16 * 1024 * 1024):
             raise ValueError("neb_parent_file_invalid")
         raw = src.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != identity[name]["sha256"] or raw != images.get(name, raw):
+        if (hashlib.sha256(raw).hexdigest() != identity[name]["sha256"] or raw != images.get(name, raw)
+                or identity[name].get("bytes", len(raw)) != len(raw)):
             raise ValueError("neb_parent_input_changed")
         contents[name] = raw
     original = contents["INCAR"].decode()
@@ -41,9 +49,11 @@ def retry_inputs(directory: Path, record: dict, strategy: str):
         raise ValueError("neb_parent_incar_or_root_invalid")
     if tags.get("ISTART", "0") != "0" or tags.get("ICHARG", "2") != "2":
         raise ValueError("clean_start_required")
-    if strategy in {"disable_scalapack", "combined"} and tags.get("LSCALAPACK", "").upper() not in {"F", ".FALSE."}:
+    if strategy in {"disable_scalapack", "combined"} and tags.get("LSCALAPACK", "").upper() not in {
+        "F", "FALSE", ".FALSE."
+    }:
         if "LSCALAPACK" in tags:
-            updated, n = re.subn(r"(?im)^([ \t]*LSCALAPACK[ \t]*=[ \t]*)(?:\.TRUE\.|T)(?=[ \t]*(?:[!#]|$))",
+            updated, n = re.subn(r"(?im)^([ \t]*LSCALAPACK[ \t]*=[ \t]*)(?:\.TRUE\.|TRUE|T)(?=[ \t]*(?:[!#]|$))",
                                  r"\g<1>.FALSE.", original)
             if n != 1:
                 raise ValueError("scalapack_edit_ambiguous")
@@ -65,14 +75,55 @@ def launch_comparison(current, prior):
             for key in sorted(current.keys() & prior.keys()) if current[key] != prior[key]}
 
 
+def job_log_progress(text: str, *, truncated: bool) -> dict[str, object]:
+    """A job log can veto an early retry but cannot identify which image advanced."""
+    starts = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", text))
+    counts = re.findall(r"(?im)^[ \t]*(?:DAV|RMM|CGA):[ \t]*(\d{1,9})\b", text)
+    state = "unknown"
+    if len(starts) == 1 and not truncated:
+        # Input fingerprints and shared-library listings only express configuration.
+        reports = re.findall(
+            r"(?im)^[ \t]*scalapack[ \t]+will[ \t]+(not[ \t]+)?be[ \t]+used[ \t]*[.]?[ \t]*\r?\n",
+            text[starts[0].start():],
+        )
+        if len(reports) == 1:
+            state = "disabled" if reports[0] else "enabled"
+    return dict(scalapack_log=state, job_log_truncated=truncated, multiple_launches=len(starts) > 1,
+                job_log_scf_max=max(map(int, counts), default=None))
+
+
+def closed_image_timings(out: str, osz: str) -> list[float]:
+    """For historical layout advice require a complete, single closed run, starting at step one."""
+    state, run = outcar_run(out)
+    if state != "closed" or not osz.endswith("\n"):
+        raise ValueError("neb_timing_not_closed")
+    history = ionic_history(osz, 4096, reject_restarts=True)
+    summaries = re.findall(r"(?m)^[ \t]*\d+\s+F\s*=", osz)
+    iterations = list(_ITER.finditer(out))
+    if (not history or len(history) != len(summaries) or next(iter(history)) != 1
+            or not iterations or int(iterations[-1][1]) != len(history)
+            or not re.match(rf"\s*{len(history)}\s+F\s*=", osz.rstrip().splitlines()[-1])):
+        raise ValueError("neb_timing_steps_invalid")
+    timings: dict[str, str] = {}
+    if not list(_frames(out, history, timings=timings, current_run=run)) or len(timings) != len(history):
+        raise ValueError("neb_timing_steps_unmatched")
+    values = []
+    for step in history:
+        sample = parse_outcar_loop_seconds(timings[str(step)])
+        if not sample or sample[0] != "LOOP+":
+            raise ValueError("neb_timing_invalid")
+        values.append(sample[1])
+    return values
+
+
 def measured_layout(history, count, budget):
     """Compare only matching method and structure, under the current rank ceiling."""
     samples = {}
     for item in history:
         n = item.get("ntasks")
         seconds = item.get("seconds_per_ionic_step")
-        if (item.get("same_inputs") and type(n) is int and n > 0 and n <= budget
-                and n % count == 0 and seconds and seconds > 0):
+        if (item.get("same_inputs") is True and type(n) is int and n > 0 and n <= budget
+                and n % count == 0 and type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0):
             samples.setdefault(n, []).append(seconds)
     if not samples:
         return {"status": "no_comparable_timing", "images": count, "rank_multiple": count}

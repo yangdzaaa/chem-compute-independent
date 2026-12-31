@@ -438,6 +438,8 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 仅同一步齐全时报告优化器最大力、峰值图像和负 EDIFFG 的比值。原始力包含固定原子。普通固定晶胞 NEB 用打印的切线与平行分量重建活动方向力，按 1 起始原子序号返回排名，最大值和打印值相差超过 0.00005 eV/Å 时不返回排名。该容差只用于核对打印舍入。攀爬图像、双重投影和变胞不套用普通投影。参见 [VASP NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands) 和 ASE 的 ImprovedTangentMethod.add_image_force。history 中的 mag 是 OSZICAR 标量总磁矩（μB），对比相邻步差和同一步跨图像范围，缺值保留未知。磁矩跳变需复查自旋态，不能据此判定局域翻转、鞍点或势垒。
 
+用 `band_history` 逐步比较中间图像。每一步只有全部图像的步号、能量、优化力和对应的 OUTCAR `LOOP+` 实时秒数可核对时，才给出 `fastest_images`、`slowest_images` 和用时范围。查看 `timing.matched_steps`、`last_step` 及 `slowest_counts`，并列均计入。统计范围仅限所取历史窗口。图像间同步等待也会计入耗时，单次排名不能定位性能瓶颈。`all_logs_closed` 要求每张中间像都能看见同次运行的头尾。缺头、截尾和追加重启时，复核各图 `outcar_run` 和完整文件。日志闭合、数值收敛及势垒资格分别判断。
+
 ## 路径续算
 
 若仅修改尚未提交任务的分区或资源，用原任务、目录和 `neb_path` 重新调用 `chem_compute_project_prepare`，说明 `input_revision_reason`。复核当前授权、本地清单、编号结构及远端全部输入摘要。`reused_existing_inputs=true` 和 `files_written=false` 表示沿用原输入。提交时绑定新计划的 `expected_input_identity`，无需重传路径。提交状态不明时先对账。已运行的路径按下文建立独立续算任务。
@@ -458,13 +460,13 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
 
-用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。所有图像都有 LOOP 实测时间时，slowest_last_loop_images 标出最近一轮电子计算耗时最长者。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
+用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。仅在图像步数一致、日志无异常且都有 LOOP 实测时间时，参考 fastest_last_loop_images 和 slowest_last_loop_images。连续采样须核对同一作业、同一分配及时间顺序。相同离子步内电子步增量少不能证明停滞，需结合日志更新时间和 LOOP+ 复核。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
 
 单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 中首个信号、各信号记录数、阶段及调度退出码。扫描最多 64 MiB，signal_scan_complete 为假时计数仅为下界。SIGKILL 可能来自 MPI 清理。项目总览的 repeated_signals 关联已记录的同阶段故障，不能直接归因。核查续算结构、模块、栈、MPI 和动态库。仅在首轮段错误时评估关闭 ScaLAPACK，逐项对照历史成功配置。recovery 仅给出候选，不自动重投。
 
 保持初始几何时，将原始和候选本地输入分别放在不同目录。以下只读比较核对根 POSCAR、KPOINTS、POTCAR 和所有图像 POSCAR 的 SHA-256，INCAR 仅允许调整正整数 NPAR 和关闭 LSCALAPACK。失败时检查缺失文件、重复标签和参数差异。通过后仍须验证资源与分组、确认旧作业终止、使用新目录预检。重投后连续两次逐图核对推进。使用 CONTCAR 续算请走下文 continuation。
 
-对项目已记录的远端 NEB 调用下例。预览会刷新作业状态并比较本项目同一目标、根目录和相同路径的最多三个已完成任务。比较启动指纹，缺失字段保留未知。并行建议只使用输入完全一致、已回收并经哈希验证的每图 LOOP+ 平均耗时中最慢的一张，按 MPI 布局分组比较中位数，不自动改资源。local_restart 仅检查已回收的本地图像。电子检查点通过头部检查仍需核实方法和并行兼容性。
+对项目已记录的远端 NEB 调用下例。预览会刷新作业状态并比较本项目同一目标、根目录和相同路径的最多三个已完成任务。比较启动指纹，缺失字段保留未知。历史计时排除重复作业、复用目录和不同输入。要求每图已回收并经哈希验证的 OUTCAR 与 OSZICAR 都可用、日志闭合、各步对齐。取每步最慢的 LOOP+ 秒数再求整段平均，按 MPI 布局分组比较中位数。只作参考，不自动改资源。local_restart 仅检查已回收的本地图像。电子检查点通过头部检查仍需核实方法和并行兼容性。
 
 ```json mcp=vasp_neb_runtime_recovery case=inspect_retry
 {"server":"vasp","tool":"vasp_neb_runtime_recovery","arguments":{"project_root":"/path/to/project","task_id":"neb-parent","execute":false,"strategy":"combined"}}
@@ -472,7 +474,9 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 仅当已获重投授权、原作业终态和目录匹配、首发段错误且每张图像确认尚无完整离子步，才可传 execute=true、expected_job_id、project_lease_path 和明确选择的 strategy（stack、disable_scalapack 或 combined）。只调整软栈限制或关闭 ScaLAPACK，保留原始输入与远端 POTCAR 的身份。每个原作业仅一次，使用独立子任务，禁止递归重试。回执不明或保留记录已存在，按 child_task_id 对账。检查 background_monitor 注册结果，按同一分配的两次快照核对 neb_images_advanced 或 neb_stall_suspected。通过原故障点和最终收敛分别判定。
 
-零步证据须为每张图像实测的整数 0。缺测、布尔值或浮点占位值均需重新检查进度。若提交回执缺少有效子作业号、与父号重复或仍标为不确定，`retry_job_identity_unverified` 要求先按子任务目录和调度记录对账，不可再次提交。
+零步证据须为每张图像实测的整数 0。缺测、布尔值或浮点占位值均需重新检查进度。任一图像已有第 2 个或更晚的电子步（`advanced_scf_images`）、日志重启或存在有效 CONTCAR 时，先检查原任务和续算结构，停止首轮启动修复。作业专属日志的 `job_log_scf_max` 也能排除首段故障，不能将该值分配给每张图像。
+
+预览的 `planned_input_comparison` 仅使用父任务记录的 POTCAR 摘要。8 张中间像需核对除 INCAR 外的 13 份输入，重投前在新目录核验全部哈希。若回执缺少有效子作业号、与父号重复、仍标为预览或自相矛盾，先按子任务目录和调度记录对账，不可再次提交。即使 `submission_performed=true` 也须另查子作业日志和每图电子步推进。对该子任务调用上述预览时，`launch.scalapack_log` 仅依据完整作业日志内单次启动的明确启用或关闭消息。缺失、冲突、截断或只有 INCAR 指纹时保留未知。组合调整不能证明单一成因。
 
 ```json mcp=vasp_neb_input_consistency_gate case=runtime_retry
 {"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/path/to/retry/00/POSCAR","final_poscar":"/path/to/retry/09/POSCAR","neb_images":8,"incar":{"IMAGES":8,"LSCALAPACK":".FALSE."},"recovery_source_dir":"/path/to/original"}}

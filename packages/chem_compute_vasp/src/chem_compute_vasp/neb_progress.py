@@ -40,6 +40,8 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
     footer = None
     electronic = None
+    high_water = 0
+    later_scf = None
     for line in reversed(osz.splitlines(keepends=True)):
         footer = ionic_footer(line)
         if footer:
@@ -47,13 +49,35 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
                 errors.append("oszicar_last_ionic_step_invalid")
                 footer = None
             break
-        if electronic is None and (scf := SCF_STEP_PATTERN.match(line)):
-            electronic = int(scf[2])
+        if re.match(r"^\s*(DAV|RMM|CGA):", line):
+            scf = SCF_STEP_PATTERN.match(line)
+            if (not scf or int(scf[2]) < 1 or not math.isfinite(float(scf[3]))
+                    or not line.endswith("\n") or not line[scf.end():].startswith((" ", "\t", "\n", "\r"))):
+                if "oszicar_electronic_step_incomplete" not in errors:
+                    errors.append("oszicar_electronic_step_incomplete")
+                continue
+            if later_scf is not None and int(scf[2]) > later_scf and "oszicar_scf_reset" not in errors:
+                errors.append("oszicar_scf_reset")
+            later_scf = int(scf[2])
+            high_water = max(high_water, later_scf)
+            if electronic is None:
+                electronic = int(scf[2])
     completed = footer[0] if footer else None
     energy = footer[1] if footer else None
     iterations = list(_ITER.finditer(out))
     last = iterations[-1] if iterations else None
     current = int(last[1]) if last else None
+    evidence: dict[str, int | list[int] | None] = {}
+    if len(raw) != len(out) and _ITER.search(raw, 0, len(raw) - len(out)):
+        errors.append("outcar_iteration_reset")
+    if not completed:
+        # An appended run can start at DAV:1 again. Do not erase an
+        # already observed iteration when deciding on a clean retry.
+        seen = iterations if len(raw) == len(out) else _ITER.finditer(raw)
+        high_water = max(high_water, max((int(m[2]) for m in seen), default=0))
+        evidence["observed_scf_max"] = high_water or None
+        if current and current > 1:
+            errors.append("outcar_later_ionic_cycle_observed")
     if completed and len(out) != len(raw) and (
         not current or current < completed or (current == completed and "TOTAL-FORCE" not in out)
     ):
@@ -103,14 +127,18 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
                     if summary:
                         force = summary[1]
                         verified = True
+    loop = last_electronic_loop_seconds(out[last.end():] if last else out)
+    if last:
+        evidence["loop_iteration"] = [int(last[1]), int(last[2])] if loop is not None else None
     return dict(image_id=image_id, started=True if current or electronic or footer else None,
                 perpendicular_force_ev_per_ang=projected, force_step_aligned=verified,
                 ionic_step=current, completed_ionic_steps=completed, electronic_step=electronic,
                 energy_ev=energy, neb_optimizer_max_force_ev_per_ang=force,
-                last_loop_seconds=last_electronic_loop_seconds(out), errors=errors, oszicar_truncated=truncated)
+                last_loop_seconds=loop, errors=errors, oszicar_truncated=truncated,
+                **evidence)
 
 
-def _ordered(rows):
+def _ordered(rows: object) -> bool:
     return isinstance(rows, (list, tuple)) and 1 <= len(rows) <= 32 and all(
         isinstance(row, dict) and row.get("image_id") == f"{index:02d}" for index, row in enumerate(rows, 1)
     )
@@ -143,9 +171,13 @@ def advancement(previous, current):
                 and all(b.get("image_sequence_verified") is True
                         and b.get("intermediate_count", len(after)) == len(after) for b in (previous, current))
                 and _comparable(previous, current)
-                and all(_comparable(a, b) for a, b in zip(before, after, strict=True)))
+                and all(_comparable(a, b) for a, b in zip(before, after, strict=True))
+                and all(row[key] == band[key] for band in (previous, current)
+                        for row in band["images"] for key in ("job_id", "allocation_epoch", "task_id", "target")
+                        if key in row and key in band))
     advanced = []
     quiet = []
+    deltas = {}
     if verified:
         for old, row in zip(before, after, strict=True):
             image = row["image_id"]
@@ -153,17 +185,40 @@ def advancement(previous, current):
             scf, prior_scf = row.get("electronic_step"), old.get("electronic_step")
             if (any(type(x) is not int or x < 0 for x in (step, prior))
                     or any(x is not None and (type(x) is not int or x <= 0) for x in (scf, prior_scf))
-                    or old.get("errors") or row.get("errors") or step < prior):
+                    or old.get("errors") or row.get("errors") or step < prior
+                    or any(r.get("started") is False for r in (old, row))):
                 continue
             if any(r.get("ionic_step") not in (None, r["completed_ionic_steps"] + int(e is not None))
                    for r, e in ((old, prior_scf), (row, scf))):
                 continue
+            if step == prior and scf and prior_scf and scf >= prior_scf:
+                deltas[image] = scf - prior_scf
             if step > prior or (scf or 0) > (prior_scf or 0):
                 advanced.append(image)
             elif scf == prior_scf and image in (current.get("output_activity") or {}).get("quiet_images", []):
                 quiet.append(image)
-    return dict(all_advanced=verified and len(advanced) == len(after), advanced_images=advanced,
-                quiet_without_progress=quiet, stall_confirmed=False)
+    result = dict(all_advanced=verified and len(advanced) == len(after), advanced_images=advanced,
+                  quiet_without_progress=quiet, stall_confirmed=False)
+    if (verified and len(deltas) == len(after) and len({r["completed_ionic_steps"] for r in after}) == 1
+            and min(deltas.values()) != max(deltas.values())):
+        # Progress counts are not timings. Never compare rates over an ionic boundary.
+        result.update(scf_step_deltas=deltas,
+                      least_scf_advance_images=[i for i, n in deltas.items() if n == min(deltas.values())],
+                      most_scf_advance_images=[i for i, n in deltas.items() if n == max(deltas.values())])
+    return result
+
+
+def _same_iteration(rows: list[dict[str, Any]]) -> bool:
+    """Never attach a separately sampled older LOOP to a pending iteration."""
+    if len({(r["ionic_step"], r["completed_ionic_steps"], r["electronic_step"]) for r in rows}) != 1:
+        return False
+    expected = rows[0].get("loop_iteration", [])
+    if expected is None or any(row.get("loop_iteration", []) != expected for row in rows):
+        return False
+    if not expected:
+        # Legacy compact tails may expose just the measured LOOP and OSZICAR.
+        return True
+    return (expected[0] == rows[0]["ionic_step"] and rows[0]["electronic_step"] in (None, expected[1]))
 
 
 def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -174,8 +229,13 @@ def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for key in ("ionic_step", "electronic_step", "completed_ionic_steps"):
         values = [r[key] for r in rows if r[key] is not None]
         result[key + "_range"] = [min(values), max(values)] if values else None
-    if rows and all(r["last_loop_seconds"] is not None for r in rows):
+    if (_ordered(rows) and not result["abnormal_images"] and result["started_count"] == len(rows)
+            and _same_iteration(rows)
+            and all(r["completed_ionic_steps"] is not None and r["last_loop_seconds"] is not None
+                    and math.isfinite(r["last_loop_seconds"]) and r["last_loop_seconds"] > 0 for r in rows)):
         longest = max(r["last_loop_seconds"] for r in rows)
+        shortest = min(r["last_loop_seconds"] for r in rows)
+        result["fastest_last_loop_images"] = [r["image_id"] for r in rows if r["last_loop_seconds"] == shortest]
         result["slowest_last_loop_images"] = [r["image_id"] for r in rows if r["last_loop_seconds"] == longest]
     steps = {r["completed_ionic_steps"] for r in rows}
     if rows and all(r.get("age_seconds") is not None for r in rows):
