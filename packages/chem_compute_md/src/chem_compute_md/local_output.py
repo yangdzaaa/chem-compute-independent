@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from pathlib import Path
 from typing import Any
 
-from chem_compute_core.contracts import ArtifactBundle, ParsedResult
+from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt, ParsedResult
 from chem_compute_core.local_engine_files import verify_artifact_file
 from chem_compute_core.log_stream import scan_text_log
 
@@ -29,6 +30,27 @@ def _compact_plot_points(points: list[list[float]]) -> list[list[float]]:
     return [points[i] for i in sorted(kept)]
 
 
+def project_xvg(path: Path, kind: str, expected_sha256: str | None = None) -> ArtifactBundle:
+    """Make an analysis receipt for an already project-scoped local file."""
+    if path.suffix.lower() != ".xvg":
+        raise ValueError(f"expected_{kind}_xvg_file")
+    size = path.stat().st_size
+    if not 0 < size <= 64 * 1024**2:
+        raise ValueError(f"{kind}_xvg_file_size_out_of_range")
+    if expected_sha256 is None:
+        with path.open("rb") as handle:
+            expected_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+    artifact = ArtifactReceipt(
+        artifact_id=f"xvg.{kind}",
+        uri=str(path),
+        sha256=expected_sha256,
+        byte_size=size,
+        media_type="text/plain",
+        role="analysis",
+    )
+    return ArtifactBundle(run_id=f"run.{kind}", artifacts=[artifact])
+
+
 def parse_md_artifacts(
     bundle: ArtifactBundle,
     *,
@@ -38,11 +60,15 @@ def parse_md_artifacts(
     msd_fit_parameters: MsdFitParameters | None = None,
     msd_series_index: int | None = None,
     include_msd_series: bool = False,
+    include_xvg_rows: bool = False,
 ) -> ParsedResult:
     if msd_series_index is not None and (
         msd_fit_parameters is None or type(msd_series_index) is not int or msd_series_index < 0
     ):
         raise ValueError("invalid_msd_series_index")
+    need_rows = (
+        include_sampling_diagnostics or include_xvg_rows or msd_fit_parameters is not None
+    )
     files = []
     refs = []
     if len(bundle.artifacts) > 128:
@@ -79,11 +105,7 @@ def parse_md_artifacts(
                 if line.startswith("@"):
                     if "axis" in line.lower() and "label" in line.lower():
                         summary["axis_labels"] = (summary["axis_labels"] + [line])[-4:]
-                    if (
-                        include_plot_data
-                        or include_sampling_diagnostics
-                        or msd_fit_parameters is not None
-                    ) and path.suffix.lower() == ".xvg":
+                    if (include_plot_data or need_rows) and path.suffix.lower() == ".xvg":
                         headers.observe(line)
                         type_match = re.match(r"@\s*TYPE\b(.*)", line, re.IGNORECASE)
                         if type_match and type_match[1].partition("#")[0].strip().lower() not in {
@@ -107,9 +129,7 @@ def parse_md_artifacts(
                     if summary["first_row"] is None:
                         summary["first_row"] = values
                     summary["last_row"] = values
-                    if (
-                        include_sampling_diagnostics or msd_fit_parameters is not None
-                    ) and not sampling_state["exceeded"]:
+                    if need_rows and not sampling_state["exceeded"]:
                         sampling_state["scalars"] += len(values)
                         if (
                             len(raw_rows) >= _MAX_SAMPLING_ROWS
@@ -140,6 +160,13 @@ def parse_md_artifacts(
         legends = {int(k[1:]): v for k, v in metadata.items() if k.startswith("s")}
         if headers.conflicts:
             summary["header_conflicts"] = headers.conflicts
+        if include_xvg_rows and path.suffix.lower() == ".xvg":
+            if sampling_state["exceeded"]:
+                raise ValueError("raw_statistics_limit_exceeded")
+            if headers.conflicts:
+                raise ValueError("xvg_metadata_conflict")
+            # For in-process transport consumers, not a sampled plot or MCP reply.
+            summary.update(xvg_rows=raw_rows, xvg_labels=metadata)
         if include_plot_data and path.suffix.lower() == ".xvg":
             summary["plot_data"] = {
                 "schema_version": "chem.compute.md.xvg-plot.v1",

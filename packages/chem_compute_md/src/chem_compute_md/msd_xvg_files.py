@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
 from numpy.typing import NDArray
 
-from .local_output import _compact_plot_points, parse_md_artifacts
+from .local_output import _compact_plot_points, parse_md_artifacts, project_xvg
 from .msd_fit import (
     _MSD_CM2,
     _TIME_SECONDS,
@@ -49,26 +47,11 @@ def _read(
     common: MsdFitParameters,
     series_index: int | None,
 ) -> tuple[Record, Array | None]:
-    if path.suffix.lower() != ".xvg":
-        raise ValueError("expected_msd_xvg_file")
-    size = path.stat().st_size
-    if not 0 < size <= 64 * 1024**2:
-        raise ValueError("msd_xvg_file_size_out_of_range")
-    digest = spec.get("expected_sha256")
-    if not digest:
-        with path.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    artifact = ArtifactReceipt(
-        artifact_id="xvg.msd",
-        uri=str(path),
-        sha256=digest,
-        byte_size=size,
-        media_type="text/plain",
-        role="analysis",
-    )
+    bundle = project_xvg(path, "msd", spec.get("expected_sha256"))
+    source = bundle.artifacts[0]
     params = _native_parameters(spec, common)
     parsed = parse_md_artifacts(
-        ArtifactBundle(run_id="run.msd", artifacts=[artifact]),
+        bundle,
         msd_fit_parameters=params,
         msd_series_index=spec.get("xvg_series_index", series_index),
         include_msd_series=True,
@@ -76,8 +59,8 @@ def _read(
     diagnostic = parsed["msd_fit_diagnostics"]
     row: Record = dict(
         path=spec["path"],
-        source_sha256=digest,
-        byte_size=size,
+        source_sha256=source.sha256,
+        byte_size=source.byte_size,
         replica_id=spec.get("replica_id"),
         trajectory_ref=spec.get("trajectory_ref"),
         msd_fit_diagnostics=diagnostic,

@@ -681,6 +681,14 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema({
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
+                "project_root":{"type":"string","minLength":1},
+                "shear_xvg":object_schema({
+                    "path":{"type":"string","minLength":1},
+                    "expected_sha256":digest,
+                    "window_ps":{**edges,"maxItems":2},
+                },required=["path"]) | {
+                    "description":"Read a project energy XVG with explicit time and bar axes and unique Pres-XY, Pres-XZ, Pres-YZ legends. Optional inclusive observed time window in ps. Viscosity only; no time stitching or silent resampling."
+                },
                 "time_ps": samples,
                 "observable": transport_signal,
                 "flux": transport_signal,
@@ -729,6 +737,9 @@ def tools() -> list[ToolSpec]:
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
+                {"properties":{"property":{"const":"viscosity"}}, "required":["project_root","shear_xvg","volume_nm3"],
+                 "oneOf":[{"properties":{"method":{"const":"green_kubo"}}},
+                          {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
                 {"properties":{"method":{"const":"green_kubo"}}, "required":["observable_unit"],
                  "oneOf": [{"required": ["observable", "time_ps", "volume_nm3"]}, {"required": ["replicas"]}, {"required":["gk_stream_states"]}]},
                 {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux_unit","fit_start_ps","fit_end_ps"],
@@ -1440,8 +1451,17 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     from chem_compute_md.transport_properties import analyze_transport
     options = dict(arguments)
     method = options.pop("method")
+    source: JsonDict = {}
+    if "shear_xvg" in options or "project_root" in options:
+        from chem_compute_md.shear_xvg import load_shear
+
+        if not options.get("project_root") or not options.get("shear_xvg"):
+            raise ValueError("shear_xvg requires project_root")
+        paths = _project_paths(options.pop("project_root"))
+        spec = options.pop("shear_xvg")
+        options,source["shear_source"] = load_shear(paths.file(spec["path"]),spec,method,options)
     result = analyze_transport(method, options)
-    return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
+    return md_boundary_payload({"status":"ok", "readiness":readiness, **source, **result})
 
 
 def md_analysis_readiness_gate(arguments: JsonDict) -> JsonDict:
