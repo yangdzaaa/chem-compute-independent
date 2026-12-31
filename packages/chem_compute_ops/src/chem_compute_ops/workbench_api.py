@@ -31,6 +31,25 @@ from .workbench_service import (
     sse_encode,
 )
 
+
+def _compact_task_logs(task: Any) -> Any:
+    """Drop only tails reproduced in the rendered log; keep detail records intact."""
+    logs = task.get("logs") if isinstance(task, dict) else None
+    if not isinstance(logs, dict) or not isinstance(logs.get("text"), str) or not isinstance(logs.get("files"), list):
+        return task
+    rendered = "\n\n" + logs["text"] + "\n\n"
+    files = []
+    for item in logs["files"]:
+        if isinstance(item, dict) and item.get("status") == "observed":
+            text = item.get("text")
+            if isinstance(text, str) and text and (
+                text == logs["text"] or f"\n\n[{item.get('name', '日志')}]\n{text}\n\n" in rendered
+            ):
+                item = {key: value for key, value in item.items() if key != "text"}
+        files.append(item)
+    return {**task, "logs": {**logs, "files": files}}
+
+
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
 
@@ -451,6 +470,8 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             result = await run_in_threadpool(service.call, project, "tasks", arguments)
         else:
             result = await run_in_threadpool(list_project_tasks, service, project)
+            if request.query_params.get("compact_logs") == "1" and isinstance(result.get("tasks"), list):
+                result = {**result, "tasks": [_compact_task_logs(task) for task in result["tasks"]]}
         rows = [task for task in result.get("tasks", []) if isinstance(task, dict) and task.get("task_id")]
         detail = result.get("task")
         if isinstance(detail, dict) and detail.get("task_id"):
