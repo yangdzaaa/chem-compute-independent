@@ -31,6 +31,8 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_md.msd_profile import GromacsMsdSource
+
     digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
     openmm_binding = {
         **object_schema(
@@ -632,6 +634,8 @@ def tools() -> list[ToolSpec]:
                             "expected_sha256":digest,
                             "replica_id":{"type":"string","minLength":1,"maxLength":96,"pattern":r"\S"},
                             "trajectory_ref":{"type":"string","minLength":1,"maxLength":256,"pattern":r"\S"},
+                            "gromacs_source":GromacsMsdSource.model_json_schema() | {
+                                "description":"Retain from analysis_result.msd_inputs with the matching XVG expected_sha256. Input hashes do not replace parent trajectory_ref."},
                             "time_unit":{"enum":["fs","ps","ns","s"]},
                             "msd_unit":{"enum":["nm^2","angstrom^2","m^2"]},
                             "xvg_series_index":{"type":"integer","minimum":0,"maximum":31},

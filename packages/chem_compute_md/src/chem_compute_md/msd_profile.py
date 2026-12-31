@@ -62,3 +62,35 @@ def supported_gromacs_msd_version(value: str) -> bool:
     """Older msd rounds times and can silently corrupt lag bins; require a stable 2025+ release."""
     match = re.fullmatch(r"(20[0-9]{2})(?:\.[0-9]+)+(?:-conda_forge)?", value)
     return match is not None and int(match[1]) >= 2025
+
+
+class GromacsMsdSource(GromacsMsdParameters):
+    """Analysis provenance; the input file need not be the uncut parent trajectory."""
+
+    trajectory_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    tpr_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    index_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    gromacs_version: str
+
+    @field_validator("gromacs_version")
+    @classmethod
+    def stable_version(cls, version: str) -> str:
+        if not supported_gromacs_msd_version(version):
+            raise ValueError("expected stable GROMACS 2025+")
+        return version
+
+    def fit_inputs(self, name: str, digest: str) -> dict[str, Any]:
+        return dict(
+            dimensions=3,
+            time_unit="ps",
+            msd_unit="nm^2",
+            fit_start=self.msd_fit_start_ps,
+            fit_end=self.msd_fit_end_ps,
+            xvg_files=[
+                dict(
+                    path=name,
+                    expected_sha256=digest,
+                    gromacs_source=self.model_dump(exclude_none=True),
+                )
+            ],
+        )

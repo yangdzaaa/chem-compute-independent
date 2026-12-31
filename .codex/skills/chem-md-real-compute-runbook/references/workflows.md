@@ -405,6 +405,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 核对 `plot_data` 和 `msd_fit_diagnostics.header_evidence`。单位必须由调用者声明，缺表头时从生成命令或来源记录核实。标签与声明冲突、混入 RMSD、时间回退或多列未指定时，工具返回 `blocked`，保留可读曲线，拟合为 `unavailable`。先查原始文件、来源与续算段，按同一参考时刻和单位重新导出。遇到 `&` 分隔的独立数据集时分开处理，不要拼接副本。只用原始点回归，图形抽样点不可重拟合。拟合窗包含两端，允许相邻浮点数带来的端点舍入。时间精度不足时用原始步号和经过核对的时钟重建。四点仅演示换算。
 
+**从 GROMACS 原生分析交接。** `md_engine_gromacs_run` 的 `operation=analyze`、`analysis_kind=msd` 成功后，将 `analysis_result.msd_inputs` 作为 `md_analysis_diffusion_from_msd` 的参数，补上 `project_root`，把各 `xvg_files[].path` 改为回收后项目内的相对路径。保留 `expected_sha256` 与 `gromacs_source`；传入的是三维原子组 MSD（ps、nm²），`fit_start/fit_end` 是滞后时间，不能填绝对轨迹起止时刻。仍需核对所选原子是否代表所研究的运动。独立回归用实际文件的原始行，不沿用图例中的扩散数值。
+
+多份分析可合并 `xvg_files`，明确指定共同拟合窗。来自同一输入轨迹的不同切窗，即使文件名、`trajectory_ref` 和 `replica_id` 都不同，也不计算副本标准误。输入轨迹摘要不同不证明母轨迹独立；仍须声明这两项，并核对体系、采样和选择组。仅部分文件带来源、组名或索引摘要不一致、时间原点间距不同时，仅保留各自拟合。
+
 **从项目里的多份 MSD 曲线复核斜率。** 无需复制 XVG 文本或读回整条轨迹。用下例的 `project_root` 和 `xvg_files` 代替内联数据；单文件亦可。每次只比较相同物理条件、相同观测量和相同粒子组。可按文件覆盖单位、零基 `xvg_series_index` 和提供 `expected_sha256`。窗口端点一律用顶层 time_unit，下面两份文件分别用 1–4 ns、1000–4000 ps。每份文件至多 64 MiB，沿用原始统计行数与标量数限制。
 
 ```json mcp=md_analysis_diffusion_from_msd case=xvg_replicas

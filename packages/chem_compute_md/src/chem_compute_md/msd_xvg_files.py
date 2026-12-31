@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +19,7 @@ from .msd_fit import (
     MsdFitParameters,
     inclusive_lag_bounds,
 )
+from .msd_profile import GromacsMsdSource
 from .xvg_headers import msd_series_identity
 
 Record = dict[str, Any]
@@ -65,6 +67,25 @@ def _read(
         trajectory_ref=spec.get("trajectory_ref"),
         msd_fit_diagnostics=diagnostic,
     )
+    if "gromacs_source" in spec:
+        origin = GromacsMsdSource.model_validate(spec["gromacs_source"])
+        if (
+            not spec.get("expected_sha256")
+            or params.dimensions != 3
+            or params.time_unit != "ps"
+            or params.msd_unit != "nm^2"
+            or parsed["column_count"] != 2
+        ):
+            raise ValueError("expected one pinned GROMACS atom MSD in 3D, ps and nm^2")
+        legend = diagnostic.get("header_evidence", {}).get("labels", {}).get("s0", "")
+        selection = origin.analysis_selection.strip()
+        for group in re.findall(r"\bD\[([^\]]+)\]\s*=", legend, re.I):
+            if (
+                group.strip().isdecimal() == selection.isdecimal()
+                and group.strip().casefold() != selection.casefold()
+            ):
+                raise ValueError("xvg_msd_group_conflict")
+        row["gromacs_source"] = origin.model_dump(exclude_none=True)
     if "msd_points" not in parsed:
         return row, None
     points = np.asarray(parsed["msd_points"], dtype=float)
@@ -150,6 +171,17 @@ def compare_files(
             return dict(result, replica_summary_status="missing_" + field)
         if len(set(identifiers)) != len(rows):
             return dict(result, replica_summary_status="reused_" + field)
+    # An input hash can disprove independent lineage even when the XVGs came
+    # from different time windows. Different hashes cannot prove independence.
+    origins = [r["gromacs_source"] for r in rows if "gromacs_source" in r]
+    if origins:
+        if len({r["trajectory_sha256"] for r in origins}) < len(origins):
+            return dict(result, replica_summary_status="reused_gromacs_trajectory")
+        settings = {
+            (r["analysis_selection"], r["msd_restart_ps"], r.get("index_sha256")) for r in origins
+        }
+        if len(origins) != len(rows) or len(settings) != 1:
+            return dict(result, replica_summary_status="unmatched_gromacs_selections")
     if len({r["source_sha256"] for r in rows}) != len(rows):
         return dict(result, replica_summary_status="reused_source")
     if len({msd_series_identity(r["msd_fit_diagnostics"]["header_evidence"]) for r in rows}) != 1:

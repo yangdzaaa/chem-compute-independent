@@ -1558,6 +1558,19 @@ def _gromacs_analyze(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             else "未生成可用的分析文件。"
         ),
     }
+    if completed and analysis_kind == "msd":
+        from .msd_profile import GromacsMsdSource
+
+        source = GromacsMsdSource.model_validate(
+            {
+                **{k: plan["msd_parameters"][k] for k in GromacsMsdParameters.model_fields},
+                "trajectory_sha256": input_identity["source"]["sha256"],
+                "tpr_sha256": input_identity["tpr"]["sha256"],
+                "index_sha256": input_identity.get("index", {}).get("sha256"),
+                "gromacs_version": msd_version,
+            }
+        )
+        observations["msd_inputs"] = source.fit_inputs(output_name, present[0]["remote_sha256"])
     if completed and analysis_kind == "energy":
         from .gromacs_thermo import energy_inputs
 
