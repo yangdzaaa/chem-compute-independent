@@ -311,3 +311,47 @@ def test_grid_slice_with_persistent_cache_requires_evidence_root(tmp_path, monke
     args["observation"]["persistent_cache"] = False
     uncached = server.chem_compute_call_tool(request)["result"]
     np.testing.assert_allclose(uncached["slice"]["values"], PROFILE[1])
+
+
+def native_charge_points(folder):
+    points = []
+    for q in (-1, 0, 1):
+        labels = ("Cu", "Ag") if q <= 0 else ("Ag", "Cu")
+        headers = "".join(f" TITEL = PAW_PBE {s}\n VRHFIN = {s}:\n" for s in labels)
+        counts = "2 1" if q <= 0 else "1 2"
+        positions = [" 3.25 1 1 .01 0 0", " 1 1 1 0 0 0", " 3 3 1 0 0 0"]
+        if q > 0:
+            positions = positions[-1:] + positions[:2]
+        path = folder / f"OUTCAR.{q}"
+        path.write_text(
+            outcar(1-q).replace("NIONS = 1", "NIONS = 3")
+            .replace(" LVHAR", headers + f" ions per type = {counts}\n NELECT = {33-q}\n LVHAR")
+            .replace(" POSITION", " vacuum level on the upper side and lower side of the slab : 5.44 6.44\n POSITION")
+            .replace(" 3.25 1 1 .01 0 0", "\n".join(positions))
+        )
+        points.append({"outcar": path.name, "charge_e": q})
+    return {"points": points, "reference_energy_ev": 4.44, "vacuum_side": "upper"}
+
+
+def test_native_charge_series_compares_observed_cell_and_composition_without_order_assumptions(tmp_path, charge):
+    options = native_charge_points(tmp_path)
+
+    def run():
+        return charge(tmp_path, "fixed_charge_series", target_potential_v=.1, **options)
+
+    result = run()
+    assert result["target"]["estimated_charge_e"] == pytest.approx(.1)
+    for point in result["points"]:
+        assert point["observed_composition"]["VRHFIN"] == {"Ag": 1, "Cu": 2}
+        assert point["lattice_angstrom"] == CELL.tolist()
+    last = tmp_path / "OUTCAR.1"
+    text = last.read_text()
+    for old, new, reason in (
+        ("5 0 0\n 3 4", "6 0 0\n 3 4", "lattice_mismatch"),
+        ("ions per type = 1 2", "ions per type = 2 1", "composition_mismatch"),
+        ("PAW_PBE Cu", "PAW_PBE Cu_pv", "composition_mismatch"),
+    ):
+        last.write_text(text.replace(old, new))
+        blocked = run()
+        assert blocked["status"] == "BLOCK" and "target" not in blocked
+        assert reason in blocked["reason"] and last.name in blocked["reason"]

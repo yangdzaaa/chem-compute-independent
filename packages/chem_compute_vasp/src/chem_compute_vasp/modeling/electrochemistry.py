@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -54,6 +55,8 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     vacuum_marker = re.compile(r"vacuum level on the upper side and lower side of the slab\s*[:=]?", re.I)
     fermi = upper = lower = nelect = None
     settings: dict[str, Any] = {}
+    species: dict[str, list[str]] = {"TITEL": [], "VRHFIN": []}
+    counts: list[int] = []
     consume_outcar, take_summary = outcar_collector(
         path.parent / "POSCAR", history_limit=1, capture_relaxation_step=True, capture_initial_geometry=True,
     )
@@ -65,6 +68,12 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             if re.match(r"\s*vasp\.\d", line):
                 settings.clear()
                 nelect = fermi = upper = lower = None
+            if match := re.match(r"\s*TITEL\s*=\s*(.+)", line):
+                species["TITEL"].append(" ".join(match[1].split()))
+            if match := re.match(r"\s*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line):
+                species["VRHFIN"].append(match[1])
+            if match := re.match(r"\s*ions per type\s*=([ 0-9\t]+)$", line):
+                counts[:] = [int(n) for n in match[1].split()]
             if ElectronicCycleTracker.ITERATION.search(line):
                 fermi = upper = lower = None
             if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
@@ -94,7 +103,15 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             or not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
             or not summary["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
-    return {"fermi": fermi, "upper": upper, "lower": lower, "nelect": nelect,
+    # Group by species, not POSCAR ordering: series members can have reordered blocks.
+    composition = {}
+    for key, labels in species.items():
+        if counts and len(labels) == len(counts):
+            totals: Counter[str] = Counter()
+            for label, n in zip(labels, counts, strict=True):
+                totals[label] += n
+            composition[key] = dict(totals)
+    return {"composition": composition, "fermi": fermi, "upper": upper, "lower": lower, "nelect": nelect,
             "settings": settings, "sha256": source["source_sha256"],
             "frame": summary["final_ionic_step"], "input_cell": summary["initial_geometry"]["cell_ang"]}
 
@@ -265,6 +282,8 @@ def fixed_charge_work_function_series(
     windows = locpot_windows or {}
     series_context = None
     used_potentials: set[str] = set()
+    reference_cell = None
+    reference_composition: dict[str, dict[str, int]] = {}
     reference_lattice = None
     reference_grid = None
     for start, stop in windows.values():
@@ -327,6 +346,17 @@ def fixed_charge_work_function_series(
             upper = sides.get("upper", {}).get("vacuum_ev")
             lower = sides.get("lower", {}).get("vacuum_ev")
             vacuum_source = str(locpot)
+        # Native vacuum levels bypass the LOCPOT checks. Compare all available
+        # cells, including a mix of OUTCAR and LOCPOT, without freezing ion motion.
+        cell = point["frame"].get("cell_ang") or point["input_cell"] or evidence.get("lattice_angstrom")
+        if cell is not None:
+            if reference_cell is not None and not np.allclose(cell, reference_cell, rtol=0, atol=2e-5):
+                raise ValueError("charge_series_lattice_mismatch:" + str(path))
+            if reference_cell is None:
+                reference_cell = cell
+        for key, observed in point["composition"].items():
+            if reference_composition.setdefault(key, observed) != observed:
+                raise ValueError(f"charge_series_composition_mismatch:{key}:{path}")
         needed_sides = {"upper": (upper,), "lower": (lower,), "mean": (upper, lower)}[vacuum_side]
         if any(value is None or not math.isfinite(value) for value in (fermi, *needed_sides)):
             raise ValueError(f"outcar_fermi_and_vacuum_levels_required:{path}")
@@ -334,6 +364,7 @@ def fixed_charge_work_function_series(
         work_function = vacuum - cast(float, fermi)
         rows.append({
             "charge_e": charge, "nelect": point["nelect"], "source_outcar": str(path), "fermi_energy_ev": fermi,
+            "lattice_angstrom": cell, "observed_composition": point["composition"],
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
             "vacuum_source": vacuum_source, "outcar_sha256": point["sha256"],
             **({"locpot_review": evidence} if evidence else {}),
