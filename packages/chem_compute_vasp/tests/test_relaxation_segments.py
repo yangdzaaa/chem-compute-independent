@@ -108,3 +108,35 @@ def test_frame_candidate_goes_to_inline_preview_not_the_last_or_failed_step(tmp_
     path = source / "OUTCAR"
     path.write_text(path.read_text().replace("ISIF = 2", "ISIF = 3"))
     assert _call(**args, candidate_iteration=2)["geometry_candidate"]["reason"] == "force_frame_cell_unverified"
+
+
+def test_compact_replay_matches_full_oszicar_after_append_and_replacement(tmp_path, monkeypatch):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_mcp_module
+
+    from chem_compute_vasp import oszicar_electronic
+
+    from .test_relaxation_handoff import SCF
+
+    snapshots = load_mcp_module("servers.vasp_parser_snapshots")
+    parse = snapshots.vasp_parse_oszicar
+    source = tmp_path / "run"
+    _run(source, [0., .2, .4], [.7, .5, .1], stop="")
+    args = dict(workdir=str(source), compact=True, ionic_iterations=[1, 3])
+    path = source / "OSZICAR"
+    original = path.read_text()
+    digests = []
+    for text in (original, original + SCF, original.split("  2 F=")[0], original.replace("-1.20", "-1.10"), ""):
+        path.write_text(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(snapshots, "vasp_parse_oszicar", lambda request, **_: parse(request))
+            expected = _call(**args)
+        with monkeypatch.context() as patch:
+            patch.setattr(oszicar_electronic, "_finite", lambda _: pytest.fail("materialized unused SCF columns"))
+            actual = _call(**args)
+        assert actual == expected
+        digest = actual["diagnosis"]["oszicar_summary"]["source_sha256"]
+        if digest:
+            assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+            digests.append(digest)
+    if digests:  # Optional pymatgen can be absent in a minimal installation.
+        assert len(set(digests)) == 4

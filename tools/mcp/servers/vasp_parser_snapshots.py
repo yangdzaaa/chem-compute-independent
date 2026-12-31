@@ -27,6 +27,7 @@ from chem_compute_vasp.live_log import OszicarSteps, current_outcar_version, obs
 from chem_compute_vasp.oszicar_electronic import (
     OSZICAR_ELECTRONIC_CONTRACT,
     parse_oszicar_electronic_history,
+    scan_cycle_ends,
 )
 from chem_mcp_shared import (
     MAX_REMOTE_SNAPSHOT_FILE_BYTES,
@@ -449,7 +450,7 @@ def live_observation_page(arguments: JsonDict) -> JsonDict:
     }
 
 
-def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:
+def vasp_parse_oszicar(arguments: JsonDict, *, cycle_ends_only: bool = False) -> JsonDict:
     if arguments.get("incremental"):
         return live_parser_result(arguments, "OSZICAR")
     raw_path = str(arguments["path"])
@@ -469,28 +470,36 @@ def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:
     if blocker is not None:
         return blocker
     assert path is not None
-    source_bytes = path.read_bytes()
-    lines = source_bytes.decode("utf-8", errors="replace").splitlines()
     history = OszicarSteps()
-    history.consume(lines)
-    try:
-        electronic_history = parse_oszicar_electronic_history(
-            ArtifactReceipt(
-                artifact_id="vasp.oszicar.electronic",
-                uri=str(path),
-                sha256=hashlib.sha256(source_bytes).hexdigest(),
-                byte_size=len(source_bytes),
-                media_type="text/plain",
-                role="output",
+    if cycle_ends_only:
+        try:
+            electronic_history = scan_cycle_ends(path, lambda text: history.consume(text.splitlines()))
+        except ValueError as exc:
+            if str(exc) != "log_line_exceeds_buffer_limit":
+                raise
+            # Discard the partial count and preserve full-reader behavior for unusual lines.
+            return vasp_parse_oszicar(arguments)
+    else:
+        source_bytes = path.read_bytes()
+        history.consume(source_bytes.decode("utf-8", errors="replace").splitlines())
+        try:
+            electronic_history = parse_oszicar_electronic_history(
+                ArtifactReceipt(
+                    artifact_id="vasp.oszicar.electronic",
+                    uri=str(path),
+                    sha256=hashlib.sha256(source_bytes).hexdigest(),
+                    byte_size=len(source_bytes),
+                    media_type="text/plain",
+                    role="output",
+                )
             )
-        )
-    except (ValueError, OSError) as exc:
-        electronic_history = {
-            "schema_version": OSZICAR_ELECTRONIC_CONTRACT,
-            "status": "unavailable",
-            "reason": str(exc),
-            "cycles": [],
-        }
+        except (ValueError, OSError) as exc:
+            electronic_history = {
+                "schema_version": OSZICAR_ELECTRONIC_CONTRACT,
+                "status": "unavailable",
+                "reason": str(exc),
+                "cycles": [],
+            }
     return project_local_vasp_parser_result(
         {
             "status": "ok",

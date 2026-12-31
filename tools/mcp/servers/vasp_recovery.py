@@ -914,7 +914,7 @@ def vasp_recovery_advice(
     locate = compact or bool(previous_workdir) or bool(ionic_iterations) or bool(candidate_manifest_path)
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
-        "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration,
+        "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration, "_compact_recovery": compact,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
     if step_forecast is None:

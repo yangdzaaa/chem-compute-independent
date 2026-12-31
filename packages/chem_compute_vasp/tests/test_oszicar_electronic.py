@@ -3,6 +3,7 @@
 import hashlib
 import json
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -121,3 +122,22 @@ def test_record_budget_and_optional_library_failure_are_explicit(tmp_path, monke
     monkeypatch.setattr(electronic, "_load_oszicar", missing)
     with pytest.raises(ValueError, match="vasp_electronic_modeling_dependency_required"):
         electronic.parse_oszicar_electronic_history(source)
+
+
+def test_compact_cycle_end_scan_checks_mutation_and_preserves_missing_iterations(tmp_path, monkeypatch):
+    source = artifact(tmp_path, HEADER + "DAV: 1 -1 -1 -1 4 1\n")
+    path = Path(source.uri)
+    groups = [[], [{"N": 1}, {"N": 2}], [{"N": 0}], [{"N": True}], [{}]]
+    monkeypatch.setattr(electronic, "_load_oszicar", lambda _: SimpleNamespace(electronic_steps=groups))
+    blocks = []
+    result = electronic.scan_cycle_ends(path, blocks.append)
+    assert result == {"source_sha256": source.sha256, "_cycle_ends": [2, None, None, None]}
+    assert "".join(blocks) == path.read_text()
+
+    def changed(path):
+        path.write_text(path.read_text().replace(" -1 ", " -2 "))
+        return SimpleNamespace(electronic_steps=groups)
+
+    monkeypatch.setattr(electronic, "_load_oszicar", changed)
+    result = electronic.scan_cycle_ends(path, blocks.append)
+    assert result == {"reason": "artifact_hash_mismatch_or_source_changed"}

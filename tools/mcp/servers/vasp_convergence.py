@@ -427,7 +427,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     runbook_path = Path(
         str(arguments.get("runbook") or (Path(workdir) / "runbook.md" if workdir else ""))
     )
-    oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.is_file() else None
+    oszicar = vasp_parse_oszicar(
+        {"path": str(oszicar_path)}, cycle_ends_only=arguments.get("_compact_recovery") is True,
+    ) if oszicar_path.is_file() else None
     duplicate_keys: set[str] = set()
     input_path = Path(workdir) / "INCAR" if workdir else None
     incar = incar_values(
@@ -630,7 +632,9 @@ def vasp_iteration_limits(
     oszicar = oszicar or {}
     history = oszicar.get("electronic_history") or {}
     cycles = history.get("cycles") or []
-    last_iterations = [cycle["steps"][-1]["N"] for cycle in cycles if cycle["steps"]]
+    last_iterations = history.get("_cycle_ends")
+    if last_iterations is None:
+        last_iterations = [cycle["steps"][-1]["N"] for cycle in cycles if cycle["steps"]]
     last_ionic = (oszicar.get("ionic_steps") or [])[-1:]
     nelm = int_or_none(incar.get("NELM", ""))
     limit = observed if observed is not None else nelm
