@@ -666,6 +666,75 @@ def weighted_spectrum(request, rows, read):
     return result
 
 
+def _thermal_sources(spec, read):
+    """Expand only selected, complete vibrational ensembles to normal manual bindings."""
+    allowed = {"reaction_path", "reaction_sha256", "species", "case_ids", "spectral_case_id",
+               "kind", "fwhm", "options"}
+    if not isinstance(spec, dict) or set(spec) - allowed or spec.get("kind") not in ("ir", "raman"):
+        raise ValueError("vibrational_ensemble_spec_required")
+    if (not {"reaction_path", "reaction_sha256", "species", "kind", "fwhm"} <= spec.keys()
+            or not isinstance(spec.get("options", {}), dict)):
+        raise ValueError("ensemble_requires_pinned_reaction_species_kind_and_fwhm")
+    raw, digest = read(spec["reaction_path"])
+    if digest != spec["reaction_sha256"]:
+        raise ValueError("spectral_ensemble_revision_mismatch")
+    table = json.loads(raw)
+    name = spec["species"]
+    if table["schema_version"] == "molecular.cycles.v1":
+        cases = {row["id"]: row for row in table["runs"]}
+        targets = spec.get("case_ids")
+        if (len(cases) != len(table["runs"]) or not isinstance(targets, list) or not targets
+                or len(set(targets)) != len(targets) or any(key not in cases for key in targets)
+                or "spectral_case_id" not in spec or spec["spectral_case_id"] not in cases):
+            raise ValueError("explicit_unique_temperature_and_spectral_cases_required")
+        donor = cases[spec["spectral_case_id"]]
+    elif table["schema_version"] == "molecular.reaction.v1" and not {"case_ids", "spectral_case_id"} & spec.keys():
+        donor, cases, targets = table, {None: table}, [None]
+    else:
+        raise ValueError("spectral_temperature_cases_require_cycle_report")
+
+    def complete(case):
+        ensemble = case["ensembles"].get(name, {})
+        selected = [row for row in case.get("conformers", []) if row["species"] == name]
+        if (ensemble.get("status") != "complete" or not selected
+                or not len(selected) == ensemble["requested"] == ensemble["used"]
+                or any(row["status"] != "used" or type(row["index"]) is not int for row in selected)
+                or {row["index"] for row in selected} != set(range(len(selected)))):
+            raise ValueError("complete_thermochemical_ensemble_required")
+        return sorted(selected, key=lambda row: row["index"])
+
+    inventory = complete(donor)
+    conditions = donor["conditions"]
+    sources, weighted, groups = [], [], {}
+    for key in targets:
+        target = cases[key]
+        complete(target)
+        options = dict(spec.get("options", {}))
+        if spec["kind"] == "raman":
+            temperature = target["conditions"]["temperature_k"]
+            if options.setdefault("temperature_k", temperature) != temperature:
+                raise ValueError("raman_intensity_requires_target_population_temperature")
+        # Reuse IR sticks and projections at every temperature. Raman Stokes
+        # factors instead require one projection per population temperature.
+        projection = identity(options)
+        if projection not in groups:
+            members = []
+            for conf in inventory:
+                members.append({"case": len(sources), "conformer": conf["index"]})
+                sources.append(dict(
+                    engine=donor["engine"], method=conditions["method"], basis=conditions["basis"],
+                    path=conf["path"], expected_sha256=conf["sha256"], segment_index=conf["segment_index"],
+                    kind=spec["kind"], fwhm=spec["fwhm"], options=options,
+                ))
+            groups[projection] = members
+        request = dict(species=name, reaction_path=spec["reaction_path"], reaction_sha256=digest,
+                       members=groups[projection])
+        if "spectral_case_id" in spec:
+            request.update(case_id=key, spectral_case_id=spec["spectral_case_id"])
+        weighted.append(request)
+    return sources, weighted
+
+
 def batch(p, source, readers, *, cached_projection=None):
     cache = {}
     snapshots = {}
@@ -678,7 +747,22 @@ def batch(p, source, readers, *, cached_projection=None):
     detail = p.get("detail", "full")
     if detail not in ("full", "compact"):
         raise ValueError("spectral_detail_must_be_full_or_compact")
-    for i, s in enumerate(p["sources"]):
+
+    def read_weight_source(path):
+        if path not in snapshots:
+            snapshots[path] = source(path)
+        return snapshots[path]
+
+    if "ensemble" in p:
+        if "sources" in p or "weighted" in p:
+            raise ValueError("choose_ensemble_or_manual_spectrum_sources")
+        try:
+            sources, bindings = _thermal_sources(p["ensemble"], read_weight_source)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("invalid_thermal_spectrum_binding") from exc
+    else:
+        sources, bindings = p["sources"], p.get("weighted", [])
+    for i, s in enumerate(sources):
         row = dict(case=i, status="blocked", request=s)
         rows.append(row)
         try:
@@ -899,12 +983,8 @@ def batch(p, source, readers, *, cached_projection=None):
         ) as exc:
             row["reason"] = str(exc)
     compared = [compare_sticks(spec, rows) for spec in p.get("comparisons", [])]
-    def read_weight_source(path):
-        if path not in snapshots:
-            snapshots[path] = source(path)
-        return snapshots[path]
 
-    weighted = [weighted_spectrum(spec, rows, read_weight_source) for spec in p.get("weighted", [])]
+    weighted = [weighted_spectrum(spec, rows, read_weight_source) for spec in bindings]
     if weighted:
         analysis_id = identity([rows, compared, weighted])
     elif compared:

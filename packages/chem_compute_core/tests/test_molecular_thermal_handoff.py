@@ -781,9 +781,9 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
     assert "forward_barrier_kj_mol" not in no_thermal["reactions"][0]
 
 
-def test_weighted_ir_plot_matches_thermal_table_and_export(analysis):
+@pytest.fixture(scope="module")
+def vibrational_temperatures(analysis):
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
-    from scipy.constants import Boltzmann, physical_constants
 
     root, call = analysis
     ambient = batch(root, "gaussian")["parameters"]
@@ -796,8 +796,8 @@ def test_weighted_ir_plot_matches_thermal_table_and_export(analysis):
             path = root / conf["path"]
             intensity = 9 if path.name == "second.out" else 5
             raw = path.read_text().replace(
-                " Frequencies -- 100 200 300\n", f" Frequencies -- 100 200 300\n IR Inten -- {intensity} 0 0\n"
-            ).replace(" Frequencies -- 400\n", " Frequencies -- 400\n IR Inten -- 0\n").replace(
+                " Frequencies -- 100 200 300\n", f" Frequencies -- 100 200 300\n IR Inten -- {intensity} 0 0\n Raman Activ -- 8 0 0\n"
+            ).replace(" Frequencies -- 400\n", " Frequencies -- 400\n IR Inten -- 0\n Raman Activ -- 0\n").replace(
                 "Normal termination", " AtmWgt= 12.000000 15.994915 1.007825\n"
                 "Sum of electronic and thermal Enthalpies= -112.42\nNormal termination"
             )
@@ -810,6 +810,14 @@ def test_weighted_ir_plot_matches_thermal_table_and_export(analysis):
         dict(id="ambient", engine="gaussian", parameters=ambient),
         dict(id="warm", engine="gaussian", parameters=warm),
     ]})
+    return receipt
+
+
+def test_weighted_ir_plot_matches_thermal_table_and_export(analysis, vibrational_temperatures):
+    from scipy.constants import Boltzmann, physical_constants
+
+    root, call = analysis
+    receipt = vibrational_temperatures
     args = _example("gaussian", "temperature_ir_plot")
     bindings = args["parameters"]["weighted"]
     for binding in bindings:
@@ -896,3 +904,102 @@ def _check_svg_curves(path, table):
     for (x, y), (_, freq, signal) in zip(curves[0] + curves[1], table, strict=True):
         assert (right - float(x)) / (right - left) == pytest.approx((freq - 50) / 400, abs=1e-7)
         assert (bottom - float(y)) / (bottom - top) == pytest.approx(signal / table[12][2], abs=1e-7)
+
+
+def test_pinned_table_selects_only_requested_ensemble_modes(analysis, vibrational_temperatures):
+    from scipy.constants import Boltzmann, Planck, c
+
+    root, call = analysis
+    request = _example("gaussian", "thermal_table_ir")
+    spec = request["parameters"]["ensemble"]
+    spec["reaction_sha256"] = vibrational_temperatures["sha256"]
+    report = call(**request)
+    assert report["processed_spectra"] == report["parsed_segments"] == 2
+    assert [row["path"] for row in report["rows"]] == ["reactant.out", "second.out"]
+    assert [s["temperature_k"] for s in report["weighted"]] == [350, 298.15]
+    doc = call(tool="visualization_scientific_plot", operation="load", path=request["plot_path"])["document"]
+    assert ["warm" in d["label"] for d in doc["datasets"]] == [True, False]
+    for series, group in zip(doc["datasets"], report["weighted"], strict=True):
+        assert [p["y"] for p in series["points"]] == [p["y"] for p in group["points"]]
+    table = json.loads((root / "temperatures.json").read_bytes())
+    ambient = table["runs"][0]
+    for row in report["rows"]:
+        conf = ambient["conformers"][row["case"]]
+        assert row["request"]["expected_sha256"] == conf["sha256"]
+        assert row["request"]["segment_index"] == conf["segment_index"]
+    # Raman must reuse parsing but recalculate the Stokes factor per temperature.
+    raman = deepcopy(spec)
+    raman.update(kind="raman")
+    raman["options"].update(laser_wavelength_nm=532, activity_convention="static")
+    result = call(operation="spectra_batch", parameters=dict(ensemble=raman), plot_path="thermal-raman.plot.json")
+    assert result["parsed_segments"] == 2 and result["processed_spectra"] == 4
+    assert result["plot"]["status"] == "saved"
+    for row, t in zip(result["rows"], [350, 350, 298.15, 298.15], strict=True):
+        factor = -math.expm1(-Planck * c * 100 * 100 / (Boltzmann * t))
+        assert row["sticks"][0]["weight"] == pytest.approx((1e7 / 532 - 100)**4 * 8 / (100 * factor))
+    assert [s["status"] for s in result["weighted"]] == ["available", "available"]
+
+    single = root / "one-temperature.json"
+    single.write_text(json.dumps(ambient))
+    one = {k: v for k, v in spec.items() if k not in ("case_ids", "spectral_case_id")}
+    one.update(reaction_path=single.name, reaction_sha256=hashlib.sha256(single.read_bytes()).hexdigest())
+    item, = call(operation="spectra_batch", parameters=dict(ensemble=one))["weighted"]
+    assert item["points"] == report["weighted"][1]["points"]
+    ambient["conformers"][0]["status"] = "blocked"
+    single.write_text(json.dumps(ambient))
+    one["reaction_sha256"] = hashlib.sha256(single.read_bytes()).hexdigest()
+    for bad, reason in (
+        (dict(spec, reaction_sha256="f" * 64), "revision_mismatch"),
+        (dict(spec, case_ids=["missing"]), "explicit_unique"),
+        ({k: v for k, v in spec.items() if k != "spectral_case_id"}, "explicit_unique"),
+        (one, "complete_thermochemical_ensemble_required"),
+    ):
+        rejected = call(operation="spectra_batch", parameters=dict(ensemble=bad), plot_path="invalid-thermal.plot.json")
+        assert rejected["status"] == "blocked" and reason in rejected["blockers"][0], rejected
+    assert not (root / "invalid-thermal.plot.json").exists()
+    path = root / "second.out"
+    raw = path.read_bytes()
+    try:
+        path.write_bytes(raw + b"\n")
+        stale = call(operation="spectra_batch", parameters=dict(ensemble=spec), plot_path="changed.plot.json")
+        assert stale["rows"][1]["reason"] == "spectral_source_revision_mismatch"
+        assert stale["plot"]["status"] == "blocked" and not (root / "changed.plot.json").exists()
+    finally:
+        path.write_bytes(raw)
+
+
+def test_pinned_orca_table_retains_printed_modes_in_plot(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    folder = root / "orca-populations"
+    folder.mkdir()
+    args = batch(folder, "orca")
+    model = args["parameters"]
+    model["species"].pop("ts")
+    model["reactions"][0].pop("ts")
+    for species in model["species"].values():
+        for conf in species["conformers"]:
+            conf["path"] = f"{folder.name}/{conf['path']}"
+    for name, signal in (("reactant.out", 5), ("second.out", 9)):
+        path = folder / name
+        table = """IR SPECTRUM
+-----------
+
+Mode   freq       eps      Int      T**2         TX        TY        TZ
+      cm**-1   L/(mol*cm) km/mol    a.u.
+---------------------------------------------------------------------
+""" + "".join(f"{i}: {n}.00 0.0001 {signal if i == 5 else 0}.0 0.1 ( 0.0 0.0 0.0 )\n"
+              for i, n in enumerate([100, 200, 300, 400], 5))
+        path.write_text(path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n"))
+    receipt = call(**args, output_path="orca-thermal.json")
+    request = _example("orca", "thermal_table_ir")
+    request["parameters"]["ensemble"]["reaction_sha256"] = receipt["sha256"]
+    report = call(**request)
+    assert report["plot"]["status"] == "saved", report
+    doc = call(tool="visualization_scientific_plot", operation="load", path=request["plot_path"])["document"]
+    series, = doc["datasets"]
+    members = series["source"]["spectrum_parameters"]["members"]
+    assert [m["sticks"][0]["mode_index"] for m in members] == [5, 5]
+    assert [m["weight"] for m in members] == pytest.approx([.25, .75])
+    assert sum(s["y"] for s in series["sticks"] if s["x"] == 97) == pytest.approx(8)

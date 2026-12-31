@@ -322,6 +322,12 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}}],"weighted":[{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_id":"warm","spectral_case_id":"ambient","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]}}}
 ```
 
+已有完整热表时，不必手填每个构象：将下例的 reaction_sha256 换成保存温度表时返回的摘要。case_ids 是按显示顺序选出的布居条件，spectral_case_id 是明确指定的谱来源；程序只读该物种的已采用构象，按原路径、分段和摘要检查。多条件表不得省略任一选择；单条件 molecular.reaction.v1 表则同时删去这两个字段。缺失成员或未完成的物种不能重归一化充数。Raman 还需在 options 中给 laser_wavelength_nm 和 activity_convention，程序按各目标温度重新计算 Stokes 强度。若要手选各谱段、样本或指定不同处理参数，用下方 sources + weighted 写法，勿混用。
+
+```json mcp=visualization_molecular_analysis case=thermal_table_ir
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"thermal-ir.plot.json","parameters":{"detail":"compact","ensemble":{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_ids":["warm","ambient"],"spectral_case_id":"ambient","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101,"scale_factor":0.97}}}}}
+```
+
 若要对照两个温度，请把两处 reaction_sha256 换为同一份温度表的实际摘要。提供 weighted 和 plot_path 时，图中每条曲线对应一个布居条件，不再默认画单个构象；任何一组不可用时不生成该图。若要单独核查原构象，指定 parameters.plot_series="sources" 并换一个图稿路径。图稿保留未缩放频率、构象来源和权重；0.97 仅用于频率轴，不改变强度权重。用 visualization_scientific_plot 的 load 打开图稿，export 输出 SVG；同一分析的 export_data 可在 XLSX 的 Weighted curves 按组、按点对账。
 
 ```json mcp=visualization_molecular_analysis case=temperature_ir_plot

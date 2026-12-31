@@ -223,7 +223,8 @@ class ProjectAnalysisService:
             cache_projections = parameters.get("cache_projections", False)
             if type(cache_projections) is not bool:
                 raise ValueError("cache_projections_must_be_boolean")
-            cache = self._spectral_projection if parameters.get("weighted") or cache_projections else None
+            use_cache = parameters.get("weighted") or "ensemble" in parameters or cache_projections
+            cache = self._spectral_projection if use_cache else None
             # A compact reply and a full editable plot can share a single parse.
             plot_path = request.get("plot_path")
             compact_plot = plot_path and parameters.get("detail") == "compact"
