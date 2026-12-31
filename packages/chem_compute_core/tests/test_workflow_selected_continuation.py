@@ -142,3 +142,41 @@ def test_recipe_and_explicit_plan_reuse_the_same_completed_bindings(project, scr
     assert complete("reuse-recipe", recipe, 1) == (original, branch)
     assert complete("reuse-plan", {"plan_ids": [plan_id]}, 1) == (original, branch)
     assert len(calls) == 1 and store.read(plan_id) == before
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failed", "outcome_unknown"])
+def test_terminal_queue_advice_only_continues_the_other_waiting_plan(project, monkeypatch, outcome):
+    calls = []
+
+    def adapter(invocation, _invoke):
+        step = invocation.stage.stage_id
+        calls.append((invocation.workflow_id, step))
+        if step == "child" and invocation.workflow_id == first["plan_id"]:
+            if outcome == "outcome_unknown":
+                raise RuntimeError("fixture interrupted dispatch")
+            return queue_cases._chain_fixture_receipt(invocation, state=outcome)
+        return queue_cases._chain_fixture_receipt(invocation)
+
+    recipe = queue_cases._install_chain_fixture(monkeypatch, stage_names=("parent", "child"), handler=adapter)
+    server = load_chem_mcp_server()
+    args = queue_cases._fixture_arguments(project, recipe)
+    first = server.chem_compute_research_orchestrate(args)
+    second = server.chem_compute_research_orchestrate({
+        **args, "research_question": args["research_question"] + " comparison",
+    })
+    stopped = queue_cases._continue(server, project, first, execute=True)
+    assert stopped["status"] == "blocked" and stopped["resume_token"] is None
+    assert "child=" + outcome in stopped["next_action"]
+    assert stopped["stage_bindings"][0]["output_refs"] == first["stage_bindings"][0]["output_refs"]
+    assert not any(h["next_tool"] == "chem_compute_research_continue" for h in stopped["next_action_handoffs"])
+    tools = server.build_tools("compute")
+    lookup = stopped["next_call"]
+    assert lookup["tool"] == "chem_compute_research_list_plans"
+    reply = server.invoke_mcp_tool("compute", lookup["tool"], tools, lookup["arguments"])
+    assert [p["plan_id"] for p in reply["payload"]["plans"]] == [first["plan_id"]]
+    handoff, = second["next_action_handoffs"]
+    advanced = server.invoke_mcp_tool("compute", handoff["next_tool"], tools, handoff["tool_arguments"])
+    assert advanced["payload"]["status"] == "completed"
+    assert "no continuation" in advanced["payload"]["next_action"]
+    assert calls == [(first["plan_id"], "parent"), (second["plan_id"], "parent"),
+                     (first["plan_id"], "child"), (second["plan_id"], "child")]

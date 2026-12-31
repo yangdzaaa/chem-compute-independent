@@ -499,12 +499,14 @@ def advance_queued_recipe(
         task.state in {QueueTaskState.FAILED, QueueTaskState.CANCELLED, QueueTaskState.BLOCKED}
         for task in records
     )
-    unknown = any(
-        task.dispatch_claim_id
-        or (task.run_id and runner.get_status(task.run_id).state == RunnerQueueState.OBSERVED)
-        for task in records
-        if task.state != QueueTaskState.COMPLETED
-    )
+    uncertain_stages = [
+        task.spec.node_id for task in records
+        if task.state != QueueTaskState.COMPLETED and (
+            task.dispatch_claim_id
+            or (task.run_id and runner.get_status(task.run_id).state == RunnerQueueState.OBSERVED)
+        )
+    ]
+    unknown = bool(uncertain_stages)
     status = "completed" if finished else "blocked" if failed or unknown else "waiting"
     stage_receipts = [
         StageReceipt.model_validate(result["stage_receipt"])
@@ -527,12 +529,29 @@ def advance_queued_recipe(
     next_action_handoffs = _build_next_action_handoffs(
         plan=plan, recipe=recipe, receipts=stage_receipts, resume_token=resume_token
     )
-    legacy_next_action = (
-        "Use the listed next_action_handoffs with the existing public tool; missing prerequisites "
-        "remain blocked."
-        if next_action_handoffs
-        else "Continue the saved queue plan; unknown submissions require reconciliation."
-    )
+    review_call = {}
+    if status == "blocked":
+        stopped = [
+            f"{task.spec.node_id}={task.state.value}" for task in records
+            if task.state in {QueueTaskState.FAILED, QueueTaskState.CANCELLED, QueueTaskState.BLOCKED}
+        ]
+        stopped.extend(f"{node}=outcome_unknown" for node in uncertain_stages)
+        next_action = (
+            f"Review {', '.join(stopped)} against stage_bindings. "
+            "Reconcile unknown outcomes before any retry; do not replay completed or cancelled stages."
+        )
+        root = (plan.get("resource_scope") or {}).get("project_root")
+        if root and plan.get("objective_ref"):
+            review_call = {"next_call": {
+                "tool": "chem_compute_research_list_plans",
+                "arguments": {"project_root": root, "objective_ref": plan["objective_ref"], "status": "blocked"},
+            }}
+    elif next_action_handoffs:
+        next_action = "Use the listed next_action_handoffs with the existing public tool; missing prerequisites remain blocked."
+    elif finished:
+        next_action = "Review the completed stage_bindings; no continuation is required."
+    else:
+        next_action = "Continue the saved queue plan; unknown submissions require reconciliation."
     return {
         "status": status,
         "plan_id": plan_id,
@@ -547,7 +566,8 @@ def advance_queued_recipe(
                 + (["workflow_queue_submission_outcome_unknown"] if unknown else [])
             )
         ),
-        "next_action": legacy_next_action,
+        "next_action": next_action,
+        **review_call,
         "qualification_ceiling": "not_qualified",
         "publication_ready": False,
         "can_promote_to_success": False,
@@ -593,7 +613,7 @@ def _build_next_action_handoffs(
             next_receipt = by_stage.get(successor.stage_id)
             if next_receipt is not None:
                 continue
-            if receipt.state != "completed" and not resume_token:
+            if not resume_token:
                 continue
             arguments = {"plan_id": plan["plan_id"], "resume_token": resume_token, "execute": True}
             sources = {
