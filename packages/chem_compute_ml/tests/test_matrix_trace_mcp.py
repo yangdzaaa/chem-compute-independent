@@ -237,3 +237,31 @@ def test_two_descriptor_directories_with_identically_named_structures(
     blocked = preview(**origins[0], additional_sources=[dict(origins[1], workdir=str(root.parent))])
     assert blocked["blocked"] == {"B2": "invalid_descriptor_workdir"}
     assert set(blocked["items"]) == {"A1"}
+
+
+def test_adsorption_study_cannot_be_spliced_from_another_dos_window(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, render, _ = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    folder = root / "study-windows"
+    folder.mkdir()
+    args = synthetic.inputs(folder)
+    name = "dos.cell.total.unpolarized.near_fermi_states"
+    args["dataset"]["study"]["features"] = [name]
+    source = render(args)
+    request = dict(operation="matrix_regression_v1", seed=7, folds=2, trees=4, **source)
+    assert ml(request)["status"] == "ok"
+    args["dos_batch"]["near_fermi_ev"] = 0.5
+    wider = render(args)
+    study = wider["adsorption_study"]
+    assert study["ml_handoff"] == source["adsorption_study"]["ml_handoff"]
+    assert study["sha256"] != source["adsorption_study"]["sha256"]
+    mixed = ml(dict(request, adsorption_study=study))
+    assert mixed["status"] == "BLOCK", str(mixed)[:300]
+    assert "adsorption_feature_mismatch" in mixed["message"]
+    assert not mixed["training_executed"]
+    assert ml(dict(request, **wider))["status"] == "ok"
+    study["feature_units"][name] = study["associations"][0]["unit"] = "eV"
+    assert "adsorption_feature_unit_mismatch" in ml(dict(request, **wider))["message"]

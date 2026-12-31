@@ -588,6 +588,42 @@ def electronic_features(matrix, data):
     )
 
 
+def _check_study_features(
+    request: JsonDict, study: JsonDict, lines: list[dict[str, str]], header: list[str] | None,
+) -> None:
+    """Bind the study's reported descriptor subset to the actual training table by sample ID."""
+    associations = study["associations"]
+    units = {a["feature"]: a["unit"] for a in associations}
+    if (
+        len(units) != len(associations) or study.get("feature_units", units) != units
+        or not header or len(header) != len(set(header)) or not units.keys() <= set(header)
+    ):
+        raise ValueError("adsorption_feature_header_mismatch")
+    data = request.get("dataset")
+    matrix = request["feature_matrix"]
+    if data is not None:
+        source_units = data["feature_units"]
+        rows = dict(zip(data["samples"], data["rows"], strict=True))
+    else:
+        # Earlier DOS-only handoffs have no separate dataset or study.feature_units.
+        export = matrix["ml_export"]
+        source_units = export["feature_units"]
+        rows = {
+            key: dict(zip(export["feature_columns"], values, strict=True))
+            for key, values in zip(matrix["samples"], matrix["values"], strict=True)
+        }
+    for name, unit in units.items():
+        if source_units.get(name) != unit:
+            raise ValueError("adsorption_feature_unit_mismatch:" + name)
+    for line in lines:
+        key = line["sample_id"]
+        if key not in rows or None in line:
+            raise ValueError("adsorption_feature_row_mismatch:" + key)
+        for name in units:
+            if float(line[name]) != rows[key][name]:
+                raise ValueError(f"adsorption_feature_mismatch:{key}:{name}")
+
+
 def _study_request(raw, *, partial_labels=False):
     from math import fsum, isclose
 
@@ -630,7 +666,8 @@ def _study_request(raw, *, partial_labels=False):
     )
     supplied_labels = request.setdefault("labels", handoff["labels"])
     labels = {r["sample_id"]: r for r in supplied_labels}
-    lines = list(csv.DictReader(io.StringIO(content)))
+    reader = csv.DictReader(io.StringIO(content))
+    lines = list(reader)
     expected = {r["sample_id"] for r in handoff["labels"]}
     for field, records in (
         ("handoff", handoff["labels"]),
@@ -653,6 +690,7 @@ def _study_request(raw, *, partial_labels=False):
         raise ValueError(
             f"adsorption_csv_count_mismatch expected={len(expected)} actual={len(lines)}"
         )
+    _check_study_features(request, study, lines, reader.fieldnames)
     cleaned = {}
     references = {}
     for line, obs, label in zip(lines, study["observations"], handoff["labels"], strict=True):
