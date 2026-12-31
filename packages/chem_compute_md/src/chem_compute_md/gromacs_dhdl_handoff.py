@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
+from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict, quote_linux
 
@@ -85,3 +86,33 @@ def from_receipts(
         dhdl_inputs=dict(gromacs_lambda_states=states, gromacs_dhdl_windows=rows),
         dhdl_handoff_note="One sampled state only. Transfer each XVG, preserve its digest and prepend its local project subdirectory. Combine windows on the same schedule; supply temperature and choose method. A seed is provenance, not proof of independence.",
     )
+
+
+def combine_collections(entries: list[JsonDict]) -> JsonDict:
+    """Resolve one measured seed per collected state. Never infer independence."""
+    states = entries[0]["dhdl_inputs"]["gromacs_lambda_states"]
+    windows = []
+    seen = set()
+    for entry in entries:
+        inputs = entry["dhdl_inputs"]
+        if inputs["gromacs_lambda_states"] != states:
+            raise ValueError("DHDL collections have different ordered lambda schedules")
+        members = inputs["gromacs_dhdl_windows"]
+        if len({r["state_index"] for r in members}) != 1:
+            raise ValueError("each DHDL collection must be a single sampled state")
+        if "seed" in entry:
+            members = [r for r in members if r["production"]["seed"] == entry["seed"]]
+        if len(members) != 1:
+            raise ValueError(
+                "choose one available seed per state; repeated MBAR windows require explicit replica_id and independent sampling"
+            )
+        row = members[0]
+        if row["state_index"] in seen:
+            raise ValueError(
+                "repeated collected state; use explicit replica_id windows for independent MBAR repeats"
+            )
+        seen.add(row["state_index"])
+        if Path(row["path"]).name != row["path"] or "/" in row["path"] or "\\" in row["path"]:
+            raise ValueError("use the original collected DHDL filename and separate workdir")
+        windows.append(dict(row, path=str(Path(entry["workdir"]) / row["path"])))
+    return dict(gromacs_lambda_states=states, gromacs_dhdl_windows=windows)

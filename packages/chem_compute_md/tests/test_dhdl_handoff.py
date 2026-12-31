@@ -1,5 +1,7 @@
 """Collect production-bound alchemical windows, not just filenames from replayed plans."""
 
+import copy
+import csv
 import hashlib
 import shlex
 import subprocess
@@ -32,6 +34,7 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
     monkeypatch.setattr(gromacs_runtime, "run_remote_process", local)
     states = [[1.0], [0.5], [0.0]]
     windows = []
+    collections = []
     for i in [2, 0, 1]:
         work = tmp_path / "project" / f"state-{i}"
         work.mkdir(parents=True)
@@ -86,6 +89,7 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         assert project["status"] == "collected"
         fragment = project["dhdl_inputs"]
         assert fragment == collected["dhdl_inputs"]
+        collections.append(dict(workdir=project["workdir"], dhdl_inputs=fragment))
         assert fragment["gromacs_lambda_states"] == states
         (window,) = fragment["gromacs_dhdl_windows"]
         assert window["production"]["seed"] == 7 and window["state_index"] == i
@@ -120,6 +124,56 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         return chem_compute_call_tool(
             dict(server="md-analysis", tool="md_analysis_free_energy", arguments=args)
         )
+
+    def batch(entries, method="ti", **options):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_free_energy",
+                arguments=dict(
+                    method=method,
+                    project_root=str(tmp_path),
+                    temperature_k=300,
+                    gromacs_dhdl_collections=entries,
+                    **options,
+                ),
+            )
+        )
+
+    assembled = batch(collections)
+    assert assembled["status"] == "ok", str(assembled)[:500]
+    assert assembled["result"]["delta_kj_mol"] == pytest.approx(2)
+    assert batch(collections, "bar")["result"]["delta_kj_mol"] == pytest.approx(2)
+    assembled = batch(collections, "mbar", execute=True, dhdl_report=dict(destination="combined"))
+    assert assembled["result"]["free_energy_differences_kj_mol"][0][-1] == pytest.approx(2)
+    assert [r["state_index"] for r in assembled["result"]["gromacs_dhdl"]["windows"]] == [0, 1, 2]
+    with (tmp_path / "combined/windows.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert [int(row["production_seed"]) for row in rows] == [7, 7, 7]
+    assert [row["production_binding_sha256"] for row in rows] == [
+        row["production_binding_sha256"] for row in sorted(windows, key=lambda w: w["state_index"])
+    ]
+    with (tmp_path / "combined/state-pairs.csv").open() as handle:
+        energies = {
+            (int(r["from_state"]), int(r["to_state"])): float(r["delta_kj_mol"])
+            for r in csv.DictReader(handle)
+        }
+    assert energies[0, 2] == pytest.approx(2)
+    assert energies[2, 0] == pytest.approx(-2)
+    changed = copy.deepcopy(collections)
+    changed[0]["dhdl_inputs"]["gromacs_lambda_states"].reverse()
+    assert batch(changed)["status"] == "blocked"
+    assert batch([*collections, collections[0]], "mbar")["status"] == "blocked"
+    wrong = copy.deepcopy(collections)
+    wrong[0]["workdir"] = wrong[1]["workdir"]
+    assert batch(wrong)["status"] == "blocked"
+    multiple = copy.deepcopy(collections)
+    candidates = multiple[0]["dhdl_inputs"]["gromacs_dhdl_windows"]
+    candidates.append(copy.deepcopy(candidates[0]))
+    candidates[1]["production"]["seed"] = 9
+    assert batch(multiple)["status"] == "blocked"
+    multiple[0]["seed"] = 7
+    assert batch(multiple)["result"]["delta_kj_mol"] == pytest.approx(2)
 
     ti = call("ti")
     assert ti["status"] == "ok", str(ti)[:600]

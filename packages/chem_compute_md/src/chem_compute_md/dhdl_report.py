@@ -163,6 +163,15 @@ def write_dhdl_report(
                 duplicates_removed=w.get("overlap_rows_removed", 0),
             )
         )
+    if any(w.get("production") for w in windows):
+        for record, window in zip(sources, windows, strict=True):
+            production = window.get("production", {})
+            record.update(
+                production_seed=production.get("seed"),
+                tpr_sha256=production.get("tpr_sha256"),
+                mdp_sha256=production.get("mdp_sha256"),
+                production_binding_sha256=window.get("production_binding_sha256"),
+            )
     files = [
         ("analysis.json", data),
         ("windows.csv", _table(sources)),

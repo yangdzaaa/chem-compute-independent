@@ -34,6 +34,17 @@ def tools() -> list[ToolSpec]:
     from chem_compute_md.msd_profile import GromacsMsdSource
 
     digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    lambda_grid = {
+        "type": "array", "minItems": 2, "maxItems": 128,
+        "items": {
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "items": {"type": "number", "minimum": 0, "maximum": 1},
+        },
+        "description": "Native state-index order, vectors in XVG subtitle component order. TI and BAR report last minus first state, even for decreasing lambda. For vector TI omit dudlambda_column; same-window time blocks stay paired.",
+    }
+    production_receipt = object_schema({
+        "seed":{"type":"integer"},"tpr_sha256":digest,"mdp_sha256":digest,
+    },required=["seed","tpr_sha256","mdp_sha256"])
     energy_terms = ["Temperature", "Pressure", "Density", "Volume"]
     seed_energy = object_schema({
         term:object_schema({
@@ -820,9 +831,7 @@ def tools() -> list[ToolSpec]:
                         "state_index": {"type": "integer", "minimum": 0},
                         "replica_id": {"type": "string", "minLength": 1, "maxLength": 96},
                         "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                        "production":object_schema({
-                            "seed":{"type":"integer"},"tpr_sha256":digest,"mdp_sha256":digest,
-                        },required=["seed","tpr_sha256","mdp_sha256"]) | {"description":"From collect.dhdl_inputs only. Retain the corresponding production_binding_sha256 and XVG digest. Native window, no continuations."},
+                        "production":production_receipt | {"description":"From collect.dhdl_inputs only. Retain the corresponding production_binding_sha256 and XVG digest. Native window, no continuations."},
                         "production_binding_sha256":digest,
                         "expected_last_time_ps": {
                             "type": "number",
@@ -835,13 +844,25 @@ def tools() -> list[ToolSpec]:
                         {"required": ["state_index"]},
                     ]},
                 },
-                "gromacs_lambda_states": {
-                    "type": "array", "minItems": 2, "maxItems": 128,
-                    "items": {
-                        "type": "array", "minItems": 1, "maxItems": 8,
-                        "items": {"type": "number", "minimum": 0, "maximum": 1},
-                    },
-                    "description": "Native state-index order, vectors in XVG subtitle component order. TI and BAR report last minus first state, even for decreasing lambda. For vector TI omit dudlambda_column; same-window time blocks stay paired.",
+                "gromacs_lambda_states": lambda_grid,
+                "gromacs_dhdl_collections": {
+                    "type":"array","minItems":2,"maxItems":128,
+                    "items":object_schema({
+                        "workdir":{"type":"string","minLength":1},
+                        "seed":{"type":"integer","minimum":1},
+                        "dhdl_inputs":object_schema({
+                            "gromacs_lambda_states":lambda_grid,
+                            "gromacs_dhdl_windows":{"type":"array","minItems":1,"maxItems":64,
+                                "items":object_schema({
+                                    "path":{"type":"string","minLength":1},
+                                    "state_index":{"type":"integer","minimum":0},
+                                    "expected_sha256":digest,
+                                    "production_binding_sha256":digest,
+                                    "production":production_receipt,
+                                }, required=["path","state_index","expected_sha256","production_binding_sha256","production"])},
+                        },required=["gromacs_lambda_states","gromacs_dhdl_windows"]),
+                    },required=["workdir","dhdl_inputs"]),
+                    "description":"Copy workdir and dhdl_inputs per collected state under project_root. Choose seed when multiple are available. All schedules must match in native order. Use explicit windows instead for repeated independent MBAR states or cuts.",
                 },
                 "gromacs_unsampled_target_indices": {
                     "type": "array", "uniqueItems": True, "maxItems": 126,
@@ -870,6 +891,10 @@ def tools() -> list[ToolSpec]:
                 {
                     "properties": {"method": {"enum": ["ti", "bar", "mbar"]}},
                     "required": ["method", "gromacs_dhdl_windows", "gromacs_lambda_states"],
+                },
+                {
+                    "properties": {"method": {"enum": ["ti", "bar", "mbar"]}},
+                    "required": ["method", "project_root", "gromacs_dhdl_collections"],
                 },
                 {"properties":{"method":{"const":"bar"}}, "required":["forward_delta_u_kj_mol","reverse_delta_u_kj_mol"]},
                 *[{"properties":{"method":{"const":method}}, "required":["method", *keys]}
@@ -1896,6 +1921,12 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
     try:
         if bool(report) != options.pop("execute", False) or (report and not project):
             raise ValueError("dhdl_report requires project_root and execute=true; no other writes supported")
+        if "gromacs_dhdl_collections" in options:
+            from chem_compute_md.gromacs_dhdl_handoff import combine_collections
+
+            if not project or {"gromacs_lambda_states","gromacs_dhdl_windows"}.intersection(options):
+                raise ValueError("use project_root and either collected DHDL inputs or explicit windows")
+            options.update(combine_collections(options.pop("gromacs_dhdl_collections")))
         if project:
             if "gromacs_lambda_states" not in options:
                 raise ValueError("DHDL project reports require native GROMACS lambda states")
