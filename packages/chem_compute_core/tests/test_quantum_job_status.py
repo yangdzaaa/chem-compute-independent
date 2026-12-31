@@ -481,6 +481,19 @@ def test_failed_band_status_stdio(tmp_path):
         assert diagnosis["startup"]["observed_mpi_ranks"] == 64
         assert diagnosis["startup"]["fingerprint"]["cpu"] == "Test Processor"
         assert not diagnosis["retry_performed"]
+        path = directory / "slurm-123.out"
+        conflict = (
+            "vasp.6.2.1\nDAV: 1\n= RANK 0 PID 71 RUNNING AT node\n= KILLED BY SIGNAL: 11\n"
+            "rank 0 PID 72 KILLED BY SIGNAL: 11\nrank 1 KILLED BY SIGNAL: 9\n"
+        )
+        path.write_text(conflict)
+        ambiguous = call_mcp_tool(process, "chem_compute_real_run_status", args, 2)["failure_diagnosis"]
+        assert ambiguous["signal_rank_conflict"] and not ambiguous["signal_scan_complete"]
+        assert "recovery" not in ambiguous
+        path.write_text(conflict.replace("PID 72", "PID 71"))
+        matched = call_mcp_tool(process, "chem_compute_real_run_status", args, 3)["failure_diagnosis"]
+        assert matched["signal_counts"] == {"11": 1, "9": 1}
+        assert matched["signal_scan_complete"] and not matched["signal_rank_conflict"]
 
 
 def test_diagnosis_does_not_probe_conflicting_directory_or_fixture(tmp_path):

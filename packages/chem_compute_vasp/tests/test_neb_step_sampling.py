@@ -151,6 +151,14 @@ def test_unverified_timing_is_not_a_rank_advice(seconds):
     assert recommendation["status"] == "no_comparable_timing"
 
 
+@pytest.mark.parametrize("line, seen", [(" 1 F= -2 E0= -2", True), (" 2 F = ***", True),
+                                        ("CHEM_FP F=1", False), ("DAV: 1 -10", False)])
+def test_job_log_ionic_footer_is_a_veto_not_an_image_counter(line, seen):
+    result = job_log_progress(f"vasp.6.2.1\n{line}\nDAV: 1 -11\n", truncated=False)
+    assert result["job_log_ionic_footer_seen"] is seen
+    assert result["job_log_scf_max"] == 1
+
+
 def test_log_must_identify_one_actual_scalapack_message():
     head = "CHEM_FP LSCALAPACK=.FALSE.\nCHEM_FP library=libscalapack\nvasp.6.1\n"
     enabled = head + "scalapack will be used\nDAV: 4 -1\n"

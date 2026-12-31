@@ -70,8 +70,13 @@ def local_commands(tmp_path, monkeypatch):
 
     def emulate(**kw):
         transport.append(kw["remote_command"])
+        # A login shell may reset PATH and bypass the isolated scheduler stubs.
+        command = kw["remote_command"]
+        parts = shlex.split(command)
+        if len(parts) == 3 and parts[:2] in (["bash", "-lc"], ["/bin/bash", "-lc"]):
+            command = parts[2]
         result = subprocess.run(
-            ["bash", "-c", kw["remote_command"]], env=env, check=True, capture_output=True,
+            ["bash", "-c", command], env=env, check=True, capture_output=True,
             text=True, timeout=10,
         )
         return dict(status="completed", stdout=result.stdout, stderr=result.stderr, exit_code=0)

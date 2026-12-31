@@ -1902,7 +1902,11 @@ def _current_failure(row, issue):
         return False
     # A recycled id may point to the same directory, even without a prior overview.
     offset = 0 if row.get("scheduler_timezone") == "UTC" else row.get("scheduler_utc_offset_seconds")
-    started = _instant(row.get("allocation_epoch") or row.get("allocation_submit_time"), offset)
+    started = _instant(row.get("allocation_epoch"), offset)
+    if started is None:
+        # Slurm may emit a truthy "Unknown" start; submission remains a
+        # valid lower bound for evidence from the current allocation.
+        started = _instant(row.get("allocation_submit_time"), offset)
     if started is not None:
         modified = issue.get("signal_mtime_ns")
         observed = _instant(row["recorded_evidence"].get("observed_at"), None)

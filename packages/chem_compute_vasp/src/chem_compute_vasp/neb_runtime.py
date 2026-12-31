@@ -9,7 +9,13 @@ from statistics import median
 
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
-from chem_compute_vasp.neb_band_reader import _ITER, _frames, ionic_history, outcar_run
+from chem_compute_vasp.neb_band_reader import (
+    _ITER,
+    _frames,
+    ionic_footer,
+    ionic_history,
+    outcar_run,
+)
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 
@@ -79,6 +85,9 @@ def job_log_progress(text: str, *, truncated: bool) -> dict[str, object]:
     """A job log can veto an early retry but cannot identify which image advanced."""
     starts = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", text))
     counts = re.findall(r"(?im)^[ \t]*(?:DAV|RMM|CGA):[ \t]*(\d{1,9})\b", text)
+    # A new cycle can restart at DAV:1. Even a damaged F footer conflicts
+    # with a zero-step assumption; do not assign it to any particular image.
+    ionic_seen = any(ionic_footer(line) is not None for line in text.splitlines())
     state = "unknown"
     if len(starts) == 1 and not truncated:
         # Input fingerprints and shared-library listings only express configuration.
@@ -91,7 +100,7 @@ def job_log_progress(text: str, *, truncated: bool) -> dict[str, object]:
             negative, switch = reports[0]
             state = "disabled" if negative or switch.lower() == "off" else "enabled"
     return dict(scalapack_log=state, job_log_truncated=truncated, multiple_launches=len(starts) > 1,
-                job_log_scf_max=max(map(int, counts), default=None))
+                job_log_scf_max=max(map(int, counts), default=None), job_log_ionic_footer_seen=ionic_seen)
 
 
 def closed_image_timings(out: str, osz: str) -> list[float]:

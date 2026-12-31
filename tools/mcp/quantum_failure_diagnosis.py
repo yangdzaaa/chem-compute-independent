@@ -108,6 +108,7 @@ def _rank_signals(stream, size):
     import re
 
     rank_re = re.compile(rb"\brank\s*[:=#]?\s*(\d{1,9})\b|^\s*\[(\d{1,9})\]", re.I)
+    pid_re = re.compile(rb"\bPID\s*[:=#]?\s*(\d{1,10})\b", re.I)
     killed = re.compile(rb"KILLED BY SIGNAL:\s*(\d{1,2})\b")
     electronic = re.compile(rb"^\s*(?:DAV|RMM|CGA):\s*\d+")
     ionic = re.compile(rb"^\s*\d+\s+F=")
@@ -115,7 +116,7 @@ def _rank_signals(stream, size):
     records, counts, ranks = {}, {}, {}
     phase = first_phase = first = pending = None
     anonymous = conflict = restarted = False
-    main_loop = False
+    main_loop = launcher_seen = banner_seen = False
     end = min(size, 64 * 1024 * 1024)
     complete = size == end
     continuation = False
@@ -137,25 +138,37 @@ def _rank_signals(stream, size):
         elif stripped[:1].isdigit() and ionic.match(line):
             phase = "ionic"
         elif stripped.rstrip().lower() == b"entering main loop":
+            if main_loop or first is not None or phase in ("electronic", "ionic"):
+                restarted = True
             phase = None
             if first is None:
                 main_loop = True
         elif stripped.startswith((b"CHEM_START", b"vasp.")) and startup.match(line):
-            if first is not None or phase in ("electronic", "ionic"):
+            # CHEM_START then one VASP banner is one launch. Repeating
+            # either (even before DAV) cannot bind a unique startup context.
+            launcher = stripped.startswith(b"CHEM_START")
+            if (first is not None or main_loop or phase in ("electronic", "ionic")
+                    or banner_seen or (launcher and launcher_seen)):
                 restarted = True
+            launcher_seen |= launcher
+            banner_seen |= not launcher
             phase = "startup"
-        if b"KILLED BY SIGNAL:" not in line and b"PID" not in line:
+        if b"KILLED BY SIGNAL:" not in line and b"PID" not in line.upper():
             pending = None
             continue
         match = rank_re.search(line)
         rank = int(match[1] or match[2]) if match else None
+        pid_match = pid_re.search(line)
+        pid = int(pid_match[1]) if pid_match else None
         signal = killed.search(line)
         if not signal:
             # Intel MPI prints the RANK / PID header immediately before its signal.
-            pending = rank if rank is not None and b"PID" in line.upper() else None
+            pending = (rank, pid) if rank is not None and pid is not None else None
             continue
-        if rank is None:
-            rank = pending
+        if pending is not None and rank in (None, pending[0]):
+            rank, header_pid = pending
+            conflict |= pid is not None and pid != header_pid
+            pid = header_pid
         pending = None
         number = int(signal[1])
         key = str(number)
@@ -166,13 +179,16 @@ def _rank_signals(stream, size):
             anonymous = True
         elif rank in ranks:
             # A rank has one terminal outcome. Keep its first report and flag contradictions.
-            conflict |= ranks[rank] != number
+            previous, previous_pid = ranks[rank]
+            conflict |= previous != number or (pid is not None and previous_pid not in (None, pid))
+            if previous_pid is None:
+                ranks[rank] = (previous, pid)
             continue
         elif len(ranks) >= 65536:
             complete = False
             break
         else:
-            ranks[rank] = number
+            ranks[rank] = (number, pid)
         counts[key] = counts.get(key, 0) + 1
     return dict(records=records, counts=counts, first=first, phase=first_phase or "unknown",
                 complete=complete, conflict=conflict, restarted=restarted, main_loop=main_loop,

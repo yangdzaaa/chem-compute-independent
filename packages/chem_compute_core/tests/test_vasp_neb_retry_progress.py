@@ -17,13 +17,14 @@ from test_vasp_submission_neb_inputs import neb_inputs as neb_inputs
 from test_vasp_submission_neb_inputs import recorded_band as recorded_band
 
 
-@pytest.mark.parametrize("neb_inputs", [8], indirect=True)
+@pytest.mark.parametrize("neb_inputs", [1, 8], indirect=True)
 def test_retry_skill_blocks_after_partial_scf_progress(recorded_band, tmp_path):
-    target, _, env, _, _, job = recorded_band
+    target, ctx, env, identity, folder, job = recorded_band
+    count = ctx["neb_path"]["request"]["intermediate_image_count"]
     request = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_runtime_recovery", case="inspect_retry")
     request["arguments"].update(target)
     log = job / "slurm-123.out"
-    log.write_text("CHEM_FP cpu=Test\nvasp.6.2.1\nDAV: 1 -10\nKILLED BY SIGNAL: 11\n")
+    startup = "CHEM_FP cpu=Test\nvasp.6.2.1\nDAV: 1 -10\nKILLED BY SIGNAL: 11\n"
     transport = tmp_path / "transport"
     data = tmp_path / "frames"
     transport.write_text(
@@ -40,35 +41,74 @@ def test_retry_skill_blocks_after_partial_scf_progress(recorded_band, tmp_path):
         + router_monitor_frame(source="scontrol", key="123", payload=f"JobId=123 JobState=FAILED ExitCode=127:0 WorkDir={job}")
         + router_monitor_frame(source="sacct", key="123", payload=f"JobID|State|ExitCode|WorkDir\n123|FAILED|127:0|{job}")
         + router_monitor_frame(source="progress", key=str(job), payload=f"__CHEM_TASK__|{job}")
-        + router_monitor_frame(source="images", key=str(job), payload="IMAGES=8\n" + "".join(
-            f"{i:02d}\n" for i in range(10)))
+        + router_monitor_frame(source="images", key=str(job), payload=f"IMAGES={count}\n" + "".join(
+            f"{i:02d}\n" for i in range(count + 2)))
     )
     with start_mcp_server("compute", env_overrides={**env, "CHEM_COMPUTE_COMMAND_SSH": str(transport)}) as process:
         initialize_mcp(process)
-        for index, extra in enumerate(["DAV: 2 -10\nDAV: 3 -10\n", "", "DAV: 2 -10\nDAV: 1 -10\n", ""], 1):
-            if index == 4:
+        cases = ("control", "job_ionic") if count == 1 else (
+            "image_scf", "control", "image_reset", "image_ionic", "job_scf", "job_ionic", "control",
+        )
+        for index, case in enumerate(cases, 1):
+            extra = {
+                "image_scf": "DAV: 2 -10\nDAV: 3 -10\n",
+                "image_reset": "DAV: 2 -10\nDAV: 1 -10\n",
+                "image_ionic": " 1 F= -10 E0= -10\nDAV: 1 -11\n",
+            }.get(case, "")
+            if case == "job_scf":
                 log.write_text("CHEM_FP LSCALAPACK=.FALSE.\nvasp.6.2.1\nscaLAPACK will not be used\n"
                                "DAV: 1 -10\nDAV: 2 -11\nKILLED BY SIGNAL: 11\n")
+            elif case == "job_ionic":
+                # Job-specific stdout has a completed ionic cycle, but every
+                # retrieved image tail only shows the first electronic step.
+                log.write_text("vasp.6.2.1\nDAV: 1 -10\n 1 F= -10 E0= -10\n"
+                               "DAV: 1 -11\nKILLED BY SIGNAL: 11\n")
+            else:
+                log.write_text(startup)
             data.write_text(head + "".join(
                 vasp_parser_file_frame(source="image_file", requested_path=str(job / f"{i:02d}/OSZICAR"),
                                        payload="DAV: 1 -10\n" + (extra if i == 4 else ""))
-                for i in range(1, 9)
+                for i in range(1, count + 1)
             ))
             result = call_mcp_tool(process, "chem_compute_call_tool", request, index)["result"]
             assert result["submission_performed"] is False
-            if index == 4:
+            comparison = result["planned_input_comparison"]
+            assert comparison["unchanged_file_count"] == count + 5
+            assert comparison["unchanged_files_excluding_incar"] == sorted(identity.keys() - {"INCAR"})
+            assert comparison["remote_readback_verified"] is False
+            assert all(hashlib.sha256((folder / name).read_bytes()).hexdigest() == entry["sha256"]
+                       for name, entry in identity.items())
+            images = result["source_progress"]["images"]
+            assert [r["image_id"] for r in images] == [f"{i:02d}" for i in range(1, count + 1)]
+            # An SCF reset without a footer is ambiguous, not evidence of zero ionic steps.
+            fourth = {"image_reset": None, "image_ionic": 1}.get(case, 0)
+            assert [r["completed_ionic_steps"] for r in images] == [
+                fourth if i == 4 else 0 for i in range(1, count + 1)
+            ]
+            assert [r["electronic_step"] for r in images] == [
+                3 if case == "image_scf" and i == 4 else 1 for i in range(1, count + 1)
+            ]
+            assert result["launch"]["job_log_ionic_footer_seen"] is (case == "job_ionic")
+            if case == "job_scf":
                 assert result["status"] == "blocked"
                 assert "scf_progress_review_continuation" in result["blockers"]
                 assert result["launch"]["scalapack_log"] == "disabled"
                 assert result["job_log_scf_max"] == 2 and not result["advanced_scf_images"]
+            elif case == "job_ionic":
+                assert result["status"] == "blocked", result.get("status")
+                assert "job_log_ionic_progress_review_continuation" in result["blockers"]
+                assert result["job_log_scf_max"] == 1 and not result["advanced_scf_images"]
+            elif case == "image_ionic":
+                assert result["status"] == "blocked"
+                assert "zero_completed_steps_not_verified_review_continuation" in result["blockers"]
+                assert not result["advanced_scf_images"]
             elif extra:
                 assert result["status"] == "blocked", result.get("status")
                 assert "scf_progress_review_continuation" in result["blockers"]
                 assert result["advanced_scf_images"] == ["04"]
             else:
                 assert result["status"] == "planned", result["blockers"]
-                assert result["planned_input_comparison"]["unchanged_file_count"] == 13
-                assert result["planned_input_comparison"]["remote_readback_verified"] is False
+                assert not result["advanced_scf_images"] and result["job_log_scf_max"] == 1
     assert not list(job.parent.glob("*retry*"))
 
 

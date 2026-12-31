@@ -322,3 +322,49 @@ def test_mixed_signals_compare_fragments_without_upgrading_a_strict_group(tmp_pa
     assert all(j["phase"] == "unknown" and j["main_loop_observed"] for j in fragments["jobs"])
     assert not fragments["jobs"][0]["signal_scan_complete"]
     assert all(j["first_observed_signal"] == 9 for j in fragments["jobs"])
+
+
+@pytest.mark.parametrize(("padding", "label"), [(0, "PID"), (0, "pid"), (9000, "Pid")])
+def test_same_rank_different_pids_do_not_confirm_one_process(tmp_path, padding, label):
+    path = tmp_path / "slurm-7.out"
+    log = (
+        "vasp.6.4\nDAV: 1\n" + "noise\n" * padding
+        + f"= RANK 3 {label} 123 RUNNING AT n\n= KILLED BY SIGNAL: 11\n"
+        "rank 3 PID 456 KILLED BY SIGNAL: 11\nrank 4 KILLED BY SIGNAL: 9\n"
+    )
+    path.write_text(log)
+    issue = diagnose(tmp_path, "7")
+    assert issue["signal_rank_conflict"] and not issue["signal_scan_complete"]
+    assert "recovery" not in issue and not issue["possible_mpi_cleanup"]
+    path.write_text(log.replace("PID 456", "PID 123"))
+    good = diagnose(tmp_path, "7")
+    assert good["signal_counts"] == {"11": 1, "9": 1}
+    assert good["signal_scan_complete"] and good["possible_mpi_cleanup"]
+
+
+@pytest.mark.parametrize("prior", [
+    "CHEM_START node=x launcher=old executable=old module=old\n",
+    "vasp.6.2\n",
+    "vasp.6.2\n entering main loop\n",
+])
+def test_duplicate_startup_does_not_bind_previous_input_to_later_signal(tmp_path, prior):
+    current = "CHEM_START node=y launcher=new executable=new module=new\nvasp.6.4\n entering main loop\nDAV: 1\n"
+    path = tmp_path / "slurm-7.out"
+    path.write_text(prior + current + "rank 3 KILLED BY SIGNAL: 11\n")
+    issue = diagnose(tmp_path, "7")
+    assert issue["signal_multiple_launches"] and not issue["signal_scan_complete"]
+    assert issue["phase"] == "unknown" and "recovery" not in issue
+    path.write_text(current + "rank 3 KILLED BY SIGNAL: 11\n")
+    assert diagnose(tmp_path, "7")["signal_scan_complete"]
+
+
+def test_reused_job_with_unknown_start_still_checks_submission_time(tmp_path):
+    overview = load_mcp_module("project_status_overview")
+    records = load_mcp_module("project_status_overview_records")
+    (tmp_path / "slurm-7.out").write_text("vasp.6.4\nDAV: 1\nrank 3 KILLED BY SIGNAL: 11\n")
+    record = dict(failure_diagnosis=diagnose(tmp_path, "7"), last_observation=dict(job_ids=["7"]))
+    first = dict(job_id="7", site="a", status="failed", recorded_evidence=records.record_context(record, "7", "vasp"))
+    other = dict(first, site="b", allocation_epoch="Unknown", allocation_submit_time="2099-01-01T00:00:00Z")
+    assert not overview._repeated_signals([first, other])
+    other["allocation_submit_time"] = "2000-01-01T00:00:00Z"
+    assert len(overview._repeated_signals([first, other])) == 1

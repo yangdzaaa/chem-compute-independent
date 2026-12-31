@@ -230,6 +230,8 @@ def _evaluate(args, key, record):
                 or (not row.get("completed_ionic_steps") and counters[2] not in (None, 1))
                 or not isinstance(errors, list) or any(code != "segmentation_fault" for code in errors)):
             blocked.append(f"image_progress_unverified:{i:02d}")
+    if launch.get("job_log_ionic_footer_seen"):
+        blocked.append("job_log_ionic_progress_review_continuation")
     if advanced or (job_scf is not None and job_scf > 1):
         blocked.append("scf_progress_review_continuation")
     if not changes or key["task_id"].startswith("neb-retry-") or ctx.get("jobsub") or ctx.get(

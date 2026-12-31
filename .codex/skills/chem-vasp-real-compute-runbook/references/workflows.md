@@ -466,7 +466,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 监控只在同一站点、作业、分配和目录的两次连续观测间比较图像。每张中间图像都在同一离子步内且电子步推进量不同时，`scientific_progress[].neb_progress` 会保留逐图增量和 `least_scf_advance_images`、`most_scf_advance_images`，即使本轮没有产生提醒。电子步数增量不能替代单步计时。目录冲突、倒序快照、缺失步骤和跨离子步不提供该比较。
 
-单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 的来源、阶段、退出码和 `signal_count_unit`。ranks 按进程号去重，records 按匿名记录计数，mixed 含两者。`logs[].scan.counts` 为匹配行数。首个信号按日志可见顺序排列。扫描最多 64 MiB，截断、进程信号冲突或重复启动时检查完整日志与分配记录，不能据此重投。SIGKILL 可能来自 MPI 清理。
+单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 的来源、阶段、退出码和 `signal_count_unit`。`ranks` 按 MPI rank 去重，`records` 按匿名记录计数，`mixed` 含两者。同一 rank 如对应不同 PID，先核对启动次数与作业分配，不能把它们当成同一进程的重复行。`logs[].scan.counts` 为匹配行数。首个信号按日志可见顺序排列。扫描最多 64 MiB，截断、进程信号冲突或重复启动时检查完整日志与分配记录，不能据此重投。SIGKILL 可能来自 MPI 清理。
 
 项目总览的 `repeated_signals` 按 `comparison_scope` 区分同阶段同首信号与两信号共现。两组可重叠，不可加总。核查结构、模块、栈、MPI 和动态库，仅在首轮段错误时评估关闭 ScaLAPACK。逐项对照历史成功配置，`recovery` 仅给出候选，不自动重投。
 
@@ -480,7 +480,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 仅当已获重投授权、原作业终态和目录匹配、首发段错误且每张图像确认尚无完整离子步，才可传 execute=true、expected_job_id、project_lease_path 和明确选择的 strategy（stack、disable_scalapack 或 combined）。只调整软栈限制或关闭 ScaLAPACK，保留原始输入与远端 POTCAR 的身份。每个原作业仅一次，使用独立子任务，禁止递归重试。回执不明或保留记录已存在，按 child_task_id 对账。检查 background_monitor 注册结果，按同一分配的两次快照核对 neb_images_advanced 或 neb_stall_suspected。通过原故障点和最终收敛分别判定。
 
-零步证据须为每张图像实测的整数 0。缺测、布尔值或浮点占位值均需重新检查进度。任一图像已有第 2 个或更晚的电子步（`advanced_scf_images`）、日志重启或存在有效 CONTCAR 时，先检查原任务和续算结构，停止首轮启动修复。作业专属日志的 `job_log_scf_max` 也能排除首段故障，不能将该值分配给每张图像。
+零步证据须为每张图像实测的整数 0。缺测、布尔值或浮点占位值均需重新检查进度。任一图像已有第 2 个或更晚的电子步（`advanced_scf_images`）、日志重启或存在有效 CONTCAR 时，先检查原任务和续算结构，停止首轮启动修复。作业专属日志的 `job_log_scf_max` 也能排除首段故障，不能将该值分配给每张图像。 若 `launch.job_log_ionic_footer_seen` 为真，即使尾部只剩 `DAV: 1`，也不要按零步重投。看到 `job_log_ionic_progress_review_continuation` 时逐像核对原始输出和续算结构；作业总日志本身不能确定哪张图像推进或是否收敛。
 
 预览的 `planned_input_comparison` 仅使用父任务记录的 POTCAR 摘要。8 张中间像需核对除 INCAR 外的 13 份输入，重投前在新目录核验全部哈希。若回执缺少有效子作业号、与父号重复、仍标为预览或自相矛盾，先按子任务目录和调度记录对账，不可再次提交。即使 `submission_performed=true` 也须另查子作业日志和每图电子步推进。对该子任务调用上述预览时，`launch.scalapack_log` 仅依据完整作业日志内单次启动的明确启用或关闭消息。缺失、冲突、截断或只有 INCAR 指纹时保留未知。组合调整不能证明单一成因。
 
