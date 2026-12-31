@@ -425,6 +425,27 @@ def electronic_identity(data: JsonDict, src: JsonDict, values: list[float]) -> d
     return dict(structure_sha256=structure, electronic_observation_sha256=observation)
 
 
+# Older v1 observations have no component_files. Their primary filenames
+# are fixed; new exports carry the resolved filenames (including compression).
+_PRIMARY = {
+    "locpot": "LOCPOT", "bader": "ACF.dat", "moments": "OUTCAR",
+    "ddec": "DDEC6_even_tempered_net_atomic_charges.xyz",
+    "elf": "ELFCAR", "chgdiff": "CHGDIFF", "coop": "COOPCAR.lobster", "cohp": "COHPCAR.lobster",
+}
+
+
+def _observation_source(component: str, audit: JsonDict) -> str:
+    if component in ("dos", "bands", "occupied"):
+        return str(audit["source_sha256"])
+    files = audit.get("component_files", {}).get(component, [_PRIMARY[component]])
+    if not isinstance(files, list) or not files or not isinstance(files[0], str):
+        raise ValueError("missing_observation_component_file:" + component)
+    value = audit["hashes"].get(files[0])
+    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError("missing_observation_component_hash:" + component)
+    return value
+
+
 def electronic_features(matrix, data):
     features, spec = unpack(matrix)
     if data is None:
@@ -453,18 +474,7 @@ def electronic_features(matrix, data):
         raise ValueError("dataset_dos_source_or_unit_mismatch")
     if any(
         data["feature_source"].get(c)
-        not in {
-            "bands",
-            "occupied",
-            "locpot",
-            "bader",
-            "ddec",
-            "moments",
-            "elf",
-            "chgdiff",
-            "coop",
-            "cohp",
-        }
+        not in {"bands", "occupied", *_PRIMARY}
         or c.casefold()
         in {
             "label",
@@ -495,6 +505,9 @@ def electronic_features(matrix, data):
     if next(reader, None) != ["sample_id", "task_id", "source_sha256", *cols]:
         raise ValueError("dataset_header_mismatch")
     observations = csv.DictReader(io.StringIO(data["observations_csv"], newline=""))
+    header = observations.fieldnames
+    if not header or len(header) != len(set(header)):
+        raise ValueError("dataset_observation_header_mismatch")
     values = []
     for src, record, line, base in zip(
         matrix.provenance, data["rows"], reader, matrix.values, strict=True
@@ -523,6 +536,18 @@ def electronic_features(matrix, data):
         vector = [record[c] for c in cols]
         if vector[: len(dos)] != base or vector != list(map(float, line[3:])):
             raise ValueError("dataset_values_mismatch:" + key)
+        meta = data["sample_metadata"][key]
+        species = meta.get("species", [])
+        if (
+            not isinstance(species, list)
+            or not all(isinstance(symbol, str) for symbol in species)
+            or meta.get("ordered_elements", []) != species
+        ):
+            raise ValueError(f"candidate_adsorption_metadata_mismatch: {key}:species")
+        origins = {name: meta.get(name) or "" for name in ("parent_id", "substrate_id", "site_label")}
+        origins["species"] = ",".join(species)
+        hashes = {component: _observation_source(component, audit)
+                  for component in {data["feature_source"][col] for col in cols}}
         for col, v in zip(cols, vector, strict=True):
             obs = next(observations, None)
             if (
@@ -534,9 +559,14 @@ def electronic_features(matrix, data):
                 or obs["unit"] != units[col]
                 or obs["missing_reason"]
                 or float(obs["value"]) != v
-                or obs["source_sha256"] not in [src["source_sha256"], *audit["hashes"].values()]
+                or obs["source_sha256"] != hashes[obs["source"]]
+                or obs.get("xml_sha256", src["source_sha256"]) != src["source_sha256"]
+                or ("fermi_ev" in obs and float(obs["fermi_ev"]) != src["fermi_ev"])
             ):
                 raise ValueError(f"dataset_observation_mismatch:{key}:{col}")
+            for field, expected in origins.items():
+                if obs.get(field) != expected:
+                    raise ValueError(f"candidate_adsorption_metadata_mismatch: {key}:{field}")
         values.append(vector)
     if next(observations, None):
         raise ValueError("unexpected_dataset_observations")

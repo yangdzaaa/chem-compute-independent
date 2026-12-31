@@ -1,7 +1,5 @@
 """Tree fitting and prediction checks against existing grouped-regression receipts."""
 
-import csv
-import io
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -628,7 +626,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
                 else matrix.values
             )
             vectors.update(zip(matrix.samples, values, strict=True))
-            metadata_by_id = _candidate_adsorption_metadata(dataset) if dataset else {}
+            metadata_by_id = dataset["sample_metadata"] if dataset else {}
             for source in matrix.provenance:
                 sample_id = source["id"]
                 metadata = metadata_by_id.get(sample_id, {})
@@ -917,46 +915,6 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
             "source": "unavailable",
         }} if len(vectors) > 1000 else {}),
     )
-
-
-def _candidate_adsorption_metadata(dataset):
-    metadata = dataset["sample_metadata"]
-    tagged = {
-        key
-        for key, row in metadata.items()
-        if any(
-            field in row
-            for field in ("parent_id", "substrate_id", "species", "ordered_elements", "site_label")
-        )
-    }
-    if not tagged:
-        return metadata
-    seen = set()
-    for line in csv.DictReader(io.StringIO(dataset["observations_csv"], newline="")):
-        key = line["sample_id"]
-        if key not in tagged:
-            continue
-        row = metadata[key]
-        species = row.get("species", [])
-        if (
-            not isinstance(species, list)
-            or not all(isinstance(symbol, str) for symbol in species)
-            or row.get("ordered_elements", []) != species
-            or line.get("species") != ",".join(species)
-            or any(
-                line.get(field) != (row.get(field) or "")
-                for field in (
-                    "parent_id",
-                    "site_label",
-                    "substrate_id",
-                )
-            )
-        ):
-            raise ValueError(f"candidate_adsorption_metadata_mismatch: {key}")
-        seen.add(key)
-    if missing := tagged - seen:
-        raise ValueError(f"candidate_adsorption_metadata_missing: {min(missing)}")
-    return metadata
 
 
 def local_contributions(model, values, selected, prediction):

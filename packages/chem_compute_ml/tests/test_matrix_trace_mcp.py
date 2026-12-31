@@ -66,6 +66,10 @@ def test_structure_aliases_cannot_define_independent_groups(
         origin = rows[int(record["request_index"])]
         for field in ("sample_id", "task_id", "source_sha256", "structure_sha256"):
             assert record[field] == origin[field]
+    altered = inputs["dataset"]["sample_metadata"]["1"]
+    altered["parent_id"] = labels[0]["parent_id"] = "edited"
+    assert "1:parent_id" in ml(train)["message"]
+    altered["parent_id"] = labels[0]["parent_id"] = "Fe"
     assert "structure_sha256" in ml(dict(train, leave_out_by="parent_id", folds=4))["message"]
     for row, split in zip(labels, ["train", "train", "calibration", "test"], strict=True):
         row.update(split=split, element="Fe", species="H")
@@ -128,6 +132,12 @@ def test_reopen_and_distinguish_observation_replay_from_geometry_overlap(
     assert [r["seen_structure"] for r in result["domain"]] == [True, False, False, False]
     assert all(r["structure_sha256"] == links[r["sample_id"]] for r in result["acquisition"]["selected"])
     assert not result["reopened_training"]["refitted"]
+    # Reassigning a parent only in the convenience metadata cannot override
+    # the original electronic observations, even without an acquisition.
+    metadata = pool["dataset"]["sample_metadata"]["new1"]
+    metadata["parent_id"] = "edited"
+    assert "new1:parent_id" in ml(dict(query, **pool))["message"]
+    metadata["parent_id"] = "new1"
     for label in labels:
         label.update(reference="gap-v1", settings_hash="synthetic-state-A")
     explicit = ml(train)["receipt"]

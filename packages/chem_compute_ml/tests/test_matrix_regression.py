@@ -212,6 +212,7 @@ def test_adsorption_study(tmp_path, monkeypatch):
 
 
 def test_electronic_dataset(tmp_path, monkeypatch):
+    import hashlib
     import json
 
     data = electronic_case()
@@ -244,6 +245,16 @@ def test_electronic_dataset(tmp_path, monkeypatch):
     units[col] = "wrong"
     assert "unit_mismatch" in run(data)["message"]
     units[col] = old
+    # Resealing the observation CSV cannot swap hashes between the XML,
+    # local potential and charge analysis for the same task.
+    original = dataset["observations_csv"]
+    audit = dataset["sources"]["1"]
+    for replaced in (audit["source_sha256"], audit["hashes"]["ACF.dat"]):
+        altered = original.replace(replaced, audit["hashes"]["LOCPOT"], 1)
+        assert altered != original
+        dataset.update(observations_csv=altered, observations_sha256=hashlib.sha256(altered.encode()).hexdigest())
+        assert "dataset_observation_mismatch:1" in run(data)["message"]
+    dataset.update(observations_csv=original, observations_sha256=hashlib.sha256(original.encode()).hexdigest())
     dataset["sample_metadata"]["1"]["parent_id"] = "different"
     assert "parent" in run(data)["message"]
 
