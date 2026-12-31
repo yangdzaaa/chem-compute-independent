@@ -192,10 +192,14 @@ Pass an identifiable task and the relevant active jobs and ledger rows. This loc
 
 Keep original site labels and use the returned task IDs and workdirs.
 Names that lose characters during normalization receive a stable digest suffix.
-The manifest can omit `remote_root` for local planning.
+The manifest can omit `remote_root` for local planning. A seed's explicit
+`deps` list applies to every expanded candidate; `parent_task_id` alone is
+provenance, not a dependency. Add the actual workdirs and task states, then
+include upstream rows and their original receipts when previewing the batch
+with `chem_compute_campaign_plan_dag`.
 
 ```json mcp=chem_compute_campaign_plan_candidate_structures case=distinct-sites
-{"campaign_id":"site-screen","seeds":[{"seed_id":"slab","engine":"vasp","task_family":"adsorption","adsorbates":["CO"],"sites":["顶位","桥位"]}]}
+{"campaign_id":"site-screen","seeds":[{"seed_id":"slab","engine":"vasp","task_family":"adsorption","deps":["relax","gas"],"adsorbates":["CO"],"sites":["顶位","桥位"]}]}
 ```
 
 For candidate generation, ledger validation and DAG planning, resolve

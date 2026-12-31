@@ -1336,7 +1336,12 @@ def chem_compute_campaign_plan_candidate_structures(arguments: JsonDict) -> Json
     seeds = [dict(seed) for seed in arguments.get("seeds") or []]
     candidates: list[JsonDict] = []
     for seed in seeds:
-        candidates.extend(build_candidate_structure_rows(seed, remote_root=remote_root))
+        for row in build_candidate_structure_rows(seed, remote_root=remote_root):
+            # Lineage alone does not impose a scheduling edge. Keep invalid explicit
+            # dependencies invalid (None), never convert them to independent tasks.
+            if "deps" in seed:
+                row["deps"] = _dependencies(seed)
+            candidates.append(row)
     duplicates = _duplicate_task_ids(candidates)
     candidates = [row for row in candidates if row["task_id"] not in duplicates]
     return {
@@ -1355,6 +1360,7 @@ def chem_compute_campaign_plan_candidate_structures(arguments: JsonDict) -> Json
             ],
             "optional_candidate_fields": [
                 "parent_task_id",
+                "deps",
                 "structure_source",
                 "adsorbate",
                 "site",
