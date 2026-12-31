@@ -1564,6 +1564,35 @@ with those bindings compares each observation to its source record. For
 a new measurement revision update the sheet and submit its mapping, not
 edited values with the old source metadata.
 
+### Local response to a fitted parameter · 已保存拟合参数的局部灵敏度
+
+Check `kinetic_fit_options.parameter_ids` and `conditions` first. Select
+one condition and the parameter ID (not a transition-state name).
+A single shift can target **several** steps. Use the original batch scope;
+this inspection reads an existing fit without integration or refitting.
+
+**Recorded:** Replace the snapshot token and IDs with those of the saved fit.
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-fit-sensitivity
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"fit-audit",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"fit","kinetic_fit":{
+   "condition_id":"low","parameter_id":"exit_ts","offset":0,"limit":12
+ }}}}}
+```
+
+Read `parameter.kind`, `targets`, `value_ev`, bounds and the recorded
+stability diagnostics. Each available row's `parameter_response.value_per_ev`
+is the signed derivative at the fitted point with other parameters fixed.
+Its target is the prediction in the reported unit for Gaussian errors,
+or **ln(prediction)** for log-Gaussian errors; the parameter is linear
+in eV in both cases. Training values undo the full condition's correlation
+whitening and repeat-adjusted standardization before pagination. Holdout
+values require a separately saved prediction gradient from
+`settings.holdout_intervals`; never substitute a training row with the
+same observation ID. Unavailable is not zero. This is not a causal
+contribution, rate control, a uniqueness test or evidence for extrapolation.
+
 ### Reopen the residuals · 检查拟合残差、整组留出与独立保留集
 
 For a converged `fit_kinetics` saved with `output.detail="full"` inside

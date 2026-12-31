@@ -1,5 +1,6 @@
 """Inspect recorded observation errors, without fitting or integrating again."""
 
+import math
 from typing import Any
 
 from pydantic import Field
@@ -11,6 +12,9 @@ Row = dict[str, Any]
 
 class FitReview(Input):
     condition_id: Name | None = None
+    parameter_id: Name | None = Field(
+        default=None, description="Show saved local prediction responses per eV of one fitted parameter.",
+    )
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=12, ge=1, le=64)
     include_plot: bool = False
@@ -94,6 +98,72 @@ def _omit_group(fit: Row, review: Row) -> None:
         return
 
 
+def _training_column(diagnostics: Row, context: Row, data: Row, parameter: str) -> dict[str, float]:
+    """Undo the condition's whitening before selecting any observation page."""
+    names = diagnostics.get("parameter_order", [])
+    matrix = diagnostics.get("weighted_jacobian_per_ev", [])
+    order = diagnostics.get("observation_order", [])
+    if parameter not in names or len(matrix) != len(order):
+        return {}
+    pos = names.index(parameter)
+    block = [(name, row[pos]) for (condition, name), row in zip(order, matrix, strict=True)
+             if condition == context["id"] and pos < len(row)]
+    ids = [row["id"] for row in data["observations"]]
+    if [pair[0] for pair in block] != ids:
+        return {}
+    column = [pair[1] for pair in block]
+    correlation = context.get("observation_correlation")
+    if correlation is not None or data.get("error_correlation"):
+        from scipy.linalg import cholesky
+
+        if correlation is None or (data.get("error_correlation") or {}).get("whitened_order") != ids:
+            return {}
+        factor = cholesky(correlation, lower=True)
+        column = (factor @ column).tolist()
+    return {row["id"]: value * row["effective_sigma"]
+            for row, value in zip(data["observations"], column, strict=True)}
+
+
+def _parameter_response(fit: Row, report: Row, context: Row, data: Row, parameter: str) -> None:
+    parameters = fit.get("parameters", [])
+    names = [p["id"] for p in parameters]
+    if parameter not in names:
+        raise ValueError("unknown_recorded_fit_parameter")
+    column = names.index(parameter)
+    diagnostics = fit.get("sensitivity") or {}
+    training = context["partition"] == "training"
+    report["parameter"] = dict(
+        parameters[column], value_ev=fit["parameter_values_ev"][parameter],
+        source="training_weighted_jacobian" if training else "holdout_prediction_gradient",
+        local_rank_status=diagnostics.get("status"), step_stable=diagnostics.get("step_stable"),
+        near_bound=(parameter in diagnostics["parameters_near_bounds"] if "parameters_near_bounds" in diagnostics else None),
+        requested_steps_ev=diagnostics.get("difference_steps_ev"),
+    )
+    gradients = {}
+    if training and data["status"] == "evaluated" and diagnostics.get("step_stable"):
+        gradients = _training_column(diagnostics, context, data, parameter)
+    intervals = (fit.get("holdout_intervals") or {}).get("conditions", {}).get(context["id"], {})
+    for row in report["rows"]:
+        reason = "training_gradient_not_recorded_or_unstable"
+        value = gradients.get(row["id"])
+        if not training:
+            interval = intervals.get("observations", {}).get(row["id"], {})
+            vector = interval.get("gradient_in_error_space_per_ev", [])
+            reason = ("unstable_sensitivity" if interval.get("status") == "unstable_sensitivity"
+                      else "holdout_gradient_not_recorded")
+            if interval.get("status") == "estimated" and len(vector) == len(names):
+                value = vector[column]
+        response: Row
+        if not row.get("valid_for_scoring"):
+            response = dict(status="unavailable", reason="observation_not_valid_for_scoring")
+        elif value is None or not math.isfinite(value):
+            response = dict(status="unavailable", reason=reason)
+        else:
+            response = dict(status="available", value_per_ev=value, unit=row["sigma_basis"],
+                            target="ln_prediction" if row["sigma_basis"] == "natural_log" else "prediction")
+        row["parameter_response"] = response
+
+
 def fit_review(fit: Row, pick: FitReview) -> Row:
     if fit.get("mode") != "fit":
         raise ValueError("expected_recorded_fit_kinetics")
@@ -108,6 +178,10 @@ def fit_review(fit: Row, pick: FitReview) -> Row:
                     else "condition_rows_not_saved_in_summary")
     conditions = fit["input_conditions"]
     if not pick.condition_id:
+        if pick.parameter_id:
+            raise ValueError("choose_fit_condition_before_parameter_response")
+        parameters = fit.get("parameters", [])
+        report.update(parameter_ids=[p["id"] for p in parameters[:12]], parameter_count=len(parameters))
         if pick.include_plot:
             raise ValueError("choose_fit_condition_before_plotting")
         return dict(
@@ -142,6 +216,8 @@ def fit_review(fit: Row, pick: FitReview) -> Row:
         for row in report["rows"]:
             if row["id"] in positions:
                 row["whitened_index"] = positions[row["id"]]
+    if pick.parameter_id:
+        _parameter_response(fit, report, context, data, pick.parameter_id)
     if assessment == "training":
         _omit_group(fit, report)
     if pick.include_plot:
