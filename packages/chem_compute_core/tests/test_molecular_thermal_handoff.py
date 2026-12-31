@@ -3226,7 +3226,10 @@ def test_representative_outputs_after_translation_and_rotation_feed_followup(ana
     assert saved["optimization_counts"] == legacy["optimization_counts"], saved
     selection = saved["representative_selections"][engine]
     assert selection == {"outputs": [1, 3], "expected_sha256": saved["sha256"]}
-    report = call(operation="load", path=stem + ".json")["document"]
+    reopened = call(operation="load", path=stem + ".json")
+    assert reopened["representative_selections"] == saved["representative_selections"]
+    selection = reopened["representative_selections"][engine]
+    report = reopened["document"]
     assert report["analysis_id"] != legacy["analysis_id"]
     group = report["geometry_review"][engine]
     assert group["status"] == "partial"

@@ -306,7 +306,7 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 导出 XLSX 的 **Optimization review** 按输出编号查任务、来源、预期和实际状态、拒绝原因及可复查的续算请求。完整清单里，同一引擎下同一声明分子与模型、通过复核的 Gaussian SCF 或 ORCA FINAL 各自在至少两条结果间比较；`reference_output` 是该组最低电子能的输出编号（从 1 开始），`relative_electronic_kj_mol` 为电子能差，不是自由能。分页和变动清单不作局部排序。`same_geometry_as_output` 仅指按当前顺序进入后续计算的几何标识相同，不判断等价位点、简并度或旋转后重合。
 
-**多个初猜是否优化到了同一几何？** 在 `output_summaries.parameters.optimization_review` 的对应引擎选项内加 `"geometry_review":{"rmsd_angstrom":0.01,"symmetry_aware":true}`（示例阈值，不是默认判据）。完整清单里，仅对同一引擎、同一打印路由、已通过续算复核的结构按输入顺序比较。按将写入的原子顺序，平移旋转后全原子 RMSD 小于阈值时归到首个匹配的代表；可选的 `symmetry_aware` 允许保持分子图与手性的等价位置换。查 JSON 的 `geometry_review`、`excluded_outputs` 及 XLSX 的 `representative_output`、`rmsd_to_representative_angstrom` 和 `matching_atom_map`（本条输入行到代表输入行，零基）。有被排除项时为 partial。保存 JSON 后可核对回包的 `representative_selections`，把所需引擎的一项给 `conformer_inputs.parameters.optimization_selection`。代表不是最低能保证，不自动删结果，不由数量推断简并度；先复查电子态、设置和局部结构。
+**多个初猜是否优化到了同一几何？** 在 `output_summaries.parameters.optimization_review` 的对应引擎选项内加 `"geometry_review":{"rmsd_angstrom":0.01,"symmetry_aware":true}`（示例阈值，不是默认判据）。完整清单里，仅对同一引擎、同一打印路由、已通过续算复核的结构按输入顺序比较。按将写入的原子顺序，平移旋转后全原子 RMSD 小于阈值时归到首个匹配的代表；可选的 `symmetry_aware` 允许保持分子图与手性的等价位置换。查 JSON 的 `geometry_review`、`excluded_outputs` 及 XLSX 的 `representative_output`、`rmsd_to_representative_angstrom` 和 `matching_atom_map`（本条输入行到代表输入行，零基）。有被排除项时为 partial。保存 JSON 或用 `load` 重开后，可核对回包的 `representative_selections`，把所需引擎的一项给 `conformer_inputs.parameters.optimization_selection`。代表不是最低能保证，不自动删结果，不由数量推断简并度；先复查电子态、设置和局部结构。
 
 一次选择几份时，先用 `output_summaries.output_path` 保存完整审查 JSON，并对同一份报告导出 XLSX。按表中 **output** 的 1 基编号填写 `outputs`（不要填零基段号或全局 `batch_index`），`expected_sha256` 用保存 JSON 的实际回执摘要，以下为占位值。一次只选同引擎的已通过项。任一所选源过期、重复选择相同几何或不合格，先更新选择，不开始写入。
 

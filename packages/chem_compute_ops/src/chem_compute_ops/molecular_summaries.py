@@ -374,6 +374,25 @@ def staged_followup_outputs(service: Any, *, purpose: str = "optimization_follow
         receipt.update(service._binary(path, contents))
 
 
+def representative_selections(summary: dict[str, Any], digest: str) -> dict[str, Any]:
+    """Recreate selectable output numbers, never a saved command or destination."""
+    groups = summary.get("geometry_review")
+    rows = summary.get("rows")
+    if not isinstance(groups, dict) or not isinstance(rows, list):
+        return {}
+    selections = {}
+    for engine, group in groups.items():
+        if (engine not in ("gaussian", "orca") or not isinstance(group, dict)
+                or group.get("status") not in ("complete", "partial")):
+            continue
+        outputs = group.get("representative_outputs")
+        if (isinstance(outputs, list) and outputs
+                and all(type(i) is int and 1 <= i <= len(rows) for i in outputs)
+                and len(set(outputs)) == len(outputs)):
+            selections[engine] = {"outputs": outputs, "expected_sha256": digest}
+    return selections
+
+
 def selected_followups(service: Any, request: dict[str, Any], reserve: FollowupWriter) -> dict[str, Any]:
     """Recheck every selected output from a saved review before writing the first deck."""
     from chem_compute_core.molecular_followup import save_followup, validated_followup

@@ -309,7 +309,11 @@ class ProjectAnalysisService:
                         row.pop("points", None)
             return self._finish(request, result)
         if operation == "output_summaries":
-            from chem_compute_ops.molecular_summaries import ensemble_templates, summaries
+            from chem_compute_ops.molecular_summaries import (
+                ensemble_templates,
+                representative_selections,
+                summaries,
+            )
 
             summary = summaries(self, request)
             receipt = self._finish(request, summary)
@@ -325,10 +329,7 @@ class ProjectAnalysisService:
                     else:
                         receipt["followup_reason"] = links["reason"]
                 if "geometry_review" in summary:
-                    receipt["representative_selections"] = {
-                        engine: {"outputs": group["representative_outputs"], "expected_sha256": receipt["sha256"]}
-                        for engine, group in summary["geometry_review"].items() if group.get("representative_outputs")
-                    }
+                    receipt["representative_selections"] = representative_selections(summary, receipt["sha256"])
             return receipt
         if operation == "reaction_free_energies":
             from functools import partial
@@ -475,8 +476,13 @@ class ProjectAnalysisService:
             document = json.loads(raw)
             loaded = {"status": "ok", "document": document, "sha256": digest}
             if isinstance(document, dict) and document.get("schema_version") == "molecular.summary.v1":
-                from chem_compute_ops.molecular_summaries import ensemble_templates
+                from chem_compute_ops.molecular_summaries import (
+                    ensemble_templates,
+                    representative_selections,
+                )
 
+                if "geometry_review" in document:
+                    loaded["representative_selections"] = representative_selections(document, digest)
                 links = document.get("followup_review")
                 if isinstance(links, dict) and links.get("status") == "linked":
                     templates = ensemble_templates(links, {"path": request["path"], "sha256": digest})
