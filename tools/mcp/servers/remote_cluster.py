@@ -779,6 +779,13 @@ class _JobDetailBatch:
                 **({"stderr_truncated": True} if len(frame["payload"]) > 512 else {}),
                 **({"transport_incomplete": True} if not complete_remote_receipt(self.transport) else {}),
             }
+        if not complete_remote_receipt(self.transport or {}):
+            # A decoded row is still useful for diagnostics, but must not
+            # become a successful per-job read after losing the SSH receipt.
+            return frame["payload"], {
+                "status": "failed", "tool_id": tool, "frame_complete": True, "transport_incomplete": True,
+                "failure_class": (self.transport or {}).get("failure_class") or "job_detail_transport_incomplete",
+            }
         return frame["payload"], {"status": "completed", "tool_id": tool, "exit_code": 0}
 
 
@@ -831,8 +838,11 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         executions.append(execution)
         observations[job_id] = {"primary": execution}
         parsed_jobs = []
-        if execution.get("status") in {"fixture", "completed"}:
+        if execution.get("status") in {"fixture", "completed"} or execution.get("frame_complete"):
             parsed_jobs = matching_scontrol_jobs(stdout, job_id)
+            if execution.get("transport_incomplete"):
+                for partial in parsed_jobs:
+                    partial["reconciliation_required"] = True
         if len(parsed_jobs) > 1 or execution.get("failure_class") == "scheduler_job_duplicate":
             execution.update(status="failed", failure_class="scheduler_job_duplicate")
             continue
@@ -870,7 +880,8 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                 accounting_unavailable = True
                 sacct_execution["failure_class"] = SLURM_ACCOUNTING_UNAVAILABLE
             executions.append(sacct_execution)
-            if sacct_execution.get("status") not in {"fixture", "completed"}:
+            if (sacct_execution.get("status") not in {"fixture", "completed"}
+                    and not sacct_execution.get("frame_complete")):
                 continue
             sacct_jobs = [j for j in parse_sacct_jobs(sacct_stdout) if j["JobId"] == job_id]
             if len(sacct_jobs) > 1:

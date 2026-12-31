@@ -283,3 +283,80 @@ def test_duplicate_or_unrelated_sacct_rows_cannot_replace_missing_details(local_
     assert len(transport) == 1
     assert result["jobs"] == [] and result["missing_job_ids"] == ["1", "2"]
     assert result["failed_by_job"]["1"]["fallback"]["failure_class"] == "scheduler_job_duplicate"
+
+
+@pytest.mark.parametrize("fault", [
+    {"status": "failed", "exit_code": 255, "failure_class": "disconnect"},
+    {"timed_out": True}, {"stdout_truncated": True}, {"stderr_truncated": True},
+    {"blockers": ["denied"]}, {"exit_code": 1},
+])
+def test_interrupted_batch_must_not_finish_monitor_or_project(local_commands, monkeypatch, tmp_path, fault):
+    from project_monitor_observation import _snapshot_provider
+    from project_monitor_store import _load_events
+    from project_monitor_worker import monitor_tick
+    from quantum_job_status import scheduler_observation
+    from test_project_background import monitor_state
+    from test_project_mcp_remote import monitor_snapshot_frame
+
+    _, cluster, env, _ = local_commands
+    ids = ["42_1", "42_2"]
+    payload = "".join(monitor_snapshot_frame(
+        source="scontrol", key=job, payload=f"JobId={job} WorkDir=/calc/{job} JobState=COMPLETED ExitCode=0:0",
+    ) for job in ids)
+    receipt = {"status": "completed", "exit_code": 0, "stdout": payload}
+    current = {**receipt, **fault}
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", lambda **_: current)
+    env["HISTORY"] = "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit\n" + "".join(
+        f"{job}|fixture|COMPLETED|0:0|n1|/calc/{job}|2026-01-01T01:00:00|2026-01-01T00:00:00\n" for job in ids
+    )
+    args = dict(target="default", job_ids=ids)
+    state = monitor_state()
+    state["settings"].update(monitor_kind="slurm", workdirs=[], job_ids=ids)
+    directory = tmp_path / "background-monitors" / state["monitor_id"]
+    directory.mkdir(parents=True)
+    for complete in (False, True):
+        if complete:
+            current = receipt
+        result = cluster.remote_job_detail(args)
+        assert result["found_job_ids"] == ids
+        observation = scheduler_observation({"call_status": "ok", "result": result}, ids)
+        assert all(job["terminal_confirmed"] is complete for job in observation["jobs"])
+        monitor_tick(directory, state, _snapshot_provider)
+        terminal = [e["details"]["job_id"] for e in _load_events(directory) if e["event_type"] == "terminal"]
+        assert sorted(terminal) == (ids if complete else [])
+        assert bool(state["terminal_jobs"]) is complete
+
+
+def test_skill_reconnect_after_full_frames_with_failed_ssh_exit(tmp_path):
+    import sys
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_project_mcp_remote import monitor_snapshot_frame
+
+    request = skill_example("chem-real-compute-orchestration", "remote_job_detail")
+    ids = ["42_1", "42_2"]
+    request["arguments"].update(target="fixture.invalid", job_ids=ids, include_sacct=False)
+    payload = "".join(monitor_snapshot_frame(
+        source="scontrol", key=job, payload=f"JobId={job} WorkDir=/calc/{job} JobState=COMPLETED ExitCode=0:0",
+    ) for job in ids)
+    client = tmp_path / "ssh"
+    code = tmp_path / "code"
+    client.write_text(
+        f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+        "assert 'scontrol show job' in sys.argv[-1]\n"
+        f"sys.stdout.write({payload!r})\nsys.exit(int(Path({str(code)!r}).read_text()))\n"
+    )
+    client.chmod(0o700)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_COMMAND_SSH": str(client), "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+    }) as server:
+        initialize_mcp(server)
+        for index, rc in enumerate((255, 0), 2):
+            code.write_text(str(rc))
+            result = call_mcp_tool(server, "chem_compute_call_tool", request, index)["result"]
+            assert result["found_job_ids"] == ids
+            assert result["reconciliation_required_job_ids"] == (ids if rc else [])
+            assert result["status"] == ("partial_ok" if rc else "ok")
+            assert sorted(result["failed_by_job"]) == (ids if rc else [])
+            assert not result["can_promote_to_success"]
