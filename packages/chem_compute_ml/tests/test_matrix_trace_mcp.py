@@ -691,7 +691,7 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
             row.update(reference=target["target"]["name"], settings_hash=target["target"]["name"] + "-method")
     for row in second["labels"]:
         row["label"] /= 10
-    fit = dict(operation="multiobjective_matrix_v1", targets=[first, second])
+    fit: JsonDict = dict(operation="multiobjective_matrix_v1", targets=[first, second])
     adsorbate.update(atoms=[1], species=["C"])
     changed = render(args)
     assert changed["feature_matrix"]["values"] == original["feature_matrix"]["values"]
@@ -707,3 +707,53 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
     replay = ml(query)["receipt"]["plan"]
     assert replay["excluded"] == {"seen_identity": 4}
     assert replay["cost"] == 0 and replay["selected"] == []
+
+    # Two fresh structures. Keep the first calculation open on charge only.
+    files = args["dataset"]["files"]
+    samples = args["dos_batch"]["samples"] = args["dos_batch"]["samples"][:2]
+    del files["3"], files["4"]
+    candidates = []
+    for i, (sample, metal) in enumerate(zip(samples, ["Ti", "Mo"], strict=True)):
+        key = "b" + str(i)
+        spec = files[key] = files.pop(sample["id"])
+        spec["adsorption"].update(parent_id=metal, substrate_id=metal, species=["H"], atoms=[2])
+        path = root / (key + ".xml")
+        path.write_text(synthetic.xml([metal, "H"], -20 - i, 1.2 + i))
+        structure = root / (key + ".pos")
+        structure.write_text(pos.read_text().replace("C H", metal + " H"))
+        sample.update(id=key, task_id="job-" + key, path=path.name,
+                      source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                      evidence={"structure": {"path": structure.name}})
+        candidates.append(dict(sample_id=key, material_id=key, parent_id=metal, rotation_group=key, cost=i + 1))
+    pool = render(args)
+    selection.update(rows=candidates, budget=3)
+    plan = ml(dict(query, **pool))["receipt"]["plan"]
+    choice, = plan["selected"]
+    assert choice["sample_id"] == "b0" and plan["cost"] == 1
+    identity = {k: choice[k] for k in ("sample_id", "task_id", "source_sha256", "material_id", "parent_id", "rotation_group")}
+    first["additional_batches"] = [dict(**pool, labels=[dict(first["labels"][0], **identity, label=2.15)])]
+    fit["feedback"] = dict(plan=plan, expected_plan_sha256=plan["plan_sha256"], next_round={},
+                           new_batches={"gap": 1}, outcomes={"charge": [dict(sample_id="b0", status="running")]})
+    updated = ml(fit)["receipt"]
+    handoff = updated["next_round"]
+    assert handoff["remaining_budget"] == 2
+    assert handoff["open_by_plan"][plan["plan_sha256"]] == {"charge": {"running": ["b0"]}}
+    assert updated["bundle"]["models"]["charge"] == joined["bundle"]["models"]["charge"]
+
+    # Re-export under a different task, parent alias and XML byte digest.
+    files["copy"] = files.pop("b0")
+    files["copy"]["adsorption"].update(parent_id="titanium", substrate_id="titanium")
+    alias = root / "copy.xml"
+    alias.write_bytes((root / "b0.xml").read_bytes() + b"\n")
+    samples[0].update(id="copy", task_id="new-task", path=alias.name,
+                      source_sha256=hashlib.sha256(alias.read_bytes()).hexdigest())
+    candidates[0].update(sample_id="copy", material_id="copy", parent_id="titanium", rotation_group="copy")
+    query.update(bundle=updated["bundle"], expected_bundle_sha256=updated["bundle_sha256"])
+    selection["budget"] = handoff["remaining_budget"]
+    fresh = ml(dict(query, **render(args)))["receipt"]["plan"]
+    assert fresh["excluded"] == {"partial_observation_and_purpose": 1}
+    assert fresh["electronic_review"]["partial_targets"]["copy"] == dict(
+        electronic_observation_sha256=choice["electronic_observation_sha256"], labelled=["gap"], unconfirmed=["charge"],
+    )
+    assert fresh["random_baseline"]["selected"] == ["b1"]
+    assert [row["sample_id"] for row in fresh["selected"]] == ["b1"]

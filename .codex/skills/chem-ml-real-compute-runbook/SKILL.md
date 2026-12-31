@@ -1616,6 +1616,18 @@ Check the live schema for each operation. A source checkout can support options 
 
 - Use `predict_multiobjective_v1` with the returned bundle and its independently retained SHA-256. Replace the empty matrix and rows in the example. The selection applies thresholds in each target's native unit, then ranks eligible responses by Pareto dominance. `score="conservative"` uses the upper bound for minimization and the lower bound for maximization. For a threshold the whole interval must satisfy the bound. Supply that target's per-ID `interval_contexts` and check excluded counts for unsupported domains, reference mismatches and missing intervals. Per-target coverage is marginal. The BoTorch comparison verifies membership of the deterministic front. The declared cost covers the candidate's evaluation package. Selection uses these costs, descriptor diversity and at most one candidate per connected group or exact descriptor vector. [BoTorch Pareto utilities](https://botorch.readthedocs.io/en/stable/utils.html#module-botorch.utils.multi_objective.pareto)
 
+When a changed pool contains an alias after partial feedback, inspect
+`plan.electronic_review.partial_targets`. A matching observation already labelled
+for one declared purpose excludes the **whole package** from repeat selection,
+not the remaining targets from review. Match `electronic_observation_sha256`
+to the earlier `plan.selected` for the original ID. Check that plan's
+`next_round.open_by_plan` and target feedback before acting: `unconfirmed`
+does not mean failed. Wait for pending/running jobs and resolve disputed or
+failed reports against the original source. If a separate calculation is needed,
+pass `bundle.models.<target>.artifact` and its `sha256` as `artifact` and
+`expected_sha256` to `predict_grouped_v1` with the same matrix and dataset.
+Use new per-target prices and a reconciled budget, not the package cost.
+
 With `outside="exclude"`, every target must support the candidate. Fewer
 than three independent training groups leave joint support unverified even
 inside each feature range. An empty selection is then expected. Collect

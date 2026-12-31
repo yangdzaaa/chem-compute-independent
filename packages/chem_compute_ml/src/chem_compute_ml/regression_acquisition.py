@@ -468,14 +468,15 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         )
     # Geometry links independent validation folds. It does not by itself
     # establish a repeated measurement, especially across label conditions.
-    scopes = artifact.get("joint_scopes", [artifact.get("electronic_scope") or {}])
-    purposes = [scope.get("purpose_sha256") for scope in scopes]
-    held = {sha for scope in scopes for sha in scope.get("held_structures", [])}
+    scopes = artifact.get("joint_scopes") or {"single": artifact.get("electronic_scope") or {}}
+    purposes = [scope.get("purpose_sha256") for scope in scopes.values()]
+    held = {sha for scope in scopes.values() for sha in scope.get("held_structures", [])}
+    observed = {name: set(scope["training_observations"]) for name, scope in scopes.items()
+                if scope.get("purpose_sha256")}
+    partial = {}
     observations = {}
-    observed = set()
     if all(purposes):
         observations = {k: link["electronic_observation_sha256"] for k, link in links.items()}
-        observed = set.intersection(*(set(scope["training_observations"]) for scope in scopes))
     reserved = {observations[k] for k in excluded_candidates if k in observations}
     groups = components(
         plan.rows, missing_group_ids=MISSING_GROUP_LABELS, structure_links=observations,
@@ -521,9 +522,19 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         structure = identity.get("structure_sha256")
         observation = observations.get(key)
         if structure in prior_structures:
+            # Costs cover the whole package. A target already labelled under
+            # this purpose is not a fresh measurement under another alias.
+            matches = [name for name, known in observed.items()
+                       if identity.get("electronic_observation_sha256") in known]
+            if matches and len(matches) < len(scopes) and structure not in held:
+                partial[key] = dict(
+                    electronic_observation_sha256=identity["electronic_observation_sha256"],
+                    labelled=matches, unconfirmed=sorted(scopes.keys() - matches),
+                )
             review[key] = (
                 "held_structure" if structure in held else
-                "same_observation_and_purpose" if observation in observed else
+                "partial_observation_and_purpose" if key in partial else
+                "same_observation_and_purpose" if matches else
                 "different_observation" if observation else "unknown_label_conditions"
             )
         if replayed or protected or structure in held:
@@ -536,8 +547,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             unavailable["holdout_category_or_missing"] += 1
         elif structure in held:
             unavailable["held_structure"] += 1
-        elif observation in observed:
-            unavailable["same_observation_and_purpose"] += 1
+        elif review.get(key) in ("same_observation_and_purpose", "partial_observation_and_purpose"):
+            unavailable[review[key]] += 1
         elif observation in reserved and key not in excluded_candidates:
             unavailable["same_observation_as_excluded"] += 1
         elif key in excluded_candidates:
@@ -656,6 +667,12 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     if prior_structures:
         base["electronic_review"] = dict(
             purpose_sha256=purposes, known_structures=review,
+            **(dict(
+                partial_targets=partial,
+                partial_scope="Unconfirmed targets have unknown job status here. Match the observation to "
+                              "prior plan.selected and check open_by_plan and target feedback. If still needed, "
+                              "review only that target with predict_grouped_v1 and fresh per-target costs.",
+            ) if partial else {}),
             same_pool_observations=len(observations) - len(set(observations.values())) if observations else None,
             scope="Same declared model target, reference, settings and electronic observations. "
                   "No inference of energy equivalence or actual payment.",

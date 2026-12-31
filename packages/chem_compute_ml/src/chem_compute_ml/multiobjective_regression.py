@@ -562,7 +562,7 @@ def _predict_pool(request):
         raise ValueError("multiobjective_invalid_training_bounds")
     scale[scale == 0] = 1
     template = dict(
-        joint_scopes=[models[key]["artifact"].get("electronic_scope") or {} for key in sorted(models)],
+        joint_scopes={key: models[key]["artifact"].get("electronic_scope") or {} for key in sorted(models)},
         seen=seen, held_out_categories=sorted(held), leave_out_by=holdout_axis, identity_bound=True,
         request_sha256=digest({k: v["parent_request_sha256"] for k, v in proofs.items()}),
         dataset_version=dict(
