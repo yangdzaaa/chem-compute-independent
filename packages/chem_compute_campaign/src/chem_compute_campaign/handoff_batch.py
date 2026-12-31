@@ -82,7 +82,7 @@ def _signed_table_link(item: dict[str, Any], results: dict[str, Any]) -> bool:
     document = item.get("handoff", {})
     binding = document.get("periodic_state")
     if (
-        item.get("task_family") != "microkinetics" or document.get("model") != "open"
+        item.get("task_family") != "microkinetics" or document.get("model") not in ("open", "closed")
         or not isinstance(source, str) or source not in item.get("depends_on", [])
         or not isinstance(binding, dict) or set(binding) not in ({"species", "system_ref"}, {"selected_species", "system_ref"})
     ):
@@ -204,7 +204,11 @@ def _with_energy_parents(
 ) -> dict[str, Any]:
     parents = child.get("_parent_digests", {})
     handoff = dict(child["handoff"])
-    if child.get("task_family") != "microkinetics" or handoff.get("model") != "open":
+    closed = handoff.get("model") == "closed"
+    if closed and ("molecular_from_task_id" in child or not child.get("reference_from_task_id")
+                   or set(child.get("neb_from_task_ids", {})) != {step["ts"] for step in handoff["steps"]}):
+        raise ValueError("closed_hops_require_signed_parent_and_every_neb_link")
+    if child.get("task_family") != "microkinetics" or (not closed and handoff.get("model") != "open"):
         raise ValueError("energy_dependencies_require_an_open_kinetic_network")
     if "molecular_from_task_id" in child:
         source = child["molecular_from_task_id"]

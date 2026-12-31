@@ -1988,6 +1988,19 @@ These are separate transient model predictions with an assumed adsorption
 step and Eyring prefactor, not measured selectivities. A reverse traversal
 reuses the same reversible channels; it is not an extra parallel reaction.
 
+**Closed alternative · 纯迁移、无储库交换的单占位瞬态。** For a fixed
+population interconverting among single-site states, take the same linked
+`item_patch` **before** adding an adsorption step. If `closed_alternative`
+is shown, explicitly set `handoff.model` to `"closed"`. For the synthetic
+direct route, set `handoff.initial` to `{"H*":1,"H_hollow*":0}` and
+`handoff.time_s` to `0.002`. Include `"H_bridge*":0` for the via route.
+Use separate new task IDs and your reviewed gate. No vacancy, external
+species, potential shifts, pools, or exchange steps. The initial fractions
+sum to one; each reversible hop must retain its NEB link and imaginary-mode
+evidence. A missing barrier leaves a static profile only. The result is
+population redistribution at the signed reference with Eyring transmission
+one, not a lattice diffusion coefficient, steady-state turnover or yield.
+
 ### Reopen two model endpoints · 对比已保存的动力学单点速率与覆盖度
 
 **Recorded:** 替换快照、两条已求解任务、态名和通道名。读取同一签名表关联的开放网络，不重复求解。

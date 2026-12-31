@@ -3,7 +3,7 @@
 import math
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from chem_compute_core.energy_evidence import energy_evidence_issue
@@ -358,6 +358,10 @@ def kinetic_transient(data):
         from .cantera_kinetics import cantera_surface_transient
 
         return cantera_surface_transient(data["cantera_surface"])
+    if isinstance(data, dict) and data.get("model") == "closed" and "periodic_state" in data:
+        from .kinetic_channel import closed_hops
+
+        return closed_hops(data)
     network = Network.model_validate(data)
     states, reference = _checked_states(network)
     # Energy and State intentionally retain only fields used by the solver.
@@ -374,33 +378,42 @@ def kinetic_transient(data):
                     check_static_sources(row)
         check_energy_context(row for row in raw["rows"] if isinstance(row, dict))
     energy = network.free_energy
-    thermal = Boltzmann * energy.temperature_k
-    index = {name: i for i, name in enumerate(network.initial)}
-    generator = np.zeros((len(index), len(index)))
     rates = []
     for step in network.steps:
         a, b, ts = (states[s].delta_g_ev for s in (step.reactant, step.product, step.ts))
         if ts < max(a, b):
             raise ValueError(f"negative_free_energy_barrier:{step.ts}")
-        i, j = index[step.reactant], index[step.product]
-        forward, reverse = eyring_pair(thermal, ts - a, ts - b)
-        generator[i, i] -= forward
-        generator[j, i] += forward
-        generator[j, j] -= reverse
-        generator[i, j] += reverse
         rates.append(
             {
                 **step.model_dump(),
                 "reaction_ev": b - a,
                 "forward_barrier_ev": ts - a,
                 "reverse_barrier_ev": ts - b,
-                "forward_s_inv": forward,
-                "reverse_s_inv": reverse,
             }
         )
-    theta, propagation = propagate_closed_network(
-        generator, network.time_s, np.array(list(network.initial.values()))
+    result, generator = solve_closed(network.initial, network.time_s, energy.temperature_k, rates)
+    return dict(
+        result, reference=reference, method_profile=energy.method_profile,
+        evidence={k: v.evidence for k, v in states.items()},
+        observations=[_compare(obs, network, result["coverage"], generator) for obs in network.observations],
     )
+
+
+def solve_closed(
+    initial: dict[str, float], time_s: float, temperature_k: float, rates: list[dict[str, Any]],
+) -> tuple[dict[str, Any], np.ndarray[Any, Any]]:
+    """Same reversible generator for checked absolute TS energies and linked directional barriers."""
+    index = {name: i for i, name in enumerate(initial)}
+    generator = np.zeros((len(index), len(index)))
+    for rate in rates:
+        i, j = index[rate["reactant"]], index[rate["product"]]
+        forward, reverse = eyring_pair(Boltzmann * temperature_k, rate["forward_barrier_ev"], rate["reverse_barrier_ev"])
+        rate.update(forward_s_inv=forward, reverse_s_inv=reverse)
+        generator[i, i] -= forward
+        generator[j, i] += forward
+        generator[j, j] -= reverse
+        generator[i, j] += reverse
+    theta, propagation = propagate_closed_network(generator, time_s, np.array(list(initial.values())))
     if not np.isfinite(theta).all() or theta.min() < -1e-12 or abs(theta.sum() - 1) > 1e-8:
         raise ValueError("numerical_site_balance_failure")
     coverage = dict(zip(index, theta.tolist(), strict=True))
@@ -409,26 +422,16 @@ def kinetic_transient(data):
             rate["forward_s_inv"] * coverage[rate["reactant"]]
             - rate["reverse_s_inv"] * coverage[rate["product"]]
         )
-    return {
-        "type": "closed_single_site_transient",
-        "propagation": propagation,
-        "model": "Eyring transmission=1",
-        "reference": reference,
-        "temperature_k": energy.temperature_k,
-        "method_profile": energy.method_profile,
-        "evidence": {k: v.evidence for k, v in states.items()},
-        "rates": rates,
-        "initial": network.initial,
-        "time_s": network.time_s,
-        "coverage": coverage,
-        "observations": [
-            _compare(obs, network, coverage, generator) for obs in network.observations
-        ],
-        "residual_s_inv": float(max(abs(generator @ theta))),
-    }
+    return dict(
+        type="closed_single_site_transient", propagation=propagation, model="Eyring transmission=1",
+        temperature_k=temperature_k, rates=rates, initial=initial, time_s=time_s, coverage=coverage,
+        residual_s_inv=float(max(abs(generator @ theta))),
+    ), generator
 
 
-def propagate_closed_network(generator, time_s, initial):
+def propagate_closed_network(
+    generator: np.ndarray[Any, Any], time_s: float, initial: np.ndarray[Any, Any],
+) -> tuple[np.ndarray[Any, Any], dict[str, Any]]:
     """Propagate a column-conservative generator without squaring away probability mass.
 
     Evaluate the short-time transition with SciPy, then use the Markov semigroup

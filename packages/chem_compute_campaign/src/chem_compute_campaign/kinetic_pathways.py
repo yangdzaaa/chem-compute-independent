@@ -96,6 +96,20 @@ def _path(path: SurfacePath, rows: dict[str, Row], transitions: dict[str, Row], 
                 reaction_free_energy_ev=levels[-1]["delta_g_ev"] - levels[0]["delta_g_ev"])
 
 
+def check_minima(rows: dict[str, Row], origin: Row, selected: set[str]) -> bool:
+    """Check a common adsorption baseline and report whether the support frame is identical."""
+    support_frames = set()
+    for key in selected:
+        row = rows[key]
+        support = row["static_sources"]["support"]
+        support_frames.add((support["artifact_sha256"], support.get("frame_id")))
+        if (any(row[k] != origin[k] for k in ("charge", "sites", "reference_state", "reference_stoichiometry"))
+                or Formula(row["net_formula"]).count() != Formula(origin["net_formula"]).count()
+                or not math.isclose(row["delta_reference_ev"], origin["delta_reference_ev"], rel_tol=0, abs_tol=1e-9)):
+            raise ValueError(f"surface_path_reference_mismatch:{key}")
+    return len(support_frames) == 1
+
+
 def path_report(
     paths: list[SurfacePath], zero_state: str | None, table: Row, source: str, transitions: dict[str, Row],
 ) -> Row:
@@ -110,16 +124,8 @@ def path_report(
     origin = rows[zero_state]
     # The periodic binder checks temperature, units, energy type and shared static
     # sources. A bare difference of unlike adsorption references is not a hop.
-    support_frames = set()
     selected = {name for p in paths for name in p.states} & rows.keys()
-    for key in selected | {zero_state}:
-        row = rows[key]
-        support = row["static_sources"]["support"]
-        support_frames.add((support["artifact_sha256"], support.get("frame_id")))
-        if (any(row[k] != origin[k] for k in ("charge", "sites", "reference_state", "reference_stoichiometry"))
-                or Formula(row["net_formula"]).count() != Formula(origin["net_formula"]).count()
-                or not math.isclose(row["delta_reference_ev"], origin["delta_reference_ev"], rel_tol=0, abs_tol=1e-9)):
-            raise ValueError(f"surface_path_reference_mismatch:{key}")
+    common_frame = check_minima(rows, origin, selected | {zero_state})
     zero = origin["delta_g_ev"]
     routes = [_path(path, rows, transitions, zero, source) for path in paths]
     status = "ok" if all(p["status"] == "mapped" for p in routes) else "partial"
@@ -129,7 +135,7 @@ def path_report(
         status=status, pathways=routes, zero_state=zero_state, zero_g_ev=zero, reference_task_id=source,
         system_ref=origin["system_ref"], temperature_k=origin["temperature_k"], unit="eV",
         reference_state=origin["reference_state"], method_profile=origin["method_profile"],
-        common_support_frame=len(support_frames) == 1,
+        common_support_frame=common_frame,
         zero_support_sha256=origin["static_sources"]["support"]["artifact_sha256"],
         zero_support_frame_id=origin["static_sources"]["support"].get("frame_id"),
         zero_frame_id=origin["static_sources"]["adsorbed"].get("frame_id"),

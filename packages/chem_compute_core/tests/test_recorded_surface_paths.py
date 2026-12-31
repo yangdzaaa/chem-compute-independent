@@ -126,6 +126,7 @@ def test_compare_and_export_named_neb_routes(tmp_path):
         assert not (project / "bad.csv").exists()
         assert "kinetic_fragment" not in missing
         compare_rates(call, scope, [via, direct, back])
+        compare_closed(call, scope, [via, direct, back])
 
 
 def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
@@ -295,3 +296,71 @@ def compare_rates(call, scope, routes):
     failures = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], changes=rejects, detail_ids=list(errors))))
     for key, issue in errors.items():
         assert issue in str(failures["details"][key]["caveats"])
+
+
+def compare_closed(call, scope, routes):
+    jobs = []
+    for route in routes:
+        patch = deepcopy(route["kinetic_fragment"]["item_patch"])
+        handoff = patch["handoff"]
+        initial = {"H*": 1, "H_hollow*": 0}
+        if route["path_id"] != "direct":
+            initial["H_bridge*"] = 0
+        alternative = route["kinetic_fragment"]["closed_alternative"]
+        assert alternative["reservoir_exchange"] is False
+        handoff.update(model=alternative["model"], initial=initial, time_s=.002)
+        jobs.append(dict(patch, task_id="closed-" + route["path_id"], gate_status="PASS"))
+    result = call(TOOL, dict(task=dict(scope, changes=jobs, detail_ids=[job["task_id"] for job in jobs])))
+    assert result["status"] == "ok", {k: x.get("caveats") for k, x in result["details"].items()}
+
+    def rate(barrier):
+        return Boltzmann * 300 / Planck * np.exp(-barrier * electron_volt / (Boltzmann * 300))
+
+    direct, = result["details"]["closed-direct"]["required_followups"]
+    assert direct["type"] == "closed_single_site_transient"
+    k1, k2 = rate(.63), rate(.55)
+    expected = k1 / (k1 + k2) * (1 - np.exp(-.002 * (k1 + k2)))
+    assert direct["coverage"] == pytest.approx({"H*": 1-expected, "H_hollow*": expected})
+    assert direct["rates"][0]["net_flux_per_site_s"] == pytest.approx(k1*(1-expected)-k2*expected)
+    assert direct["rates"][0]["neb_evidence"]["qualification_id"] == "C"
+    assert "reservoir_activities" not in direct
+    f, r = rate(.83), rate(.79)
+    generator = np.array([[-f, r, 0], [f, -f-r, r], [0, f, -r]])
+    closed = expm(.002 * generator)[:, 0]
+    for name in ("closed-via", "closed-back"):
+        prediction, = result["details"][name]["required_followups"]
+        assert prediction["coverage"] == pytest.approx(dict(zip(
+            ["H*", "H_bridge*", "H_hollow*"], closed, strict=True,
+        )), abs=1e-12)
+        assert prediction["temperature_k"] == 300
+        assert prediction["periodic_state"]["system_ref"] == "fixture-h"
+
+    errors = {
+        "initial": "invalid_initial_site_balance",
+        "missing": "closed_hops_require_signed_parent_and_every_neb_link",
+        "duplicate": "neb_context_or_direction_mismatch",
+        "multisite": "closed_hops_require_one_occupied_site",
+    }
+    # Independently review a two-site table. It is not a single-site hopping model.
+    raw = minima()
+    for row in raw["states"]:
+        row["sites"]["M"] = 2
+    table = call("chem_compute_project_free_energy", raw)
+    assert table["status"] == "ok"
+    invalid = [dict(task_id="double", task_family="periodic_review", gate_status="PASS",
+                    system_ref="fixture-h", handoff=table)]
+    for name in errors:
+        job = deepcopy(jobs[1])
+        if name == "initial":
+            job["handoff"]["initial"]["H*"] = .9
+        elif name == "missing":
+            job.pop("neb_from_task_ids")
+        elif name == "duplicate":
+            job["handoff"]["steps"][0]["forward_barrier_ev"] = .5
+        else:
+            job["reference_from_task_id"] = "double"
+            job["depends_on"] = ["double", "direct"]
+        invalid.append(dict(job, task_id=name))
+    rejected = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], changes=invalid, detail_ids=list(errors))))
+    for name, issue in errors.items():
+        assert issue in str(rejected["details"][name]["caveats"])

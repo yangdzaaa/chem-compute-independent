@@ -1,5 +1,6 @@
 """Read recorded NEB hops and prepare a linked, explicitly incomplete model."""
 
+import math
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -220,7 +221,7 @@ def recorded_channel(
                     "remaining_species_and_reservoir_activities", "reservoir_exchange_steps"]
         required.extend(f"steps[{i}].imaginary_modes" for i, step in enumerate(selected_steps)
                         if "imaginary_modes" not in step)
-        return dict(
+        result = dict(
             status="fragment", required=required,
             assumptions=dict(rate_model="Eyring", prefactor="k_B*T/h", transmission_coefficient=1.0,
                              endpoint_mapping="caller_supplied", geometry_equivalence_verified=False),
@@ -230,6 +231,15 @@ def recorded_channel(
                 handoff=dict(model="open", periodic_state=state_binding, steps=selected_steps),
             ),
         )
+        if all(list(species[n]["sites"].values()) == [1] for n in state_binding.get(
+            "selected_species", state_binding.get("species", []),
+        )):
+            result["closed_alternative"] = dict(
+                model="closed", initial_basis="explicit_fractions_sum_to_one", reservoir_exchange=False,
+                required=["task_id", "gate_status", "initial", "time_s",
+                          *(key for key in required if key.endswith(".imaginary_modes"))],
+            )
+        return result
 
     if selection.pathways:
         transitions = {}
@@ -266,4 +276,72 @@ def recorded_channel(
         **fragment(steps, binding), observation=observed,
         reference=dict(state_g_ev={name: species[name]["g_ev"] for name in names},
                        **(audit[first.ts] if len(hops) == 1 else {"channels": audit})),
+    )
+
+
+class ClosedHops(Input):
+    model: Literal["closed"]
+    periodic_state: dict[str, Any]
+    steps: list[dict[str, Any]] = Field(min_length=1)
+    initial: dict[Name, float] = Field(min_length=2, max_length=128)
+    time_s: Positive
+
+
+def closed_hops(data: dict[str, Any]) -> dict[str, Any]:
+    """Closed, singly occupied isomers, without a fabricated gas exchange step or TS energy row."""
+    from .kinetic_handoff import solve_closed
+    from .kinetic_pathways import check_minima
+    from .open_kinetics import Reaction
+
+    cfg = ClosedHops.model_validate(data)
+    initial = cfg.initial
+    if min(initial.values()) < 0 or max(initial.values()) > 1 or abs(math.fsum(initial.values()) - 1) > 1e-12:
+        raise ValueError("invalid_initial_site_balance")
+    resolved, mapped = _bind_signed_state({"species": {}}, cfg.periodic_state)
+    species = resolved["species"]
+    if not isinstance(species, dict) or species.keys() != initial.keys():
+        raise ValueError("closed_initial_requires_every_selected_state")
+    table = cfg.periodic_state["free_energy"]
+    rows = {row["state_id"]: row for row in table["rows"]}
+    origin = rows[next(iter(initial))]
+    if list(origin["sites"].values()) != [1]:
+        raise ValueError("closed_hops_require_one_occupied_site")
+    common = check_minima(rows, origin, set(initial))
+    check: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]] = bind_neb
+    bound, evidence = check(dict(species=species, steps=cfg.steps))
+    rates = []
+    endpoints: set[str] = set()
+    versions = set()
+    for raw, item in zip(cfg.steps, bound["steps"], strict=True):
+        if "neb" not in raw:
+            raise ValueError("closed_hop_requires_neb")
+        step = Reaction.model_validate(item)
+        if step.coverage_barrier is not None or step.connectivity_evidence != evidence[step.ts]["qualification_id"]:
+            raise ValueError("closed_hop_requires_fixed_qualified_neb")
+        a, b = next(iter(step.reactants)), next(iter(step.products))
+        endpoints.update((a, b))
+        versions.add(raw["neb"]["method_version"])
+        if any(getattr(step, k) != origin[k] for k in ("temperature_k", "unit", "method_profile", "reference_state")):
+            raise ValueError("kinetic_channel_context_mismatch")
+        delta = species[b]["g_ev"] - species[a]["g_ev"]
+        rates.append(dict(
+            reactant=a, product=b, ts=step.ts, reaction_ev=delta,
+            forward_barrier_ev=step.forward_barrier_ev, reverse_barrier_ev=step.forward_barrier_ev - delta,
+            connectivity_evidence=step.connectivity_evidence, neb_evidence=evidence[step.ts],
+        ))
+    if endpoints != initial.keys() or len(evidence) != len(rates) or evidence.keys() & endpoints:
+        raise ValueError("inconsistent_network_states")
+    for name in endpoints:
+        row = rows[name]
+        for point in (row, row["static_sources"]["adsorbed"], row["static_sources"]["support"]):
+            versions.update(layer["method_version"] for layer in energy_source_layers(point) if "method_version" in layer)
+    if len(versions) != 1:
+        raise ValueError("kinetic_channel_method_version_mismatch")
+    result, _ = solve_closed(initial, cfg.time_s, table["temperature_k"], rates)
+    return dict(
+        result, method_profile=table["method_profile"], periodic_state=mapped,
+        reference=dict(site=next(iter(origin["sites"])), common_support_frame=common,
+                       **{k: origin[k] for k in ("reference_state", "reference_stoichiometry", "net_formula", "charge")}),
+        state_g_ev={name: s["g_ev"] for name, s in species.items()},
+        endpoint_mapping="caller_supplied", geometry_equivalence_verified=False, observations=[],
     )
