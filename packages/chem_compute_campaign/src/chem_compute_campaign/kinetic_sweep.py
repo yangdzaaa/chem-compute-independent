@@ -170,7 +170,7 @@ class SweepNetwork(OpenNetwork):
         return self
 
 
-def _temperature_document(base, case):
+def _temperature_document(base: dict[str, Any], case: TemperatureCase | None) -> dict[str, Any]:
     if case is None:
         return base
     t = case.temperature_k
@@ -310,13 +310,11 @@ def _page_plot(
                 document=document.model_dump(mode="json"), figure_identity=document.identity())
 
 
-def condition_sweep(data, solve):
-    """Solve just the selected Cartesian product slice, starting each condition independently."""
-    cfg = SweepNetwork.model_validate(data)
+def sweep_base(cfg: SweepNetwork) -> tuple[dict[str, Any], str]:
+    """Canonical base model and physical grid identity for solving or replay."""
     canonical = cfg.model_dump(mode="json")
     # Presentation choices cannot change a physical grid or invalidate an existing cursor.
     canonical["page"] = SweepPage().model_dump(mode="json", exclude={"plot"})
-    context = _condition_context(cfg)
     if not cfg.condition_sweep.reservoir_cases:
         del canonical["condition_sweep"]["reservoir_cases"]
     if cfg.steady_review is None:
@@ -326,6 +324,14 @@ def condition_sweep(data, solve):
     base = json.loads(serialized)
     for key in ("condition_sweep", "page", "che", "potential_response"):
         del base[key]
+    return base, sha256(serialized).hexdigest()
+
+
+def condition_sweep(data, solve):
+    """Solve just the selected Cartesian product slice, starting each condition independently."""
+    cfg = SweepNetwork.model_validate(data)
+    base, grid_sha256 = sweep_base(cfg)
+    context = _condition_context(cfg)
     grid, page = cfg.condition_sweep, cfg.page
     cases = grid.temperatures or [None]
     convention = cfg.che or cfg.potential_response
@@ -336,7 +342,6 @@ def condition_sweep(data, solve):
     per_temperature = len(potentials) * per_potential
     total = len(cases) * per_temperature
     version = "chem.compute.kinetic-sweep.v1"
-    grid_sha256 = sha256(serialized).hexdigest()
     if page.cursor and page.cursor.grid_sha256 != grid_sha256:
         raise ValueError("kinetic_sweep_cursor_does_not_match_input_grid")
     start = page.cursor.offset if page.cursor else page.offset

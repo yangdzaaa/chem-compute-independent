@@ -1729,7 +1729,21 @@ difference means no common resolved split, not perfect agreement. If the
 parent's steady review already reports the desired selectivity, omit
 `selectivity_products` to reuse that list.
 
-The model must have one resolved neutral condition, explicit partial **and**
+For a saved neutral temperature/pressure sweep, change the binding to
+`"cantera_from_task":{"task_id":"grid","condition_index":2}` and list
+`grid` as the dependency. Use the global index in a successful recorded
+row, not the page-relative position. The child takes that point's species
+energies and barriers, not the reference temperature's values. Compact
+pages require the matching original open-network grid. For a reservoir
+case on an already declared ideal gas, the control sets `p = a × p°`;
+for example, `a = 0.25` with a supplied `p° = 0.5 bar` gives 12,500 Pa.
+Check the control evidence and `pressure_basis` in `parent_comparison`.
+With only summary evidence, `comparison_scope=recorded_endpoint`:
+the new adapter's time series does not turn the old endpoint into an
+observed history. Use `detail="full"` with `limit=1` at that index to
+retain a sampled history when the parent has time samples.
+
+The selected model must have one resolved neutral condition, explicit partial **and**
 standard gas pressures and the mapping assumptions above. Activity alone
 does not identify a pressure. Do not convert a CHE network by dropping
 charge, potential or pH. A dependent check is a numerical cross-check,

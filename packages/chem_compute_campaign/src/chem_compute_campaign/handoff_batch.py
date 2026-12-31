@@ -478,7 +478,7 @@ def replay(task, invoke):
             link = child["cantera_from_task"]
             source = link["task_id"]
             if (
-                set(link) != {"task_id"} or child.get("task_family") != "microkinetics"
+                set(link) - {"task_id", "condition_index"} or child.get("task_family") != "microkinetics"
                 or source not in child.get("_parent_digests", {})
                 or by_id[source]["task_family"] != "microkinetics"
             ):
@@ -486,14 +486,16 @@ def replay(task, invoke):
             if child.get("system_ref") != by_id[source].get("system_ref"):
                 raise ValueError("cantera_bridge_system_mismatch")
             parent = results[source]["required_followups"][0]
-            handoff = bind_cantera(child["handoff"], parent)
+            handoff, observed, context = bind_cantera(
+                child["handoff"], parent, by_id[source]["handoff"], link,
+            )
             attempts += 1
             response = invoke({"task": dict(child, handoff=handoff)})
             if response["status"] == "ok":
                 result = response["required_followups"][0]
                 result["parent_comparison"] = compare_parent(
-                    source, child["_parent_digests"][source], parent, result,
-                    handoff["cantera_mapped"].get("selectivity_products", []),
+                    source, child["_parent_digests"][source], observed, result,
+                    handoff["cantera_mapped"], context,
                 )
             return response
         if "spatial_from_task" in child:

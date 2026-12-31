@@ -95,3 +95,55 @@ def test_cantera_open_parent_reuses_standard_states_and_resolved_rates(tmp_path)
         assert electrochemical["internal"]["status"] == "ok"
         assert "electrochemical_conditions" in str(electrochemical["native"]["caveats"])
         assert run(source)["native"]["required_followups"] == [native]
+
+
+def test_cantera_temperature_and_activity_page_match_recorded_endpoint(tmp_path):
+    pytest.importorskip("cantera")
+    task = skill_example("chem-reaction-kinetics", TOOL, case="cantera-pathway")["task"]
+    mapped = task["handoff"]["cantera_mapped"]
+    mapped.pop("sensitivity")
+    model = mapped.pop("network")
+    model.update(
+        page=dict(offset=1, limit=3),
+        condition_sweep=dict(
+            temperatures=[
+                dict(temperature_k=t, species_g_ev=dict.fromkeys(model["species"], 0.0),
+                     forward_barriers_ev=dict(ads=barrier, release=0.79), evidence=f"analytic at {t} K")
+                for t, barrier in ((300, 0.76), (340, 0.78))
+            ],
+            reservoir_cases=[
+                dict(id="lean", activities={"A": 0.25}, evidence="dilute fixture"),
+                dict(id="rich", activities={"A": 2.5}, evidence="concentrated fixture"),
+            ],
+        ),
+    )
+    source = dict(task, task_id="grid", handoff=model)
+    task.update(task_id="warm", depends_on=["grid"], cantera_from_task={"task_id": "grid", "condition_index": 2})
+    missing = dict(task, task_id="missing", cantera_from_task={"task_id": "grid", "condition_index": 0})
+    rich = dict(task, task_id="rich", cantera_from_task={"task_id": "grid", "condition_index": 3})
+    scope = dict(task_family="bridge_batch", detail_ids=["grid", "warm", "rich", "missing"])
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        args = dict(task=dict(scope, items=[missing, task, rich, source]))
+        records = call_mcp_tool(server, TOOL, args, 3)["details"]
+        assert records["grid"]["status"] == "ok"
+        assert records["warm"]["status"] == "ok", records["warm"]["caveats"]
+        assert records["missing"]["caveats"] == ["cantera_condition_not_on_recorded_page"]
+        grid, = records["grid"]["required_followups"]
+        for key, index, activity in [("warm", 2, 0.25), ("rich", 3, 2.5)]:
+            native, = records[key]["required_followups"]
+            assert native["temperature_k"] == 340
+            assert native["gas_pressure_pa"] == pytest.approx(activity * 50000)
+            link = native["parent_comparison"]
+            assert link["comparison_scope"] == "recorded_endpoint"
+            assert "history_max_abs_coverage_difference" not in link
+            assert link["condition_index"] == index and link["grid_sha256"] == grid["grid_sha256"]
+            assert link["temperature_evidence"] == "analytic at 340 K"
+            assert link["reservoir"]["activities"] == {"A": activity}
+            assert link["gas_partial_pressures_bar"]["A"] == pytest.approx(activity * 0.5)
+            assert abs(link["coverage_difference"]["X"]) < 1e-8
+            assert abs(link["net_flux_difference_per_site_s"]["B"]) < 1e-8
+            # The active case uses a different adsorption barrier, not the baseline.
+            theta = activity / (1 + activity + math.exp(-0.01 * elementary_charge / (Boltzmann * 340)))
+            assert native["endpoint"]["coverage"]["X"] == pytest.approx(theta, abs=1e-8)
