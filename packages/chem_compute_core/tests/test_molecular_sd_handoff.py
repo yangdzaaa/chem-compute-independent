@@ -641,3 +641,107 @@ def test_batch_gaussian_checkpoint_names_pass_local_plan_and_prevent_aliases(mod
     assert not list(root.glob("conflict-*.gjf"))
     plain = write("plain", selection=first)["candidates"][0]
     assert "%chk" not in (root / plain["artifact"]["path"]).read_text().lower()
+
+
+def test_gaussian_missing_route_or_resources_do_not_trigger_defaults(modeling):
+    root, invoke = modeling
+    (root / "chloromethane.sdf").write_bytes(_sd("CCl"))
+
+    def generate(stem, **settings):
+        options = dict(
+            smiles="CCl",
+            charge=0,
+            multiplicity=1,
+            rmsd_angstrom=0.05,
+            nprocshared=1,
+            memory="512MB",
+            route="#p B3LYP/GenECP Opt",
+        )
+        options.update(settings)
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            engine="gaussian",
+            source_path="chloromethane.sdf",
+            parameters=options,
+            output_stem=stem,
+        )
+
+    for invalid in [
+        {"route": ""},
+        {"nprocshared": 0, "route": "# HF/STO-3G Opt"},
+        {"nprocshared": 1.9, "route": "# HF/STO-3G Opt"},
+        {"memory": "", "route": "# HF/STO-3G Opt"},
+        {"memory": "512MB\n%chk=unwanted.chk", "route": "# HF/STO-3G Opt"},
+    ]:
+        assert generate("missing", **invalid)["status"] == "blocked"
+    assert not list(root.glob("missing-*.gjf"))
+
+
+def test_gaussian_custom_basis_and_ecp_reach_prepare_preview(modeling):
+    root, invoke = modeling
+    (root / "ch3cl.sdf").write_bytes(_sd("CCl"))
+    basis = "C H 0\n6-31G(d)\n****\nCl 0\nLANL2DZ\n****"
+    ecp = "Cl 0\nLANL2DZ"
+
+    def make(stem, **extra):
+        options = dict(
+            smiles="CCl",
+            charge=0,
+            multiplicity=1,
+            rmsd_angstrom=0.05,
+            nprocshared=1,
+            memory="512MB",
+            route="#p B3LYP/GenECP Opt",
+            basis_block=basis,
+            ecp_block=ecp,
+            checkpoint=True,
+        )
+        options.update(extra)
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path="ch3cl.sdf",
+            engine="gaussian",
+            output_stem=stem,
+            parameters=options,
+        )
+
+    result = make("mixed")
+    assert result["status"] == "complete", result
+    row = result["candidates"][0]
+    deck = root / row["artifact"]["path"]
+    assert deck.read_text().endswith("\n\n" + basis + "\n\n" + ecp + "\n\n")
+    pre = invoke(
+        "project",
+        "chem_compute_project_prepare",
+        project_root=str(root),
+        task_id="mixed",
+        engine="gaussian",
+        backend="local",
+        task_family="opt",
+        input_path=deck.name,
+        receipt_detail="full",
+        execute=False,
+        resources=dict(nodes=1, ntasks=1, mem="512M", partition="local", walltime="00:10:00"),
+    )
+    assert pre["status"] == "planned" and pre["prepare_executed"] is False, pre
+    assert pre["input_identity"][deck.name]["sha256"] == row["artifact"]["sha256"]
+    plain = make("general", route="#p HF/Gen Opt", ecp_block=None)
+    assert plain["status"] == "blocked"  # do not silently discard an extra section
+    for args in [
+        {"basis_block": ""},
+        {"ecp_block": None},
+        {"basis_block": basis[:-4]},
+        {"route": "# HF/STO-3G Opt"},
+        {"route": "# HF/Gen Opt"},
+        {"basis_block": basis + "\n--Link1--\n****"},
+        {"ecp_block": "@other"},
+    ]:
+        failed = make("badcards", **args)
+        assert failed["status"] == "blocked", failed
+    assert not list(root.glob("badcards-*.gjf"))

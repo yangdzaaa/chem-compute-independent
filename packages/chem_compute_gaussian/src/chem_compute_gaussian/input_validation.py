@@ -28,6 +28,76 @@ def slurm_memory(value: str) -> str:
     return normalized if normalized.endswith("K") else f"{mb}M"
 
 
+def conformer_input(candidate: JsonDict, settings: JsonDict) -> str:
+    """Render only explicit candidate choices, never the generic template defaults."""
+    route = settings.get("route")
+    if not isinstance(route, str) or not route.strip():
+        raise ValueError("explicit_gaussian_candidate_route_required")
+    cores, memory = settings.get("nprocshared"), settings.get("memory")
+    if isinstance(cores, str) and re.fullmatch(r"[0-9]+", cores):
+        cores = int(cores)
+    if (
+        type(cores) is not int
+        or cores < 1
+        or not isinstance(memory, str)
+        or not re.fullmatch(r"[0-9]+[KMGT]B", memory.strip(), re.I)
+        or not _memory_mb(memory)
+    ):
+        raise ValueError("positive_gaussian_cores_and_memory_bytes_required")
+    checkpoint = candidate.get("checkpoint_output")
+    if checkpoint is not None and not toolkit.checkpoint_basename(checkpoint):
+        raise ValueError("checkpoint_must_be_task_local_basename")
+    freeze = toolkit.candidate_freeze_block(route, candidate.get("frozen_coordinates"))
+
+    # The native Gen / GenECP sections stay in deck order. Do not guess how
+    # to rewrite centre-specific basis sets from source-file atom numbers.
+    visible = toolkit.route_keywords(route)
+    kind = "genecp" if re.search(r"(?i)\bgenecp\b", visible) else "opt"
+    gen = bool(re.search(r"(?i)\bgen\b", visible))
+    required = (
+        {"basis_block", "ecp_block"} if kind == "genecp" else {"basis_block"} if gen else set()
+    )
+    if gen and re.search(r"(?i)\bpseudo\s*=?\s*(?:\(\s*)?read\b", visible):
+        required.add("ecp_block")
+    if required != settings.keys() & {"basis_block", "ecp_block"}:
+        raise ValueError("candidate_general_basis_cards_must_match_route")
+    cards = {}
+    for key in sorted(required):
+        value = settings[key]
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or toolkit.LINK1_SEPARATOR.search(value)
+            or any(
+                not line.strip() or line.lstrip().startswith(("@", "%", "#"))
+                for line in value.strip().splitlines()
+            )
+        ):
+            raise ValueError("self_contained_gaussian_card_required:" + key)
+        cards[key] = value.strip()
+    if required and not cards["basis_block"].endswith(("****", "++++")):
+        raise ValueError("candidate_general_basis_terminator_required")
+
+    text = toolkit.render_gaussian_input(
+        kind,
+        {
+            **candidate,
+            **cards,
+            "title": candidate["candidate_id"],
+            "checkpoint": checkpoint,
+            "modredundant": freeze,
+            "route": route,
+            "nprocshared": cores,
+            "memory": memory,
+        },
+    ).text
+    if required:
+        _, blockers, _ = _input_checks(text, {"ntasks": cores, "mem": memory})
+        if blockers:
+            raise ValueError(",".join(blockers))
+    return text
+
+
 def _input_checks(
     text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False,
     previous_checkpoint: str | None = None,

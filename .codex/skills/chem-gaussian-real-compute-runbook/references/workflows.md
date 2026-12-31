@@ -520,6 +520,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **给每个候选独立保留后续检查点**：Gaussian 的 `conformer_inputs` 在写输入时设 `parameters.checkpoint=true`，按各自 `.gjf` 文件名（含候选短标识）改后缀为 `.chk`，写为任务本地 `%chk`。单份可给明确的文件名如 `"first.chk"`。默认不要求保存。核对 `candidates[].checkpoint_output`，它只是预计产物，生成输入不会创建检查点。同批不能共用一个名称，不读旧检查点，已有同名文件时换名；实际运行目录不同时先另核对目录中没有冲突。使用 `chem_compute_project_prepare`（`execute:false`）核对每个 `artifact.path` 对应的输入摘要和 `input_audit.checkpoint_output`。待实际计算产出后，仍须用原日志、CHK、FCHK 核验来源与适用性。
 
+**Gaussian 自定义基组**：写构象输入时明确给 `route`、正整数 `nprocshared` 和带字节单位的 `memory`（如 `512MB`）。用 `/Gen` 时给自含的 `basis_block` 文本；用 `/GenECP` 或 `/Gen Pseudo=Read` 还需 `ecp_block`。按最终输入中的中心顺序给卡片，原样保留，不替你从 SD 行号重排。如 `basis_block` 为 `C H 0\n6-31G(d)\n****\nCl 0\nLANL2DZ\n****`，`ecp_block` 为 `Cl 0\nLANL2DZ`（示例仅演示文本格式）。避免外部包含文件、拼接多步或空段，保存后核对每个中心、基组/ECP 的兼容性及核芯电子数。输入预检不证明基组适合体系。
+
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `EmpiricalDispersion=GD3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。
