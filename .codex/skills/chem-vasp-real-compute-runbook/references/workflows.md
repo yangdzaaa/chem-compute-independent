@@ -657,7 +657,7 @@ For NEB, require these before submit:
 - `LCLIMB`, `SPRING`, and VTST optimizer settings are explicit or recorded as warnings.
 - NEB output parsing never substitutes for NEB input validation.
 
-用已有的两个 CONTCAR 时，先按初态行序核实终态零基行号。下面仅交换终态前两个同种原子的对应；不按最近距离猜测。两端晶胞及元素块顺序须相同，约束按给定对应逐轴核对。仅声明的周期轴允许等价晶格平移。全固定原子保持初态表示，部分轴固定暂不生成本地插值，避免丢失这些约束。
+用已有的两个 CONTCAR 时，先按初态行序核实终态零基行号。下面仅交换终态前两个同种原子的对应；不按最近距离猜测。晶胞须相同，约束按给定对应逐轴核对。若只是元素块顺序不同，且每个元素各占一个块、数量相同，新插值可按显式对应将终态排成初态顺序。例如初态 H H Cu，终态 Cu H H，初态第一个 H 对应终态最后一个 H，则传 `[2,1,0]`。此时 `raw_endpoint_species_order_compatible=false`，只能使用映射后的图像，按初态元素块顺序核对 POTCAR；原始文件不互换，原文件检查和续算仍要求元素块顺序一致。仅声明的周期轴允许等价晶格平移。全固定原子保持初态表示，部分轴固定暂不生成本地插值，避免丢失这些约束。
 
 ```json mcp=vasp_neb_input_consistency_gate case=relaxed_endpoints
 {"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/project/03_计算/initial/CONTCAR","final_poscar":"/project/03_计算/final/CONTCAR","neb_images":2,"incar":{"IMAGES":2,"ISIF":2},"interpolation":{"request_id":"h-hop","periodic_boundary_flags":[true,true,true],"final_indices_for_initial_zero_based":[1,0,2],"shortest_cartesian":true}}}

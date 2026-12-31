@@ -132,16 +132,33 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
         blockers.append("neb_final_endpoint_unparseable")
     if initial.get("atom_count") != final.get("atom_count"):
         blockers.append("neb_endpoint_atom_count_mismatch")
-    if initial.get("symbols") != final.get("symbols"):
-        blockers.append("neb_endpoint_species_order_mismatch")
-    if initial.get("counts") != final.get("counts"):
-        blockers.append("neb_endpoint_species_count_mismatch")
+    # Only a new, explicitly mapped interpolation can canonicalize the
+    # terminal rows. Never reinterpret a recovery or a raw input check.
+    reordered = initial.get("symbols") != final.get("symbols")
+    if reordered and not blockers and "interpolation" in arguments and not arguments.get("recovery_source_dir"):
+        first, last = initial["symbols"], final["symbols"]
+        can_align = (
+            len(first) == len(set(first)) == len(last) == len(set(last))
+            and all(count > 0 for count in initial["counts"])
+            and dict(zip(first, initial["counts"], strict=True)) == dict(zip(last, final["counts"], strict=True))
+        )
+    else:
+        can_align = False
+    if not can_align:
+        if reordered:
+            blockers.append("neb_endpoint_species_order_mismatch")
+        if initial.get("counts") != final.get("counts"):
+            blockers.append("neb_endpoint_species_count_mismatch")
     handoff = {}
     if arguments.get("recovery_source_dir") and "interpolation" in arguments:
         blockers.append("neb_interpolation_not_recovery")
     if not blockers:
         try:
             handoff = _endpoint_review(initial, final, arguments.get("interpolation"), requested or declared)
+            if can_align:
+                warnings.append("neb_final_species_blocks_remapped_for_interpolation_only")
+                handoff["raw_endpoint_species_order_compatible"] = False
+                handoff["interpolation_species_order"] = initial["symbols"]
         except (ValueError, TypeError, KeyError, ImportError) as exc:
             blockers.append(str(exc) if str(exc).startswith("neb_") else "neb_endpoint_review_unavailable")
     if incar.get("ISIF") and str(incar["ISIF"]) != "2":

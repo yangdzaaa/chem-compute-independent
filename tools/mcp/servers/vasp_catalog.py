@@ -942,7 +942,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                    "description": "Intermediate images only. Both endpoints are additional."},
                     "interpolation": {
                         "type": "object", "additionalProperties": False,
-                        "description": "Prepare a read-only interpolation call with an explicit initial-to-final mapping.",
+                        "description": "Prepare a read-only interpolation in initial POSCAR order. An explicit permutation can align distinct final species blocks for interpolation only; raw files are unchanged.",
                         "properties": {
                             "request_id": {"type": "string", "minLength": 1},
                             "periodic_boundary_flags": {

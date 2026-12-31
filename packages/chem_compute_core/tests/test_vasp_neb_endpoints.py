@@ -29,7 +29,8 @@ def _endpoints(tmp_path):
     return request
 
 
-def test_relaxed_mapped_endpoints_to_numbered_images(tmp_path):
+@pytest.mark.parametrize("reordered", [False, True])
+def test_relaxed_mapped_endpoints_to_numbered_images(tmp_path, reordered):
     project = tmp_path / "project"
     request = _endpoints(project)
     ids = count(2)
@@ -46,7 +47,26 @@ def test_relaxed_mapped_endpoints_to_numbered_images(tmp_path):
             assert reply["handler_executed"], reply.get("error")
             return reply["result"]
 
+        final = project / "final" / "CONTCAR"
+        if reordered:
+            final.write_text(
+                "CuH2\n1\n10 0 0\n0 10 0\n0 0 10\nCu H\n1 2\nSelective dynamics\n"
+                "Cartesian\n0 5 5 F F F\n14 5 0 F F F\n.4 0 0 T T T\n"
+            )
+            args = request["arguments"]
+            raw = call(dict(request, arguments={k: v for k, v in args.items() if k != "interpolation"}))
+            assert "neb_endpoint_species_order_mismatch" in raw["blockers"]
+            assert call(request)["blockers"] == ["neb_endpoint_mapping_species_mismatch"]
+            order = args["interpolation"]
+            order["final_indices_for_initial_zero_based"] = [1, 2, 0]
+            assert call(request)["blockers"] == ["neb_endpoint_constraint_mismatch"]
+            order["final_indices_for_initial_zero_based"] = [2, 1, 0]
+        original = final.read_bytes()
         gate = call(request)
+        if reordered:
+            assert not gate["raw_endpoint_species_order_compatible"]
+            assert gate["interpolation_species_order"] == ["H", "Cu"]
+            assert "neb_final_species_blocks_remapped_for_interpolation_only" in gate["warnings"]
         assert gate["gate_status"] == "PASS", gate["blockers"]
         for name in ("initial", "final"):
             assert (
@@ -88,6 +108,7 @@ def test_relaxed_mapped_endpoints_to_numbered_images(tmp_path):
         assert plan["prepare_stages"]["neb_review"]["path_sha256"] == path["content_sha256"]
         assert not plan["execution_performed"]
         assert not list(project.rglob("POSCAR"))
+        assert final.read_bytes() == original
 
 
 def test_endpoint_gate_rejects_unmapped_or_incompatible_inputs(tmp_path):
