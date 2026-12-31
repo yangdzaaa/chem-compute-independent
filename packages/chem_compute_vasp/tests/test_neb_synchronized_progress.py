@@ -389,7 +389,7 @@ def test_new_iteration_after_restart_must_not_reuse_old_run():
     assert row["electronic_step"] == 3
 
 
-@pytest.mark.parametrize("case", ["complete", "fatal", "torn", "appended", "earlier", "no_neb", "no_tangent"])
+@pytest.mark.parametrize("case", ["complete", "wrong_frame", "fatal", "torn", "appended", "earlier", "no_neb", "no_tangent"])
 def test_bound_project_reuses_the_verified_local_bytes(tmp_path, case):
     from . import test_neb_project_qualification as fixture
 
@@ -410,12 +410,17 @@ def test_bound_project_reuses_the_verified_local_bytes(tmp_path, case):
         text = text.replace("reached required accuracy", "not reached required accuracy")
     if case == "no_tangent":
         text = text.replace("projections on to tangent (spring, REAL) 0.01 0.02", "Tangent")
+    if case == "wrong_frame":
+        contcar = root / "01/CONTCAR"
+        contcar.write_text(contcar.read_text().replace("0.25 0.25 0.25", "0.50 0.25 0.25"))
     out.write_text(text)
     result = fixture.VaspNebProjectQualificationService(
         project_root=tmp_path, authority=fixture._Authority(fixture._context(root), fixture._path_evidence()),
         analyzer=fixture._Analyzer(),
     ).qualify(fixture._TASK_REF)
     assert (result.status == "internal_review_candidate") == (case == "complete"), result.blockers
+    if case == "wrong_frame":
+        assert "image:01:contcar_force_frame_mismatch" in result.blockers
     if result.qualification and case != "complete":
         assert result.qualification.forward_barrier_ev is result.qualification.reverse_barrier_ev is None
 

@@ -100,10 +100,11 @@ def _oszicar(energy: float) -> str:
 
 
 def _outcar(energy: float, force: float) -> str:
+    # Direct (0.25, 0.25, 0.25) in the 4 Å cube gives Cartesian (1, 1, 1) Å.
     return f"""vasp.6.4.3
  POSITION                                       TOTAL-FORCE (eV/Angst)
  -----------------------------------------------------------------------------------
- 0.0 0.0 0.0 {force:.6f} 0.0 0.0
+ 1.0 1.0 1.0 {force:.6f} 0.0 0.0
  total drift: 0.0 0.0 0.0
  free  energy   TOTEN  =       {energy:.8f} eV
  reached required accuracy - stopping structural energy minimisation
