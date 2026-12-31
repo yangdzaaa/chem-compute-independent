@@ -1460,7 +1460,7 @@ def run_mlp_workflow(arguments, *, project: Path):
         selected_frames = None
         dataset_holdout = None
         request_data = operation.model_dump(mode="json")
-        if isinstance(operation, (ReviseDatasetOperation, FitOperation, EvaluateOperation)):
+        if isinstance(operation, (ReviseDatasetOperation, FitOperation, EvaluateOperation, PlanOperation)):
             # Earlier results missed split leakage after cyclic lattice reindexing.
             request_data["cyclic_split_revision"] = 1
         if isinstance(operation, AimdOperation):

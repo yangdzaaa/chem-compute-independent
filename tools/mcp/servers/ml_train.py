@@ -150,7 +150,7 @@ def tools() -> list[ToolSpec]:
                 "Pass validation receipts in independent_holdouts when fine-tuning to protect "
                 "their groups and geometries in descendant models. "
                 "Use previous_plans, known_labels, and known_datasets during selection to avoid "
-                "duplicate geometry. Dataset validation and test identities also protect holdouts. "
+                "duplicate geometry including cyclic cell-axis reindexings. Dataset validation and test identities also protect holdouts. "
                 "Use protected_models to exclude held-out groups and geometries from relabel selection. "
                 "Use comparison_models for force-disagreement ranking with trajectory coverage "
                 "under a bounded scoring budget. Read label_audit and evaluation_metrics in the "

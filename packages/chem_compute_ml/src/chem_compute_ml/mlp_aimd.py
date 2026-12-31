@@ -28,6 +28,7 @@ from chem_compute_ml.mlp_fitting_data import (
     _aimd_digest,
     canonical_labels,
     check_label_binding,
+    cyclic_geometry_keys,
     digest,
     frame_groups,
     geometry_key,
@@ -549,9 +550,19 @@ def _neb_proposals(bands):
             }
 
 
-def _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+def _candidate_keys(atoms):
+    # Keep one persisted identity per frame. Probe alternate bases only on
+    # the bounded candidate side, never rebuilding historical dataset shards.
+    return (split_geometry_key(atoms), *cyclic_geometry_keys(atoms))
+
+
+def _already_seen(keys, state_sha, seen):
+    return any((key, state_sha) in seen for key in keys)
+
+
+def _protected_candidate(row, origin, keys, protected_groups, protected_geometries):
     return (
-        split_key in protected_geometries
+        not protected_geometries.isdisjoint(keys)
         or row["geometry_sha256"] in protected_geometries
         or ("parent", row["parent_id"]) in protected_groups
         or ("trajectory", row["trajectory_id"]) in protected_groups
@@ -725,30 +736,30 @@ def plan_relabel_candidates(
         ):
             raise MlpError("relabel_comparison_state_mismatch")
         origin = _selection_origin(row)
-        split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
-        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+        keys = _candidate_keys(_geometry(row["geometry"]).to_ase())
+        if _protected_candidate(row, origin, keys, protected_groups, protected_geometries):
             excluded_holdout += 1
             continue
-        key = (split_key, digest(row["electronic_state"]))
+        state_sha = digest(row["electronic_state"])
         times = previous_times.setdefault(origin, [])
-        if key in seen or _near_in_time(row, times, budget.minimum_spacing_fs):
+        if _already_seen(keys, state_sha, seen) or _near_in_time(row, times, budget.minimum_spacing_fs):
             excluded_previous += 1
             continue
         if len(retried) == limit:
             break
         retried.append(row)
-        seen.add(key)
+        seen.add((keys[0], state_sha))
         if row.get("time_fs") is not None:
             times.append(row["time_fs"])
     limit -= len(retried)
     for row in event_rows:
-        split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
+        keys = _candidate_keys(_geometry(row["geometry"]).to_ase())
         origin = _selection_origin(row)
-        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+        if _protected_candidate(row, origin, keys, protected_groups, protected_geometries):
             excluded_holdout += 1
             continue
-        key = (split_key, digest(row["electronic_state"]))
-        if key in seen or any(
+        state_sha = digest(row["electronic_state"])
+        if _already_seen(keys, state_sha, seen) or any(
             abs(row["time_fs"] - time) < budget.minimum_spacing_fs
             for time in previous_times.get(origin, ())
         ):
@@ -768,17 +779,17 @@ def plan_relabel_candidates(
         atoms = _geometry(geometry).to_ase()
         if geometry_key(atoms) != candidate["geometry_sha256"]:
             raise MlpError("mlp_candidate_geometry_digest_mismatch")
-        split_key = split_geometry_key(atoms)
+        keys = _candidate_keys(atoms)
         optional_groups = {
             key: segment[key] for key in OPTIONAL_HOLDOUT_GROUPS.values() if key in segment
         }
         if _protected_candidate(
-            {**candidate, **optional_groups}, run, split_key, protected_groups, protected_geometries
+            {**candidate, **optional_groups}, run, keys, protected_groups, protected_geometries
         ):
             excluded_holdout += 1
             continue
-        dedup_key = (split_key, digest(state))
-        if dedup_key in seen or any(
+        state_sha = digest(state)
+        if _already_seen(keys, state_sha, seen) or any(
             abs(candidate["time_fs"] - time) < budget.minimum_spacing_fs
             for time in previous_times.get(run, ())
         ):
@@ -818,19 +829,19 @@ def plan_relabel_candidates(
             eligible.append(proposal)
         else:
             frames.append(proposal)
-        seen.add(dedup_key)
+        seen.add((keys[0], state_sha))
         previous[run] = candidate["time_fs"]
     for row in neb_rows:
         origin = _selection_origin(row)
-        split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
-        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+        keys = _candidate_keys(_geometry(row["geometry"]).to_ase())
+        if _protected_candidate(row, origin, keys, protected_groups, protected_geometries):
             excluded_holdout += 1
             continue
-        key = (split_key, digest(row["electronic_state"]))
-        if key in seen:
+        state_sha = digest(row["electronic_state"])
+        if _already_seen(keys, state_sha, seen):
             excluded_previous += 1
             continue
-        seen.add(key)
+        seen.add((keys[0], state_sha))
         if comparison_models:
             eligible.append(row)
         elif len(frames) < limit:
@@ -979,11 +990,9 @@ def _select_by_disagreement(
         if events or (local and local.minimum_geometry_rmsd_angstrom):
             geometry = _geometry(row["geometry"]).to_ase()
         if events:
-            geometry_key_with_state = (
-                split_geometry_key(geometry),
-                digest(row["electronic_state"]),
-            )
-            if geometry_key_with_state in selected_keys:
+            keys = _candidate_keys(geometry)
+            state_sha = digest(row["electronic_state"])
+            if _already_seen(keys, state_sha, selected_keys):
                 diagnostics["excluded_near_duplicates"] += 1
                 continue
         if local and local.minimum_geometry_rmsd_angstrom:
@@ -997,7 +1006,7 @@ def _select_by_disagreement(
             selected_geometries[key].append(geometry)
         selected.append(row)
         if events:
-            selected_keys.add(geometry_key_with_state)
+            selected_keys.add((keys[0], state_sha))
         event_count += int(event)
         if row.get("time_fs") is not None:
             times[run].append(row["time_fs"])
