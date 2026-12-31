@@ -135,6 +135,10 @@ class MultiobjectiveSelection(_Record):
     selection_mode: ClassVar[str] = "pareto"
 
 
+class _JointCharges(MultiobjectiveSelection):
+    rows: list[AcquisitionRow] = Field(max_length=10000)
+
+
 class MultiobjectivePredict(_Record):
     operation: Literal["predict_multiobjective_v1"]
     bundle: dict
@@ -185,7 +189,9 @@ def _objective_feedback(feedback, units):
         or set(feedback.new_batches) - names
     ):
         raise ValueError("multiobjective_feedback_plan_mismatch")
-    _check_feedback_budget(plan, MultiobjectiveSelection, previous=feedback.previous)
+    _check_feedback_budget(plan, _JointCharges, previous=feedback.previous)
+    if not plan["selected"] and not any(feedback.outcomes.values()):
+        raise ValueError("acquisition_feedback_requires_labels_or_outcomes")
     parameters = plan["parameters"]
     proofs = plan["targets"]
     if (
@@ -248,7 +254,10 @@ def fit_multiobjective(raw):
         payload = dict(original, export_model=True)
         target_feedback = projected.get(key)
         if target_feedback:
-            if not target_feedback["new_batches"] and not target_feedback["outcomes"]:
+            if (
+                target_feedback["plan"]["selected"]
+                and not target_feedback["new_batches"] and not target_feedback["outcomes"]
+            ):
                 raise ValueError(f"multiobjective_feedback_missing_target_status:{key}")
             # The existing binding checks matrix values, identity, split and label timing.
             if request.feedback and request.feedback.next_round:

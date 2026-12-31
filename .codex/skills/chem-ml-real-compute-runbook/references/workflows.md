@@ -148,7 +148,15 @@
 
 沿用上例。如果第二轮已选 7，第一轮的 6 此时才返回，**不要改第一轮回执，也不要把 6 重新选一次**。把第一轮的 `feedback` 原样放入 `previous`，将第二轮计划和单独留存的摘要作为当前计划。本轮 `outcomes` 填 6 为 `completed`、7 为核实的 `pending` 或 `running`，并追加含 6 标签的一批输入。仍同时验证原始任务、特征向量、来源、组别、时间和分区。
 
-核对 `receipt.matrix.feedback.late_from_plan["6"]` 是第一轮计划摘要。多目标按目标填写 `outcomes` 和 `new_batches`，核对 `receipt.targets.<目标名>.feedback.late_from_plan`。只有原本明确 `running` 或 `pending` 的目标才可晚交；另一目标的状态独立。早先的费用不因回填再次计入计划。每轮须由上轮的 `next_round.parameters` 续选、保留完整记录且沿用同一计价池。未报告、失败、争议、已经回填或中途换过池的结果不能走此路径，须先核对原始作业。
+核对 `receipt.matrix.feedback.late_from_plan["6"]` 是第一轮计划摘要。多目标按目标填写 `outcomes` 和 `new_batches`，核对 `receipt.targets.<目标名>.feedback.late_from_plan`。按原目标核对 `running`、`pending` 或经查实且未填过标签的 `unreported`；另一目标的状态独立。早先的费用不因回填再次计入计划。每轮须由上轮的 `next_round.parameters` 续选、保留完整记录且沿用同一计价池。已失败、争议、已经回填或中途换过池的结果不能走此路径，须先核对原始作业。
+
+**本轮未选到新项目仍能核对旧结果。** 若按原池和 `next_round.parameters` 得到真实的
+`selected=[]`、`cost=0` 计划，照常保留完整 `previous` 和本轮计划摘要。仅报告已核对的
+迟到终态，例如 `outcomes={"charge_transfer":[{"sample_id":"6","status":"completed"}]}`、
+`new_batches={"charge_transfer":1}`，只给电荷目标追加这一批，其他目标的已有标签照旧保留。
+不要手造空计划、空候选池或给另一目标再造一条状态。此时 `feedback_coverage.selected=0`
+只指本轮没有新选样；查对应目标的 `feedback.completed`、`late_from_plan` 和
+`next_round.open_by_plan` 确认历史未结项。
 
 若早先在途的 6 最后没有成功，在本轮对应目标下把 6 标为 `failed` 或 `disputed`，不附数值。只更新状态时单目标设 `new_batches=0`，多目标不为该目标计新增批次。争议继续保留。全部目标的各次尝试均已明确失败时，才能在核实原因、余额后用 `next_round.retry_failed` 单独释放 6。旧的失败记录不能解除新尝试的在途状态。
 

@@ -920,8 +920,13 @@ def late_prediction_times(
     return {key: clocks[pin] for key, pin in late.items()}
 
 
+class _AcquisitionCharges(Acquisition):
+    # Replaying a nonempty pool can yield no *new* charges.
+    rows: list[AcquisitionRow]
+
+
 def _check_feedback_budget(
-    plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = Acquisition,
+    plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = _AcquisitionCharges,
     *, previous: AcquisitionFeedback | MultiobjectiveFeedback | None = None,
 ) -> None:
     """Verify the selected charges against the plan, even on outcome-only replays."""
@@ -949,12 +954,14 @@ def _check_feedback_budget(
         selection = selection_type.model_validate({**parameters, "rows": rows})
     except ValueError as exc:
         raise ValueError(error) from exc
-    method = MANUAL if selection_type is Acquisition else JOINT_MANUAL
+    method = MANUAL if isinstance(selection, Acquisition) else JOINT_MANUAL
     if (
         bool(selection.manual_sample_ids) != (plan.get("method") == method)
         or (selection.manual_sample_ids and selection.manual_sample_ids != [row.sample_id for row in selection.rows])
     ):
         raise ValueError("manual_selection_feedback_mismatch")
+    if not rows and not selection.continuation:
+        raise ValueError(error)
     if selection.continuation:
         model, pool = plan.get("artifact_sha256"), plan.get("pool_sha256")
         if not isinstance(model, str) or not isinstance(pool, str):
@@ -963,7 +970,7 @@ def _check_feedback_budget(
         check_history(selection.continuation, previous, pool)
     cap = selection.constraints.max_cost if selection.constraints else None
     total = sum(row.cost for row in selection.rows)
-    if selection_type is not Acquisition and (
+    if method == JOINT_MANUAL and (
         type(plan.get("selection_shortfall")) is not int
         or plan["selection_shortfall"] != (len(selection.manual_sample_ids) or selection.count) - len(selected)
     ):
@@ -1101,7 +1108,7 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
     if len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")
     outcomes = {row.sample_id: row for row in feedback.outcomes}
-    if not ids and not outcomes:
+    if not ids and not outcomes and not (joint_projection and not selected):
         raise ValueError("acquisition_feedback_requires_labels_or_outcomes")
     if len(outcomes) != len(feedback.outcomes) or not outcomes.keys() <= selected.keys():
         raise ValueError("acquisition_feedback_outcome_identity_mismatch")

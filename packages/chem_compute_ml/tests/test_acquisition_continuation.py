@@ -1023,3 +1023,76 @@ def test_manual_tree_spread_is_not_a_confidence_interval(rpc: Invoke) -> None:
     assert point["artifact_sha256"] == query["expected_sha256"] != result["artifact_sha256"]
     predicted.update(prediction=.015)
     assert "acquisition_plan_digest_mismatch" in rpc(fit)["message"]
+
+
+def test_zero_new_charges_can_reconcile_one_late_target(rpc: Invoke) -> None:
+    fit = _inputs(small=False)
+    initial = rpc(fit)["receipt"]
+    query = _selection(initial, offset=0)
+    query["selection"].update(count=2, budget=5)
+    first = rpc(query)["receipt"]["plan"]
+    complete, other = first["selected"]
+    sample = complete["sample_id"]
+    identity = {k: complete[k] for k in (
+        "sample_id", "source_sha256", "task_id", "material_id", "parent_id", "rotation_group",
+    )}
+    energy, charge = fit["targets"]
+    energy["additional_batches"] = [dict(
+        feature_matrix=query["feature_matrix"], labels=[dict(energy["labels"][0], **identity, label=2.15)],
+    )]
+    original = fit["feedback"] = dict(
+        plan=first, expected_plan_sha256=first["plan_sha256"], new_batches={"energy": 1},
+        outcomes=dict(charge_transfer=[dict(sample_id=row["sample_id"], status="running")
+                                       for row in first["selected"]]), next_round={},
+    )
+    prior = rpc(fit)["receipt"]
+    follow = dict(query, bundle=prior["bundle"], expected_bundle_sha256=prior["bundle_sha256"],
+                  selection=dict(prior["next_round"]["parameters"], rows=query["selection"]["rows"]))
+    empty = rpc(follow)["receipt"]["plan"]
+    assert not empty["selected"] and empty["cost"] == 0 and first["cost"] == 4
+    charge["additional_batches"] = [dict(
+        feature_matrix=query["feature_matrix"], labels=[dict(charge["labels"][0], **identity, label=0.12)],
+    )]
+    late = fit["feedback"] = dict(
+        plan=empty, expected_plan_sha256=empty["plan_sha256"], previous=original,
+        outcomes=dict(charge_transfer=[dict(sample_id=sample, status="completed")]),
+        new_batches={"charge_transfer": 1}, next_round={},
+    )
+    final = rpc(fit)["receipt"]
+    assert final["bundle"]["models"]["energy"] == prior["bundle"]["models"]["energy"]
+    info = final["targets"]["charge_transfer"]["feedback"]
+    assert info["late_from_plan"] == {sample: first["plan_sha256"]}
+    assert info["forecast_review"]["rows"][0]["observed"] == 0.12
+    assert final["next_round"]["remaining_budget"] == 1
+    assert final["next_round"]["open_by_plan"] == {first["plan_sha256"]: {
+        "charge_transfer": {"running": [other["sample_id"]]}, "energy": {"unreported": [other["sample_id"]]},
+    }}
+    assert final == rpc(fit)["receipt"]
+    assert "previous_feedback_mismatch" in rpc(dict(fit, feedback=dict(late, previous=None)))["message"]
+    assert "requires_labels_or_outcomes" in rpc(dict(fit, feedback=dict(late, outcomes={})))["message"]
+    invalid = dict(empty, cost=1)
+    invalid.pop("plan_sha256")
+    invalid["plan_sha256"] = digest(invalid)
+    forged = dict(late, plan=invalid, expected_plan_sha256=invalid["plan_sha256"])
+    assert "feedback_budget_mismatch" in rpc(dict(fit, feedback=forged))["message"]
+
+
+def test_zero_new_single_target_reconciles_prior_failure_only(call: Invoke) -> None:
+    fit, query = _query(call)
+    query["acquisition"].update(count=4, budget=5, constraints={"max_cost": 1})
+    first = call(query)["receipt"]["acquisition"]
+    assert first["cost"] == 4
+    rows = [dict(sample_id=row["sample_id"], status="running") for row in first["selected"]]
+    fit["feedback"] = dict(plan=first, expected_plan_sha256=first["plan_sha256"],
+                           outcomes=rows, new_batches=0, next_round={})
+    prior = call(fit)["receipt"]
+    query["acquisition"].update(prior["next_round"]["parameters"])
+    empty = call(query)["receipt"]["acquisition"]
+    assert empty["selected"] == [] and empty["cost"] == 0
+    fit["feedback"] = dict(plan=empty, expected_plan_sha256=empty["plan_sha256"], previous=fit["feedback"],
+                           outcomes=[dict(rows[0], status="failed")], new_batches=0, next_round={})
+    result = call(fit)["receipt"]["next_round"]
+    assert result["remaining_budget"] == 1 and result["retryable_failed"] == [rows[0]["sample_id"]]
+    assert result["open_by_plan"][first["plan_sha256"]]["delta_E"]["running"] == sorted(
+        row["sample_id"] for row in rows[1:]
+    )
