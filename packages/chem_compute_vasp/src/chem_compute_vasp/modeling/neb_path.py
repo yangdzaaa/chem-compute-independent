@@ -246,7 +246,15 @@ def _review_validated_path(checked: NebCandidatePath) -> dict[str, Any]:
                 else None,
             }
         )
-    evidence, findings = analyze_vasp_neb_image_sequence(tuple(resolved_images))
+    linear_mode: Literal["shortest_cartesian", "scaled_mic", "raw"] | None = None
+    if checked.operation == "neb_initial_interpolation":
+        linear_mode = (
+            "shortest_cartesian" if checked.request.shortest_cartesian
+            else "scaled_mic" if checked.request.mic else "raw"
+        )
+    evidence, findings = analyze_vasp_neb_image_sequence(
+        tuple(resolved_images), linear_mode=linear_mode,
+    )
     return {
         "status": "blocked" if findings else "ok",
         "blockers": sorted({finding.rule_id for finding in findings}),

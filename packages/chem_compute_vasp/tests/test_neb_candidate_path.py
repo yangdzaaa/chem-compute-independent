@@ -205,3 +205,81 @@ def test_neb_candidate_review_uses_existing_geometry_thresholds() -> None:
     assert reviewed["status"] == "blocked"
     assert "vasp.neb.duplicate_image" in reviewed["blockers"]
     assert reviewed["evidence"]["profile_ref"]["ref_id"] == "vasp.neb.structure-review.v1"
+
+
+@pytest.mark.parametrize("clearance,blocked", [(0.0, True), (0.59, True), (0.61, False)])
+def test_neb_segment_contact_across_periodic_image_in_skew_cell(clearance, blocked):
+    # a points along Cartesian y. H goes from 9 to 12 A, O from 11.7
+    # to 8.7 A in the adjacent image. Their closest pass is 35% of
+    # the way from 01 to 02, not at a sampled point or the midpoint.
+    def endpoint(label, h, o):
+        return LocalStructureSnapshot.from_payload(
+            structure_id=label, species=["H", "O", "Cu"],
+            lattice_angstrom=[[0, 10, 0], [-10, 2, 0], [0, 0, 10]],
+            fractional_coordinates=[
+                [h, 0.5, 0.5], [o, 0.5, 0.5 + clearance / 10], [0, 0, 0],
+            ],
+            constraints=[[2]],
+        )
+
+    req = NebInterpolationRequest(
+        request_id="crossing",
+        initial_structure=endpoint("a", 0.90, 0.17),
+        final_structure=endpoint("b", 0.20, 0.87),
+        intermediate_image_count=2, shortest_cartesian=True,
+    )
+    review = review_neb_candidate_path(build_neb_candidate_path(req, interpolate_neb_candidates(req)))
+    assert all(row["minimum_distance_angstrom"] >= 0.69 for row in review["evidence"]["image_metrics"])
+    if not blocked:
+        assert review["status"] == "ok"
+        return
+    assert review["blockers"] == ["vasp.neb.linear_segment_collision"]
+    finding, = review["findings"]
+    assert finding["affected_image_ids"] == ["01", "02"]
+    assert finding["affected_atom_ids"] == [0, 1]
+    metrics = dict(finding["metrics"])
+    assert float(metrics["fraction_from_previous"]) == pytest.approx(0.35)
+    assert float(metrics["minimum_distance_angstrom"]) == pytest.approx(clearance, abs=1e-10)
+
+
+def test_neb_exact_collision_at_sample_retains_zero_distance():
+    def endpoint(label, h, o):
+        return LocalStructureSnapshot.from_payload(
+            structure_id=label, species=["H", "O"],
+            lattice_angstrom=[[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+            fractional_coordinates=[[h, 0, 0], [o, 0, 0]],
+        )
+
+    req = NebInterpolationRequest(
+        request_id="node",
+        initial_structure=endpoint("a", 0.25, 0.5),
+        final_structure=endpoint("b", 0.5, 0.25),
+        intermediate_image_count=1,
+    )
+    review = review_neb_candidate_path(build_neb_candidate_path(req, interpolate_neb_candidates(req)))
+    assert "vasp.neb.interatomic_collision" in review["blockers"]
+    assert review["evidence"]["image_metrics"][1]["minimum_distance_angstrom"] == 0
+
+
+def test_neb_raw_multicell_step_cannot_hide_behind_short_mic():
+    def endpoint(label, h):
+        return LocalStructureSnapshot.from_payload(
+            structure_id=label, species=["H"],
+            lattice_angstrom=[[10, 0, 0], [0, 10, 0], [0, 0, 10]],
+            fractional_coordinates=[[h, 0, 0]],
+        )
+
+    for shortest in (False, True):
+        req = NebInterpolationRequest(
+            request_id="multicell",
+            initial_structure=endpoint("a", 0.1),
+            final_structure=endpoint("b", 2.2),
+            intermediate_image_count=1,
+            shortest_cartesian=shortest,
+        )
+        review = review_neb_candidate_path(build_neb_candidate_path(req, interpolate_neb_candidates(req)))
+        if shortest:
+            assert review["status"] == "ok"
+        else:
+            assert review["blockers"] == ["vasp.neb.adjacent_displacement"]
+            assert float(dict(review["findings"][0]["metrics"])["linear_step_angstrom"]) == pytest.approx(10.5)

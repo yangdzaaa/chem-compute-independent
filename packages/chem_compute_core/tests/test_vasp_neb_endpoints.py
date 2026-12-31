@@ -109,6 +109,29 @@ def test_relaxed_mapped_endpoints_to_numbered_images(tmp_path, reordered):
         assert not plan["execution_performed"]
         assert not list(project.rglob("POSCAR"))
         assert final.read_bytes() == original
+        if reordered:
+            # Different species can cross between samples. Both 01 and 02
+            # have 1 A separation and each individual step is just 1 A.
+            inputs = request["arguments"]
+            for key, x, y in (("initial", 0.3, 0.6), ("final", 0.6, 0.3)):
+                source = project / f"exchange-{key}.vasp"
+                source.write_text(
+                    "H Cu\n1\n10 0 0\n0 10 0\n0 0 10\nH Cu\n1 1\nDirect\n"
+                    f"{x} .5 .5\n{y} .5 .5\n"
+                )
+                inputs[f"{key}_poscar"] = str(source)
+            inputs["interpolation"]["final_indices_for_initial_zero_based"] = [0, 1]
+            attempt = call(call(request)["interpolation_call"])
+            assert attempt["status"] == "BLOCK"
+            assert attempt["blockers"] == ["vasp.neb.linear_segment_collision"]
+            finding, = attempt["geometry_review"]["findings"]
+            assert finding["affected_atom_ids"] == [0, 1]
+            assert finding["affected_image_ids"] == ["01", "02"]
+            assert float(dict(finding["metrics"])["fraction_from_previous"]) == pytest.approx(0.5)
+            prepare["neb_path"] = attempt["neb_path"]
+            refused = call_mcp_tool(process, "chem_compute_project_prepare", prepare, next(ids))
+            assert "neb_candidate_review_blocked:vasp.neb.linear_segment_collision" in refused["blockers"]
+            assert not refused["execution_performed"] and not list(project.rglob("POSCAR"))
 
 
 def test_endpoint_gate_rejects_unmapped_or_incompatible_inputs(tmp_path):

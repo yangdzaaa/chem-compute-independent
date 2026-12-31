@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from itertools import pairwise
 from typing import Literal
 
@@ -47,7 +48,7 @@ class VaspNebImageMetric(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     image_id: str = Field(min_length=1)
-    minimum_distance_angstrom: float | None = Field(default=None, gt=0.0)
+    minimum_distance_angstrom: float | None = Field(default=None, ge=0.0)
 
 
 class VaspNebAdjacentStepMetric(BaseModel):
@@ -126,6 +127,7 @@ def analyze_vasp_neb_image_sequence(
     images: tuple[ResolvedStructureReviewImage, ...],
     *,
     profile: VaspNebStructureReviewProfile = VASP_NEB_STRUCTURE_REVIEW_PROFILE,
+    linear_mode: Literal["shortest_cartesian", "scaled_mic", "raw"] | None = None,
 ) -> tuple[VaspNebPathEvidence, tuple[StructureReviewFinding, ...]]:
     checked = tuple(
         ResolvedStructureReviewImage.model_validate(image.model_dump(mode="python"))
@@ -203,6 +205,15 @@ def analyze_vasp_neb_image_sequence(
                 atom_ids=affected_atom_ids,
                 metrics=(("maximum_mic_displacement_angstrom", _metric(maximum_mic)),),
             )
+        if (
+            linear_mode is not None
+            and maximum_mic is not None
+            and maximum_mic <= profile.maximum_adjacent_displacement_angstrom
+            and previous.semantic.atom_order == current.semantic.atom_order
+        ):
+            _review_linear_segment(
+                previous, current, linear_mode, profile, finding_specs, rule_flags, risk_images,
+            )
         if step.suspected_identity_exchange_atom_ids:
             _append_finding(
                 finding_specs,
@@ -240,6 +251,75 @@ def analyze_vasp_neb_image_sequence(
         for spec in finding_specs
     )
     return evidence, findings
+
+
+def _review_linear_segment(
+    previous: ResolvedStructureReviewImage,
+    current: ResolvedStructureReviewImage,
+    mode: Literal["shortest_cartesian", "scaled_mic", "raw"],
+    profile: VaspNebStructureReviewProfile,
+    findings: list[_FindingSpec],
+    flags: set[str],
+    risk_images: set[str],
+) -> None:
+    """Check the actual interpolated segment, not a chord through an optimized band."""
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.neighborlist import primitive_neighbor_list
+    from numpy.typing import NDArray
+
+    mic: Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]] = find_mic
+    neighbors: Callable[..., tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]] = (
+        primitive_neighbor_list
+    )
+    pair = (previous.image_id, current.image_id)
+    cell = np.asarray(previous.semantic.lattice)
+    pbc = previous.semantic.pbc
+    start = np.array(previous.semantic.fractional_coordinates)
+    end = np.array(current.semantic.fractional_coordinates)
+    if mode == "scaled_mic":
+        # ASE's scaled path connects wrapped endpoints, not shortest vectors.
+        for xyz in (start, end):
+            xyz[:, list(pbc)] %= 1.0
+    step = (end - start) @ cell
+    if mode == "shortest_cartesian":
+        step, _ = mic(step, cell, pbc=pbc)
+    length = float(np.linalg.norm(step, axis=1).max())
+    if length > profile.maximum_adjacent_displacement_angstrom:
+        _append_finding(
+            findings, flags, risk_images, rule_id="vasp.neb.adjacent_displacement",
+            message="A linear step exceeds the threshold before periodic folding.",
+            image_ids=pair, metrics=(("linear_step_angstrom", _metric(length)),),
+        )
+        return
+    if not length or len(start) < 2:
+        return
+    minimum = profile.minimum_interatomic_distance_angstrom
+    # Relative motion from the midpoint has length <= max individual step.
+    # Include every lattice image in this ball, also in oblique cells.
+    left, right, offsets = neighbors(
+        "ijD", pbc, cell, start @ cell + 0.5 * step, minimum + length,
+    )
+    velocity = step[right] - step[left]
+    speed2 = np.einsum("ij,ij->i", velocity, velocity)
+    mask = (left < right) & (speed2 > 0)
+    if not np.any(mask):
+        return
+    indices = np.flatnonzero(mask)
+    times = -np.einsum("ij,ij->i", offsets[mask], velocity[mask]) / speed2[mask]
+    distances = np.linalg.norm(offsets[mask] + times[:, None] * velocity[mask], axis=1)
+    hits = np.flatnonzero((np.abs(times) < 0.5) & (distances < minimum))
+    if not len(hits):
+        return
+    worst = hits[np.argmin(distances[hits])]
+    row = indices[worst]
+    _append_finding(
+        findings, flags, risk_images, rule_id="vasp.neb.linear_segment_collision",
+        message="Atoms approach below the review threshold between two interpolated images.",
+        image_ids=pair, atom_ids=(int(left[row]), int(right[row])),
+        metrics=(("minimum_distance_angstrom", _metric(float(distances[worst]))),
+                 ("fraction_from_previous", _metric(float(times[worst]) + 0.5))),
+    )
 
 
 def _record_invariant_findings(
@@ -377,6 +457,10 @@ def _suspected_identity_exchange_atoms(
             current.fractional_coordinates[atom_id],
             previous,
         )
+        # No other non-negative distance can improve by more than this
+        # margin. Avoid scanning the entire slab for every fixed atom.
+        if identity_distance <= margin:
+            continue
         alternatives = tuple(
             (
                 candidate_id,

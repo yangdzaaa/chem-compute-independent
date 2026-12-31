@@ -613,10 +613,17 @@ def vasp_modeling_defect_candidates(arguments: JsonDict) -> JsonDict:
 def vasp_modeling_neb_interpolate(arguments: JsonDict) -> JsonDict:
     request = _request(NebInterpolationRequest, arguments)
     candidates = interpolate_neb_candidates(request)
-    return {
-        **_candidate_result("neb_initial_interpolation", candidates),
-        "neb_path": _dump(build_neb_candidate_path(request, candidates)),
-    }
+    path = build_neb_candidate_path(request, candidates)
+    result = _candidate_result("neb_initial_interpolation", candidates)
+    result["neb_path"] = _dump(path)
+    if all(request.initial_structure.pbc):
+        from chem_compute_vasp.modeling import review_neb_candidate_path
+
+        review = review_neb_candidate_path(path)
+        result["geometry_review"] = {k: v for k, v in review.items() if k != "images"}
+        if review["status"] != "ok":
+            result.update(status="BLOCK", blockers=review["blockers"])
+    return result
 
 
 def vasp_modeling_geometry_preoptimize(arguments: JsonDict) -> JsonDict:
