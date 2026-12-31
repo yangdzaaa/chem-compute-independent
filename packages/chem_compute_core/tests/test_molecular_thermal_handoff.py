@@ -584,3 +584,123 @@ def test_selected_crest_frames_to_optimization_and_ensemble(analysis, engine):
     assert [row["optimization"]["candidate_id"] for row in result["conformers"]] == [
         candidate["candidate_id"] for candidate in chosen
     ]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_matched_irc_to_openable_structures_and_pinned_barrier(analysis, engine):
+    from chem_compute_core.project_structure_io import read_xyz_record
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import physical_constants
+
+    root, call = analysis
+    batch(root, engine)
+    request = _example(engine, "irc_barrier")
+    request["output_stem"] = "profile-" + engine
+    settings = request["parameters"]["prepare"]
+    paths = settings.pop("paths")
+    minima = settings.pop("minima")
+    if engine == "orca":
+        settings["parent_atom_map"] = [1, 0, 2]
+        settings["irc"].update(atomnos=[8, 6, 1], expected_bonds={"reactant": [[1, 2]], "product": [[0, 2]]})
+        for item in (*paths.values(), *minima.values()):
+            item["atom_map"] = [1, 0, 2]
+    first = call(**request)
+    assert {job["task_family"] for job in first["jobs"]} == {"irc"}
+    for job in first["jobs"]:
+        content = (root / job["input"]["path"]).read_text()
+        assert first["input_origin_marker"] in content and "IRC" in content
+    assert "reaction_request" not in first and "structures" not in first
+    settings["paths"] = paths
+    endpoints = call(**request)
+    assert {job["task_family"] for job in endpoints["jobs"]} == {"opt_freq"}
+    for job in endpoints["jobs"]:
+        content = (root / job["input"]["path"]).read_text()
+        assert "Opt Freq" in content
+        assert ("1.850000" if job["expected_endpoint"] == "product" else "1.080000") in content
+    settings["minima"] = minima
+    done = call(**request)
+    assert done["status"] == "endpoints_matched" and done["jobs"] == []
+    assert not done["scientifically_qualified"]
+    reaction = done["reaction_request"]
+    assert reaction["operation"] == "reaction_free_energies"
+    for role, x in (("reactant", 1.08), ("ts", 1.40), ("product", 1.85)):
+        source = reaction["parameters"]["species"][role]["conformers"][0]
+        raw = (root / source["path"]).read_bytes()
+        assert source["expected_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert source["atom_map"] == settings.get("parent_atom_map", [0, 1, 2])
+        artifact = done["structures"][role]
+        xyz = (root / artifact["path"]).read_bytes()
+        assert artifact["sha256"] == hashlib.sha256(xyz).hexdigest()
+        atoms, _ = read_xyz_record(xyz, 0)
+        assert atoms.numbers.tolist() == settings["irc"]["atomnos"]
+        assert atoms.positions[2, 0] == pytest.approx(x)
+        assert (atoms.info["charge"], atoms.info["multiplicity"]) == (0, 2)
+        assert atoms.info["source_sha256"] == "sha256:" + source["expected_sha256"]
+    report = call(**reaction)
+    assert report["status"] == "complete", report["conformers"]
+    delta = report["reactions"][0]
+    kj = physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
+    assert delta["delta_g_kj_mol"] == pytest.approx(-0.01 * kj)
+    assert delta["forward_barrier_kj_mol"] == pytest.approx(0.02 * kj)
+    assert delta["reverse_barrier_kj_mol"] == pytest.approx(0.03 * kj)
+    assert report["conformers"][-1]["imaginary_cm1"] == [-100]
+    assert call(**request)["structures"]["ts"]["reused"]
+    missing = deepcopy(request)
+    del missing["parameters"]["prepare"]["thermal"]["degeneracies"]["ts"]
+    assert call(**missing)["blockers"] == ["positive_degeneracy_per_stationary_point_required"]
+    settings["thermal"]["irc_min_abs_mode_overlap"] = 0.7
+    strict = call(**request)["reaction_request"]
+    assert strict["parameters"]["irc_min_abs_mode_overlap"] == 0.7
+    assert call(**strict)["reactions"][0]["status"] == "blocked"  # No displacement vectors in these logs.
+    changed = root / "product.out"
+    changed.write_text(changed.read_text() + "\n")
+    stale = call(**reaction)
+    assert stale["reactions"][0]["status"] == "blocked"
+    assert "forward_barrier_kj_mol" not in stale["reactions"][0]
+    settings["minima"]["product"]["expected_sha256"] = "0" * 64
+    blocked = call(**request)
+    assert blocked["status"] == "blocked"
+    assert "reaction_request" not in blocked and "structures" not in blocked
+
+
+def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(analysis):
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        MODES,
+        STATIONARY,
+        TABLE,
+        frame,
+    )
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "gaussian")
+    request = _example("gaussian", "irc_barrier")
+    request["output_stem"] = "mode"
+    settings = request["parameters"]["prepare"]
+    settings["thermal"]["irc_min_abs_mode_overlap"] = 0.9
+    header = " #p HF/def2-SVP Opt=(TS,CalcFC) Freq\n -----\n Charge = 0 Multiplicity = 2\n"
+    (root / "ts.out").write_text(
+        header + frame(1.4).replace("2 7 0", "2 8 0")
+        + " SCF Done: E(UHF) = -112.5 A.U.\n Step number 1\n" + TABLE + STATIONARY
+        + MODES.replace("2   7 ", "2   8 ") + "Temperature 298.15 Kelvin. Pressure 1.00 Atm.\n"
+        "Sum of electronic and thermal Free Energies= -112.44\n" + END
+    )
+    for role, step in (("forward", "1.41"), ("reverse", "1.39")):
+        path = root / f"{role}.out"
+        path.write_text(path.read_text().replace("1.4 0 0", "1.4 0.2 0").replace("1.5 0 0", step + " 0.2 0"))
+    # The product minimum is deliberately offset from the last path point.
+    product = root / "product.out"
+    product.write_text(product.read_text().replace("1.85", "1.86"))
+    gate = call(**request)
+    assert gate["status"] == "endpoints_matched", gate
+    assert "1.860000" in (root / gate["structures"]["product"]["path"]).read_text()
+    report = call(**gate["reaction_request"])
+    assert report["status"] == "complete", report["conformers"][-1]
+    overlap = report["conformers"][-1]["irc_mode_alignment"]["signed_overlap"]
+    assert overlap == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
+    reverse = root / "reverse.out"
+    reverse.write_text(reverse.read_text().replace("1.39", "1.41"))
+    wrong = call(**call(**request)["reaction_request"])
+    assert wrong["conformers"][-1]["reason"] == "irc_initial_displacements_off_imaginary_mode"
+    assert "forward_barrier_kj_mol" not in wrong["reactions"][0]

@@ -243,6 +243,14 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250}},"engine":"orca"}}
 ```
 
+若两端各按一个整体计算，且 TS、反应物与产物各采用一个驻点，可在 `phase="next"` 明确给出热条件和三处简并度。仅在 `endpoints_matched` 后，将返回的 `reaction_request` 原样作为本工具的下一次输入。它锁定三处驻点、两向路径与原子映射，不预判热化学合格。逐项检查温度、标准态、虚频及正逆势垒；如需以虚频矢量验证起步方向，在 `thermal` 显式指定 `irc_min_abs_mode_overlap`，没有位移证据时不应报告势垒。分离反应物、不同化学计量或多构象集合须分别建模。
+
+`write_stationary_xyz=true` 另在项目内写入三份带电荷、多重度与来源摘要的 ExtXYZ，路径见 `structures`。两端是经核验的优化极小值，不是 IRC 的末步坐标。只需热表时可省略该选项。
+
+```json mcp=visualization_molecular_analysis case=irc_barrier
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250,"minima":{"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"write_stationary_xyz":true,"thermal":{"label":"transfer","temperature_k":298.15,"reference":"1atm","target":"1M","degeneracies":{"reactant":1,"ts":1,"product":1}}}},"engine":"orca"}}
+```
+
 同一温度的 ORCA 同位素案例可复用 [IRC 同位素速率示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。检查每个方向与端点输出的同位素质量。已打印 QRRHO 时保留原修正，避免重复应用熵频率下限。
 
 使用 OptTS 和 `Calc_Hess true` 时，起始 Hessian 可能另带一套热化学。反应计算只取优化收敛后与最终频率对应的一套数据。遇到 `orca_negative_rotational_entropy` 先检查线性、点群、转动常数和振动模式数。方向身份仍可单独核对。若预期为线性分子，按共线初猜独立优化并复核 3N−5 个模式。跨引擎比较时逐向检查成键关系，两个引擎的正向不一定落在同一个极小值。查看 cclib 收敛数组时，`null` 表示该步缺少可用数值。[ORCA 6.1 热化学](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)

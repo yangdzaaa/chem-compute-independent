@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from chem_compute_core.molecular_analysis import finite, identity
 from chem_compute_core.molecular_irc import (
@@ -155,10 +156,78 @@ def _write_job(service, engine, name, direction, phase, text):
     }
 
 
+def _reaction_request(
+    request: dict[str, Any], settings: dict[str, Any], irc: dict[str, Any], origins: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a pinned one-complex to one-complex request. No assumed populations or standard state."""
+    options = settings["thermal"]
+    required = {"label", "temperature_k", "reference", "target", "degeneracies"}
+    if (not isinstance(options, dict) or required - options.keys()
+            or options.keys() - required - {"irc_min_abs_mode_overlap"}
+            or not isinstance(options["label"], str) or not options["label"].strip()):
+        raise ValueError("explicit_irc_thermal_conditions_and_label_required")
+    if (not finite(options["temperature_k"]) or options["temperature_k"] <= 0
+            or any(options[key] not in ("1atm", "1M") for key in ("reference", "target"))):
+        raise ValueError("explicit_temperature_and_standard_states_required")
+    counts = options["degeneracies"]
+    if (not isinstance(counts, dict) or counts.keys() != origins.keys()
+            or any(type(n) is not int or n < 1 for n in counts.values())):
+        raise ValueError("positive_degeneracy_per_stationary_point_required")
+    model = settings["electronic_model"]
+    parameters = {k: model[k] for k in ("method", "basis", "environment", "solvation_model") if k in model}
+    parameters.update({k: options[k] for k in ("temperature_k", "reference", "target")})
+    parameters["ts_min_abs_imaginary_cm1"] = settings["min_imaginary_cm1"]
+    if settings.get("spin_tolerance") is not None:
+        parameters["spin_tolerance"] = settings["spin_tolerance"]
+    if "irc_min_abs_mode_overlap" in options:
+        limit = options["irc_min_abs_mode_overlap"]
+        if not finite(limit) or not 0 < limit <= 1:
+            raise ValueError("invalid_irc_mode_overlap_threshold")
+        parameters["irc_min_abs_mode_overlap"] = limit
+    common = {key: irc[key] for key in ("atomnos", "charge", "multiplicity", "isotope_masses_amu") if key in irc}
+    species = {}
+    for role, source in origins.items():
+        conformer = {**source, "degeneracy": counts[role]}
+        if role == "ts":
+            conformer["irc"] = irc
+        species[role] = {**common, "role": "ts" if role == "ts" else "minimum", "conformers": [conformer]}
+    parameters.update(species=species, reactions=[{
+        "label": options["label"], "reactants": {"reactant": 1}, "products": {"product": 1}, "ts": "ts",
+    }])
+    return {"operation": "reaction_free_energies", "project_root": request["project_root"],
+            "engine": request["engine"], "parameters": parameters}
+
+
+def _stationary_xyz(
+    service: Any, stem: str, origins: dict[str, Any], checked: dict[str, Any], ts_coordinates: Any,
+) -> dict[str, Any]:
+    """Write the verified minima, not the terminal path points, in the user's common atom order."""
+    from io import StringIO
+
+    from ase import Atoms
+    from ase.io import write
+
+    artifacts = {}
+    for role, source in origins.items():
+        xyz = ts_coordinates if role == "ts" else checked["records"][role]["last_angstrom"]
+        atoms = Atoms(numbers=checked["atomnos"], positions=xyz, masses=checked.get("isotope_masses_amu"), info={
+            "charge": checked["charge"], "multiplicity": checked["multiplicity"], "stationary_role": role,
+            "source_sha256": "sha256:" + source["expected_sha256"], "source_segment_index": source["segment_index"],
+        })
+        stream = StringIO()
+        write(stream, atoms, format="extxyz")
+        raw = stream.getvalue().encode()
+        artifacts[role] = service._binary(f"{stem}-{role}-{sha256(raw).hexdigest()[:12]}.extxyz", raw)
+    return artifacts
+
+
 def _next_jobs(service, request, settings, stem):
     engine = request["engine"]
     version, reader = service.readers[engine]
     irc = settings["irc"]
+    write_xyz = settings.get("write_stationary_xyz", False)
+    if type(write_xyz) is not bool:
+        raise ValueError("write_stationary_xyz_requires_boolean")
     directions = ROLES[:2]
     assignment = irc["expected_assignment"]
     if set(assignment) != set(directions) or set(assignment.values()) != set(ROLES[2:]):
@@ -294,6 +363,12 @@ def _next_jobs(service, request, settings, stem):
         }
         if checked["status"] == "matched":
             result["status"] = "endpoints_matched"
+            origins = {"reactant": sources["reactant"], "product": sources["product"],
+                       "ts": _handoff_source(source, parent_map)}
+            if "thermal" in settings:
+                result["reaction_request"] = _reaction_request(request, settings, handoff, origins)
+            if write_xyz:
+                result["structures"] = _stationary_xyz(service, stem, origins, checked, origin)
         return {"status": "ok", "result": result}
     for direction, (phase, name, text, mapping) in plans.items():
         row = rows[direction]

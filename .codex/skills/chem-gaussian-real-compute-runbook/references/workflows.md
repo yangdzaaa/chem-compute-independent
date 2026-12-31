@@ -106,6 +106,14 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB"}},"engine":"gaussian"}}
 ```
 
+若两端各按一个整体计算，且 TS、反应物与产物各采用一个驻点，可在 `phase="next"` 明确给出热条件和三处简并度。仅在 `endpoints_matched` 后，将返回的 `reaction_request` 原样作为本工具的下一次输入。它锁定三处驻点、两向路径与原子映射，不预判热化学合格。逐项检查温度、标准态、虚频及正逆势垒；如需以虚频矢量验证起步方向，在 `thermal` 显式指定 `irc_min_abs_mode_overlap`，没有位移证据时不应报告势垒。分离反应物、不同化学计量或多构象集合须分别建模。
+
+`write_stationary_xyz=true` 另在项目内写入三份带电荷、多重度与来源摘要的 ExtXYZ，路径见 `structures`。两端是经核验的优化极小值，不是 IRC 的末步坐标。只需热表时可省略该选项。
+
+```json mcp=visualization_molecular_analysis case=irc_barrier
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB","minima":{"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"write_stationary_xyz":true,"thermal":{"label":"transfer","temperature_k":298.15,"reference":"1atm","target":"1M","degeneracies":{"reactant":1,"ts":1,"product":1}}}},"engine":"gaussian"}}
+```
+
 每个同位素和温度各建一个 `reaction_free_energies` case。各 case 的 TS、两向 IRC、端点和其他构象都要有按原子映射核对的打印质量。同温、同方法、同溶剂和同标准态的两个 case 可计算正逆经典 Eyring 速率比。在下例中用完整批量返回替换 `molecular`。比较要求两案的映射反应和构象简并度一致。材料不足时检查对应比较项的 `reason`。该比值采用所给系综和经典过渡态理论，隧穿和回穿需另有证据。
 
 ```json mcp=reaction_profile_isotope_rates case=irc_isotopes
