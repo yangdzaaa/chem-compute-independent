@@ -80,3 +80,33 @@ def test_verified_requeue_same_id_same_terminal_state_does_not_copy_diagnosis(pr
     row = recorded_result_card(new)
     assert row["scheduler_failure_stage"] == "failed"
     assert "failure_domain" not in row and "failure_codes" not in row
+
+
+def test_historical_completed_task_links_to_current_readback_not_collection(project):
+    from types import SimpleNamespace
+
+    server, args, _ = project
+    case = SimpleNamespace(server=server, mode="assist")
+    args = dict(args, task_family="relax")
+    old = save_task_event(args, action="status", result={
+        "status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True,
+    })
+    query = {"project_root": args["project_root"], "record_ref": old}
+    first = _public(case, "tasks", query)
+    assert first["task"]["next_call"]["tool"] == "chem_compute_project_collect"
+    assert first["task_record_ref"] == old
+    save_task_event(args, action="status", result={
+        "status": "running", "job_id": "124", "scheduler_terminal_confirmed": False,
+    })
+    pinned = _public(case, "tasks", {**query, "if_task_version": first["task_version"]})
+    assert pinned["task_record_ref"] == old
+    card = pinned["task"]
+    assert card["historical"] and card["job_ids"] == ["123"] and card["stage"] == "completed"
+    assert card["recorded_next_action"] == "collect" and card["next_action"] == "review"
+    call = card["next_call"]
+    assert call["tool"] == "chem_compute_project_tasks" and "execute" not in call["arguments"]
+    current = _public(case, "tasks", call["arguments"])["task"]
+    assert current["job_ids"] == ["124"] and current["next_action"] == "monitor"
+    raw = _public(case, "tasks", dict(query, view="full"))
+    assert raw["task_record_ref"] == old and raw["task"]["job_ids"] == ["123"]
+    assert "historical" not in raw["task"]

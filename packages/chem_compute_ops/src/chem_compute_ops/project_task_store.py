@@ -1761,17 +1761,21 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
 
         return _task_record_for_project(json.loads(read_imported_document(arguments, reference)), project)
     task_id, event_id = parse_task_record_ref(reference, str(project))
-    values = {**arguments, "task_id": task_id}
+    return _read_task_revision({**arguments, "task_id": task_id}, project, event_id)[0]
+
+
+def _read_task_revision(values: JsonDict, project: Path, event_id: str | None) -> tuple[JsonDict, bool]:
+    """Resolve a selected event and whether it is historical using one authority read."""
     current = latest_task(values)
     if current and (event_id is None or current.get("event_id") == event_id):
-        return current
+        return current, False
     legacy = _read_imported_task_event(values, str(event_id), project)
     if legacy is not None:
-        return legacy
+        return legacy, True
     historical = _task_history_event(values, str(event_id), project)
     if historical is None:
         raise ValueError("task_record_missing")
-    return historical
+    return historical, True
 
 
 def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonDict | None:

@@ -68,7 +68,7 @@ _TASK_LIST_KEYS = (
 _TASK_FIELD_GUARDS = {
     "task_id", "job_ids", "stage", "next_action", "status", "blockers", "warnings",
     "failure_codes", "scheduler_failure_stage", "submission_uncertain", "scientific_warnings", "scientific_qualification_passed",
-    "assessment_status", "source_rechecked", "unit", "units", "can_promote_to_success",
+    "assessment_status", "source_rechecked", "unit", "units", "can_promote_to_success", "historical",
 }
 
 SLURM_ACCOUNTING_IDENTITY = (
@@ -441,7 +441,7 @@ class _ProjectTaskActions:
             return self.blocked("task_projection_requires_read_view")
         revisions = []
 
-        def project_record(record, *, single=False):
+        def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
             if view == "results":
                 row = recorded_result_card(record)
@@ -452,6 +452,19 @@ class _ProjectTaskActions:
                 row["engine"] = (record.get("context") or {}).get("engine")
                 if not single and "fields" not in arguments:
                     row = {k: row[k] for k in _TASK_LIST_KEYS if k in row}
+            if historical and view != "full":
+                # An executable continuation by task_id addresses the latest
+                # allocation, not the one selected by a historical event ref.
+                row.pop("monitor_recovery", None)
+                row.pop("native_recovery", None)
+                if row.get("submission_state") == "submit_ready":
+                    row["submission_state"] = "historical"
+                row.update(
+                    historical=True, recorded_next_action=row["next_action"], next_action="review",
+                    next_call={"tool": "chem_compute_project_tasks", "arguments": {
+                        "project_root": record["project_root"], "task_id": record["task_id"],
+                    }},
+                )
             if criteria:
                 review = row["review"]
                 if (any(row.get(k, review.get(k)) not in criteria[k] for k in ("stage", "task_family") if k in criteria)
@@ -534,6 +547,7 @@ class _ProjectTaskActions:
             return organize_project(arguments, executor=self.executor)
         if arguments.get("view") == "compact":
             return self.compact_context(arguments)
+        historical = False
         if arguments.get("record_ref"):
             if arguments["record_ref"].startswith("chem-file://"):
                 from chem_compute_ops.task_record_migration import read_imported_document
@@ -550,13 +564,12 @@ class _ProjectTaskActions:
                     "record": read_task_record(arguments["record_ref"], arguments),
                 }
             project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
-            task_id, _ = parse_task_record_ref(arguments["record_ref"], project)
+            task_id, event_id = parse_task_record_ref(arguments["record_ref"], project)
             arguments = {**arguments, "task_id": task_id}
+            record, historical = _store._read_task_revision(arguments, Path(project), event_id)
+        elif arguments.get("task_id"):
+            record = latest_task(arguments)
         if arguments.get("task_id"):
-            record = (
-                read_task_record(arguments["record_ref"], arguments)
-                if arguments.get("record_ref") else latest_task(arguments)
-            )
             if not record:
                 return self.blocked("task_record_missing")
             if arguments.get("view") == "annotate":
@@ -602,8 +615,8 @@ class _ProjectTaskActions:
             return {
                 "status": "ok",
                 "task_id": record["task_id"],
-                "task_record_ref": task_record_ref(record, current=True),
-                "task": project_record(record, single=True),
+                "task_record_ref": arguments.get("record_ref") or task_record_ref(record, current=True),
+                "task": project_record(record, single=True, historical=historical),
                 **({"related_records": related_documents(arguments)}
                    if arguments.get("view") == "full" and "fields" not in arguments else {}),
                 "history_is_authorization": False,
