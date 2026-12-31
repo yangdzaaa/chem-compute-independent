@@ -186,7 +186,7 @@ def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> Sc
         raise ValueError("plot_ensemble_pair_requires_weight_and_ordered_cases")
     matches = [
         row for row in report.get("comparisons", [])
-        if row.get("kind") == "temperature_populations" and row["status"] == "compared"
+        if row.get("kind") in ("temperature_populations", "single_point_populations") and row["status"] == "compared"
         and [row["left"], row["right"]] == pair
     ]
     if len(matches) != 1:
@@ -198,6 +198,10 @@ def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> Sc
     for side, data, color in (("left", left, "#0072B2"), ("right", right, "#D55E00")):
         data.dataset_id = side + ".weight"
         data.label = f"{change[side + '_temperature_k']:g} K"
+        if change["kind"] == "single_point_populations":
+            low = data.source.field_parameters["conditions"]
+            model = low.get("single_point_model", low)
+            data.label += f" · {model['method']}/{model['basis']}"
         data.style.color = color
         # Only the plotted abscissa changes. Point IDs remain the original
         # per-case indices so that links to the table are still valid.

@@ -3092,3 +3092,66 @@ def test_conformer_temperature_comparison_matches_stationary_records_not_index(a
     selection["compare"] = pairs[1]
     refused = call(**request, plot_path=engine + "-conflicting.plot.json")
     assert refused["plot"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_sp_population_shift_keeps_original_reference_even_if_minimum_changes(analysis, engine):
+    root, call = analysis
+    base = _only_ensemble(root, engine)
+    high = deepcopy(base)
+    high["single_point_model"] = _example(engine, "thermal_correction")["parameters"][
+        "single_point_model"
+    ]
+    members = high["species"]["OH"]["conformers"]
+    for i, member in enumerate(members):
+        text = _outputs(engine, member["candidate_id"])[0][2]
+        text = text.replace("0.97", "1.00") if i else text.replace("-75.2", "-75.203")
+        path = f"{engine}-reordered-{i}.out"
+        (root / path).write_text(text)
+        member["single_point"] = dict(path=path, candidate_id=member["candidate_id"])
+    members.reverse()
+    foreign = deepcopy(high)
+    other = foreign["species"]["OH"]["conformers"][0]
+    name = engine + "-other-frequency.out"
+    (root / name).write_text((root / other["path"]).read_text().replace("-74.99", "-74.988"))
+    other["path"] = name
+    cases = [
+        dict(id=name, engine=engine, parameters=model)
+        for name, model in (("thermal", base), ("MP2", high), ("unrelated", foreign))
+    ]
+    pair = ["thermal", "MP2"]
+    request = dict(
+        operation="reaction_free_energies",
+        parameters=dict(
+            cases=cases,
+            compare_single_point=[pair, ["thermal", "unrelated"], pair[::-1]],
+            plot_ensemble=dict(species="OH", quantity="weight", compare=pair),
+        ),
+    )
+    chart = engine + "-shift.plot.json"
+    result = call(**request, plot_path=chart)
+    assert all(run["status"] == "complete" for run in result["runs"])
+    correction, wrong, reversed_order = result["comparisons"]
+    assert correction["status"] == "compared", correction
+    assert wrong["status"] == reversed_order["status"] == "blocked"
+    assert "population_changes" not in wrong
+    shifted, anchor = correction["population_changes"]
+    assert shifted["left_index"] == 0 and shifted["right_index"] == 1
+    assert shifted["reference_left_index"] == 1 and shifted["reference_right_index"] == 0
+    assert shifted["left_relative_g_kj_mol"] == pytest.approx(2.6255, abs=0.0001)
+    assert shifted["right_relative_g_same_reference_kj_mol"] == pytest.approx(-5.251, abs=0.0001)
+    assert anchor["right_relative_g_same_reference_kj_mol"] == 0
+    assert shifted["right_minus_left_percentage_points"] > 0
+    assert result["plot"]["status"] == "saved"
+    doc = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
+    assert "MP2" in doc["datasets"][1]["label"]
+    assert doc["datasets"][1]["points"][0]["y"] == pytest.approx(100 * shifted["right_weight"])
+    bookname = engine + "-shift.xlsx"
+    call(operation="export_data", document=result, format="xlsx", output_path=bookname)
+    book = load_workbook(root / bookname, read_only=True)
+    heading, first, second = book["Population changes"].values
+    assert first[heading.index("right_relative_g_same_reference_kj_mol")] == pytest.approx(
+        -5.251, abs=0.0001
+    )
+    assert second[heading.index("reference_right_index")] == 0
+    book.close()

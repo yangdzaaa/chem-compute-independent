@@ -447,6 +447,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 要看同批构象随温度的占比变化，把 `"compare":[["room","hot"]]` 与 `cases` 并列，填两个案例的实际 ID。两个 `ensemble_only` 案例均须完整，只改温度；逐物种按驻点原子、坐标、频率等证据逐一匹配，而非按行号或标题。两侧简并度、电子能和单点证据必须一致；暂不支持独立转子或片段修正。坐标轴改变、频率不同、出现新构象时不能用此差值。查看 `comparisons[].population_changes` 或 XLSX 的 `Population changes`：权重为分数，差值为右减左的百分点，不是跨温度反应能差。
 
+要问“换成高层级单点后，哪个构象占比最高、相对 G 有没有反转”，用 `"compare_single_point":[["thermal","corrected"]]`。左侧用热化学层，右侧复用同一温度、几何及频率原文和段，只加 `single_point_model` 与各构象的 `single_point` 来源。配对后 `Population changes` 的 `right_relative_g_same_reference_kj_mol` 仍以左表最低 G 对应的**同一个构象**为零，因此可为负；不要与各表各自最低 G 归零的 `relative_g_kj_mol` 混淆。可用 `"plot_ensemble":{"species":"butane","quantity":"weight","compare":["thermal","corrected"]}` 并排核对占比。
+
 如需可编辑的构象柱状图，在下例与 `output_path` 同层给 `plot_path:"butane.plot.json"`，并在 `parameters` 中给 `"plot_ensemble":{"species":"butane","quantity":"weight"}`；只画多温度表中的一个案例时，在该选择中另给明确 `case_id`。若已按上文算出温度间的占比变化，改用 `"plot_ensemble":{"species":"butane","quantity":"weight","compare":["room","hot"]}` 画两温度并排柱；左右顺序须与表中的比较一致。横轴沿用第一组构象编号，第二组按驻点身份对齐，点来源仍保留第二组原编号。图上是百分比，点来源保留表中的 0–1 权重。把 `quantity` 换成 `"relative_g_kj_mol"` 可画相对最低 G 的自由能（不把简并度乘入能差）。横轴为原表零基构象编号。选中物种有未通过的构象时不画，先看该行原因。用 `visualization_scientific_plot` 的 `load` 和 `export` 重开及导出。
 
 ```json mcp=visualization_molecular_analysis case=conformer_populations

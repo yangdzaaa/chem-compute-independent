@@ -138,14 +138,31 @@ def _single_point_shifts(
     }
 
 
+def _comparison_context(model: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{k: v for k, v in model.items() if k != "species"},
+        "species": {
+            n: {k: v for k, v in d.items() if k != "conformers"} for n, d in model["species"].items()
+        },
+    }
+
+
 def _population_changes(
-    left: dict[str, Any], right: dict[str, Any], x: dict[str, Any], y: dict[str, Any],
+    left: dict[str, Any], right: dict[str, Any], x: dict[str, Any], y: dict[str, Any], *, sp: bool = False,
 ) -> dict[str, Any]:
     """Match the actual stationary witnesses, independent of list order or user labels."""
-    first_t, second_t = x.pop("temperature_k"), y.pop("temperature_k")
-    if (left["status"] != "complete" or right["status"] != "complete" or left["engine"] != right["engine"]
-            or x != y or abs(first_t - second_t) <= .001):
-        raise ValueError("population_comparison_requires_only_temperature_change")
+    if left["status"] != "complete" or right["status"] != "complete" or left["engine"] != right["engine"]:
+        raise ValueError("complete_same_engine_populations_required")
+    first_t, second_t = x["temperature_k"], y["temperature_k"]
+    if sp:
+        model = y.pop("single_point_model", None)
+        if not model or x != y:
+            raise ValueError("population_comparison_requires_base_then_corrected")
+    else:
+        x.pop("temperature_k")
+        y.pop("temperature_k")
+        if x != y or abs(first_t - second_t) <= .001:
+            raise ValueError("population_comparison_requires_only_temperature_change")
 
     def inventory(run: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
         rows = run["conformers"]
@@ -157,18 +174,33 @@ def _population_changes(
     a, b = inventory(left), inventory(right)
     if a.keys() != b.keys():
         raise ValueError("different_stationary_witnesses")
+    references = {key[0]: key for key, r in a.items() if r["index"] == r["reference_conformer_index"]}
     changes = []
     for key, u in a.items():
         v = b[key]
-        # A separately fitted rotor or fragment correction cannot be isolated
-        # as a temperature effect. Require the same SP evidence when present.
+        # A separately fitted rotor or fragment correction would confound the comparison.
         if (any(field in u or field in v for field in ("external_rotor", "integrated_rotor", "fragments"))
                 or any(u.get(k) != v.get(k) for k in (
                     "degeneracy", "electronic_hartree", "energy_scope", "layer_model", "quasi_rrho_printed",
-                    "rotational_symmetry_number", "route_corrections", "single_point",
-                )) or abs(u["observed_temperature_k"] - v["observed_temperature_k"]) <= .001):
+                    "rotational_symmetry_number", "route_corrections",
+                ))):
+            raise ValueError("incompatible_population_evidence")
+        shift = {}
+        if sp:
+            if ("single_point" in u or "single_point" not in v or any(u.get(field) != v.get(field) for field in (
+                "sha256", "segment_index", "thermal_block", "optimization", "atom_map", "printed_g_hartree",
+            ))):
+                raise ValueError("single_point_thermal_sources_or_conditions_differ")
+            # Keep the original minimum as zero, even after a change in ranking.
+            anchor = references[key[0]]
+            shift = dict(reference_left_index=a[anchor]["index"], reference_right_index=b[anchor]["index"],
+                         left_relative_g_kj_mol=u["relative_g_kj_mol"],
+                         right_relative_g_same_reference_kj_mol=(v["g_hartree"] - b[anchor]["g_hartree"]) * KJ_PER_HARTREE)
+        elif (u.get("single_point") != v.get("single_point")
+              or abs(u["observed_temperature_k"] - v["observed_temperature_k"]) <= .001):
             raise ValueError("incompatible_population_evidence")
         changes.append(dict(
+            **shift,
             species=key[0], stationary_identity=key[1], degeneracy=u["degeneracy"],
             left_index=u["index"], right_index=v["index"], left_weight=u["weight"], right_weight=v["weight"],
             right_minus_left_percentage_points=100 * (v["weight"] - u["weight"]),
@@ -176,6 +208,7 @@ def _population_changes(
     return dict(
         status="compared", analysis_ids=[left["analysis_id"], right["analysis_id"]],
         left_temperature_k=first_t, right_temperature_k=second_t, population_changes=changes,
+        **({"single_point_model": right["conditions"]["single_point_model"]} if sp else {}),
     )
 
 
@@ -302,20 +335,11 @@ def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
             a, x = by_key[left]
             b, y = by_key[right]
 
-            def context(m: dict[str, Any]) -> dict[str, Any]:
-                return {
-                    **{k: v for k, v in m.items() if k != "species"},
-                    "species": {
-                        n: {k: v for k, v in d.items() if k != "conformers"}
-                        for n, d in m["species"].items()
-                    },
-                }
-
             if x.get("ensemble_only") is True and y.get("ensemble_only") is True:
                 item["kind"] = "temperature_populations"
-                item.update(_population_changes(a, b, context(x), context(y)))
+                item.update(_population_changes(a, b, _comparison_context(x), _comparison_context(y)))
                 continue
-            if a["status"] != "complete" or b["status"] != "complete" or context(x) != context(y):
+            if a["status"] != "complete" or b["status"] != "complete" or _comparison_context(x) != _comparison_context(y):
                 raise ValueError("incompatible_conditions_or_incomplete")
 
             if not a["reactions"] or not b["reactions"]:
@@ -352,7 +376,13 @@ def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):
         try:
             original_run, original = by_key[left]
             corrected_run, corrected = by_key[right]
-            item.update(_single_point_shifts(original_run, original, corrected_run, corrected))
+            if original.get("ensemble_only") is True and corrected.get("ensemble_only") is True:
+                item["kind"] = "single_point_populations"
+                item.update(_population_changes(
+                    original_run, corrected_run, _comparison_context(original), _comparison_context(corrected), sp=True,
+                ))
+            else:
+                item.update(_single_point_shifts(original_run, original, corrected_run, corrected))
         except ERRORS as exc:
             item["reason"] = str(exc)
     return dict(

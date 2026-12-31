@@ -237,7 +237,8 @@ def molecular_sheets(book, document):
                 "Population changes",
                 ["left", "right", "species", "left_temperature_k", "right_temperature_k", "left_index",
                  "right_index", "degeneracy", "left_weight", "right_weight", "right_minus_left_percentage_points",
-                 "stationary_identity", "analysis_ids"],
+                 "kind", "reference_left_index", "reference_right_index", "left_relative_g_kj_mol",
+                 "right_relative_g_same_reference_kj_mol", "stationary_identity", "analysis_ids"],
                 ({**item, **row} for item in document["comparisons"] for row in item.get("population_changes", [])),
             )
         path_table(runs)
