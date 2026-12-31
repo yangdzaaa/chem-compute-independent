@@ -315,6 +315,7 @@ def tools() -> list[ToolSpec]:
                 " For ordinary descriptor CSV and static XML without DOS, adsorption_table_v1 checks one "
                 "explicit isolated reference, clean slab and adsorbed run per sample. Use frozen_slab "
                 "or paired_relaxations with the two original relaxation XMLs and initial slab atom mapping. "
+                "For half H2 set isolated_coefficient={numerator:1,denominator:2}; delta is eV per adsorbed cell. "
                 "Default fixed_cell or per_material with in_plane_axes_1based; unstrained_clean by material "
                 "is needed only for matched-strain regression in per_material mode. Review CSV and "
                 "regression_request for grouped_regression_v1; no training or activity inference."

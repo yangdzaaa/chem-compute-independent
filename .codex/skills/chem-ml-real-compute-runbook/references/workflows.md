@@ -269,6 +269,7 @@ request["additional_batches"].append({**source, "labels": new_labels})
     "expected_file_sha256": "<CSV SHA-256>",
     "features": [{"name":"radius","unit":"angstrom","source":"geometry"}],
     "species": ["H"],
+    "isolated_coefficient": {"numerator":1,"denominator":1},
     "isolated": {"task_id":"H","path":"H.xml","source_sha256":"<H SHA-256>"},
     "samples": {
       "000": {
@@ -289,6 +290,12 @@ request["additional_batches"].append({**source, "labels": new_labels})
   逐原子能或活性。不同参考/计量、晶面、位点、覆盖度或方法要分批。
   孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
   不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
+- 每个吸附胞只有 1 个 H，但孤立参考为 H₂ 时，仍用 `species=["H"]` 和一个吸附原子行号，
+  将 isolated 换为真实 H₂ 任务，设 `isolated_coefficient={"numerator":1,"denominator":2}`。
+  支持一份明确参考的最简正整数比（默认 1/1），按实际元素计量与电子数核对，不从物种名猜。
+  表中 isolated_ev 是**原参考胞**的电子能，scaled_isolated_ev 是扣除项；
+  delta_e_ev = adsorbed_ev − clean_ev − scaled_isolated_ev，始终按**吸附体系每胞**计，
+  不按吸附分子数再除，也不是 CHE 自由能。不同计量或参考不可拼表训练。
 - 若吸附与空基底分别弛豫后又做了静态计算，整批切换 `reference_mode="paired_relaxations"`。
   每个 samples 项增补 `relaxations` 对象，含 adsorbed、clean 两份原弛豫 XML 的
   {task_id,path,source_sha256}，及 `clean_indices_in_slab_order_1based`。例如吸附体系

@@ -3,6 +3,7 @@
 import csv
 import io
 import math
+from collections import Counter
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -45,6 +46,12 @@ class AdsorptionPair(BaseModel):
     relaxations: RelaxationPair | None = None
 
 
+class ReferenceAmount(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    numerator: int = Field(ge=1, le=128)
+    denominator: int = Field(ge=1, le=128)
+
+
 class AdsorptionTable(CsvReference):
     operation: Literal["adsorption_table_v1"]
     reference_mode: Literal["frozen_slab", "paired_relaxations"]
@@ -52,6 +59,7 @@ class AdsorptionTable(CsvReference):
     in_plane_axes_1based: list[Annotated[int, Field(ge=1, le=3)]] | None = Field(default=None, min_length=2, max_length=2)
     unstrained_clean: dict[ExactIdentifier, StaticEnergy] | None = None
     isolated: StaticEnergy
+    isolated_coefficient: ReferenceAmount = ReferenceAmount(numerator=1, denominator=1)
     species: list[ExactIdentifier] = Field(min_length=1, max_length=128)
     samples: dict[ExactIdentifier, AdsorptionPair] = Field(min_length=1, max_length=64)
     features: list[Column] = Field(min_length=1, max_length=64)
@@ -176,7 +184,25 @@ def _check_relaxations(
     return result
 
 
-def _surface_record(clean: JsonDict, axes: list[int], ref: JsonDict | None) -> JsonDict:
+def _stoichiometric_term(spec: AdsorptionTable, gas: JsonDict) -> JsonDict:
+    """Prove integer balance on real atoms before scaling only extensive quantities."""
+    n, d = spec.isolated_coefficient.numerator, spec.isolated_coefficient.denominator
+    if math.gcd(n, d) != 1:
+        raise ValueError("reduced_isolated_coefficient_required")
+    actual = {element: n * count for element, count in Counter(gas["symbols"]).items()}
+    target = {element: d * count for element, count in Counter(spec.species).items()}
+    if actual != target:
+        raise ValueError("isolated_composition_mismatch")
+    # The VASP difference checker expects one equivalent on the adsorbed side.
+    # Keep the XML source intact; never scale methods, potentials or the box.
+    term = dict(gas, symbols=spec.species)
+    for field in ("total_ev", "electrons"):
+        if term[field] is not None:
+            term[field] *= n / d
+    return term
+
+
+def _surface_record(clean: JsonDict, axes: list[int], ref: JsonDict | None, coefficient: ReferenceAmount) -> JsonDict:
     import numpy as np
 
     idx = [i - 1 for i in axes]
@@ -200,7 +226,7 @@ def _surface_record(clean: JsonDict, axes: list[int], ref: JsonDict | None) -> J
             raise ValueError("not_equibiaxial_strain")
         strain = math.sqrt(scale2) - 1.
     return dict(
-        projected_area_angstrom2=area, references_per_projected_angstrom2=1. / area,
+        projected_area_angstrom2=area, references_per_projected_angstrom2=coefficient.numerator / coefficient.denominator / area,
         equibiaxial_strain=strain,
     )
 
@@ -282,6 +308,8 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         return cache[ref]
 
     gas = read(spec.isolated, "isolated")
+    term = _stoichiometric_term(spec, gas)
+    amount = spec.isolated_coefficient
     common: JsonDict = {}
     titles: dict[str, str] = {}
     cells: dict[str, JsonDict] = {}
@@ -304,7 +332,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         ads = read(ref, "adsorbed")
         clean = read(pair.clean, "clean")
         try:
-            value = delta(ads, clean, gas, {"species": spec.species})
+            value = delta(ads, clean, term, {"species": spec.species})
         except ValueError as exc:
             raise ValueError(f"{key}:{exc}") from exc
         indices = {i - 1 for i in pair.atoms_1based}
@@ -333,7 +361,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         if axes:
             pin0 = spec.unstrained_clean.get(material) if spec.unstrained_clean else None
             base = read(pin0, "clean") if pin0 else None
-            surface = _surface_record(clean, axes, base)
+            surface = _surface_record(clean, axes, base, amount)
             if pin0:
                 surface.update(unstrained_task=pin0.task_id, unstrained_sha256=pin0.source_sha256)
                 strains.append(surface["equibiaxial_strain"])
@@ -358,7 +386,8 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
             adsorbed_task=ref.task_id, clean_task=pair.clean.task_id, isolated_task=spec.isolated.task_id,
             adsorbed_sha256=ref.source_sha256, clean_sha256=pair.clean.source_sha256,
             isolated_sha256=spec.isolated.source_sha256, adsorbed_ev=ads["total_ev"], clean_ev=clean["total_ev"],
-            isolated_ev=gas["total_ev"], delta_e_ev=value, delta_e_ev_unit="eV/cell", **surface,
+            isolated_species=" ".join(gas["symbols"]), isolated_numerator=amount.numerator, isolated_denominator=amount.denominator,
+            scaled_isolated_ev=term["total_ev"], isolated_ev=gas["total_ev"], delta_e_ev=value, delta_e_ev_unit="eV/cell", **surface,
         ))
         train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=geometry))
     unchanged(stamps)
@@ -376,6 +405,7 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
             raise ValueError("cross_group_geometry:" + role + ":" + issues[0].split(":")[0])
     common.update(
         reference_mode=spec.reference_mode, isolated_sha256=spec.isolated.source_sha256, isolated_method=gas["method"],
+        isolated_coefficient=amount.model_dump(), isolated_species=gas["symbols"],
         isolated_cell_angstrom=gas["lattice_angstrom"], potential_titles=titles,
     )
     common.update(cell_comparison=spec.cell_comparison, in_plane_axes_1based=axes, cells=cells)
@@ -410,8 +440,9 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
         ),
         rows=observed, export=export, descriptor_table=audit, dos_required=False, conditions=common, independent_groups=len(set(groups)),
         regression_request=request, unavailable_reason=reason,
-        convention="Vasprun.final_energy: adsorbed - clean slab - one isolated reference (eV/cell); " + spec.reference_mode,
+        convention=f"Vasprun.final_energy: adsorbed - clean slab - ({amount.numerator}/{amount.denominator}) "
+                   f"* isolated reference (eV per adsorbed cell); {spec.reference_mode}",
         scope="Static electronic energy only. No DOS required. Facet, site, coverage and descriptors declared. "
               "Unstrained reference status declared, not proven. Equal ML need not imply equal areal density. "
-              "Not a free energy, binding per atom, activity, model validation or selection.",
+              "Not a free energy, energy per molecule or atom, activity, model validation or selection.",
     )

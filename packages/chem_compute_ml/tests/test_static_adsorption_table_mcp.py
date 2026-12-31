@@ -249,3 +249,47 @@ def test_paired_relaxations_use_common_mapped_parent_not_equal_endpoints(
     table.write_text(table.read_text() + "004,Cu-H-other,Cu2,base-Cu2,1.2,angstrom\n")
     request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
     assert "cross_group_geometry:initial_slab" in ml(request)["message"]
+
+
+def test_explicit_half_hydrogen_is_per_cell_not_per_molecule(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, ml, _, _ = workflow
+    root = project / "hydrogen"
+    root.mkdir()
+    query = _case(root, monkeypatch)
+    for sample in query["samples"].values():
+        for role in ("adsorbed", "clean"):
+            sample[role]["path"] = "hydrogen/" + sample[role]["path"]
+    fixture = import_module("test_electronic_adsorption")
+    gas = root / "H2.xml"
+    text = fixture.xml(["H", "H"], -8, 1).replace(".5 .5 .5", ".185 0 0")
+    text = text[:text.index("<dos>")] + text[text.index("</dos>")+6:]
+
+    def write(xml: str) -> None:
+        gas.write_text(xml)
+        query["isolated"] = dict(task_id="H2", path="hydrogen/H2.xml", source_sha256=sha256(gas.read_bytes()).hexdigest())
+
+    write(text)
+    assert "isolated_composition_mismatch" in ml(query)["message"]
+    query["isolated_coefficient"] = dict(numerator=1, denominator=2)
+    query.update(cell_comparison="per_material", in_plane_axes_1based=[1, 2])
+    query["unstrained_clean"] = {s["clean"]["task_id"]: s["clean"] for s in query["samples"].values()}
+    out = ml(query)
+    assert "receipt" in out, str(out)[:400]
+    receipt = out["receipt"]
+    row = receipt["rows"][0]
+    assert row["isolated_ev"] == -8 and row["scaled_isolated_ev"] == -4
+    assert row["isolated_species"] == "H H" and row["species"] == "H"
+    assert row["delta_e_ev"] == -15 - (-10) - .5 * (-8) == -1
+    assert row["references_per_projected_angstrom2"] == pytest.approx(.5 / 16)
+    assert receipt["regression_request"]["target"]["unit"] == "eV/cell"
+    assert receipt["regression_request"]["rows"][0]["label"] == -1
+    first = next(csv.DictReader(io.StringIO(receipt["export"]["content"])))
+    assert first["isolated_numerator"] == "1" and first["isolated_denominator"] == "2"
+    write(text.replace('name="NELECT">2', 'name="NELECT">3'))
+    assert "electron_imbalance" in ml(query)["message"]
+    query["isolated_coefficient"]["denominator"] = 3
+    assert "isolated_composition_mismatch" in ml(query)["message"]
+    query["isolated_coefficient"] = dict(numerator=2, denominator=4)
+    assert "reduced_isolated_coefficient" in ml(query)["message"]
