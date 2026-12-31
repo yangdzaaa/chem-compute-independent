@@ -106,7 +106,8 @@ def molecular_sheets(book, document):
              "standard_shift_hartree", "electronic_shift_hartree", "qh_shift_hartree", "bsse_hartree",
              "external_rotor", "integrated_rotor", "lower_bound_kj_mol", "imaginary_cm1", "expected_mode_count",
              "spin_check", "state", "route", "optimization", "single_point", "single_point_rmsd_angstrom",
-             "energy_scope", "layer_model", "segment", "analysis_id", "stationary_identity"],
+             "energy_scope", "layer_model", "segment", "analysis_id", "stationary_identity",
+             "irc_mode_source", "irc_mode_alignment"],
             ({**row, **context(run)} for run in runs for row in run.get("conformers", [])),
         )
         table(
@@ -725,6 +726,7 @@ def molecular_sheets(book, document):
             "requested_candidate_id",
             "echoed_candidate_id",
             "stationary_identity",
+            "irc_mode_source",
         ],
         rows,
     )

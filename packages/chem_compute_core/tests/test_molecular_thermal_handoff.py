@@ -704,3 +704,74 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     wrong = call(**call(**request)["reaction_request"])
     assert wrong["conformers"][-1]["reason"] == "irc_initial_displacements_off_imaginary_mode"
     assert "forward_barrier_kj_mol" not in wrong["reactions"][0]
+
+
+def test_orca_companion_supplies_only_the_missing_ts_direction(analysis):
+    from ase.units import Bohr
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, "orca")
+    reverse = root / "reverse.out"
+    reverse.write_text(reverse.read_text().replace("1.5", "1.3"))
+    output = root / "ts.out"
+    masses = (" NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.011 0 0 0\n"
+              " 1 O 8.0000 0 15.999 0 0 0\n 2 H 1.0000 0 1.008 0 0 0\n\n")
+    output.write_text(masses + output.read_text())
+    lines = [
+        "$charge", "0", "$multiplicity", "2", "$act_energy", "-112.5", "$actual_temperature", "298.15",
+        "$atoms", "3", "C 12.011 0 0 0", f"O 15.999 {2.8 / Bohr:.10f} 0 0", f"H 1.008 {1.4 / Bohr:.10f} 0 0",
+        "$vibrational_frequencies", "9",
+    ]
+    lines.extend(f"{i} {f}" for i, f in enumerate([0] * 5 + [-100, 200, 300, 400]))
+    lines.extend(["$normal_modes", "9 9"])
+    for block in (range(5), range(5, 9)):
+        lines.append(" ".join(map(str, block)))
+        for i in range(9):
+            # Synthetic coordinate basis: mode 5 points along the transferring H's x axis.
+            row = [int(i == {5: 6, 6: 5}.get(j, j)) for j in block]
+            lines.append(" ".join(map(str, [i, *row])))
+    original = "\n".join([*lines, "$end", ""])
+    hess = root / "ts.hess"
+    hess.write_text(original)
+    imported = call(operation="import", engine="orca", source_path=hess.name)
+    digest = imported["document"]["source"]["sha256"]
+    request = _example("orca", "irc_barrier")
+    prepare = request["parameters"]["prepare"]
+    prepare["write_stationary_xyz"] = False
+    prepare["thermal"].update(irc_min_abs_mode_overlap=0.9,
+                              irc_mode_source={"path": hess.name, "expected_sha256": digest})
+    bound = call(**request)["reaction_request"]
+    report = call(**bound)
+    ts = report["conformers"][-1]
+    assert report["status"] == "complete", ts
+    assert ts["irc_mode_source"] == dict(path=hess.name, sha256=digest, role="displacements_only")
+    assert ts["irc_mode_alignment"]["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1})
+    assert ts["printed_g_hartree"] == -112.44 and ts["electronic_hartree"] == -112.5
+    call(operation="export_data", document=report, format="xlsx", output_path="orca-mode.xlsx")
+    book = load_workbook(root / "orca-mode.xlsx", read_only=True)
+    headings, _, _, values = book["Conformers"].values
+    exported = dict(zip(headings, values, strict=True))
+    assert json.loads(exported["irc_mode_source"]) == ts["irc_mode_source"]
+    book.close()
+    hess.write_text(original + "\n")
+    assert call(**bound)["conformers"][-1]["reason"] == "orca_hess_source_revision_mismatch"
+    member = bound["parameters"]["species"]["ts"]["conformers"][0]
+    for old, new, reason in [
+        ("$multiplicity\n2", "$multiplicity\n4", "orca_hess_electronic_state_unconfirmed"),
+        ("C 12.011", "C 13.011", "orca_hess_masses_unconfirmed"),
+        ("7 300", "7 310", "orca_hess_frequency_inventory_mismatch"),
+        ("-112.5", "-121.5", "orca_hess_electronic_energy_hartree_mismatch"),
+        ("298.15", "310.15", "orca_hess_temperature_mismatch"),
+        ("C 12.011 0 0 0", "C 12.011 0 0 1", "imaginary_displacement_frame_mismatch"),
+    ]:
+        hess.write_text(original.replace(old, new))
+        member["irc_mode_source"]["expected_sha256"] = hashlib.sha256(hess.read_bytes()).hexdigest()
+        blocked = call(**bound)
+        assert blocked["conformers"][-1]["reason"] == reason
+        assert "forward_barrier_kj_mol" not in blocked["reactions"][0]
+    hess.write_text(original)
+    output.write_text(output.read_text().replace("Final Gibbs free energy ... -112.44 Eh\n", ""))
+    no_thermal = call(**call(**request)["reaction_request"])
+    assert no_thermal["status"] == "blocked"
+    assert "forward_barrier_kj_mol" not in no_thermal["reactions"][0]

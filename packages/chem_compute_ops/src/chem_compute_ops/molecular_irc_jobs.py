@@ -163,7 +163,7 @@ def _reaction_request(
     options = settings["thermal"]
     required = {"label", "temperature_k", "reference", "target", "degeneracies"}
     if (not isinstance(options, dict) or required - options.keys()
-            or options.keys() - required - {"irc_min_abs_mode_overlap"}
+            or options.keys() - required - {"irc_min_abs_mode_overlap", "irc_mode_source"}
             or not isinstance(options["label"], str) or not options["label"].strip()):
         raise ValueError("explicit_irc_thermal_conditions_and_label_required")
     if (not finite(options["temperature_k"]) or options["temperature_k"] <= 0
@@ -190,6 +190,13 @@ def _reaction_request(
         conformer = {**source, "degeneracy": counts[role]}
         if role == "ts":
             conformer["irc"] = irc
+            if "irc_mode_source" in options:
+                companion = options["irc_mode_source"]
+                if (request["engine"] != "orca" or "irc_min_abs_mode_overlap" not in parameters
+                        or not isinstance(companion, dict) or not companion.get("path")
+                        or not companion.get("expected_sha256")):
+                    raise ValueError("pinned_orca_hess_and_mode_overlap_required")
+                conformer["irc_mode_source"] = companion
         species[role] = {**common, "role": "ts" if role == "ts" else "minimum", "conformers": [conformer]}
     parameters.update(species=species, reactions=[{
         "label": options["label"], "reactants": {"reactant": 1}, "products": {"product": 1}, "ts": "ts",

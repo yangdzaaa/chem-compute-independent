@@ -251,6 +251,10 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250,"minima":{"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"write_stationary_xyz":true,"thermal":{"label":"transfer","temperature_k":298.15,"reference":"1atm","target":"1M","degeneracies":{"reactant":1,"ts":1,"product":1}}}},"engine":"orca"}}
 ```
 
+若 TS 输出能核实收敛、频率和热化学，但没有可用的振动位移，先按 `hess_modes` 导入该次计算的 `ts.hess`。核实来源后，在上例 `prepare.thermal` 里同时给 `irc_min_abs_mode_overlap` 和 `irc_mode_source={"path":"ts.hess","expected_sha256":"实际的 document.source.sha256"}`。返回的 `reaction_request` 会固定 TS 输出的文件摘要和段号；直接构造反应请求时须在 TS 构象填写这两项和 `irc_mode_source`。
+
+只接受电荷、多重度、原子顺序、打印质量、坐标与完整振动频率序列可核对的配套文件。非占位温度和电子能不得矛盾。`.hess` 只提供位移，不补缺失的收敛、频率或自由能证据，也不能覆盖输出中相反的起步方向证据。核查 TS 行 `irc_mode_source` 及 `irc_mode_alignment.signed_overlap`，两向应异号。若文件缺少必需证据，回收完整频率输出。
+
 同一温度的 ORCA 同位素案例可复用 [IRC 同位素速率示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。检查每个方向与端点输出的同位素质量。已打印 QRRHO 时保留原修正，避免重复应用熵频率下限。
 
 使用 OptTS 和 `Calc_Hess true` 时，起始 Hessian 可能另带一套热化学。反应计算只取优化收敛后与最终频率对应的一套数据。遇到 `orca_negative_rotational_entropy` 先检查线性、点群、转动常数和振动模式数。方向身份仍可单独核对。若预期为线性分子，按共线初猜独立优化并复核 3N−5 个模式。跨引擎比较时逐向检查成键关系，两个引擎的正向不一定落在同一个极小值。查看 cclib 收敛数组时，`null` 表示该步缺少可用数值。[ORCA 6.1 热化学](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)

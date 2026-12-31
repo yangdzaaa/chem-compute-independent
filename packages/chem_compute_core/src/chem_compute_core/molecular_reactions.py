@@ -741,6 +741,34 @@ def _bind_frequency(frequency, optimized, reference):
     }
 
 
+def _paired_hess(record: dict[str, Any], parsed: dict[str, Any]) -> dict[str, Any]:
+    """Match ORCA displacement evidence, never its optional scalars as thermochemistry."""
+    data: dict[str, Any] = parsed["data"]
+    if parsed.get("source", {}).get("format") != "hess" or not data.get("vibdisps"):
+        raise ValueError("orca_hess_displacements_required")
+    if [data.get("charge"), data.get("mult")] != record["state"]:
+        raise ValueError("orca_hess_electronic_state_unconfirmed")
+    masses = record.get("isotope_masses_amu")
+    if not masses or len(masses) != len(data["atommasses"]) or not np.allclose(
+        masses, data["atommasses"], rtol=0, atol=0.01,
+    ):
+        raise ValueError("orca_hess_masses_unconfirmed")
+    printed = record["frequencies_cm1"]
+    modes = data.get("vibfreqs", [])
+    removed = len(modes) - len(printed)
+    if (removed not in (5, 6) or any(abs(f) > 0.05 for f in modes[:removed])
+            or not np.allclose(modes[removed:], printed, rtol=0, atol=0.05)):
+        raise ValueError("orca_hess_frequency_inventory_mismatch")
+    for key, reference, limit in (
+        ("temperature", "temperature", 0.001), ("electronic_energy_hartree", "electronic", 2e-6),
+    ):
+        if key in data and not math.isclose(data[key], record[reference], rel_tol=0, abs_tol=limit):
+            raise ValueError("orca_hess_" + key + "_mismatch")
+    # Atom ordering and coordinates are checked against the mapped TS by
+    # check_initial_direction before projecting either IRC displacement.
+    return data
+
+
 def reaction_batch(engine, version, p, source, reader):
     temperature = p["temperature_k"]
     if (
@@ -862,6 +890,11 @@ def reaction_batch(engine, version, p, source, reader):
             try:
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
+                if "irc_mode_source" in conf and (
+                    engine != "orca" or spec.get("role") != "ts" or p.get("irc_min_abs_mode_overlap") is None
+                    or not conf.get("expected_sha256") or type(conf.get("segment_index")) is not int
+                ):
+                    raise ValueError("hess_requires_pinned_orca_ts_and_mode_overlap")
                 record = read(conf, "stationary")
                 if record.get("echoed_candidate_id"):
                     row["echoed_candidate_id"] = record["echoed_candidate_id"]
@@ -1123,12 +1156,34 @@ def reaction_batch(engine, version, p, source, reader):
                         order = row.get("atom_map", list(range(len(frame[0]))))
                         try:
                             parsed = reader(record["path"], raw, segment_index=row["segment_index"])
-                        except ERRORS:
-                            row["irc_mode_recovery"] = mode_recovery("printed_imaginary_displacement_unavailable")
-                            raise
+                        except ERRORS as exc:
+                            if "irc_mode_source" not in conf or not str(exc).startswith("orca_scientific_data_unavailable:"):
+                                row["irc_mode_recovery"] = mode_recovery("printed_imaginary_displacement_unavailable")
+                                raise
+                            parsed = {}
                         try:
+                            data = parsed.get("data") or {}
+                            if "irc_mode_source" in conf:
+                                if data.get("vibdisps"):
+                                    # A companion must not overrule contrary printed displacements.
+                                    check_initial_direction(
+                                        data, row["imaginary_cm1"][0], frame, order, path, overlap_limit,
+                                    )
+                                companion = conf["irc_mode_source"]
+                                filename = companion["path"]
+                                if not isinstance(filename, str) or not filename.lower().endswith(".hess"):
+                                    raise ValueError("orca_hess_displacements_required")
+                                if filename not in snapshots:
+                                    snapshots[filename] = source(filename)
+                                payload, revision = snapshots[filename]
+                                if revision != companion.get("expected_sha256"):
+                                    raise ValueError("orca_hess_source_revision_mismatch")
+                                data = _paired_hess(record, reader(filename, payload, segment_index=0))
+                                row["irc_mode_source"] = {
+                                    "path": filename, "sha256": revision, "role": "displacements_only",
+                                }
                             row["irc_mode_alignment"] = check_initial_direction(
-                                parsed.get("data") or {}, row["imaginary_cm1"][0], frame, order, path, overlap_limit
+                                data, row["imaginary_cm1"][0], frame, order, path, overlap_limit
                             )
                         except ValueError as exc:
                             row["irc_mode_recovery"] = mode_recovery(str(exc))
