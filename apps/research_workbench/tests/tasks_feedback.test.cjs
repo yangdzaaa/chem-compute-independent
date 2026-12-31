@@ -22,6 +22,7 @@ class Element {
   append(...children) { for (const child of children) { if (child.parent) child.parent.children = child.parent.children.filter(item => item !== child); child.parent = this; this.children.push(child); } }
   replaceChildren(...children) { this.children = []; this._text = ""; this.append(...children); }
   setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return this.attributes[name] ?? null; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(""); }
   set textContent(value) { this._text = String(value ?? ""); this.children = []; }
   get childElementCount() { return this.children.length; }
@@ -1784,4 +1785,38 @@ test("opening a task reveals its row without moving the list on refresh", async 
   assert.equal(list.scrollTop,127);
   await pane.selectTask("first");
   assert.equal(list.scrollTop,0);
+});
+
+test("stable task order keeps focusable rows but refreshes their content and target", async () => {
+  let rows = [
+    {task_id:"active",title:"same",phase:"running",calculation_id:"before"},
+    {task_id:"other",title:"same",phase:"running"},
+  ];
+  const pane = new TasksPane(new Element("section"), {get:async()=>({tasks:structuredClone(rows)})}, ()=>{}, ()=>false, ()=>{});
+  await pane.refresh();
+  const [button, other] = pane.list.children;
+  button.onclick();
+  assert.equal(pane.list.children[0],button);
+  assert.equal(button.attributes["aria-pressed"],"true");
+  await pane.refresh();
+  assert.equal(pane.list.children[0],button);
+  assert.equal(pane.list.children[1],other);
+  rows[0]={...rows[0],phase:"failed",calculation_id:"after",logs:{text:"new run"}};
+  await pane.refresh();
+  assert.match(button.textContent,/失败/);
+  assert.match(pane.detail.textContent,/new run/);
+  let chosen;
+  pane.choose=task=>{chosen=task.calculation_id;};
+  button.onclick();
+  assert.equal(chosen,"after");
+  pane.api.project={id:"another",root:"/another"};
+  await pane.refresh();
+  assert.notEqual(pane.list.children[0],button);
+  rows.reverse();
+  await pane.refresh();
+  assert.deepEqual(pane.list.children.map(b=>b.dataset.taskId),["other","active"]);
+  rows.pop(); await pane.refresh();
+  assert.equal(pane.list.children.length,1);
+  assert.equal(pane.selectedId,null);
+  assert.doesNotMatch(pane.detail.textContent,/new run/);
 });

@@ -124,6 +124,7 @@ export class TasksPane {
   private readonly logReads = new Map<string, OperationView>();
   private closed = false;
   private readonly list = document.createElement("nav");
+  private listScope = "";
   private collection = "";
   private readonly collectionFilters = new Map<string, HTMLButtonElement>();
   private historyView?: { key: string; node: HTMLDetailsElement };
@@ -751,33 +752,45 @@ export class TasksPane {
     }
     this.count.textContent = rows.length + " / " + this.tasks.length;
     this.renderComparison(rows);
-    this.list.replaceChildren();
+    // Preserve focus on keyboard activation and unchanged refreshes. Only
+    // reuse the elements, never their task data or click handlers.
+    const scope = JSON.stringify([this.api.project?.id, this.api.project?.root]);
+    const reuse = this.listScope === scope && rows.length === this.list.childElementCount &&
+      rows.every((row, i) => (this.list.children[i] as HTMLElement).dataset.taskId === this.id(row));
+    this.listScope = scope;
+    if (!reuse) this.list.replaceChildren();
     if (!this.tasks.length) { const note = document.createElement("p"); note.textContent = "本项目尚无已登记任务。文件编辑不需要先创建任务。"; this.list.append(note); }
     if (this.tasks.length && !rows.length) {
       const empty = document.createElement("p"); empty.textContent = this.comparisonPending ? "任务列表待刷新。" : "没有匹配的任务。"; this.list.append(empty);
     }
-    for (const task of rows) {
-      const button = document.createElement("button"); button.type = "button";
-      button.dataset.taskId = this.id(task);
+    for (const [index, task] of rows.entries()) {
+      const button = reuse ? this.list.children[index] as HTMLButtonElement : document.createElement("button");
+      if (!reuse) {
+        button.type = "button";
+        button.dataset.taskId = this.id(task);
+        this.list.append(button);
+      }
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       const stage = snapshotOnly(task) || listedState === "observed" ? taskStage(task)
         : exitEvidence(task) || jobGroup(task)?.summary || formatStatus(listedState);
       const step = recoveryStep(task);
-      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${step && !step.bound ? step.label : stage}`;
+      let label = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${step && !step.bound ? step.label : stage}`;
       if (task.backend !== "local" && task.scheduler?.query_status === "unverified" && !jobGroup(task))
-        button.textContent += " · 记录身份待核对";
+        label += " · 记录身份待核对";
       const alert = analysisAlert(task);
-      if (alert) button.textContent += " · 已存分析：" + alert;
-      if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
+      if (alert) label += " · 已存分析：" + alert;
+      if (task.lineage?.parent_task_id && task.title) label += " · 下一轮 " + this.id(task);
       const collection = collectionLabel(task);
-      if (collection) button.textContent += " · " + collection;
-      if (task.selected_artifacts?.length) button.textContent += "（按文件）";
-      button.title = jobGroup(task)?.details || rawValue(listedState) || "";
-      button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
+      if (collection) label += " · " + collection;
+      if (task.selected_artifacts?.length) label += "（按文件）";
+      const title = jobGroup(task)?.details || rawValue(listedState) || "";
+      const pressed = String(this.id(task) === this.selectedId);
+      if (button.textContent !== label) button.textContent = label;
+      if (button.title !== title) button.title = title;
+      if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
       button.onclick = () => this.choose(task);
-      this.list.append(button);
     }
     this.detail.replaceChildren();
     const task = this.tasks.find(item => this.id(item) === this.selectedId);
