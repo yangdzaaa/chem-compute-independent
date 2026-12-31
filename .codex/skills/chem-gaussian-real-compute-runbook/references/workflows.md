@@ -140,6 +140,8 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts-water.out","segment_index":0,"output_stem":"water-check","parameters":{"prepare":{"phase":"mode_seeds","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"Water","solvation_model":"SMD"},"irc":{"atomnos":[8,6,1],"charge":0,"multiplicity":2},"nprocshared":1,"memory":"1GB","parent_atom_map":[1,0,2],"min_imaginary_cm1":50,"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000","mode_review":{"analysis_id":"analysis.0000000000000000000000000000000000000000000000000000000000000000","mode_index":0,"frequency_cm1":-100,"amplitude_angstrom":0.1,"unit":"angstrom","frame_index":0,"displacement_convention":"cartesian"}}},"engine":"gaussian"}}
 ```
 
+如果 TS 通过本地输出登记或已回收任务取得，`import` 时携带登记的 `task_id` 与项目内 `source_path`、`segment_index`。复查 `vibration` 后，保持场景 `source` 不变，并将同一个 `task_id` 放到 `irc_endpoints` 请求顶层。已绑定任务的场景不能去掉任务号改作普通文件续算；有摘要但无坐标或位移不代表有可用虚频。
+
 位移采用与场景一致的最大单原子笛卡尔位移，按 Å 计；实际坐标重新从锁定的模式计算。检查 `jobs[].sign` 和输入，再按各自 `review_source` 配合输出路径复核优化与频率。± 只是本征向量两侧，**不代表** forward/reverse 或反应物/产物，不替代 IRC 验证；这一步不生成势垒。
 
 若已有双向 IRC，核对位移后优化出的极小值确属路径两端时可复用，不用再次优化。将各 job 的 `review_source`（保留 `atom_map`、`include_evidence:true` 与 `candidate_id`）补实际 `path` 和 `segment_index`，送入 `output_summaries.parameters.sources` 并设 `include_thermal_sources:true`。按**复核后的分子身份**把每行 `thermal_source` 原样给 `phase:"next"` 的 `prepare.minima.reactant` 或 `product`。标题和段号不符、原子映射无效时停下复核；还需通过两向 IRC 端点、电子态、频率与最终热表检查。只有位移优化结果不能证明路径。

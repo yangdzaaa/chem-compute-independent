@@ -72,6 +72,14 @@ def analysis(tmp_path_factory):
         schemas = {TOOL: catalog["tools"][0]["inputSchema"]}
 
         def call(*, tool=TOOL, **kw):
+            if tool == "chem_compute_project_analyze":
+                from _mcp_test_helpers import mcp_request
+
+                response = mcp_request(process, dict(jsonrpc="2.0", id=next(ids), method="tools/list", params={}))
+                schema = next(t["inputSchema"] for t in response["result"]["tools"] if t["name"] == tool)
+                arguments = dict(kw, project_root=str(root))
+                validate(arguments, schema)
+                return call_mcp_tool(process, tool, arguments, next(ids))
             if tool not in schemas:
                 other = invoke("chem_compute_list_tools", server="visualization", tool=tool, detail="input")
                 schemas[tool] = other["tools"][0]["inputSchema"]
@@ -843,6 +851,29 @@ def _direct_mode_review(root, call, engine):
         assert solvent in text and "0 2\n" in text and job["atom_map"] == [1, 0, 2]
         x = float(next(line for line in text.splitlines() if line.strip().startswith("H ")).split()[1])
         assert x == pytest.approx(1.4 + job["sign"] * .07)
+    if gaussian:
+        task = "read-reviewed-ts"
+        saved = call(tool="chem_compute_project_analyze", engine=engine, task_id=task, backend="local",
+                     log_path=str(path), workdir=str(root), analysis_kind="log", execute=True)
+        assert saved["status"] == "ok", saved.get("blockers")
+        assert saved["output_origin"] == "local_import"
+        linked = call(operation="import", engine=engine, source_path=modes.name, task_id=task, segment_index=0)["document"]
+        linked_scene = call(operation="vibration", document=linked, parameters=dict(
+            mode_index=options["mode_review"]["mode_index"], amplitude_angstrom=.07, frame_count=4))
+        continuation = deepcopy(request)
+        continuation.update(task_id=task, output_stem="reviewed-task")
+        continuation["parameters"]["prepare"]["mode_review"] = linked_scene["source"]
+        planned = call(**continuation)
+        assert planned["status"] == "inputs_ready", planned
+        assert planned["source"]["task_id"] == planned["mode_source"]["task_id"] == linked_scene["source"]["task_id"] == task
+        assert planned["mode_source"]["sha256"] == options["expected_sha256"]
+        assert planned["mode_source"]["task_analysis_id"] == linked["source"]["task_analysis_id"]
+        assert [job["sign"] for job in planned["jobs"]] == [1, -1]
+        bad_binding = deepcopy(continuation)
+        bad_binding["parameters"]["prepare"]["mode_review"]["task_id"] = "different"
+        assert call(**bad_binding)["blockers"] == ["reviewed_mode_task_mismatch"]
+        del continuation["task_id"]
+        assert call(**continuation)["blockers"] == ["reviewed_mode_task_mismatch"]
     strict = deepcopy(request)
     strict["output_stem"] += "-spin"
     checks = strict["parameters"]["prepare"]["irc"]

@@ -566,7 +566,14 @@ def _mode_jobs(
         ref, index, expected = companion["path"], 0, companion["expected_sha256"]
         if engine != "orca" or not ref.lower().endswith(".hess"):
             raise ValueError("orca_hess_displacements_required")
-    document = service.execute(dict(operation="import", engine=engine, source_path=ref, segment_index=index))["document"]
+    # Task-bound imports have a distinct analysis identity even for identical
+    # bytes. Revalidate that task, never strip it or choose one by filename.
+    mode_import = dict(operation="import", engine=engine, source_path=ref, segment_index=index)
+    if "task_id" in review:
+        if not review["task_id"] or review["task_id"] != source.get("task_id"):
+            raise ValueError("reviewed_mode_task_mismatch")
+        mode_import["task_id"] = review["task_id"]
+    document = service.execute(mode_import)["document"]
     if document["source"]["sha256"] != expected or document["analysis_id"] != review["analysis_id"]:
         raise ValueError("reviewed_mode_source_revision_mismatch")
     if companion is not None:
