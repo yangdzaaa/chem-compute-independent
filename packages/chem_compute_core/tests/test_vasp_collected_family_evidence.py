@@ -486,6 +486,41 @@ def test_preflight_distinguishes_band_and_scf_dos(route, tmp_path):
     assert not any(row["check_id"] == "dos_band.chgcar_missing" for row in audit["findings"])
 
 
+def test_fixed_density_preflight_uses_the_ordered_chgcar_header_not_file_size(route, tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "KPOINTS").write_text("Gamma\n0\nGamma\n4 4 1\n0 0 0\n")
+    incar = tmp_path / "INCAR"
+    incar.write_text("ENCUT=400\nEDIFF=1E-5\nNSW=0\nICHARG=11\nLCHARG=.FALSE.\nLORBIT=11\nNEDOS=2001\n")
+    (tmp_path / "runbook.md").write_text("method_profile: dos\n")
+    cell = "slab\n1\n4 0 0\n2 4 0\n0 0 15\nH\n2\n"
+    (tmp_path / "POSCAR").write_text(cell + "Selective dynamics\nDirect\n0 0 0 F F F\n.25 .5 .2 T T T\n")
+    charge = tmp_path / "CHGCAR"
+    header = cell + "Cartesian\n0 0 0\n4 6 3\n"  # second site + one b
+
+    def check(text):
+        charge.write_text(text + "\n1 1 2\n1.0 1.0\n")
+        return route("vasp_task_family_check", tmp_path, case="band_preflight", task_family="dos")
+
+    matched = check(header)
+    assert matched["status"] == "ok"
+    geometry = matched["details"]["fixed_density_geometry"]
+    assert geometry["status"] == "matched" and geometry["scope"] == "geometry_header_only"
+    for other, reason in (
+        (header.replace("0 0 15", "0 0 25"), "fixed_density_cell_mismatch"),
+        (header.replace("\nH\n", "\nFe\n"), "fixed_density_species_or_order_mismatch"),
+        (header.replace("0 0 0\n4 6 3", "4 6 3\n0 0 0"), "fixed_density_position_mismatch"),
+        (header.replace("4 6 3", "4 6 4"), "fixed_density_position_mismatch"),
+    ):
+        assert reason in check(other)["blockers"]
+        audit = route("vasp_task_readiness_audit", tmp_path, task_family="dos", stage="preflight")
+        assert any(row["check_id"] == "dos_band." + reason and row["risk"] == "BLOCK"
+                   for row in audit["findings"])
+    assert "fixed_density_geometry_unavailable" in check("not a POSCAR header\n")["warnings"]
+    # ICHARG=1 may extrapolate to a new geometry. Do not treat it as fixed density.
+    incar.write_text(incar.read_text().replace("ICHARG=11", "ICHARG=1"))
+    assert "fixed_density_geometry" not in check(header.replace("4 6 3", "4 6 4"))["details"]
+
+
 def test_band_checkpoint_snapshot_uses_metadata_without_fetching_charge(tmp_path):
     from _mcp_router_helpers import load_mcp_module
 
@@ -497,6 +532,9 @@ def test_band_checkpoint_snapshot_uses_metadata_without_fetching_charge(tmp_path
         snapshot = {"CHGCAR": {"size": size, "exists": True, "fetched": False}}
         result = family(tmp_path, "band", "preflight", remote_file_metadata=snapshot)
         assert result["details"]["nonempty_chgcar_seen"] == bool(size)
+        if size:
+            assert result["details"]["fixed_density_geometry"]["status"] == "unverified"
+            assert "fixed_density_remote_metadata_only" in result["warnings"]
         assert ("nonempty_chgcar_required_for_icharg" in result["blockers"]) == (not size)
 
 

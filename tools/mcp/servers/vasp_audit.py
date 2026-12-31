@@ -1176,6 +1176,15 @@ def check_dos_band(context: JsonDict, findings: list[JsonDict]) -> None:
             "BLOCK" if context["stage"] == "preflight" else "REVIEW",
             files["WAVECAR"]["path"], "missing", "WAVECAR required for ICHARG=10",
             "Initial density from orbitals unavailable")
+    if files["CHGCAR"]["size"] and icharg == 11 and context["stage"] == "preflight":
+        from chem_compute_vasp.electronic_restart import fixed_density_geometry
+
+        geometry = fixed_density_geometry(context["workdir"])
+        if geometry["status"] != "matched":
+            add(findings, "dos_band", "dos_band." + geometry["reason"],
+                "BLOCK" if geometry["status"] == "mismatch" else "REVIEW",
+                files["CHGCAR"]["path"], geometry, "Ordered fixed-density geometry agrees with POSCAR",
+                "Recheck the static density source before using ICHARG=11")
     if not files["CHGCAR"]["size"] and icharg not in {2, 10, 12}:
         add(
             findings,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import math
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from chem_compute_vasp.calculation_analysis import incar_values
@@ -70,3 +71,53 @@ def validate_restart(
             if details.get("density_grids") != int(incar.get("ISPIN", "1")):
                 raise ValueError("checkpoint_magnetization_grid_mismatch")
     return updates
+
+
+def fixed_density_geometry(workdir: Path) -> dict[str, Any]:
+    """Compare only the ordered geometry in a local CHGCAR header for ICHARG=11."""
+    from chem_compute_core.project_field import MAX_HEADER_BYTES
+
+    from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
+    from chem_compute_vasp.electronic_field import read_grid_header
+    from chem_compute_vasp.endpoint_identity import image_distances
+
+    poscar, charge = workdir / "POSCAR", workdir / "CHGCAR"
+    unknown = {"status": "unverified", "reason": "fixed_density_geometry_unavailable"}
+    try:
+        import numpy as np
+        from pymatgen.io.vasp.inputs import Poscar
+
+        if any(path.is_symlink() or not path.is_file() for path in (poscar, charge)):
+            return unknown
+        stamps = [(path, file_stamp(path)) for path in (poscar, charge)]
+        with poscar.open("rb") as stream:
+            raw = stream.read(MAX_HEADER_BYTES + 1)
+        if len(raw) > MAX_HEADER_BYTES:
+            return unknown
+        target = Poscar.from_str(raw.decode(), read_velocities=False)
+        if not target.true_names:
+            return unknown
+        with charge.open("rb") as stream:
+            source, grid = read_grid_header(stream)
+        unchanged(stamps)
+        structure = target.structure
+        cell = structure.lattice.matrix
+        if not np.isfinite(cell).all() or not 0 < structure.volume < math.inf:
+            return unknown
+        review: dict[str, Any] = {"status": "mismatch", "scope": "geometry_header_only", "grid": list(grid)}
+        if not np.allclose(source.lattice.matrix, cell, atol=1e-6, rtol=0):
+            return {**review, "reason": "fixed_density_cell_mismatch"}
+        if source.species != structure.species:
+            return {**review, "reason": "fixed_density_species_or_order_mismatch"}
+        # A periodic image is the same site, but permutations (even of
+        # like elements) change the per-ion augmentation correspondence.
+        distances = image_distances(source.cart_coords - structure.cart_coords, structure.to_ase_atoms().cell)
+        if not np.isfinite(distances).all():
+            return unknown
+        index = int(np.argmax(distances))
+        review["max_position_delta_ang"] = float(distances[index])
+        if distances[index] > 2e-5:
+            return {**review, "reason": "fixed_density_position_mismatch", "atom_1based": index + 1}
+        return {**review, "status": "matched"}
+    except (ImportError, OSError, ValueError, ArithmeticError, TypeError, KeyError, IndexError, RuntimeError):
+        return unknown

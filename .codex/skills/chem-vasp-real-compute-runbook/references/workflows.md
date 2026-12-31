@@ -375,7 +375,7 @@ Inspect current schemas for operation-specific resource and write limits.
 
 使用外场或偶极修正时，还要对照母计算和能带的 `EFIELD`、`LDIPOL`、`IDIPOL`、`DIPOL`，包括仅记录在 XML 的 INCAR 段中的值。场强相同而方向不同也不能共用母计算的费米能量。若是有意改变电场，分开读取各自 DOS，查看 `compatibility.mismatches`；各自 `E-E_F` 的变化不能直接解释为相对于共同真空的能级移动。
 
-物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。预检只确认文件存在且非空，不确认来源或收敛。
+物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。本地固定密度（ICHARG=11）预检另查 `details.fixed_density_geometry`。它比较 CHGCAR 结构头与 POSCAR 的晶胞、逐行元素和坐标，允许周期等价位置，不把同种原子互换当作相同顺序。若不符，重新选择对应静态密度，不要单独重排 POSCAR。无法解析或远端仅有文件元数据时为 `unverified`，须另核对。即使 `matched` 也只代表几何相符，不验证密度网格内容、自旋通道、方法、来源或自洽收敛。ICHARG=1 只用作初始密度，不沿用这一固定几何判据。
 
 ```json mcp=vasp_task_family_check case=band_preflight
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/bands","task_family":"band","mode":"preflight"}}

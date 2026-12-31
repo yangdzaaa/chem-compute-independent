@@ -936,6 +936,18 @@ def vasp_family_result(
                 except OSError:
                     present = False
             result["details"][f"nonempty_{checkpoint.lower()}_seen"] = present
+            if present and mode == "preflight" and icharg == 11:
+                from chem_compute_vasp.electronic_restart import fixed_density_geometry
+
+                geometry = (
+                    {"status": "unverified", "reason": "fixed_density_remote_metadata_only"}
+                    if isinstance(remote_file_metadata, dict) else fixed_density_geometry(workdir)
+                )
+                result["details"]["fixed_density_geometry"] = geometry
+                if geometry["status"] == "mismatch":
+                    result["blockers"].append(geometry["reason"])
+                elif geometry["status"] == "unverified":
+                    result["warnings"].append(geometry["reason"])
             if not present:
                 if mode == "preflight":
                     result["blockers"].append(f"nonempty_{checkpoint.lower()}_required_for_icharg")

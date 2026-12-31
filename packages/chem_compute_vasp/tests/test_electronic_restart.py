@@ -133,3 +133,29 @@ def test_charge_augmentation_and_magnetization_are_complete(tmp_path):
     path.write_text(density + "augmentation occupancies 1 2\n0.3\n")
     with pytest.raises(ValueError, match="truncated"):
         checkpoint_probe.inspect_file(str(path), "CHGCAR")
+
+
+def test_fixed_density_review_stops_before_payload_and_rejects_changed_header(tmp_path, monkeypatch):
+    from chem_compute_vasp.electronic_restart import fixed_density_geometry
+
+    from chem_compute_vasp import electronic_field
+
+    path = tmp_path / "CHGCAR"
+    header = POSCAR + "\n2 1 1\n"
+    path.write_text(header + "1 1\n")
+    (tmp_path / "POSCAR").write_text(POSCAR)
+    parse = electronic_field.read_grid_header
+    reads = []
+
+    def observe(stream):
+        result = parse(stream)
+        reads.append(stream)
+        if len(reads) > 1:
+            path.write_text(header.replace("0 0 5", "0 0 15") + "1 1\n")
+        assert stream.tell() == len(header)
+        return result
+
+    monkeypatch.setattr(electronic_field, "read_grid_header", observe)
+    assert fixed_density_geometry(tmp_path)["status"] == "matched"
+    assert fixed_density_geometry(tmp_path)["status"] == "unverified"
+    assert len(reads) == 2 and all(stream.closed for stream in reads)
