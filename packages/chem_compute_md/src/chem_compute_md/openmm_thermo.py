@@ -171,7 +171,11 @@ def summarize(
                 manifest_sha256=manifest,
                 segment_count=len(hashes),
                 target_temperature_k=protocol.temperature_k,
-                target_pressure_bar=protocol.pressure_bar,
+                production_ensemble=protocol.production_ensemble,
+                equilibration_pressure_bar=protocol.pressure_bar,
+                target_pressure_bar=(
+                    protocol.pressure_bar if protocol.production_ensemble == "npt" else None
+                ),
                 row_count=len(values),
                 discarded_rows=first,
                 step_range=[int(steps[first]), int(steps[-1])],
@@ -214,6 +218,11 @@ def summarize(
         scientific_qualification_passed=False,
     )
 
+    if series[0]["production_ensemble"] == "nvt":
+        result["scope"] += (
+            " NVT cells are fixed separately at each NPT endpoint. Check per-seed volumes; "
+            "between-seed variation can include different densities."
+        )
     if destination is not None:
         from .openmm_thermo_report import publish
 

@@ -93,7 +93,9 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
             )
         )
     guides = []
-    if column in {"temperature_k", "pressure_bar"}:
+    if column in {"temperature_k", "pressure_bar"} and result["replicas"][0][
+        f"target_{column}"
+    ] is not None:
         guides.append(
             dict(
                 guide_id="target",
@@ -111,6 +113,8 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
                 if gromacs
                 else "LAMMPS production"
                 if lammps
+                else "OpenMM NVT production"
+                if result["replicas"][0].get("production_ensemble") == "nvt"
                 else "OpenMM production"
             )
             + (" (sampled extrema)" if sampled else ""),

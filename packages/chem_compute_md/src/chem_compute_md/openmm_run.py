@@ -178,6 +178,10 @@ class OpenMMProtocol(BaseModel):
     nvt_steps: int = Field(ge=1, le=20000)
     npt_steps: int = Field(ge=1, le=20000)
     barostat_interval: int = Field(ge=1)
+    production_ensemble: Literal["npt", "nvt"] = Field(
+        default="npt",
+        description="For unbiased NVT production, freeze each seed's cell at the NPT endpoint.",
+    )
     production_steps: int = Field(ge=2, le=200000)
     segment_steps: int = Field(ge=1, le=20000)
     output_stride: int = Field(ge=1)
@@ -246,7 +250,9 @@ def _build(prepared, protocol, seed):
     gro, top, system_xml = prepared
     system = mm.XmlSerializer.deserialize(system_xml)
     barostat = mm.MonteCarloBarostat(
-        protocol.pressure_bar, protocol.temperature_k, protocol.barostat_interval
+        protocol.pressure_bar,
+        protocol.temperature_k,
+        protocol.barostat_interval if protocol.production_ensemble == "npt" else 0,
     )
     barostat.setRandomNumberSeed(seed)
     system.addForce(barostat)
@@ -267,6 +273,15 @@ def _build(prepared, protocol, seed):
     sim = app.Simulation(top.topology, system, integrator, platform, properties)
     xml = mm.XmlSerializer.serialize(system)
     return sim, barostat, gro.positions, hashlib.sha256(xml.encode()).hexdigest()
+
+
+def _cell_nm(sim: Any) -> list[list[float]]:
+    from openmm import unit
+
+    return [
+        list(row)
+        for row in sim.context.getState().getPeriodicBoxVectors().value_in_unit(unit.nanometer)
+    ]
 
 
 def _equilibrate(sim, barostat, positions, protocol, seed):
@@ -309,6 +324,12 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
     sim.context.reinitialize(preserveState=True)
     sim.step(protocol.npt_steps)
     npt = endpoint()
+    if protocol.production_ensemble == "nvt":
+        npt["cell_nm"] = _cell_nm(sim)
+        # Freeze before the first checkpoint. _build also starts fresh
+        # contexts with a disabled barostat when resuming these runs.
+        barostat.setFrequency(0)
+        sim.context.reinitialize(preserveState=True)
     return {
         "max_force_kj_mol_nm": force_limit,
         "nvt_end_step": protocol.nvt_steps,
@@ -318,7 +339,7 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
     }
 
 
-def _write_segment(directory, sim, protocol, barostat, stop):
+def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None):
     import mdtraj as md
     import numpy as np
     from openmm import unit
@@ -350,6 +371,8 @@ def _write_segment(directory, sim, protocol, barostat, stop):
             potential = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
             kinetic = state.getKineticEnergy().value_in_unit(unit.kilojoule_per_mole)
             pressure = barostat.computeCurrentPressure(sim.context).value_in_unit(unit.bar)
+            if fixed_cell is not None and not np.array_equal(cell, fixed_cell):
+                raise ValueError(f"OpenMM NVT cell changed at step {step}")
             volume = np.linalg.det(cell)
             if (
                 not np.isfinite([time, potential, kinetic, pressure, volume]).all()
@@ -419,6 +442,18 @@ def _barostat_schedule(segments, protocol):
     Context. ContextImpl checkpoints do not serialize its adaptation counters.
     A fresh production Context also loses any partial proposal interval.
     """
+    if protocol.production_ensemble == "nvt":
+        return dict(
+            status="disabled_nvt",
+            restarted_at_steps=[s["start_step"] for s in segments if s["context_restarted"]],
+            unrecorded_start_steps=[
+                s["start_step"] for s in segments if type(s["context_restarted"]) is not bool
+            ],
+            interrupted_intervals_at_steps=[],
+            scheduled_attempts=0,
+            continuous_attempts=0,
+            interpretation="No pressure control in production; cell fixed at each NPT endpoint.",
+        )
     interval = protocol.barostat_interval
     phase = protocol.npt_steps % interval
     warmup = protocol.nvt_steps + protocol.npt_steps
@@ -587,7 +622,9 @@ def _bind_interface(
                         "dt_ps",
                         "friction_per_ps",
                         "barostat_interval",
+                        "production_ensemble",
                     )
+                    if k in protocol
                 },
                 identity.get("distance_umbrella"),
             ],
@@ -643,7 +680,11 @@ def _advance(
         "coordinate_sha256": topology_info["coordinate_sha256"],
         "topology_sha256": topology_info["topology_sha256"],
         "system_sha256": system_hash,
-        "protocol": protocol.model_dump(mode="json"),
+        # Preserve the exact checkpoint identity for original NPT runs.
+        "protocol": protocol.model_dump(
+            mode="json",
+            exclude={"production_ensemble"} if protocol.production_ensemble == "npt" else None,
+        ),
     }
     if umbrella is not None:
         identity["distance_umbrella"] = umbrella.model_dump()
@@ -700,6 +741,13 @@ def _advance(
     if sim.currentStep != step:
         raise ValueError("OpenMM checkpoint contains an unexpected step")
     _check_time(sim.context.getTime().value_in_unit(unit.picosecond), step, protocol.dt_ps)
+    fixed_cell = None
+    if protocol.production_ensemble == "nvt":
+        fixed_cell = _cell_nm(sim)
+        if fixed_cell != warmup_record["equilibration"].get("endpoint_evidence", {}).get(
+            "NPT", {}
+        ).get("cell_nm"):
+            raise ValueError("OpenMM NVT checkpoint does not match the NPT endpoint cell")
     while step < warmup_step + protocol.production_steps and created < max_segments:
         activity["execution_performed"] = True
         stop = step + protocol.segment_steps
@@ -714,7 +762,9 @@ def _advance(
                 parent_checkpoint_sha256=parent,
                 context_restarted=restarted and created == 0,
             ),
-            lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
+            lambda parent, end=stop: _write_segment(
+                parent, sim, protocol, barostat, end, fixed_cell
+            ),
         )
         activity["files_written"] = True
         segments.append(_segment_output(segment, record))
@@ -723,6 +773,7 @@ def _advance(
         step = stop
     run = dict(
         seed=seed,
+        production_ensemble=protocol.production_ensemble,
         last_step=step,
         reused_segments=reused,
         new_segments=created,
@@ -855,6 +906,8 @@ def run_openmm(arguments):
             prepared, topology_info, protocol
         )
     if umbrellas:
+        if protocol.production_ensemble != "npt":
+            raise ValueError("distance umbrellas require NPT production")
         from chem_compute_md.trajectory_sources import umbrella_atom_order
 
         if protocol.production_steps // protocol.segment_steps > 32:

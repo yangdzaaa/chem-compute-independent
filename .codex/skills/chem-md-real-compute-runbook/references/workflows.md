@@ -976,6 +976,8 @@ PLUMED 良调谐元动力学读取已经生成的 `rbias=V-c(t)`。使用 `colva
 
 OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造积分器和 barostat。恢复时核对输入哈希、OpenMM 与平台、系统指纹、步骤时间及已提交输出哈希。新运行的 `equilibration.endpoint_evidence` 记录 NVT/NPT 末端温度、势能和体积。判断平衡还需温压与能量序列、漂移及有效样本。若某种子的检查点损坏，恢复其原始产物后重试，其他种子可继续复用。[OpenMM Simulation API](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html#openmm.app.simulation.Simulation.loadCheckpoint)
 
+无偏生产默认沿用 NPT。要在固定盒中测量，可在下方 `local_checkpoint` 的 `protocol` 中设 `"production_ensemble":"nvt"`，使用新输出目录。每个种子仍执行 EM、NVT、NPT；随后冻结该种子 `equilibration.endpoint_evidence.NPT.cell_nm`，保留热浴，关掉调压（`checkpoint_chain.barostat.status=disabled_nvt`），跨段续算也不再调盒。复核时用原设置和 `max_segments=0`，不可把旧 NPT 段接成 NVT。将 `thermo_inputs` 的 `column` 改为 `pressure_bar` 可查瞬时压力，但此时 `pressure_bar` 设定值只用于预平衡，生产图不画调压目标。先核对各副本体积，不同种子可能冻结在不同密度；单个末态不能证明达到平衡。距离伞窗仍只用 NPT。
+
 每个新段的 `context_restarted` 记录是否在该段起点新建上下文续算。`checkpoint_chain.status=verified_parents` 只核对检查点的父子关系。`barostat` 内的 `scheduled_attempts` 与 `continuous_attempts` 分别估计现有分段和连续生产时的调压尝试次数。旧段缺少记录时前者为 null。`no_production_attempts` 或 `shifted_schedule` 时查看 `interrupted_intervals_at_steps`。要复核压力采样，可在新目录让 NPT 及每次调用的生产步数均为 `barostat_interval` 的整数倍，并尽量在一次调用内完成生产。已有结果仍可作轨迹诊断。
 
 对照 [OpenMM 8.6.1 的压强控制实现](https://github.com/openmm/openmm/blob/b399af4725573963b46d6c1083fdcf7a37615857/openmmapi/src/MonteCarloBarostatImpl.cpp)和[检查点实现](https://github.com/openmm/openmm/blob/b399af4725573963b46d6c1083fdcf7a37615857/openmmapi/src/ContextImpl.cpp)，新上下文可能重置调压相位和自适应体积步幅。即使尝试次数相同，`adaptation_unverified` 仍提示步幅恢复未验证。短轨哈希相同不能外推更长轨迹，`bitwise_continuation_verified` 保持 false。
