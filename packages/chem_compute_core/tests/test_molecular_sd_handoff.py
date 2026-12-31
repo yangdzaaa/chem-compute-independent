@@ -26,6 +26,9 @@ def modeling(tmp_path_factory):
     ids = itertools.count(2)
 
     def invoke(server, tool, **arguments):
+        if server == "project":
+            assert tool == "chem_compute_project_prepare" and arguments["execute"] is False
+            return call_mcp_tool(process, tool, arguments, next(ids))
         receipt = call_mcp_tool(
             process,
             "chem_compute_call_tool",
@@ -560,3 +563,81 @@ def test_gaussian_native_modredundant_freeze_not_discarded(modeling):
     for bad in ({}, {"modredundant": "A 2 1 4 F"}, {"modredundant": "B 1 2 S 4 0.1"}):
         assert make("invalid-freeze", **bad)["status"] == "blocked"
     assert not list(root.glob("invalid-freeze-*.gjf"))
+
+
+def test_batch_gaussian_checkpoint_names_pass_local_plan_and_prevent_aliases(modeling):
+    from rdkit.Chem import rdMolTransforms
+
+    root, invoke = modeling
+    mol = read_sd_record(_sd("CCCC"))[0]
+    source = root / "geometry-mix.sdf"
+    with source.open("wb") as stream:
+        for angle in (180, 60):
+            rdMolTransforms.SetDihedralDeg(mol.GetConformer(), 0, 1, 2, 3, angle)
+            stream.write(Chem.MolToMolBlock(mol).encode() + b"$$$$\n")
+
+    def write(stem, **args):
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path=source.name,
+            engine="gaussian",
+            output_stem=stem,
+            parameters=dict(
+                smiles="CCCC",
+                charge=0,
+                multiplicity=1,
+                rmsd_angstrom=0.05,
+                route="#p HF/STO-3G Opt",
+                nprocshared=1,
+                memory="512MB",
+                **args,
+            ),
+        )
+
+    checked = write("draft", review_only=True)
+    selection = checked["selection"]
+    result = write("rotamer", checkpoint=True, selection=selection)
+    assert result["status"] == "complete", result
+    assert len(result["candidates"]) == 2
+    for idx, row in enumerate(result["candidates"]):
+        path = root / row["artifact"]["path"]
+        expected = path.with_suffix(".chk")
+        preview = invoke(
+            "project",
+            "chem_compute_project_prepare",
+            project_root=str(root),
+            task_id="rotamer-" + str(idx),
+            engine="gaussian",
+            backend="local",
+            task_family="opt",
+            input_path=path.name,
+            receipt_detail="full",
+            execute=False,
+            resources=dict(nodes=1, ntasks=1, mem="512M", partition="local", walltime="00:10:00"),
+        )
+        assert preview["status"] == "planned" and preview["prepare_executed"] is False, preview
+        assert preview["input_identity"][path.name]["sha256"] == row["artifact"]["sha256"]
+        assert "%chk=" + expected.name in path.read_text().splitlines()
+        assert row["checkpoint_output"] == expected.name and not expected.exists()
+        assert preview["input_audit"]["checkpoint_output"] == expected.name, preview
+
+    for kwargs in (
+        {"checkpoint": "all.chk"},
+        {"checkpoint": "../up.chk"},
+        {"old_checkpoint": "reuse.chk"},
+    ):
+        failed = write("unusable", **kwargs)
+        assert failed["status"] == "blocked" and not list(root.glob("unusable-*.gjf")), failed
+    first = dict(selection, frame_indices=[1])
+    saved = write("separate", checkpoint="separate.chk", selection=first)["candidates"][0]
+    assert "%chk=separate.chk" in (root / saved["artifact"]["path"]).read_text().splitlines()
+    occupied = root / ("conflict-" + saved["candidate_id"][:16] + ".chk")
+    occupied.write_bytes(b"original")
+    failed = write("conflict", checkpoint=True)
+    assert failed["status"] == "blocked" and occupied.read_bytes() == b"original"
+    assert not list(root.glob("conflict-*.gjf"))
+    plain = write("plain", selection=first)["candidates"][0]
+    assert "%chk" not in (root / plain["artifact"]["path"]).read_text().lower()

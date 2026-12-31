@@ -43,6 +43,11 @@ class ProjectAnalysisService:
 
         params=request["parameters"]
         engine=request["engine"]
+        checkpoint = params.get("checkpoint", False)
+        if "old_checkpoint" in params or ("checkpoint" in params and engine != "gaussian"):
+            raise ValueError("candidate_requires_new_gaussian_checkpoint_only")
+        if type(checkpoint) is not bool and not (isinstance(checkpoint, str) and checkpoint):
+            raise ValueError("candidate_checkpoint_boolean_or_basename_required")
         freeze = "freeze_coordinates" in params or "modredundant" in params
         if "constraints" in params or (freeze and (
                 params.get("review_only") or "optimization_selection" in params or "optimization_source" in params
@@ -74,6 +79,7 @@ class ProjectAnalysisService:
         else:
             rows = list(candidates(raw, params, sd=sd))
         rejected = 0
+        occupied: set[str] = set()
         with staged_followup_outputs(self, purpose="conformer_input") as reserve:
             for row in rows:
                 if row.get("status") == "blocked":
@@ -81,8 +87,24 @@ class ProjectAnalysisService:
                 elif not metadata.get("review_only") and "duplicate_of" not in row:
                     if freeze:
                         row["frozen_coordinates"] = frozen_coordinates(row, params)
-                    text=writers[engine](row,params)
                     stem=request["output_stem"]+"-"+row["candidate_id"][:16]
+                    if checkpoint:
+                        name = Path(stem).name + ".chk" if checkpoint is True else checkpoint
+                        if name.casefold() in occupied:
+                            raise ValueError("candidate_checkpoint_name_conflict:" + name)
+                        occupied.add(name.casefold())
+                        row["checkpoint_output"] = name
+                    text=writers[engine](row,params)
+                    if checkpoint:
+                        # Check the proposed sibling without reading a large CHK.
+                        # A different launch directory needs a separate check.
+                        target = str(Path(stem).with_name(row["checkpoint_output"]))
+                        try:
+                            with self.files.open_binary(target):
+                                raise ValueError("candidate_checkpoint_name_conflict:" + target)
+                        except ProjectFileError as exc:
+                            if exc.status_code != 404:
+                                raise
                     row["artifact"]=reserve(stem+"."+suffix,text.encode())
                     del row["coordinates"]
         status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"

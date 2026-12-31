@@ -148,12 +148,22 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                 field_registry=build_project_field_registry(), read_task=application.task)
             _ANALYSIS_SERVICES[key] = service
         if arguments.get("operation")=="conformer_inputs":
-            from chem_compute_gaussian.toolkit import candidate_freeze_block, render_gaussian_input
+            from chem_compute_gaussian.toolkit import (
+                candidate_freeze_block,
+                checkpoint_basename,
+                render_gaussian_input,
+            )
             from chem_compute_orca.inputs import conformer_input
 
-            def gaussian(candidate,settings):
+            def gaussian(candidate: JsonDict, settings: JsonDict) -> str:
+                checkpoint = candidate.get("checkpoint_output")
+                if checkpoint is not None and not checkpoint_basename(checkpoint):
+                    raise ValueError("checkpoint_must_be_task_local_basename")
+                if checkpoint and len(str(settings["memory"]).splitlines()) != 1:
+                    raise ValueError("candidate_checkpoint_requires_single_memory_value")
                 freeze = candidate_freeze_block(settings["route"], candidate.get("frozen_coordinates"))
-                return render_gaussian_input("opt",{**candidate,"title":candidate["candidate_id"],"modredundant":freeze,
+                return render_gaussian_input("opt",{**candidate,"title":candidate["candidate_id"],
+                    "checkpoint":checkpoint,"modredundant":freeze,
                     "route":settings["route"],"nprocshared":settings["nprocshared"],"memory":settings["memory"]}).text
 
             return service.conformer_inputs(arguments,{"orca":conformer_input,"gaussian":gaussian})
