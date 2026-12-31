@@ -149,6 +149,9 @@ class WorkbenchProject:
         }
 
 
+_RECEIPT_ACTIONS = frozenset({"submit", "cancel", "recover"})
+
+
 class OperationStore:
     """Use the existing task authority backend, with its existing CAS/history."""
 
@@ -184,7 +187,7 @@ class OperationStore:
         request_id = supplied.get("request_id")
         operation_id = uuid.uuid4().hex
         identity = None
-        if action in {"submit", "cancel"} and request_id is not None:
+        if action in _RECEIPT_ACTIONS and request_id is not None:
             if not isinstance(request_id, str) or not request_id.strip():
                 raise ValueError("invalid_request_id")
             operation_id = hashlib.sha256(f"{self.project_id}:{request_id}".encode()).hexdigest()[:32]
@@ -351,8 +354,8 @@ class OperationStore:
                 key=record.key, schema_ref=OPERATION_SCHEMA, expected_revision=record.revision,
                 recorded_at=datetime.now(UTC), payload={
                     **payload, "updated_at": utc_now(),
-                    "status": "uncertain" if action in {"submit", "cancel"} else "failed",
-                    "error": {"code": "service_interrupted", "reconcile_required": action in {"submit", "cancel"}},
+                    "status": "uncertain" if action in _RECEIPT_ACTIONS else "failed",
+                    "error": {"code": "service_interrupted", "reconcile_required": action in _RECEIPT_ACTIONS},
                 },
             ))
 
@@ -684,7 +687,7 @@ class WorkbenchService:
             "model_calls": False,
         }
 
-    def arguments(self, project: WorkbenchProject, supplied: dict[str, Any]) -> dict[str, Any]:
+    def arguments(self, project: WorkbenchProject, supplied: dict[str, Any], *, action: str = "") -> dict[str, Any]:
         # Local paths come only from the configured project, never the server filesystem.
         forbidden = {
             "project_root",
@@ -731,6 +734,10 @@ class WorkbenchService:
             "project_root": str(project.root),
             "background_monitor": False,
         }
+        if action == "recover" and "selective_dynamics_policy" not in supplied:
+            # The recovery adapter distinguishes an explicit request to
+            # regenerate constraints from the parent's recorded policy.
+            arguments.pop("selective_dynamics_policy", None)
         local_paths = {
             "input_file",
             "tpr_path",
@@ -770,7 +777,7 @@ class WorkbenchService:
             # The launch profile may come from the newest job. Only an
             # explicit engine selector should narrow a mixed project listing.
             supplied = {"engine": None, **supplied}
-        arguments = self.arguments(project, supplied)
+        arguments = self.arguments(project, supplied, action=action)
         return project.application.call(action, arguments)
 
     def call(
@@ -796,9 +803,7 @@ class WorkbenchService:
         if action not in TASK_ACTIONS:
             raise ValueError("unsupported_task_action")
         supplied = dict(supplied)
-        if action == "recover":
-            supplied.setdefault("new_task_id", "workbench-" + uuid.uuid4().hex[:16])
-        arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id})
+        arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id}, action=action)
         # A single task URL is not a confirmation for the project batch action.
         if action == "cancel" and "tasks" in arguments:
             raise ValueError("single_task_cancel_required")
@@ -811,6 +816,9 @@ class WorkbenchService:
             if not accepted:
                 self._pending.release()
                 return receipt
+            if action == "recover" and "new_task_id" not in supplied:
+                # Keep generated child IDs out of the caller's replay digest.
+                arguments["new_task_id"] = "workbench-" + receipt["operation_id"][:16]
             try:
                 self._executor.submit(self._operate, project, store, receipt["operation_id"], action, arguments)
             except RuntimeError:
@@ -840,7 +848,7 @@ class WorkbenchService:
             uncertain = (
                 result.get("status") in {"uncertain", "submission_unknown", "cancel_unconfirmed"}
                 or result.get("submission_uncertain") is True
-                or (action in {"submit", "cancel"} and result.get("persistence_status") == "failed")
+                or (action in _RECEIPT_ACTIONS and result.get("persistence_status") == "failed")
             )
             store.update(
                 operation_id,
@@ -853,9 +861,9 @@ class WorkbenchService:
         except Exception as exc:
             store.update(
                 operation_id,
-                status="uncertain" if action in {"submit", "cancel"} else "failed",
+                status="uncertain" if action in _RECEIPT_ACTIONS else "failed",
                 error={"code": type(exc).__name__, "message": str(exc)[:1000],
-                       "reconcile_required": action in {"submit", "cancel"}},
+                       "reconcile_required": action in _RECEIPT_ACTIONS},
                 completed_at=utc_now(),
             )
         finally:

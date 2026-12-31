@@ -531,3 +531,28 @@ def test_output_preview_refuses_binary_and_revalidation_race(setup):
             response = client.get(url, params={"sha256": digest, "calculation_id": "first"})
             assert response.status_code == code
             assert content not in response.content
+
+
+def test_recovery_policy_is_an_explicit_operation_not_a_parent_default(setup):
+    service, project, application = setup
+    application.task = lambda task_id: {"context": {"engine": "vasp",
+        "selective_dynamics_policy": {"source": "parent"}}}
+    base = {"recovery_mode": "final_geometry", "incar_overrides": {"NSW": 60},
+            "new_task_id": "next", "request_id": "recovery"}
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/selected/recover"
+        first = client.post(url, json={"arguments": base}).json()
+        assert client.post(url, json={"arguments": base}).json()["operation_id"] == first["operation_id"]
+        changed = {**base, "selective_dynamics_policy": None}
+        assert client.post(url, json={"arguments": changed}).status_code == 400
+        for key, policy in (("null", None), ("new", {"source": "explicit"})):
+            args = {**base, "selective_dynamics_policy": policy, "request_id": key}
+            assert client.post(url, json={"arguments": args}).status_code == 202
+    by_id = {args["request_id"]: args for action, args in application.calls if action == "recover"}
+    assert set(by_id) == {"recovery", "null", "new"}
+    assert "selective_dynamics_policy" not in by_id["recovery"]
+    assert by_id["null"]["selective_dynamics_policy"] is None
+    assert by_id["new"]["selective_dynamics_policy"] == {"source": "explicit"}
+    for arguments in by_id.values():
+        assert arguments["incar_overrides"] == {"NSW": 60}
+        assert arguments["new_task_id"] == "next"

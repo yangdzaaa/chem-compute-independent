@@ -1421,3 +1421,91 @@ def test_vasp_final_geometry_preserves_constraints_and_blocks_electronic_restart
     inputs["INCAR"] = b"ISTART=1\n"
     with pytest.raises(ValueError, match="vasp_final_geometry_electronic_restart_requires_specialized_route"):
         app.engines["vasp"].final_geometry_inputs(inputs, output, {})
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_workbench_recovery_replays_one_child_across_mcp(application, engine):
+    import time
+
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.project_task_store import save_task_event
+    from chem_compute_ops.workbench_api import create_workbench_app
+    from chem_compute_ops.workbench_service import WorkbenchProject, WorkbenchService
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        start_mcp_server,
+    )
+    from starlette.testclient import TestClient
+
+    app, runtime, root, evidence = application
+
+    def denied(*args, **kwargs):
+        pytest.fail("Recovery must not execute or stage remote jobs")
+
+    runtime.executor = runtime.transfer = runtime.snapshot_executor = denied
+    draft = root / "inputs/water.gjf"
+    if engine == "orca":
+        draft = root / "inputs/water.inp"
+        draft.write_text("! HF STO-3G SP\n%maxcore 256\n* xyz 0 1\nO 0 0 0\nH 0 0 .95\nH .9 0 -.3\n*\n")
+    original = draft.read_bytes()
+    for task_id, job, status in (("stable", "123", "completed"), ("timed", "124", "timeout")):
+        result = app.call("prepare", {"task_id": task_id, "engine": engine, "execute": True,
+            "input_path": "inputs/" + draft.name, "input_file": draft.name,
+            "display_name": "water", "remote_name": "water_" + task_id})
+        assert result["status"] == "prepared", result
+        key, _ = app.hydrate({"task_id": task_id})
+        save_task_event(key, action="submit", result={"status": "submitted", "job_id": job})
+        save_task_event(key, action="status", result={"status": status, "job_id": job,
+            "scheduler_terminal_confirmed": True})
+        (Path(app.task(task_id)["context"]["workdir"]) / "progress.log").write_text(status)
+
+    def snapshots():
+        return {key: (app.task(key)["event_id"], {p.name: file_identity(p) for p in
+            Path(app.task(key)["context"]["workdir"]).iterdir() if p.is_file()}) for key in ("stable", "timed")}
+
+    before = snapshots()
+    draft.write_text("edited after submission")
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    project = WorkbenchProject(root, files, app)
+    service = WorkbenchService([project], evidence_root=evidence, stores={project.id: app.durable_store},
+        static_root=Path(__file__).resolve().parents[3] / "apps/research_workbench")
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/"
+
+        def action(suffix, **arguments):
+            handle = client.post(url + suffix, json={"arguments": arguments}).json()
+            for _ in range(500):
+                receipt = client.get("/api/operations/" + handle["operation_id"]).json()
+                if receipt["status"] not in {"accepted", "running"}:
+                    assert receipt["status"] == "completed", receipt
+                    return receipt["result"]
+                time.sleep(0.01)
+            pytest.fail("workbench operation did not finish")
+
+        request = {"recovery_mode": "original", "request_id": "one-click"}
+        first = action("timed/recover", **request)
+        assert first["status"] == "inputs_recovered" and first["submission_performed"] is False
+        assert action("timed/recover", **request) == first
+        child = first["task_id"]
+        assert (Path(first["workdir"]) / draft.name).read_bytes() == original
+        event = app.task(child)["event_id"]
+        with start_mcp_server("compute", env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+            "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+        }) as process:
+            initialize_mcp(process)
+            replay = call_mcp_tool(process, "chem_compute_project_recover", {
+                "project_root": str(root), "task_id": "timed", "new_task_id": child,
+                "recovery_mode": "original", "execute": True,
+            }, 2)
+        assert replay["status"] == "inputs_recovered" and not replay["submission_performed"], replay
+        assert app.task(child)["event_id"] == event
+        for step in ("check", "prepare"):
+            response = action(f"{child}/{step}")
+            assert response["status"] == "prepared", response
+        rows = {row["task_id"]: row for row in client.get(url).json()["tasks"]}
+        assert set(rows) == {"stable", "timed", child}
+        assert rows[child]["lineage"]["parent_calculation_id"] == rows["timed"]["calculation_id"]
+        assert rows[child]["can_submit"] and not rows[child].get("job_ids")
+        assert snapshots() == before
