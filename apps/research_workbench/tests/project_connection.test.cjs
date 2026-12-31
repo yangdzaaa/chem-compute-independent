@@ -276,3 +276,19 @@ test("clearing a project releases each old Plotly chart before removing its DOM"
   context.renderScientificFigures();
   assert.deepEqual(order, ["a", "b", "remove"]);
 });
+
+test("a result frame only rereads its own or unscoped projection updates", async () => {
+  const h = harness();
+  const loaded = h.context.switchProject("first");
+  h.requests[0].finish(h.payload("A"));
+  await loaded;
+  const update = h.streams[0].listeners["projection.updated"];
+  update({ data: JSON.stringify({ project_id: "second" }) });
+  assert.equal(h.requests.length, 1);
+  update({ data: JSON.stringify({ project_id: "first" }) });
+  assert.equal(h.requests.length, 2);
+  h.requests[1].finish(h.payload("A2"));
+  update({ data: "{}" });
+  assert.equal(h.requests.length, 3);
+  h.requests[2].finish(h.payload("A3"));
+});

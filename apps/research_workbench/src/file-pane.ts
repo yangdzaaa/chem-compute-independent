@@ -235,6 +235,11 @@ export class FilePane {
       const selected = [...this.browser.selectedItems()];
       return selected.length > 0 && selected.every(item => item.type !== "directory");
     };
+    const analysisFile = () => {
+      const items = [...this.browser.selectedItems()];
+      const item = items.length === 1 && items[0].type !== "directory" ? items[0] : null;
+      return item && /\.(?:out|log|json|cube|cub)$/i.test(item.path) ? item.path : "";
+    };
     const actions: Record<string, { label: string; execute: () => unknown; isEnabled?: () => boolean; caption?: string }> = {
       "file-open": { label: "打开", execute: async () => {
         const items = [...this.browser.selectedItems()];
@@ -245,6 +250,17 @@ export class FilePane {
           for (const item of items) this.previewFile ? this.previewFile(item.path) : this.docs.openOrReveal(item.path);
         }
       } },
+      "file-analysis": {
+        label: "在高级分析中读取磁盘结果", isEnabled: () => !!analysisFile(),
+        execute: () => {
+          const path = analysisFile();
+          if (!path) return;
+          const url = new URL("./analysis.html", location.href);
+          url.searchParams.set("project", api.project.id);
+          url.searchParams.set("file", this.services.contents.localPath(path));
+          window.open(url.href, "_blank", "noopener");
+        }
+      },
       "file-rename": { label: "重命名", execute: () => this.browser.rename() },
       "file-cut": { label: "剪切", execute: () => this.browser.cut() },
       "file-copy": { label: "复制", isEnabled: filesOnly, caption: "仅复制文件；目录可剪切移动或重命名。", execute: () => this.browser.copy() },
@@ -269,7 +285,7 @@ export class FilePane {
     });
     this.menu = new Menu({ commands: this.commands });
     this.menu.addClass("jp-ThemedContainer");
-    for (const id of ["file-open", "file-structure", "file-parameters", "file-rename", "file-cut", "file-copy", "file-paste", "file-duplicate", "file-download", "file-delete"]) this.menu.addItem({ command: id });
+    for (const id of ["file-open", "file-analysis", "file-structure", "file-parameters", "file-rename", "file-cut", "file-copy", "file-paste", "file-duplicate", "file-download", "file-delete"]) this.menu.addItem({ command: id });
     this.browser.node.addEventListener("contextmenu", event => {
       event.preventDefault(); this.menu.open(event.clientX, event.clientY);
     });

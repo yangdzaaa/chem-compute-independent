@@ -1,0 +1,89 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const script = fs.readFileSync(path.join(__dirname, "../analysis.js"), "utf8");
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function open(query) {
+  const elements = {}, calls = [];
+  function get(id) {
+    return elements[id] ||= {
+      value: "", listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; },
+      add() {}, append() {}, replaceChildren() {}
+    };
+  }
+  const location = new URL("http://localhost/analysis.html?project=A&" + query);
+  const context = vm.createContext({ location, URL, URLSearchParams, Option: class {},
+    history: { replaceState() {} }, document: { getElementById: get },
+    window: { addEventListener() {}, confirm: () => false },
+    fetch: async (url, init) => {
+      if (!init) return { json: async () => ({ projects: ["A","B"].map(id => ({id, name:"same", root:id})) }) };
+      const body = JSON.parse(init.body);
+      calls.push({ url, body });
+      const doc = { analysis_id:"analysis.a", engine:"orca", data:{ atomnos:[1] } };
+      const binding = { project_id:"A", engine:"orca", analysis_id:doc.analysis_id };
+      const result = body.operation === "from_task" ? { result:doc, analysis_binding:{...binding, task_id:body.task_id} }
+        : body.operation === "import" ? { document:doc, analysis_binding:{...binding, source_path:body.source_path} }
+        : body.operation === "load" ? { document:doc, sha256:"version1" } : { result:{} };
+      return { ok:true, status:200, json:async () => result };
+    } });
+  vm.runInContext(script, context);
+  await tick();
+  return { get, calls, context };
+}
+
+test("recorded task arrays stay bound to their project and drafts survive switching", async () => {
+  const {get,calls,context} = await open("task=task%2B1");
+  assert.equal(calls[0].body.task_id, "task+1");
+  assert.equal(calls[0].body.engine, undefined);
+  assert.equal(get("engine").value, "orca");
+  get("operation").value = "scene";
+  const body = context.requestBody();
+  assert.equal(body.analysis_binding.project_id, "A");
+  assert.equal(body.document, undefined);
+  get("document").value = "unsaved";
+  assert.throws(() => context.requestBody(), /已编辑/);
+  get("project").value = "B"; context.changeProject();
+  assert.equal(get("task").value, "");
+  assert.equal(get("document").value, "");
+  assert.ok(!get("workbench").href.includes("task="));
+  get("operation").value = "scene";
+  assert.equal(context.requestBody().analysis_binding, undefined);
+  get("project").value = "A"; context.changeProject();
+  assert.equal(get("document").value, "unsaved");
+  assert.equal(calls.length, 1);
+});
+
+test("entry URLs only read explicitly scoped results; historical and ambiguous links do not auto-run", async () => {
+  for (const query of ["task=same&history=1","task=same&file=other.out","file=script.sh"])
+    assert.equal((await open(query)).calls.length, 0);
+  for (const [file, operation] of [["a + b.log","import"],["a.out","import"],["series.plot.json","load"],["a.cube","field"]]) {
+    const {calls,get,context} = await open("file=" + encodeURIComponent(file) + "&output_path=not-allowed");
+    assert.equal(calls.length, 1);
+    const {body,url} = calls[0];
+    assert.equal(url, "/api/projects/A/analysis");
+    assert.equal(body.operation, operation);
+    assert.equal(body.source_path || body.path, file);
+    assert.equal(body.output_path, undefined);
+    if (file === "a.out") {
+      get("operation").value = "tables";
+      assert.equal(context.requestBody().analysis_binding.source_path, file);
+      get("source").value = "stale.out";
+      assert.throws(() => context.requestBody(), /来源/);
+    }
+  }
+});
+
+test("late analysis response cannot overwrite a draft after A to B to A", async () => {
+  const {get,context} = await open("");
+  let complete;
+  context.fetch = () => new Promise(resolve => { complete = resolve; });
+  const load = context.execute({operation:"load", path:"old.scene.json"});
+  for (const project of ["B","A"]) { get("project").value = project; context.changeProject(); }
+  get("document").value = "draft";
+  complete({ok:true,status:200,json:async () => ({document:{old:true},sha256:"obsolete"})});
+  await load;
+  assert.equal(get("document").value,"draft");
+});

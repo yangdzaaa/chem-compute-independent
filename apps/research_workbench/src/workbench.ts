@@ -8,7 +8,7 @@ import { FilePane } from "./file-pane";
 import { StructurePane } from "./structure-pane";
 import { ParametersPane } from "./parameters-pane";
 import { TasksPane } from "./tasks-pane";
-import { Project, ProjectCatalog, ReadIssue, TaskOverview, WorkbenchApi, errorText, requestJson } from "./api";
+import { Project, ProjectCatalog, ReadIssue, TaskOverview, WorkbenchApi, errorText, requestJson, taskOverviewReader } from "./api";
 import { HubPane, projectLabel } from "./hub-pane";
 
 type View = "hub" | "files" | "structure" | "parameters" | "tasks" | "results";
@@ -49,6 +49,7 @@ class Workbench {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly hub: HubPane;
   private readonly availability = document.createElement("p");
+  private readonly readOverview = taskOverviewReader();
   private overview: TaskOverview = { tasks: [] };
   private refreshing: Promise<void> | null = null;
   private refreshRequested = false;
@@ -57,6 +58,7 @@ class Workbench {
   private view: View = "hub";
   private eventStream: EventSource | null = null;
   private resultKey = "";
+  private resultSelection?: { task: string; history: boolean };
 
   constructor(readonly root: HTMLElement, private catalog: Project[], initialError?: string) {
     root.replaceChildren(); root.className = "wb-shell";
@@ -68,6 +70,13 @@ class Workbench {
     const add = document.createElement("button"); add.textContent = "添加项目"; add.onclick = () => { this.show("hub"); this.hub.showAdd(); };
     this.analysis.textContent = "高级分析与出图";
     this.analysis.href = "./analysis.html";
+    window.addEventListener("message", event => {
+      if (event.origin !== location.origin || event.source !== this.results.contentWindow ||
+          this.view !== "results" || event.data?.type !== "chem-result-scope" ||
+          event.data.project !== this.active?.api.project.id || typeof event.data.task !== "string") return;
+      this.resultSelection = { task: event.data.task, history: event.data.history === true };
+      this.syncLocation();
+    });
     header.append(title, this.projects, add, this.projectPath, this.analysis, this.connection);
     const navigation = document.createElement("nav"); navigation.className = "wb-tabs"; navigation.setAttribute("aria-label", "项目工作步骤");
     for (const [id, label] of [["hub", "全部项目 / 任务总览"], ["files", "项目文件"], ["tasks", "检查 · 提交 · 跟踪"], ["results", "结果与历史"]] as [View, string][]) {
@@ -208,12 +217,20 @@ class Workbench {
       if (workspace?.tasks.taskId) url.searchParams.set("task", workspace.tasks.taskId);
       else url.searchParams.delete("task");
     }
+    if (workspace && this.view === "results" && this.resultSelection) {
+      const selected = this.resultSelection;
+      if (selected.task) analysis.searchParams.set("task", selected.task);
+      else analysis.searchParams.delete("task");
+      if (selected.history) analysis.searchParams.set("history", "1");
+    }
     if (current.href !== location.href) history.replaceState(null, "", current);
     this.analysis.href = analysis.href;
   }
 
   private show(view: View): void {
+    const enteringHub = view === "hub" && this.view !== "hub";
     this.view = view;
+    if (enteringHub) { this.hub.refreshing(); void this.refreshHub(); }
     for (const [id, button] of this.tabs) button.setAttribute("aria-pressed", String(id === view || id === "files" && isFileView(view)));
     this.hub.node.hidden = view !== "hub"; this.content.hidden = view === "hub" || view === "results"; this.results.hidden = view !== "results";
     this.projects.value = view === "hub" ? "" : this.active?.api.project.id || "";
@@ -267,6 +284,8 @@ class Workbench {
     const key = `${this.active.api.project.id}/${this.active.tasks.taskId || ""}`;
     if (this.resultKey === key) return;
     this.resultKey = key;
+    this.resultSelection = undefined;
+    this.syncLocation();
     const url = new URL("/results/index.html", location.origin);
     url.searchParams.set("api_base", "/"); url.searchParams.set("project", this.active.api.project.id);
     if (this.active.tasks.taskId) url.searchParams.set("task", this.active.tasks.taskId);
@@ -372,7 +391,11 @@ class Workbench {
   }
 
   private async loadHub(): Promise<void> {
-      const [catalog, tasks] = await Promise.allSettled([requestJson<ProjectCatalog>("/api/projects"), requestJson<TaskOverview>("/api/tasks")]);
+      const includeTasks = this.view === "hub";
+      const [catalog, tasks] = await Promise.allSettled([
+        requestJson<ProjectCatalog>("/api/projects?view=mounts"),
+        includeTasks ? this.readOverview() : Promise.resolve(this.overview)
+      ]);
       const failures: string[] = [];
       if (catalog.status === "fulfilled" && Array.isArray(catalog.value.projects)) {
         const issues = catalog.value.catalog_errors || [];
@@ -381,6 +404,7 @@ class Workbench {
         this.updateCatalog(projects);
       }
       else failures.push(`项目列表：${catalog.status === "rejected" ? errorText(catalog.reason) : "响应缺少项目列表"}`);
+      if (!includeTasks) { this.hub.update(this.catalog, this.overview); return; }
       if (tasks.status === "fulfilled" && Array.isArray(tasks.value.tasks)) {
         const issues = tasks.value.project_errors || [], globalIssues = issues.filter(issue => !issue.project_id);
         if (globalIssues.length) failures.push(`任务来源读取未完成：${globalIssues.map(issueText).join("；")}`);
@@ -456,7 +480,7 @@ class Workbench {
 async function main(): Promise<void> {
   const root = document.getElementById("workbench-root")!;
   try {
-    const response = await fetch("/api/projects", { cache: "no-store" });
+    const response = await fetch("/api/projects?view=mounts", { cache: "no-store" });
     if (!response.ok) throw new Error(`项目列表 HTTP ${response.status}`);
     const data = await response.json();
     if (!Array.isArray(data.projects)) throw new Error("项目列表响应缺少 projects。");

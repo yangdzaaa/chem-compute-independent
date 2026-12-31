@@ -35,6 +35,29 @@ export async function requestJson<T>(url: string, method = "GET", body?: unknown
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
+  return responseJson<T>(response);
+}
+
+// Only reuse this page's last complete read, and only after fresh authority validation.
+export function taskOverviewReader() {
+  let snapshot: { tag: string; data: TaskOverview } | undefined;
+  return async (): Promise<TaskOverview> => {
+    const previous = snapshot;
+    const response = await fetch("/api/tasks", {
+      cache: "no-store", credentials: "same-origin",
+      headers: previous ? { "If-None-Match": previous.tag } : undefined
+    });
+    const tag = response.headers.get("ETag");
+    if (response.status === 304 && previous && previous.tag === tag) {
+      return { ...previous.data, observed_at: response.headers.get("X-Workbench-Observed-At") || previous.data.observed_at };
+    }
+    const data = await responseJson<TaskOverview>(response);
+    snapshot = tag && Array.isArray(data?.tasks) && !data.project_errors?.length ? { tag, data } : undefined;
+    return data;
+  };
+}
+
+async function responseJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     const detail = typeof data.detail === "object" && data.detail ? { ...data, ...data.detail }

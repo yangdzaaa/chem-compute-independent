@@ -3,14 +3,14 @@ const $ = id => document.getElementById(id);
 const labels = {
   fragment_energies:"多碎片相互作用与结合能",
   import:"导入完整结果",from_task:"复用已有任务分析",tables:"科学量与张量表",orbitals:"轨道与能隙",trajectory:"轨迹与反应坐标",
-  uv_vis:"UV-Vis 光谱",raman:"Raman 光谱",vibration:"生成振动动画场景",scene:"生成分子场景",
+  ir:"红外光谱",uv_vis:"UV-Vis 光谱",raman:"Raman 光谱",vibration:"生成振动动画场景",scene:"生成分子场景",
   load:"读取共享文档",save:"保存共享文档",revisions:"文件历史",restore:"恢复文件版本",
   render:"导出场景图片",plot_export:"导出科学图",animation:"导出动画 GIF",sequence:"导出逐帧图片",field:"读取 CUBE 场",profile:"一维剖面",
   slice:"二维切片与等高线",slice_export:"导出切片图",combine:"格点运算",integrate:"积分与电荷位移",isosurface:"等值面",
   wavefunction:"波函数信息",multiwfn:"Multiwfn 高级分析",export_data:"导出科学数据",capabilities:"可用分析能力"
 };
 const examples = {
-  uv_vis:{fwhm:.2,axis:"eV",peak_shape:"gaussian",samples:1001},
+  ir:{fwhm:16},uv_vis:{fwhm:.2,axis:"eV",peak_shape:"gaussian",samples:1001},
   raman:{fwhm:16,laser_wavelength_nm:532,temperature_k:298.15,activity_convention:"static"},
   vibration:{mode_index:0,amplitude_angstrom:.3,frame_count:24},trajectory:{coordinate:[0,1]},
   profile:{start:[0,0,0],end:[1,1,1],samples:101},
@@ -20,7 +20,9 @@ const examples = {
 // Revisions belong to one file in one project. Drafts live in this tab only.
 const drafts = new Map();
 const entry = new URLSearchParams(location.search);
-const fields = ["operation", "engine", "source", "path", "output", "stem", "parameters", "options", "document"];
+const fields = ["operation", "engine", "task", "source", "path", "output", "stem", "parameters", "options", "document"];
+const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
+let analysisBinding = null, generation = 0;
 let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
 function chooseOperation(){
@@ -80,17 +82,22 @@ function updateControls(){
   for (const id of fields) $(id).disabled = pending || !active;
   $("run").disabled = pending || !active;
   $("save").disabled = pending || !active || !path || !$("document").value.trim();
+  $("origin").textContent = analysisBinding
+    ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path} · 科学结论待复核。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
+    : "";
   $("binding").textContent = revision
     ? `读取版本 ${revision.path} · SHA-256 ${revision.hash}${path !== revision.path ? " · 新路径仅允许新建文件" : ""}`
     : "尚未读取文件版本，仅允许新建文件。";
 }
 function changeProject(){
+  generation++;
   if (active) drafts.set(active, {
-    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText,
+    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding,
   });
   active = $("project").value;
   const draft = drafts.get(active);
   drafts.delete(active);
+  analysisBinding = draft?.analysisBinding || null;
   revision = draft?.revision || null;
   savedText = draft?.savedText || "";
   for (const id of fields) $(id).value = draft?.values[id] ?? ({operation:"import", engine:"gaussian"}[id] || "");
@@ -100,11 +107,14 @@ function changeProject(){
   $("status").textContent = draft ? "已恢复本项目草稿" : "";
   $("result").textContent = active ? "请选择操作。" : "请选择项目和操作。";
   const url = new URL(location.href);
-  if (active && entry.get("project") === active && entry.get("task")) url.searchParams.set("task", entry.get("task"));
-  else url.searchParams.delete("task");
+  for (const key of ["task","file","history"]) {
+    if (active && entry.get("project") === active && entry.get(key)) url.searchParams.set(key, entry.get(key));
+    else url.searchParams.delete(key);
+  }
   if (active) url.searchParams.set("project",active);
   else url.searchParams.delete("project");
   history.replaceState(null,"",url);
+  url.searchParams.delete("file"); url.searchParams.delete("history");
   $("workbench").href = "./" + url.search;
   updateControls();
 }
@@ -129,6 +139,22 @@ function requestBody(){
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
     if ($(id).value.trim()) body[key] = $(id).value.trim();
+  if (body.operation === "from_task") {
+    const id = $("task").value.trim();
+    if (id && body.task_id && body.task_id !== id) throw new Error("任务来源冲突。");
+    body.task_id = id || body.task_id;
+    if (!body.task_id) throw new Error("请选择已分析任务。");
+    delete body.engine; // Read the engine from the selected authority record.
+  }
+  if (molecularViews.has(body.operation) && analysisBinding && !body.path) {
+    if ($("document").value !== savedText) throw new Error("文档已编辑，请另存后按路径读取。");
+    if (body.engine !== analysisBinding.engine ||
+        (analysisBinding.task_id && analysisBinding.task_id !== $("task").value.trim()) ||
+        (analysisBinding.source_path && analysisBinding.source_path !== body.source_path))
+      throw new Error("来源已切换，请先重新读取。");
+    delete body.source_path;
+    body.analysis_binding = analysisBinding;
+  }
   if (["field","profile","slice","integrate","isosurface","combine"].includes(body.operation))
     body.field_path = body.source_path;
   if (body.operation === "restore") {
@@ -138,7 +164,7 @@ function requestBody(){
   }
   return body;
 }
-async function refreshRestoredDocument(project, path, receipt) {
+async function refreshRestoredDocument(project, path, receipt, epoch) {
   // A second writer may save between restore and readback. Never bind its hash
   // to this tab's old document or replay the restore operation.
   revision = null;
@@ -148,7 +174,7 @@ async function refreshRestoredDocument(project, path, receipt) {
       body:JSON.stringify({operation:"load", path})
     });
     const data = await response.json();
-    if (active !== project) return;
+    if (active !== project || epoch !== generation) return;
     if (!response.ok || !receipt.hash || data.sha256 !== receipt.hash ||
         !data.document || typeof data.document !== "object" || Array.isArray(data.document)) {
       throw new Error("restored_version_unconfirmed");
@@ -157,7 +183,7 @@ async function refreshRestoredDocument(project, path, receipt) {
     revision = {path, hash:data.sha256};
     $("status").textContent = "历史版本已恢复，编辑内容已同步";
   } catch {
-    if (active === project) {
+    if (active === project && epoch === generation) {
       $("status").textContent = "已执行恢复，但未核实当前文件版本。编辑内容已保留，请重新读取，勿重复恢复。";
     }
   }
@@ -166,7 +192,7 @@ async function execute(body){
   if (pending || !active) return;
   if (["load","import","from_task","restore"].includes(body.operation) && $("document").value !== savedText
       && !window.confirm("读取新文档可能覆盖未保存的编辑。继续读取？")) return;
-  const project = active;
+  const project = active, epoch = generation;
   pending=true;
   updateControls();
   clearResults();
@@ -175,20 +201,38 @@ async function execute(body){
     const response=await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const result=await response.json();
-    if (active !== project) return;
+    if (active !== project || epoch !== generation) return;
     if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
       return;
     }
-    if(!response.ok || result.status==="blocked") throw new Error(JSON.stringify(result));
-    $("result").textContent=JSON.stringify(result,null,2);
-    if (body.operation === "restore" && result.status === "restored") {
-      await refreshRestoredDocument(project, body.path, result);
+    if (!response.ok && body.operation === "from_task") {
+      $("status").textContent = "未取得可复用的完整分子数据。可回工作台查看已有结果，或选择本地输出文件导入。";
+      $("result").textContent = JSON.stringify(result,null,2);
       return;
     }
-    if (result.document) {
-      savedText = $("document").value = JSON.stringify(result.document,null,2);
+    if(!response.ok || result.status==="blocked") throw new Error(JSON.stringify(result));
+    $("result").textContent=JSON.stringify(result,null,2);
+    if (["restore","save","load","import","from_task"].includes(body.operation)) analysisBinding = null;
+    if (body.operation === "restore" && result.status === "restored") {
+      await refreshRestoredDocument(project, body.path, result, epoch);
+      return;
+    }
+    const loaded = body.operation === "from_task" ? result.result : result.document;
+    if (loaded) {
+      if (result.analysis_binding) {
+        const binding = result.analysis_binding;
+        if (binding.project_id !== project || binding.analysis_id !== loaded.analysis_id || binding.engine !== loaded.engine ||
+            binding.task_id !== body.task_id || binding.source_path !== (body.operation === "import" ? body.source_path : undefined))
+          throw new Error("来源与当前项目不一致。");
+        analysisBinding = binding;
+        $("task").value = binding.task_id || "";
+        $("path").value = "";
+        $("source").value = binding.source_path || "";
+      }
+      if (["orca","gaussian"].includes(loaded.engine)) $("engine").value = loaded.engine;
+      savedText = $("document").value = JSON.stringify(loaded,null,2);
       revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256} : null;
     } else if (result.sha256 && body.operation==="save") {
       revision = {path:body.path,hash:result.sha256};
@@ -222,7 +266,7 @@ async function execute(body){
       $("status").textContent = "已完成";
     }
   }catch(error){
-    if (active === project) {
+    if (active === project && epoch === generation) {
       $("status").textContent="操作未完成，编辑内容已保留";
       $("result").textContent=String(error);
     }
@@ -235,7 +279,7 @@ function submit(build){
 $("analysis-form").addEventListener("submit",event=>{event.preventDefault();submit(requestBody);});
 $("save").addEventListener("click",()=>submit(saveRequest));
 updateControls();
-void fetch("/api/projects").then(r=>r.json()).then(catalog=>{
+void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
   for(const project of catalog.projects || []) {
     const option = new Option(`${project.name} · ${project.root}`,project.id);
     option.disabled = project.availability === "unavailable";
@@ -248,4 +292,26 @@ void fetch("/api/projects").then(r=>r.json()).then(catalog=>{
   }
   $("project").value=selected || "";
   changeProject();
+  if (!active) return;
+  const task = entry.get("task"), file = entry.get("file");
+  if (task && file) { $("status").textContent = "任务与文件不可同时作为来源，请重新选择。"; return; }
+  if (task) {
+    $("task").value = task;
+    $("operation").value = "from_task"; chooseOperation();
+    if (entry.get("history")) {
+      $("status").textContent = "历史或待核对结果，未自动切换到当前任务记录。执行将读取当前已分析记录。";
+      return;
+    }
+    submit(requestBody);
+  } else if (file) {
+    if (/\.json$/i.test(file)) {
+      $("operation").value = "load"; $("path").value = file;
+    } else if (/\.cub(?:e)?$/i.test(file)) {
+      $("operation").value = "field"; $("source").value = file;
+    } else if (/\.(log|out)$/i.test(file)) {
+      $("operation").value = "import"; $("source").value = file;
+      $("engine").value = /\.out$/i.test(file) ? "orca" : "gaussian";
+    } else { $("status").textContent = "请选择已保存的分析文档、计算输出或 CUBE 文件。"; return; }
+    chooseOperation(); submit(requestBody);
+  }
 }).catch(error=>{$("status").textContent="无法读取项目："+String(error);});

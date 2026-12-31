@@ -6,11 +6,13 @@
 <body><main>
 <nav><a id="workbench" href="./">返回项目工作台</a></nav>
 <h1>高级分析与出图</h1><p>读取项目中的计算结果，保存分析、图形与场景。人和 Agent 可接续编辑同一文件。</p>
+<p id="origin" class="hint" role="status"></p>
 <form id="analysis-form">
 <div class="fields">
 <label>项目<select id="project" required><option value="">请选择项目</option></select></label>
 <label>操作<select id="operation"></select></label>
 <label>计算引擎<select id="engine"><option value="gaussian">Gaussian</option><option value="orca">ORCA</option></select></label>
+<label>已分析任务<input id="task" placeholder="选择任务后自动带入"></label>
 <label>原始结果路径<input id="source" placeholder="03_计算/water/water.out"></label>
 <label>分析或场景文件<input id="path" placeholder="04_分析/water.analysis.json"></label>
 <label>保存到<input id="output" placeholder="04_分析/water.scene.json"></label>

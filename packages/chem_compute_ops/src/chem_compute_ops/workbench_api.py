@@ -118,7 +118,7 @@ def _analysis_request(project: WorkbenchProject, body: dict[str, Any]) -> dict[s
 
 
 def _run_analysis(project: WorkbenchProject, body: dict[str, Any]) -> dict[str, Any]:
-    result = project.analysis.execute(_analysis_request(project, body))
+    result: dict[str, Any] = project.analysis.execute(_analysis_request(project, body))
     if body.get("operation") not in ("from_task", "import") or body.get("output_path"):
         return result
     document = result.get("document" if body["operation"] == "import" else "result")
@@ -153,7 +153,11 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         items = []
         from .workbench_projection import workbench_projection_path
 
+        mounts_only = request.query_params.get("view") == "mounts"
         for row in service.project_summaries():
+            if mounts_only:
+                items.append(row)
+                continue
             item = {
                 **row,
                 "title": row["name"],
@@ -195,8 +199,24 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             }
         )
 
-    async def task_overview(_request: Request) -> Response:
-        return JSONResponse(await run_in_threadpool(service.task_overview))
+    def overview_response(validator: str | None) -> Response:
+        # Re-read authority on every poll, including monitor age and source failures.
+        # Only the observation clock may differ for a matching page snapshot.
+        data = service.task_overview()
+        headers = {"Cache-Control": "private, no-store"}
+        if not data.get("project_errors"):
+            payload = {key: value for key, value in data.items() if key != "observed_at"}
+            digest = hashlib.sha256(service.instance_id.encode())
+            digest.update(JSONResponse(payload).body)
+            tag = f'W/"{digest.hexdigest()}"'
+            headers["ETag"] = tag
+            headers["X-Workbench-Observed-At"] = data["observed_at"]
+            if validator == tag:
+                return Response(status_code=304, headers=headers)
+        return JSONResponse(data, headers=headers)
+
+    async def task_overview(request: Request) -> Response:
+        return await run_in_threadpool(overview_response, request.headers.get("if-none-match"))
 
     async def configuration(request: Request) -> Response:
         from .workbench_configuration import configuration_snapshot, configure_project

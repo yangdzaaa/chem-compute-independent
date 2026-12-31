@@ -468,3 +468,54 @@ def test_discovery_retries_transient_factory_failure_without_service_restart(hub
     assert service.project_summary(project_id)["error"] is None
     assert project_id not in service._mount_failures
     service.close()
+
+
+def test_mounts_view_skips_results_without_changing_default_catalog(hub, tmp_path, monkeypatch):
+    from chem_compute_ops.workbench_api import ProjectionFileStore
+
+    service, _ = hub
+    root = tmp_path / "existing"
+    root.mkdir()
+    service.add_project(str(root))
+    monkeypatch.setattr(service, "start", lambda: None)
+    reads = []
+
+    def missing_projection(store):
+        reads.append(store)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(ProjectionFileStore, "read", missing_projection)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        compact = client.get("/api/projects?view=mounts").json()
+        assert not reads
+        assert compact["projects"] == service.project_summaries()
+        full = client.get("/api/projects").json()
+        assert len(reads) == 1
+        assert full["default_project"] == compact["default_project"]
+        assert full["projects"][0]["title"] == "existing"
+
+
+def test_overview_revalidates_authority_and_monitor_before_304(hub, monkeypatch):
+    service, _ = hub
+    monkeypatch.setattr(service, "start", lambda: None)
+    task = {"task_id": "same", "project_id": "first", "monitor": {"stale": False}}
+    data = {"tasks": [task], "observed_at": "first", "project_errors": []}
+    monkeypatch.setattr(service, "task_overview", lambda: data)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        response = client.get("/api/tasks")
+        assert response.json() == data
+        assert "no-store" in response.headers["cache-control"]
+        headers = {"If-None-Match": response.headers["etag"]}
+        data["observed_at"] = "second"
+        same = client.get("/api/tasks", headers=headers)
+        assert same.status_code == 304 and not same.content
+        assert same.headers["x-workbench-observed-at"] == "second"
+        task["monitor"]["stale"] = True
+        assert client.get("/api/tasks", headers=headers).json() == data
+        task["monitor"]["stale"] = False
+        task["project_id"] = "second"
+        assert client.get("/api/tasks", headers=headers).json() == data
+        task["project_id"] = "first"
+        data["project_errors"] = [{"project_id": "first", "error": "permission_denied"}]
+        error = client.get("/api/tasks", headers=headers)
+        assert "etag" not in error.headers and error.json() == data

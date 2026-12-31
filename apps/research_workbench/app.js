@@ -717,6 +717,12 @@ function render() {
   byId("save-report").hidden = Boolean(state.reportMode || !state.serviceMode || ["demo", "unavailable"].includes(projection.projection_state));
   const task = projection.tasks.find(item => item.task_id === state.selectedTask);
   const unresolved = state.requestedTask && !task;
+  if (state.serviceMode && state.projectId && window.parent && window.parent !== window) {
+    const id = task?.task_id || state.requestedTask || "";
+    const taskId = id.includes(":") ? id.slice(id.indexOf(":") + 1) : id;
+    window.parent.postMessage({type:"chem-result-scope", project:state.projectId, task:taskId,
+      history:state.resultVersion === "history" || !!unresolved || !!projection.stale}, location.origin);
+  }
   state.view = unresolved ? emptyProjection : WorkbenchTaskScope.selectResultVersion(WorkbenchTaskScope.selectProjection(projection, state.selectedTask), state.resultVersion);
   byId("energy-version-note").textContent = `${state.resultVersion === "history" ? "历史结果；按计算来源分别绘制。" : "当前与来源待核查；两类数据分别绘制。"} `;
   byId("view-scope").textContent = task ? task.title : unresolved ? "等待任务结果" : "全部任务";
@@ -785,6 +791,9 @@ function renderProjects() {
 }
 
 async function loadProjectCatalog() {
+  // Embedded navigation belongs to the parent workbench, not this result frame.
+  if (typeof document !== "undefined" && document.body?.classList?.contains("embedded-results") &&
+      new URLSearchParams(window.location.search).get("project")) return null;
   const sequence = ++state.catalogSequence;
   try {
     const response = await fetch(projectEndpoint("projects", null), { cache: "no-store" });
@@ -832,7 +841,14 @@ async function switchProject(projectId, { updateUrl = true } = {}) {
   const events = new EventSource(projectEndpoint("events", projectId));
   state.projectStream = events;
   const current = () => state.projectStream === events && state.projectId === projectId && state.projectGeneration === generation;
-  events.addEventListener("projection.updated", () => { if (current()) loadProjection({ serviceMode: true, projectId }); });
+  events.addEventListener("projection.updated", event => {
+    if (!current()) return;
+    // The stream is shared across mounts. Older publishers may omit project_id.
+    let source;
+    try { source = JSON.parse(event?.data)?.project_id; } catch { /* unscoped event */ }
+    if (projectId && source && source !== projectId) return;
+    loadProjection({ serviceMode: true, projectId });
+  });
   events.addEventListener("projects.updated", () => { if (current()) loadProjectCatalog(); });
   events.onerror = () => {
     if (!current()) return;

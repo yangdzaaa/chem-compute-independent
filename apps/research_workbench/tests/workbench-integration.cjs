@@ -197,7 +197,7 @@ async function run() {
     const text = args.join(" ") || msg.text();
     // The deliberate CAS-race response is expected to surface as a network
     // resource error in Chrome; application/runtime errors remain failures.
-    if (/Failed to load resource.*(?:409|404)/.test(text) || /Failed to load resource.*503/.test(text) && /\/api\/(?:(?:projects|tasks)$|projects\/[^/]+\/(?:contents(?:\/|$)|parameters\/retry\.in(?:\?|$)))/.test(msg.location().url)) return;
+    if (/Failed to load resource.*(?:409|404)/.test(text) || /Failed to load resource.*503/.test(text) && /\/api\/(?:(?:projects(?:\?view=mounts)?|tasks)$|projects\/[^/]+\/(?:contents(?:\/|$)|parameters\/retry\.in(?:\?|$)))/.test(msg.location().url)) return;
     if (!errors.includes(text)) errors.push(text);
   });
   await page.route("**/*", route => {
@@ -436,6 +436,7 @@ async function run() {
     await page.locator(".jp-Dialog button").last().click();
 
     // Switching projects and receiving SSE must preserve the original dirty buffer.
+    const beforeHiddenRefresh = requestLog.length;
     projects[0].availability = "unavailable"; projects[0].error = "temporarily_disconnected";
     emit("projects.updated", {});
     await page.locator(".wb-project-availability").waitFor({ state: "visible" });
@@ -467,8 +468,14 @@ async function run() {
     assert.equal(await page.locator(`.wb-hub-unavailable-projects .wb-hub-project[data-project-id="${secondProjectId}"]`).count(), 1, "an opened clean unavailable workspace leaves the menu but stays in catalog history");
     delete projects[1].availability; delete projects[1].error; emit("projects.updated", {});
     await page.getByLabel("当前项目").locator(`option[value="${secondProjectId}"]`).waitFor({ state: "attached" });
+    const hiddenRequests = requestLog.slice(beforeHiddenRefresh);
+    assert.ok(hiddenRequests.some(request => request.path === "/api/projects?view=mounts"));
+    assert.ok(!hiddenRequests.some(request => request.path === "/api/tasks"), "availability refresh skips the hidden overview");
     hubOutage = true;
-    await page.getByRole("button", { name: "全部项目 / 任务总览", exact: true }).click();
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/api/tasks") && response.status() === 503),
+      page.getByRole("button", { name: "全部项目 / 任务总览", exact: true }).click()
+    ]);
     await page.getByRole("button", { name: "刷新总览", exact: true }).click();
     await page.getByText(/读取未完成，保留上次总览/).waitFor();
     assert.equal(await page.locator(".wb-hub-task").count(), 3);
@@ -800,6 +807,13 @@ async function run() {
     assert.match(await figure.innerText(), /OUTCAR/);
     assert.doesNotMatch(await figure.innerText(), /water.log/);
     await page.screenshot({ path: path.join(evidence, "results-pane.png") });
+    await results.locator('.task-item[data-task="gaussian:other"]').click();
+    await page.waitForFunction(() => new URL(document.querySelector(".wb-header a").href).searchParams.get("task") === "other");
+    assert.equal(new URL(page.url()).searchParams.get("task"), "ui-fixture", "result scope does not retarget task actions");
+    await results.locator("#result-version").selectOption("history");
+    await page.waitForFunction(() => new URL(document.querySelector(".wb-header a").href).searchParams.get("history") === "1");
+    await results.locator("#all-tasks").click();
+    await page.waitForFunction(() => !new URL(document.querySelector(".wb-header a").href).searchParams.has("task"));
     // Sealed input metadata must reach the real parameter and text editors.
     // Keep this last so writable fixtures still exercise save/conflict/drafts.
     filesWritable = false;

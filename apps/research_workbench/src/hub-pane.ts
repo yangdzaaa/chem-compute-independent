@@ -85,6 +85,7 @@ export class HubPane {
   }
   showAdd(): void { this.addDetails.open = true; requestAnimationFrame(() => this.path.focus()); }
   update(projects: Project[], overview: TaskOverview): void { this.projects = projects; this.overview = overview; this.render(); }
+  refreshing(): void { this.status.textContent = "正在刷新总览，暂时显示上次记录。"; }
   connection(error?: string): void { this.readError = error || ""; this.status.textContent = error ? `读取未完成，保留上次总览：${error}` : `自动发现已启用 · 每 4 秒刷新 · 最近读取 ${formatLocalTime(this.overview.observed_at)}`; this.status.title = rawValue(this.overview.observed_at) || ""; this.status.classList.toggle("wb-hub-stale", !!error); this.render(); }
 
   private render(force = false): void {
