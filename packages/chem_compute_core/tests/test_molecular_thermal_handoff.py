@@ -3892,11 +3892,7 @@ def test_selected_molecular_scene_xyz_reenters_quantum_input_review(
     assert call(**request)["blockers"] == ["candidate_source_revision_mismatch"]
 
 
-@pytest.mark.parametrize("engine", ["gaussian", "orca"])
-def test_spectra_reopen_analyzed_nmr_task_before_using_cached_file(analysis, engine):
-    root, call = analysis
-    task = "shielding-" + engine
-    name = task + ".out"
+def _nmr_log(engine):
     (text, _, _), _, end = _outputs(engine, "6" * 64)
     if engine == "gaussian":
         shielding = " 2 H Isotropic = 25.2 Anisotropy = 1.0\n"
@@ -3911,8 +3907,16 @@ def test_spectra_reopen_analyzed_nmr_task_before_using_cached_file(analysis, eng
             .replace("FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n", "")
             .replace("OPTIMIZATION RUN DONE\n", "")
         )
+    return text.replace(end, shielding + end)
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_spectra_reopen_analyzed_nmr_task_before_using_cached_file(analysis, engine):
+    root, call = analysis
+    task = "shielding-" + engine
+    name = task + ".out"
     log = root / name
-    log.write_text(text.replace(end, shielding + end))
+    log.write_text(_nmr_log(engine))
     imported = call(
         tool="chem_compute_project_analyze",
         engine=engine,
@@ -3985,3 +3989,115 @@ def test_spectra_reopen_analyzed_nmr_task_before_using_cached_file(analysis, eng
         "rows"
     ]
     assert changed["reason"] == "spectral_source_revision_mismatch"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_calculated_nmr_reference_from_second_task_and_file(analysis, engine):
+    root, call = analysis
+    base = "nmr-calculated-" + engine
+    jobs = {base: base + ".out", base + "-std": base + "-std.out"}
+    gaussian = engine == "gaussian"
+    water = " SCRF=(PCM,Solvent=Water)" if gaussian else " CPCM(Water)"
+    text = _nmr_log(engine).replace(" NMR", " NMR" + water)
+    sample, standard = (root / name for name in jobs.values())
+    sample.write_text(text)
+    standard.write_text(text.replace("25.2", "31.2"))
+    result = call(
+        tool="chem_compute_project_analyze",
+        engine=engine,
+        backend="local",
+        local_outputs=jobs,
+        execute=True,
+        analysis_kind="log",
+    )
+    assert result["status"] == "ok", result
+    listed = call(tool="chem_compute_project_tasks", view="results", task_ids=list(jobs))
+    tasks = {
+        v["task_id"]: dict(task_id=v["task_id"], analysis_id=v["analysis_id"])
+        for v in listed["tasks"]
+    }
+    spec = dict(
+        **tasks[base],
+        kind="nmr",
+        method="HF",
+        basis="def2-SVP",
+        element="H",
+        isotope="1H",
+        reference_name="synthetic",
+        fwhm=0.1,
+        options={"samples": 101},
+        environment="Water",
+        solvation_model="PCM" if gaussian else "CPCM",
+    )
+    manual = dict(spec, reference_method="HF", reference_basis="def2-SVP", reference_ppm=31.2)
+    reference = dict(tasks[base + "-std"], isotope="1H", atom_index=1)
+    binding = dict(spec, reference_source=reference)
+
+    def pinned(log):
+        return dict(
+            path=log.name,
+            expected_sha256=hashlib.sha256(log.read_bytes()).hexdigest(),
+            segment_index=0,
+            isotope="1H",
+            atom_index=1,
+        )
+
+    def run(*sources, **kwargs):
+        return call(
+            operation="spectra_batch",
+            parameters=dict(sources=list(sources), cache_projections=True),
+            **kwargs,
+        )
+
+    plot = base + ".plot.json"
+    result = run(binding, manual, dict(spec, reference_source=pinned(standard)), plot_path=plot)
+    linked, hand, file = result["rows"]
+    assert linked["status"] == "available", linked
+    assert linked["points"] == hand["points"] == file["points"]
+    assert linked["sticks"][0]["x"] == hand["sticks"][0]["x"] == pytest.approx(6.0)
+    reference_record = linked["nmr_reference"]
+    assert reference_record["task_analysis_id"] == reference["analysis_id"]
+    assert reference_record["atom_index"] == 1 and reference_record["shielding_ppm"] == 31.2
+    assert reference_record["declared_isotope"] == "1H"
+    assert reference_record["environment"] == "Water"
+    assert linked["sample_shieldings"][0]["shielding_ppm"] == 25.2
+    assert result["parsed_segments"] == 2
+    dataset = json.loads((root / plot).read_bytes())["datasets"][0]
+    parameters = dataset["source"]["spectrum_parameters"]
+    assert parameters["nmr_reference"] == reference_record
+    assert parameters["raw_sticks"][0]["shielding_ppm"] == 25.2
+    assert dataset["source"]["task_id"] == base
+    path = base + ".xlsx"
+    call(operation="export_data", document=result, output_path=path, format="xlsx")
+    book = load_workbook(root / path, read_only=True)
+    header, sample_row, ref_row, *_ = book["NMR shielding"].values
+    assert sample_row[header.index("shielding_ppm")] == 25.2
+    assert ref_row[header.index("shielding_ppm")] == 31.2
+    assert ref_row[header.index("task_id")] == base + "-std"
+    assert ref_row[header.index("declared_isotope")] == "1H"
+    book.close()
+
+    alternate = root / (base + "-other.out")
+    alternate.write_text(standard.read_text().replace("Water", "Ethanol"))
+    other = root / (base + "-other-method.out")
+    other.write_text(standard.read_text().replace("HF", "PBE"))
+    conflicts = run(
+        dict(manual, reference_source=reference),
+        dict(spec, reference_source=dict(reference, isotope="2H")),
+        dict(spec, reference_source=dict(reference, atom_index=0)),
+        dict(spec, reference_source=dict(reference, analysis_id="old")),
+        dict(spec, reference_source=pinned(alternate)),
+        dict(spec, reference_source=pinned(other)),
+    )
+    assert [r["reason"] for r in conflicts["rows"]] == [
+        "choose_manual_or_calculated_nmr_reference",
+        "matching_declared_nmr_isotope_required",
+        "declared_nmr_reference_site_missing",
+        "task_analysis_identity_mismatch",
+        "solvation_keywords_not_confirmed",
+        "method_or_basis_not_confirmed",
+    ]
+    standard.write_text(standard.read_text().replace("31.2", "31.3"))
+    stale = run(binding)["rows"][0]
+    assert stale["reason"] == "spectral_source_revision_mismatch" and "points" not in stale
+    assert stale["sample_shieldings"][0]["shielding_ppm"] == 25.2

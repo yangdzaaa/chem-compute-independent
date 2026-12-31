@@ -248,7 +248,9 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
-**从任务列表直接读谱。** 对 `chem_compute_project_tasks(view="results")` 中已分析、只有一份登记日志的任务，在 `spectra_batch.parameters.sources` 的该项用 `task_id` 和该行的 `analysis_id` 代替手填引擎、路径和作业段。仍须给出 `kind`、`method`、`basis`、`fwhm` 及相应谱种参数。例如 NMR 需指定 `element` 和同层级的 `reference_name`、`reference_ppm`、`reference_method`、`reference_basis`。核对结果行及 XLSX 的 Spectra 页中任务、实际日志摘要和作业段；来源冲突或日志改变时该行会被阻止，不改读手填路径。独立手动来源不要附任务号。此步骤不把独立谱线作业认作频率作业，也不自动分配热权重。
+**从任务列表直接读谱。** 对 `chem_compute_project_tasks(view="results")` 中已分析、只有一份登记日志的任务，在 `spectra_batch.parameters.sources` 的该项用 `task_id` 和该行的 `analysis_id` 代替手填引擎、路径和作业段。仍须给出 `kind`、`method`、`basis`、`fwhm` 及相应谱种参数。例如手填参考的 NMR 需指定 `element` 和同层级的 `reference_name`、`reference_ppm`、`reference_method`、`reference_basis`。核对结果行及 XLSX 的 Spectra 页中任务、实际日志摘要和作业段；来源冲突或日志改变时该行会被阻止，不改读手填路径。独立手动来源不要附任务号。此步骤不把独立谱线作业认作频率作业，也不自动分配热权重。
+
+**用计算过的标准物代替手填参考值。** 保留样品的 `element`、`method`、`basis` 和 `reference_name`，删去 `reference_ppm`、`reference_method` 和 `reference_basis`。例如样品项增补 `"isotope":"1H","environment":"gas","reference_source":{"task_id":"standard","analysis_id":"实际分析标识","atom_index":1,"isotope":"1H"}`。也可把参考任务的两个标识换为项目相对 `path`、`expected_sha256` 和 `segment_index`。两侧同一引擎，限相同且明确回显的单条 NMR 路由；溶液分别写明 `environment`（溶剂名）与 `solvation_model`（模型），若有多组屏蔽表，在相应来源显式填 `sample_index`。原子、段及表均从零编号。只采用指定的一个参考核，不替用户判断等效性、平均或确认同位素；同位素是使用者对该元素所选位点的声明，混合标记需另行核对。使用 δ = σ参考 − σ样品（ppm），查看 `nmr_reference`、`sample_shieldings`、XLSX 的 NMR shielding 页和图稿参数；标准物不匹配时不能把样品原始屏蔽当成位移。
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。
 

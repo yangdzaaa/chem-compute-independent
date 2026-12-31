@@ -28,14 +28,14 @@ N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
 ORCA_ABSORPTION = r"(?m)^[ \t]*ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS[ \t]*\r?$"
 
 
-def num(s):
+def num(s: str) -> float:
     value = float(s.replace("D", "E").replace("d", "e"))
     if not finite(value):
         raise ValueError("nonfinite_spectral_quantity")
     return value
 
 
-def magnetic(text, s, gaussian):
+def magnetic(text, s, gaussian, *, sites=None):
     if s["kind"] == "epr":
         freq = s["microwave_ghz"]
         matches = re.findall(rf"(?im)^\s*(?:g_iso\s*=|g\(tot\)[^\n]*?\biso\s*=)\s*({N})", text)
@@ -55,7 +55,7 @@ def magnetic(text, s, gaussian):
             principal = list(map(num, tensors[0]))
             if min(principal) <= 0 or abs(sum(principal) / 3 - g) > 0.0005:
                 raise ValueError("principal_g_trace_mismatch")
-        if "directions" in s:
+        if "directions" in s and principal is not None:
             lines = []
             for d in s["directions"]:
                 if (
@@ -94,6 +94,14 @@ def magnetic(text, s, gaussian):
         or any(s["reference_" + k].casefold() != s[k].casefold() for k in ("method", "basis"))
     ):
         raise ValueError("incompatible_nmr_reference")
+    return [
+        {**site, "reference_ppm": s["reference_ppm"], "x": s["reference_ppm"] - site["shielding_ppm"]}
+        for site in (sites if sites is not None else _shieldings(text, s["element"], gaussian))
+    ]
+
+
+def _shieldings(text: str, element: str, gaussian: bool) -> list[dict[str, Any]]:
+    """Read the unreferenced sites once, including for a separately calculated standard."""
     if gaussian:
         records = re.findall(
             rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+Isotropic[ \t]*=[ \t]*({N})"
@@ -118,17 +126,15 @@ def magnetic(text, s, gaussian):
         )
         if len(records) != len(re.findall(r"(?m)^[ \t]*\d+\b", block)):
             raise ValueError("unverified_orca_shielding_row")
-    lines = [
+    lines: list[dict[str, Any]] = [
         dict(
             element=el,
             atom_index=int(i) - int(gaussian),
             shielding_ppm=num(v),
-            reference_ppm=s["reference_ppm"],
-            x=s["reference_ppm"] - num(v),
             **({"shielding_anisotropy_ppm": num(a)} if a else {}),
         )
         for i, el, v, a in records
-        if el == s["element"]
+        if el == element
     ]
     if not lines or len({r["atom_index"] for r in lines}) != len(lines):
         raise ValueError("missing_or_repeated_shielding_sites")
@@ -283,7 +289,7 @@ def _orca_transitions(text):
 
 
 def transitions(text, gaussian):
-    rows = []
+    rows: list[dict[str, Any]] = []
     if gaussian:
         pattern = rf"(?m)^\s*Excited State\s+(\d+):\s+(\S+)\s+({N})\s+eV\s+({N})\s+nm\s+f=\s*({N})"
         configuration = re.compile(rf"[ \t]*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})")
@@ -388,7 +394,9 @@ def vibrational(text, printed, kind, gaussian):
             "raman_depolarizations": depolarizations}
 
 
-def select_sample(text, segment, s, kind):
+def select_sample(
+    text: str, segment: dict[str, Any], s: dict[str, Any], kind: str,
+) -> tuple[str, dict[str, Any]]:
     gaussian = s["engine"] == "gaussian"
     step = r"^[ \t]*SCF Done:" if gaussian else r"^[ \t]*FINAL SINGLE POINT ENERGY"
     markers = {
@@ -525,6 +533,7 @@ def compare_sticks(request, rows):
             if a["kind"] == "nmr" and (
                 source["element"] != target["element"]
                 or a["request"]["reference_name"] != b["request"]["reference_name"]
+                or a["request"].get("isotope") != b["request"].get("isotope")
             ):
                 raise ValueError("nmr_element_or_reference_mismatch")
             if a["kind"] == "epr" and any(
@@ -645,6 +654,9 @@ def weighted_spectrum(request, rows, read):
                 for key in ("microwave_ghz", "directions", "element", "reference_name", "reference_ppm")
             ):
                 raise ValueError("incompatible_magnetic_spectrum_settings")
+            if row["kind"] == "nmr" and (row.get("nmr_reference") != first.get("nmr_reference")
+                    or row["request"].get("isotope") != first["request"].get("isotope")):
+                raise ValueError("incompatible_magnetic_spectrum_settings")
             weight = conf["weight"]
             if not finite(weight) or not 0 <= weight <= 1:
                 raise ValueError("invalid_conformer_population")
@@ -760,10 +772,82 @@ def _thermal_sources(
     return sources, weighted
 
 
+def _reference_route(text: str, engine: str, model: dict[str, Any]) -> str:
+    """Compare one echoed NMR route, not e.g. the method from an earlier optimization."""
+    from .molecular_irc import check_model
+
+    if engine == "gaussian":
+        routes = [
+            re.split(r"\n[ \t]*(?:-{3,}|\r?\n)", text[start.start():], maxsplit=1)[0]
+            for start in re.finditer(r"(?m)^[ \t]*#", text)
+        ]
+    else:
+        if re.search(r"(?im)^[ \t]*(?:\|\s*\d+>\s*)?%(?:cpcm|basis|method)\b", text):
+            raise ValueError("unsupported_nmr_reference_model_block")
+        routes = re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?(!.*)$", text)
+    if len(routes) != 1 or not re.search(r"\bnmr\b", routes[0], re.I):
+        raise ValueError("one_printed_nmr_route_required")
+    route = " ".join(routes[0].split())
+    check_model(route, model)
+    if model["environment"] != "gas" and (not model.get("solvation_model") or not re.search(
+            r"""(?i)\b(?:Solvent\s*=\s*|(?:SMD|CPCM|COSMO)\s*\(\s*)["']?"""
+            + re.escape(model["environment"]) + r"""["']?\s*(?:,|\)|$)""", route,
+    )):
+        raise ValueError("explicit_nmr_solvent_and_model_required")
+    return route
+
+
+def _nmr_standard(
+    spec: dict[str, Any], row: dict[str, Any], text: str, sample: str,
+    load: Callable[..., tuple[dict[str, Any], str, str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Use exactly one declared nucleus. Isotopes are user declarations, not inferred from symbols."""
+    if spec["kind"] != "nmr" or any(k in spec for k in ("reference_ppm", "reference_method", "reference_basis")):
+        raise ValueError("choose_manual_or_calculated_nmr_reference")
+    gaussian = spec["engine"] == "gaussian"
+    row["sample_shieldings"] = _shieldings(sample, spec["element"], gaussian)
+    ref = spec["reference_source"]
+    fields = {"task_id", "task_analysis_id", "analysis_id", "calculation_id", "path", "expected_sha256",
+              "engine", "segment_index", "sample_index", "atom_index", "isotope"}
+    if (not isinstance(ref, dict) or ref.keys() - fields
+            or not ("task_id" in ref or ("path" in ref and "expected_sha256" in ref))
+            or ("task_id" not in ref and {"analysis_id", "task_analysis_id", "calculation_id"} & ref.keys())
+            or type(ref.get("atom_index")) is not int or ref["atom_index"] < 0):
+        raise ValueError("pinned_nmr_reference_and_one_atom_index_required")
+    isotope = spec.get("isotope")
+    if (not isinstance(isotope, str) or not re.fullmatch(r"[1-9]\d{0,2}" + re.escape(spec["element"]), isotope)
+            or ref.get("isotope") != isotope):
+        raise ValueError("matching_declared_nmr_isotope_required")
+    if ref.get("engine", spec["engine"]) != spec["engine"]:
+        raise ValueError("nmr_reference_engine_mismatch")
+    if not isinstance(spec.get("environment"), str) or not spec["environment"].strip():
+        raise ValueError("explicit_nmr_reference_environment_required")
+    model = {k: spec[k] for k in ("method", "basis", "environment", "solvation_model") if k in spec}
+    route = _reference_route(text, spec["engine"], model)
+    reference: dict[str, Any] = {"name": spec["reference_name"], "declared_isotope": isotope, **model}
+    row["nmr_reference"] = reference
+    other = {**ref, "engine": spec["engine"], "method": spec["method"], "basis": spec["basis"], "kind": "nmr"}
+    _, full, selected, _ = load(other, reference)
+    if any(info["sample_count"] != 1 and "sample_index" not in request
+           for info, request in ((row, spec), (reference, ref))):
+        raise ValueError("explicit_nmr_sample_index_required")
+    reference["route"] = _reference_route(full, spec["engine"], model)
+    row["route"] = route
+    if reference["route"].casefold() != route.casefold():
+        raise ValueError("nmr_reference_route_mismatch")
+    records = _shieldings(selected, spec["element"], gaussian)
+    site = next((item for item in records if item["atom_index"] == ref["atom_index"]), None)
+    if not site:
+        raise ValueError("declared_nmr_reference_site_missing")
+    reference.update(site, unit="ppm")
+    return {**spec, "reference_ppm": site["shielding_ppm"],
+            "reference_method": spec["method"], "reference_basis": spec["basis"]}
+
+
 def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
-    cache = {}
-    snapshots = {}
-    samples = {}
+    cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    snapshots: dict[str, tuple[bytes, str]] = {}
+    samples: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
     projections = {}
     native_reports = {}
     rows = []
@@ -787,60 +871,70 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
             raise ValueError("invalid_thermal_spectrum_binding") from exc
     else:
         sources, bindings = p["sources"], p.get("weighted", [])
+
+    def load(
+        s: dict[str, Any], row: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
+        # A supplied task is a binding, not a label for an arbitrary path.
+        # Resolve before consulting caches shared with manual source rows.
+        if "task_id" in s:
+            if resolve_task is None:
+                raise ValueError("analyzed_project_task_required")
+            s = resolve_task(s)
+            for field in ("task_id", "task_analysis_id", "calculation_id"):
+                if s.get(field):
+                    row[field] = s[field]
+        engine, path, kind = s["engine"], s["path"], s["kind"]
+        key = engine, path, s.get("segment_index")
+        if path not in snapshots:
+            snapshots[path] = source(path)
+        raw, digest = snapshots[path]
+        row.update(path=path, sha256=digest, engine=engine, kind=kind)
+        if s.get("expected_sha256", digest) != digest:
+            raise ValueError("spectral_source_revision_mismatch")
+        if key not in cache:
+            version, reader = readers[engine]
+            cache[key] = (
+                *reader(path, raw, segment_index=key[2], spectral=True),
+                version,
+            )
+        text, segment, printed, version = cache[key]
+        gaussian = engine == "gaussian"
+        route = " ".join(
+            re.findall(
+                r"(?m)^[ \t]*#.*$" if gaussian else r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", text
+            )
+        )
+        row.update(
+            reader=version,
+            segment=segment["segment_index"],
+            route=route,
+        )
+        for field in ("method", "basis"):
+            if not s[field].strip() or not re.search(
+                r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
+            ):
+                raise ValueError("method_or_basis_not_confirmed")
+        sample_key = (*key, kind, identity(s.get("sample_index")))
+        if sample_key not in samples:
+            samples[sample_key] = select_sample(text, segment, s, kind)
+        sampled, scope = samples[sample_key]
+        row.update(scope)
+        if not gaussian and kind in ("ir", "raman") and scope["sample_count"] != 1:
+            raise ValueError("ambiguous_orca_vibration_blocks")
+        return s, text, sampled, printed
+
     for i, s in enumerate(sources):
-        row = dict(case=i, status="blocked", request=s)
+        row: dict[str, Any] = dict(case=i, status="blocked", request=s)
         rows.append(row)
         try:
-            # A supplied task is a binding, not a label for an arbitrary path.
-            # Resolve before consulting caches shared with manual source rows.
-            if "task_id" in s:
-                if resolve_task is None:
-                    raise ValueError("analyzed_project_task_required")
-                s = resolve_task(s)
-                for field in ("task_id", "task_analysis_id", "calculation_id"):
-                    if s.get(field):
-                        row[field] = s[field]
-            engine, path, kind = s["engine"], s["path"], s["kind"]
-            key = engine, path, s.get("segment_index")
-            if path not in snapshots:
-                snapshots[path] = source(path)
-            raw, digest = snapshots[path]
-            row.update(path=path, sha256=digest, engine=engine, kind=kind)
-            if s.get("expected_sha256", digest) != digest:
-                raise ValueError("spectral_source_revision_mismatch")
-            if key not in cache:
-                version, reader = readers[engine]
-                cache[key] = (
-                    *reader(path, raw, segment_index=key[2], spectral=True),
-                    version,
-                )
-            text, segment, printed, version = cache[key]
+            s, full, text, printed = load(s, row)
+            engine, kind, route = s["engine"], s["kind"], row["route"]
             gaussian = engine == "gaussian"
-            route = " ".join(
-                re.findall(
-                    r"(?m)^[ \t]*#.*$" if gaussian else r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", text
-                )
-            )
-            row.update(
-                reader=version,
-                segment=segment["segment_index"],
-                route=route,
-            )
-            for field in ("method", "basis"):
-                if not s[field].strip() or not re.search(
-                    r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
-                ):
-                    raise ValueError("method_or_basis_not_confirmed")
-            sample_key = (*key, kind, identity(s.get("sample_index")))
-            if sample_key not in samples:
-                samples[sample_key] = select_sample(text, segment, s, kind)
-            sampled, scope = samples[sample_key]
-            row.update(scope)
-            if not gaussian and kind in ("ir", "raman") and scope["sample_count"] != 1:
-                raise ValueError("ambiguous_orca_vibration_blocks")
-            text = sampled
+            if "reference_source" in s:
+                s = _nmr_standard(s, row, full, text, load)
             if kind in ("epr", "nmr"):
-                data = dict(magnetic_lines=magnetic(text, s, gaussian))
+                data = dict(magnetic_lines=magnetic(text, s, gaussian, sites=row.get("sample_shieldings")))
                 if "experimental" in s:
                     compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
@@ -873,7 +967,7 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
                 engine=engine,
                 source={
                     k: row[k]
-                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index")
+                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index", "nmr_reference") if k in row
                 },
             )
             processing = identity([VERSION, doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])

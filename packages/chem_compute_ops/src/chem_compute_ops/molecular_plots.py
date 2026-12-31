@@ -39,6 +39,7 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
     return {
         **{k: first[k] for k in ("engine", "reader", "request", "fwhm_unit", "wavelength_view")},
         **{k: group[k] for k in ("points", "status", "x_unit", "y_unit")},
+        **({"nmr_reference": first["nmr_reference"]} if "nmr_reference" in first else {}),
         "path": binding["reaction_path"], "sha256": group["reaction_sha256"], "output_identity": outputs,
         "analysis_id": group["ensemble_analysis_id"], "processing_id": identity(group),
         "sticks": sticks, "omitted": omitted, "normalization_divisor": 1.0,
@@ -63,6 +64,9 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
 
 
 def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool = False) -> ScientificPlot:
+    if (rows and all(row.get("parameters", {}).get("kind") == "nmr" for row in rows)
+            and any(row["request"].get("isotope") != rows[0]["request"].get("isotope") for row in rows)):
+        raise ValueError("plot_requires_matching_declared_nmr_isotope")
     plot = plot_from_spectra(rows, figure_id)
     for dataset, row in zip(plot.datasets, rows, strict=True):
         settings = row["parameters"]
@@ -72,6 +76,15 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
                 dataset.label += f" · {settings['case_id']}"
         elif settings["kind"] in {"uv_vis", "raman"}:
             dataset.source.spectrum_parameters["raw_sticks"] = row["sticks"]
+        if settings["kind"] == "nmr":
+            evidence = dataset.source.spectrum_parameters
+            if "isotope" in row["request"]:
+                evidence["declared_isotope"] = row["request"]["isotope"]
+            if "nmr_reference" in row:
+                evidence["nmr_reference"] = row["nmr_reference"]
+                evidence["reference_ppm"] = row["nmr_reference"]["shielding_ppm"]
+            if not weighted:
+                evidence["raw_sticks"] = row["sticks"]
         if settings["kind"] in {"ir", "raman", "uv_vis"}:
             missing = {"unreported_raman_activity", "missing_or_invalid_energy_or_oscillator_strength"}
             if any(o["reason"] in missing or o.get("missing_positive_mode") for o in row["omitted"]):

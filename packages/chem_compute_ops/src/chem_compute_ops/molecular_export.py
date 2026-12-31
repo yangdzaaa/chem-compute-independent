@@ -95,6 +95,15 @@ def _followup_rows(document: dict[str, Any]) -> Iterable[dict[str, Any]]:
             }
 
 
+def _nmr_sources(row: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
+    for site in row.get("sample_shieldings", []):
+        request = row["request"]
+        model = {k: request[k] for k in ("method", "basis", "environment", "solvation_model") if k in request}
+        yield "sample", {**model, **row, **site, "declared_isotope": request.get("isotope")}
+    if "shielding_ppm" in row.get("nmr_reference", {}):
+        yield "reference", row["nmr_reference"]
+
+
 def molecular_sheets(book, document):
     def table(name: str, columns: list[str], rows: Iterable[dict[str, Any]]) -> None:
         sheet = book.create_sheet(name)
@@ -389,6 +398,16 @@ def molecular_sheets(book, document):
             ],
             rows,
         )
+        if any("sample_shieldings" in row for row in rows):
+            table(
+                "NMR shielding",
+                ["case", "role", "element", "atom_index", "shielding_ppm",
+                 "shielding_anisotropy_ppm", "shielding_principal_ppm", "declared_isotope",
+                 "name", "path", "sha256", "segment", "sample_index", "route", "method", "basis",
+                 "environment", "solvation_model", "task_id", "task_analysis_id", "calculation_id"],
+                ({"case": row["case"], "role": role, **info}
+                 for row in rows for role, info in _nmr_sources(row)),
+            )
         for title, key, cols in [
             (
                 "Sticks",
