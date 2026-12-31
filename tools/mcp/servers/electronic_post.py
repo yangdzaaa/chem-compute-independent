@@ -945,7 +945,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="bader_run_and_parse",
-            description="Run Bader on CHGCAR or parse existing ACF.dat. Optionally pass a local hashed all-electron reference density and compare basin populations to POTCAR valence.",
+            description="Run Bader on CHGCAR or parse existing ACF.dat. Optionally pass a hashed all-electron reference. VASP headers are checked for matching lattice, sites and FFT grid. Compare basin populations to POTCAR valence separately.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -1382,21 +1382,34 @@ def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
     run_result = None
     reference_evidence = {}
     if not bool(arguments.get("parse_only")):
-        from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+        from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged, verified_file
+        from chem_compute_vasp.electronic_field import bader_reference_alignment
 
         command_args = ["CHGCAR"]
+        sources = []
         if "reference_density" in arguments:
             ref = arguments["reference_density"]
-            path, stamp = verified_file(workdir, ref, 512_000_000)
+            path, stamp = verified_file(workdir, ref, 512_000_000, incremental=True)
+            primary = workdir / "CHGCAR"
+            try:
+                sources = [(primary, file_stamp(primary)), (path, stamp)]
+                alignment = bader_reference_alignment(primary, path)
+                unchanged(sources)
+            except (ValueError, OSError, ImportError, IndexError) as exc:
+                return {
+                    "status": "BLOCK", "reason": str(exc), "run_result": None,
+                    "scientifically_qualified": False, "workdir": str(workdir),
+                    "blockers": ["bader_reference_alignment_unverified"],
+                }
             command_args += ["-ref", str(path)]
             reference_evidence = {
-                "reference_density": {**ref, "same_run_verified": False},
+                "reference_density": {**ref, "same_run_verified": False, "alignment": alignment},
             }
         run_result, fresh = native_postprocess(
             arguments, workdir, "bader", command_args, ["ACF.dat"]
         )
-        if reference_evidence:
-            unchanged([(path, stamp)])
+        if sources:
+            unchanged(sources)
         if "ACF.dat" not in fresh:
             return native_missing(run_result, workdir)
     summary = parse_bader_acf(workdir / "ACF.dat")

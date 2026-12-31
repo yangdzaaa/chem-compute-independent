@@ -95,7 +95,7 @@ def plane_geometry(structure: Any, axis: int) -> dict[str, Any]:
     }
 
 
-def read_grid_header(stream: Any) -> tuple[Any, tuple[int, ...]]:
+def _grid_poscar(stream: Any, *, require_names: bool = True) -> tuple[Any, tuple[int, ...]]:
     import numpy as np
     from pymatgen.io.vasp.inputs import Poscar
 
@@ -111,7 +111,7 @@ def read_grid_header(stream: Any) -> tuple[Any, tuple[int, ...]]:
     poscar = Poscar.from_str(header.decode(), read_velocities=False)
     structure = poscar.structure
     if (
-        not poscar.true_names
+        (require_names and not poscar.true_names)
         or not 0 < len(structure) <= MAX_STRUCTURE_ATOMS
         or not (
             np.isfinite(structure.volume)
@@ -122,8 +122,75 @@ def read_grid_header(stream: Any) -> tuple[Any, tuple[int, ...]]:
         raise ValueError("field_structure_invalid")
     while line := bounded_line(stream):
         if line.strip():
-            return structure, tuple(checked_dimensions(list(map(int, line.split()))))
+            return poscar, tuple(checked_dimensions(list(map(int, line.split()))))
     raise ValueError("field_grid_missing")
+
+
+def read_grid_header(stream: Any) -> tuple[Any, tuple[int, ...]]:
+    poscar, shape = _grid_poscar(stream)
+    return poscar.structure, shape
+
+
+def bader_reference_alignment(primary: Path, reference: Path) -> dict[str, Any]:
+    """Compare native grid headers, not the valence and all-electron populations."""
+    # The native program also handles other formats, notably Gaussian cube.
+    # Check the scale and lattice signature before using any POSCAR parser.
+    for path in (primary, reference):
+        with open_grid(path) as stream:
+            bounded_line(stream)
+            scale = bounded_line(stream).split()
+            axes = [bounded_line(stream).split() for _ in range(3)]
+        try:
+            if len(scale) not in (1, 3) or any(len(axis) != 3 for axis in axes):
+                raise ValueError
+            for value in chain(scale, *axes):
+                float(value)
+        except ValueError:
+            return {"scope": "not_checked", "reason": "non_vasp_grid_header"}
+
+    import numpy as np
+    from pymatgen.util.coord import coord_list_mapping_pbc
+
+    with open_grid(primary) as stream:
+        main, mesh = _grid_poscar(stream, require_names=False)
+    with open_grid(reference) as stream:
+        ref, ref_mesh = _grid_poscar(stream, require_names=False)
+    if mesh != ref_mesh:
+        raise ValueError("bader_reference_grid_mismatch")
+    system, other = main.structure, ref.structure
+    if not np.allclose(system.lattice.matrix, other.lattice.matrix, rtol=0, atol=1e-6):
+        raise ValueError("bader_reference_lattice_mismatch")
+    if len(system) != len(other):
+        raise ValueError("bader_reference_atom_count_mismatch")
+    # The reference provides a scalar field, not the row order of ACF.dat.
+    # Permit periodic images and permutations; never register a shifted grid.
+    tolerance = 1e-5
+    first, second = system.frac_coords, other.frac_coords
+    lattice = system.lattice
+
+    def aligned(coords: Any) -> bool:
+        delta = first - coords
+        distances = np.linalg.norm((delta - np.rint(delta)) @ lattice.matrix, axis=1)
+        return bool(np.all(distances <= tolerance))
+
+    order = np.arange(len(system))
+    if not aligned(second):
+        try:
+            bound = tolerance * np.linalg.norm(lattice.inv_matrix, axis=0)
+            order = np.asarray(coord_list_mapping_pbc(first, second, atol=bound))
+        except (ValueError, IndexError, TypeError) as exc:
+            raise ValueError("bader_reference_positions_mismatch") from exc
+        if len(np.unique(order)) != len(system) or not aligned(second[order]):
+            raise ValueError("bader_reference_positions_mismatch")
+    known = bool(main.true_names and ref.true_names)
+    if known and any(system[i].specie.symbol != other[j].specie.symbol for i, j in enumerate(order)):
+        raise ValueError("bader_reference_elements_mismatch")
+    return {
+        "scope": "grid_headers_only", "grid_shape": list(mesh), "atom_count": len(system),
+        "site_order": "same" if np.array_equal(order, np.arange(len(system))) else "permuted",
+        "elements_verified": known, "position_tolerance_angstrom": tolerance,
+        "all_electron_content_verified": False,
+    }
 
 
 def grid_blocks(stream: Any, shape: Sequence[int]) -> Iterator[Any]:
