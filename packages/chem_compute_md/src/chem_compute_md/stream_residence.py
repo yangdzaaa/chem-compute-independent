@@ -1,6 +1,11 @@
 """Resumable observed spells and their time-weighted state populations."""
 
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
+
 import numpy as np
+from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 
 from chem_compute_md.double_layer import _bins, condition_values, water_cosines
 from chem_compute_md.hbond_dynamics import bond_present, geometry, network_counts
@@ -10,7 +15,14 @@ COS_EDGES = np.linspace(-1, 1, 5)
 MAX_RECORDED_EVENTS = 4096
 
 
-def _observe(trace, labels, times, cosine=None, *, resolution=False):
+def _observe(
+    trace: JsonDict,
+    labels: Iterable[list[str | None]],
+    times: NDArray[np.float64],
+    cosine: NDArray[np.float64] | None = None,
+    *,
+    resolution: bool = False,
+) -> None:
     """Carry the last observed state and close spells only at observed transitions."""
     rows = trace.setdefault("rows", {})
     previous = trace.get("last")
@@ -21,8 +33,8 @@ def _observe(trace, labels, times, cosine=None, *, resolution=False):
         time = float(time)
         values = None if cosine is None else cosine[i].tolist()
         if previous is None:
-            starts = [None] * len(current)
-            entry_gaps = [0.0] * len(current) if resolution else None
+            starts: list[float | None] = [None] * len(current)
+            entry_gaps: Any = [0.0] * len(current) if resolution else None
         else:
             interval = time - previous["time"]
             starts = previous["starts"]
@@ -36,14 +48,15 @@ def _observe(trace, labels, times, cosine=None, *, resolution=False):
                         row["cosine"] += value * interval
                         bin_index = min(int((value + 1) * 2), 3)
                         row["histogram"][bin_index] += interval
-                    if key != current[j] and starts[j] is not None:
-                        span = time - starts[j]
+                    observed_start = starts[j]
+                    if key != current[j] and observed_start is not None:
+                        span = time - observed_start
                         duration = str(span)
                         exits = row["exits"]
                         exits[duration] = exits.get(duration, 0) + 1
                         if resolution:
                             bounds = row.setdefault("duration_bounds_ps", [0.0, 0.0])
-                            bounds[0] += previous["time"] - starts[j]
+                            bounds[0] += previous["time"] - observed_start
                             bounds[1] += span + entry_gaps[j]
                     if j == recorded_index and key != current[j]:
                         events = trace.setdefault("events", [])
@@ -70,7 +83,7 @@ def _observe(trace, labels, times, cosine=None, *, resolution=False):
         raise ValueError("residence state exceeds 100,000 distinct completed durations")
 
 
-def read_event_page(trace, selection, offset, limit):
+def read_event_page(trace: JsonDict, selection: JsonDict, offset: int, limit: int) -> JsonDict:
     """Return observed transitions; an ongoing spell is a view, never a committed exit."""
     index = trace["record_index"]
     last = trace["last"]
@@ -107,9 +120,11 @@ def read_event_page(trace, selection, offset, limit):
     )
 
 
-def _report(trace, horizon=None):
+def _report(
+    trace: JsonDict, horizon: float | None = None
+) -> Iterator[tuple[str, JsonDict, JsonDict]]:
     last = trace["last"]
-    right = {}
+    right: dict[str, list[float | None]] = {}
     for key, start in zip(last["labels"], last["starts"], strict=True):
         if key is not None:
             right.setdefault(key, []).append(None if start is None else last["time"] - start)
@@ -134,7 +149,12 @@ def _report(trace, horizon=None):
         yield key, row, result
 
 
-def _resolved_dwell(complete=0, durations=(), counts=(), bounds=None):
+def _resolved_dwell(
+    complete: int = 0,
+    durations: Iterable[float] = (),
+    counts: Iterable[int] = (),
+    bounds: Any = None,
+) -> JsonDict:
     return dict(
         mean_complete_residence_ps=sum(t * n for t, n in zip(durations, counts, strict=True))
         / complete
@@ -146,7 +166,7 @@ def _resolved_dwell(complete=0, durations=(), counts=(), bounds=None):
     )
 
 
-def _empty_residence(resolution=False, horizon=None):
+def _empty_residence(resolution: bool = False, horizon: float | None = None) -> JsonDict:
     return dict(
         site_time_ps=0.0,
         left_censored=0,
@@ -219,7 +239,9 @@ def observe_shell(state, options, x, cell, times, vectors):
     observe_joint_residence(trace, membership, times, resolution=True)
 
 
-def _observe_bond_lags(state, present, times, tick, limit):
+def _observe_bond_lags(
+    state: JsonDict, present: NDArray[np.bool_], times: NDArray[np.float64], tick: float, limit: int
+) -> None:
     """Accumulate each pair when its endpoint first arrives."""
     origin = state.setdefault("origin_ps", float(times[0]))
     new_ticks = np.rint((times - origin) / tick).astype(np.int64)
@@ -242,7 +264,7 @@ def _observe_bond_lags(state, present, times, tick, limit):
     state.update(counts=totals.tolist(), ticks=ticks[keep].tolist(), mask=masks[keep].tolist())
 
 
-def _bond_lags(state, tick):
+def _bond_lags(state: JsonDict, tick: float) -> JsonDict:
     origins, continuous, intermittent = state["counts"]
     return dict(
         lag_ps=(np.arange(len(origins)) * tick).tolist(),
@@ -257,8 +279,16 @@ def _bond_lags(state, tick):
     )
 
 
-def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, indices):
-    contacts = {}
+def observe_hydrogen(
+    state: JsonDict,
+    options: JsonDict,
+    x: NDArray[np.float64],
+    cell: NDArray[np.float64],
+    times: NDArray[np.float64],
+    vectors: Callable[..., Any],
+    indices: Callable[[list[int]], list[int]],
+) -> dict[tuple[int, ...], NDArray[np.bool_]]:
+    contacts: dict[tuple[int, ...], NDArray[np.bool_]] = {}
     hbonds = options.get("hbonds")
     if hbonds:
         traces = state.setdefault("hydrogen", {})
@@ -297,6 +327,11 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
             last=counts[-1].tolist(),
             last_time=float(times[-1]),
         )
+    return contacts
+
+
+def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, indices):
+    contacts = observe_hydrogen(state, options, x, cell, times, vectors, indices)
     if options.get("species"):
         traces = state.setdefault("species", {})
         requested = options.get("residence_events")
@@ -318,6 +353,42 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
             if requested and requested["kind"] == "species" and requested["index"] == i:
                 trace["record_index"] = requested["site_index"]
             _observe(trace, labels, times, np.clip(cosine, -1, 1))
+
+
+def report_hydrogen(
+    state: JsonDict, options: JsonDict, result: JsonDict, horizon: float | None = None
+) -> None:
+    if "hydrogen" in state:
+        bonds = []
+        for triple in options["hbonds"]["triples"]:
+            key = ",".join(map(str, triple))
+            trace = state["hydrogen"][key]
+            row = next((entry for _, _, entry in _report(trace, horizon)), None)
+            if row is None:
+                row = _empty_residence(resolution=True, horizon=horizon)
+            row["triple"] = triple
+            duration = result["observed_duration_ps"]
+            row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
+            if "lags" in trace:
+                row["lag_correlations"] = _bond_lags(trace["lags"], options["sampling_tick_ps"])
+            bonds.append(row)
+        result["hydrogen_residence"] = bonds
+        network = state["hydrogen_network"]
+        mean_edges, mean_largest = np.asarray(network["sum"]) / result["frames"]
+        result["hydrogen_network"] = dict(
+            mean_edges=float(mean_edges),
+            mean_largest_component=float(mean_largest),
+            geometry=geometry(options["hbonds"]),
+            definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
+        )
+        duration = result["observed_duration_ps"]
+        if duration:
+            elapsed_edges, elapsed_largest = np.asarray(network["weighted"]) / duration
+            result["hydrogen_network"]["elapsed"] = dict(
+                mean_edges=float(elapsed_edges),
+                mean_largest_component=float(elapsed_largest),
+                observed_duration_ps=duration,
+            )
 
 
 def report_solvent(state, options, result, horizon=None):
@@ -351,37 +422,7 @@ def report_solvent(state, options, result, horizon=None):
                 ),
             ),
         )
-    if "hydrogen" in state:
-        bonds = []
-        for triple in options["hbonds"]["triples"]:
-            key = ",".join(map(str, triple))
-            trace = state["hydrogen"][key]
-            row = next((entry for _, _, entry in _report(trace, horizon)), None)
-            if row is None:
-                row = _empty_residence(resolution=True, horizon=horizon)
-            row["triple"] = triple
-            duration = result["observed_duration_ps"]
-            row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
-            if "lags" in trace:
-                row["lag_correlations"] = _bond_lags(trace["lags"], options["sampling_tick_ps"])
-            bonds.append(row)
-        result["hydrogen_residence"] = bonds
-        network = state["hydrogen_network"]
-        mean_edges, mean_largest = np.asarray(network["sum"]) / result["frames"]
-        result["hydrogen_network"] = dict(
-            mean_edges=float(mean_edges),
-            mean_largest_component=float(mean_largest),
-            geometry=geometry(options["hbonds"]),
-            definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
-        )
-        duration = result["observed_duration_ps"]
-        if duration:
-            elapsed_edges, elapsed_largest = np.asarray(network["weighted"]) / duration
-            result["hydrogen_network"]["elapsed"] = dict(
-                mean_edges=float(elapsed_edges),
-                mean_largest_component=float(elapsed_largest),
-                observed_duration_ps=duration,
-            )
+    report_hydrogen(state, options, result, horizon)
     if "species" not in state:
         return
     result["conditioned_species"] = []

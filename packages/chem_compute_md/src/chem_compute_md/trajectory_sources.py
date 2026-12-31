@@ -749,11 +749,15 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
         _step_lags_ps=lags,
         **options,
     )
+    if result.get("detail") in ("rdf", "hydrogen"):
+        result["source_format"] = "lammps-dump" if engine.startswith("lammps") else "openmm-dcd"
+    if result.get("detail") == "hydrogen" and engine.startswith("lammps"):
+        for bond in result["hydrogen_residence"]:
+            bond["lammps_ids"] = [identity[j] for j in bond["triple"]]
     if result.get("detail") == "rdf":
         from .bulk_rdf import site_summary
 
         radial = result["rdf"]
-        result["source_format"] = "lammps-dump" if engine.startswith("lammps") else "openmm-dcd"
         if engine.startswith("lammps"):
             radial["lammps_ids"] = {
                 key: [identity[j] for j in radial[key]] for key in ("reference", "neighbors")

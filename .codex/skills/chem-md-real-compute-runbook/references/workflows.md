@@ -216,6 +216,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 按保存帧统计 `hydrogen_network.mean_edges`；按相邻帧之间的真实时间、左端保持统计 `hydrogen_network.elapsed` 和 `hydrogen_residence[].time_occupancy`。续接和分页保留 `resume_state`，可改变事件页和共有随访时长，不要把首帧已有或末帧未退出的事件当作完整驻留。多副本只有实际滞后格一致时才在 `hydrogen_dynamics` 汇总逐点相关；不同采样格保留各自曲线。是否统计了完整氢键网络以及不同副本是否独立须另行确认。
 
+**DCD、LAMMPS 和 AIMD/MLMD。** 也可在上例删除 `sampling_tick_ps`、`max_interval_ps`，更换输入为 `paths=["clock.dcd"]` 与 `native={"engine":"openmm","dt":0.0125,"first_step":0,"step_interval":20,"check_header":true}`，保留匹配的拓扑。此例 20 步 × 0.0125 ps，滞后每格 0.25 ps。LAMMPS real 的 `dt` 是 fs，metal 是 ps；三元组按排序后的拓扑零基索引填写，输出同步给出对应的 `lammps_ids`。XDATCAR 或带标签的 MLMD extxyz 用 `aimd` 代替 `native`，按 `frame_interval_fs` 声明保存帧间隔。不把未标记的时钟视为实测。以上均按声明的等距保存帧计算，`stride=1`，截取前最多 500 万原子位置，截取后至少两帧，三元组数 × 帧数 × 最大滞后格数（未要求时为 1）不超过一亿。不支持续算回执，重复比较改用存档。
+
 **存档和对照。** 在上例增加 `project_root`、`execute=true`、`profile_report={"destination":"water-a","label":"A"}`，以及零基的 `profile_hydrogen_triple=[0,1,3]`（测了多组三元组时必填）。`hydrogen.csv` 按副本列出占据时间、首尾截尾和完整驻留均值及其采样分辨率边界。请求了滞后统计时，`hydrogen-lags.csv` 保留每个物理滞后的占据原点数，图中只画分母非零的观测。连续存活要求沿途所有已存观测都成键，间歇相关允许断开后再次成键。
 
 `profile-0.json` 保留所有三元组的统计，不含轨迹和续算状态。用 `saved_profiles` 及相应 `profile_sha256` 重新选三元组或叠加条件，无须再读轨迹。重画时用新目录，不再传轨迹参数或报告标签。自行核对跨条件的原子编号、几何阈值及采样分辨率，不能把重叠的滞后原点当独立重复。

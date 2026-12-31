@@ -82,6 +82,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             )
         if radial:
             row["rdf"] = run["rdf"]
+        if radial or standalone == "hydrogen_residence":
             for key in ("lammps_type_evidence", "frame_clock_fields", "mlmd", "xdatcar_markers"):
                 if key in run:
                     row[key] = run[key]

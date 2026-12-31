@@ -1,6 +1,6 @@
 """Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -714,7 +714,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     rdf_only = options.get("detail") == "rdf"
     hbond_only = options.get("detail") == "hydrogen"
     standalone = msd_only or rdf_only or hbond_only
-    native_rdf = rdf_only and ("native" in options or "aimd" in options)
+    native_bulk = (rdf_only or hbond_only) and ("native" in options or "aimd" in options)
 
     if standalone:
         allowed = {
@@ -753,23 +753,25 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     "residence_horizon_ps",
                 }
             )
-            if not options.get("hbonds") or not options.get("sampling_tick_ps"):
+            if not options.get("hbonds") or (not native_bulk and not options.get("sampling_tick_ps")):
                 raise ValueError("hydrogen detail requires hbonds and a saved time grid")
         else:
             allowed.update({"rdf_sites", "rdf_edges_nm"})
-            if native_rdf:
-                if "native" in options and "aimd" in options:
-                    raise ValueError("select only one of native and aimd")
-                allowed.update({"native", "aimd"})
-                allowed.difference_update(
-                    {"growing", "chunk_frames", "rebuild_changed", "openmm_binding", "step_clock"}
-                )
-                if options.get("replica_workers", 1) != 1:
-                    raise ValueError("bounded native RDF reads one replica at a time")
-            else:
+            if not native_bulk:
                 allowed.update({"sampling_tick_ps", "max_interval_ps"})
             if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
                 raise ValueError("rdf detail requires rdf_sites and rdf_edges_nm")
+        if native_bulk:
+            if "native" in options and "aimd" in options:
+                raise ValueError("select only one of native and aimd")
+            allowed.update({"native", "aimd"})
+            allowed.difference_update(
+                {"growing", "chunk_frames", "rebuild_changed", "openmm_binding", "step_clock"}
+            )
+            if hbond_only:
+                allowed.difference_update({"extract","sampling_tick_ps","max_interval_ps"})
+            if options.get("replica_workers", 1) != 1:
+                raise ValueError("bounded native analysis reads one replica at a time")
         if extra_options := set(options) - allowed:
             raise ValueError(
                 f"{options['detail']} detail does not use density or full options: {sorted(extra_options)}"
@@ -841,7 +843,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             analyzed_sources = tuple(paths)
     else:
         analyzed_sources = (topology,)
-        if not replicas and (native_rdf or not standalone) and options.get("detail") != "density":
+        if not replicas and (native_bulk or not standalone) and options.get("detail") != "density":
             analyzed_sources = (topology, *paths)
     expected_sources = [_identity(path) for path in analyzed_sources]
 
@@ -1175,18 +1177,26 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         verify_sources()
         return run
 
-    if native_rdf:
-        from chem_compute_md.bulk_rdf import bounded_frames
+    if native_bulk:
+        bounded_analysis: Callable[..., JsonDict]
+        if hbond_only:
+            from chem_compute_md.bulk_hydrogen import bounded_hydrogen
+
+            bounded_analysis = bounded_hydrogen
+        else:
+            from chem_compute_md.bulk_rdf import bounded_frames
+
+            bounded_analysis = bounded_frames
 
         for key in ANALYSIS_REFS:
             options.pop(key, None)
     if "native" in options:
         from chem_compute_md.trajectory_sources import native_frames
 
-        if options.pop("detail", "full") not in ("full", "rdf") or options.pop(
+        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen") or options.pop(
             "resume_state", None
         ):
-            raise ValueError("native files require full or rdf detail without resume_state")
+            raise ValueError("native files require full, rdf or hydrogen detail without resume_state")
         result = native_frames(
             paths,
             topology,
@@ -1195,17 +1205,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             stride,
             seed,
             options,
-            bounded_frames if native_rdf else analyze_frames,
+            bounded_analysis if native_bulk else analyze_frames,
             paired=tracking is not None and "representative_pair" in tracking,
         )
         return finish_full(result)
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
-        if options.pop("detail", "full") not in ("full", "rdf") or options.pop(
+        if options.pop("detail", "full") not in ("full", "rdf", "hydrogen") or options.pop(
             "resume_state", None
         ):
-            raise ValueError("AIMD trajectories require full or rdf detail without resume_state")
+            raise ValueError("AIMD trajectories require full, rdf or hydrogen detail without resume_state")
         result = aimd_frames(
             paths[0],
             options.pop("aimd"),
@@ -1213,7 +1223,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             stride,
             seed,
             options,
-            bounded_frames if native_rdf else analyze_frames,
+            bounded_analysis if native_bulk else analyze_frames,
             continuations=paths[1:],
         )
         return finish_full(result)

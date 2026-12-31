@@ -1,13 +1,17 @@
 """Discrete, conditional time correlations for individual D-H-A triples."""
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
-def network_counts(contacts, frames):
+def network_counts(
+    contacts: dict[tuple[int, ...], NDArray[np.bool_]], frames: int
+) -> NDArray[np.int_]:
     """Count edges and largest components of the observed donor-acceptor graph."""
     import networkx as nx
 
@@ -32,7 +36,7 @@ def network_counts(contacts, frames):
     return result
 
 
-def geometry(spec):
+def geometry(spec: dict[str, Any]) -> dict[str, Any]:
     thresholds = {key: spec[key] for key in ("max_da_nm", "max_ha_nm", "max_dh_nm") if key in spec}
     angle = spec["min_angle_deg"]
     if (
@@ -52,7 +56,25 @@ def geometry(spec):
     )
 
 
-def bond_present(x, box, triple, spec, vectors):
+def validate_bonds(spec: dict[str, Any]) -> None:
+    geometry(spec)
+    triples = spec["triples"]
+    if not triples or len({tuple(row) for row in triples}) != len(triples):
+        raise ValueError("require nonempty, distinct hydrogen bond triples")
+    lags = spec.get("dynamics_max_lag_frames")
+    if lags is not None and (not 1 <= lags <= 128 or len(triples) * lags > 16384):
+        raise ValueError(
+            "density hydrogen correlations support 1-128 tick lags and 16384 triple-lags"
+        )
+
+
+def bond_present(
+    x: NDArray[np.float64],
+    box: NDArray[np.float64],
+    triple: Sequence[int],
+    spec: dict[str, Any],
+    vectors: Callable[..., Any],
+) -> NDArray[np.bool_]:
     donor, hydrogen, acceptor = triple
     dh = vectors(x[:, donor] - x[:, hydrogen], box)
     ah = vectors(x[:, acceptor] - x[:, hydrogen], box)
@@ -61,7 +83,7 @@ def bond_present(x, box, triple, spec, vectors):
     if np.any(scale == 0):
         raise ValueError("zero bond length")
     cosine = np.clip((dh * ah).sum(axis=1) / scale, -1, 1)
-    present = cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))
+    present: NDArray[np.bool_] = cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))
     if "max_da_nm" in spec:
         # The angle has already selected D and A relative to H. Wrapping
         # D-A again could pass the cutoff using a *different* acceptor.

@@ -1,6 +1,7 @@
 """Block estimates for observations sampled on an irregular time grid."""
 
 from decimal import Decimal, DecimalException
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -144,12 +145,14 @@ def residence_survival(times, starts, stops, *, horizon_ps=None):
     return survival_from_follow_up(follow_up[exited], follow_up[~exited], horizon_ps=horizon_ps)
 
 
-def survival_from_follow_up(exits, censored, counts=None, *, horizon_ps=None):
+def survival_from_follow_up(
+    exits: Any, censored: Any, counts: Any = None, *, horizon_ps: float | None = None
+) -> dict[str, Any]:
     """Kaplan-Meier integral with optional multiplicities for completed durations."""
     exits, censored = np.asarray(exits, float), np.asarray(censored, float)
     counts = np.ones(len(exits), dtype=int) if counts is None else np.asarray(counts, int)
     failures = int(counts.sum())
-    result = dict(
+    result:dict[str,Any] = dict(
         entry_events=failures + len(censored),
         exits_observed=failures,
         known_entry_right_censored=len(censored),
