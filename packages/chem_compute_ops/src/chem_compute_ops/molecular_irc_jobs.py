@@ -94,8 +94,8 @@ def prepare_irc_jobs(service, request):
 def _parent_spec(request, settings):
     return {
         "path": request["source_path"], "task_id": request.get("task_id"),
-        "segment_index": request.get("segment_index"), "expected_sha256": settings.get("expected_sha256"),
-        **{key: settings[key] for key in ("candidate_id", "expected_segment_sha256") if key in settings},
+        "segment_index": request.get("segment_index"),
+        **{key: settings[key] for key in ("candidate_id", "expected_segment_sha256", "expected_sha256") if key in settings},
         **({"expected_trajectory_sha256": settings["expected_trajectory_sha256"]}
            if "expected_trajectory_sha256" in settings else {}),
     }
