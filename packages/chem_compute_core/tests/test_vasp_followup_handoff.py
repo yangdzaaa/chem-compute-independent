@@ -324,3 +324,36 @@ def test_velocity_cleanup_does_not_claim_verbatim_parent(tmp_path):
     assert (root / intent["directory"] / "POSCAR").read_bytes() == geometry
     assert prepared["structure_identity"]["source_sha256"] != prepared["input_sha256"]["POSCAR"]
     assert "vasp_parent_geometry" not in prepared["project_prepare"].get("scientific_spec", {})
+
+
+def test_static_charge_candidate_uses_explicit_execution_not_assumed_icharg(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    parent = _relaxation(tmp_path)
+    structure = (parent / "CONTCAR").read_text()
+    (parent / "POSCAR").write_text(structure)
+    (parent / "CHGCAR").write_text(structure + "\n1 1 2\n16 16\n")
+    incar = parent / "INCAR"
+    log = parent / "vasprun.xml"
+    run = xml(["Fe", "O"], -3, 1)
+    # The built-in static profile requests NSW=0, LCHARG=T and no ICHARG.
+    incar.write_text("ENCUT=450\nNSW=0\nLCHARG=.TRUE.\n")
+    args = dict(workdir=str(parent), task_family="static", stage="postprocess")
+
+    def review(text):
+        log.write_text(text)
+        return vasp.vasp_task_readiness_audit(args)["electronic_handoff"]
+
+    assert "fixed_density_dos_after_review" in review(run)
+    for text in (
+        run.replace('name="ICHARG"', 'name="OTHER"'),
+        run.replace('name="ICHARG">2', 'name="ICHARG">11'),
+        run.replace('name="NSW">0', 'name="NSW">2'),
+        run.replace("</parameters>", '<i name="ICHARG">11</i></parameters>'),
+        run.replace("</parameters>", '<i name="LCHARG">F</i></parameters>'),
+        run[:run.index("</parameters>")],
+    ):
+        assert "fixed_density_dos_after_review" not in review(text)
+    incar.write_text("ENCUT=450\nNSW=0\nLCHARG=.TRUE.\nICHARG=2\n")
+    assert "fixed_density_dos_after_review" not in review(run.replace('name="ICHARG">2', 'name="ICHARG">11'))

@@ -359,7 +359,7 @@ Inspect current schemas for operation-specific resource and write limits.
 3. `next.structure` 绑定选择的结构及摘要。检查它和 XML 求值帧的晶胞、元素顺序、坐标及已声明的冻结约束。摘要变更或几何不符时先核对来源。仅逐字节继承的 CONTCAR 会写入 `scientific_spec.vasp_parent_geometry`。去除速度块后请比较 `structure_identity` 的源和计划摘要，不可声称两份文件相同。
 4. 静态回收后以 `task_family=static` 再做目录检查。可以直接把 `electronic_handoff.xml_readback` 交给 `chem_compute_call_tool` 做单文件只读解析。核对同源后，`native_pair_arguments_after_review` 可作 `vasp_parse_dos_band` 参数；`charge_candidate` 可作为固定密度能带的 `next.charge` 候选。`electronic_prepare_followup` 的 `next.target=dos` 是自洽 DOS，不能靠附带 CHGCAR 把它改为固定密度。
 
-**接续固定密度 DOS**：同一个本地静态目录以 `task_family=static` 做上述检查。只有静态自洽输入记录、XML、非空母电荷、结构及势文件引用齐备且 `charge_geometry.status=matched` 时，才会给出 `electronic_handoff.fixed_density_dos_after_review`。它不证明这些文件同源或收敛。核对原始回执、收敛、电子设置、势文件和许可后，才使用以下三个片段：
+**接续固定密度 DOS**：同一个本地静态目录以 `task_family=static` 做上述检查。只有静态自洽输入记录、XML、非空母电荷、结构及势文件引用齐备且 `charge_geometry.status=matched` 时，才会给出 `electronic_handoff.fixed_density_dos_after_review`。通用静态模板若未显式写 ICHARG，检查 `charge_execution`：只用同目录 XML 头部明确给出的 `parameters.NSW=0` 和自洽 ICHARG（0、1、2）补证，不推定默认值。参数段在前 2 MB 内不可核实则为 `unverified`；发现 INCAR 或 XML 中明确冲突则为 `conflict`，不提供该交接。它不证明这些文件同源或收敛。核对原始回执、收敛、电子设置、势文件和许可后，才使用以下三个片段：
 
 1. 给 `recommendation_request.arguments` 补上真实 `periodic_boundary_flags` 和拟用的倒空间精度，通过 `chem_compute_call_tool` 取 `application_plan.preview_parameters`。
 2. 合并 `compile_source_parameters`，把 `workdir` 设为项目内新的输入目录，调用 `vasp_input_bundle_compile`。这是模板，须复核母任务 ENCUT、自旋、U 和其他方法设置，保留 `ICHARG=11`、`LCHARG=.FALSE.`，补齐逐项中文依据再写。不要手动把 CHGCAR 塞进这一目录。

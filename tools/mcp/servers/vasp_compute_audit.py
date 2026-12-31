@@ -40,6 +40,58 @@ def vasp_rule_catalog(arguments: JsonDict) -> JsonDict:
     return load_vasp_audit_module().rule_catalog(arguments)
 
 
+def _charge_execution_header(path: Path, settings: JsonDict) -> JsonDict:
+    """Do not infer ICHARG from a comment, filename, or missing INCAR setting."""
+    import io
+    from xml.etree import ElementTree
+
+    from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
+    from chem_compute_vasp.execution_settings import XmlSettings
+    from chem_compute_vasp.input_validation import int_or_none
+
+    unknown = {"status": "unverified"}
+    conflict = {"status": "conflict"}
+    parsed = XmlSettings()
+    try:
+        stamp = file_stamp(path)
+        with path.open("rb") as stream:
+            header = stream.read(2_000_000)
+        unchanged([(path, stamp)])
+        if b"<!DOCTYPE" in header or b"<!ENTITY" in header or b"\0" in header:
+            return unknown
+        tags: list[str] = []
+        for event, node in ElementTree.iterparse(io.BytesIO(header), events=("start", "end")):
+            if event == "start":
+                tags.append(node.tag)
+                if tags == ["modeling", "calculation"]:
+                    break
+                continue
+            if (len(tags) >= 3 and tags[1] in parsed.values and node.tag == "i"
+                    and node.get("name") in {"NSW", "ICHARG", "LCHARG"}):
+                parsed.record(tags[1], str(node.get("name")), node.text or "")
+            node.clear()
+            tags.pop()
+        else:
+            return unknown
+    except (OSError, ValueError, LookupError, ElementTree.ParseError):
+        return unknown
+
+    if any(parsed.prior.values()):
+        return conflict
+    sources = [settings, *parsed.values.values()]
+    if any(("NSW" in source and int_or_none(source["NSW"]) != 0)
+           or ("LCHARG" in source and source["LCHARG"].strip(".").upper() not in {"T", "TRUE", "1"})
+           for source in sources):
+        return conflict
+    modes = {int_or_none(source["ICHARG"]) for source in sources if "ICHARG" in source}
+    if modes and (len(modes) != 1 or not modes <= {0, 1, 2}):
+        return conflict
+    effective = parsed.values["parameters"]
+    if "ICHARG" not in effective or int_or_none(effective.get("NSW")) != 0:
+        return unknown
+    return {"status": "observed", "source": "vasprun.xml.parameters", "icharg": int_or_none(effective["ICHARG"])}
+
+
 def _fixed_density_dos(directory: Path, files: dict[str, JsonDict]) -> JsonDict:
     """Bind the reviewed parent selections, not a method or a destination."""
     charge = files["CHGCAR"]
@@ -112,7 +164,11 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
         }
         if "POTCAR" in references:
             result["potcar_candidate"] = {"id": "local-potentials", **references["POTCAR"]}
-        if (static_scf and "CHGCAR" in references
+        if (audit["task_family"] == "static" and int_or_none(settings.get("NSW")) == 0
+                and "CHGCAR" in references):
+            result["charge_execution"] = _charge_execution_header(directory / "vasprun.xml", settings)
+        execution = result.get("charge_execution", {}).get("status")
+        if (execution and execution != "conflict" and (static_scf or execution == "observed")
                 and settings.get("LCHARG", "").strip(".").upper() not in {"F", "FALSE", "0"}):
             from chem_compute_vasp.electronic_restart import fixed_density_geometry
 
