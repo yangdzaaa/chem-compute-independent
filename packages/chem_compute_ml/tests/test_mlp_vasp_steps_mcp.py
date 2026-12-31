@@ -93,6 +93,13 @@ def test_mixed_vasp_steps_revise_same_source_and_export(
     assert ml(dict(request, steps=[2, 5]))["receipt"]["revision_request"] is None
     # Separately selecting another step cannot bypass source-level isolation.
     first = dataset(ml(dict(request, steps=[1]))["receipt"]["revision_request"])
+    enlarged = dataset(dict(revision, previous=first["receipt"]))
+    assert enlarged["checked_labels"] == enlarged["duplicate_labels"] == 1
+    delta = dataset(dict(operation="inspect", receipt=enlarged["receipt"], compare_dataset=first["receipt"],
+                         section="dataset_diff", dataset_split="train"))["value"]["page_selections"]["added"]
+    (added,) = dataset(delta["export_request"])["value"]["items"]
+    assert added["frame"]["source"]["source_frame_index"] == 3
+    assert added["label_sha256"] == next(item["label_sha256"] for item in items if item["frame_id"] == added["frame_id"])
     other = ml(dict(request, steps=[4], split="test", parent_id="other", trajectory_id="other",
                     task_ref="other"))["receipt"]["revision_request"]
     assert "cross_split_source" in dataset(dict(other, previous=first["receipt"]))["code"]

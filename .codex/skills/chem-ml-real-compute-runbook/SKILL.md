@@ -841,6 +841,22 @@ transfer nor an input preview establishes DFT convergence or submits a job.
 }
 ```
 
+For a direct update (the earlier dataset is the new dataset's recorded parent)
+and a named split, use `value.page_selections.added` or `.changed` if present.
+These cover **only this diff page**. Withdrawals, unrelated revisions and
+unfiltered comparisons never supply a delta selection. For an active index page
+use `dataset_labels` with a split and read `value.selection`; the index also
+includes the trajectory, source reference, SHA-256 and zero-based frame index.
+
+Pass the selection's `export_request` as the next `mlp_read_receipt` request.
+For labelled ExtXYZ change only `section` to `dataset_mace_extxyz`. Keep its
+receipt, split and ordered `frame_ids` fixed while following `next_offset`;
+page offsets from an older receipt may now name unrelated frames. Alternatively
+reuse `frames` as the dataset selection for an existing operation. For incremental
+edits always keep the protected dataset as `previous`; copying a subset to a new
+dataset does not copy historical exclusions. Never use a delta page as a full
+evaluation partition, or hand validation/test labels to training.
+
 ```json mcp=ml_train_mlp case=revise_dataset
 {
   "project_root": "<project root>",

@@ -33,6 +33,7 @@ from chem_compute_ml.mlp_aimd import (
 )
 from chem_compute_ml.mlp_calibration import ForceCalibration
 from chem_compute_ml.mlp_dataset import (
+    MAX_DATASET_BYTES,
     dataset_bucket,
     dataset_publication_missing,
     read_dataset_identities,
@@ -399,12 +400,21 @@ class InspectOperation(MlpInput):
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
     dataset_split: Literal["train", "validation", "test"] | None = None
     compare_dataset: FileRef | None = None
+    frame_ids: tuple[Name, ...] | None = Field(
+        default=None, min_length=1, max_length=128,
+        description="Unique active IDs in export order. Requires an explicit split and JSON or labelled ExtXYZ export.",
+    )
     seed_preview: SeedPreview | None = None
     predictions: ExtxyzPredictionFile | None = None
     baseline: ExtxyzPredictionFile | None = None
 
     @model_validator(mode="after")
     def _dataset_options(self):
+        if self.frame_ids is not None and (
+            self.section not in {"dataset_export", "dataset_mace_extxyz"}
+            or self.dataset_split is None or len(set(self.frame_ids)) != len(self.frame_ids)
+        ):
+            raise ValueError("frame_ids requires unique IDs and a single split label export")
         if self.seed_preview is not None and self.section != "relaxation_seed":
             raise ValueError("seed_preview requires relaxation_seed")
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
@@ -1291,11 +1301,30 @@ def _reference_context(frame):
     )}
 
 
-def _dataset_page(request, revision, directory):
-    export = request.section in {"dataset_export", "dataset_prediction_errors"}
-    mace_export = request.section in {"dataset_mace_extxyz", "dataset_prediction_extxyz"}
-    limit = min(request.limit, 16) if export or mace_export else request.limit
-    page_end = request.offset + limit
+def _dataset_slice(request, revision, directory, page_end):
+    if request.frame_ids is not None:
+        # Validate the *whole* pinned selection before emitting even its first page.
+        ids = request.frame_ids
+        selected = ids[request.offset:page_end]
+        by_bucket = {}
+        for frame_id in ids:
+            by_bucket.setdefault(dataset_bucket(frame_id), []).append(frame_id)
+        entries, size = {}, 0
+        for bucket, keys in by_bucket.items():
+            document, count = read_dataset_shards(revision, directory, _decode, buckets=[bucket])
+            size += count
+            if size > MAX_DATASET_BYTES:
+                raise MlpError("mlp_dataset_capacity_exceeded")
+            for frame_id in keys:
+                if frame_id not in document["entries"]:
+                    raise MlpError("mlp_dataset_frame_missing", frame_id)
+                entry = document["entries"][frame_id]
+                if entry["frame"]["split"] != request.dataset_split:
+                    raise MlpError("mlp_dataset_frame_wrong_split", frame_id)
+                if frame_id in selected:
+                    entries[frame_id] = entry
+            del document
+        return entries, selected, len(ids), size
     preceding, slices = 0, {}
     for bucket, ref in sorted(revision["shards"].items()):
         count = _dataset_count(ref, request.dataset_split)
@@ -1311,6 +1340,26 @@ def _dataset_page(request, revision, directory):
     frame_ids = [
         frame_id for bucket, selection in slices.items() for frame_id in grouped[bucket][selection]
     ]
+    return entries, frame_ids, preceding, size
+
+
+def _selection(request, ids):
+    receipt = request.receipt.model_dump(mode="json")
+    return {
+        "frames": {"dataset": receipt, "frame_ids": ids},
+        "export_request": {
+            "operation": "inspect", "section": "dataset_export", "receipt": receipt,
+            "dataset_split": request.dataset_split, "frame_ids": ids,
+        },
+    }
+
+
+def _dataset_page(request, revision, directory):
+    export = request.section in {"dataset_export", "dataset_prediction_errors"}
+    mace_export = request.section in {"dataset_mace_extxyz", "dataset_prediction_extxyz"}
+    limit = min(request.limit, 16) if export or mace_export else request.limit
+    page_end = request.offset + limit
+    entries, frame_ids, preceding, size = _dataset_slice(request, revision, directory, page_end)
     result = {
         "total": preceding,
         "offset": request.offset,
@@ -1325,6 +1374,16 @@ def _dataset_page(request, revision, directory):
             for frame_id in frame_ids
         ],
     }
+    if request.section == "dataset_labels":
+        for item in result["items"]:
+            frame = entries[item["frame_id"]]["frame"]
+            source = frame["source"]
+            item.update(
+                trajectory_id=frame["trajectory_id"], source_ref=source["source_ref"],
+                source_sha256=source["source_sha256"], source_frame_index=source["source_frame_index"],
+            )
+        if request.dataset_split and frame_ids:
+            result["selection"] = _selection(request, frame_ids)
     if mace_export:
         blind = request.section == "dataset_prediction_extxyz"
         extxyz, missing_stress = mace_label_extxyz(
@@ -1381,11 +1440,22 @@ def _dataset_diff(request, before, after, old_directory, new_directory):
                 })
             total += 1
     page_end = request.offset + request.limit
+    # Independent branches may assign an old test group to training.
+    # A comparison is not evidence of a protected incremental update.
+    direct_update = after.get("parent_dataset_sha256") == before["dataset_sha256"]
+    selections = {}
+    if request.dataset_split and direct_update:
+        for change in ("added", "changed"):
+            ids = [row["frame_id"] for row in items if row["change"] == change]
+            if ids:
+                selections[change] = _selection(request, ids)
     return {
         "total": total,
         "offset": request.offset,
         "next_offset": page_end if page_end < total else None,
         "shard_bytes_read": size,
+        "direct_update": direct_update,
+        "page_selections": selections,
         "dataset_sha256": after["dataset_sha256"],
         "previous_dataset_sha256": before["dataset_sha256"],
         "items": items,
@@ -1394,8 +1464,6 @@ def _dataset_diff(request, before, after, old_directory, new_directory):
 
 def _prediction_split(request, revision, directory):
     """Keep only the selected partition, reading one mixed label shard at a time."""
-    from chem_compute_ml.mlp_dataset import MAX_DATASET_BYTES
-
     shards = revision["shards"]
     split = request.dataset_split
     if sum(_dataset_count(ref, split) for ref in shards.values()) > 512:
