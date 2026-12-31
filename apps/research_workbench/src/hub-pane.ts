@@ -1,8 +1,8 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
+import { analysisAlert, jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
-type Filter = "all" | "running" | "pending" | "failed" | "attention";
-const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
+type Filter = "all" | "running" | "pending" | "failed" | "unconverged" | "attention";
+const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["unconverged", "记录未收敛"], ["attention", "需处理"]];
 const missing = formatText;
 const taskId = (task: HubTask) => task.task_id || task.id || task.logical_task_id;
 const taskKey = (task: HubTask) => JSON.stringify([task.project_id, task.project_root, taskId(task)]);
@@ -13,6 +13,17 @@ function hasSchedulerEvidence(task: HubTask): boolean {
   return (Array.isArray(task.job_ids) && task.job_ids.length > 0) || known(task.job_id) || known(record.job_id) || known(record.observed_at || record.updated_at || task.observed_at)
     || known(record.state || record.scheduler_state);
 }
+function submissionLabel(task: HubTask, group: ReturnType<typeof jobGroup>): string {
+  if (task.submission_uncertain) return "提交待核对";
+  if (snapshotOnly(task) || task.backend === "local" && (task.local_run_id || task.local_process_status)) return "";
+  if (!hasSchedulerEvidence(task))
+    return ["prepared", "preparing", "draft", "checked"].includes(task.stage || task.phase || task.status) ? "尚未提交" : "";
+  const record = observation(task);
+  const state = record.state || record.scheduler_state || task.scheduler_state;
+  const unknown = group ? group.uncertain : !state || state === "Not provided" || String(state).toLowerCase() === "unknown";
+  return unknown ? "调度状态未知" : "";
+}
+
 export function categories(task: HubTask): Filter[] {
   const record = observation(task), schedulerState = record.state || record.scheduler_state;
   const state = String(task.backend === "local" ? task.local_process_status || task.stage || task.status :
@@ -23,7 +34,8 @@ export function categories(task: HubTask): Filter[] {
   if (states.some(state => ["running", "completing", "r", "cg"].includes(state))) result.push("running");
   if (states.some(state => ["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state))) result.push("pending");
   if (group ? group.failures.length : ["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(state)) result.push("failed");
-  if (group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (task.review?.findings?.includes("not_converged")) result.push("unconverged");
+  if (analysisAlert(task) || submissionLabel(task, group) === "调度状态未知" || group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -50,7 +62,7 @@ function searchText(task: HubTask): string {
     snapshotOnly(task) ? "文件快照" : [stage, formatStatus(stage)].join(" "),
     group ? group.details : [state, formatStatus(state)].join(" "),
     group?.members.filter(m => m.observation === "confirmed").map(m => m.state).join(" "),
-    formatEndpointReview(task)].join(" ").toLocaleLowerCase();
+    submissionLabel(task, group), analysisAlert(task), task.review?.findings, formatEndpointReview(task)].join(" ").toLocaleLowerCase();
 }
 
 /** Read-only cross-project projection. Workspace instances remain owned by
@@ -79,7 +91,7 @@ export class HubPane {
     this.node.className = "wb-hub"; this.node.setAttribute("aria-label", "全部项目与任务总览");
     const heading = document.createElement("h1"); heading.textContent = "全部项目 / 运行中任务";
     const hint = document.createElement("p"); hint.className = "wb-help"; hint.textContent = "Agent 新建的项目会自动出现在这里；也可添加本机已有目录。状态来自已记录的调度器观察，采样时间在各任务中列出。项目文件、未保存草稿和任务历史保持独立。";
-    hint.textContent += " 搜索可用空格组合项目、任务、引擎、状态和本地更新日期，如 orca 已分析 2025-04-02。";
+    hint.textContent += " 搜索可用空格组合项目、任务、引擎、状态和本地更新日期，如 orca 已分析 2025-04-02。可搜“尚未提交”“状态未知”“收敛未确认”。调度完成不代表科学验收。";
     const toolbar = document.createElement("div"); toolbar.className = "wb-hub-toolbar";
     this.search.type = "search"; this.search.placeholder = "项目、路径、作业号、引擎、状态或 YYYY-MM-DD"; this.search.setAttribute("aria-label", "搜索全部项目与任务"); this.search.oninput = () => this.render(true);
     const reload = document.createElement("button"); reload.textContent = "刷新总览"; reload.onclick = () => void refresh();
@@ -232,12 +244,13 @@ export class HubPane {
     const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))}`; title.dataset.hubKey = taskKey(task);
     title.onclick = () => { if (project) this.open(project, taskId(task)); }; title.disabled = !project || project.availability === "unavailable";
     const source = document.createElement("p"); source.className = "wb-hub-root"; source.textContent = `${task.project_name || project?.name || task.project_id} · ${task.project_root}`; source.title = task.project_root;
-    const record = observation(task), schedulerEvidence = hasSchedulerEvidence(task), unsubmitted = !schedulerEvidence && !task.submission_uncertain && ["prepared", "preparing", "draft", "checked"].includes(String(task.stage || task.phase || task.status));
+    const record = observation(task), schedulerEvidence = hasSchedulerEvidence(task);
     const stage = task.stage || task.phase || task.status;
     const requested = record.requested || record.requested_resources || task.resources, allocated = record.allocated || record.allocated_resources;
     const qualification = task.scientific_qualification || task.qualification_ceiling || task.qualification;
     const local = task.backend === "local";
     const group = jobGroup(task);
+    const label = submissionLabel(task, group), unsubmitted = label === "尚未提交";
     const values: [string, unknown, unknown?][] = [
       ["状态", snapshotOnly(task) ? "文件快照" : formatStatus(stage), stage],
       local ? ["本机运行", unsubmitted && !task.local_run_id && !task.local_process_status
@@ -257,6 +270,9 @@ export class HubPane {
       const more = group.failures.length - shown.length;
       values.push(["失败成员", shown.join(" · ") + (more ? ` · 另 ${more} 项，打开任务查看` : "")]);
     }
+    const alert = analysisAlert(task);
+    if (alert) values.push(["已存分析 · 待复核", alert]);
+    if (label === "调度状态未知") values.push(["调度核对", label]);
     const progress = progressReading(task);
     if (progress) values.push([progress.images ? "逐图像进度" : "OUTCAR 受力", progress.text, task.scientific_progress ?? task.progress]);
     const endpoint = formatEndpointReview(task);

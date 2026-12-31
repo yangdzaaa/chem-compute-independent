@@ -1,7 +1,7 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
 import { download, type Structure } from "./structure-visuals";
-import { compareSites, comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { analysisAlert, compareSites, comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -641,6 +641,8 @@ export class TasksPane {
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState)}`;
+      const alert = analysisAlert(task);
+      if (alert) button.textContent += " · 已存分析：" + alert;
       if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
       const collection = collectionLabel(task);
       if (collection) button.textContent += " · " + collection;
@@ -801,6 +803,8 @@ export class TasksPane {
       group ? `作业组 · ${group.summary} · ${formatLocalTime(observation.observed_at || observation.updated_at)}` :
       !jobId ? formatStatus(task.phase || task.status) :
       `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
+    const alert = analysisAlert(task);
+    if (alert) headline.textContent += " · 已存分析：" + alert;
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);
     const provenance = document.createElement("details"), provenanceSummary = document.createElement("summary"); provenanceSummary.textContent = "计算标识与输入版本详情";
     const provenanceText = document.createElement("pre"); provenanceText.textContent = JSON.stringify({ calculation_id: task.calculation_id || task.run_id, input_revision: task.input_revision, input_files: task.input_files || task.input_hashes }, null, 2); provenance.append(provenanceSummary, provenanceText);

@@ -24,6 +24,17 @@ export function reviewNotes(review?: Record<string, any>): string {
   return [...labels, ...flags, ...(review?.blocked_checks || []), review?.source_issue].filter(Boolean).join(" · ");
 }
 
+/** Negative evidence only: a scheduler exit is not scientific acceptance. */
+export function analysisAlert(task: Record<string, any>): string {
+  const review = task.review;
+  if (!review) return "";
+  const flags = (review.findings || []).filter((key: string) => [
+    "not_converged", "convergence_unverified", "electronic_failure", "scf_unconfirmed",
+    "termination_incomplete", "check_blocked", "runtime_error", "output_incomplete",
+  ].includes(key));
+  return reviewNotes({ findings: flags, source_issue: review.source_issue });
+}
+
 const endpointLabels = new Map(Object.entries({
   intact:"已声明的结构检查通过", not_evaluated:"物种未确认", desorbed:"脱附候选",
   coordination_migration:"配位迁移", dissociation:"解离候选", hydrogen_transfer:"迁氢候选",

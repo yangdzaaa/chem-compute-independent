@@ -596,3 +596,49 @@ def test_hub_and_task_detail_exclude_the_previous_requeue_attempt(hub, tmp_path,
             for url in ("/api/tasks", f"/api/projects/{project.id}/tasks/"):
                 task = client.get(url).json()["tasks"][0]
                 assert task.get("monitor") == (payload if revision == 2 else None)
+
+
+def test_overview_shows_only_current_bound_diagnostics_without_analyzing_outputs(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "project"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    monkeypatch.setattr(project.application, "call", lambda *a, **k: pytest.fail("overview must not run a tool"))
+    monkeypatch.setattr("chem_compute_ops.workbench_msd.verified_msd_fit",
+                        lambda *a, **k: pytest.fail("no fit recomputation on overview refresh"))
+    for name in ("match", "unknown", "old", "other_calc", "source", "clean", "fit", "broken"):
+        identity = {"OUTCAR": {"sha256": "a" * 64, "bytes": 17}}
+        binding = {"analysis_id": "analysis." + name, "output_identity": identity,
+                   "output_origin": "collected", "parser_contract": "historical.v1"}
+        status = {"unknown": "unknown", "clean": "converged"}.get(name, "not_converged")
+        data = {"convergence": {"status": status}, "normal_termination": True, "private_grid": [0] * 512}
+        receipt = {**binding, "task_id": name, "status": "ok", "analysis_result": data}
+        if name == "old":
+            receipt["analysis_id"] = "another"
+        if name == "other_calc":
+            receipt["calculation_id"] = "another"
+        if name == "source":
+            data["outcar_summary"] = {"sha256": "b" * 64}
+        if name == "fit":
+            data.update(analysis_kind="msd", msd_fit_diagnostics={})
+        if name == "broken":
+            data["diagnostic_summary"] = "invalid"
+        _seed_record(project, target="test", cpu=1, task_id=name, extra={
+            **binding, "status": "analyzed", "lifecycle_stage": "analyzed", "calculation_id": "calc." + name,
+            "job_ids": ["990001"], "last_observation": {"scheduler": {
+                "jobs": {"lookup_by_job": {"990001": {"JobState": "COMPLETED", "ExitCode": "0:0"}}}}},
+            "operation_results": {"analyze": receipt},
+        })
+    response = service.task_overview()
+    assert not response["project_errors"]
+    rows = {task["task_id"]: task for task in response["tasks"]}
+    assert rows["match"]["scheduler"]["state"] == "COMPLETED"
+    assert rows["match"]["review"] == {"findings": ["not_converged"]}
+    assert rows["unknown"]["review"] == {"findings": ["convergence_unverified"]}
+    for name in ("old", "other_calc", "clean", "fit"):
+        assert "review" not in rows[name]
+    for name in ("source", "broken"):
+        assert rows[name]["review"]["source_issue"] and not rows[name]["review"].get("findings")
+    assert "private_grid" not in str(response)
+    assert not any(row["scientific_qualification_passed"] for row in rows.values())
+    service.close()

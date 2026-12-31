@@ -1079,6 +1079,39 @@ def _recovery_blocker(record: dict[str, Any] | None, parent: str | None) -> str 
     return None
 
 
+def _overview_review(record: dict[str, Any]) -> dict[str, Any]:
+    """Project only adverse flags from the same bound receipt as the project pane."""
+    if not record.get("analysis_id") or not record.get("calculation_id"):
+        return {}
+    from .project_task_store import task_review
+
+    try:
+        op = (record.get("operation_results") or {}).get("analyze") or {}
+        data = op.get("analysis_result")
+        if (not isinstance(data, dict) or "msd_fit_diagnostics" in data
+                or op.get("calculation_id", record["calculation_id"]) != record["calculation_id"]):
+            # Leave fit verification (which may read entire series) to the project view.
+            return {}
+        engine = (record.get("context") or {}).get("engine") or record.get("engine")
+        review = task_review(record)
+        if review.get("analysis_id") != record["analysis_id"]:
+            return {}
+        task = {"engine": engine, "review": review}
+        checked = review_fields(task, record).get("review", review)
+        flags = [flag for flag in checked.get("findings", []) if flag in {
+            "not_converged", "convergence_unverified", "electronic_failure", "scf_unconfirmed",
+            "termination_incomplete", "check_blocked", "runtime_error", "output_incomplete",
+        }]
+        if flags or checked.get("source_issue"):
+            compact = {"findings": flags}
+            if checked.get("source_issue"):
+                compact["source_issue"] = checked["source_issue"]
+            return {"review": compact}
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return {"review": {"source_issue": "分析来源未核实。"}}
+    return {}
+
+
 def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_seconds: float) -> dict[str, Any] | None:
     """Keep the response small; no input, output, parser-array or log hydration."""
     raw_record = payload.get("record")
@@ -1103,7 +1136,7 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
     stage = record.get("lifecycle_stage") or record.get("stage") or record.get("status") or "unknown"
     state = raw_job.get("JobState") or "Not provided"
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
-            **endpoint_fields(record),
+            **endpoint_fields(record), **_overview_review(record),
             "engine": context.get("engine") or record.get("engine"), "backend": context.get("backend"),
             "target": context.get("target"), "task_family": context.get("task_family"),
             "status": record.get("status") or stage, "stage": stage, "task_phase": stage,

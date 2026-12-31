@@ -1267,3 +1267,37 @@ test("saved preparation links only reopen the same project, calculation and chec
   assert.match(pane.recentBody.textContent,/项目不符/);
   assert.equal(links().length,0);
 });
+
+test("hub and task list distinguish a completed allocation from a negative or missing scientific check", async () => {
+  const {HubPane,categories}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const project={id:"a",root:"/one/sample",name:"sample"};
+  const match={project_id:"a",project_root:project.root,task_id:"match",stage:"analyzed",engine:"vasp",
+    job_id:"910001",scheduler:{state:"COMPLETED"},review:{findings:["not_converged"]}};
+  const unknown={...match,task_id:"unchecked",review:{findings:["convergence_unverified"]}};
+  const absent={...match,task_id:"absent",review:undefined,stage:"submitted",scheduler:{state:"Not provided"}};
+  const failed={...absent,task_id:"failed",scheduler:{state:"FAILED"}};
+  const prepared={...absent,task_id:"ready",stage:"prepared",job_id:undefined};
+  const pending={...prepared,task_id:"maybe",submission_uncertain:true};
+  const clean={...match,task_id:"clean",review:{findings:["parsed_only"]}};
+  const tasks=[match,unknown,absent,failed,prepared,pending,clean];
+  assert.deepEqual([...categories(match)],["unconverged","attention"]);
+  assert.deepEqual([...categories(unknown)],["attention"]);
+  assert.deepEqual([...categories(clean)],[]);
+  const hub=new HubPane(()=>{},()=>{},()=>{});
+  hub.update([project],{tasks});
+  function find(query){
+    hub.search.value=query;hub.search.oninput();
+    return all(hub.tasksNode).filter(el=>el.className==="wb-hub-task").map(el=>el.dataset.taskId);
+  }
+  for(const [query,id] of [["已完成 未收敛","match"],["状态未知","absent"],["收敛未确认","unchecked"],
+      ["尚未提交","ready"],["提交待核对","maybe"]])assert.deepEqual([...find(query)],[id]);
+  hub.filters.get("failed").onclick();assert.deepEqual([...find("")],["failed"]);
+  hub.filters.get("unconverged").onclick();assert.deepEqual([...find("")],["match"]);
+  assert.match(hub.tasksNode.textContent,/已完成.*已存分析 · 待复核.*未收敛/);
+  const pane=new TasksPane(new Element("section"),{project,get:async()=>({tasks})},()=>{},()=>false,()=>{});
+  await pane.selectTask("match");
+  assert.match(pane.list.textContent,/match.*已完成 · 已存分析：未收敛/);
+  assert.match(all(pane.detail).find(el=>el.className==="wb-task-headline").textContent,/已完成.*未收敛/);
+  await pane.selectTask("unchecked");
+  assert.doesNotMatch(pane.detail.textContent,/未收敛/);
+});
