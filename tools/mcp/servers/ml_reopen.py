@@ -21,11 +21,13 @@ from chem_compute_ml.grouped_parity import grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
+from chem_compute_ml.regression_cache import RegressionCache
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.ml_data import _check_dataset_paths
 
 _MAX_BYTES = 32 * 1024 * 1024
+_TRAINING_SNAPSHOTS = RegressionCache()
 
 
 class SavedRegression(BaseModel):
@@ -107,7 +109,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     )
 
 
-def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
+def _checked_bytes(project: Path, source: SavedRegression) -> tuple[bytes, str]:
     kind = ("electronic" if isinstance(source, SavedElectronic)
             else "prediction" if isinstance(source, SavedPrediction) else "regression")
     path = Path(source.receipt_path)
@@ -123,6 +125,14 @@ def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
         raise ValueError(f"saved_{kind}_exceeds_32_mib")
     if sha256(content).hexdigest() != source.expected_file_sha256:
         raise ValueError(f"saved_{kind}_file_digest_mismatch")
+    return content, kind
+
+
+def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
+    return _parse(*_checked_bytes(project, source))
+
+
+def _parse(content: bytes, kind: str) -> JsonDict:
     try:
         data = parse_json_record(content.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
@@ -238,7 +248,10 @@ def _one_electronic(
 
 
 def _read(project: Path, source: SavedRegression) -> JsonDict:
-    data = _read_project_json(project, source)
+    return _receipt(_read_project_json(project, source))
+
+
+def _receipt(data: JsonDict) -> JsonDict:
     if "result" in data and isinstance(data["result"], dict):
         data = data["result"]
     if "receipt" in data:
@@ -307,16 +320,15 @@ def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
     return read
 
 
-def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
-    """Recheck stored row/partition bindings without constructing or fitting an estimator."""
-    source = SavedRegression.model_validate(request["artifact"])
-    receipt = _read(project, source)
+def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
+    """Retain only the verified model and training inputs, not plots or evaluation rows."""
+    receipt = _receipt(_parse(content, kind))
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict) or artifact.get("format") not in (
         "grouped_rf_json_v1", "grouped_sissopp_formula_v1", "grouped_pysr_formula_v1",
     ):
         raise ValueError("saved_regression_requires_exported_forest_or_formula")
-    if receipt.get("artifact_sha256") != request["expected_sha256"] or digest(artifact) != request["expected_sha256"]:
+    if receipt.get("artifact_sha256") != expected or digest(artifact) != expected:
         raise ValueError("artifact_digest_mismatch")
     raw = receipt.get("request")
     if (
@@ -346,7 +358,25 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
         or any(receipt.get(k) != artifact.get(k) for k in ("selected_features", "label_context", "training_bounds"))
     ):
         raise ValueError("saved_regression_training_evidence_mismatch")
-    extra = {}
+    return dict(request=raw, artifact=artifact, table_audit=receipt.get("table_audit"))
+
+
+def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Always recheck the project file. Only a byte-identical model may reuse prior validation."""
+    source = SavedRegression.model_validate(request["artifact"])
+    content, kind = _checked_bytes(project, source)
+    expected = request["expected_sha256"]
+    policy = request.get("cache_policy")
+    extra: JsonDict = {}
+    if policy in ("use", "refresh", "discard") and len(content) <= RegressionCache._MAX_BYTES:
+        key = digest([str(project), source.receipt_path, source.expected_file_sha256, expected])
+        load = partial(_training_snapshot, content, kind, expected)
+        receipt, _, extra["snapshot_cache_status"] = _TRAINING_SNAPSHOTS.resolve(key, load, policy)
+    else:
+        receipt = _training_snapshot(content, kind, expected)
+    artifact = receipt["artifact"]
+    batch = GroupedRegression.model_validate(receipt["request"])
+    version, labels = artifact["dataset_version"], artifact.get("label_provenance")
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
         request, audit = expand_pool(request, batch, pool, partial(read_table, project), receipt, _structure_reader(project))

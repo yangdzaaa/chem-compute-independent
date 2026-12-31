@@ -2,23 +2,30 @@
 
 import json
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future
 from hashlib import sha256
 from threading import Lock
 
+from chem_compute_core.runtime_support import JsonDict
+
 from chem_compute_ml.matrix_regression import digest
+
+_Stored = tuple[bytes, str, bytes]
 
 
 class RegressionCache:
     _MAX_BYTES = 8 * 1024 * 1024
 
-    def __init__(self):
-        self._reports = OrderedDict()
-        self._pending = {}
-        self._discard_pending = set()
+    def __init__(self) -> None:
+        self._reports: OrderedDict[str, _Stored] = OrderedDict()
+        self._pending: dict[str, Future[_Stored]] = {}
+        self._discard_pending: set[str] = set()
         self._lock = Lock()
 
-    def resolve(self, key, compute, policy):
+    def resolve(
+        self, key: str, compute: Callable[[], JsonDict], policy: str,
+    ) -> tuple[JsonDict, str, str]:
         if policy == "bypass":
             result = compute()
             return result, digest(result), "bypassed"
@@ -32,6 +39,7 @@ class RegressionCache:
                     if self._reports.get(key) is saved:
                         self._reports.pop(key)
                 return self.resolve(key, compute, policy)
+        assert pending is not None
         if not owner:
             payload, checksum, payload_sha = pending.result()
             return self._decode(payload, payload_sha), checksum, "coalesced"
@@ -68,12 +76,13 @@ class RegressionCache:
             raise
 
     @staticmethod
-    def _decode(payload, checksum):
+    def _decode(payload: bytes, checksum: bytes) -> JsonDict:
         if sha256(payload).digest() != checksum:
             raise ValueError("cached_regression_digest_mismatch")
-        return json.loads(payload)
+        result: JsonDict = json.loads(payload)
+        return result
 
-    def _lookup(self, key, policy):
+    def _lookup(self, key: str, policy: str) -> tuple[_Stored | None, Future[_Stored] | None, bool]:
         with self._lock:
             if policy in {"refresh", "discard"}:
                 self._reports.pop(key, None)

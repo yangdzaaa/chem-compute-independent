@@ -259,6 +259,10 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `candidate_table.export.content` 仅列当前页预测。另一个独立候选表也可使用 `export_format="csv"`，此时去掉 `from_training_table`、明确提供原 `features`，只交无响应列的候选表。
 - **只要点预测表**：在上例 `request` 中加 `"compact":true`。CSV 字节不变；不重复返回 `predictions`、`domain` 和 `candidate_table.records`。表的行数见 `candidate_table.export.rows`；`count` 和 `domain_summary` 仍指完整候选池。需要逐行区间和详细依据时去掉 `compact`。
 - 同一进程中从第一页起都用 `cache_policy="use"`，续页保留 `page_size` 并传上页的 `page.next_offset` 为 `page_offset`、`page.pool_sha256` 为 `expected_pool_sha256`。每次仍复核文件；`cache_status` 为 `hit` 或 `coalesced` 时本次未重复推理（`prediction_executed=false`）。
+- `reopened_training.snapshot_cache_status` 仅表示重用同一项目、路径、文件摘要和模型摘要下已核对的训练输入。
+  必须显式启用缓存；当前进程最多保留 4 份、合计 8 MiB，超过 8 MiB 的文件直接核对、不缓存。
+  `refresh` 重建、`discard` 移除该项、`bypass` 跳过。每次仍检查模型文件字节及候选表、附表和所附结构；
+  这不会重读历史计算目录，也不能证明历史标签或原始电子输出仍为最新。
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
 - 独立候选 CSV 可附 `poscar_path,poscar_sha256`（项目根相对路径或项目内绝对路径、原文件字节 SHA-256），
   以及 `reference,settings_hash`（须与训练标签口径一致）。全表检查所附 POSCAR，包括未显示的页；

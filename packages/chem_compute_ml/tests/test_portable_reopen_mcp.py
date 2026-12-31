@@ -192,7 +192,18 @@ def test_project_receipt_after_restart_rechecks_file_rows_and_model(reopened: Re
     blocked = ml(dict(query, artifact=dict(saved, receipt_path=str(link))))
     assert blocked["status"] == "BLOCK" and not blocked.get("prediction_executed")
     query["cache_policy"] = "use"
-    assert ml(query)["receipt"]["predictions"] == direct["predictions"]
+    for policy, status in (("use", "miss"), ("use", "hit"), ("refresh", "refreshed"),
+                           ("discard", "discarded"), ("use", "miss")):
+        checked = ml(dict(query, cache_policy=policy))["receipt"]
+        assert checked["reopened_training"]["snapshot_cache_status"] == status
+        for field in ("predictions", "domain", "local_attribution"):
+            assert checked[field] == direct[field]
+    assert "artifact_digest_mismatch" in ml(dict(query, expected_sha256="0" * 64))["message"]
+    second = project / "copy.json"
+    second.write_bytes(content)
+    copied = ml(dict(query, artifact=dict(saved, receipt_path=str(second))))["receipt"]
+    assert copied["reopened_training"]["snapshot_cache_status"] == "miss"
+    assert ml(dict(query, artifact=dict(saved, receipt_path=str(link))))["status"] == "BLOCK"
     changed = deepcopy(fit)
     changed["request"]["rows"][0]["label"] += 1
     path.write_text(json.dumps(changed))
