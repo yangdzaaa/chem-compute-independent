@@ -698,6 +698,10 @@ def compare_profiles(
             files.extend(hydrogen_files(rows, pair_runs))
         elif not (motion_only or alignment_only):
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
+        if any("orientation" in row for row in rows):
+            from .orientation_profile import files as orientation_files
+
+            files.extend(orientation_files(rows))
         if radial:
             files.extend(_population_files(rows))
             if rdf_progress is not None:

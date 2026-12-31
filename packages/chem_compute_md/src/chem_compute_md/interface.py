@@ -512,9 +512,13 @@ def analyze_frames(
         norms = np.linalg.norm(v, axis=2)
         if np.any(norms == 0):
             raise ValueError("zero orientation vector")
-        counts = np.histogram(z[:, a], edges)[0]
+        from .orientation_profile import accumulate, publish
+
         cos = np.einsum("faj,fj->fa", v, normal) / norms
-        sums = np.histogram(z[:, a], edges, weights=cos)[0]
+        moments: JsonDict = {}
+        accumulate(moments, edges, z[:, a], cos, t if tick else None)
+        publish(moments, result, orientation)
+        sums, counts = moments["sum"], moments["count"]
         result["orientation_cos_normal"] = [
             float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
         ]

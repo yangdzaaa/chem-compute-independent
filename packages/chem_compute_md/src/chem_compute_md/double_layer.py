@@ -3,6 +3,7 @@
 import hashlib
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_md.layer_pairs import combine, layer_populations
 from chem_compute_md.sampling_diagnostics import sampling_diagnostics
@@ -15,7 +16,7 @@ from chem_compute_md.time_statistics import (
 )
 
 
-def _bins(z, edges):
+def _bins(z: NDArray[np.float64], edges: NDArray[np.float64]) -> NDArray[np.intp]:
     ids = np.searchsorted(edges, z, side="right") - 1
     ids[z == edges[-1]] = len(edges) - 2
     return ids

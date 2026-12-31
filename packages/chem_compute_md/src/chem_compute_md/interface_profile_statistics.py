@@ -72,6 +72,7 @@ def capture_profile(
                 "validated_step_clock",
                 "duplicates_removed",
                 "sampling_tick_ps",
+                "orientation_observations",
             )
             if k in run
         }
@@ -418,6 +419,16 @@ def summarize(
     edges = _grid(profile["edges_nm"])
     target = edges if target_edges is None else _grid(target_edges)
     summary.update(edges_nm=target.tolist(), native_edges_nm=edges.tolist(), weighting=weighting)
+    if "orientation_observations" in runs[0]:
+        from .orientation_profile import summarize as orientation_summary
+
+        ref = runs[0]["orientation_observations"]
+        for run in runs:
+            if any(run["orientation_observations"][k] != ref[k] for k in ("pairs", "vectors")):
+                raise ValueError("different orientation definitions within replica set")
+        summary["orientation"] = dict(pairs=ref["pairs"], vectors=ref["vectors"],
+            scope="First atom bins the directed vector relative to a cross b. Includes pending frames. No bridging or interpolation across empty bins.")
+        orientation_summary(summary["runs"], edges, target, weighting)
     for key in ("C", "N"):
         members = [
             _single(run, key, edges, target, weighting, sem if len(runs) == 1 else "block")

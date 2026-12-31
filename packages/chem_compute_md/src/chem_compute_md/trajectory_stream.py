@@ -1170,6 +1170,11 @@ def density(
         and any(row[0] for row in old_segments)
     ):
         replay_reason = "overlap_steps_unverified"
+    if (
+        state and not replay_reason and tick and options.get("orientation")
+        and "orientation_elapsed" not in state.get("observables", {})
+    ):
+        replay_reason = "orientation_time_missing"
     if state and not replay_reason and "cadence" not in state:
         replay_reason = "cadence_unverified"
     if state and not replay_reason and "sampled_geometry_sha256" not in state:
@@ -1508,6 +1513,7 @@ def density(
                 vectors,
                 validate_bins,
                 times=t[take] if elapsed_rdf else None,
+                orientation_times=t[take] if tick else None,
                 rdf_sites=rdf_sites if rdf_only else None,
             )
         if standalone and tick:
@@ -1852,6 +1858,10 @@ def density(
 
             result["charge_segment_page"] = _segment_page(charge_page, summary, charge_segment)
     report(stats, options, result)
+    if options.get("orientation"):
+        from .orientation_profile import publish
+
+        publish(stats, result, options["orientation"])
     if observable_page is not None:
 
         def observable_segment(before, after, count):
@@ -1859,7 +1869,7 @@ def density(
             difference = {
                 key: np.asarray(value) - np.asarray(start.get(key, 0))
                 for key, value in after["observables"].items()
-                if key != "rdf_elapsed"
+                if key not in ("rdf_elapsed", "orientation_elapsed")
             }
             values = {"frames": count}
             report(difference, options, values)

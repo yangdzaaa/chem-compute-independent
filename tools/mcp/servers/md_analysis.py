@@ -1343,7 +1343,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
-            "rdf_sites","rdf_edges_nm","hbonds","molecule_blocks_sha256",
+            "rdf_sites","rdf_edges_nm","hbonds","orientation","molecule_blocks_sha256",
         ) if k in options}
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection,

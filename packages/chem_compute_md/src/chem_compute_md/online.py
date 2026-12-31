@@ -427,7 +427,7 @@ def pair_counts(
 
 
 def observe(
-    stats, options, xyz, cell, edges, project, vectors, bins, times=None, *, rdf_sites=None
+    stats, options, xyz, cell, edges, project, vectors, bins, times=None, *, rdf_sites=None, orientation_times=None
 ):
     pairs = options.get("orientation")
     if pairs:
@@ -438,10 +438,9 @@ def observe(
         if np.any(lengths == 0):
             raise ValueError("zero orientation vector")
         cos = np.einsum("faj,fj->fa", v, normal) / lengths
-        for name, weights in (("count", None), ("sum", cos)):
-            stats[name] = (
-                np.asarray(stats.get(name, 0)) + np.histogram(z[:, a], edges, weights=weights)[0]
-            ).tolist()
+        from .orientation_profile import accumulate
+
+        accumulate(stats, edges, z[:, a], cos, orientation_times)
     if "rdf_edges_nm" in options:
         sites = rdf_sites or (options["carbon"], options["nitrogen"], False)
         observe_rdf(stats, options, xyz, cell, sites, vectors, bins, times)

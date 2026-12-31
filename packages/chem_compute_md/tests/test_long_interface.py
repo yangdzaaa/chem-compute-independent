@@ -1553,3 +1553,88 @@ def test_chunks(series):
         analyze_segments([write("bad.trr", range(12), True)], step_interval=20, **args)
     with pytest.raises(ValueError, match="time"):
         analyze_segments([left, write("gap.xtc", range(9, 13))], **args)
+
+
+def test_signed_orientation_reopen_after_gapped_restart(series, tmp_path, monkeypatch):
+    import csv
+    import json
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(**params):
+        reply = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=dict(project_root=str(tmp_path), **params),
+            )
+        )
+        assert reply["status"] == "ok", str(reply)[:500]
+        return reply["result"]
+
+    args, write = series
+    args.update(
+        orientation=[[1, 2]],
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        edges_nm=[0, 0.3, 0.45, 0.6],
+    )
+    ticks = [0, 1, 2, 4, 5, 7, 8, 10]
+    files = [write("a.trr", ticks[:4]), write("b.trr", ticks[3:])]
+    warm = analyze_segments(files[:1], detail="density", chunk_frames=1, **args)
+    streamed = call(
+        paths=files,
+        detail="density",
+        chunk_frames=2,
+        resume_state=warm["resume_state"],
+        execute=True,
+        profile_report=dict(destination="obs", label="split"),
+        **args,
+    )
+    full = analyze_segments(files, detail="full", **args)
+    assert streamed["duplicates_removed"] == 1 and streamed["new_frames"] == 4
+    up = 2 / np.sqrt(5)
+    down = -1.5 / np.sqrt(3.25)
+    for run in [streamed, full]:
+        stats = run["orientation_observations"]
+        assert stats["pair_frames"] == [5, 0, 3]
+        assert stats["site_ps"] == [1.5, 0, 1]
+        assert run["orientation_cos_normal"] == pytest.approx([up, None, down], abs=1e-6)
+        assert run["orientation_time_cos_normal"] == pytest.approx([up, None, down], abs=1e-6)
+    import hashlib
+
+    legacy = warm["resume_state"]
+    legacy["observables"].pop("orientation_elapsed")
+    legacy.pop("state_sha256")
+    legacy["state_sha256"] = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+    replay = analyze_segments(files, detail="density", resume_state=legacy, **args)
+    assert replay["recovery"]["reason"] == "orientation_time_missing"
+    assert replay["orientation_observations"]["site_ps"] == [1.5, 0, 1]
+    profile = streamed["profile_report"]["conditions"][0]
+    for name in [*files, args["topology"]]:
+        Path(name).unlink()
+    data = json.loads((tmp_path / "obs/orientation.plot.json").read_text())
+    assert [p["x"] for p in data["datasets"][0]["points"]] == pytest.approx([0.15, 0.525])
+    saved = [dict(path="obs/profile-0.json", sha256=profile["profile_sha256"], label="split")]
+    report = call(
+        saved_profiles=saved,
+        profile_edges_nm=[0, 0.6],
+        profile_weighting="elapsed",
+        execute=True,
+        profile_report=dict(destination="merged"),
+    )["profile_report"]
+    row = report["conditions"][0]
+    assert row["orientation"]["pairs"] == [[1, 2]]
+    assert row["runs"][0]["orientation"]["cos_normal"] == pytest.approx(
+        [(1.5 * up + down) / 2.5], abs=1e-6
+    )
+    with (tmp_path / "merged/orientation.csv").open() as stream:
+        table = list(csv.DictReader(stream))
+    assert len(table) == 1 and float(table[0]["support"]) == 2.5
+    frame = call(saved_profiles=saved, profile_edges_nm=[0, 0.6])["profile_report"]["conditions"][0]
+    assert frame["runs"][0]["orientation"]["cos_normal"] == pytest.approx(
+        [(5 * up + 3 * down) / 8], abs=1e-6
+    )
