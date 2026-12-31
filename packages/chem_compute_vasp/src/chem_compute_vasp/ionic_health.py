@@ -10,6 +10,7 @@ from itertools import pairwise
 from statistics import mean
 
 from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
+from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
 from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.relaxation_progress import prefix_assessment, segment_progress
 from chem_compute_vasp.text_output import ElectronicCycleTracker
@@ -232,6 +233,7 @@ class IonicHealth:
                 raise ValueError("finite_nonzero_surface_normal_required")
             self.normal = [x / length for x in self.normal]
         self.params = {}
+        self.header_settings = OutcarSettings()
         self.execution = {}
         self.segments = []
         self.frames = []
@@ -288,7 +290,11 @@ class IonicHealth:
         if line.lstrip().lower().startswith("vasp."):
             self._finish()
             self.params.clear()
+            self.header_settings = OutcarSettings()
             self.last_converged_geometry = None
+        header = self.header_settings
+        if not self.frames and ("INCAR:" in line or header.in_echo):
+            header.consume(line or "\n")  # A blank line ends the echoed INCAR.
         if self.capture_reference and not self.last_step:
             if "VRHFIN" in line and (symbol := re.search(r"VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
                 self.elements.append(symbol[1])
@@ -307,8 +313,16 @@ class IonicHealth:
             for part in line.split(";"):
                 if match := ForceMetrics.SEGMENT_PARAMETER.match(part) or _MORE_PARAMETERS.match(part):
                     name, value = match.groups()
+                    if name == "EDIFFG" and not self.frames and not header.in_echo:
+                        # A one-digit OUTCAR parameter is often rounded. Use
+                        # only an unambiguous, compatible echo from this run.
+                        exact = header.echo.get(name)
+                        if (exact and name not in header.prior_echo
+                                and within_print_resolution(name, exact, value, "outcar.parameters")):
+                            value = exact
                     if self.frames and self.params.get(name) != value:
                         self._finish()
+                        self.header_settings = OutcarSettings()
                     self.params[name] = value
         if match := _GRID.search(line):
             self.mesh = list(map(int, match.groups()))

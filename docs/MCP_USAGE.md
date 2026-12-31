@@ -1050,6 +1050,10 @@ Codex 将已准备输入作为 `materials` 列表交给同一入口。例如根�
 
 续算子任务仅在远端生成输入时，任务卡建议同时回收子任务的 `INCAR`、`POSCAR`、`KPOINTS`。显式文件列表仍按原范围处理。若只取了输出，评估可能提示缺少输入。确认返回的 `next_call` 预览后，对同一任务按原授权把 `execute` 改为 `true` 补回收并重评，不复制父任务输入。要检查跨段结构演化，可另用 `scientific_spec.parent_path` 指定已核实的最初结构。以它判定变化时，`endpoint_identity.comparison_reference=parent_path`，`reference_sha256` 指明参照。`geometry.surface_contact` 仍描述子任务本段，完整轨迹中已发生的脱附或迁移不能作为原位吸附成功的依据。
 
+`vasp_recovery_advice` 用同次运行的精确 INCAR 回显核对 OUTCAR 舍入后的力阈值。`remaining_steps` 默认仅报告配置余量和已核实的停止步。可选的 `step_forecast` 用同级目录内的独立轨迹估计额外离子步数。历史区间只用于安排观察，既不改变原收敛条件，也不触发任务操作。
+
+在预先选定且至少有 5 个完整离子步的观察点，分别从校准和验证组中剔除已经确认在该步或更早结束的轨迹。未完成、来源冲突、跨段或不同方法的轨迹会使本次估计不可用。若还剩 n 条独立校准轨迹，按剩余步数升序取第 `ceil((n+1) × coverage)` 个作为上界，下界为 1。秩超过 n、缺少有效留出样本或留出命中率低于目标值时不报区间。该[单侧秩方法](https://stat.berkeley.edu/~ryantibs/statlearn-s24/lectures/conformal.pdf)以抽样可交换为前提。母体关系由调用方声明，文件和初始几何去重只能辅助检查。反复挑选观察点、拆分同一母体或按结局挑样本会使覆盖率失去意义。
+
 
 ### 已有轨迹的归一化 RDF
 

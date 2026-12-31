@@ -25,6 +25,24 @@ def _expected_moments_schema() -> JsonDict:
     }
 
 
+def _step_forecast_schema() -> JsonDict:
+    parent = {"type": "string", "minLength": 1, "pattern": r"\S",
+              "description": "Use the same parent ID for restarts, rotations and siblings of one start."}
+    sample = object_schema({
+        "sibling": {"type": "string", "minLength": 1, "pattern": r"^[^/\\:]+$",
+                    "description": "Name of an adjacent local run directory, not a path."},
+        "parent_id": parent,
+        "outcar_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    }, required=["sibling", "parent_id", "outcar_sha256"])
+    history = {"type": "array", "minItems": 1, "maxItems": 64, "items": sample}
+    return object_schema({
+        "parent_id": parent,
+        "coverage": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "calibration": history,
+        "validation": history,
+    }, required=["parent_id", "coverage", "calibration", "validation"])
+
+
 def _periodic_boundary_schema() -> JsonDict:
     return {
         "type": "array",
@@ -1811,10 +1829,13 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recovery_advice",
-            description="Review VASP restart artifacts and optimizer-specific force windows. Optional bonds and adsorbate indices check declared contacts. Advice does not modify or cancel jobs.",
+            description="Review restart artifacts, force windows and declared contacts. "
+            "Optional step_forecast checks an upper bound against separate local trajectories "
+            "at the current ionic step. Advice does not modify or cancel jobs.",
             input_schema=object_schema({
                 "workdir": {"type": "string"},
                 "bonds": trajectory_bonds_schema(),
+                "step_forecast": _step_forecast_schema(),
                 "adsorbate_indices_1based": {
                     "type": "array", "items": {"type": "integer", "minimum": 1},
                     "uniqueItems": True,
@@ -1822,6 +1843,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             }, required=["workdir"]),
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
+                step_forecast=arguments.get("step_forecast"),
                 bonds=arguments.get("bonds"),
                 adsorbate_indices_1based=arguments.get("adsorbate_indices_1based"),
             ),

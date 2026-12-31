@@ -502,7 +502,9 @@ def outcar_collector(
                     and (relaxation is None or (
                         relaxation.cell_rows is None and not relaxation.reading_input_positions
                     ))
-                    and (health is None or not (health.reading_kpoints or health.reading_moments))
+                    and (health is None or not (
+                        health.reading_kpoints or health.reading_moments or health.header_settings.in_echo
+                    ))
                     and not line.strip(" \t0123456789.+-EeDd")):
                 if relaxation is not None:
                     relaxation.line_number += 1

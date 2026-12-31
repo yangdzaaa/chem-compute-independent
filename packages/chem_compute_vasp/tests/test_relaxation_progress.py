@@ -42,6 +42,23 @@ def test_current_method_must_not_borrow_restart_geometry(tmp_path, change):
     assert h["remaining_steps"]["status"] == "insufficient_evidence"
 
 
+@pytest.mark.parametrize("printed", ["-.3E-01", "-.2D-01"])
+def test_rounded_threshold_never_replaces_more_precise_input_echo(tmp_path, printed):
+    echo = "vasp.6.4.3\nINCAR:\n EDIFFG = -0.025\n\n"
+    header = HEADER.replace("-0.03", printed)
+    state = read(tmp_path, echo + header + trace([0.027, 0.023]))
+    segment, = state["segments"]
+    assert segment["steps_below_negative_ediffg"]["active_max_force_ev_per_ang"] == 1
+    assert segment["parameters"]["EDIFFG"] == "-0.025"
+    assert state["endpoint_force_below_negative_ediffg"] is True
+    assert not read(tmp_path, echo + header + trace([0.027]))["endpoint_force_below_negative_ediffg"]
+    # Later parameter changes and new runs must not inherit that old echo.
+    restarted = read(tmp_path, echo + header + trace([0.027]) + "vasp.6.4.3\n" + header + trace([0.023]))
+    assert restarted["segments"][-1]["parameters"]["EDIFFG"] == printed
+    conflict = read(tmp_path, echo + HEADER.replace("-0.03", "-.6E-01") + trace([.04]))
+    assert conflict["segments"][0]["parameters"]["EDIFFG"] == "-.6E-01"
+
+
 def test_reversals_under_pbc_and_unfinished_tail(tmp_path):
     text = HEADER + trace([0.7, 0.4, 0.6, 0.3, 0.5], [4.9, 0.1, 4.9, 0.1, 4.9])
     h = read(tmp_path, text)

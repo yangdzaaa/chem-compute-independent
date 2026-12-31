@@ -790,6 +790,7 @@ def inspect_checkpoints(
 def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
+    step_forecast: JsonDict | None = None,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -798,10 +799,20 @@ def vasp_recovery_advice(
 
     from servers.vasp_convergence import vasp_diagnose_convergence
 
-    diagnosis = vasp_diagnose_convergence({
+    options = {
         "workdir": str(workdir), "capture_restart_frame": True,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
-    })
+    }
+    if step_forecast is None:
+        diagnosis = vasp_diagnose_convergence(options)
+    else:
+        from servers.vasp_step_forecast import diagnose, forecast, stamp
+
+        try:
+            before = stamp(workdir)
+        except (OSError, ValueError):
+            before = ()
+        diagnosis, potentials = diagnose(options)
     if diagnosis.get("status") == "blocked":
         return {**diagnosis, "restart_eligible": False}
     files = vasp_restart_observed_files(workdir, remote_file_metadata=remote_file_metadata)
@@ -865,6 +876,16 @@ def vasp_recovery_advice(
             trajectory.update(action="review_geometry", reason="contact_outside_declared_range")
     if health:
         health["trajectory_advice"] = trajectory
+    if step_forecast is not None:
+        remaining = health.get("remaining_steps") or {}
+        if remaining.get("status") == "insufficient_evidence":
+            try:
+                remaining.update(forecast(workdir, before, diagnosis, potentials, step_forecast))
+            except (ValueError, OSError, RuntimeError, LookupError, TypeError, ArithmeticError) as exc:
+                remaining["reason"] = "unavailable_trajectory"
+                if isinstance(exc, ValueError) and re.fullmatch(r"[a-z_]{1,64}", str(exc)):
+                    remaining["reason"] = str(exc)
+        (diagnosis.get("outcar_summary") or {}).pop("initial_geometry", None)
     if trajectory.get("force_advice", trajectory)["action"] == "review_optimizer":
         recommendations.append(
             "Review SCF, IBRION, POTIM and structural reversals in the current parameter segment "

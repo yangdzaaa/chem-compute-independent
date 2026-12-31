@@ -15,6 +15,89 @@ from mcp import ClientSession
 from .test_relaxation_progress import HEADER, POSCAR, trace
 
 
+def _history_folder(folder, x, length, *, terminal=True):
+    folder.mkdir()
+    text = POSCAR.replace("0 0 .2", f"{x} 0 .2")
+    incar = "IBRION=2\nISIF=2\nPOTIM=0.2\nNSW=18\nEDIFFG=-0.03\nSIGMA=0.05\n"
+    (folder / "INCAR").write_text(incar)
+    (folder / "POSCAR").write_text(text)
+    (folder / "KPOINTS").write_text("mesh\n0\nGamma\n1 1 1\n0 0 0\n")
+    start = (
+        "vasp.6.4.3\nINCAR:\n" + incar + "\nTITEL = Cu\n TITEL = H\n"
+        "ISIF = 2\n" + HEADER + "position of ions in fractional coordinates (direct lattice)\n"
+        f"0 0 0\n{x} 0 .2\n\ngenerate k-points for: 1 1 1\n"
+        " k-points in reciprocal lattice and weights:\n0 0 0 1\n\n"
+    )
+    forces = [2.5 / (n + 1) for n in range(length)]
+    if terminal:
+        forces[-1] = .01
+        (folder / "CONTCAR").write_text(text)
+    stop = "reached required accuracy\nGeneral timing and accounting informations\n" if terminal else ""
+    file = folder / "OUTCAR"
+    file.write_text(start + trace(forces, [5*x]*length) + stop)
+    return dict(parent_id=folder.name, sibling=folder.name, outcar_sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+
+
+def test_held_out_prediction_checks_local_receipts_and_preserves_advice(tmp_path):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_mcp_module
+
+    recovery = load_mcp_module("servers.vasp_recovery")
+    active = tmp_path / "current"
+    _history_folder(active, 0., 5, terminal=False)
+    rows = [_history_folder(tmp_path / f"case-{i}", i/25, n)
+            for i, n in enumerate((6, 9, 8, 11, 10, 7), 1)]
+    plan = dict(parent_id="live", coverage=.8, calibration=rows[:4], validation=rows[4:])
+    before = recovery.vasp_recovery_advice(active)
+
+    def diagnostic():
+        result = recovery.vasp_recovery_advice(active, step_forecast=plan)
+        assert result["trajectory_advice"] == before["trajectory_advice"]
+        assert result["restart_eligible"] == before["restart_eligible"]
+        assert result["diagnosis"]["output_trends"] == before["diagnosis"]["output_trends"]
+        assert result["diagnosis"]["convergence"] == before["diagnosis"]["convergence"]
+        assert "initial_geometry" not in result["diagnosis"]["outcar_summary"]
+        assert "final_ionic_step" not in result["diagnosis"]["outcar_summary"]
+        return result["diagnosis"]["trajectory_health"]["remaining_steps"]
+
+    summary = diagnostic()
+    assert summary["prediction_interval"] == [1, 6], summary
+    assert summary["unused_nsw_after_complete_step"] == 13
+    assert summary["validation_coverage"] == 1
+    assert diagnostic() == summary
+    rows[-1]["parent_id"] = rows[0]["parent_id"]
+    assert diagnostic()["reason"] == "nonindependent_trajectories"
+    rows[-1]["parent_id"] = "held"
+    file = tmp_path / rows[4]["sibling"] / "OUTCAR"
+    file.write_text(file.read_text() + "\n")
+    assert diagnostic()["reason"] == "historical_outcar_digest_mismatch"
+    rows[4]["outcar_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+    assert diagnostic()["prediction_interval"] == [1, 6]
+    rows[4]["sibling"] = ".."
+    assert diagnostic()["reason"] == "invalid_trajectory_directory"
+    # No parent ID alias can make a half-turn about the fixed site independent.
+    plan["validation"][0] = _history_folder(tmp_path / "rotated", -1/25, 7)
+    assert diagnostic()["reason"] == "nonindependent_trajectories"
+    plan["validation"][0] = _history_folder(tmp_path / "censored", .31, 9, terminal=False)
+    skipped = diagnostic()
+    assert skipped["prediction_interval"] is None
+    assert skipped["reason"] == "unverified_history_endpoint"
+    assert skipped["invalid_source"] == {"split": "validation", "index": 0}
+    plan["validation"][0] = _history_folder(tmp_path / "different", .31, 9)
+    changed = tmp_path / "different" / "POSCAR"
+    poscar = changed.read_text()
+    changed.write_text(poscar.replace(".31 0 .2", ".35 0 .2"))
+    assert diagnostic()["reason"] == "trajectory_input_mismatch"
+    changed.write_text("incomplete\n")
+    assert diagnostic()["prediction_interval"] is None
+    changed.write_text(poscar)
+    assert diagnostic()["prediction_interval"] == [1, 6]
+    (changed.parent / "INCAR").write_text((active / "INCAR").read_text().replace("0.2", "0.3"))
+    assert diagnostic()["prediction_interval"] is None
+    plan["validation"][0] = _history_folder(tmp_path / "unsafe", .31, 9)
+    (tmp_path / "unsafe" / "vasp.err").symlink_to(active / "OUTCAR")
+    assert diagnostic()["reason"] == "unsafe_trajectory_source"
+
+
 def test_advice_separates_observed_counts_from_forecasts(tmp_path):
     project = tmp_path.resolve()
     doc = skill_example(

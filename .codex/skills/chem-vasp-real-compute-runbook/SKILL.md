@@ -373,6 +373,25 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 
+按需估计剩余离子步数时，先为同一抽样过程的独立初态固定分组。用各历史作业 `diagnosis.outcar_summary.source_sha256` 替换示例摘要，`sibling` 仅填与当前工作目录同级的目录名。旋转、同源构型和续算沿用一个 `parent_id`，每个母体最多选一条轨迹，保留失败和未完成记录。任何一组缺少有效终点时不拿其他结果补位。没有可比历史就省略 `step_forecast`。
+
+```json mcp=vasp_recovery_advice case=step_history
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/current","step_forecast":{
+ "parent_id":"current","coverage":0.8,
+ "calibration":[
+  {"sibling":"start-a","parent_id":"a","outcar_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"sibling":"start-b","parent_id":"b","outcar_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"sibling":"start-c","parent_id":"c","outcar_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+  {"sibling":"start-d","parent_id":"d","outcar_sha256":"4444444444444444444444444444444444444444444444444444444444444444"}
+ ],
+ "validation":[
+  {"sibling":"check-e","parent_id":"e","outcar_sha256":"5555555555555555555555555555555555555555555555555555555555555555"},
+  {"sibling":"check-f","parent_id":"f","outcar_sha256":"6666666666666666666666666666666666666666666666666666666666666666"}
+ ]}}}
+```
+
+只在同一固定晶胞、参数和约束的连续弛豫上解释 `remaining_steps`。同时读 `landmark`、`validation_hits` 和 `validation_size`。区间从下一个离子步算起，验证命中率不足时查看 `reason` 并继续原监控。小样本命中率不能保证当前任务收敛。
+
 对 [IBRION=2 的线搜索](https://vasp.at/wiki/Structure_optimization#Conjugate_gradient)，保留同次计算的 `vasp.out`。确认每步 F 与 OUTCAR 对齐后，`trajectory_advice.comparable_windows` 按 `trial:` 标记取相邻两组各最多 6 步，分别给出活动力最大值和活动力向量二范数的中位数。对照原始逐步交替与同类优化步的变化，先查 SCF、POTIM 和结构往复。日志缺失、错步或跨段时不按奇偶推算。窗口不改变收敛判据。
 
 已知锚点时可附上 `vasp_diagnose_convergence` 同格式的 `bonds` 和 `adsorbate_indices_1based`。下例的距离范围仅作示例，按体系替换。末帧跨界面原子对越界时读 `contact_review`，保留构型并复核其他锚点和位点。单对超限不足以判定脱附。
