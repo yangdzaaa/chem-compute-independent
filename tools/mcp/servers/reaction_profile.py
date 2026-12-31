@@ -132,7 +132,8 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
             "description": "Use unique labels. For G or H tables supply explicit energy_hartree "
             "and a common positive temperature_k. Declared energy units must be Hartree and "
             "reference_state must be shared. Never infer thermal values from SCF. A withdrawn "
-            "reference or inconsistent trajectory cannot supply a target state. Optional mapped "
+            "reference, ineligible conformer screen or inconsistent trajectory cannot supply "
+            "a target state. Use a separately verified final product. Optional mapped "
             "trajectory endpoints use atomic_numbers and zero-based bonds in a common atom order.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},

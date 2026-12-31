@@ -280,6 +280,15 @@ def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
     name = str(row.get("state_id") or row.get("label") or "source")
     surface_bound = bool(row.get("sites") or row.get("site"))
     for source in reaction_source_layers(row):
+        # A conformer screen describes connectivity, not reaction membership.
+        # Inspect the selected record only, never unrelated frames or attempts.
+        for evidence in (source, source.get("identity_review"), source.get("species_screen")):
+            if isinstance(evidence, Mapping) and (
+                evidence.get("target_graph_eligible", True) is not True
+                or evidence.get("excluded_from_target", False) is not False
+                or evidence.get("reaction_balance") == "not_assessed"
+            ):
+                return "target_reaction_identity_unverified"
         summary = source.get("summary")
         if isinstance(summary, Mapping) and (issue := species_metric_issue(summary)):
             return issue

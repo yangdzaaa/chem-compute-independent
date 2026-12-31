@@ -40,6 +40,13 @@ Here C is both a required node and a control. Missing C gives `BLOCK`. Appending
 Check the final structure against the intended product, including dissociated products where
 appropriate. Missing output, a failed connectivity check or an explicit `excluded_from_target`
 flag on the node or its parsed record keeps that product out of the verified inventory.
+An XYZ frame with `balanced=true` has matching atom counts. Its screen does not establish
+reaction balance. Adding `"target_graph_eligible":false` to P in the example blocks P even
+if C is present and P is marked verified. The same holds for a selected `identity_review`
+or `species_screen` with unassessed balance. Preserve that screen as preparation history.
+Use a separate final calculation record after checking the reference and selected frame
+hashes, ordered atom mapping, electronic state, final connectivity and reaction balance.
+Reassess any product that changed during optimization under its actual identity.
 Supply typed `reference_requirements` for quantitative comparisons, including integer charge,
 positive integer multiplicity and temperature in K for G or H. Supply each thermal value as
 `energy_hartree` with the same `temperature_k` and `energy_kind` on all nodes. Keep the

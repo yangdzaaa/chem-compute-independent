@@ -4,8 +4,13 @@ from copy import deepcopy
 from itertools import count, permutations
 
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from chem_compute_campaign.result_cost import evaluate_efficiency
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
 
 FREE = "chem_compute_project_free_energy"
 FOLLOW = "chem_compute_campaign_plan_followups"
@@ -49,6 +54,29 @@ def pathways():
 
 def mapped():
     return skill_example("chem-electrocatalysis", FREE, case="mapped-peroxide")
+
+
+def test_prescreen_cannot_be_promoted_to_reaction_evidence(invoke):
+    doc = pathways()
+    product = doc["nodes"][1]
+    frame = dict(balanced=True, excluded_from_target=False, target_graph_eligible=False)
+    product["attempts"] = [frame]
+    product["energy_hartree"] = -2.0
+    assert invoke(MISSING, doc)["status"] == "PASS"
+    assert invoke(TABLE, dict(nodes=[product]))["table"]
+    for update in (
+        frame, dict(parsed=frame), dict(energy_source={"summary": {"identity_review": frame}}),
+        dict(source={"species_screen": {"reaction_balance": "not_assessed"}}),
+        dict(target_graph_eligible=1), dict(summary={"excluded_from_target": True}),
+        dict(parsed={"identity_review": {"excluded_from_target": True}}),
+    ):
+        dirty = deepcopy(doc)
+        dirty["nodes"][1].update(update)
+        result = invoke(MISSING, dirty)
+        assert result["status"] == "BLOCK" and result["missing"] == ["P"]
+        assert result["identity_issues"] == {"P": "target_reaction_identity_unverified"}
+        table = invoke(TABLE, dict(nodes=[dirty["nodes"][1]]))
+        assert table["status"] == "BLOCK" and not table["table"]
 
 
 @pytest.mark.parametrize(("numbers", "bonds", "issue"), [
