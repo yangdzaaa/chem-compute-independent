@@ -82,6 +82,8 @@ _VASP_FREQUENCY_CM_RECORD = re.compile(
     re.IGNORECASE,
 )
 _THZ_TO_CM1 = 33.3564095198152
+_VASP_FREQUENCY_MEV = re.compile(r"(?<!\S)([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s*meV\b", re.I)
+_FREQUENCY_ROW_LIMIT = 8192
 
 
 def _finite_outcar_energy_number(token: str) -> float | None:
@@ -348,6 +350,7 @@ def stream_outcar_summary(
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
+    capture_frequency_rows: bool = False,
     project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
@@ -362,6 +365,7 @@ def stream_outcar_summary(
             poscar_path or path.parent / "POSCAR",
             capture_relaxation_step=capture_relaxation_step,
             capture_initial_geometry=capture_initial_geometry,
+            capture_frequency_rows=capture_frequency_rows,
             project_lattice_forces=project_lattice_forces,
             health_options=health_options,
             history_limit=history_limit,
@@ -412,6 +416,7 @@ def outcar_collector(
     *,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
+    capture_frequency_rows: bool = False,
     project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
@@ -455,6 +460,11 @@ def outcar_collector(
     loop_counts = {"LOOP": 0, "LOOP+": 0}
     loop_totals = {"LOOP": 0.0, "LOOP+": 0.0}
     frequency_modes: dict[int, float] = {}
+    # The diagnostic export preserves file order and duplicate indices, unlike
+    # the unique mode summary. Only requested exports retain the extra columns.
+    if capture_frequency_rows:
+        summary["frequency_rows"] = []
+        summary["frequency_rows_truncated"] = False
     cycles = ElectronicCycleTracker()
     ionic_stop = IonicStopTracker()
     tail = ""
@@ -624,6 +634,17 @@ def outcar_collector(
                         frequency_modes[mode_index] = (
                             -abs(frequency_cm1) if frequency_match["imaginary"] else frequency_cm1
                         )
+                        if capture_frequency_rows:
+                            if len(summary["frequency_rows"]) < _FREQUENCY_ROW_LIMIT:
+                                mev = _VASP_FREQUENCY_MEV.search(frequency_match[4])
+                                summary["frequency_rows"].append((
+                                    mode_index, "f/i" if frequency_match["imaginary"] else "f",
+                                    frequency_thz, frequency_cm1 if cm_match else None,
+                                    float(mev[1]) if mev and math.isfinite(float(mev[1])) else None,
+                                    frequency_modes[mode_index],
+                                ))
+                            else:
+                                summary["frequency_rows_truncated"] = True
                     else:
                         frequency_issue("invalid_frequency_mode_record")
                 else:

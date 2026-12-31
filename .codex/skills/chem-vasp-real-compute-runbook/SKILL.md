@@ -784,6 +784,14 @@ For reaction labels, follow the [CHE reference and frequency checks](../chem-ele
 
 Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. When present, the OUTCAR initial lattice and fractional positions must agree with the adjacent POSCAR; a final displaced force frame is not the Hessian reference. Missing initial coordinates do not establish parent identity. If the OUTCAR wavenumber and meV columns disagree, recover the original spectrum before using any thermal term; do not replace a negative real-mode energy with its magnitude. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
 
+只查看或导出振动模式时，无须填温度。给 `vasp_parse_phonon` 指定相对路径 `frequency_outcar` 和 `include_mode_csv=true`，或在上一步 `frequency_readback.arguments` 中补后一个字段。检查 `outcar_mode_table.source`、`outcar_sha256` 和 `execution_verified`，再用 `csv`。表取所选 OUTCAR，不取并存的 band.yaml；按原记录顺序保留序号、f/i、THz、cm⁻¹ 和 meV 数值。未打印列留空，`signed_cm1` 对虚频取负，缺波数时从 THz 换算。缺号不补，重复号不合并，最多 8192 行，检查 `truncated` 与 `mode_blockers`。
+
+可选 `soft_mode_threshold_thz` 仅标注不高于所选阈值的正频，不把虚频归零，也不剔除低频。核对 `thermal_status` 和逐行 `thermal_use`，未请求或失败时仍可导出记录，但不能拿表替代热修正。下例阈值只供演示：
+
+```json mcp=vasp_parse_phonon case=selected_mode_csv
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected","frequency_outcar":"vib/OUTCAR","include_mode_csv":true,"soft_mode_threshold_thz":0.25}}
+```
+
 Read `spectrum_source_issues` for failed optional sources in the search order `phonopy.yaml`, `band.yaml`, then OUTCAR. An intact fallback can still supply frequencies. Harmonic state corrections always use the specified OUTCAR. Inspect `outcar_frequency_summary.mode_blockers` even when `execution_verified` is true. Recover missing, duplicated, malformed or sign-inconsistent records from the original output. An exact zero can coexist with zero imaginary modes and requires an explicit treatment of the vibrational subspace before a correction is usable.
 
 ```json mcp=vasp_parse_phonon case=neb_native_modes

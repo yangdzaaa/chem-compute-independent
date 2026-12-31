@@ -741,6 +741,40 @@ def _state_mode_review(observation: JsonDict, arguments: JsonDict) -> JsonDict:
     }
 
 
+def _outcar_mode_table(result: JsonDict, summary: JsonDict, arguments: JsonDict) -> JsonDict:
+    import csv
+    from io import StringIO
+
+    observed = result.get("outcar_frequency_summary") or {}
+    thermal = result.get("harmonic_thermochemistry") or {}
+    state = result.get("state_mode_review") or {}
+    limit = arguments.get("soft_mode_threshold_thz")
+    records = summary.get("frequency_rows", [])
+    output: JsonDict = {
+        "source": observed.get("source"), "outcar_sha256": summary.get("source_sha256"),
+        "execution_verified": bool(observed.get("execution_verified")),
+        "mode_blockers": state.get("blockers", observed.get("mode_blockers", [])),
+        "thermal_status": thermal.get("status", "not_requested"),
+        "thermal_reason": thermal.get("reason"), "soft_mode_threshold_thz": limit,
+        "row_count": len(records), "truncated": bool(summary.get("frequency_rows_truncated")),
+    }
+    if not records:
+        return dict(output, status="unavailable", reason=observed.get("reason", "no_readable_outcar_modes"))
+    table = StringIO()
+    writer = csv.writer(table, lineterminator="\n")
+    writer.writerow(("mode_index", "marker", "printed_thz", "printed_cm1", "printed_mev",
+                     "signed_cm1", "imaginary", "zero", "soft_positive", "thermal_use"))
+    for index, marker, thz, cm1, mev, signed in records:
+        use = output["thermal_status"]
+        if use == "computed":
+            use = "excluded_imaginary" if index in thermal["excluded_imaginary_mode_indices"] else "included"
+        writer.writerow((index, marker, thz, cm1, mev, signed, signed < 0, signed == 0,
+                         None if limit is None else signed > 0 and 0 < thz <= limit, use))
+    text = table.getvalue()
+    return dict(output, status="partial" if output["truncated"] else "observed",
+                csv=text, csv_sha256=hashlib.sha256(text.encode()).hexdigest())
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
@@ -816,6 +850,8 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
         if any(item["status"] == "unavailable" for item in observations):
             result["status"] = "partial"
     check_state = "transition_state" in arguments and "expected_mode_count" in arguments
+    export = bool(arguments.get("include_mode_csv"))
+    summary: JsonDict = {}
     try:
         if name := arguments.get("frequency_outcar"):
             outcar = (workdir / name).resolve()
@@ -827,17 +863,22 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                 ("vib/OUTCAR", "vib/OUTCAR-", "OUTCAR", "OUTCAR-"),
             )
         if outcar is None:
-            if "temperature_k" not in arguments and not check_state:
+            if "temperature_k" not in arguments and not check_state and not export:
                 if (result["spectrum_source_issues"] and not result["frequency_count"]
                         and not result["force_constants_present"] and not arguments.keys() - {"workdir"}):
                     result["status"] = "unavailable"
                 return result
             raise ValueError("frequency_outcar_missing")
-        summary: JsonDict = {}
         try:
             if "temperature_k" in arguments:
-                spectrum = read_outcar_spectrum(outcar, summary_out=summary)
+                spectrum = read_outcar_spectrum(outcar, summary_out=summary, capture_frequency_rows=export)
         finally:
+            if export and (not summary or summary.get("run_header_count", 0) > 1):
+                from chem_compute_vasp.text_output import stream_outcar_summary
+
+                # A failed thermal parse may not return a summary. Keep the
+                # independently readable records of the last run for review.
+                summary = stream_outcar_summary(outcar, capture_initial_geometry=True, capture_frequency_rows=True)
             observation = observe_frequency_outcar(outcar, summary=summary or None)
             result["outcar_frequency_summary"] = observation
             if check_state:
@@ -857,16 +898,15 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                     imaginary_modes=[value / _THZ_TO_CM1 for value in observation["imaginary_modes_cm1"]],
                     spectrum_review=observation["observation"],
                 )
-        if "temperature_k" not in arguments:
-            return result
-        if conflicts := (observation.get("displacement_review") or {}).get("blockers"):
-            raise ValueError(conflicts[0])
-        result["harmonic_thermochemistry"] = evaluate_outcar_spectrum(
-            spectrum,
-            temperature=arguments["temperature_k"],
-            expected_mode_count=arguments["expected_mode_count"],
-            transition_state=arguments.get("transition_state", False),
-        )
+        if "temperature_k" in arguments:
+            if conflicts := (observation.get("displacement_review") or {}).get("blockers"):
+                raise ValueError(conflicts[0])
+            result["harmonic_thermochemistry"] = evaluate_outcar_spectrum(
+                spectrum,
+                temperature=arguments["temperature_k"],
+                expected_mode_count=arguments["expected_mode_count"],
+                transition_state=arguments.get("transition_state", False),
+            )
     except (ImportError, KeyError, OSError, ValueError) as exc:
         key = (
             "harmonic_thermochemistry"
@@ -875,6 +915,11 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
         )
         result[key] = {"status": "unavailable", "reason": str(exc)}
         result["status"] = "partial"
+    if export:
+        table = _outcar_mode_table(result, summary, arguments)
+        result["outcar_mode_table"] = table
+        if table["status"] != "observed" or table["mode_blockers"] or not table["execution_verified"]:
+            result["status"] = "partial"
     return result
 
 

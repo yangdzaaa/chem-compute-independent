@@ -296,11 +296,14 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
     }
 
 
-def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = None) -> dict[str, Any]:
+def read_outcar_spectrum(
+    outcar: Path, *, summary_out: dict[str, Any] | None = None, capture_frequency_rows: bool = False,
+) -> dict[str, Any]:
     """Parse frequency records and validate the execution envelope once."""
     poscar = outcar.parent / "POSCAR"
     consume_summary, get_summary = outcar_collector(
         poscar, history_limit=1, capture_initial_geometry=poscar.is_file(),
+        capture_frequency_rows=capture_frequency_rows,
     )
     parsed = electronic_and_modes(outcar, observe=consume_summary)
     summary = get_summary()

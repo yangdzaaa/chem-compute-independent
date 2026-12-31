@@ -1999,6 +1999,12 @@ def output_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "description": "Frequency OUTCAR under workdir. Defaults to vib/OUTCAR or OUTCAR, with legacy names also accepted.",
                     },
+                    "include_mode_csv": {
+                        "type": "boolean",
+                        "description": "导出选定 OUTCAR 的振动模式 CSV (最多 8192 行), 无需温度。 "
+                                       "Printed THz, cm-1 and meV, signed cm-1 and optional positive low-mode "
+                                       "flag via soft_mode_threshold_thz. Not a Hessian qualification.",
+                    },
                     "frequency_outcars": {
                         "type": "array",
                         "items": {"type": "string"},
