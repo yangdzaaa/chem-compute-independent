@@ -1915,11 +1915,37 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "description": "For a supported model specify slab or slab_adsorbate. Two periodic axes alone do not establish a support or a dipole correction.",
                     },
                     **periodic_sampling_properties(),
+                    "candidate_batch": {
+                        "type": "object",
+                        "description": (
+                            "Local adsorption: with candidate_manifest_path instead of structure_path, "
+                            "preflight all adjacent builder POSCARs. Only passing rows get read-only "
+                            "preview parameters. Distances are in angstrom. No energy or activity rank."
+                        ),
+                        "properties": {
+                            "min_adsorbate_height": {"type": "number"},
+                            "min_adsorbate_slab_distance": {"type": "number", "minimum": 0},
+                            "min_lateral_image_distance": {"type": "number", "minimum": 0},
+                            "min_vacuum_thickness": {"type": "number", "minimum": 0},
+                            "adsorbate_source_bond_pairs": {
+                                "type": "array",
+                                "description": (
+                                    "Optional zero-based bonds in source adsorbate order, not POSCAR rows. "
+                                    "Use [] for a single atom. Omit to use declared bonds from the builder."
+                                ),
+                                "items": {
+                                    "type": "array", "minItems": 2, "maxItems": 2,
+                                    "items": {"type": "integer", "minimum": 0},
+                                },
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
                     "candidate_manifest_path": {
                         "type": "string", "minLength": 1,
                         "description": (
                             "Local adsorption only. Use structure_build_adsorption_sites manifest_path "
-                            "and a selected structure_path (relative to workdir or absolute), confirm "
+                            "and either structure_path (relative to workdir or absolute) or candidate_batch, confirm "
                             "periodic_boundary_flags=[true,true,false]. Derive the atom groups from "
                             "the verified POSCAR map. Preserves the builder's constraints, including "
                             "fully mobile inputs; omit manual indices, fixed_layer_count and modeling_candidate."

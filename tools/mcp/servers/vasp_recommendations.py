@@ -147,6 +147,28 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     source_workdir = str(arguments["workdir"])
     candidate_content = None
     candidate_identity: JsonDict | None = None
+    if "candidate_batch" in arguments:
+        from servers.vasp_adsorption_previews import adsorption_previews
+
+        invalid = _invalid_structure(backend, source_workdir, "")
+        if (
+            is_remote_backend(backend) or "candidate_manifest_path" not in arguments
+            or normalize_task_family(str(arguments.get("task_family"))) != "adsorption"
+            or arguments.get("periodic_boundary_flags") != [True, True, False]
+        ):
+            return {**invalid, "blockers": ["candidate_batch_requires_local_ab_adsorption_manifest"]}
+        if any(key in arguments for key in (
+            "structure_path", "expected_structure_sha256", "modeling_candidate", "adsorbate_indices",
+            "slab_indices", "atom_indices_index_base", "fixed_layer_count", "magnetic_order",
+        )):
+            return {**invalid, "blockers": ["candidate_batch_per_structure_settings_conflict"]}
+        try:
+            return adsorption_previews(arguments, vasp_recommend_task_settings)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            reason = str(exc)
+            if not reason.startswith("candidate_batch_") or not reason.isidentifier():
+                reason = "candidate_batch_manifest_invalid"
+            return {**invalid, "blockers": [reason]}
     if "candidate_manifest_path" in arguments:
         error = None
         if is_remote_backend(backend):

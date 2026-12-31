@@ -305,6 +305,14 @@ Available operations include:
 
 只认摘要唯一匹配的原 POSCAR，不用于弛豫后的 CONTCAR。核对 `modeling_source.atom_identity_map_sha256` 与候选一致，并检查从 1 开始的 `adsorbate_indices_1based` 和 `slab_indices_1based`；同元素会合并到同一块，吸附物不一定在末尾。保留已有部分轴冻结或全部可动状态；需要固定底层时在建模时指定 `freeze_policy`。按上文第 3–5 步将预览参数传给编译器，保留 `poscar_path` 和 `expected_structure_sha256`，将输出目录设为新目录。
 
+同批顶位、桥位、空心位可省去逐个传路径。将清单及原 POSCAR 放在同一目录，设置 `candidate_batch`，不要再给单文件路径、摘要、磁序或分组。下面的 2.0 Å 仅是合成单原子演示的最近接触下限，不是通用吸附标准。
+
+```json mcp=vasp_recommend_task_settings case=adsorption_batch
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"backend":"local","workdir":"/project","task_family":"adsorption","candidate_manifest_path":"poses/adsorption_candidates.json","periodic_boundary_flags":[true,true,false],"candidate_batch":{"min_adsorbate_slab_distance":2.0,"adsorbate_source_bond_pairs":[]}}}
+```
+
+`adsorbate_source_bond_pairs` 按原吸附物文件的零基顺序输入，单原子用空数组；有原始成键信息时可省略。按 `results` 的清单顺序复核接触距离、真空和冻结层，`invalid`、`review` 不产生编译参数。来自不同母结构或吸附物帧的候选不能当作一组位点对照。复核每项 `recommendation` 的网格和 INCAR 建议，只有预览参数中明确转交的覆盖项才会实际覆盖模板。只把 `preview` 项的 `application_plan.preview_parameters` 交给编译器，每项使用独立的新目录。该筛选只检查初态几何和映射，不预测弛豫能、稳定性或活性。
+
 For elasticity, `strain_matrices` changes meaning between generation and fitting.
 Check the [matrix conventions](scientific-operations.md#elastic-matrix-conventions)
 before passing a cell or stress tensor downstream.
