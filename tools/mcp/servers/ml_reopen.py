@@ -69,6 +69,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
             raise ValueError("parity_source_table_mismatch")
         source = GroupedCsv.model_validate({
             **options.source_table.model_dump(), "other_targets": audit["other_targets"],
+            "include_candidates": "candidate_records" in audit,
         })
         raw = receipt["request"]
         expanded, checked = expand_csv(raw, source, read_table(project, source))

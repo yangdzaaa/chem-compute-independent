@@ -1058,6 +1058,15 @@ connected groups, or replace it by `leave_out_by="parent_id"` with complete
 rotation and distinct source identities. Explicit train/calibration/test splits
 still require coverage and the ordinary split metadata.
 
+For a partially measured table set `rows.include_candidates=true`. Keep every
+`<column>_unit`, descriptor, group and status complete. Use `split=candidate`
+**only** with an empty active response. Leave split empty on labelled rows for
+grouped OOF, or declare all three independent sets as usual. Other response
+columns must remain declared in `rows.other_targets`, never features. Check
+`table_audit.candidate_records` against `candidates`; record numbers count the header.
+Candidates are predictions, not measurements or electronic calculation evidence.
+No acquisition or submission follows.
+
 ```json mcp=ml_train_evaluate_predictions case=grouped-csv
 {
   "project_root": "<project_root>",

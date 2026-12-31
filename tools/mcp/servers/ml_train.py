@@ -275,6 +275,8 @@ def tools() -> list[ToolSpec]:
                 "expected_file_sha256, optional other_targets) instead of inline rows. Include sample_id, "
                 "parent_id, material_id and named feature and target columns. Preserve source_sha256 "
                 "and rotation_group if available. No missing values or mixed units. "
+                " With rows.include_candidates=true only explicit split=candidate rows must have blank target;"
+                " keep descriptors and unit columns complete. See candidates and table_audit.candidate_records."
                 " Alternatively request.operation=grouped_regression_v1 fits a local in-memory "
                 "random forest on inline values in features order. Supply source and unit per "
                 "column, global material and parent IDs. Returns grouped CV and candidate predictions."

@@ -148,3 +148,73 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         assert "csv_record_number" not in by_id["m0"]
         assert by_id["m0"]["parent_rows"] == "1"
         assert by_id["m0"]["parent_p50_absolute_error"] == by_id["m0"]["parent_max_absolute_error"]
+
+
+def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_path: Path) -> None:
+    query, labelled = _table(tmp_path / "mixed.csv")
+    query["export_model"] = True
+    with _server(tmp_path) as ml:
+        reference = ml(query)["receipt"]
+        for row in labelled:
+            row["split"] = ""
+        near = dict(labelled[0], activity="", split="candidate", sample_id="001", source_sha256="a"*64)
+        far = dict(near, sample_id="1E4", parent_id="new", material_id="surface-new", rotation_group="new",
+                   width=50, source_sha256="b"*64)
+        rows = [near, *labelled[:12], far, *labelled[12:]]
+        _write(query, rows)
+        assert "grouped_csv_missing_or_invalid_number" in ml(query)["message"]
+        query["rows"]["include_candidates"] = True
+        result = ml(query)
+        assert "receipt" in result, str(result)[:500]
+        fit = result["receipt"]
+        assert fit["predictions"] == reference["predictions"]
+        assert fit["training_bounds"] == reference["training_bounds"]
+        assert len(fit["request"]["rows"]) == 32
+        assert [c["sample_id"] for c in fit["candidates"]] == ["001", "1E4"]
+        first, second = fit["table_audit"]["candidate_records"]
+        assert first["training_family_overlap"] and first["csv_record_number"] == 2
+        assert second["parent_scope"] == "unseen_parent" and second["csv_record_number"] == 15
+        assert fit["candidates"][1]["outside_features"] == ["width"]
+        table = {k: query["rows"][k] for k in ("csv_path", "expected_file_sha256")}
+        saved = _save(tmp_path / "model.json", result)
+        parity = dict(saved, operation="grouped_parity_v1", source_table=table,
+                      scope="out_of_fold", export_format="csv")
+        report = ml(parity)
+        assert "receipt" in report, str(report)[:500]
+        records = list(csv.DictReader(io.StringIO(report["receipt"]["export"]["content"])))
+        assert len(records) == 32
+        for record in records:
+            assert rows[int(record["csv_record_number"])-2]["sample_id"] == record["sample_id"]
+        for change, code in (
+            (dict(activity=0), "labelled_candidate"),
+            (dict(width=""), "missing_or_invalid_number"),
+            (dict(split=""), "missing_or_invalid_number"),
+            (dict(parent_id=labelled[-1]["parent_id"]), "candidate_bridges"),
+            (dict(source_sha256=labelled[-1]["source_sha256"]), "repeated_identity"),
+            (dict(width_unit="meV"), "unit_mismatch"),
+            (dict(status="failed"), "ineligible"),
+        ):
+            _write(query, [dict(near, **change), *rows[1:]])
+            assert code in ml(query)["message"]
+
+        for row in rows:
+            row.update(element="Cu", species="H")
+        for i, row in enumerate(labelled):
+            row["split"] = "train" if i < 16 else "calibration" if i < 24 else "test"
+        query["coverage"] = 0.8
+        _write(query, rows)
+        explicit = ml(query)
+        assert "receipt" in explicit, str(explicit)[:500]
+        trained = explicit["receipt"]
+        assert len(trained["predictions"]) == 16
+        assert trained["training_bounds"][1][0] == 1.5
+        table.update(expected_file_sha256=query["rows"]["expected_file_sha256"])
+        holdout = ml(dict(parity, **_save(tmp_path/"holdout.json", explicit), scope="independent_test"))
+        assert "receipt" in holdout, str(holdout)[:500]
+        records = list(csv.DictReader(io.StringIO(holdout["receipt"]["export"]["content"])))
+        assert len(records) == 8
+        assert all(rows[int(r["csv_record_number"])-2]["split"] == "test" for r in records)
+        for row in labelled[24:]:
+            row["activity"] += 1000
+        _write(query, rows)
+        assert ml(query)["receipt"]["candidates"] == trained["candidates"]

@@ -28,6 +28,7 @@ class CsvReference(BaseModel):
 
 
 class GroupedCsv(CsvReference):
+    include_candidates: bool = False
     other_targets: list[Column] = Field(default_factory=list, max_length=32)
 
 
@@ -51,6 +52,17 @@ class _Origin(BaseModel):
         return None
 
 
+class _MixedOrigin(_Origin):
+    material_id: ExactIdentifier
+    parent_id: ExactIdentifier
+    structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    element: str | None = None
+    species: str | None = None
+    material_class: str | None = None
+    reference: str | None = None
+    settings_hash: str | None = None
+
+
 def _number(raw: str, field: str, line: int) -> float:
     try:
         value = float(raw)
@@ -69,6 +81,7 @@ def _parse(
         raise ValueError("grouped_csv_exceeds_4_mib")
     if hashlib.sha256(content).hexdigest() != table.expected_file_sha256:
         raise ValueError("grouped_csv_digest_mismatch")
+    mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
     metadata = set(_Origin.model_fields) if pool else _METADATA
     columns = [*features, *targets]
@@ -89,6 +102,8 @@ def _parse(
         ):
             raise ValueError("grouped_csv_ambiguous_header")
         required = {"sample_id", *units} if pool else _REQUIRED
+        if mixed:
+            required = required | {"split", *units}
         if missing := (required | set(names)) - keys:
             raise ValueError(f"grouped_csv_missing_column:{min(missing)}")
         if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names):
@@ -105,9 +120,18 @@ def _parse(
             for name in units.keys() & keys:
                 if record[name] != units[name]:
                     raise ValueError(f"grouped_csv_unit_mismatch:{name}:line_{stream.line_num}")
+            candidate = mixed and record["split"] == "candidate"
+            if candidate and record[targets[0].name] != "":
+                raise ValueError(f"grouped_csv_labelled_candidate:line_{stream.line_num}")
+            fields: JsonDict = {key: record[key] for key in keys & metadata if not pool or record[key] != ""}
+            if mixed and (candidate or fields.get("split") == ""):
+                fields.pop("split")
+            if candidate:
+                fields = {k: v for k, v in fields.items() if v != ""}
+            elif not pool:
+                fields["label"] = _number(record[targets[0].name], targets[0].name, stream.line_num)
             samples.append(dict(
-                {key: record[key] for key in keys & metadata if not pool or record[key] != ""},
-                **({} if pool else {"label": _number(record[targets[0].name], targets[0].name, stream.line_num)}),
+                fields,
                 values=[_number(record[c.name], c.name, stream.line_num) for c in features],
             ))
     except csv.Error as exc:
@@ -124,6 +148,23 @@ def expand_csv(raw: JsonDict, table: GroupedCsv, content: bytes) -> tuple[JsonDi
     features = TypeAdapter(list[Column]).validate_python(raw["features"])
     target = Column.model_validate(raw["target"])
     samples, audit = _parse(features, table, content, [target, *table.other_targets])
+    if table.include_candidates:
+        labelled = [i for i, row in enumerate(samples, 2) if "label" in row]
+        indices = [i for i, row in enumerate(samples, 2) if "label" not in row]
+        if not indices:
+            raise ValueError("grouped_csv_candidate_rows_required")
+        pool = [samples[i-2] for i in indices]
+        samples = [samples[i-2] for i in labelled]
+        compact = [dict(sample_id=row["sample_id"], values=row["values"]) for row in pool]
+        if raw.get("candidates") and raw["candidates"] != compact:
+            raise ValueError("grouped_csv_conflicting_candidates")
+        raw = dict(raw, candidates=compact)
+        batch = GroupedRegression.model_validate(dict(raw, rows=samples))
+        origins = [_MixedOrigin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in pool]
+        records = _family_records(batch, list(origins), mixed=True)
+        for record, index in zip(records, indices, strict=True):
+            record["csv_record_number"] = index
+        audit.update(labelled_record_numbers=labelled, candidate_records=records)
     vectors = [tuple(sample["values"]) for sample in samples]
     return dict(raw, rows=samples), dict(
         **audit, other_targets=[column.model_dump() for column in table.other_targets],
@@ -145,6 +186,15 @@ def expand_pool(
         raise ValueError("candidate_csv_feature_or_target_mismatch")
     samples, audit = _parse(batch.features, table, content, [])
     origins = [_Origin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
+    records = _family_records(batch, origins)
+    audit.update(
+        target=table.target.model_dump(), records=records, records_sha256=digest(records),
+        scope="Declared family links across the full pool, not feature support or independent validation.",
+    )
+    return dict(request, candidates=[dict(sample_id=s["sample_id"], values=s["values"]) for s in samples]), audit
+
+
+def _family_records(batch: GroupedRegression, origins: list[_Origin], *, mixed: bool = False) -> list[JsonDict]:
     for key in ("sample_id", "task_id", "source_sha256"):
         identity = str.lower if key == "source_sha256" else str
         seen = {identity(value) for row in batch.rows if (value := getattr(row, key))}
@@ -159,6 +209,17 @@ def expand_pool(
     # partition. This is a diagnostic projection, not a change to the saved split.
     labelled = [row.model_copy(update={"split": None}) for row in batch.rows]
     groups = components([*labelled, *origins])
+    if mixed:
+        # Removing an unlabelled bridge must not create apparently independent folds.
+        previous: dict[int, int] = {}
+        for group, original in zip(groups[:len(labelled)], components(labelled), strict=True):
+            if previous.setdefault(group, original) != original:
+                raise ValueError("grouped_csv_candidate_bridges_labelled_families")
+        if any(
+            (origin.reference, origin.settings_hash) != (batch.rows[0].reference, batch.rows[0].settings_hash)
+            for origin in origins if isinstance(origin, _MixedOrigin)
+        ):
+            raise ValueError("grouped_csv_candidate_context_mismatch")
     families: dict[int, set[str]] = {}
     parents: dict[str, set[str]] = {}
     for group, row in zip(groups[:len(labelled)], batch.rows, strict=True):
@@ -177,8 +238,4 @@ def expand_pool(
             training_family_overlap=True if "train" in hits else
             False if known_rotations and parent and origin.material_id and origin.rotation_group else None,
         ))
-    audit.update(
-        target=table.target.model_dump(), records=records, records_sha256=digest(records),
-        scope="Declared family links across the full pool, not feature support or independent validation.",
-    )
-    return dict(request, candidates=[dict(sample_id=s["sample_id"], values=s["values"]) for s in samples]), audit
+    return records

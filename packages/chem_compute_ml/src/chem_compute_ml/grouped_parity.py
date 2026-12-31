@@ -170,7 +170,7 @@ def _points(
     return batch.target.model_dump(), points, linear
 
 
-def _parent_errors(points: list[JsonDict], table_sha: str | None) -> JsonDict:
+def _parent_errors(points: list[JsonDict], table_sha: str | None, records: list[int] | None) -> JsonDict:
     """Summarize dependent subgroups, without changing connected-group scores."""
     import numpy as np
 
@@ -179,7 +179,8 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None) -> JsonDict:
         if table_sha:
             # One parsed record for each sample, in the exact original request
             # order. CSV record numbers include the header, not physical lines.
-            row.update(csv_record_number=row["request_index"] + 2, csv_sha256=table_sha)
+            offset = row["request_index"]
+            row.update(csv_record_number=records[offset] if records else offset + 2, csv_sha256=table_sha)
         parents[row["parent_id"]].append(row)
 
     def order(row: JsonDict) -> tuple[float, int]:
@@ -374,7 +375,8 @@ def grouped_parity(
         scope="Relative to each fit. Parent IDs, element occurrence and marginal ranges are distinct "
               "checks, not joint support. Groups can span strata; weights normalize within each stratum.",
     )
-    parents = _parent_errors(points, table_sha)
+    records = receipt.get("table_audit", {}).get("labelled_record_numbers") if table_sha else None
+    parents = _parent_errors(points, table_sha, records)
     report = dict(
         transfer=transfer,
         parent_diagnostics=parents, csv_checked=bool(table_sha),
