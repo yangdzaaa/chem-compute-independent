@@ -35,6 +35,7 @@ from chem_compute_orca.results import (
     electronic_route,
     final_energy_selection,
     initial_frequencies_only,
+    labelled_thermal_blocks,
     negative_rotational_entropy,
     printed_electronic,
     printed_symmetry_number,
@@ -48,14 +49,21 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v50"
+VERSION = "orca.scientific-reader.v51"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
     segment = segment.rpartition(OPTIMIZATION_CONVERGED)[2]
     blocks = re.split(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment, maxsplit=2)
     if len(blocks) > 2:
-        return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
+        # Discovery only: the thermal analysis still has to check the model,
+        # pressure, geometry, modes and evidence of the requested table.
+        multi: dict[str, Any] = dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
+        try:
+            _, _, multi["printed_temperatures_k"] = labelled_thermal_blocks(segment)
+        except ValueError as exc:
+            multi["temperature_inventory_reason"] = str(exc)
+        return multi
     printed: dict[str, list[tuple[float | None, str | None]]] = {}
     try:
         for label, number, unit in thermal_records(segment):
@@ -115,7 +123,7 @@ _NUMERIC_ROW = re.compile(r"[0-9.+-][0-9DdEe.+ \t-]*")
 _REVIEW_MARKER = re.compile(
     OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
-    r"THERMOCHEMISTRY\s+AT\b|" + STREAM_MARKER + "|" + "|".join((OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
+    r"THERMOCHEMISTRY\s+AT\b|INPUT FILE|SCF CONVERGED AFTER|" + STREAM_MARKER + "|" + "|".join((OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
     re.I,
 )
 

@@ -2944,6 +2944,21 @@ def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures
         (root / member["path"]).write_text(
             head + "".join(tables) + "FINAL SINGLE POINT ENERGY" + tail
         )
+    review = call(
+        operation="output_summaries",
+        parameters=dict(
+            include_thermal_sources=True,
+            sources=[
+                dict(path=m["path"], engine="orca", level="FINAL", include_evidence=True)
+                for m in members
+            ],
+        ),
+    )
+    for i, row in enumerate(review["rows"]):
+        evidence = row["evidence"]["thermochemistry"]
+        assert evidence["status"] == "unavailable" and "temperature_k" not in evidence
+        assert evidence["printed_temperatures_k"] == ([400.0, 298.15] if i else [298.15, 400.0])
+        members[i].update(row["thermal_source"])
     cases = dict(
         workers=2,
         cases=[
@@ -2981,13 +2996,20 @@ def test_orca_populations_from_one_frequency_segment_at_two_printed_temperatures
     cold["select_thermal_by_temperature"] = True
     first = root / members[0]["path"]
     original = first.read_text()
+    first.write_text(original + "\n")
+    assert call(**single)["status"] == "partial"
+    del members[0]["expected_sha256"], members[0]["expected_segment_sha256"]
     for bad in [
         original.replace("400.0", "298.15"),
         original.replace("298.15K", "288.15K"),
         original.replace("0.010000 Eh", "0.100000 Eh"),
         original.replace("298.15 K", "298.15 C"),
-        original.replace("THERMOCHEMISTRY AT 400", "FINAL SINGLE POINT ENERGY -74.9\nTHERMOCHEMISTRY AT 400"),
-        original.replace("THERMOCHEMISTRY AT 400", "VIBRATIONAL FREQUENCIES\nTHERMOCHEMISTRY AT 400"),
+        original.replace(
+            "THERMOCHEMISTRY AT 400", "FINAL SINGLE POINT ENERGY -74.9\nTHERMOCHEMISTRY AT 400"
+        ),
+        original.replace(
+            "THERMOCHEMISTRY AT 400", "VIBRATIONAL FREQUENCIES\nTHERMOCHEMISTRY AT 400"
+        ),
     ]:
         first.write_text(bad)
         blocked = call(**single)

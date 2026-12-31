@@ -156,10 +156,16 @@ def thermal_records(segment: str) -> Iterator[tuple[str, float | None, str | Non
             raise ValueError("orca_invalid_thermal_record")
 
 
-def thermal_at_temperature(text: str, target: float) -> tuple[str, dict[str, Any]]:
-    """Select one labelled ORCA %freq Temp block, not a fallback or interpolation."""
+def labelled_thermal_blocks(text: str) -> tuple[str, list[str], list[float]]:
+    """Inventory printed temperatures inside one vibrational analysis, not across restarts."""
+    headers = list(re.finditer(r"(?m)^[ \t]*VIBRATIONAL FREQUENCIES[ \t\r]*$", text))
+    if len(headers) != 1 or re.search(
+        r"(?im)^[ \t*]*(?:INPUT FILE|SCF CONVERGED AFTER|THE OPTIMIZATION HAS CONVERGED|"
+        r"CARTESIAN COORDINATES)\b", text[headers[0].end():],
+    ):
+        raise ValueError("orca_single_thermal_frequency_stage_required")
     headings = list(_THERMAL_HEADING.finditer(text))
-    if not headings:
+    if not headings or headings[0].start() < headers[0].end():
         raise ValueError("orca_labelled_thermal_blocks_required")
     # Keep segment-wide declarations (e.g. QRRHO) when selecting the table.
     prelude = text[:headings[0].start()]
@@ -177,9 +183,16 @@ def thermal_at_temperature(text: str, target: float) -> tuple[str, dict[str, Any
         if len(fields) != 1 or fields[0][0] is None or fields[0][1] != "k":
             raise ValueError("orca_labelled_thermal_blocks_required")
         temperatures.append(fields[0][0])
-    ordered = sorted(temperatures)
+    if any(b - a <= .001 for a, b in pairwise(sorted(temperatures))):
+        raise ValueError("orca_unique_matching_thermal_temperature_required")
+    return prelude, blocks, temperatures
+
+
+def thermal_at_temperature(text: str, target: float) -> tuple[str, dict[str, Any]]:
+    """Select one labelled ORCA %freq Temp block, not a fallback or interpolation."""
+    prelude, blocks, temperatures = labelled_thermal_blocks(text)
     matches = [i for i, value in enumerate(temperatures) if abs(value - target) <= .001]
-    if len(matches) != 1 or any(b - a <= .001 for a, b in pairwise(ordered)):
+    if len(matches) != 1:
         raise ValueError("orca_unique_matching_thermal_temperature_required")
     index, = matches
     return prelude + blocks[index], {"index": index, "count": len(blocks), "temperatures_k": temperatures}

@@ -439,7 +439,7 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
-**同一次频率计算、多个打印温度**：[ORCA 6.1 §4.7](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html) 的 `%freq Temp` 支持一组温度。若一个频率段已有多份带标题的热化学表，在各个 ORCA `ensemble_only` 案例的 `parameters` 中设置 `select_thermal_by_temperature:true` 和对应 `temperature_k`（例如 298.15、400 两个独立案例），两处可引用同一份日志和同一段。检查输出 `thermal_block.index`（零基）、`temperatures_k` 及压力；只取唯一匹配的原表，不按顺序拼接或插值。目标温度缺失、同温重复、跨结构/频率步骤均不能合并。普通单温日志不需要此选项；无频率证据的独立热化学重打印不适用。
+**同一次频率计算、多个打印温度**：[ORCA 6.1 §4.7](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html) 的 `%freq Temp` 支持一组温度。用 `output_summaries` 查看时，给来源项 `include_evidence:true`、参数 `include_thermal_sources:true`，从 `evidence.thermochemistry.printed_temperatures_k` 查打印过的温度，将同一行 `thermal_source` 带入构象记录。多表时单值状态仍为 `unavailable`，温度清单不证明热化学值已通过审查。若一个频率段已有多份带标题的热化学表，在各个 ORCA `ensemble_only` 案例的 `parameters` 中设置 `select_thermal_by_temperature:true` 和对应 `temperature_k`（例如 298.15、400 两个独立案例），两处可引用同一份日志和同一段。检查输出 `thermal_block.index`（零基）、`temperatures_k` 及压力；只取唯一匹配的原表，不按顺序拼接或插值。目标温度缺失、同温重复、跨结构/频率步骤均不能合并。普通单温日志不需要此选项；无频率证据的独立热化学重打印不适用。
 
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `D3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。
 

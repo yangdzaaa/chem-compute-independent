@@ -67,3 +67,19 @@ def test_inconsistent_printed_gibbs_correction_is_not_qualified():
     assert result["status"] == "partial"
     assert result["reason"] == "printed_gibbs_correction_mismatch"
     assert result["sum_electronic_thermal_gibbs_hartree"] == -74.95926288
+
+
+def test_multiple_temperatures_are_discoverable_not_a_single_accepted_value():
+    head, rest = WATER.split("THERMOCHEMISTRY AT")
+    table, end = rest.split("****ORCA TERMINATED")
+    second = table.replace("298.15", "350.00")
+    raw = (head + "VIBRATIONAL FREQUENCIES\nNORMAL MODES\nTHERMOCHEMISTRY AT" + table
+           + "THERMOCHEMISTRY AT" + second + "****ORCA TERMINATED" + end)
+    values = evidence(raw)
+    assert values["status"] == "unavailable"
+    assert values["printed_temperatures_k"] == [298.15, 350.0]
+    assert "sum_electronic_thermal_gibbs_hartree" not in values
+    assert "printed_temperatures_k" not in evidence(raw.replace("350.00", "298.15"))
+    assert "printed_temperatures_k" not in evidence(raw.replace(
+        "THERMOCHEMISTRY AT 350", "VIBRATIONAL FREQUENCIES\nTHERMOCHEMISTRY AT 350",
+    ))

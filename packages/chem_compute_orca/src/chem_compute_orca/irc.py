@@ -395,13 +395,6 @@ def endpoint_record(segment, role, *, path=None, irc_source=None, thermal_temper
         # structure too. Only the post-convergence block describes this endpoint.
         thermal = vibration_text
         if thermal_temperature_k is not None:
-            # Multiple temperatures must describe one completed Hessian.
-            # A later geometry, SCF or restart does not belong to this block.
-            tail = vibration_text.split("VIBRATIONAL FREQUENCIES", 1)[1]
-            if ANGSTROM_TABLE.search(tail) or re.search(
-                r"(?im)^[ \t*]*(?:INPUT FILE|SCF CONVERGED AFTER|THE OPTIMIZATION HAS CONVERGED)\b", tail,
-            ):
-                raise ValueError("orca_single_thermal_frequency_stage_required")
             thermal, record["thermal_block"] = thermal_at_temperature(vibration_text, thermal_temperature_k)
         if role in ("stationary", "frequency") and negative_rotational_entropy(thermal):
             raise ValueError("orca_negative_rotational_entropy")
