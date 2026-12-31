@@ -46,6 +46,17 @@
 - 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。
 - 这里按已验证身份排除样本，不将未完成值当标签，也不为在途任务虚构预测值。可对照 [BoTorch 的异步目标掩码](https://botorch.readthedocs.io/en/stable/acquisition.html) 理解按目标区分在途结果的必要性。此交接不模拟在途后验，不提交、扣费或证明标签独立。
 
+### 多次回填同一个描述符池
+
+首次加入某池的标签时，完整保留该 `additional_batches` 项中的 `feature_matrix` 和可选 `dataset`。开启上面的 `feedback.next_round` 后，从 `receipt.matrix.feedback.descriptor_inputs` 按原 `additional_batches` 的零基下标（如 `"0"`）取对象；多目标从 `receipt.targets.<目标名>.feedback.descriptor_inputs` 取。在同一目标的后续批次复用这份矩阵时，将**该对象和新标签**合成一条追加项：
+
+```python
+source = receipt["matrix"]["feedback"]["descriptor_inputs"]["0"]
+request["additional_batches"].append({**source, "labels": new_labels})
+```
+
+仍用新计划、独立保存的摘要、本轮新增批次数和 `feedback.previous` 核对。这里只省略重复传输，首份矩阵仍要随请求提供。引用 `reuse_descriptors_sha256` 同时绑定矩阵、电子数据集和目标；不能向后引用、替换源数据、夹带另一份矩阵或借用其他目标的描述符。每次仍核实新标签的任务、来源、分组、参考和观察时序。找不到原来源时恢复先前完整输入，不能从摘要反推数据。吸附研究回填继续传完整 `adsorption_study` 和矩阵。多轮用相同矩阵时，`feature_explanation_v1` 的模型复核只对每个对应描述符池预测一次。
+
 ## 恢复 DFT 帧的独立计数
 
 在 [终态对照](../../chem-real-compute-orchestration/references/workflows.md#independent-endpoint-checks) 中，先核对每个指标的 `endpoint_observations`。`unkeyed_correct` 是缺少帧标识的行中预测正确的行数，`unkeyed` 是这类可比较行的总数。重复回填也会增加行数，不能据此估计独立准确率。只有匿名行时独立样本数为 0，准确率未知。

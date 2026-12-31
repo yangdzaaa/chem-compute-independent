@@ -525,6 +525,13 @@ def check_portable(
         )
     else:
         parts = [raw, *raw.get("additional_batches", [])]
+        if raw.get("feedback"):
+            # read_batch has validated each label against its source. Score
+            # each distinct descriptor pool only once, including inline replays.
+            parts = list({
+                digest([part["feature_matrix"], part.get("dataset")]): part for part in parts
+                if "reuse_descriptors_sha256" not in part
+            }.values())
         query["feature_matrices"] = [part["feature_matrix"] for part in parts]
         if parts[0].get("dataset") is not None:
             query["datasets"] = [part["dataset"] for part in parts]

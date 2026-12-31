@@ -83,11 +83,24 @@ class DescriptorMatrix(_Record):
         return raw
 
 
+class MatrixDescriptorBatch(_Record):
+    feature_matrix: JsonDict
+    labels: list[JsonDict] | None = Field(default=None, exclude_if=lambda value: value is None)
+    dataset: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
+    adsorption_study: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ReusedMatrixBatch(_Record):
+    """Add fresh labels using an earlier feedback matrix and dataset in this same request and target."""
+    reuse_descriptors_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    labels: list[JsonDict] = Field(min_length=1)
+
+
 class MatrixRegression(_Record):
     feedback: AcquisitionFeedback | None = None
     select_k: int | None = Field(default=None, ge=1)
     permutation_repeats: int = Field(default=0, ge=0, le=100)
-    additional_batches: list[dict] = Field(default_factory=list)
+    additional_batches: list[MatrixDescriptorBatch | ReusedMatrixBatch] = Field(default_factory=list)
     dataset: dict | None = None
     export_model: bool = False
     verify_reload: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -663,11 +676,21 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
         base = {k: v for k, v in raw.items() if k not in ("additional_batches", "feedback")}
         batch, info = convert(base)
         offsets = [len(batch["rows"])]
+        datasets = [base.get("dataset")]
+        sources: dict[str, JsonDict] = {}
+        descriptor_inputs: dict[str, JsonDict] = {}
         if batches:
             info["batch_hashes"] = [info["matrix_sha256"]]
             if "study_scope" in info:
                 info["study_batches"] = [info.pop("study_scope")]
         for index, extra in enumerate(batches):
+            if isinstance(extra, dict) and "reuse_descriptors_sha256" in extra:
+                reuse = ReusedMatrixBatch.model_validate(extra)
+                source = sources.get(reuse.reuse_descriptors_sha256)
+                if source is None:
+                    raise ValueError("missing_prior_feedback_descriptors_for_target")
+                # Never reuse labels or bypass dataset/identity validation.
+                extra = {**source, "labels": extra["labels"]}
             if (
                 not isinstance(extra, dict)
                 or "feature_matrix" not in extra
@@ -683,6 +706,11 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             )
             if info["spec"] != next_info["spec"]:
                 raise ValueError("incompatible_matrix_batch")
+            datasets.append(extra.get("dataset"))
+            if rounds and index >= rounds[-1][0] and "adsorption_study" not in base:
+                key = digest([next_info["matrix_sha256"], next_info["dataset_sha256"], batch["target"]])
+                sources[key] = {k: extra[k] for k in ("feature_matrix", "dataset") if k in extra}
+                descriptor_inputs[str(index)] = {"reuse_descriptors_sha256": key}
             batch["rows"].extend(next_batch["rows"])
             offsets.append(len(batch["rows"]))
             info["batch_hashes"].append(next_info["matrix_sha256"])
@@ -692,7 +720,7 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             info["provenance"].extend(next_info["provenance"])
         if batches:
             info["matrix_sha256"] = digest(info["batch_hashes"])
-            info["dataset_sha256"] = digest([part.get("dataset") for part in [base, *batches]])
+            info["dataset_sha256"] = digest(datasets)
             info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
                 batch["rows"]
             )
@@ -706,6 +734,8 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
                 joint_projection=joint_projection,
             )
             info["feedback"]["partial_from"] = partial_from
+        if descriptor_inputs and rounds[0][1].next_round:
+            info["feedback"]["descriptor_inputs"] = descriptor_inputs
         return batch, info
     if "adsorption_study" in raw:
         study = raw["adsorption_study"]

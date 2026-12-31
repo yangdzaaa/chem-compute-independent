@@ -236,6 +236,9 @@ def fit_multiobjective(raw):
             if not target_feedback["new_batches"] and not target_feedback["outcomes"]:
                 raise ValueError(f"multiobjective_feedback_missing_target_status:{key}")
             # The existing binding checks matrix values, identity, split and label timing.
+            if request.feedback and request.feedback.next_round:
+                # Expose reusable descriptor inputs per target, not separate selections.
+                target_feedback["next_round"] = {}
             payload["feedback"] = target_feedback
         batch_raw, matrix = convert(payload, joint_projection=target_feedback is not None)
         batch = GroupedRegression.model_validate(batch_raw)

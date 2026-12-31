@@ -1,5 +1,6 @@
 """Next-round handoff through ml_train_evaluate_predictions, without submitting work."""
 
+import json
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from itertools import count
@@ -7,6 +8,7 @@ from unittest import mock
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.matrix_regression import digest
 from packages.chem_compute_core.tests._mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
@@ -110,11 +112,25 @@ def test_carry_statuses_and_cost_through_same_pool_reentry(call: Invoke) -> None
         ],
     )
     with mock.patch.object(matrix_regression, "electronic_features", wraps=matrix_regression.electronic_features) as read:
-        replay = call(fit)["receipt"]["matrix"]
+        full = call(fit)["receipt"]
+    replay = full["matrix"]
     assert read.call_count == len(fit["additional_batches"]) + 1
     assert replay["feedback"]["partial_from"] == 1
     assert replay["feedback"]["completed"] == [choice["sample_id"]]
     assert len(replay["trainable_samples"]) == 11
+    reuse = updated["matrix"]["feedback"]["descriptor_inputs"]["0"]
+    batches = fit["additional_batches"]
+    batches[-1] = dict(reuse, labels=[label])
+    assert call(fit)["receipt"] == full
+    explanation = call(dict(
+        operation="feature_explanation_v1", regression=fit, regression_receipt=full,
+        expected_regression_receipt_sha256=digest(full), expected_artifact_sha256=full["artifact_sha256"],
+        scope="training", replay_model=True,
+    ))
+    assert explanation["receipt"]["portable_replay"]["rows"] == 11
+    batches[1]["feature_matrix"]["provenance"][0]["path"] = "changed.xml"
+    assert "missing_prior_feedback_descriptors_for_target" in call(fit)["message"]
+    batches[1]["feature_matrix"]["provenance"][0]["path"] = "s10.xml"
     fit["additional_batches"][1]["labels"][0]["parent_id"] = "wrong"
     assert "acquisition_feedback_source_or_split_mismatch" in call(fit)["message"]
 
@@ -175,6 +191,7 @@ def rpc(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Invoke]:
         }, next(seq))["tools"][0]["inputSchema"]["$defs"]
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
+        assert "reuse_descriptors_sha256" in schema["ReusedMatrixBatch"]["properties"]
         for name in ("Acquisition", "MultiobjectiveSelection"):
             assert "continuation" in schema[name]["properties"]
         yield invoke
@@ -251,6 +268,27 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
     )
     again = rpc(dict(fit, feedback=feedback))["receipt"]
     assert again["next_round"]["remaining_budget"] == 1
+    reuse = updated["targets"]["charge_transfer"]["feedback"]["descriptor_inputs"]["0"]
+    row = second["selected"][0]
+    label = dict(charge["labels"][0], **{k: row[k] for k in identity})
+    rest = deepcopy(fit)
+    rest["feedback"] = dict(
+        feedback, new_batches={"charge_transfer": 1}, outcomes={"energy": feedback["outcomes"]["energy"]},
+        next_round={"budget": dict(cost_unit=plan["cost_unit"], total=15, spent=6, reserved=2)},
+    )
+    batches = rest["targets"][1]["additional_batches"]
+    batches.append(dict(feature_matrix=query["feature_matrix"], labels=[label]))
+    inline = rpc(rest)["receipt"]
+    size = len(json.dumps(rest))
+    batches[-1] = dict(reuse, labels=[label])
+    assert len(json.dumps(rest)) < size
+    resumed = rpc(rest)["receipt"]
+    assert resumed == inline
+    next_query = dict(query, bundle=resumed["bundle"], expected_bundle_sha256=resumed["bundle_sha256"],
+                      selection=dict(resumed["next_round"]["parameters"], rows=query["selection"]["rows"]))
+    assert rpc(next_query)["receipt"]["plan"]["cost"] <= 7
+    batches[-1]["reuse_descriptors_sha256"] = "0" * 64
+    assert "missing_prior_feedback_descriptors_for_target" in rpc(rest)["message"]
     for row in (complete, running):
         options["retry_failed"] = [row["sample_id"]]
         assert rpc(fit)["receipt"]["next_round"]["reason"] == "retry_requires_all_failed"
