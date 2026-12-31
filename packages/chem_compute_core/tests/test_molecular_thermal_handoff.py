@@ -393,3 +393,109 @@ def test_footer_cannot_supply_or_override_a_candidate_title(analysis, engine):
         path.write_text(sample + title.replace(key, "5" * 64))
     assert call(**reviewed)["source_counts"] == {"blocked": 0, "available": 3}
     assert call(**request)["status"] == "complete"
+
+
+def test_saved_multiple_temperature_ensembles_round_trip_as_reviewable_tables(analysis):
+    root, call = analysis
+    cases = []
+    for engine, temperature in (("gaussian", 298.15), ("orca", 320.0)):
+        params = _example(engine, "thermal_correction")["parameters"]
+        del params["single_point_model"]
+        params["temperature_k"] = temperature
+        spec = params["species"].pop("OH")
+        for index, (distance, degeneracy, gibbs) in enumerate((
+            ("0.97", 1, "-74.9900"), ("0.98", 3, "-74.9700"), ("0.99", 2, "-74.9860"),
+            ("1.00", 5, "-74.9880"), ("1.01", 1, "-74.9850"),
+        )):
+            tag = str(index + 1) * 64
+            (opt, freq, _), _, _ = _outputs(engine, tag)
+            opt = opt.replace("0.97", distance)
+            freq = freq.replace("0.97", distance).replace("-74.99", gibbs).replace("298.15", str(temperature))
+            if index == 2:
+                freq = freq.replace(tag, "ordinary title")
+            if index == 3:
+                freq = freq.replace("3500.00", "-3500.00")
+            if index == 4:
+                freq = freq.replace(str(temperature), "400.00")
+            stem = f"{engine}-ensemble-{index}"
+            (root / f"{stem}-opt.out").write_text(opt)
+            (root / f"{stem}-freq.out").write_text(freq)
+            member = dict(path=f"{stem}-freq.out", degeneracy=degeneracy,
+                          optimization=dict(path=f"{stem}-opt.out", max_rmsd_angstrom=0.001))
+            if index not in (1, 2):  # Unpinned echoed identifier is not a verified candidate.
+                member["candidate_id"] = tag
+            name = "B" if index == 2 else "A"
+            params["species"].setdefault(name, dict(spec, conformers=[]))["conformers"].append(member)
+        params["reactions"] = [dict(label="A_to_B", reactants={"A": 1}, products={"B": 1})]
+        if engine == "gaussian":
+            del params["species"]["A"]["conformers"][2:]
+        else:
+            failed = deepcopy(member)
+            failed["candidate_id"] = "0" * 64
+            params["species"]["A"]["conformers"].append(failed)
+        cases.append(dict(id=engine, engine=engine, parameters=params))
+    invalid = deepcopy(cases[0])
+    invalid["id"] = "invalid"
+    invalid["parameters"].update(target="bad", temperature_k=345.0)
+    request = dict(operation="reaction_free_energies", parameters=dict(
+        cases=[*cases, invalid], workers=2, compare=[["gaussian", "orca"]],
+    ), output_path="multiple.json")
+    saved = call(**request)
+    raw = (root / "multiple.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == saved["sha256"]
+    panel = json.loads(raw)
+    assert [run["status"] for run in panel["runs"]] == ["complete", "partial", "blocked"]
+    exported = call(**_example("gaussian", "thermal_export"))
+    assert hashlib.sha256((root / "multiple.xlsx").read_bytes()).hexdigest() == exported["sha256"]
+    book = load_workbook(root / "multiple.xlsx", read_only=True)
+
+    def rows(sheet):
+        stream = book[sheet].values
+        columns = next(stream)
+        return [dict(zip(columns, values, strict=True)) for values in stream]
+
+    assert book.active.title == "Cycles"
+    members, reactions, ensembles = rows("Conformers"), rows("Cycles"), rows("Ensembles")
+    assert len(members) == 9
+    weight_index = list(members[0]).index("weight") + 1
+    assert 0 < members[1]["weight"] < 1e-8
+    assert "E+" in book["Conformers"].cell(3, weight_index).number_format
+    rejected = rows("Conditions")[-1]
+    assert (rejected["id"], rejected["status"], rejected["temperature_k"]) == ("invalid", "blocked", 345.0)
+    assert rejected["panel_analysis_id"] == panel["analysis_id"]
+    for case, run in zip(cases, panel["runs"][:2], strict=True):
+        current = [row for row in members if row["id"] == case["id"] and row["species"] == "A"]
+        temperature = case["parameters"]["temperature_k"]
+        assert all(row["temperature_k"] == temperature for row in current)
+        assert current[0]["candidate_id"] == "1" * 64
+        assert current[1]["candidate_id"] is None and current[1]["echoed_candidate_id"] == "2" * 64
+        no_title, = [row for row in members if row["id"] == case["id"] and row["species"] == "B"]
+        assert no_title["echoed_candidate_id"] is None and no_title["candidate_id"] is None
+        assert no_title["status"] == "used" and no_title["printed_g_hartree"] == pytest.approx(-74.986)
+        assert no_title["stationary_identity"] == run["conformers"][-1]["stationary_identity"]
+        assert [row["degeneracy"] for row in current[:2]] == [1, 3]
+        assert sum(row["weight"] for row in current[:2]) == pytest.approx(1)
+        assert current[1]["weight"] == pytest.approx(run["conformers"][1]["weight"])
+        assert current[0]["printed_g_hartree"] == pytest.approx(-74.99)
+        assert current[0]["electronic_hartree"] == pytest.approx(-75.0)
+        assert current[0]["thermal_correction_hartree"] == pytest.approx(0.01)
+        assert json.loads(current[0]["optimization"])["sha256"] == run["conformers"][0]["optimization"]["sha256"]
+        reaction, = [r for r in reactions if r["id"] == case["id"]]
+        assert reaction["temperature_k"] == temperature and reaction["status"] == run["status"]
+        assert json.loads(reaction["reactants"]) == {"A": 1}
+        delta = reaction["delta_g_kj_mol"]
+        assert delta == pytest.approx(run["reactions"][0]["delta_g_kj_mol"]) and delta > 0
+        ensemble, = [e for e in ensembles if e["id"] == case["id"] and e["species"] == "A"]
+        assert ensemble["used"] == 2 and ensemble["requested"] == len(current)
+        assert ensemble["minimum_hartree"] == pytest.approx(-74.99)
+    imaginary, wrong_temp, mismatch = current[2:]
+    assert imaginary["reason"] == "stationary_point_modes_invalid"
+    assert json.loads(imaginary["imaginary_cm1"]) == [-3500]
+    assert imaginary["printed_g_hartree"] == pytest.approx(-74.988)
+    assert wrong_temp["observed_temperature_k"] == 400
+    assert wrong_temp["reason"] == "temperature_or_reference_pressure_mismatch"
+    assert mismatch["requested_candidate_id"] == "0" * 64 and mismatch["candidate_id"] is None
+    assert mismatch["reason"] == "candidate_title_missing_or_mismatched"
+    assert all(r["weight"] is None and r["g_hartree"] is None for r in current[2:])
+    assert rows("Comparisons")[0]["status"] == "blocked"
+    book.close()

@@ -1,6 +1,7 @@
 """Tabular views over a molecular reaction result, preserving the source quantities."""
 
 import json
+from typing import Any
 
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -40,7 +41,8 @@ def molecular_sheets(book, document):
                 if isinstance(value, str):
                     sheet.cell(row_index, column_index).data_type = "s"
                 elif isinstance(value, float):
-                    sheet.cell(row_index, column_index).number_format = "0.00000000"
+                    tiny = name in {"Conformers", "Ensembles"} and 0 < abs(value) < 1e-8
+                    sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
     if is_molecular_rate_prediction(document):
@@ -71,20 +73,41 @@ def molecular_sheets(book, document):
 
     if document.get("schema_version") == "molecular.cycles.v1":
         runs = document["runs"]
-        table("Conditions", ["id", "engine", "status", "reason", "conditions", "analysis_id"], runs)
+
+        def context(run: dict[str, Any]) -> dict[str, Any]:
+            return {"id": run["id"], "temperature_k": run.get("conditions", {}).get("temperature_k"),
+                    "analysis_id": run.get("analysis_id")}
+
+        headings = ("method", "basis", "environment", "solvation_model", "reference", "target")
+        table(
+            "Conditions",
+            ["id", "engine", "status", "reason", "conditions", "analysis_id", "temperature_k",
+             *headings, "reader", "panel_analysis_id"],
+            ({**run, **context(run), **{key: run.get("conditions", {}).get(key) for key in headings},
+              "panel_analysis_id": document.get("analysis_id")} for run in runs),
+        )
         table(
             "Ensembles",
             ["id", "temperature_k", "species", "status", "used", "requested", "g_hartree",
-             "h_hartree", "s_j_mol_k", "enthalpy_status", "missing_weight_upper"],
-            (dict(id=run["id"], temperature_k=run["conditions"]["temperature_k"], species=name, **row)
+             "h_hartree", "s_j_mol_k", "enthalpy_status", "missing_weight_upper", "minimum_hartree",
+             "relative_partition", "free_energy_bias_upper_kj_mol", "analysis_id"],
+            ({**row, **context(run), "species": name}
              for run in runs for name, row in run.get("ensembles", {}).items()),
         )
         table(
             "Conformers",
             ["id", "species", "index", "status", "reason", "path", "sha256", "segment_index",
              "rotational_symmetry_number", "expected_rotational_symmetry_number",
-             "degeneracy", "printed_g_hartree", "g_hartree", "weight"],
-            (dict(id=run["id"], **row) for run in runs for row in run.get("conformers", [])),
+             "degeneracy", "printed_g_hartree", "g_hartree", "weight",
+             "temperature_k", "observed_temperature_k", "observed_pressure_atm",
+             "candidate_id", "requested_candidate_id", "echoed_candidate_id", "optimized_id", "smiles", "atom_map",
+             "electronic_hartree", "thermal_correction_hartree", "printed_gibbs_correction_hartree",
+             "printed_h_hartree", "printed_enthalpy_correction_hartree", "h_hartree", "enthalpy_reason",
+             "standard_shift_hartree", "electronic_shift_hartree", "qh_shift_hartree", "bsse_hartree",
+             "external_rotor", "integrated_rotor", "lower_bound_kj_mol", "imaginary_cm1", "expected_mode_count",
+             "spin_check", "state", "route", "optimization", "single_point", "single_point_rmsd_angstrom",
+             "energy_scope", "layer_model", "segment", "analysis_id", "stationary_identity"],
+            ({**row, **context(run)} for run in runs for row in run.get("conformers", [])),
         )
         table(
             "Cycles",
@@ -109,8 +132,10 @@ def molecular_sheets(book, document):
                 "reference_label",
                 "reference_value",
                 "analysis_ids",
+                "temperature_k", "reactants", "products", "ts", "delta_g_kj_mol", "delta_h_kj_mol",
+                "forward_barrier_kj_mol", "reverse_barrier_kj_mol", "kind", "participants", "analysis_id",
             ],
-            ({"id": run["id"], **r} for run in runs for r in run.get("reactions", [])),
+            ({**r, **context(run)} for run in runs for r in run.get("reactions", [])),
         )
         table(
             "Closure",
@@ -123,6 +148,7 @@ def molecular_sheets(book, document):
             ["left", "right", "status", "reason", "right_minus_left_kj_mol"],
             document["comparisons"],
         )
+        book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]
         return
     if document.get("schema_version") == "molecular.crosscheck.v1":
         rows = document["rows"]
@@ -696,6 +722,9 @@ def molecular_sheets(book, document):
             "sha256",
             "route",
             "state",
+            "requested_candidate_id",
+            "echoed_candidate_id",
+            "stationary_identity",
         ],
         rows,
     )

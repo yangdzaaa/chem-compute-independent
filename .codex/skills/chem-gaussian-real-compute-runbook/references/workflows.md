@@ -284,6 +284,14 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","parameters":{"cases":[{"id":"ambient","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"reactant":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"reactant.out","degeneracy":1}]},"product":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"product.out","degeneracy":1}]}},"reactions":[{"label":"transfer","reactants":{"reactant":1},"products":{"product":1}}]}}]}}}
 ```
 
+多构象或多温度批次可把 `reaction_free_energies` 的 `output_path` 设为 `multiple.json`。复查时直接按已选项目文件导出，不重新读取计算目录；保留原 JSON 对照。
+
+```json mcp=visualization_molecular_analysis case=thermal_export
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"export_data","path":"multiple.json","format":"xlsx","output_path":"multiple.xlsx"}}
+```
+
+用 `id` 和 `analysis_id` 核对 Conditions、Conformers、Ensembles、Cycles。Conformers 的 `temperature_k` 是目标温度，`observed_temperature_k` 是输出读数。分别核对请求、回显与匹配后的 `requested_candidate_id`、`echoed_candidate_id`、`candidate_id`，不要把空标识当成已匹配。打印的 G 和修正项单位是 Hartree。即使虚频或温度不符的行有打印读数，也只在同案同物种的 `status=used` 行核对简并度和归一化权重；`partial` 表示集合不完整。Cycles 的 `delta_g_kj_mol` 是案内反应自由能差，不是不同温度之间的差。比较被挡时看 Comparisons 的 `reason`，不要跨温度合并权重。
+
 如需检验 IRC 初始方向，设置 `irc_min_abs_mode_overlap` 并读取 `irc_mode_alignment`。该检查使用同一频率段的虚频位移，比较正反向初始两帧的原子间距变化。两向应当符号相反且分别达到阈值。无可配对的位移表、初始帧或一阶距离变化时，该项会阻断。
 
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。

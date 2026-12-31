@@ -205,6 +205,8 @@ def evaluate(p, source, readers, *, cached_parse=None):
             if row["status"] == "complete" and any(c["status"] == "blocked" for c in row["closures"]):
                 row["status"] = "partial"
         except ERRORS as exc:
+            if "conditions" not in row and isinstance(model, dict):
+                row["conditions"] = {k: v for k, v in model.items() if k not in ("species", "reactions")}
             row.update(status="blocked", reason=str(exc))
         return row
 

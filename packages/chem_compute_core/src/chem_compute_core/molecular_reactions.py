@@ -342,6 +342,20 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     if not all(finite(record[k]) for k in ("temperature", "pressure", "freeenergy", "electronic")):
         raise ValueError("nonfinite_thermochemistry")
     correction = record["freeenergy"] - record["electronic"]
+    # Keep the readings that explain a rejection without implying inclusion:
+    # only "used" rows receive a population in _ensemble.
+    row.update(
+        electronic_hartree=record["electronic"],
+        printed_g_hartree=record["freeenergy"],
+        thermal_correction_hartree=correction,
+        observed_pressure_atm=record["pressure"],
+        observed_temperature_k=record["temperature"],
+        rotational_symmetry_number=record.get("rotational_symmetry_number"),
+        route=record["route"],
+        state=record["state"],
+    )
+    if finite(record.get("enthalpy")):
+        row["printed_h_hartree"] = record["enthalpy"]
     if "printed_gibbs_correction_hartree" in record:
         printed = record["printed_gibbs_correction_hartree"]
         if not finite(printed) or not math.isclose(printed, correction, rel_tol=0, abs_tol=2e-6):
@@ -366,6 +380,11 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         if finite(value) and value < 0
     ]
     expected_mode_count = 3 * n - (5 if linear else 6)
+    row.update(
+        expected_mode_count=expected_mode_count,
+        imaginary_cm1=[mode["frequency_cm1"] for mode in imaginary_modes],
+        imaginary_modes=imaginary_modes,
+    )
     if (
         spec["role"] not in ("ts", "minimum")
         or n < 2
@@ -376,18 +395,7 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         raise ValueError("stationary_point_modes_invalid")
     row.update(
         frequencies_cm1=freqs,
-        expected_mode_count=expected_mode_count,
-        imaginary_cm1=[mode["frequency_cm1"] for mode in imaginary_modes],
-        imaginary_modes=imaginary_modes,
-        electronic_hartree=record["electronic"],
-        printed_g_hartree=record["freeenergy"],
-        thermal_correction_hartree=correction,
         standard_shift_hartree=shift,
-        observed_pressure_atm=record["pressure"],
-        observed_temperature_k=record["temperature"],
-        rotational_symmetry_number=record.get("rotational_symmetry_number"),
-        route=record["route"],
-        state=record["state"],
     )
     # The printed G already contains the engine's rotational entropy convention.
     # Never apply a second correction or alter the number of conformational wells.
@@ -441,7 +449,6 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     enthalpy = record.get("enthalpy")
     enthalpy_correction = record.get("printed_enthalpy_correction_hartree")
     if finite(enthalpy):
-        row["printed_h_hartree"] = enthalpy
         if enthalpy_correction is not None:
             if finite(enthalpy_correction):
                 row["printed_enthalpy_correction_hartree"] = enthalpy_correction
@@ -849,11 +856,15 @@ def reaction_batch(engine, version, p, source, reader):
                 degeneracy=conf.get("degeneracy"),
                 lower_bound_kj_mol=conf.get("lower_bound_kj_mol"),
             )
+            if "candidate_id" in conf:
+                row["requested_candidate_id"] = conf["candidate_id"]
             rows.append(row)
             try:
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                if record.get("echoed_candidate_id"):
+                    row["echoed_candidate_id"] = record["echoed_candidate_id"]
                 expected_masses = spec.get("isotope_masses_amu")
                 if expected_masses is not None:
                     if len(expected_masses) != len(spec["atomnos"]) or any(
