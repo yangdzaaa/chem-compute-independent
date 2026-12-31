@@ -662,6 +662,8 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                     "reason",
                     "failure_domain",
                     "failure_class", "phase", "signal_counts", "first_observed_signal",
+                    "signal_source", "signal_count_unit", "signal_rank_conflict",
+                    "signal_multiple_launches", "main_loop_observed",
                     "signal_scan_complete", "scheduler_exit_code", "possible_mpi_cleanup", "recovery",
                     "startup",
                     "recommendation",

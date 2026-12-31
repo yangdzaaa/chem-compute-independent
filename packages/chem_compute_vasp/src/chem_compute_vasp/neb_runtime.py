@@ -83,11 +83,13 @@ def job_log_progress(text: str, *, truncated: bool) -> dict[str, object]:
     if len(starts) == 1 and not truncated:
         # Input fingerprints and shared-library listings only express configuration.
         reports = re.findall(
-            r"(?im)^[ \t]*scalapack[ \t]+will[ \t]+(not[ \t]+)?be[ \t]+used[ \t]*[.]?[ \t]*\r?\n",
+            r"(?im)^[ \t]*scalapack[ \t]+(?:will[ \t]+(not[ \t]+)?be[ \t]+used"
+            r"|is[ \t]+switched[ \t]+(off|on))[ \t]*[.]?[ \t]*\r?\n",
             text[starts[0].start():],
         )
         if len(reports) == 1:
-            state = "disabled" if reports[0] else "enabled"
+            negative, switch = reports[0]
+            state = "disabled" if negative or switch.lower() == "off" else "enabled"
     return dict(scalapack_log=state, job_log_truncated=truncated, multiple_launches=len(starts) > 1,
                 job_log_scf_max=max(map(int, counts), default=None))
 

@@ -288,6 +288,9 @@ def test_failed_status_distinguishes_incomplete_log_scan_from_confirmed_cause():
     diagnosis = {
         "status": "review", "scheduler_exit_code": "1:0", "phase": "startup",
         "root_cause_confirmed": False, "signal_scan_complete": False,
+        "signal_count_unit": "ranks", "signal_rank_conflict": False,
+        "signal_multiple_launches": True, "main_loop_observed": True,
+        "signal_source": "slurm-123.out", "signal_counts": {"11": 2, "9": 1},
         "next_action": "inspect_log", "retry_performed": False,
     }
     payload = _facade(

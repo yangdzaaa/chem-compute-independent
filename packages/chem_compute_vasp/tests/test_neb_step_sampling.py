@@ -163,3 +163,29 @@ def test_log_must_identify_one_actual_scalapack_message():
     repeated = job_log_progress(enabled + disabled, truncated=False)
     assert repeated["multiple_launches"] and repeated["scalapack_log"] == "unknown"
     assert repeated["job_log_scf_max"] == 4
+
+
+def test_disabled_scalapack_banner_is_scoped_to_one_real_launch():
+    start = "  vasp.6.2.1\n"
+    off = " scaLAPACK is switched off\r\n"
+    assert job_log_progress(start + off, truncated=False)["scalapack_log"] == "disabled"
+    assert job_log_progress(start + "scaLAPACK is switched on\n", truncated=False)["scalapack_log"] == "enabled"
+    for text in (off + start, start + off.rstrip(), start + off + "scaLAPACK will be used\n",
+                 start + off * 2, start + "if scaLAPACK is switched off\n", start * 2 + off):
+        assert job_log_progress(text, truncated=False)["scalapack_log"] == "unknown"
+    assert job_log_progress(start + off, truncated=True)["scalapack_log"] == "unknown"
+
+
+def test_image_separates_current_outcar_iteration_and_completed_electronic_record():
+    def progress(s, line="DAV: 2 -3\n", cycle=1):
+        return image_progress("01", {"OSZICAR": line, "OUTCAR": f" Iteration {cycle}( {s})\n"}, False)
+
+    r = progress(3)
+    assert (r["electronic_step"], r["completed_ionic_steps"], r["ionic_step"]) == (3, 0, 1)
+    assert r["outcar_electronic_step"] == 3 and r["oszicar_electronic_step"] == 2
+    assert progress(2)["electronic_step"] == 2
+    assert progress(3, " 1 F= -2 E0= -2\nDAV: 2 -3\n", 2)["electronic_step"] == 3
+    assert progress(4)["electronic_step"] == 2
+    assert progress(3, cycle=2)["errors"]
+    assert progress(3, "DAV: 2 -3")["completed_ionic_steps"] is None
+    assert progress(3, "DAV: 2 -3")["errors"]

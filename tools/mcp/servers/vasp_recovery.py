@@ -787,12 +787,23 @@ def inspect_checkpoints(
     return results
 
 
-def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None = None) -> JsonDict:
-    from chem_compute_vasp.relaxation_progress import recovery_assessment
+def vasp_recovery_advice(
+    workdir: Path, *, remote_file_metadata: object | None = None,
+    bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
+) -> JsonDict:
+    from chem_compute_vasp.relaxation_progress import (
+        contact_review,
+        recovery_assessment,
+    )
 
     from servers.vasp_convergence import vasp_diagnose_convergence
 
-    diagnosis = vasp_diagnose_convergence({"workdir": str(workdir), "capture_restart_frame": True})
+    diagnosis = vasp_diagnose_convergence({
+        "workdir": str(workdir), "capture_restart_frame": True,
+        "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
+    })
+    if diagnosis.get("status") == "blocked":
+        return {**diagnosis, "restart_eligible": False}
     files = vasp_restart_observed_files(workdir, remote_file_metadata=remote_file_metadata)
     failure_class = str(diagnosis.get("failure_class"))
     markers = set((diagnosis.get("outcar_summary") or {}).get("error_markers") or [])
@@ -842,10 +853,19 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
     restart_blocking_markers = stderr_markers - {"walltime_stop", "slurm_cancelled"}
     geometry_valid = "CONTCAR" in files and valid_contcar(workdir)
     health = diagnosis.get("trajectory_health") or {}
-    trajectory = recovery_assessment(diagnosis)
+    trajectory = recovery_assessment(diagnosis, stdout=workdir / "vasp.out")
+    if bonds and adsorbate_indices_1based:
+        contact = trajectory["contact_review"] = contact_review(health)
+        if contact["status"] == "review_other_anchors_and_sites":
+            recommendations.append(
+                "Recheck other anchors and sites before reusing the original adsorption label. "
+                "Retain the geometry. One out-of-range pair does not establish desorption."
+            )
+            trajectory["force_advice"] = {k: trajectory[k] for k in ("action", "reason")}
+            trajectory.update(action="review_geometry", reason="contact_outside_declared_range")
     if health:
         health["trajectory_advice"] = trajectory
-    if trajectory["action"] == "review_optimizer":
+    if trajectory.get("force_advice", trajectory)["action"] == "review_optimizer":
         recommendations.append(
             "Review SCF, IBRION, POTIM and structural reversals in the current parameter segment "
             "before changing the optimization. Force oscillations alone do not justify stopping."

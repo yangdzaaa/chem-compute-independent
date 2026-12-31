@@ -84,11 +84,19 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
         # OUTCAR restarted but OSZICAR still describes the previous allocation.
         errors.append("oszicar_outcar_step_mismatch")
         completed = energy = electronic = None
+    if last is not None:
+        evidence["outcar_electronic_step"] = int(last[2])
     if electronic is not None:
+        evidence["oszicar_electronic_step"] = electronic
         if not truncated and completed is None and not errors:
             completed = 0
         if completed is not None:
             current = completed + 1
+            # OUTCAR opens the next iteration before its energy reaches OSZICAR.
+            # Do not borrow an iteration from a different ionic step or restart.
+            if (not errors and last is not None and int(last[1]) == current
+                    and int(last[2]) == electronic + 1):
+                electronic = int(last[2])
     elif completed:
         current = completed
     elif last:

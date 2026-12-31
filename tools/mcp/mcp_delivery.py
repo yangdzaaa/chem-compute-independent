@@ -536,9 +536,16 @@ def _row(row: dict, *, snapshot: bool) -> dict:
             row = {**row, **compact(inspection)}
     result = _pick(row, _ROW, 384)
     if row.get("identity") == "matched" and isinstance(band := row.get("neb_progress"), dict):
-        neb = _pick(band, ("scope", "image_sequence_verified", "common_step", "completed_ionic_steps_range",
+        neb = _pick(band, ("scope", "image_sequence_verified", "intermediate_count", "started_count",
+                           "ionic_step_range", "electronic_step_range", "common_step", "completed_ionic_steps_range",
+                           "slowest_last_loop_images", "fastest_last_loop_images",
                            "max_optimizer_force_ev_per_ang", "threshold_ev_per_ang", "force_ratio",
                            "peak_images", "unknown_images", "abnormal_images"), 384)
+        if band.get("image_sequence_verified") is True:
+            neb["image_electronic_steps"] = {
+                item["image_id"]: item.get("electronic_step") for item in band.get("images", [])[:32]
+                if isinstance(item, dict) and item.get("image_id")
+            }
         neb["image_forces_ev_per_ang"] = {
             item["image_id"]: item.get("neb_optimizer_max_force_ev_per_ang") if item.get("optimizer_step_verified") else None
             for item in band.get("images", [])[:32] if isinstance(item, dict) and item.get("image_id")

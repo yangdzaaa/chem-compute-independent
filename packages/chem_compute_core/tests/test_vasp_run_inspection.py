@@ -291,6 +291,14 @@ def test_neb_status_reads_each_image_in_one_snapshot(probe, tmp_path):
     assert band["electronic_step_range"] == [3, 4]
     assert band["completed_ionic_steps_range"] == [0, 0]
     assert band["ionic_step_range"] == [1, 1]
+    preview = load_mcp_module("mcp_delivery")._preview
+    job = {"job_id": "1", "identity": "matched", "neb_progress": band}
+    short = preview({"jobs": [job]})["row_previews"]["jobs"]["rows"][0]["neb_progress"]
+    assert short["started_count"] == short["intermediate_count"] == 8
+    assert short["electronic_step_range"] == [3, 4]
+    assert short["image_electronic_steps"] == {f"{i:02d}": 3 + i % 2 for i in range(1, 9)}
+    bad = preview({"jobs": [dict(job, identity="mismatch")]})["row_previews"]["jobs"]["rows"][0]
+    assert "neb_progress" not in bad
     for i in range(1, 9):
         (root / f"{i:02d}/OUTCAR").write_text(
             f"LOOP: cpu time 1: real time {i}.0\nTOTAL-FORCE (eV/Angst)\nNEB: projection\n"

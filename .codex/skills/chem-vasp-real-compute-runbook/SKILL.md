@@ -149,6 +149,8 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 项目绑定模式用于明确从原子电荷启动的共线静态对照（`ISTART=0`、`ICHARG=2`）。要求输出能核对规则网格、磁矩初猜和方法参数。续读既有波函数或电荷密度时还需另核初态来源。只在 `status=compared` 时比较各解相对最低值的 `delta_energy_ev`。按 `sites_in_run_order` 对照初猜与末态逐原子投影，近简并或投影相近均不能证明波函数稳定或唯一。遇到 `not_evaluated` 先核对最新任务版本与目录，必要时重收同一作业的配套输出。若网格、几何、势或其余参数不同，分组复查，不能将差别归因于初猜。
 
+分开读 `runs[].scf_status`、`seed_evidence`、`state_change`、`final_projected_mu_b` 和 `fragment_moment_mu_b`。`collapsed` 指非零初猜对应的局域投影在打印精度内全部为零，`reordered` 表示局域符号关系或磁中心变化，`global_reversal` 为整体反转。只有 INCAR 时保留未知。`printed_projection_group` 只比较完整打印投影，`near_degenerate` 按相对最低 σ→0 能量及用户给出的 eV/胞容差保留各解，包含边界。全胞积分为零仍可有局域磁矩。
+
 For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
 
 ```json mcp=vasp_soc_magnetism_check case=static_axes
@@ -365,6 +367,16 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 ```json mcp=vasp_recovery_advice case=tilted_relax
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run"}}
+```
+
+先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
+
+对 [IBRION=2 的线搜索](https://vasp.at/wiki/Structure_optimization#Conjugate_gradient)，保留同次计算的 `vasp.out`。确认每步 F 与 OUTCAR 对齐后，`trajectory_advice.comparable_windows` 按 `trial:` 标记取相邻两组各最多 6 步，分别给出活动力最大值和活动力向量二范数的中位数。对照原始逐步交替与同类优化步的变化，先查 SCF、POTIM 和结构往复。日志缺失、错步或跨段时不按奇偶推算。窗口不改变收敛判据。
+
+已知锚点时可附上 `vasp_diagnose_convergence` 同格式的 `bonds` 和 `adsorbate_indices_1based`。下例的距离范围仅作示例，按体系替换。末帧跨界面原子对越界时读 `contact_review`，保留构型并复核其他锚点和位点。单对超限不足以判定脱附。
+
+```json mcp=vasp_recovery_advice case=anchor_review
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run","adsorbate_indices_1based":[2],"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.5,"max_ang":1.5}]}}
 ```
 
 在已回收的同一弛豫中执行 `chem_compute_project_vasp_assess` 可按新容差复核。保留提交时的 `scientific_spec` 和计算 ID。完成复核后，后续复核与 `chem_compute_project_advance` 默认沿用最近一次实际计算过的标准，包括未通过的标准。替换条件时给出完整 `scientific_spec`。新输入或重提后重新回收，不能沿用上一作业的资格。

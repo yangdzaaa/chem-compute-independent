@@ -3,14 +3,130 @@
 from __future__ import annotations
 
 import math
+import re
+from decimal import Decimal
 from itertools import pairwise
+from pathlib import Path
 from statistics import median
 from typing import Any
 
+from chem_compute_core.log_stream import scan_text_log
+
 from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
+from chem_compute_vasp.fixture_replay import IONIC_SUMMARY_PATTERN, NUMBER_PATTERN
 
 Row = dict[str, Any]
 _ACTIVE = "active_max_force_ev_per_ang"
+_TRIAL = re.compile(
+    rf"\s*trial:\s*gam=\s*{NUMBER_PATTERN}\s+g\(F\)=\s*{NUMBER_PATTERN}"
+    rf"\s+g\(S\)=\s*{NUMBER_PATTERN}\s+ort\s*=\s*{NUMBER_PATTERN}"
+    rf"\s*\(trialstep\s*=\s*{NUMBER_PATTERN}\s*\)\s*"
+)
+
+
+def _cg_markers(stdout: Path, frames: list[Row]) -> tuple[list[Row], str]:
+    """Match VASP's new search directions to this OUTCAR, never to step parity."""
+    if stdout.is_symlink() or not stdout.is_file():
+        raise ValueError("stdout_unavailable")
+    marked: list[Row] = []
+    count = 0
+
+    def consume(block: str) -> None:
+        nonlocal count
+        if not block.endswith("\n"):
+            raise ValueError("incomplete_stdout")
+        for line in block.splitlines():
+            if "F=" in line and re.match(r"\s*\d+\s+F=", line):
+                match = IONIC_SUMMARY_PATTERN.match(line)
+                if not match or count >= len(frames) or match[1] != str(count + 1):
+                    raise ValueError("stdout_step_mismatch")
+                actual = frames[count]["free_energy_ev"]
+                printed = Decimal(match[2])
+                # F is rounded more coarsely than the OUTCAR total free energy.
+                unit = Decimal(1).scaleb(int(printed.as_tuple().exponent))
+                if (actual is None or not math.isfinite(actual)
+                        or abs(printed - Decimal(str(actual))) > unit / 2 + Decimal("5e-9")):
+                    raise ValueError("stdout_energy_mismatch")
+                count += 1
+            elif line.lstrip().startswith("trial:"):
+                if not count or not _TRIAL.fullmatch(line) or (marked and marked[-1] is frames[count - 1]):
+                    raise ValueError("ambiguous_trial_marker")
+                marked.append(frames[count - 1])
+            elif count and line.lstrip().lower().startswith("vasp."):
+                raise ValueError("stdout_multiple_runs")
+
+    identity = scan_text_log(stdout, consume)
+    if not identity["source_unchanged"] or count != len(frames):
+        raise ValueError("incomplete_stdout")
+    return marked, identity["source_sha256"]
+
+
+def comparable_windows(diagnosis: Row, stdout: Path) -> Row:
+    """Descriptive paired medians, independent of convergence or restart eligibility."""
+    health = diagnosis.get("trajectory_health") or {}
+    segments = health.get("segments") or []
+    outcar = diagnosis.get("outcar_summary") or {}
+    unknown: Row = {"status": "insufficient_evidence"}
+    if (
+        not health.get("current_segment_has_frames") or not health.get("latest_frame_confirmed")
+        or not outcar.get("source_unchanged") or outcar.get("truncated")
+        or outcar.get("run_header_count") != 1 or len(segments) != 1
+        or (diagnosis.get("method_check") or {}).get("conflicts")
+    ):
+        return {**unknown, "reason": "unconfirmed_single_run"}
+    segment = segments[0]
+    frames = segment["frames"]
+    progress = segment["progress"]
+    optimizer = _integer(segment["parameters"].get("IBRION"))
+    if (
+        optimizer not in (1, 2, 3) or not progress["scf_confirmed"]
+        or progress["last_iteration"] != len(frames) or progress["first_iteration"] != 1
+        or progress["observed_steps"] != len(frames)
+        or any(f.get("active_l2_ev_per_ang") is None or f.get(_ACTIVE) is None for f in frames)
+    ):
+        return {**unknown, "reason": "unverified_optimization_history"}
+    evidence: Row = {"basis": "ionic_evaluations", "optimizer": optimizer}
+    if optimizer == 2:
+        try:
+            frames, digest = _cg_markers(stdout, frames)
+        except (OSError, ArithmeticError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "stdout_unreadable"
+            return {**unknown, "reason": reason}
+        evidence.update(basis="cg_trial_markers", stdout_sha256=digest)
+    # Two adjacent, disjoint samples. The cap affects display only, not any gate.
+    width = min(6, len(frames) // 2)
+    evidence["comparable_steps"] = len(frames)
+    if width < 2:
+        return {**unknown, **evidence, "reason": "short_comparable_history"}
+    windows = [frames[-2 * width : -width], frames[-width:]]
+    deltas = [b[_ACTIVE] - a[_ACTIVE] for a, b in pairwise(frames[-5:])]
+    return {
+        **evidence, "status": "descriptive_only",
+        "alternating_last_five": all(a * b < 0 for a, b in pairwise(deltas))
+        if len(deltas) == 4 else None,
+        "iterations": [[f["ionic_iteration"] for f in window] for window in windows],
+        "active_max_medians_ev_per_ang": [median(f[_ACTIVE] for f in w) for w in windows],
+        "active_l2_medians_ev_per_ang": [median(f["active_l2_ev_per_ang"] for f in w) for w in windows],
+    }
+
+
+def contact_review(health: Row) -> Row:
+    """Only declared cross-interface pairs count. An outlier is not proof of desorption."""
+    unconfirmed = {"status": "unconfirmed"}
+    if not health.get("current_segment_has_frames") or not health.get("latest_frame_confirmed"):
+        return unconfirmed
+    ads = set(health.get("adsorbate_indices_1based") or [])
+    pairs = [
+        rule for rule in health["segments"][-1].get("bond_history", [])
+        if (rule["i_1based"] in ads) != (rule["j_1based"] in ads)
+    ]
+    if not pairs or any(rule["last_outside"] is None for rule in pairs):
+        return unconfirmed
+    outside = [[r["i_1based"], r["j_1based"]] for r in pairs if r["last_outside"]]
+    return {
+        "status": "review_other_anchors_and_sites" if outside else "within_declared_ranges",
+        "outside_pairs_1based": outside,
+    }
 
 
 def _active_history(rows: list[Row]) -> Row | None:
@@ -156,7 +272,7 @@ def prefix_assessment(
     return remaining, {"action": action, "reason": reason, "advisory_only": True}
 
 
-def recovery_assessment(diagnosis: Row) -> Row:
+def recovery_assessment(diagnosis: Row, *, stdout: Path | None = None) -> Row:
     """Count actual follow-up only for a single verified completed relaxation."""
     from chem_compute_vasp.text_output import ionic_stop_check
 
@@ -169,6 +285,16 @@ def recovery_assessment(diagnosis: Row) -> Row:
         return {"action": "observe", "reason": "missing_trajectory", "advisory_only": True}
     if advice["action"] == "not_applicable":
         return advice
+    if stdout is not None:
+        comparison = advice["comparable_windows"] = comparable_windows(diagnosis, stdout)
+        if comparison.get("basis") == "cg_trial_markers":
+            alternating = comparison.get("alternating_last_five")
+            if alternating is False and advice["reason"] == "alternating_active_force_check_scf_and_potim":
+                advice.update(action="observe", reason="alternation_not_confirmed_at_cg_markers")
+            elif alternating is True and advice["reason"] in (
+                "declining_recent_active_force", "trend_inconclusive", "configured_step_limit_reached"
+            ):
+                advice.update(action="review_optimizer", reason="alternating_cg_search_directions")
     if diagnosis.get("structure_issues"):
         return {**advice, "action": "review_geometry", "reason": "check_structure_before_restart"}
     if diagnosis.get("failure_class") == "converged" and convergence.get("status") == "converged":

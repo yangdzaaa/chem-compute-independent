@@ -1811,10 +1811,19 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recovery_advice",
-            description="Return concrete recovery/restart recommendations from VASP failure classification and available restart artifacts.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            description="Review VASP restart artifacts and optimizer-specific force windows. Optional bonds and adsorbate indices check declared contacts. Advice does not modify or cancel jobs.",
+            input_schema=object_schema({
+                "workdir": {"type": "string"},
+                "bonds": trajectory_bonds_schema(),
+                "adsorbate_indices_1based": {
+                    "type": "array", "items": {"type": "integer", "minimum": 1},
+                    "uniqueItems": True,
+                },
+            }, required=["workdir"]),
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
-                Path(str(arguments["workdir"])).resolve()
+                Path(str(arguments["workdir"])).resolve(),
+                bonds=arguments.get("bonds"),
+                adsorbate_indices_1based=arguments.get("adsorbate_indices_1based"),
             ),
         ),
         ToolSpec(

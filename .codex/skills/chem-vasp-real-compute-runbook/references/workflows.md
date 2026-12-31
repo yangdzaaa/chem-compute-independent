@@ -462,7 +462,11 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。仅在图像步数一致、日志无异常且都有 LOOP 实测时间时，参考 fastest_last_loop_images 和 slowest_last_loop_images。连续采样须核对同一作业、同一分配及时间顺序。相同离子步内电子步增量少不能证明停滞，需结合日志更新时间和 LOOP+ 复核。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
 
-单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 中首个信号、各信号记录数、阶段及调度退出码。扫描最多 64 MiB，signal_scan_complete 为假时计数仅为下界。SIGKILL 可能来自 MPI 清理。项目总览的 repeated_signals 关联已记录的同阶段故障，不能直接归因。核查续算结构、模块、栈、MPI 和动态库。仅在首轮段错误时评估关闭 ScaLAPACK，逐项对照历史成功配置。recovery 仅给出候选，不自动重投。
+查看 `image_electronic_steps` 和 `electronic_step_range`，逐图核对 `oszicar_electronic_step` 与 `outcar_electronic_step`。后者可能已进入下一电子步，前者只计完整记录。核实日志明确写出 ScaLAPACK 关闭，再用同一作业两次观测的 `scf_step_deltas` 判断推进。短尾缺号、静默或仅进入主循环均不能判定停滞或收敛。
+
+单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 的来源、阶段、退出码和 `signal_count_unit`。ranks 按进程号去重，records 按匿名记录计数，mixed 含两者。`logs[].scan.counts` 为匹配行数。首个信号按日志可见顺序排列。扫描最多 64 MiB，截断、进程信号冲突或重复启动时检查完整日志与分配记录，不能据此重投。SIGKILL 可能来自 MPI 清理。
+
+项目总览的 `repeated_signals` 按 `comparison_scope` 区分同阶段同首信号与两信号共现。两组可重叠，不可加总。核查结构、模块、栈、MPI 和动态库，仅在首轮段错误时评估关闭 ScaLAPACK。逐项对照历史成功配置，`recovery` 仅给出候选，不自动重投。
 
 保持初始几何时，将原始和候选本地输入分别放在不同目录。以下只读比较核对根 POSCAR、KPOINTS、POTCAR 和所有图像 POSCAR 的 SHA-256，INCAR 仅允许调整正整数 NPAR 和关闭 LSCALAPACK。失败时检查缺失文件、重复标签和参数差异。通过后仍须验证资源与分组、确认旧作业终止、使用新目录预检。重投后连续两次逐图核对推进。使用 CONTCAR 续算请走下文 continuation。
 

@@ -469,6 +469,8 @@ class IonicHealth:
         if not self.ads.issubset(indices):
             raise ValueError("adsorbate_index_out_of_range")
         if forces.mask and not forces.mask_warning:
+            if forces.last_active:
+                row["active_l2_ev_per_ang"] = math.hypot(*forces.last_active)
             fixed = [
                 math.hypot(*f) for f, m in zip(forces.last, forces.mask, strict=True) if not any(m)
             ]
