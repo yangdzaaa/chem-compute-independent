@@ -1173,6 +1173,26 @@ def test_lightgbm_native_shap_matches_two_feature_coalitions(call):
     assert all(abs(value) > 0.1 for value in local["contributions"].values())
 
 
+def test_native_worker_cold_evidence_root_and_conflict(call, monkeypatch, tmp_path):
+    pytest.importorskip("xgboost", exc_type=ImportError)
+    fit = call(dict(training(), model_family="xgboost"))["receipt"]
+    replay = dict(
+        operation="predict_grouped_v1", artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], feature_matrix=matrix(10, 2),
+    )
+    root = tmp_path / "evidence"
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(root))
+    assert not root.exists()
+    first = call(replay)
+    assert first.get("receipt"), first.get("message")
+    assert root.is_dir() and not list(root.glob("chem-boost-replay-*"))
+    conflict = tmp_path / "existing"
+    conflict.write_text("preserve")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(conflict))
+    assert "native_model_worker_evidence_root_invalid" in call(replay)["message"]
+    assert conflict.read_text() == "preserve"
+
+
 def test_native_worker_timeout_can_be_retried(call, monkeypatch):
     from subprocess import TimeoutExpired
 
@@ -1650,6 +1670,17 @@ def test_multiobjective_bayesian_skill_batches_and_restarts(tmp_path, monkeypatc
                 assert retrained["status"] == "ok", retrained
                 assert retrained["receipt"]["targets"]["energy"]["feedback"]["appended"] == [sample]
                 assert retrained["receipt"]["bundle"]["holdout_sha256"] == fitted["bundle"]["holdout_sha256"]
+
+                from chem_compute_ml.matrix_regression import digest
+
+                changed = deepcopy(update)
+                altered = changed["feedback"]["plan"]
+                altered.pop("plan_sha256")
+                altered["cost"] += 1
+                altered["plan_sha256"] = changed["feedback"]["expected_plan_sha256"] = digest(altered)
+                rejected = invoke(changed)
+                assert "acquisition_feedback_budget_mismatch" in rejected["message"]
+                assert "receipt" not in rejected
 
                 large = deepcopy(query)
                 large["feature_matrix"] = matrix(100, 1000, offset=100)

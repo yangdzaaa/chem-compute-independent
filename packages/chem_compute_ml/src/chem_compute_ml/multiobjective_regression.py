@@ -28,6 +28,7 @@ from chem_compute_ml.regression_acquisition import (
     AcquisitionConstraints,
     AcquisitionRow,
     FeedbackOutcome,
+    _check_feedback_budget,
     _pareto_ranks,
     multiobjective_bayesian,
     propose,
@@ -153,22 +154,41 @@ def _identity(rows):
     return {row.sample_id: {key: getattr(row, key) for key in _IDENTITY} for row in rows}
 
 
-def _objective_feedback(feedback, names):
+def _objective_feedback(feedback, units):
+    names = set(units)
     plan = {key: value for key, value in feedback.plan.items() if key != "plan_sha256"}
     if (
         plan.get("method") not in MULTIOBJECTIVE_METHODS
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
-        or set(plan.get("targets", {})) != names
+        or not isinstance(plan.get("targets"), dict)
+        or set(plan["targets"]) != names
+        or plan.get("units") != units
         or set(feedback.outcomes) - names
         or set(feedback.new_batches) - names
     ):
         raise ValueError("multiobjective_feedback_plan_mismatch")
+    _check_feedback_budget(plan, MultiobjectiveSelection)
+    parameters = plan["parameters"]
+    proofs = plan["targets"]
+    if (
+        set(parameters["objectives"]) != names or "predicted_at" not in parameters
+        or any(
+            not isinstance(proof, dict)
+            or set(proof) != {"parent_request_sha256", "artifact_sha256", "dataset_sha256"}
+            for proof in proofs.values()
+        )
+        or any(
+            plan.get(field) != digest({key: proof[field] for key, proof in proofs.items()})
+            for field in ("parent_request_sha256", "dataset_sha256")
+        )
+    ):
+        raise ValueError("multiobjective_feedback_plan_mismatch")
     selected_ids = {row["sample_id"] for row in plan["selected"]}
     projected = {}
-    previous = _objective_feedback(feedback.previous, names) if feedback.previous else {}
+    previous = _objective_feedback(feedback.previous, units) if feedback.previous else {}
     for key in sorted(names):
-        proof = plan["targets"][key]
+        proof = proofs[key]
         batch_count = feedback.new_batches.get(key, 0)
         target_outcomes = feedback.outcomes.get(key, [])
         if batch_count < 0 or len(target_outcomes) > len(selected_ids):
@@ -195,7 +215,8 @@ def fit_multiobjective(raw):
         raise ValueError("multiobjective_duplicate_target")
     if request.blind_objectives and request.blind_objectives.keys() != names:
         raise ValueError("multiobjective_blind_requires_all_directions")
-    projected = _objective_feedback(request.feedback, names) if request.feedback else {}
+    units = {item.target.name: item.target.unit for item in request.targets}
+    projected = _objective_feedback(request.feedback, units) if request.feedback else {}
     inputs, membership, protected = {}, {}, None
     configuration = None
     for item, original in zip(request.targets, raw["targets"], strict=True):
@@ -210,7 +231,7 @@ def fit_multiobjective(raw):
                 raise ValueError(f"multiobjective_feedback_missing_target_status:{key}")
             # The existing binding checks matrix values, identity, split and label timing.
             payload["feedback"] = target_feedback
-        batch_raw, matrix = convert(payload)
+        batch_raw, matrix = convert(payload, joint_projection=target_feedback is not None)
         batch = GroupedRegression.model_validate(batch_raw)
         if not matrix["spec"].get("compatibility_policy") or any(
             not (row.task_id and row.source_sha256 and row.rotation_group) for row in batch.rows

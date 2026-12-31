@@ -645,7 +645,7 @@ def _study_request(raw, *, partial_labels=False):
     return request
 
 
-def convert(raw, *, partial_from=None, partial_labels=False):
+def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=False):
     if raw.get("feedback") is not None:
         feedback = AcquisitionFeedback.model_validate(raw["feedback"])
         request = {k: v for k, v in raw.items() if k != "feedback"}
@@ -657,7 +657,8 @@ def convert(raw, *, partial_from=None, partial_labels=False):
                 **request,
                 "additional_batches": batches[: len(batches) - feedback.new_batches],
                 "feedback": raw["feedback"].get("previous"),
-            }
+            },
+            joint_projection=joint_projection,
         )
         start = prior_info.get("feedback", {}).get(
             "partial_from", len(batches) - feedback.new_batches
@@ -666,7 +667,8 @@ def convert(raw, *, partial_from=None, partial_labels=False):
         old_count = len(previous["rows"])
         parent = fit_request(GroupedRegression.model_validate(previous))
         info["feedback"] = bind_feedback(
-            parent, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"]
+            parent, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"],
+            joint_projection=joint_projection,
         )
         info["feedback"]["partial_from"] = start
         return batch, info

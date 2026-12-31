@@ -85,6 +85,23 @@ def test_outcome_only_feedback_revalidates_selected_charges_and_groups(call: Inv
     assert "acquisition_feedback_duplicate_selection" in replay(plan)["message"]
     plan["selected"][1]["parent_id"] = "?"
     assert "acquisition_feedback_missing_identity" in replay(plan)["message"]
+    for field, reason in (
+        ("artifact_sha256", "acquisition_artifact_version_mismatch"),
+        ("parent_request_sha256", "acquisition_parent_request_mismatch"),
+        ("dataset_sha256", "acquisition_parent_dataset_mismatch"),
+    ):
+        plan = deepcopy(original)
+        del plan[field]
+        assert reason in replay(plan)["message"]
+    for field in ("source_sha256", "values_sha256"):
+        plan = deepcopy(original)
+        plan["selected"][0][field] = None
+        assert "acquisition_feedback_missing_identity" in replay(plan)["message"]
+    plan = deepcopy(original)
+    plan.update(method="multiobjective_pareto_v1", parameters={"predicted_at": None})
+    plan.pop("cost")
+    plan.pop("cost_unit")
+    assert "acquisition_feedback_budget_mismatch" in replay(plan)["message"]
 
 
 def test_reentry_excludes_new_labels_and_linked_holdouts(call: Invoke) -> None:

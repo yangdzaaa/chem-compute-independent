@@ -195,8 +195,16 @@ def replay_booster(family, payload, values, local_rows):
         [*(str(root) for root in roots), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
     )
     request = dict(family=family, payload=payload, values=values.tolist(), local_rows=local_rows)
+    temp_root = env.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if temp_root is not None:
+        root = Path(temp_root)
+        if not root.is_absolute() or root.is_symlink():
+            raise ValueError("native_model_worker_evidence_root_invalid")
+        try:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError("native_model_worker_evidence_root_invalid") from exc
     try:
-        temp_root = env.get("CHEM_COMPUTE_EVIDENCE_ROOT")
         with TemporaryDirectory(prefix="chem-boost-replay-", dir=temp_root) as directory:
             run = local_process.run_local_process(
                 [sys.executable, "-m", "chem_compute_ml.portable_boosting"],

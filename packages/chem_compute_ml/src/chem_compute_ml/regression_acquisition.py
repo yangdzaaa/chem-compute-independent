@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from itertools import groupby
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, model_validator
 
@@ -24,6 +25,9 @@ from chem_compute_ml.grouped_regression import (
     timestamp,
 )
 from chem_compute_ml.split_calibration import components
+
+if TYPE_CHECKING:
+    from chem_compute_ml.multiobjective_regression import MultiobjectiveSelection
 
 MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_qlognehvi_v1")
 
@@ -737,35 +741,41 @@ class AcquisitionFeedback(_Record):
     previous: AcquisitionFeedback | None = None
 
 
-def _check_feedback_budget(plan: dict[str, object]) -> None:
+def _check_feedback_budget(
+    plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = Acquisition,
+) -> None:
     """Verify the selected charges against the plan, even on outcome-only replays."""
     parameters = plan.get("parameters")
     selected = plan.get("selected")
     error = "acquisition_feedback_budget_mismatch"
     if (
-        not isinstance(parameters, dict) or not isinstance(selected, list)
+        not isinstance(parameters, dict) or "rows" in parameters or not isinstance(selected, list)
         or not all(isinstance(row, dict) for row in selected)
     ):
         raise ValueError(error)
-    if any(_missing_identity(row) for row in selected):
-        raise ValueError("acquisition_feedback_missing_identity")
-    # Per-target projections carry timing only. Their shared budget belongs
-    # to the joint plan, not to each target's response.
-    if (
-        plan["method"] in MULTIOBJECTIVE_METHODS
-        and parameters.keys() == {"predicted_at"}
-        and "cost" not in plan and "cost_unit" not in plan
+    if any(
+        _missing_identity(row)
+        or any(
+            not isinstance(row.get(k), str) or not re.fullmatch("[a-fA-F0-9]{64}", row[k])
+            for k in ("source_sha256", "values_sha256")
+        )
+        for row in selected
     ):
-        return
+        raise ValueError("acquisition_feedback_missing_identity")
     # Reuse the strict input contract for costs, constraints and units. The
     # full pool is not present, so this cannot verify optimality or provenance.
     rows = [{key: row[key] for key in AcquisitionRow.model_fields if key in row} for row in selected]
     try:
-        selection = Acquisition.model_validate({**parameters, "rows": rows})
+        selection = selection_type.model_validate({**parameters, "rows": rows})
     except ValueError as exc:
         raise ValueError(error) from exc
     cap = selection.constraints.max_cost if selection.constraints else None
     total = sum(row.cost for row in selection.rows)
+    if selection_type is not Acquisition and (
+        type(plan.get("selection_shortfall")) is not int
+        or plan["selection_shortfall"] != selection.count - len(selected)
+    ):
+        raise ValueError(error)
     if (
         len(selected) > selection.count or total > selection.budget
         or type(plan.get("cost")) is not int or total != plan["cost"]
@@ -773,11 +783,14 @@ def _check_feedback_budget(plan: dict[str, object]) -> None:
         or (cap is not None and any(row.cost > cap for row in selection.rows))
     ):
         raise ValueError(error)
-    if len(set(components(selection.rows, missing_group_ids=MISSING_GROUP_LABELS))) != len(selected):
+    if (
+        len({row.sample_id for row in selection.rows}) != len(selected)
+        or len(set(components(selection.rows, missing_group_ids=MISSING_GROUP_LABELS))) != len(selected)
+    ):
         raise ValueError("acquisition_feedback_duplicate_selection")
 
 
-def bind_feedback(previous, incoming, provenance, raw):
+def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False):
     from chem_compute_ml.matrix_regression import digest
 
     feedback = AcquisitionFeedback.model_validate(raw)
@@ -794,15 +807,28 @@ def bind_feedback(previous, incoming, provenance, raw):
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
     ):
         raise ValueError("acquisition_plan_digest_mismatch")
-    _check_feedback_budget(plan)
+    # Only projections made in-process from a validated joint plan omit charges.
+    if joint_projection:
+        if (
+            plan.get("method") not in MULTIOBJECTIVE_METHODS
+            or not isinstance(plan.get("parameters"), dict)
+            or set(plan["parameters"]) != {"predicted_at"}
+            or "cost" in plan or "cost_unit" in plan
+        ):
+            raise ValueError("multiobjective_feedback_plan_mismatch")
+    else:
+        if plan.get("method") in MULTIOBJECTIVE_METHODS:
+            raise ValueError("acquisition_feedback_budget_mismatch")
+        _check_feedback_budget(plan)
     model = GroupedRegression.model_validate(previous)
-    if digest(model.model_dump()) != plan["parent_request_sha256"]:
+    if digest(model.model_dump()) != plan.get("parent_request_sha256"):
         raise ValueError("acquisition_parent_request_mismatch")
-    if _dataset_version(model)["sha256"] != plan["dataset_sha256"]:
+    if _dataset_version(model)["sha256"] != plan.get("dataset_sha256"):
         raise ValueError("acquisition_parent_dataset_mismatch")
+    artifact = plan.get("artifact_sha256")
     if (
-        feedback.expected_artifact_sha256 is not None
-        and feedback.expected_artifact_sha256 != plan["artifact_sha256"]
+        not isinstance(artifact, str) or not re.fullmatch("[a-f0-9]{64}", artifact)
+        or (feedback.expected_artifact_sha256 is not None and feedback.expected_artifact_sha256 != artifact)
     ):
         raise ValueError("acquisition_artifact_version_mismatch")
     selected = {verified_identifier(r["sample_id"]): r for r in plan["selected"]}

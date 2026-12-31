@@ -117,6 +117,53 @@ def test_staggered_labels_use_joint_train_bounds_and_target_proofs():
         fit_multiobjective(fit | {"feedback": fit["feedback"] | {"expected_plan_sha256": "a" * 64}})
 
 
+def test_joint_feedback_checks_the_whole_plan_before_projecting_targets():
+    fit = _inputs(small=False)
+    plan = predict_multiobjective(_selection(fit_multiobjective(fit), offset=0))["plan"]
+    assert len(plan["selected"]) == 2
+    outcomes = {
+        name: [dict(sample_id=row["sample_id"], status="failed", reason="interrupted")
+               for row in plan["selected"]]
+        for name in plan["targets"]
+    }
+
+    def replay(changed):
+        body = deepcopy(changed)
+        body.pop("plan_sha256")
+        checksum = digest(body)
+        feedback = dict(plan=dict(body, plan_sha256=checksum), expected_plan_sha256=checksum, outcomes=outcomes)
+        return fit_multiobjective(fit | {"feedback": feedback})
+
+    assert replay(plan)["feedback_coverage"]["completed_targets_per_candidate"] == {"0": 2}
+    for patch in (
+        {"cost": plan["cost"] + 1}, {"cost_unit": "different"},
+        {"selection_shortfall": -1}, {"selection_shortfall": False},
+        {"parameters": dict(plan["parameters"], count=1)},
+        {"parameters": dict(plan["parameters"], budget=plan["cost"] - 1)},
+        {"parameters": dict(plan["parameters"], max_cost=0)},
+        {"parameters": dict(plan["parameters"], cost_unit="other")},
+        {"parameters": dict(plan["parameters"], rows=[])},
+        {"parameters": {"predicted_at": None}},
+    ):
+        with pytest.raises(ValueError, match="acquisition_feedback_budget_mismatch"):
+            replay(plan | patch)
+    with pytest.raises(ValueError, match="multiobjective_feedback_plan_mismatch"):
+        replay(plan | {"units": dict(plan["units"], energy="hartree")})
+    with pytest.raises(ValueError, match="multiobjective_feedback_plan_mismatch"):
+        replay(plan | {"targets": dict(plan["targets"], energy=None)})
+    for field in ("dataset_sha256", "parent_request_sha256"):
+        with pytest.raises(ValueError, match="multiobjective_feedback_plan_mismatch"):
+            replay(plan | {field: "a" * 64})
+    for key in ("predicted_at", "objectives"):
+        incomplete = deepcopy(plan)
+        incomplete["parameters"].pop(key)
+        with pytest.raises(ValueError, match=r"feedback_(plan|budget)_mismatch"):
+            replay(incomplete)
+    with pytest.raises(ValueError, match="acquisition_feedback_duplicate_selection"):
+        replay(plan | {"selected": [plan["selected"][0]] * 2,
+                       "cost": 2 * plan["selected"][0]["cost"]})
+
+
 def test_untrusted_bounds_and_unknown_objectives_do_not_generate_plans():
     fitted = fit_multiobjective(_inputs())
     query = _selection(fitted)
