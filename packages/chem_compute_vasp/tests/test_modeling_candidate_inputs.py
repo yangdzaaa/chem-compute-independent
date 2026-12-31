@@ -58,6 +58,48 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
         bare = run(recommend, **options, modeling_candidate=slab)
         assert bare["status"] == "REVIEW" and not bare["structure_path"]
         assert bare["modeling_source"]["output_sha256"] == slab["output_sha256"]
+        # A constrained conventional Cu(111) cell has three repeats of each
+        # bulk site. Reducing it would discard all but one site's properties.
+        bulk = LocalStructureSnapshot.model_validate(seed["arguments"]["source_structure"])
+        labels = tuple(
+            atom.model_copy(update={"source_index": 100 + i, "role": "substrate"})
+            for i, atom in enumerate(bulk.atom_identity)
+        )
+        marked = bulk.model_copy(update={"atom_identity": labels}).model_copy(
+            update={"constraints": ((1,),)}
+        )
+
+        def cut(source, primitive=False):
+            return run(tool, **dict(
+                seed["arguments"], primitive=primitive, source_structure=source.model_dump(mode="json"),
+            ))
+
+        refused = cut(marked, primitive=True)
+        assert refused["blockers"] == ["slab_site_identity_ambiguous_retry_primitive_false"]
+        assert not refused["candidates"]
+        unreduced = cut(marked)["candidates"][0]
+        surface = unreduced["structure"]
+        assert surface["constraints"] == [[1, 5, 9]]
+        atoms = surface["atom_identity"]
+        assert [a["source_index"] for a in atoms] == list(range(12))
+        assert [a["parent_source_index"] for a in atoms] == [100, 101, 102, 103] * 3
+        assert all(a["role"] == "substrate" for a in atoms)
+        inherited = run(recommend, **options, modeling_candidate=unreduced)
+        bound = inherited["application_plan"]["preview_parameters"]
+        assert "selective_dynamics_policy" not in bound
+        direct = run("vasp_input_bundle_compile", **bound, project_root=str(project), workdir=str(destination))
+        assert direct["status"] == "preview", direct.get("blockers")
+        assert direct["structure_identity"]["source_sha256"] == inherited["structure_sha256"]
+        image = read(StringIO(bound["poscar_content"]), format="vasp")
+        assert image.constraints[0].get_indices().tolist() == [1, 5, 9]
+        np.testing.assert_allclose(
+            image.get_scaled_positions(wrap=False), surface["fractional_coordinates"], atol=1e-12,
+        )
+        fixed_all = marked.model_copy(update={"constraints": ((0, 1, 2, 3),)})
+        frozen = cut(fixed_all)["candidates"][0]
+        assert run(recommend, **options, modeling_candidate=frozen)["blockers"] == [
+            "modeling_relaxation_requires_mobile_atoms"
+        ]
         molecule = LocalStructureSnapshot.from_payload(
             structure_id="CO",
             species=["C", "O"],

@@ -207,6 +207,14 @@ def snapshot_from_pymatgen_supercell(
 
     if set(Counter(source_rows).values()) != {abs(determinant)}:
         raise ValueError("pymatgen supercell source multiplicity mismatch")
+    return replicated_snapshot(converted, source_snapshot, source_rows)
+
+
+def replicated_snapshot(
+    converted: LocalStructureSnapshot, source_snapshot: LocalStructureSnapshot, source_rows: list[int],
+) -> LocalStructureSnapshot:
+    """Carry full-atom groups and site identities over an already verified replication."""
+    structure_id = converted.structure_id
     replicated_constraints = tuple(
         tuple(
             output_index

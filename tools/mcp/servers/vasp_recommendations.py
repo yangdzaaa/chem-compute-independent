@@ -75,6 +75,8 @@ def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
     flags = arguments.get("periodic_boundary_flags", list(snapshot.pbc))
     if flags != physical or snapshot.pbc[:2] != (True, True):
         raise ValueError("confirm_slab_periodic_boundary_flags_true_true_false")
+    if len({i for group in snapshot.constraints for i in group}) == len(snapshot.species):
+        raise ValueError("modeling_relaxation_requires_mobile_atoms")
     substrate, adsorbate = [], []
     for i, atom in enumerate(snapshot.atom_identity, 1):
         if atom.role == "substrate" or (family == "slab" and atom.role == "unspecified"):

@@ -557,8 +557,13 @@ def vasp_modeling_profile(arguments: JsonDict) -> JsonDict:
 
 
 def vasp_modeling_slab_candidates(arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.modeling.slab import SlabIdentityError
+
     request = _request(SlabModelingRequest, arguments)
-    return _candidate_result("slab_generation", enumerate_slab_candidates(request))
+    try:
+        return _candidate_result("slab_generation", enumerate_slab_candidates(request))
+    except SlabIdentityError as exc:
+        return {"status": "BLOCK", "blockers": [str(exc)], "candidates": [], "candidate_count": 0}
 
 
 def vasp_modeling_adsorption_sites(arguments: JsonDict) -> JsonDict:
