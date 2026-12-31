@@ -213,20 +213,32 @@ def _with_energy_parents(child, by_id, results):
         receipt = by_id[source]["handoff"]
         evidence = results[source]["required_followups"][0]
         binding = dict(handoff["periodic_state"])
-        state = binding["state"]
-        if (
-            "reference_static_ev" in binding
-            or "reference_evidence" in binding
-            or not binding.get("system_ref")
-            or receipt.get("system_ref") != binding["system_ref"]
-            or receipt.get("method_profile") != state["method_profile"]
-            or receipt.get("method_version") != state["method_version"]
-            or receipt.get("energy_kind") != "e_0_energy"
-            or not evidence.get("artifact_sha256")
-        ):
-            raise ValueError("periodic_reference_dependency_system_or_method_mismatch")
-        binding["reference_static_ev"] = evidence["energy_sigma0_ev"]
-        binding["reference_evidence"] = evidence["artifact_sha256"]
+        if "rows" in receipt and isinstance(evidence.get("states"), dict):
+            # The parent reviewed the signed rows, but the network still needs
+            # the original receipt (including its CHE origin and state checks).
+            if set(binding) != {"species", "system_ref"}:
+                raise ValueError("provide_one_periodic_energy_source")
+            system = binding["system_ref"]
+            if not system or any(
+                item.get("system_ref", system) != system for item in (child, by_id[source], receipt)
+            ):
+                raise ValueError("periodic_reference_dependency_system_or_method_mismatch")
+            binding["free_energy"] = receipt
+        else:
+            state = binding["state"]
+            if (
+                "reference_static_ev" in binding
+                or "reference_evidence" in binding
+                or not binding.get("system_ref")
+                or receipt.get("system_ref") != binding["system_ref"]
+                or receipt.get("method_profile") != state["method_profile"]
+                or receipt.get("method_version") != state["method_version"]
+                or receipt.get("energy_kind") != "e_0_energy"
+                or not evidence.get("artifact_sha256")
+            ):
+                raise ValueError("periodic_reference_dependency_system_or_method_mismatch")
+            binding["reference_static_ev"] = evidence["energy_sigma0_ev"]
+            binding["reference_evidence"] = evidence["artifact_sha256"]
         handoff["periodic_state"] = binding
     if "neb_from_task_ids" in child:
         links = child["neb_from_task_ids"]

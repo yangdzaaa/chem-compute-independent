@@ -794,6 +794,25 @@ The hop exchanges no reservoir particles. Snapshot coverage is not a turnover ra
 }}}
 ```
 
+**Reuse the same table for several networks in one batch.** In `bridge_batch.items`
+put the complete table in the `handoff` of one `periodic_review` item, for example
+`task_id="surface"`. For each open-network item, keep its own `steps` and `che`,
+remove `free_energy` from `handoff.periodic_state` and add these two fields at
+the item level, alongside `task_id`:
+
+```json
+{"depends_on":["surface"],"reference_from_task_id":"surface"}
+```
+
+Keep `species` and `system_ref` in the binding. Request the network IDs in
+`detail_ids`. For the example above, compare targets 0.02 and 0.12 V vs SHE
+at pH 0. The respective adsorption steps are +0.01 and +0.11 eV. Raising
+the H* frequency term by 0.01 eV and regenerating the parent shifts both
+values up by 0.01 eV. A failed parent withholds its children. If a child gives
+`provide_one_periodic_energy_source`, remove its duplicate inline table, not
+the dependency. Keep the existing raw static-point binding for electronic
+reference energies; it cannot supply a signed thermal table.
+
 If `periodic_che_reference_mismatch` appears, check temperature, reference name,
 reference pH and the physical potential on the stated scale. Do not relabel
 shifted energies or supply a second `g_ev`. For a shared slab or reservoir

@@ -386,3 +386,48 @@ def test_multiple_signed_adsorbates_use_baseline_once_and_check_shared_reference
     for case, reason in issues.items():
         assert checked[case]["status"] == "BLOCK" and reason in str(checked[case]["caveats"]), checked[case]
     assert checked["restored"]["required_followups"] == [prediction]
+
+
+def test_one_verified_table_feeds_two_networks_and_replays_changed_receipt(interface):
+    batch, free = interface
+    inputs = two_positions()
+    receipt = free(inputs)
+    source = item("surface", receipt)
+    data = two_position_network(receipt)
+    del data["periodic_state"]["free_energy"]
+    low = item("low", data, "microkinetics", ["surface"])
+    low["reference_from_task_id"] = "surface"
+    high = dict(deepcopy(low), task_id="high")
+    high["handoff"]["che"]["potential_v"] = 0.12
+
+    def predict(parent, low_energy):
+        details = batch([high, parent, low])["details"]
+        assert details["surface"]["status"] == "ok"
+        for key, energy in (("low", low_energy), ("high", low_energy + 0.1)):
+            assert details[key]["status"] == "ok", details[key]["caveats"]
+            result, = details[key]["required_followups"]
+            assert result["periodic_state"]["free_energy"] == parent["handoff"]
+            assert result["rates"][0]["reaction_ev"] == pytest.approx(energy)
+        return details
+
+    baseline = predict(source, 0.01)
+    inputs["states"][0]["delta_frequency_ev"] += 0.01
+    updated = item("surface", free(inputs))
+    predict(updated, 0.02)
+    mixed = deepcopy(low)
+    mixed["handoff"]["periodic_state"]["free_energy"] = receipt
+    ambiguous = batch([high, mixed, updated])["details"]
+    assert ambiguous["high"]["status"] == "ok"
+    assert ambiguous["low"]["caveats"] == ["provide_one_periodic_energy_source"]
+    wrong = dict(low, system_ref="foreign")
+    rejected = batch([source, wrong, high])["details"]
+    assert rejected["high"]["status"] == "ok"
+    assert rejected["low"]["caveats"] == ["periodic_reference_dependency_system_or_method_mismatch"]
+    failed = deepcopy(source)
+    failed["handoff"]["rows"][0]["accepted"] = False
+    blocked = batch([low, high, failed])["details"]
+    assert blocked["surface"]["status"] == "BLOCK"
+    for key in ("low", "high"):
+        assert "dependency_failed" in str(blocked[key]["caveats"])
+        assert not blocked[key]["required_followups"]
+    assert predict(source, 0.01) == baseline
