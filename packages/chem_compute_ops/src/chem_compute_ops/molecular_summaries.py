@@ -30,11 +30,10 @@ def task_segment(parsed: dict[str, Any]) -> int | None:
     return index
 
 
-def import_task_arrays(
-    service: Any, request: dict[str, Any], task: dict[str, Any], record: dict[str, Any],
-    result: dict[str, Any], parsed: dict[str, Any],
-) -> dict[str, Any]:
-    """Resolve a single registered log only. Reuse import's reader, digest check and versioned cache."""
+def registered_log(
+    service: Any, request: dict[str, Any], task: dict[str, Any], record: dict[str, Any], result: dict[str, Any],
+) -> tuple[str, str]:
+    """Identify one saved output without scanning for alternatives or selecting a last file."""
     missing = "task_complete_scientific_arrays_unavailable_reanalyze_or_import_output"
     outputs = record.get("output_identity") or {}
     context = record.get("context") or {}
@@ -64,13 +63,23 @@ def import_task_arrays(
         if exc.code in {"parent_directory_not_found", "file_not_found"}:
             raise ValueError(missing) from exc
         raise
+    return relative, expected["sha256"]
+
+
+def import_task_arrays(
+    service: Any, request: dict[str, Any], task: dict[str, Any], record: dict[str, Any],
+    result: dict[str, Any], parsed: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve a single registered log only. Reuse import's reader, digest check and versioned cache."""
+    missing = "task_complete_scientific_arrays_unavailable_reanalyze_or_import_output"
+    relative, digest = registered_log(service, request, task, record, result)
     segment = task_segment(parsed)
     document: dict[str, Any] = service.execute(dict(
         operation="import", task_id=task["task_id"], engine=task["engine"], source_path=relative,
         segment_index=segment if segment is not None else 0,
     ))["document"]
     source = document["source"]
-    if source["sha256"] != expected["sha256"] or any(source.get(k) != v for k, v in task.items()):
+    if source["sha256"] != digest or any(source.get(k) != v for k, v in task.items()):
         raise ValueError("task_output_identity_mismatch")
     if segment is None and source.get("segment_count") != 1:
         raise ValueError("task_segment_mismatch")

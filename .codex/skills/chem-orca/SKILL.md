@@ -287,6 +287,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 位移采用与场景一致的最大单原子笛卡尔位移，按 Å 计；实际坐标重新从锁定的模式计算。检查 `jobs[].sign` 和输入，再按各自 `review_source` 配合输出路径复核优化与频率。± 只是本征向量两侧，**不代表** forward/reverse 或反应物/产物，不替代 IRC 验证；这一步不生成势垒。
 
+在 `phase:"next"` 中，若 TS 和两向 IRC、极小值分别有已分析且唯一的登记输出，可直接用顶层 `task_id` 代替 TS 的 `source_path`，给 `prepare.paths.forward` 等项用 `{"task_id":"irc-forward","atom_map":[0,1,2]}` 代替手抄文件名。`prepare.minima.reactant`、`product` 同理；映射和端点身份仍由你核对。没有完成回收/分析的分支保持等待。需要从多个文件或多个段中另选时，显式核对 `path`、`segment_index` 和来源锁；不自动选最后一项，不根据任务名推断构象。
+
 若已有双向 IRC，核对位移后优化出的极小值确属路径两端时可复用，不用再次优化。将各 job 的 `review_source`（保留 `atom_map`、`include_evidence:true` 与 `candidate_id`）补实际 `path` 和 `segment_index`，送入 `output_summaries.parameters.sources` 并设 `include_thermal_sources:true`。按**复核后的分子身份**把每行 `thermal_source` 原样给 `phase:"next"` 的 `prepare.minima.reactant` 或 `product`。标题和段号不符、原子映射无效时停下复核；还需通过两向 IRC 端点、电子态、频率与最终热表检查。只有位移优化结果不能证明路径。
 
 若希望在端点优化前核对方向，沿用上例 `phase:"next"`，去掉未回收的 `minima` 项并显式给出 `thermal.irc_min_abs_mode_overlap`（例如 0.90）。单侧路径尚缺时只准备缺的 IRC，另一侧显示 `awaiting_opposite_irc`。两向均有时，先核对首步沿虚频位移引起的原子对距离变化是否反向。成功后在 `mode_check.signed_overlap` 查看有符号重叠，并用顶层 `vibration_request` 回看位移；同向或位移来源无法确认时不会生成端点优化或频率输入。正负号取决于本征向量约定，不能代替最终端点匹配。未声明重叠阈值仍按独立分支接续。

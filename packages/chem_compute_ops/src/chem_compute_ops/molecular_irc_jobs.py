@@ -276,6 +276,29 @@ def _stationary_xyz(
     return artifacts
 
 
+def _task_log(service: Any, engine: str, spec: dict[str, Any]) -> dict[str, Any]:
+    """A pending task stays pending. Only an analyzed, uniquely bound segment replaces a missing path."""
+    from .molecular_summaries import registered_log, task_segment
+
+    task_id = spec.get("task_id")
+    if "path" in spec or not task_id:
+        return spec
+    record = service.read_task(task_id) if service.read_task else None
+    if not record or not (record.get("operation_results") or {}).get("analyze"):
+        return spec
+    if record.get("local_terminal_confirmed") and record.get("local_process_status") in {"failed", "timeout"}:
+        return spec
+    request = dict(operation="from_task", task_id=task_id, engine=engine)
+    task, record, result, parsed = service._task_source(request)
+    path, digest = registered_log(service, request, task, record, result)
+    segment = task_segment(parsed)
+    if segment is None or spec.get("segment_index", segment) != segment:
+        raise ValueError("task_segment_mismatch")
+    if spec.get("expected_sha256", digest) != digest:
+        raise ValueError("irc_preparation_source_revision_mismatch")
+    return {**spec, "path": path, "segment_index": segment, "expected_sha256": digest}
+
+
 def _next_jobs(service, request, settings, stem):
     engine = request["engine"]
     version, reader = service.readers[engine]
@@ -320,6 +343,14 @@ def _next_jobs(service, request, settings, stem):
         return _read_output(service, engine, version, reader, snapshot, spec, role, settings, names)
 
     path_names = {direction: f"{stem}-{direction}" for direction in directions}
+    if "source_path" not in request and request.get("task_id"):
+        resolved = _task_log(service, engine, {k: request[k] for k in ("task_id", "segment_index") if k in request})
+        if "path" not in resolved:
+            raise ValueError("irc_preparation_collected_parent_task_required")
+        request = dict(request, source_path=resolved["path"], segment_index=resolved["segment_index"])
+        if settings.get("expected_sha256", resolved["expected_sha256"]) != resolved["expected_sha256"]:
+            raise ValueError("irc_preparation_source_revision_mismatch")
+        settings = dict(settings, expected_sha256=resolved["expected_sha256"])
     parent, source, title = _transition_state(service, engine, version, reader, snapshot,
                                                 _parent_spec(request, settings), settings, path_names)
     parent_map = settings.get("parent_atom_map", list(range(len(numbers))))
@@ -338,6 +369,11 @@ def _next_jobs(service, request, settings, stem):
         row = rows[direction] = {"expected_endpoint": side, "status": "blocked"}
         if spec is None:
             plans[direction] = ("paths", path_names[direction], parent["inputs"][direction], parent_map)
+            continue
+        try:
+            spec = _task_log(service, engine, spec)
+        except _OUTPUT_ERRORS as exc:
+            row["reason"] = str(exc)
             continue
         if "task_id" in spec and "path" not in spec:
             failed = _await_collection(service, engine, spec["task_id"], row)
@@ -373,6 +409,11 @@ def _next_jobs(service, request, settings, stem):
             row["input_origin_marker"] = marker
             continue
         minimum = minima[side]
+        try:
+            minimum = _task_log(service, engine, minimum)
+        except _OUTPUT_ERRORS as exc:
+            row["reason"] = str(exc)
+            continue
         if "task_id" in minimum and "path" not in minimum:
             failed = _await_collection(service, engine, minimum["task_id"], row)
             if failed and side in retry_minima and minimum["task_id"] != name:

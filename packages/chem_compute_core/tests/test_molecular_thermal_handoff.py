@@ -1797,3 +1797,57 @@ def test_from_task_uses_stored_arrays_but_never_guesses_between_outputs(tmp_path
     # Pre-existing analyzed arrays are self contained; no filesystem is needed.
     parsed["cclib"] = {"data": {"atomcoords": [[[0., 0., 0.]]], "atomnos": [2]}}
     assert service.execute(request)["result"]["data"]["atomnos"] == [2]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_path_and_minima_recovered_from_analyzed_tasks(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    project = root / ("task-path-" + engine)
+    project.mkdir()
+    batch(project, engine)
+    request = _example(engine, "irc_barrier")
+    options = request["parameters"]["prepare"]
+    options["write_stationary_xyz"] = False
+    del request["source_path"]
+    roles = {**options["paths"], **options["minima"]}
+    for role in ("ts", *roles):
+        log = project / (role + ".out")
+        if engine == "orca":
+            body = log.read_text().replace("FINAL SINGLE POINT ENERGY -112.5\nTemperature", "Temperature")
+            body = body.replace("VIBRATIONAL FREQUENCIES", "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+                                "*** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY -112.5\n"
+                                "OPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES")
+            log.write_text(body)
+        task = engine + "-path-" + role
+        receipt = call(tool="chem_compute_project_analyze", engine=engine, task_id=task, backend="local",
+                       log_path=str(log), workdir=str(project), analysis_kind="log", execute=True)
+        assert receipt["status"] == "ok", (role, receipt.get("blockers"))
+        if role == "ts":
+            request["task_id"] = task
+        else:
+            del roles[role]["path"]
+            roles[role]["task_id"] = task
+    response = call(**request)
+    assert response["status"] == "endpoints_matched", response.get("directions", response)
+    assert not response["jobs"]
+    assert call(**response["reaction_request"])["status"] == "complete"
+
+    assert response["source"]["task_id"] == request["task_id"]
+    assert response["directions"]["forward"]["endpoint_source"]["task_id"] == roles["product"]["task_id"]
+    assert response["directions"]["reverse"]["path_source"]["task_id"] == roles["reverse"]["task_id"]
+    assert response["source_reads"] == 5
+    pending = deepcopy(request)
+    del pending["parameters"]["prepare"]["minima"]
+    pending["output_stem"] = engine + "-task-review"
+    prepared = call(**pending)
+    assert {job["expected_endpoint"] for job in prepared["jobs"]} == {"reactant", "product"}
+    roles["product"]["segment_index"] = 1
+    assert call(**request)["directions"]["forward"]["reason"] == "task_segment_mismatch"
+    del roles["product"]["segment_index"]
+    revised = project / "product.out"
+    revised.write_text(revised.read_text().replace("-112.47", "-112.49"))
+    blocked = call(**request)
+    assert blocked["directions"]["forward"]["reason"] == "irc_preparation_source_revision_mismatch"
+    assert not blocked["jobs"] and "reaction_request" not in blocked
