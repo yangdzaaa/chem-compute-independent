@@ -115,6 +115,12 @@ def test_coverage_scatter_from_archive_and_reopen(tmp_path):
     data = configurations(tmp_path)
     profile = data["che_profile"]
     cfg = profile["coverage_series"]
+    # Free labels that spreadsheets might mistake for formulas are still valid
+    # state IDs and site references; imported negative energies remain numeric.
+    next(r for r in data["states"] if r["state_id"] == "H*")["state_id"] = "@H*"
+    for mapping in (data["reference_stoichiometry"], profile["counts"], cfg["adsorbate_counts"]):
+        mapping["@H*"] = mapping.pop("H*")
+    cfg["site_basis_ref"] = "  =1+1"
     cfg["plot"] = "incremental_g_ev"
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path.parent / "data"))
     with start_mcp_server("compute", env_overrides=env) as process:
@@ -167,6 +173,8 @@ def test_coverage_scatter_from_archive_and_reopen(tmp_path):
         with (tmp_path / "coverage.csv").open(newline="") as f:
             rows = list(csv.DictReader(f))
         assert len(rows) == 8
+        assert rows[0]["point_id"] == '"@H*"'
+        assert rows[0]["source.site_basis_ref"] == '"  =1+1"'
         assert rows[2]["point_id"] == "H2*" and float(rows[2]["y"]) == pytest.approx(-.19)
         assert rows[2]["source.from_state"] == "alt"
         assert rows[3]["y"] == "" and rows[3]["source.increment_status"] == "missing_previous_count"
