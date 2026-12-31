@@ -44,8 +44,8 @@ def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
-    """Bridge one generated surface without regrouping atoms or reinterpreting its PBC."""
+def _modeling_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
+    """Bridge a modeled structure without regrouping atoms or reinterpreting its PBC."""
     from io import StringIO
 
     from ase.io.vasp import write_vasp
@@ -65,28 +65,48 @@ def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
     if snapshot.content_sha256 != candidate.output_sha256:
         raise ValueError("modeling_candidate_output_sha256_mismatch")
     family = normalize_task_family(str(arguments.get("task_family") or "relax"))
-    if (candidate.operation, family) not in {
-        ("slab_generation", "slab"), ("adsorbate_coverage_enumeration", "adsorption"),
-    }:
-        raise ValueError("modeling_candidate_requires_matching_slab_or_adsorption_task")
-    # SlabGenerator may keep the 3-D simulation cell periodic. That is not
-    # evidence for sampling a reciprocal vector across the vacuum.
-    physical = [True, True, False]
-    flags = arguments.get("periodic_boundary_flags", list(snapshot.pbc))
-    if flags != physical or snapshot.pbc[:2] != (True, True):
-        raise ValueError("confirm_slab_periodic_boundary_flags_true_true_false")
-    if len({i for group in snapshot.constraints for i in group}) == len(snapshot.species):
-        raise ValueError("modeling_relaxation_requires_mobile_atoms")
-    substrate, adsorbate = [], []
-    for i, atom in enumerate(snapshot.atom_identity, 1):
-        if atom.role == "substrate" or (family == "slab" and atom.role == "unspecified"):
-            substrate.append(i)
-        elif family == "adsorption" and atom.role == "adsorbate":
-            adsorbate.append(i)
-        else:
-            raise ValueError("modeling_candidate_review_custom_atom_roles")
-    if not substrate or (family == "adsorption" and not adsorbate):
-        raise ValueError("modeling_candidate_requires_identified_surface_groups")
+    if candidate.operation == "supercell_transform":
+        if family not in {"relax", "static", "phonon"} or "fixed_layer_count" in arguments:
+            raise ValueError("supercell_requires_relax_static_or_phonon_without_layer_override")
+        physical = list(snapshot.pbc)
+        if periodic_flags(arguments.get("periodic_boundary_flags")) not in (None, physical):
+            raise ValueError("supercell_periodic_boundary_flags_conflict")
+        fixed = {i for group in snapshot.constraints for i in group}
+        if family != "static" and len(fixed) == len(snapshot.species):
+            raise ValueError("modeling_relaxation_requires_mobile_atoms")
+        # A parent may have many images. Keep its original ID separate from
+        # the unique snapshot ID at each POSCAR row. Both are zero-based.
+        details: JsonDict = {
+            "source_structure_ref": candidate.source_structure_ref, "input_sha256": candidate.input_sha256,
+            "source_indices": [atom.source_index for atom in snapshot.atom_identity],
+            "parent_source_indices": [atom.parent_source_index for atom in snapshot.atom_identity],
+        }
+        settings: JsonDict = {"periodic_boundary_flags": physical}
+    else:
+        if (candidate.operation, family) not in {
+            ("slab_generation", "slab"), ("adsorbate_coverage_enumeration", "adsorption"),
+        }:
+            raise ValueError("modeling_candidate_requires_matching_slab_or_adsorption_task")
+        # SlabGenerator may keep the 3-D simulation cell periodic. That is not
+        # evidence for sampling a reciprocal vector across the vacuum.
+        physical = [True, True, False]
+        flags = arguments.get("periodic_boundary_flags", list(snapshot.pbc))
+        if flags != physical or snapshot.pbc[:2] != (True, True):
+            raise ValueError("confirm_slab_periodic_boundary_flags_true_true_false")
+        if len({i for group in snapshot.constraints for i in group}) == len(snapshot.species):
+            raise ValueError("modeling_relaxation_requires_mobile_atoms")
+        substrate, adsorbate = [], []
+        for i, atom in enumerate(snapshot.atom_identity, 1):
+            if atom.role == "substrate" or (family == "slab" and atom.role == "unspecified"):
+                substrate.append(i)
+            elif family == "adsorption" and atom.role == "adsorbate":
+                adsorbate.append(i)
+            else:
+                raise ValueError("modeling_candidate_review_custom_atom_roles")
+        if not substrate or (family == "adsorption" and not adsorbate):
+            raise ValueError("modeling_candidate_requires_identified_surface_groups")
+        details = {"adsorbate_indices_1based": adsorbate, "slab_indices_1based": substrate}
+        settings = {"periodic_boundary_flags": physical, "adsorbate_indices": adsorbate, "slab_indices": substrate}
     try:
         buf = StringIO()
         write_vasp(buf, snapshot_to_ase(snapshot), direct=True, sort=False)
@@ -98,12 +118,9 @@ def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
     identity = {
         "candidate_id": candidate.candidate_id, "operation": candidate.operation,
         "output_sha256": candidate.output_sha256, "snapshot_pbc": list(snapshot.pbc),
-        "adsorbate_indices_1based": adsorbate, "slab_indices_1based": substrate,
-        "atom_order": "unchanged", "source_run_verified": False,
+        **details, "atom_order": "unchanged", "source_run_verified": False,
     }
-    return content, identity, {
-        "periodic_boundary_flags": physical, "adsorbate_indices": adsorbate, "slab_indices": substrate,
-    }
+    return content, identity, settings
 
 
 def _native_adsorption_candidate(
@@ -189,7 +206,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         try:
             if is_remote_backend(backend):
                 raise ValueError("modeling_candidate_local_only")
-            candidate_content, candidate_identity, groups = _surface_candidate(arguments)
+            candidate_content, candidate_identity, groups = _modeling_candidate(arguments)
             arguments = {**arguments, **groups}
         except ValueError as exc:
             return {**_invalid_structure(backend, source_workdir, ""), "structure_path": None,
@@ -404,7 +421,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             1 if atom_indices_index_base is None else int(atom_indices_index_base)
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
-        preserve_unconstrained="candidate_manifest_path" in arguments,
+        preserve_unconstrained=(
+            "candidate_manifest_path" in arguments or (candidate_identity or {}).get("operation") == "supercell_transform"
+        ),
         boundary=boundary,
         legacy_flags=flags if legacy_axis else None,
     )

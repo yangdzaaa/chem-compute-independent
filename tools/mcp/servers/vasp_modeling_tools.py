@@ -1232,6 +1232,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_supercell",
+            "整数矩阵扩胞。超胞候选可直接传给 vasp_recommend_task_settings 的 modeling_candidate。"
             "Expand a row lattice with an integer matrix, mapping periodic axes, parent site identities and frozen sites.",
             SupercellModelingRequest,
             vasp_modeling_supercell,

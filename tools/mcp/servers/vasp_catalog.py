@@ -95,6 +95,8 @@ def vasp_structure_selection_properties() -> JsonDict:
         "modeling_candidate": {
             "type": "object",
             "description": (
+                "Local supercell: pass candidates[0] from vasp_modeling_supercell for relax, static or phonon; "
+                "the resulting lattice periodicity is already mapped. "
                 "Local slab or adsorption: pass one unchanged candidates[i] from "
                 "vasp_modeling_slab_candidates or vasp_modeling_adsorbate_candidates instead "
                 "of structure_path. Confirm periodic_boundary_flags=[true,true,false] for a "
@@ -2053,7 +2055,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recommend_task_settings",
-            description="Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
+            description="推荐 VASP 输入参数。超胞候选保留周期方向与冻结原子。Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},

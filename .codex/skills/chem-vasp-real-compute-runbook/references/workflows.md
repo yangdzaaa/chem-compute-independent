@@ -342,6 +342,12 @@ Available operations include:
   `vasp_modeling_reevaluation_render` for structure search and VASP input
   rendering handoff.
 
+### 超胞候选直接复用
+
+已经运行 `vasp_modeling_supercell` 时，把原样的 `candidates[0]` 传给本地 `vasp_recommend_task_settings.modeling_candidate`，不再填写 `structure_path`。选 `task_family="relax"`、`"static"` 或 `"phonon"`，指定目标倒空间间距。直接沿用变换后的周期方向；不要再填原胞的轴顺序。若建模时未明确物理边界，先确认快照中的 pbc，不能凭真空距离自动决定。
+
+核对 `modeling_source.snapshot_pbc`、`output_sha256` 和原子映射。按输出 POSCAR 行序，`source_indices` 为各副本的唯一编号，`parent_source_indices` 为原胞中对应的源编号，均从 0 起。整原子冻结随副本保留。把 `application_plan.preview_parameters` 直接交给 `vasp_input_bundle_compile`，另填新目录 `workdir`。预览不是执行许可，也不会推定超胞磁序。
+
 ### 从选定的表面候选直接预览输入
 
 以 [Cu(111) 和 CO](../../chem-scientific-modeling/references/workflows.md#cu111-和-co) 为例。用 `vasp_modeling_slab_candidates` 的一个 `candidates[i].structure` 作 `vasp_modeling_adsorbate_candidates` 的 `slab`。先复核终止面、位点、覆盖度、键长和取向。不必先导出 POSCAR 或运行预优化。
