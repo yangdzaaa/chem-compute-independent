@@ -147,3 +147,68 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         assert "saved_regression_evaluation_drift" in ml(dict(oof, **_save(path, changed)))["message"]
         del changed["test_predictions"]
         assert "missing_evaluation_rows" in ml(dict(query, **_save(path, changed)))["message"]
+
+
+def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
+    batch = dict(_transfer(), leave_out_by="element")
+    for item in batch["rows"]:
+        if item["split"] == "calibration":
+            item["element"] = "Ag"
+    alternate = dict(batch, seed=123, trees=5, select_k=4, rows=list(reversed(batch["rows"])))
+    with _server(tmp_path) as ml:
+        response = ml(batch)
+        assert response["status"] == "ok", str(response)[:360]
+        first = response["receipt"]
+        second = ml(alternate)["receipt"]
+        assert first["request"]["rows"][0] == second["request"]["rows"][-1]
+        path = tmp_path / "b.json"
+        query = dict(operation="grouped_parity_v1", **_save(tmp_path / "a.json", first),
+                     compare_to=_save(path, second), export_format="csv")
+        for scope, key, count in (("out_of_fold", "predictions", 32), ("independent_test", "test_predictions", 24)):
+            sample = first[key][-1]["sample_id"]
+            query.update(scope=scope, evaluation_weights={sample: 3.})
+            output = ml(query)
+            assert output["status"] == "ok", str(output)[:340]
+            assert not output["training_executed"] and not output["independent_validation"]
+            result = output["receipt"]
+            assert not result["refitted"] and not result["inference_executed"]
+            a, b = [{p["sample_id"]: p["prediction"] for p in ref[key]} for ref in (first, second)]
+            rows = list(csv.DictReader(io.StringIO(result["export"]["content"])))
+            assert len(rows) == count and {r["sample_id"] for r in rows} == a.keys() == b.keys()
+            weights: dict[str, list[tuple[float, float]]] = {row["group"]: [] for row in rows}
+            figure = ml(dict(query, export_format="svg"))["receipt"]
+            assert figure["points_sha256"] == result["points_sha256"]
+            svg = ElementTree.fromstring(figure["export"]["content"])
+            low = min(min(a.values()), min(b.values()), min(float(r["label"]) for r in rows))
+            high = max(max(a.values()), max(b.values()), max(float(r["label"]) for r in rows))
+            marks = [node for node in svg.iter() if node.find("{*}title") is not None]
+            assert len(marks) == count * 2
+            for index, row in enumerate(rows):
+                sid = row["sample_id"]
+                assert row["unit"] == "eV" and row["scope"] == scope
+                assert second["request"]["rows"][int(row["comparison_request_index"])]["sample_id"] == sid
+                label = float(row["label"])
+                assert float(row["prediction"]) == a[sid] and float(row["comparison_prediction"]) == b[sid]
+                assert float(row["absolute_error"]) == abs(label - a[sid])
+                delta = abs(label - a[sid]) - abs(label - b[sid])
+                assert float(row["absolute_error_delta"]) == delta
+                weights[row["group"]].append((delta, 3. if sid == sample else 1.))
+                for mark, estimate in zip(marks[2*index:2*index+2], (b[sid], a[sid]), strict=True):
+                    x = 140 + 500 * (label - low) / (high - low)
+                    y = 640 - 500 * (estimate - low) / (high - low)
+                    assert mark.attrib["transform"] == f"translate({x:.3f} {y:.3f})"
+                    assert str(mark.findtext("{*}title")).startswith(sid + " ·")
+            expected = {g: sum(d*w for d, w in vals) / sum(w for _, w in vals) for g, vals in weights.items()}
+            assert result["model_comparison"]["model_minus_comparison_group_mae"] == pytest.approx(
+                fmean(expected.values())
+            )
+            for row in rows:
+                assert float(row["model_minus_comparison_group_mae"]) == pytest.approx(expected[row["group"]])
+        assert "parity_choose_saved_comparison" in ml(dict(query, linear_feature="noise"))["message"]
+        changed = ml(dict(alternate, target=dict(batch["target"], unit="meV")))["receipt"]
+        assert "parity_incompatible_target" in ml(dict(query, compare_to=_save(path, changed)))["message"]
+        changed = deepcopy(second)
+        changed["test_predictions"].pop()
+        assert "evaluation_membership_mismatch" in ml(dict(query, compare_to=_save(path, changed)))["message"]
+        second["test_predictions"][0]["prediction"] += 10
+        assert "evaluation_metric_mismatch" in ml(dict(query, compare_to=_save(path, second)))["message"]

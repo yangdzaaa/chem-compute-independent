@@ -143,6 +143,7 @@ def _points(
                 element=sample.element, species=sample.species, group=str(groups[i]), fold=plan.name,
                 label=sample.label, prediction=row["prediction"], training_median=median,
                 prediction_minus_label=row["prediction"] - sample.label,
+                absolute_error=abs(row["prediction"] - sample.label),
                 weight=weights.get(sample.sample_id, 1.0),
                 training_element_status=element_status,
                 unseen_training_element=None if element_status == "unknown" else element_status == "unseen",
@@ -196,6 +197,8 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None) -> JsonDict:
             parent_p50_absolute_error=p50, parent_p90_absolute_error=p90,
             parent_max_absolute_error=max(errors),
         )
+        if "comparison_absolute_error" in worst:
+            stats["parent_comparison_mae"] = fmean([r["comparison_absolute_error"] for r in rows], weights=weights)
         if "linear_prediction" in worst:
             stats["parent_linear_mae"] = fmean(
                 [abs(r["linear_prediction_minus_label"]) for r in rows], weights=weights,
@@ -211,13 +214,55 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None) -> JsonDict:
     )
 
 
+def _check_metrics(receipt: JsonDict, scope: str, summary: JsonDict) -> None:
+    saved = receipt.get("test_metrics" if scope == "independent_test" else "metrics")
+    if not isinstance(saved, dict) or saved.get("count") != summary["rows"] or any(
+        not finite_number(saved.get(key))
+        or not isclose(saved[key], summary["row_" + key], rel_tol=1e-12, abs_tol=1e-14)
+        for key in ("mae", "rmse")
+    ):
+        raise ValueError("saved_regression_evaluation_metric_mismatch")
+
+
+def _pair(
+    receipt: JsonDict, reference: JsonDict, points: list[JsonDict], scope: str, weights: dict[str, float],
+) -> None:
+    """Validate both evaluations first; a partial intersection is never a comparison."""
+    target, other, _ = _points(reference, scope, weights, None)
+    request, second = receipt["request"], reference["request"]
+    if (
+        target != request["target"] or request["features"] != second["features"]
+        or receipt["dataset_version"]["sha256"] != reference["dataset_version"]["sha256"]
+        or request.get("leave_out_by") != second.get("leave_out_by")
+    ):
+        raise ValueError("parity_incompatible_target_features_or_dataset")
+    lookup = {row["sample_id"]: row for row in other}
+    if lookup.keys() != {r["sample_id"] for r in points}:
+        raise ValueError("parity_incompatible_samples")
+    for row in points:
+        partner = lookup[row["sample_id"]]
+        if any(row[key] != partner[key] for key in ("label", "group", "fold", "training_median")):
+            raise ValueError("parity_incompatible_partitions")
+        row.update(
+            comparison_request_index=partner["request_index"],
+            comparison_prediction=partner["prediction"],
+            comparison_prediction_minus_label=partner["prediction_minus_label"],
+            comparison_absolute_error=partner["absolute_error"],
+            absolute_error_delta=row["absolute_error"] - partner["absolute_error"],
+            comparison_outside_selected_features=partner["outside_selected_features"],
+        )
+
+
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
+    comparison: tuple[JsonDict, str] | None = None,
 ) -> JsonDict:
     import numpy as np
 
     target, points, linear = _points(receipt, scope, weights, linear_feature)
+    if comparison is not None:
+        _pair(receipt, comparison[0], points, scope, weights)
     groups = np.array([r["group"] for r in points])
     folds = {r["group"]: r["fold"] for r in points}
     relative = np.array([r["weight"] for r in points])
@@ -228,14 +273,17 @@ def grouped_parity(
     grouped: Callable[..., list[JsonDict]] = group_error_records
     by_group = grouped(residual, baseline, groups, relative, outside, None, folds)
 
-    if linear is not None:
-        errors = np.array([abs(r["linear_prediction_minus_label"]) for r in points])
+    if linear is not None or comparison is not None:
+        prefix = "comparison" if comparison is not None else "linear"
+        errors = np.array([abs(r[prefix + "_prediction_minus_label"]) for r in points])
         means: Callable[..., Any] = group_means
         losses = dict(zip(np.unique(groups).tolist(), means(errors, groups, relative).tolist(), strict=True))
         for row in by_group:
-            row["linear_mae"] = losses[row["group"]]
+            row[prefix + "_mae"] = losses[row["group"]]
+            if comparison is not None:
+                row["model_minus_comparison_mae"] = row["model_mae"] - losses[row["group"]]
         for row in points:
-            row["linear_group_mae"] = losses[row["group"]]
+            row[prefix + "_group_mae"] = losses[row["group"]]
 
     def scores(mask: Any) -> JsonDict:
         model = summarize(abs(residual[mask]), groups[mask], relative[mask])
@@ -243,18 +291,15 @@ def grouped_parity(
         count = model["groups"]
         return dict(
             model=model, training_median=median,
-            **({"linear": summarize(errors[mask], groups[mask], relative[mask])} if linear is not None else {}),
+            **({prefix: summarize(errors[mask], groups[mask], relative[mask])}
+               if linear is not None or comparison is not None else {}),
             status="unavailable" if not count else "single_group_descriptive_only" if count == 1 else "descriptive",
         )
 
     overall = scores(slice(None))
-    saved = receipt.get("test_metrics" if scope == "independent_test" else "metrics")
-    if not isinstance(saved, dict) or saved.get("count") != len(points) or any(
-        not finite_number(saved.get(key))
-        or not isclose(saved[key], overall["model"]["row_" + key], rel_tol=1e-12, abs_tol=1e-14)
-        for key in ("mae", "rmse")
-    ):
-        raise ValueError("saved_regression_evaluation_metric_mismatch")
+    _check_metrics(receipt, scope, overall["model"])
+    if comparison is not None:
+        _check_metrics(comparison[0], scope, overall["comparison"])
     # Each point enters exactly one bin, using only that point's training fold.
     bins: dict[tuple[str, bool, bool | None], list[int]] = defaultdict(list)
     for index, row in enumerate(points):
@@ -295,6 +340,19 @@ def grouped_parity(
                        "Equal groups, weights within groups; row scores unweighted. Published ranges refer to "
                        "the estimator. No model selection, screening qualification or verification of origin.",
         )
+    if comparison is not None:
+        other, other_sha = comparison
+        report["model_comparison"] = dict(
+            primary_family=receipt["request"].get("model_family", "random_forest"),
+            comparison_family=other["request"].get("model_family", "random_forest"),
+            file_sha256=other_sha, training_request_sha256=other["request_sha256"],
+            model_minus_comparison_group_mae=overall["model"]["group_mae"] - overall["comparison"]["group_mae"],
+            groups_lower=sum(g["model_minus_comparison_mae"] < 0 for g in by_group),
+            groups_higher=sum(g["model_minus_comparison_mae"] > 0 for g in by_group),
+            groups_tied=sum(g["model_minus_comparison_mae"] == 0 for g in by_group),
+            comparison_outside_rows=sum(bool(r["comparison_outside_selected_features"]) for r in points),
+            scope="A minus B absolute error. Same rows and weights. Range strata use A; no automatic selection.",
+        )
     if export_format:
         if export_format == "csv":
             content = _csv(points, by_group, report)
@@ -314,7 +372,9 @@ def grouped_parity(
 def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> str:
     data = io.StringIO(newline="")
     writer = csv.writer(data)
-    writer.writerow([*points[0], "group_mae", "baseline_group_mae", "scope", "target", "unit", "points_sha256"])
+    comparison = report.get("model_comparison")
+    extra = ["model_minus_comparison_group_mae", "primary_file_sha256", "comparison_file_sha256"] if comparison else []
+    writer.writerow([*points[0], "group_mae", "baseline_group_mae", "scope", "target", "unit", "points_sha256", *extra])
     by_id = {row["group"]: row for row in groups}
     for point in points:
         group = by_id[point["group"]]
@@ -322,6 +382,8 @@ def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> st
             *point.values(), group["model_mae"], group["training_median_mae"], report["scope"],
             report["target"]["name"], report["target"]["unit"], report["points_sha256"],
         ]
+        if comparison:
+            values.extend([group["model_minus_comparison_mae"], report["file_sha256"], comparison["file_sha256"]])
         writer.writerow([
             json.dumps(v) if isinstance(v, list) else
             "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
@@ -340,7 +402,10 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         raise ValueError("parity_axis_label_not_displayable_use_csv")
     label = escape(title)
     linear = report.get("linear_reference")
+    comparison = report.get("model_comparison")
     axes = ["label", "prediction", "linear_prediction"] if linear else ["label", "prediction"]
+    if comparison:
+        axes.append("comparison_prediction")
     values = [row[k] for row in points for k in axes]
     lo, hi = min(values), max(values)
     span = hi - lo
@@ -370,6 +435,12 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         f'<text x="390" y="708">Reference {label}</text>',
         f'<text transform="translate(23 392) rotate(-90)">Predicted {label}</text>',
     ]
+    if comparison:
+        svg.append(
+            f'<text x="50" y="107" text-anchor="start" fill="#6b399e">A: {report["file_sha256"][:10]}'
+            f' · ◇ B: {comparison["file_sha256"][:10]} · B group MAE: '
+            f'{actual["comparison"]["group_mae"]:.5g} · ◆ outside: {comparison["comparison_outside_rows"]}</text>'
+        )
     if linear:
         name = str(linear["feature"]["name"])
         if not name.isprintable() or len(name) > 32:
@@ -402,14 +473,22 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         origin += f' · parent overlap: {row["parent_in_training"]} · element: {row["training_element_status"]}'
         if "csv_record_number" in row:
             origin += f' · CSV record: {row["csv_record_number"]}'
-        if linear:
-            other = 640 - 500 * ((row["linear_prediction"] - lo) / span)
-            fill = "#6b399e" if row["outside_linear_range"] else "none"
+        if linear or comparison:
+            prefix = "linear" if linear else "comparison"
+            other = 640 - 500 * ((row[prefix + "_prediction"] - lo) / span)
+            outside = row["outside_linear_range"] if linear else bool(row["comparison_outside_selected_features"])
+            fill = "#6b399e" if outside else "none"
+            details = (
+                f'outside linear range: {outside} · linear - label: {row["linear_prediction_minus_label"]:.6g}'
+                if linear else
+                f'B prediction: {row["comparison_prediction"]:.12g} · absolute error: '
+                f'{row["comparison_absolute_error"]:.12g} · B outside: {outside} · '
+                f'B index: {row["comparison_request_index"]} · A - B absolute error: {row["absolute_error_delta"]:.12g}'
+            )
             svg.append(
                 f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
                 f'fill="{fill}" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
-                f'outside linear range: {row["outside_linear_range"]} · '
-                f'linear - label: {row["linear_prediction_minus_label"]:.6g} · {origin}</title></path>'
+                f'{details} · {origin}</title></path>'
             )
         symbol = (
             '<path d="M0 -5L5 4H-5Z" fill="#b54413"/>' if row["outside_selected_features"] else
@@ -417,7 +496,9 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         )
         svg.append(
             f'<g transform="translate({x:.3f} {y:.3f})" opacity="0.75">'
-            f'<title>{escape(row["sample_id"])} · prediction - label: {row["prediction_minus_label"]:.6g} · {origin}</title>'
+            f'<title>{escape(row["sample_id"])} · prediction: {row["prediction"]:.12g} · '
+            f'prediction - label: {row["prediction_minus_label"]:.6g} · absolute error: '
+            f'{row["absolute_error"]:.12g} · {origin}</title>'
             f'{symbol}</g>'
         )
     return "".join(svg) + "</svg>"
