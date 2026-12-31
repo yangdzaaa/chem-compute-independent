@@ -297,3 +297,12 @@ def test_magnetism_preserves_conflicting_record_without_ranking(tmp_path, name, 
     assert all(r["delta_energy_ev"] is None for r in result["runs"])
     path.write_text(original)
     assert compare_spin_seeds(roots, [2], .002)["status"] == "compared"
+
+
+def test_collected_relaxation_rejects_conflicting_terminal_electronic_label(tmp_path):
+    _source(tmp_path, "relax")
+    log = tmp_path / "OSZICAR"
+    log.write_text(log.read_text().replace("DAV: 1", "DAV: 2"))
+    result = assess_directory(tmp_path, spec(), stage="relax", input_directory=tmp_path)
+    assert result["status"] == "blocked" and result["result_readable"]
+    assert "relaxation_oszicar_electronic_step_mismatch" in result["blockers"]

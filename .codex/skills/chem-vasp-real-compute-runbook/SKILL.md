@@ -392,6 +392,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 ```
 
 - 看 `diagnosis.iteration_limits`。旧 `nelm_limit_contacts` 是 OSZICAR 全部可解析周期，可能包含未结束的步。对照 `pending_electronic_steps` 与 OUTCAR 当前连续完整力表的 `force_frame_nelm_contacts`、`force_frame_explicit_scf_failures`、`force_frame_unknown_scf`。碰到 [NELM](https://vasp.at/wiki/index.php/NELM) 上限不代表未收敛；起步或输出未闭合时，先核实作业状态，再看下次更新。
+- 想知道触顶是否频繁，读 `iteration_limits.nelm_contact_review`。按 OUTCAR 当前参数段从末尾回溯连续完整力帧，断号即止。查看 `observed_frames`、`contact_fraction`、触顶后明确收敛/失败/未知的帧数和最近五次触顶的离子步号。未闭合的 OSZICAR 电子步不在分母中。优先使用 OUTCAR 的 NELM，只有缺失时才按 INCAR 估计。若 `configured_limit_differs` 为真，先核对提交时的输入；不要将 OSZICAR 全程计数和这段比例混用。无力帧、上限不明或电子步号异常时比例为 null。
+- 普通弛豫已结束却出现 `output_alignment_unverified`，查看 `convergence.evidence.blockers`。OSZICAR 步号重启、末行 F 不可读、同一末步的电子迭代序号与 OUTCAR 冲突，都应先找回同一次运行记录；仍可查看单文件力趋势。
 - 短报的 `diagnosis.trajectory_health.recent_force_frames` 最多五行。看移动原子和活动力峰值的序号（从 1 起）、位移、力与 SCF，结合 `progress` 复核震荡。不要拿冻结原子的总力替代活动力。需要完整轨迹时省略 `compact`。`restart_eligible` 仅表示有候选续算文件，不表示已停机或应重启。
 
 普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。若数值已收敛但结构不符，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。

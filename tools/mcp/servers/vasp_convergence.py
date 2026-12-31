@@ -19,6 +19,7 @@ from chem_compute_vasp.terminal_energy import (
     oszicar_conflicts,
     oszicar_matches,
     outcar_footer_conflicts,
+    relaxation_cycle_conflicts,
     xml_conflicts,
 )
 from chem_compute_vasp.text_output import (
@@ -606,18 +607,21 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         "runbook_summary": runbook_summary,
         "frequency_review": frequency_review,
         "output_trends": summarize_output_trends(outcar, oszicar),
-        "iteration_limits": vasp_iteration_limits(incar, oszicar, health),
+        "iteration_limits": vasp_iteration_limits(
+            incar, oszicar, health, outcar_limit=log.parameters.get("NELM"),
+        ),
     }
 
 
 def vasp_iteration_limits(
-    incar: dict[str, str], oszicar: JsonDict | None, health: JsonDict | None = None
+    incar: dict[str, str], oszicar: JsonDict | None, health: JsonDict | None = None,
+    *, outcar_limit: str | None = None,
 ) -> JsonDict:
     health = health or {}
     segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
     frames = segment["frames"][-segment["progress"]["observed_steps"]:] if segment else []
     iterations = [row["scf_iterations"] for row in frames]
-    observed = int_or_none((segment.get("parameters") or {}).get("NELM"))
+    observed = int_or_none((segment.get("parameters") or {}).get("NELM") if segment else outcar_limit)
     oszicar = oszicar or {}
     history = oszicar.get("electronic_history") or {}
     cycles = history.get("cycles") or []
@@ -627,7 +631,29 @@ def vasp_iteration_limits(
     limit = observed if observed is not None else nelm
     pending = oszicar.get("pending_electronic_steps", 0) if oszicar else None
     pending_iteration = (oszicar.get("last_electronic_step") or {}).get("iteration") if pending else None
+    review: JsonDict = {
+        "scope": "latest_contiguous_complete_force_blocks",
+        "limit": limit,
+        "source": "OUTCAR" if observed is not None else "INCAR" if nelm is not None else None,
+        "configured_limit_differs": observed != nelm if observed is not None and nelm is not None else None,
+        "observed_frames": len(frames),
+        "contact_fraction": None,
+    }
+    # The last printed electronic index is not itself a convergence flag. Preserve
+    # the SCF evidence for contacts even when a run has many early failures.
+    if limit and limit > 0 and frames and all(n is not None and 0 < n <= limit for n in iterations):
+        contacts = [row for row in frames if row["scf_iterations"] == limit]
+        review.update(
+            contact_fraction=len(contacts) / len(frames),
+            contacts_scf_converged=sum(row["scf_converged"] is True for row in contacts),
+            contacts_scf_failed=sum(row["scf_converged"] is False for row in contacts),
+            contacts_scf_unknown=sum(row["scf_converged"] is None for row in contacts),
+            recent_contact_iterations=[row["ionic_iteration"] for row in contacts[-5:]],
+        )
+    elif limit and limit > 0 and any(n is not None and n > limit for n in iterations):
+        review["reason"] = "printed_iteration_exceeds_limit"
     return {
+        "nelm_contact_review": review,
         "nelm_limit_contacts_scope": "all_parsed_oszicar_cycles_including_unfinished",
         "pending_electronic_steps": pending,
         "pending_at_configured_nelm": pending_iteration == nelm
@@ -758,6 +784,8 @@ def classify_vasp_convergence(
 
         issues.extend(static_output_alignment(outcar_summary, oszicar_summary))
     elif completed and (rows := oszicar_summary.get("ionic_steps")):
+        if not is_frequency and ibrion in {"1", "2", "3"}:
+            issues.extend(relaxation_cycle_conflicts(outcar_summary, oszicar_summary))
         if oszicar_summary.get("pending_electronic_steps"):
             issues.append("oszicar_newer_electronic_cycle_pending")
         if (step := outcar_summary.get("last_ionic_iteration")) and rows[-1]["step"] != step:
@@ -770,7 +798,7 @@ def classify_vasp_convergence(
         return {
             "status": "unknown",
             "mode": "output_alignment",
-            "evidence": {"blockers": issues, "outcar_completed": completed},
+            "evidence": {"blockers": list(dict.fromkeys(issues)), "outcar_completed": completed},
             "reason": ", ".join(issues),
         }
     health = outcar_summary.get("trajectory_health") or {}

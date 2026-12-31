@@ -151,3 +151,47 @@ def test_unfinished_oszicar_does_not_replace_a_closed_outcar_or_absent_file(tmp_
     assert out_only["failure_class"] == "converged"
     limits = out_only["diagnosis"]["iteration_limits"]
     assert limits["force_frame_nelm_contacts"] == 3 and limits["pending_electronic_steps"] is None
+
+
+def test_repeated_contacts_do_not_prove_failure_or_override_cross_log_conflicts(tmp_path, compute):
+    run_files(tmp_path, [.6, .5, .3, .25, .01])
+    initial = compute(tmp_path, compact=True)
+    assert initial["failure_class"] == "converged"
+    limits = initial["diagnosis"]["iteration_limits"]
+    review = limits["nelm_contact_review"]
+    assert review["contact_fraction"] == 1 and review["contacts_scf_converged"] == 5
+    assert review["contacts_scf_failed"] == review["contacts_scf_unknown"] == 0
+    log = tmp_path / "OSZICAR"
+    clean = log.read_text()
+    for bad, blocker in (
+        (clean.replace("2 F=", "1 F="), "oszicar_contains_restarted_segments"),
+        (clean.replace("5 F= -1.5", "5 F= ******"), "oszicar_final_energy_incomplete"),
+        (clean.replace("   2    -1.50", "   3    -1.50"), "relaxation_oszicar_electronic_step_mismatch"),
+    ):
+        log.write_text(bad)
+        result = compute(tmp_path, compact=True)
+        assert result["failure_class"] == "output_alignment_unverified"
+        d = result["diagnosis"]
+        assert d["convergence"]["status"] == "unknown"
+        assert blocker in d["convergence"]["evidence"]["blockers"]
+        assert d["trajectory_health"]["remaining_steps"]["status"] != "observed_converged"
+        assert d["iteration_limits"]["nelm_contact_review"] == review
+
+
+def test_nelm_observations_do_not_bridge_gaps_or_require_incar(tmp_path, compute):
+    run_files(tmp_path, [], stop="", pending=SCF)
+    (tmp_path / "INCAR").unlink()
+    first = compute(tmp_path, compact=True)["diagnosis"]["iteration_limits"]
+    assert first["outcar_observed_nelm"] == 2 and first["configured_nelm"] is None
+    assert first["nelm_contact_review"]["contact_fraction"] is None
+    run_files(tmp_path, [.6, .5, .3, .25, .2], stop="", pending=SCF, failures=(4,))
+    incar = tmp_path / "INCAR"
+    incar.write_text(incar.read_text().replace("NELM=2", "NELM=60"))
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("Iteration 4(", "Iteration 7(").replace("Iteration 5(", "Iteration 8("))
+    observed = compute(tmp_path, compact=True)["diagnosis"]["iteration_limits"]
+    review = observed["nelm_contact_review"]
+    assert review["source"] == "OUTCAR" and review["limit"] == 2 and review["configured_limit_differs"]
+    assert review["observed_frames"] == 2 and review["recent_contact_iterations"] == [7, 8]
+    assert review["contacts_scf_failed"] == review["contacts_scf_converged"] == 1
+    assert observed["pending_electronic_steps"] == 2

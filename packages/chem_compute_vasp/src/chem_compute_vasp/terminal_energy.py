@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_core.log_stream import scan_text_log
@@ -73,6 +74,26 @@ def oszicar_conflicts(outcar: JsonDict, row: JsonDict) -> list[str]:
     return issues
 
 
+def relaxation_cycle_conflicts(outcar: JsonDict, oszicar: JsonDict) -> list[str]:
+    """Match explicit terminal SCF labels, not the number of rows or a configured NELM."""
+    rows = oszicar.get("ionic_steps") or []
+    if not rows:
+        return []
+    issues: list[str] = []
+    if any(b["step"] <= a["step"] for a, b in pairwise(rows)):
+        issues.append("oszicar_contains_restarted_segments")
+    if rows[-1].get("free_energy") is None:
+        issues.append("oszicar_final_energy_incomplete")
+    step = outcar.get("last_ionic_iteration")
+    if oszicar.get("pending_electronic_steps") or not step or rows[-1]["step"] != step:
+        return issues
+    iteration = (oszicar.get("last_electronic_step") or {}).get("iteration")
+    expected = outcar.get("last_electronic_iteration")
+    if expected and iteration and expected != iteration:
+        issues.append("relaxation_oszicar_electronic_step_mismatch")
+    return issues
+
+
 def xml_conflicts(outcar: JsonDict, xml: JsonDict, prefix: str, *, free_tolerance: float = 1e-5) -> list[str]:
     issues = []
     for key, label in _CHANNELS.items():
@@ -103,6 +124,8 @@ def terminal_energy_review(
             issues.extend(xml_conflicts(outcar, xml, f"{prefix}_final_vasprun"))
         issues.extend(f"vasprun_final_{error}" for error in xml.get("energy_value_errors", []))
     rows = oszicar.get("ionic_steps")
+    if stage == "relax":
+        issues.extend(relaxation_cycle_conflicts(outcar, oszicar))
     if rows:
         row = rows[-1]
         records["OSZICAR"] = {"free_energy_ev": row["free_energy"], "energy_sigma0_ev": row["e0"]}
