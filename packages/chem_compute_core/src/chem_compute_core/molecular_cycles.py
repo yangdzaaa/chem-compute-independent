@@ -139,13 +139,19 @@ def _single_point_shifts(
             member.pop("single_point")
     if thermal != original:
         raise ValueError("single_point_thermal_sources_or_conditions_differ")
-    if not left["reactions"] or any("ts" not in row for row in left["reactions"]):
-        raise ValueError("matched_barrier_comparison_required")
+    if not left["reactions"] or any(
+        "reactants" not in row or "products" not in row or "delta_g_kj_mol" not in row
+        for row in left["reactions"]
+    ):
+        raise ValueError("matched_stoichiometric_reactions_required")
     pairs = list(zip(left["reactions"], right["reactions"], strict=True))
+    # A balanced net equation can share the sheet with a resolved pathway.
+    # Its SP shift is meaningful, but it supplies neither a TS nor a barrier.
+    barriers = [(a, b) for a, b in pairs if "ts" in a]
     return {
         "status": "compared", "single_point_model": model, "analysis_ids": [left["analysis_id"], right["analysis_id"]],
         "right_minus_left_kj_mol": {a["label"]: b["delta_g_kj_mol"] - a["delta_g_kj_mol"] for a, b in pairs},
-        **_barrier_shifts(pairs),
+        **(_barrier_shifts(barriers) if barriers else {}),
     }
 
 

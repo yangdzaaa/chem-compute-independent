@@ -630,3 +630,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 **复核过渡态。** `irc_endpoints` 的 `prepare.phase="frequency"` 已给 `optimization` 完整路径、段和两级摘要时，顶层不用再抄路径和段号；两处都填则必须一致。直接准备 `paths` 或 `endpoint` 时，若已知目标态，可带上 `prepare.irc` 的 `charge`、`multiplicity`；要核对顺序，同时传 `atomnos` 和 `prepare.parent_atom_map`（规范顺序对应日志从零计的原子下标）。回执 `source` 列出实际电荷、多重度和 `printed_atomnos`；映射用于核对，不重排输入。
 
 **反应物和产物已有归档。** 在 `reaction_free_energies` 的反应算例里，将各自 `ensemble_templates.thermal` 或 `.corrected` 下的 `parameters.species.molecule` 整项放到实际物种名下，补 `rmsd_angstrom`；不要同时传该物种的 `conformers`，也不要传 `ensemble_only:true`。保留相同的模型、温度与标准态约定，明确填写反应计量，TS 仍需独立虚频与 IRC 端点证据。比较单点校正前后时使用同一份归档，分别选原始和校正模板。图中保留归档及原始日志摘要。
+
+`compare_single_point` 可以比较同一组配平反应（含只求净反应自由能的行）。`plot_reaction:{"label":"反应名","compare":["thermal","corrected"]}` 按具体标签显示：没有声明 TS 时只画两端；有 TS 时才列正反向势垒。差值为右减左，单位 kJ/mol，反应式系数按填写值计算。声明了 TS 但证据不足时不要当成无势垒反应。

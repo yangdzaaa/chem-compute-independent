@@ -165,7 +165,8 @@ def _paired_levels(report: dict[str, Any], selection: dict[str, Any]) -> Scienti
     matches = [
         row for row in report.get("comparisons", [])
         if row["status"] == "compared" and [row["left"], row["right"]] == pair
-        and label in row.get("forward_barrier_shift_kj_mol", {})
+        and (label in row.get("forward_barrier_shift_kj_mol", {})
+             or (row.get("kind") == "single_point_correction" and label in row["right_minus_left_kj_mol"]))
     ]
     if len(matches) != 1:
         raise ValueError("plot_requires_unique_compared_barriers")

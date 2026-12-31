@@ -6734,6 +6734,51 @@ def test_archived_minima_feed_same_irc_composite_profile(analysis, engine):
         call(operation="reaction_free_energies", engine=engine, parameters=bad)["status"]
         == "blocked"
     )
+    # One resolved barrier and a balanced two-equivalent equation on
+    # the same sheet. Do not double the barrier or fabricate a TS.
+    mixed = deepcopy(paired)
+    for case in mixed["cases"]:
+        case["parameters"]["reactions"].append(
+            dict(label="twice", reactants={"reactant": 2}, products={"product": 2})
+        )
+
+    def overlay(label, suffix=""):
+        mixed["plot_reaction"]["label"] = label
+        graph_path = stem + "-mix-" + label + suffix + ".plot.json"
+        report = call(operation="reaction_free_energies", parameters=mixed, plot_path=graph_path)
+        assert report["plot"]["status"] == "saved", report["comparisons"]
+        figure = call(tool="visualization_scientific_plot", operation="load", path=graph_path)[
+            "document"
+        ]
+        return report, figure["datasets"]
+
+    both, steps = overlay("transfer")
+    assert len(steps) == 6
+    (difference,) = both["comparisons"]
+    assert difference["right_minus_left_kj_mol"] == pytest.approx(
+        {"transfer": -0.02 * KJ, "twice": -0.04 * KJ}
+    )
+    assert difference["forward_barrier_shift_kj_mol"] == pytest.approx({"transfer": 0.01 * KJ})
+    assert difference["reverse_barrier_shift_kj_mol"] == pytest.approx({"transfer": 0.03 * KJ})
+    _, steps = overlay("twice")
+    assert [d["points"][0]["y"] for d in steps] == pytest.approx([0, -0.02 * KJ, 0, -0.06 * KJ])
+    assert steps[3]["source"]["point_sources"]["left"]["coefficients"] == {"product": 2}
+    for case in mixed["cases"]:
+        case["parameters"]["reactions"].pop(0)
+        del case["parameters"]["species"]["ts"]
+    net, steps = overlay("twice", "-net")
+    assert len(steps) == 4 and "forward_barrier_shift_kj_mol" not in net["comparisons"][0]
+    call(operation="export_data", document=net, format="xlsx", output_path=stem + "-net.xlsx")
+    book = load_workbook(root / (stem + "-net.xlsx"), read_only=True)
+    h, left, right = book["Cycles"].values
+    assert (
+        left[h.index("forward_barrier_kj_mol")] is None
+        and right[h.index("reverse_barrier_kj_mol")] is None
+    )
+    assert right[h.index("delta_g_kj_mol")] == pytest.approx(-0.06 * KJ)
+    h, *terms = book["Reaction terms"].values
+    assert [v[h.index("signed_coefficient")] for v in terms] == [-2, 2, -2, 2]
+    book.close()
     # A different receipt with the same underlying logs may be valid on its
     # own but cannot be silently used as the baseline in this comparison.
     newer = root / (stem + "-new.json")
