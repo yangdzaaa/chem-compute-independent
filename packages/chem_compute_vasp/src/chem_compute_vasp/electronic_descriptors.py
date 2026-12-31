@@ -515,7 +515,7 @@ def doscar_observation(root, options, *, cache=None):
 def procar_xml_comparison(root, options, native, *, cache=None):
     import numpy as np
 
-    from chem_compute_vasp.electronic_bands import read_band_run, scf_reference
+    from chem_compute_vasp.electronic_bands import read_band_run, scf_reference, spinor_axis
 
     reference = options["compare_xml"]["source"]
     include_cartesian = options["compare_xml"].get("include_cartesian_magnetization", False)
@@ -574,12 +574,10 @@ def procar_xml_comparison(root, options, native, *, cache=None):
                     if all(v is not None for row in part for v in row):
                         evidence[axis] = part
             channels[label] = evidence
-        saxis = params.get("SAXIS") if spinor else None
-        if saxis is not None:
-            axis = np.asarray(saxis, dtype=float)
-            if axis.shape != (3,) or not np.isfinite(axis).all() or not np.any(axis):
-                raise ValueError("procar_xml_invalid_saxis")
-            saxis = axis.tolist()
+        try:
+            saxis = spinor_axis(run) if spinor else None
+        except ValueError as exc:
+            raise ValueError(f"procar_xml_{exc}") from exc
         fermi = scf_reference(run, dict(parent, path=str(parent_path))) if parent else run.efermi
         unchanged(stamps)
         return json.dumps({
@@ -590,7 +588,7 @@ def procar_xml_comparison(root, options, native, *, cache=None):
         }, allow_nan=False)
 
     key = [
-        "procar_xml.v4", reference["source_sha256"].lower(), selection, native["dimensions"],
+        "procar_xml.v5", reference["source_sha256"].lower(), selection, native["dimensions"],
         options.get("noncollinear", False), parent["source_sha256"].lower() if parent else None,
     ]
     xml = json.loads(cache.get(key, read) if cache else read())

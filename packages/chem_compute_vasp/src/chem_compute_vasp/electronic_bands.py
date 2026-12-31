@@ -525,6 +525,39 @@ def _reference_controls(run: Any) -> tuple[float, ...]:
     return controls
 
 
+def _same_spinor_frame(first: list[float] | None, second: list[float] | None) -> bool:
+    if first is None or second is None:
+        return first is second
+    # SAXIS fixes a direction, not a magnitude. Keep the sign and compare
+    # transversals relatively: even a small x,y pair can change the azimuth.
+    a, b = max(map(abs, first)), max(map(abs, second))
+    return all(
+        math.isclose(x / a, y / b, rel_tol=1e-6)
+        for x, y in zip(first, second, strict=True)
+    )
+
+
+def spinor_axis(run: Any) -> list[float] | None:
+    """Resolve explicit SAXIS only; never infer it from moments or components."""
+    axis = None
+    for source in (run.parameters, getattr(run, "incar", {})):
+        raw = source.get("SAXIS")
+        if raw is None:
+            continue
+        try:
+            values = [float(x) for x in raw]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid_saxis") from exc
+        if (isinstance(raw, str) or len(values) != 3 or not all(map(math.isfinite, values))
+                or not any(values)):
+            raise ValueError("invalid_saxis")
+        if axis is None:
+            axis = values
+        elif not _same_spinor_frame(axis, values):
+            raise ValueError("conflicting_saxis")
+    return axis
+
+
 def scf_reference(run, ref):
     from pathlib import Path
 
@@ -555,9 +588,14 @@ def scf_reference(run, ref):
         "LMETAGGA",
     ]
     keys += [
-        key for key in ("SAXIS", "IVDW", "LASPH")
+        key for key in ("IVDW", "LASPH")
         if key in p or key in run.parameters
     ]
+    if p.get("LSORBIT") or p.get("LNONCOLLINEAR"):
+        if not _same_spinor_frame(spinor_axis(parent), spinor_axis(run)):
+            raise ValueError("scf_method_mismatch")
+    elif "SAXIS" in p or "SAXIS" in run.parameters:
+        keys.append("SAXIS")
     # Equal EFIELD amplitudes do not establish a common potential if their
     # directions differ. EFIELD itself is checked by _reference_controls.
     scf_dipole, band_dipole = dipole_controls(parent), dipole_controls(run)
@@ -900,7 +938,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v12"
+                version = "analysis_bands.v13"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

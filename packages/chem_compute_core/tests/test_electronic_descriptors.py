@@ -677,7 +677,18 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             axis_missing = run(17)
             assert axis_missing["status"] == "partial"
             assert axis_missing["xml_comparison"]["cartesian_magnetization"]["reason"] == "xml_saxis_missing"
+            # Some XML writers put the explicit spinor direction only in INCAR.
+            def with_axis(source, xyz):
+                return source.replace("<incar/>", f'<incar><v name="SAXIS">{xyz}</v></incar>')
+
+            basis = absent_saxis.replace("</calculation>", eigen + projected + "</calculation>")
+            bind(with_axis(basis, "2 0 0"))
+            rotated = run(24)["xml_comparison"]
+            assert rotated["saxis_xml"] == [2, 0, 0]
+            assert rotated["cartesian_magnetization"] == comparison["cartesian_magnetization"]
             body = content.replace("</calculation>", eigen + projected + "</calculation>")
+            bind(with_axis(body, "0 0 1"))
+            assert run(25)["reason"] == "procar_xml_conflicting_saxis"
             changed_spin = body.replace("<r>0 -0.2</r>", "<r>0 -0.5</r>")
             bind(changed_spin)
             mismatch = run(18)["xml_comparison"]
@@ -700,6 +711,12 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             assert run(22)["reason"] == "scf_method_mismatch"
             options["compare_xml"]["scf"] = write(parent, content.replace('name="efermi">2', 'name="efermi">2.2').encode())
             assert run(23)["channels"] == matched["channels"]
+            spinor_parent = absent_saxis.replace('name="efermi">2', 'name="efermi">2.2')
+            for i, xyz in enumerate(("0 0 1", "-1 0 0"), 26):
+                options["compare_xml"]["scf"] = write(parent, with_axis(spinor_parent, xyz).encode())
+                assert run(i)["reason"] == "scf_method_mismatch"
+            options["compare_xml"]["scf"] = write(parent, with_axis(spinor_parent, "2 0 0").encode())
+            assert run(28)["xml_comparison"]["fermi_reference_status"] == "matched_static_scf"
     finally:
         server.kill()
         server.wait()
