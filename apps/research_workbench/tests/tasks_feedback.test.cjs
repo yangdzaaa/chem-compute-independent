@@ -767,3 +767,37 @@ test("unresolved recovery after reopening is a warning, not success or permissio
     assert.equal(sent[0].arguments.new_task_id,"deliberate");
   } finally { confirmAction = () => false; }
 });
+
+test("multi-job review and filters include live and failed siblings without permitting recovery", async () => {
+  const { categories } = compile("hub-pane", name => name === "./task-presentation" ? presentation : {});
+  const task = (task_id, states) => ({
+    task_id, engine:"orca", job_ids:["510_1","510_2","510_3"],
+    available_actions:["collect","recover"],scheduler_terminal_confirmed:true,
+    scheduler:{state:"COMPLETED",members:states.map((state,i)=>({
+      job_id:"510_"+(i+1), state, terminal:["COMPLETED","TIMEOUT"].includes(state),
+      observation:state==="UNKNOWN"?"unobserved":"confirmed"
+    }))}
+  });
+  const mixed = task("mixed",["COMPLETED","RUNNING","TIMEOUT"]);
+  const partial = task("partial",["COMPLETED","UNKNOWN","PENDING"]);
+  const complete = task("complete",Array(3).fill("COMPLETED"));
+  assert.deepEqual([...categories(mixed)],["running","failed","attention"]);
+  assert.deepEqual([...categories(partial)],["pending","attention"]);
+  assert.deepEqual([...categories(complete)],[]);
+  for (const action of ["collect","recover"]) {
+    assert.match(presentation.taskActionReason(mixed,action),/未结束/);
+    assert.match(presentation.taskActionReason(task("missing",["COMPLETED","UNKNOWN","COMPLETED"]),action),/未核实/);
+    assert.equal(presentation.taskActionReason(complete,action),"");
+  }
+  const api = {get:async()=>({tasks:[mixed,partial,complete]})};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.refresh();
+  await pane.selectTask("mixed");
+  assert.match(pane.detail.textContent,/作业组 · 已完成 1 · 运行中 1 · 超时 1/);
+  assert.match(pane.list.textContent,/已完成 1 · 运行中 1 · 超时 1/);
+  assert.match(pane.list.textContent,/未观测 1/);
+  pane.collectionFilters.get("中断与恢复").onclick();
+  assert.match(pane.compareTable.textContent,/510_3 超时.*仍有作业未结束/);
+  assert.match(pane.compareTable.textContent,/成员状态待核对/);
+  assert.doesNotMatch(pane.compareTable.textContent,/complete|可核对恢复来源/);
+});

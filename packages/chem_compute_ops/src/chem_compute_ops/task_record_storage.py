@@ -268,3 +268,45 @@ def stored_result(result: JsonDict) -> JsonDict:
         return value
 
     return cast(dict[str, Any], clean(result))
+
+
+def scheduler_member_fields(jobs: list[str], observation: JsonDict) -> JsonDict:
+    """Project a single recorded Slurm sample, never infer siblings from the first job."""
+    if len(jobs) < 2:
+        return {}
+    from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+
+    from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
+
+    ids = list(map(str, jobs))
+    observed = observation.get("job_ids")
+    order = list(map(str, observed)) if isinstance(observed, list) else []
+    states = observation.get("scheduler_states")
+    scoped = len(set(ids)) == len(ids) == len(order) and set(ids) == set(order)
+    # A partial observation is globally unverified. Only its individually
+    # confirmed slots are useful, and only alongside the same keyed raw rows.
+    vector = isinstance(states, list) and len(states) == len(order)
+    by_id = dict(zip(order, states, strict=True)) if vector else {}
+    verified = observation.get("scheduler_identity_verified")
+    scoped = scoped and (states is None or vector) and (
+        verified is True or (verified is False and vector and "UNKNOWN" in states)
+    )
+    snapshot = (observation.get("scheduler") or {}).get("jobs") or {}
+    lookup = snapshot.get("lookup_by_job") or {}
+    errors = snapshot.get("errors_by_job") or {}
+    members = []
+    for job in ids:
+        row = lookup.get(job)
+        state = confirmed_slurm_state(row)
+        confirmed = bool(
+            scoped and isinstance(row, dict) and state and state != "UNKNOWN" and job not in errors
+            and str(row.get("JobId") or row.get("JobID") or job) == job
+            and by_id.get(job, state) == state
+        )
+        members.append({
+            "job_id": job,
+            "state": state if confirmed else "UNKNOWN",
+            "observation": "confirmed" if confirmed else "unverified" if row else "unobserved",
+            "terminal": confirmed and (state in SLURM_TERMINAL_STATES or state == "PREEMPTED"),
+        })
+    return {"members": members}

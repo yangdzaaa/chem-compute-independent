@@ -30,7 +30,7 @@ from chem_compute_core.durable_state import (
 )
 from chem_compute_core.local_process import process_is_alive
 
-from chem_compute_ops.task_record_storage import TASK_SCOPE
+from chem_compute_ops.task_record_storage import TASK_SCOPE, scheduler_member_fields
 from chem_compute_ops.workbench_catalog import is_expired_development_project
 from chem_compute_ops.workbench_endpoint import endpoint_fields, review_fields, with_endpoints
 
@@ -750,8 +750,8 @@ class WorkbenchService:
             raise ValueError("recovery_parent_identity_required")
         if supplied.get("task_id") and callable(task_reader):
             record = task_reader(str(supplied["task_id"]))
-            if parent_calculation_id is not None and (record or {}).get("calculation_id") != parent_calculation_id:
-                raise ValueError("recovery_parent_changed")
+            if action == "recover" and (blocker := _recovery_blocker(record, parent_calculation_id)):
+                raise ValueError(blocker)
             if record:
                 from .project_task_store import CONTEXT_FIELDS
 
@@ -892,9 +892,12 @@ class WorkbenchService:
             # Another run may have replaced the parent while this request waited.
             parent = arguments.pop("_parent_calculation_id", None)
             read_task = getattr(project.application, "task", None)
-            if parent and (not callable(read_task) or
-                           (read_task(arguments["task_id"]) or {}).get("calculation_id") != parent):
-                result: dict[str, Any] = {"status": "blocked", "blockers": ["recovery_parent_changed"]}
+            blocker = None
+            if action == "recover" and arguments.get("task_id"):
+                record = read_task(arguments["task_id"]) if callable(read_task) else None
+                blocker = _recovery_blocker(record, parent)
+            if blocker:
+                result: dict[str, Any] = {"status": "blocked", "blockers": [blocker]}
             else:
                 result = project.application.call(action, arguments)
             uncertain = (
@@ -1000,6 +1003,20 @@ def observation_is_stale(observed_at: Any, monitor_seconds: float) -> bool:
     return not 0 <= age <= max(90, monitor_seconds * 3)
 
 
+def _recovery_blocker(record: dict[str, Any] | None, parent: str | None) -> str | None:
+    if parent and (record or {}).get("calculation_id") != parent:
+        return "recovery_parent_changed"
+    if not record or len(record.get("job_ids") or []) < 2:
+        return None
+    observation = record.get("last_observation") or (record.get("operation_results") or {}).get("status") or {}
+    group = scheduler_member_fields(record["job_ids"], observation)
+    if (not record.get("scheduler_terminal_confirmed")
+            or (record.get("last_observation_attempt") or {}).get("retained_previous")
+            or not all(row["terminal"] for row in group["members"])):
+        return "scheduler_members_not_terminal_confirmed"
+    return None
+
+
 def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_seconds: float) -> dict[str, Any] | None:
     """Keep the response small; no input, output, parser-array or log hydration."""
     raw_record = payload.get("record")
@@ -1039,6 +1056,7 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
             "scientific_qualification": record.get("qualification_ceiling") or "not_qualified",
             "blockers": list(record.get("blockers") or []),
             "scheduler": {"state": state, "job_id": first, "cluster": context.get("target"),
+                **scheduler_member_fields(jobs, observation),
                 "observed_at": observed_at, "stale": stale, "source": "recorded_observation",
                 "partition": raw_job.get("Partition") or "Not provided", "nodes": raw_job.get("NodeList") or "Not provided",
                 "requested": resources.get("requested") or context.get("resources") or "Not provided",

@@ -29,17 +29,17 @@ def hub(tmp_path, monkeypatch):
     return service, config
 
 
-def _seed_record(project, *, target, cpu, task_id="same-task"):
+def _seed_record(project, *, target, cpu, task_id="same-task", extra=None):
     prefix = hashlib.sha256(str(project.root).encode()).hexdigest()
     store = project.application.durable_store
     store.compare_and_set(DurableStateWriteRequest(
         key=DurableStateKey(scope="daily_task", entity_id=prefix + ":" + task_id),
         schema_ref="chem_compute.task-authority.v1", expected_revision=0,
         payload={"task_id": task_id, "record": {"task_id": task_id,
-            "project_root": str(project.root), "status": "prepared", "lifecycle_stage": "prepared",
+            "project_root_sha256": prefix, "project_root": str(project.root), "status": "prepared", "lifecycle_stage": "prepared",
             "context": {"display_name": project.root.name, "backend": "remote", "target": target,
                 "engine": "vasp", "resources": {"ntasks": cpu}},
-            "operation_results": {"analyze": {"huge_grid": [1] * 1000}}}},
+            "operation_results": {"analyze": {"huge_grid": [1] * 1000}}, **(extra or {})}},
         recorded_at=datetime.now(UTC)))
 
 
@@ -519,3 +519,46 @@ def test_overview_revalidates_authority_and_monitor_before_304(hub, monkeypatch)
         data["project_errors"] = [{"project_id": "first", "error": "permission_denied"}]
         error = client.get("/api/tasks", headers=headers)
         assert "etag" not in error.headers and error.json() == data
+
+
+def test_recorded_members_are_scoped_to_one_sample_and_not_first_job(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "multi"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    jobs = ["510_1", "510_2", "510_3"]
+    lookup = {key: {"JobId": key, "JobState": state}
+              for key, state in zip(jobs, ["COMPLETED", "RUNNING", "TIMEOUT"], strict=True)}
+    lookup["510_4"] = {"JobState": "NODE_FAIL"}
+    sample = {"job_ids": jobs[::-1], "scheduler_states": ["TIMEOUT", "RUNNING", "COMPLETED"],
+              "scheduler_identity_verified": True, "scheduler": {"jobs": {"lookup_by_job": lookup}}}
+    _seed_record(project, target="offline", cpu=1, extra={"job_ids": jobs, "last_observation": sample})
+    monkeypatch.setattr(service, "start", lambda: None)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        for url in ("/api/tasks", f"/api/projects/{project.id}/tasks/"):
+            response = client.get(url)
+            assert response.status_code == 200, response.text
+            members = response.json()["tasks"][0]["scheduler"]["members"]
+            assert [row["job_id"] for row in members] == jobs
+            assert [row["state"] for row in members] == ["COMPLETED", "RUNNING", "TIMEOUT"]
+            assert [row["terminal"] for row in members] == [True, False, True]
+
+
+def test_unverified_member_cannot_become_a_failure_or_confirm_termination():
+    from chem_compute_ops.task_record_storage import scheduler_member_fields
+
+    jobs = ["510_1", "510_2", "510_3"]
+    rows = {"510_1": {"JobState": "COMPLETED"}, "510_2": {"JobState": "NODE_FAIL"}}
+    errors = {"510_2": {"failure_class": "scheduler_job_identity_mismatch"}}
+    sample = {"job_ids": jobs, "scheduler_states": ["COMPLETED", "UNKNOWN", "UNKNOWN"],
+              "scheduler_identity_verified": False,
+              "scheduler": {"jobs": {"lookup_by_job": rows, "errors_by_job": errors}}}
+    members = scheduler_member_fields(jobs, sample)["members"]
+    assert [row["observation"] for row in members] == ["confirmed", "unverified", "unobserved"]
+    assert [row["state"] for row in members] == ["COMPLETED", "UNKNOWN", "UNKNOWN"]
+    assert scheduler_member_fields(jobs[:1], sample) == {}
+    for order in (jobs[1:], [*jobs[:2], "510_4"], [*jobs[:2], "510_1"]):
+        assert not any(row["terminal"] for row in scheduler_member_fields(jobs, {**sample, "job_ids": order})["members"])
+    for row in ({"JobState": "RUNNING"}, {"JobId": "510_3", "JobState": "COMPLETED"}):
+        rows["510_1"] = row
+        assert scheduler_member_fields(jobs, sample)["members"][0]["state"] == "UNKNOWN"

@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -27,7 +27,10 @@ const interrupted = new Set(["failed", "failure", "timeout", "out_of_memory", "n
 
 // A failed query (including a transport timeout) is not a failed calculation.
 function interruption(task: Task): string {
-  const state = [task.backend === "local" ? task.local_process_status : task.scheduler?.state,
+  const group = jobGroup(task);
+  if (group && !task.submission_uncertain && (group.failures.length || group.uncertain))
+    return [group.failures.join(" · "), group.uncertain && "成员状态待核对"].filter(Boolean).join(" · ");
+  const state = [group ? undefined : task.backend === "local" ? task.local_process_status : task.scheduler?.state,
     task.phase, task.stage, task.status].map(value => String(value || "").toLowerCase().split(/[+ ]/)[0])
     .find(value => interrupted.has(value));
   const codes = task.task_card?.failure_codes;
@@ -267,7 +270,7 @@ export class TasksPane {
     if (!words[0]) return this.collection ? this.tasks.filter(t => matchesCollection(t, this.collection)) : this.tasks;
     return this.tasks.filter(t => {
       if (!matchesCollection(t, this.collection)) return false;
-      const fields = [collectionLabel(t), interruption(t), ...(t.task_card?.failure_codes || []), this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
+      const fields = [collectionLabel(t), interruption(t), jobGroup(t)?.details, ...(t.task_card?.failure_codes || []), this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
         t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
         t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review), formatEndpointReview(t)].join(" ").toLowerCase();
       return words.every(word => fields.includes(word));
@@ -300,6 +303,9 @@ export class TasksPane {
     const warning = this.recoveryWarning(task);
     if (warning) return warning;
     if (operation?.envelope.status === "uncertain" || task.submission_uncertain) return "先核对原操作回执，勿重复提交";
+    const group = jobGroup(task);
+    if (group?.reason) return group.reason;
+    if (group?.members.some(row => row.state === "CANCELLED")) return "先核对取消原因";
     if (task.backend !== "local" && task.scheduler?.identity_verified === false) return "先核对作业归属";
     if (task.backend !== "local" && task.scheduler?.query_status === "failed") return "上次查询未成功，先核实状态";
     if (!(task.backend === "local" ? task.local_terminal_confirmed : task.scheduler_terminal_confirmed))
@@ -507,11 +513,11 @@ export class TasksPane {
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
-      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : formatStatus(listedState)}`;
+      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : jobGroup(task)?.summary || formatStatus(listedState)}`;
       if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
       const collection = collectionLabel(task);
       if (collection) button.textContent += " · " + collection;
-      button.title = rawValue(listedState) || "";
+      button.title = jobGroup(task)?.details || rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
       button.onclick = () => this.choose(task);
       this.list.append(button);
@@ -559,6 +565,11 @@ export class TasksPane {
     else if (["unknown", "not provided", ""].includes(String(observation.state || observation.scheduler_state || task.scheduler_state || "").toLowerCase()) && (observation.job_id || task.job_id)) observationNotice.textContent = "尚未取得该作业的有效调度器状态。";
     if (queryDiagnostics && formatDiagnostic(queryDiagnostics) !== "未提供") observationNotice.textContent += ` ${formatDiagnostic(queryDiagnostics)}`;
     if (!local && observationNotice.textContent) scheduler.append(observationNotice);
+    const group = jobGroup(task);
+    if (group) {
+      this.addFields(scheduler, [["成员状态", group.summary], ["逐项作业记录", group.details]]);
+      const first = document.createElement("h4"); first.textContent = "首项作业记录（非整组）"; scheduler.append(first);
+    }
     const schedulerFields: [string, unknown, unknown?][] = local ? [
       ["本机运行标识", task.local_run_id],
       ["进程状态", formatStatus(task.local_process_status), task.local_process_status],
@@ -629,6 +640,7 @@ export class TasksPane {
     const jobId = observation.job_id || task.job_id;
     headline.textContent = snapshotOnly(task) ? "VASP · 文件快照" :
       local ? `本机运行 · ${formatStatus(task.phase || task.local_process_status || task.status)}` :
+      group ? `作业组 · ${group.summary} · ${formatLocalTime(observation.observed_at || observation.updated_at)}` :
       !jobId ? formatStatus(task.phase || task.status) :
       `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);

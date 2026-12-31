@@ -364,6 +364,10 @@ export function formatDiagnostic(value: unknown): string {
 
 /** Existing backend action admission, expressed at the action's location. */
 export function taskActionReason(task: Record<string, any>, action: string): string {
+  if (action === "collect" || action === "recover") {
+    const reason = jobGroup(task)?.reason;
+    if (reason) return reason;
+  }
   const explicit = task.action_reasons?.[action];
   if (explicit) return formatDiagnostic(explicit);
   if (action === "submit" && task.submission_uncertain) return "提交结果待确认，请先核对原提交。";
@@ -689,4 +693,34 @@ export function formatMonitor(value: unknown): string {
   const deadline = absent(monitor.deadline) ? undefined : `截至 ${formatLocalTime(monitor.deadline)}`;
   const parts = [status, stale, deadline].filter(Boolean);
   return parts.length ? parts.join(" · ") : "已记录监控信息";
+}
+
+/** A member's terminal state describes scheduling only, not scientific success. */
+type Member = { job_id: string; observation: string; state: string; terminal: boolean };
+export function jobGroup(task: Record<string, any>) {
+  const ids = task.job_ids;
+  if (task.backend === "local" || !Array.isArray(ids) || ids.length < 2) return;
+  const rows = task.scheduler?.members;
+  const members: Member[] = ids.map((id, index) => {
+    const row = rows?.[index];
+    return row?.job_id === String(id) ? row :
+      { job_id: String(id), observation: "unobserved", state: "UNKNOWN", terminal: false };
+  });
+  const counts = new Map<string, number>(), failures: string[] = [];
+  let active = false, uncertain = false;
+  const details = members.map(row => {
+    const known = row.observation === "confirmed";
+    const label = known ? formatStatus(row.state) : row.observation === "unobserved" ? "未观测" : "未核实";
+    counts.set(label, 1 + (counts.get(label) || 0));
+    const text = row.job_id + " " + label;
+    if (!known) uncertain = true;
+    else if (!row.terminal) active = true;
+    else if (row.state !== "COMPLETED") failures.push(text);
+    return text;
+  }).join(" · ");
+  const summary = [...counts].map(([label, count]) => label + " " + count).join(" · ");
+  const reason = active ? "仍有作业未结束，先等待并查询状态" :
+    uncertain ? "成员状态未核实，先查询状态" :
+    task.scheduler?.query_status === "failed" ? "上次查询未成功，先核实状态" : "";
+  return { summary, details, members, failures, uncertain, reason };
 }

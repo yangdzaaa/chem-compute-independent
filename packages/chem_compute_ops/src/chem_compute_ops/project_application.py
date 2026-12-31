@@ -50,6 +50,7 @@ from chem_compute_ops.task_record_storage import (
     apply_record_changes,
     incomplete_collection_names,
     observation_failed,
+    scheduler_member_fields,
     task_record_ref,
 )
 
@@ -791,6 +792,7 @@ class ProjectApplication:
                         actions.remove(action)
                     action_reasons[action] = reason
             scheduler = {"cluster": context.get("target"), "job_id": first_job,
+                **scheduler_member_fields(jobs, observed),
                 "state": raw_job.get("JobState") or observed.get("status") or "Not provided",
                 "reason": raw_job.get("Reason") or "Not provided", "source": raw_job.get("detail_source") or "scontrol/sacct",
                 "observed_at": observed.get("observed_at"), "partition": raw_job.get("Partition") or "Not provided",

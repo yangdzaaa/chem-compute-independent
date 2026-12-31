@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
+import { jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
@@ -13,15 +13,17 @@ function hasSchedulerEvidence(task: HubTask): boolean {
   return (Array.isArray(task.job_ids) && task.job_ids.length > 0) || known(task.job_id) || known(record.job_id) || known(record.observed_at || record.updated_at || task.observed_at)
     || known(record.state || record.scheduler_state);
 }
-function categories(task: HubTask): Filter[] {
+export function categories(task: HubTask): Filter[] {
   const record = observation(task), schedulerState = record.state || record.scheduler_state;
   const state = String(task.backend === "local" ? task.local_process_status || task.stage || task.status :
     schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "").split("+")[0].toLowerCase();
+  const group = jobGroup(task);
+  const states = group ? group.members.map(item => item.state.toLowerCase()) : [state];
   const result: Filter[] = [];
-  if (["running", "completing", "r", "cg"].includes(state)) result.push("running");
-  if (["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state)) result.push("pending");
-  if (["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(state)) result.push("failed");
-  if (task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (states.some(state => ["running", "completing", "r", "cg"].includes(state))) result.push("running");
+  if (states.some(state => ["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state))) result.push("pending");
+  if (group ? group.failures.length : ["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(state)) result.push("failed");
+  if (group?.uncertain || group?.failures.length || task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -57,7 +59,7 @@ export class HubPane {
     const heading = document.createElement("h1"); heading.textContent = "全部项目 / 运行中任务";
     const hint = document.createElement("p"); hint.className = "wb-help"; hint.textContent = "Agent 新建的项目会自动出现在这里；也可添加本机已有目录。状态来自已记录的调度器观察，采样时间在各任务中列出。项目文件、未保存草稿和任务历史保持独立。";
     const toolbar = document.createElement("div"); toolbar.className = "wb-hub-toolbar";
-    this.search.type = "search"; this.search.placeholder = "搜索项目、路径、任务或引擎"; this.search.setAttribute("aria-label", "搜索全部项目与任务"); this.search.oninput = () => this.render(true);
+    this.search.type = "search"; this.search.placeholder = "搜索项目、路径、任务、作业号或引擎"; this.search.setAttribute("aria-label", "搜索全部项目与任务"); this.search.oninput = () => this.render(true);
     const reload = document.createElement("button"); reload.textContent = "刷新总览"; reload.onclick = () => void refresh();
     const add = document.createElement("button"); add.textContent = "添加本地项目"; add.onclick = () => this.showAdd(); toolbar.append(this.search, reload, add);
     const addTitle = document.createElement("summary"); addTitle.textContent = "添加本机已有目录";
@@ -126,7 +128,7 @@ export class HubPane {
       return priority(a) - priority(b) || taskTime(b).localeCompare(taskTime(a));
     });
     const matches = sorted.filter(task => (this.filter === "all" || filters.get(task)?.includes(this.filter)) &&
-      contains([task.project_name, task.project_root, task.title, taskId(task), taskEngine(task), formatEndpointReview(task)].join(" ")));
+      contains([task.project_name, task.project_root, task.title, taskId(task), taskEngine(task), task.job_id, jobGroup(task)?.details, formatEndpointReview(task)].join(" ")));
     for (const task of matches.filter(available)) this.tasksNode.append(this.taskCard(task, source.get(task)));
     if (!this.tasksNode.childElementCount) { const note = document.createElement("p"); note.className = "wb-hub-empty"; note.textContent = this.readError ? "本次读取未完成，尚不能确定项目或任务是否为空。可刷新重试，已打开的草稿继续保留。" : this.projects.length ? this.overview.project_errors?.length ? "可读取项目中暂无匹配任务；上方列出了未完成的项目读取。" : "暂无匹配任务。进入项目可查看文件或准备新计算。" : "尚未发现项目。添加本机已有目录后即可使用，Agent 的新项目也会自动出现。"; this.tasksNode.append(note); }
     const historical = matches.filter(task => !available(task));
@@ -145,7 +147,7 @@ export class HubPane {
       for (const task of latest) {
         const link = document.createElement("button"); link.className = "wb-hub-recent-task";
         const status = task.status || task.stage || task.phase;
-        link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : formatStatus(status)}`;
+        link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : jobGroup(task)?.summary || formatStatus(status)}`;
         link.title = rawValue(status) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`;
         link.onclick = () => this.open(project, taskId(task)); link.disabled = project.availability === "unavailable";
         card.append(link);
@@ -165,14 +167,15 @@ export class HubPane {
     const requested = record.requested || record.requested_resources || task.resources, allocated = record.allocated || record.allocated_resources;
     const qualification = task.scientific_qualification || task.qualification_ceiling || task.qualification;
     const local = task.backend === "local";
+    const group = jobGroup(task);
     const values: [string, unknown, unknown?][] = [
       ["状态", snapshotOnly(task) ? "文件快照" : formatStatus(stage), stage],
       local ? ["本机运行", unsubmitted && !task.local_run_id && !task.local_process_status
         ? "尚无本机运行记录" : [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
-        ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
+        group ? ["调度器 / 作业", group.summary, group.details] : ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
       ["最近更新", formatLocalTime(task.updated_at), task.updated_at],
-      ["申请 / 分配资源", `${formatResource(requested)} / ${formatResource(allocated)}`, { requested, allocated }],
-      ["运行时长 / 时限", [formatDuration(record.elapsed ?? record.run_time), formatDuration(record.time_limit)].map(missing).join(" / "), { elapsed: record.elapsed ?? record.run_time, time_limit: record.time_limit }],
+      [group ? "首项申请 / 分配" : "申请 / 分配资源", `${formatResource(requested)} / ${formatResource(allocated)}`, { requested, allocated }],
+      [group ? "首项时长 / 时限" : "运行时长 / 时限", [formatDuration(record.elapsed ?? record.run_time), formatDuration(record.time_limit)].map(missing).join(" / "), { elapsed: record.elapsed ?? record.run_time, time_limit: record.time_limit }],
       local ? ["最近监控成功时间", formatLocalTime(task.monitor?.last_success_at), task.monitor?.last_success_at] :
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]

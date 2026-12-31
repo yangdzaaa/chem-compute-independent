@@ -639,3 +639,29 @@ def test_interrupted_recovery_remains_visible_for_exact_parent_and_child(setup, 
         application.call = lambda *a: pytest.fail("queued work retargeted to a different parent")
         worker(*args)
         assert store.get(explicit.json()["operation_id"])["result"]["blockers"] == ["recovery_parent_changed"]
+
+
+def test_recovery_rechecks_each_scheduler_member_when_work_leaves_queue(setup, monkeypatch):
+    service, project, application = setup
+    jobs = ["510_1", "510_2"]
+    rows = {job: {"JobId": job, "JobState": "COMPLETED"} for job in jobs}
+    sample = {"job_ids": jobs, "scheduler_states": ["COMPLETED", "COMPLETED"], "scheduler_identity_verified": True,
+              "scheduler": {"jobs": {"lookup_by_job": rows}}}
+    record = {"task_id": "one", "calculation_id": "calc.first", "context": {"engine": "orca"},
+              "job_ids": jobs, "scheduler_terminal_confirmed": True, "last_observation": sample}
+    application.task = lambda key: record
+    application.call = lambda *a: pytest.fail("member resumed during queue wait")
+    queued = []
+    monkeypatch.setattr(service, "start", lambda: None)
+    monkeypatch.setattr(service._executor, "submit", lambda *args: queued.append(args))
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/one/recover"
+        request = {"parent_calculation_id": "calc.first", "arguments": {"request_id": "one-recovery"}}
+        receipt = client.post(url, json=request).json()
+        sample["scheduler_states"][1] = rows["510_2"]["JobState"] = "RUNNING"
+        assert client.post(url, json={"arguments": {"request_id": "other"}}).status_code == 400
+        assert len(queued) == 1
+        worker, *args = queued[0]
+        worker(*args)
+        result = service.operations[project.id].get(receipt["operation_id"])["result"]
+        assert result["blockers"] == ["scheduler_members_not_terminal_confirmed"]
