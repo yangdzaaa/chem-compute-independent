@@ -30,6 +30,20 @@ def _estimates(result: JsonDict) -> tuple[str, str, list[JsonDict]]:
     order = native["result_state_indices"]
     states = native["lambda_states"]
     rows = []
+    if result["method"] == "ti" and "active_components" in result["uncertainty"]:
+        for window in result["uncertainty"]["windows"]:
+            for name, component in window["components"].items():
+                rows.append(
+                    dict(
+                        state=window["state_index"],
+                        x=window["state_index"],
+                        value_kj_mol=component["mean_kj_mol"],
+                        error_kj_mol=component["sem_kj_mol"],
+                        series=name,
+                        error_kind="block SEM" if component["sem_kj_mol"] is not None else None,
+                    )
+                )
+        return "Native state", "Mean partial derivative", rows
     if result["method"] == "ti":
         for state, w in zip(order, result["uncertainty"]["windows"], strict=True):
             rows.append(
@@ -106,7 +120,7 @@ def write_dhdl_report(
                     dict(
                         x=r["x"],
                         y=r["value_kj_mol"],
-                        point_id=f"state-{r['state']}",
+                        point_id=f"series-{index}-state-{r['state']}",
                         error=r["error_kj_mol"],
                     )
                     for r in rows
@@ -157,6 +171,28 @@ def write_dhdl_report(
         ("dhdl.png", render_plot(plot, dpi=160)),
     ]
     order = native["result_state_indices"]
+    if method == "TI" and "active_components" in result["uncertainty"]:
+        components = result["uncertainty"]["active_components"]
+        edges = []
+        for segment in result["uncertainty"]["segments"]:
+            edges.append(
+                dict(
+                    from_state=segment["from_state"],
+                    to_state=segment["to_state"],
+                    **{
+                        f"step_{name}": value
+                        for name, value in zip(components, segment["delta_lambda"], strict=True)
+                    },
+                    **{
+                        f"delta_{name}_kj_mol": value
+                        for name, value in zip(
+                            components, segment["component_delta_kj_mol"], strict=True
+                        )
+                    },
+                    delta_kj_mol=segment["delta_kj_mol"],
+                )
+            )
+        files.append(("path-segments.csv", _table(edges)))
     if method == "MBAR":
         matrices = []
         targets = set(result["target_state_indices"])

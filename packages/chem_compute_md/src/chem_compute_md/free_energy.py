@@ -6,13 +6,19 @@ import hashlib
 import math
 import os
 from itertools import pairwise
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from chem_compute_core.runtime_support import JsonDict
+from numpy.typing import NDArray
 from scipy.optimize import brentq
 from scipy.sparse.csgraph import connected_components
 from scipy.special import expit, logsumexp
 
 from chem_compute_md.time_statistics import check_cadence, within_gap_limit
+
+if TYPE_CHECKING:
+    from .gromacs_dhdl import DhdlWindow
 
 R_KJ_MOL_K = 0.00831446261815324
 
@@ -25,7 +31,7 @@ class FreeEnergyIdentifiabilityError(ValueError):
         self.diagnostic = diagnostic
 
 
-def _array(values, name, maximum=250_000):
+def _array(values: Any, name: str, maximum: int = 250_000) -> NDArray[np.float64]:
     data = np.asarray(values, dtype=float)
     if data.ndim != 1 or not 2 <= len(data) <= maximum or not np.isfinite(data).all():
         raise ValueError(f"{name} requires 2-{maximum} finite samples")
@@ -146,7 +152,7 @@ def _ti(x, y, blocks):
     return delta, result
 
 
-def _ti_window(window, blocks):
+def _ti_window(window: JsonDict, blocks: int | None) -> JsonDict:
     from scipy.integrate import cumulative_trapezoid
 
     time = _array(window["time_ps"], "TI window time_ps")
@@ -205,9 +211,25 @@ def _ti_window(window, blocks):
     )
 
 
-def _timed_ti(windows, blocks, *, native_order=False):
+def _ti_interval(
+    result: JsonDict, delta: float, variances: NDArray[np.float64], blocks: int
+) -> None:
     from scipy.stats import t
 
+    sem = float(np.sqrt(variances.sum()))
+    half = 0.0
+    if sem:
+        proportions = variances / variances.sum()
+        degrees_of_freedom = (blocks - 1) / np.dot(proportions, proportions)
+        half = sem * float(t.ppf(0.975, degrees_of_freedom))
+    result.update(
+        status="descriptive_independent_window_blocks",
+        sem_kj_mol=sem,
+        ci95_kj_mol=[delta - half, delta + half],
+    )
+
+
+def _timed_ti(windows, blocks, *, native_order=False):
     # GROMACS defines the direction via state indices. SciPy integrates signed
     # intervals in that order, including a decreasing lambda schedule.
     ordered = windows if native_order else sorted(windows, key=lambda window: window["lambda"])
@@ -220,21 +242,75 @@ def _timed_ti(windows, blocks, *, native_order=False):
         spacing = np.diff(x)
         weights = np.r_[spacing, 0] / 2 + np.r_[0, spacing] / 2
         variances = (weights * [window["sem_kj_mol"] for window in details]) ** 2
-        sem = float(np.sqrt(variances.sum()))
-        half = 0.0
-        if sem:
-            proportions = variances / variances.sum()
-            degrees_of_freedom = (blocks - 1) / np.dot(proportions, proportions)
-            half = sem * float(t.ppf(0.975, degrees_of_freedom))
-        result.update(
-            status="descriptive_independent_window_blocks",
-            sem_kj_mol=sem,
-            ci95_kj_mol=[delta - half, delta + half],
-        )
+        _ti_interval(result, delta, variances, blocks)
     return delta, result
 
 
-def _ti_result(temperature, delta, details):
+def _vector_ti(
+    windows: list[DhdlWindow], states: list[tuple[float, ...]], blocks: int | None
+) -> tuple[float, JsonDict]:
+    """Trapezoidal line integral on the ordered native path, with paired time blocks."""
+    active = list(windows[0].component_derivatives)
+    positions = [windows[0].components.index(name) for name in active]
+    steps = np.diff(np.asarray(states)[:, positions], axis=0)
+    weights = np.zeros((len(states), len(active)))
+    weights[:-1] += steps / 2
+    weights[1:] += steps / 2
+    details = []
+    variances = []
+    means = []
+    for window, weight in zip(windows, weights, strict=True):
+        components = {
+            name: _ti_window(
+                dict(
+                    time_ps=window.time_ps,
+                    time_range_ps=window.source["time_range_ps"],
+                    dudlambda_kj_mol=window.component_derivatives[name],
+                ),
+                blocks,
+            )
+            for name in active
+        }
+        means.append([components[name]["mean_kj_mol"] for name in active])
+        row: JsonDict = dict(
+            state_index=window.state, components=components, integration_weights=weight.tolist()
+        )
+        if blocks is not None:
+            # The same window contributes to both incident segments. Combine
+            # gradients *within each time block* before estimating variation.
+            paired = np.asarray([components[name]["block_means_kj_mol"] for name in active])
+            contributions = weight @ paired
+            row["weighted_block_contributions_kj_mol"] = contributions.tolist()
+            variances.append(float(contributions.var(ddof=1) / blocks))
+        details.append(row)
+    g = np.asarray(means)
+    increments = steps * (g[:-1] + g[1:]) / 2
+    segments = [
+        dict(
+            from_state=i,
+            to_state=i + 1,
+            delta_lambda=steps[i].tolist(),
+            component_delta_kj_mol=row.tolist(),
+            delta_kj_mol=math.fsum(row),
+        )
+        for i, row in enumerate(increments)
+    ]
+    delta = math.fsum(edge["delta_kj_mol"] for edge in segments)
+    result: JsonDict = dict(
+        status="not_requested",
+        ci95_kj_mol=None,
+        windows=details,
+        lambda_vectors=[list(state) for state in states],
+        active_components=active,
+        segments=segments,
+        integration="Signed vector trapezoids in native state order; component arrays follow active_components. Project paired within-window blocks before combining independent windows.",
+    )
+    if blocks is not None:
+        _ti_interval(result, delta, np.asarray(variances), blocks)
+    return delta, result
+
+
+def _ti_result(temperature: float, delta: float, details: JsonDict) -> JsonDict:
     return dict(
         method="ti",
         delta_kj_mol=delta,
@@ -242,7 +318,13 @@ def _ti_result(temperature, delta, details):
         uncertainty=details,
         units="kJ/mol",
         scientific_qualification_passed=False,
-        limitations="Trapezoidal TI uses lambda means. Time blocks assume independent windows and sufficiently long independent blocks. The interval excludes lambda quadrature error.",
+        limitations=(
+            "Trapezoidal line integral of measured time-mean gradients in declared state order. "
+            "Paired component blocks assume independent windows and sufficiently long "
+            "independent time blocks. The interval excludes path discretization error."
+            if "active_components" in details
+            else "Trapezoidal TI uses lambda means. Time blocks assume independent windows and sufficiently long independent blocks. The interval excludes lambda quadrature error."
+        ),
     )
 
 
@@ -483,9 +565,10 @@ def estimate_gromacs_dhdl(spec):
     if decorrelate and (method == "ti" or blocks is not None):
         raise ValueError("DHDL thinning applies to BAR or MBAR without raw time blocks")
     windows, file_ids, digests = [], set(), set()
+    vector_ti = method == "ti" and len(states[0]) > 1
     budget = _MAX_MATRIX_CELLS
     for entry in entries:
-        window = read_dhdl_window(entry, states, temperature, width_budget=budget)
+        window = read_dhdl_window(entry, states, temperature, width_budget=budget, vector_ti=vector_ti)
         budget -= window.source["cells_read"]
         for source in window.source.get("segments", [window.source]):
             file_id = source.pop("file_identity")
@@ -520,8 +603,12 @@ def estimate_gromacs_dhdl(spec):
             if sum(other.state == window.state for other in windows) > 1
         ):
             raise ValueError("Repeated MBAR windows require distinct replica_id values within each state")
-    if method == "ti":
-        if len(states[0]) != 1 or any(window.derivative_kj_mol is None for window in windows):
+    if vector_ti:
+        delta, details = _vector_ti(windows, states, blocks)
+        result = _ti_result(temperature, delta, details)
+        row_order = sampled
+    elif method == "ti":
+        if any(window.derivative_kj_mol is None for window in windows):
             raise ValueError("Native DHDL TI requires a scalar lambda and an identified derivative column")
         delta, details = _timed_ti(
             [

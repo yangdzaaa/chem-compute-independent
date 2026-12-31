@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ class DhdlWindow:
     differences_kj_mol: dict[int, NDArray[np.float64]]
     derivative_kj_mol: NDArray[np.float64] | None
     source: dict[str, Any]
+    component_derivatives: dict[str, NDArray[np.float64]] = field(default_factory=dict)
 
 
 def _lambda_vector(value: str) -> tuple[float, ...]:
@@ -255,12 +256,42 @@ def _window_rows(
     )
 
 
+def _vector_columns(
+    components: tuple[str, ...],
+    labels: dict[int, str],
+    derivatives: set[int],
+    states: list[tuple[float, ...]],
+    state: int,
+) -> dict[str, int]:
+    """Bind each changing coordinate to its own explicitly named derivative."""
+    selected = {}
+    for i, name in enumerate(components):
+        if all(row[i] == states[0][i] for row in states):
+            continue
+        matches = []
+        for index in derivatives:
+            legend, equals, value = labels[index].partition("=")
+            names = re.findall(r"\b[a-z][a-z0-9-]*-lambda\b", legend)
+            if name not in names:
+                continue
+            if len(names) != 1 or (
+                equals and _lambda_vector(value) not in ((states[state][i],), states[state])
+            ):
+                raise ValueError(f"ambiguous or mismatched derivative legend for {name}")
+            matches.append(index)
+        if len(matches) != 1:
+            raise ValueError(f"vector TI requires one named derivative for {name} in state {state}")
+        selected[name] = matches[0]
+    return selected
+
+
 def read_dhdl_window(
     window: dict[str, Any],
     states: list[tuple[float, ...]],
     temperature: float,
     *,
     width_budget: int = _MAX_MATRIX_CELLS,
+    vector_ti: bool = False,
 ) -> DhdlWindow:
     path = Path(window["path"])
     state = window["state_index"]
@@ -312,9 +343,16 @@ def read_dhdl_window(
         diffs[state] = np.zeros(len(times))
         derivatives = {column for column, label in labels.items() if "dh/d" in label.lower()}
         column = window.get("dudlambda_column")
+        gradient = {}
+        if vector_ti:
+            if column is not None:
+                raise ValueError("vector TI uses named components, not dudlambda_column")
+            columns = _vector_columns(components, labels, derivatives, states, state)
+            gradient = {name: data[:, index] for name, index in columns.items()}
+            source["derivative_columns"] = columns
         if column is not None and column not in derivatives:
             raise ValueError("dudlambda_column must identify a derivative legend in native XVG")
-        if column is None and len(derivatives) == 1:
+        if not vector_ti and column is None and len(derivatives) == 1:
             column = next(iter(derivatives))
         if column is not None and len(components) == 1:
             name, equals, value = labels[column].partition("=")
@@ -350,6 +388,7 @@ def read_dhdl_window(
                     if label.startswith(("Potential Energy ", "Total Energy ", "pV "))
                 ],
             ),
+            component_derivatives=gradient,
         )
     except (OSError, UnicodeError, ValueError) as exc:
         raise ValueError(f"GROMACS dhdl {path}: {exc}") from exc

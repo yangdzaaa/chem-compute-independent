@@ -650,7 +650,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_free_energy",
-            description="Estimate A to B free energy in kJ/mol from arrays or fixed-state GROMACS dhdl XVG. Native lambda vectors bind XVG states for TI, BAR and MBAR. Use distinct TI derivative columns. Repeated MBAR states need independent samples.",
+            description="Estimate A to B free energy in kJ/mol from arrays or fixed-state GROMACS dhdl XVG. Native lambda vectors bind XVG states for TI, BAR and MBAR. Vector TI follows native state order; each changing component needs a unique explicitly named derivative in every XVG. Repeated MBAR states need independent samples.",
             input_schema=object_schema({
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},
@@ -711,7 +711,7 @@ def tools() -> list[ToolSpec]:
                         "type": "array", "minItems": 1, "maxItems": 8,
                         "items": {"type": "number", "minimum": 0, "maximum": 1},
                     },
-                    "description": "Native state-index order, vectors in XVG subtitle component order. TI and BAR report last minus first state, even for decreasing lambda.",
+                    "description": "Native state-index order, vectors in XVG subtitle component order. TI and BAR report last minus first state, even for decreasing lambda. For vector TI omit dudlambda_column; same-window time blocks stay paired.",
                 },
                 "gromacs_unsampled_target_indices": {
                     "type": "array", "uniqueItems": True, "maxItems": 126,
