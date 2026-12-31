@@ -1051,6 +1051,25 @@ shows the named product, not the winner alone. For a new sweep, the same
   infer independent errors between conditions, or take a ranking as proof of
   mechanism or a statistically resolved difference.
 
+**Compare two points without assuming independent errors.** Add
+`"compare":{"from_index":0,"to_index":2}` to `kinetic_sweep` above. At
+fixed pH 0 this reports H₂'s change from −0.08 to 0 V as −25.105 percentage
+points, not −25.105 percent relative to the first point. Different fixed
+conditions or a failed endpoint leave this comparison unavailable without
+losing the other rows. Choose the relevant `axis` first.
+
+Only if a common additive error in each transition-state barrier is a
+justified model for **both** endpoints, request
+`"compare":{"from_index":0,"to_index":2,"barrier_errors":"shared_additive_offsets"}`.
+The original steady review must include `product`, `products`, `step_ev`
+and a justified `barrier_covariance_ev2` in step order. The report uses
+the difference of the two signed molar-fraction gradients with that same
+covariance. Identical sensitivities cancel. Read `sigma_percentage_points`
+as a first-order propagated uncertainty at fixed state energies, not a
+confidence interval. Missing covariance, unrecorded gradients or a changed
+basis retain the change but not a fabricated uncertainty; see
+`comparison.uncertainty_status`.
+
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep

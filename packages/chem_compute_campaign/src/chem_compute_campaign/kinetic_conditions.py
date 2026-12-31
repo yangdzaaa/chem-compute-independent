@@ -764,6 +764,11 @@ def steady_review(data, solve):
             jac = np.asarray(gradients).T
             propagated = jac @ covariance @ jac.T
             sigma = np.sqrt(np.maximum(0, np.diag(propagated)))
+            # Preserve the signed sensitivities. Marginal sigmas alone cannot
+            # recover correlated changes between two conditions.
+            review["selectivity_gradient_per_ev"] = dict(
+                zip(cfg.products, jac[len(cfg.products):].tolist(), strict=True)
+            )
             review["barrier_order"] = list(control)
             review["uncertainty_method"] = "first_order_fixed_state_energies"
             review["production_selectivity_covariance"] = {

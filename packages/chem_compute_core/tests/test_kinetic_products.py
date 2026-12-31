@@ -111,6 +111,10 @@ def test_analytical_competing_sinks_match_paged_branch_comparison(service):
     assert negative["table"][0]["value"] is None
     assert negative["omitted_reasons"]["negative_net_product"] == 6
     assert read() == compact
+    comparison = read(compare=dict(from_index=0, to_index=2, barrier_errors="shared_additive_offsets"))["comparison"]
+    assert comparison["delta_percentage_points"] == pytest.approx(-25.10520286)
+    assert comparison["uncertainty_status"] == "barrier_covariance_not_recorded"
+    assert "sigma_fraction" not in comparison
 
 
 def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
@@ -137,9 +141,11 @@ def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
     schema = service(dict(task_family="microkinetics", schema="condition_sweep"))["schema"]
     assert "net_product_selectivity" in schema["$defs"]["SweepPlot"]["properties"]["metric"]["enum"]
     task = dict(task_id="competing", task_family="microkinetics", handoff=data, gate_status="PASS")
-    reply = service(task)
+    scope = dict(task_family="bridge_batch", project_id="kinetics", batch_ref="temperatures",
+                 source_ref="synthetic", changes_only=True)
+    reply = service(dict(scope, items=[task], detail_ids=["competing"]))
     assert reply["status"] == "ok", reply.get("caveats")
-    sweep, = reply["required_followups"]
+    sweep, = reply["details"]["competing"]["required_followups"]
     assert sweep["plot"]["status"] == "ok"
     datasets = sweep["plot"]["document"]["datasets"]
     assert len(datasets) == 2
@@ -154,6 +160,28 @@ def test_temperature_channels_do_not_mix_and_retain_local_uncertainty(service):
             assert split["leader"] == ("B" if t == 300 else "C")
             sigma = math.sqrt(2e-6) * fraction * (1 - fraction) / kt
             assert split["selectivity_sigma"]["B"] == pytest.approx(sigma, rel=1e-5)
+
+
+    def compare(i, j, *, axis="temperature_k", **fields):
+        query = dict(data["page"]["plot"], axis=axis, compare=dict(from_index=i, to_index=j, **fields))
+        inspection = dict(task_id="competing", kinetic_sweep=query)
+        answer = service(dict(scope, since_token=reply["snapshot_token"], snapshot_page=dict(inspect=inspection)))
+        assert answer["status"] == "ok", answer.get("caveats")
+        assert answer["solver_invocations"] == 0
+        return answer["kinetic_sweep"]["comparison"]
+
+    unpaired = compare(0, 2)
+    assert "sigma_fraction" not in unpaired and unpaired["uncertainty_status"] == "not_requested"
+    paired = compare(0, 2, barrier_errors="shared_additive_offsets")
+    points = datasets[0]["points"]
+    assert paired["delta_percentage_points"] == pytest.approx(100 * (points[1]["y"] - points[0]["y"]))
+    s = [p["y"] * (1 - p["y"]) / (8.617333262145e-5 * p["x"]) for p in points]
+    assert paired["sigma_fraction"] == pytest.approx(math.sqrt(2e-6) * abs(s[1] - s[0]), rel=1e-5)
+    assert paired["sigma_percentage_points"] == pytest.approx(100 * paired["sigma_fraction"])
+    same = compare(0, 1, axis="ph", barrier_errors="shared_additive_offsets")
+    assert same["sigma_fraction"] < 1e-10 and abs(same["delta_percentage_points"]) < 1e-10
+    assert compare(0, 3)["reason"] == "different_fixed_conditions"
+    assert compare(0, 4)["reason"] == "missing_or_unresolved_endpoint"
 
 
 def test_weighted_split_is_not_molar_selectivity_or_a_steady_state_claim():

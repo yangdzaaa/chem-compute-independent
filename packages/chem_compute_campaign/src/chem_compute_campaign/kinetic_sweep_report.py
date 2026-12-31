@@ -8,11 +8,18 @@ from typing import Any, Literal
 from chem_compute_core.electrochemistry import nernst_ev_per_ph
 from pydantic import Field
 
-from .kinetic_handoff import Name
+from .kinetic_handoff import Input, Name
 from .kinetic_sweep import SweepPlot, _page_plot, _series_labels
 
 
+class ProductComparison(Input):
+    from_index: int = Field(ge=0)
+    to_index: int = Field(ge=0)
+    barrier_errors: Literal["shared_additive_offsets"] | None = None
+
+
 class RecordedSweep(SweepPlot):
+    compare: ProductComparison | None = None
     page_ids: list[Name] = Field(default_factory=list)
     task_prefix: Name | None = None
     potential_scale: Literal["SHE", "RHE"] | None = None
@@ -20,6 +27,8 @@ class RecordedSweep(SweepPlot):
     include_plot: bool = False
 
     def select(self, anchor: str, task_ids: list[str]) -> set[str]:
+        if self.compare and self.metric != "net_product_selectivity":
+            raise ValueError("product_comparison_requires_net_product_selectivity")
         if self.task_prefix:
             if self.page_ids or not anchor.startswith(self.task_prefix):
                 raise ValueError("choose_page_ids_or_common_sweep_task_prefix")
@@ -66,6 +75,12 @@ def _observation(raw: dict[str, Any], options: RecordedSweep) -> dict[str, Any]:
             potential_v=row["potential_v"] + sign * nernst_ev_per_ph(row["temperature_k"]) * row["ph"],
         )
     prediction = raw.get("prediction", {})
+    pair = options.compare
+    if pair and pair.barrier_errors and raw["index"] in {pair.from_index, pair.to_index}:
+        review = prediction.get("steady_review", {})
+        row["_sensitivity"] = (
+            review.get("barrier_order"), review.get("selectivity_gradient_per_ev", {}).get(options.species),
+        )
     value = prediction.get(options.metric, {}).get(options.species)
     if value is None or row[options.axis] is None:
         row.setdefault("reason", "axis_or_species_unavailable")
@@ -134,6 +149,10 @@ def recorded_sweep(
     for index in conflicts:
         rows[index] = dict(index=index, status="conflict", reason="conflicting_observations",
                            temperature_k=None, potential_v=None, ph=None)
+    if options.compare:
+        comparison = _compare(options.compare, options, rows, records[anchor], context.get("potential_scale"))
+        for index in (options.compare.from_index, options.compare.to_index):
+            rows.get(index, {}).pop("_sensitivity", None)
     ordered = [rows[i] for i in sorted(rows)]
     failed = [r["index"] for r in ordered if r["status"] == "failed"]
     groups: dict[tuple[str, ...], list[tuple[float, int]]] = {}
@@ -185,6 +204,8 @@ def recorded_sweep(
     )
     if options.metric == "net_product_selectivity":
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
+    if options.compare:
+        result["comparison"] = comparison
     if options.include_table:
         result["table"] = table
     if options.include_plot:
@@ -192,3 +213,52 @@ def recorded_sweep(
         rendered.update(status=status, scope="recorded_grid", missing_ranges=missing)
         result["plot"] = rendered
     return result
+
+
+def _compare(
+    pair: ProductComparison, options: RecordedSweep, rows: dict[int, dict[str, Any]],
+    anchor: dict[str, Any], scale: str | None,
+) -> dict[str, Any]:
+    """Contrast two observed fractions in one series, never interpolating over missing endpoints."""
+    a = rows.get(pair.from_index, {})
+    b = rows.get(pair.to_index, {})
+    out = pair.model_dump(exclude_none=True)
+    if "prediction" not in a or "prediction" not in b:
+        return dict(out, status="unavailable", reason="missing_or_unresolved_endpoint")
+    fixed = _series_labels(a, options.axis, scale)
+    if fixed != _series_labels(b, options.axis, scale):
+        return dict(out, status="unavailable", reason="different_fixed_conditions")
+    left, right = (r["split"]["fractions"][options.species] for r in (a, b))
+    out.update(
+        status="evaluated", fixed_conditions=list(fixed),
+        from_axis_value=a[options.axis], to_axis_value=b[options.axis],
+        from_fraction=left, to_fraction=right, delta_fraction=right - left,
+        delta_percentage_points=100 * (right - left),
+        sampled_endpoints_support=all(r["split"]["sampled_endpoints_support"] for r in (a, b)),
+    )
+    if pair.barrier_errors is None:
+        return dict(out, uncertainty_status="not_requested")
+    if options.electron_equivalents:
+        return dict(out, uncertainty_status="requires_original_molar_basis")
+    if not out["sampled_endpoints_support"]:
+        return dict(out, uncertainty_status="requires_matched_sampled_endpoints")
+    review = anchor["item"]["handoff"].get("steady_review") or {}
+    covariance = review.get("barrier_covariance_ev2")
+    if covariance is None:
+        return dict(out, uncertainty_status="barrier_covariance_not_recorded")
+    order, first = a["_sensitivity"]
+    other, second = b["_sensitivity"]
+    if not order or order != other or first is None or second is None:
+        return dict(out, uncertainty_status="matched_gradients_not_recorded")
+
+    import numpy as np
+
+    # One shared error vector perturbs both endpoints; do not add two
+    # marginal variances as if these barrier parameters were independent.
+    difference = np.asarray(second) - np.asarray(first)
+    variance = float(difference @ np.asarray(covariance) @ difference)
+    sigma = max(0.0, variance) ** 0.5
+    return dict(
+        out, uncertainty_status="first_order_fixed_state_energies",
+        sigma_fraction=sigma, sigma_percentage_points=100 * sigma, barrier_order=order,
+    )
