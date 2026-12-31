@@ -606,6 +606,8 @@ For a collected local campaign, use explicit local paths and disable scheduler i
 {"server":"vasp","tool":"monitor_vasp_campaign_readonly","arguments":{"backend":"local","include_scheduler_state":false,"task_dirs":["/path/to/project/03_计算/si_static_01"]}}
 ```
 
+Read `relaxation_attention.review` for terminal contradictions, explicit electronic failures and flat or rising active forces above a negative EDIFFG. This is a shortlist, not a stall or convergence verdict. It uses at most five adjacent complete force tables in the observed OUTCAR tail for IBRION 1–3. A short trace, missing projection or omitted window is inconclusive; NELM contacts alone are not failures. Stage `metrics.recent_force_cycles` rows are [ionic iteration, active peak (eV/Å), SCF converged or null, last electronic iteration]. For a flagged local directory, pass its `review_request` unchanged to `chem_compute_call_tool` for compact endpoint/restart advice. Confirm live job status separately before any restart, even if a collected directory is marked `continuable`.
+
 ## Controlled MCP Sequence
 
 The following complete approval sequence applies to `controlled` work. It is not a mandatory checklist for an ordinary calculation. Confirm current tool schemas; locator-only controlled submit tools do not accept a fabricated dry-run flag.

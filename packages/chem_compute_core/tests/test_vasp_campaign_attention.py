@@ -110,3 +110,76 @@ def test_native_summary_fixture_agrees_on_ionic_conflict(tmp_path, energy):
         )
         if energy:
             assert record["metrics"]["absolute_ionic_energy_change_ev"] == pytest.approx(0.1)
+
+
+def test_campaign_attention_selects_one_local_review_without_assuming_job_stopped(tmp_path):
+    cycle = make(tmp_path, "cycle", [0.5, 0.8, 0.51, 0.79, 0.53, 0.8], False)
+    new = make(tmp_path, "initial", [0.5], False)
+    down = make(tmp_path, "declining", [0.8, 0.6, 0.4, 0.3, 0.2], False)
+    failed = make(tmp_path, "scf", [0.6, 0.4], False)
+    out = failed / "OUTCAR"
+    out.write_text(out.read_text().replace("EDIFF is reached", "NELM reached"))
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as server:
+        initialize_mcp(server)
+        args = dict(
+            backend="local",
+            include_scheduler_state=False,
+            task_dirs=[str(d) for d in (cycle, new, down, failed)],
+        )
+        report = call_mcp_tool(
+            server,
+            "chem_compute_call_tool",
+            dict(server="vasp", tool="monitor_vasp_campaign_readonly", arguments=args),
+            2,
+        )["result"]
+        attention = report["relaxation_attention"]
+        assert attention["limited_history_count"] == attention["observe_count"] == 1
+        review = {row["task"]: row for row in attention["review"]}
+        assert set(review) == {cycle.name, failed.name}
+        assert review[failed.name]["scf_failures"] == 2
+        row = review[cycle.name]
+        assert row["reason"] == "alternating_active_force"
+        assert row["nelm_contacts"] == row["observed_steps"] == 5
+        assert row["scf_failures"] == row["scf_unknown"] == 0
+        assert row["scheduler_state"] is None
+        for task in report["stage_dag"]["tasks"]:
+            stage = task["stages"][0]
+            assert stage["next_action"] != "prepare_restart"
+        advice = call_mcp_tool(server, "chem_compute_call_tool", row["review_request"], 3)["result"]
+        assert advice["workdir"] == str(cycle)
+        assert advice["status"] == "ok"
+        assert "diagnosis" in advice
+
+
+def test_remote_summary_attention_does_not_join_gaps_or_offer_a_local_restart(tmp_path):
+    from servers.vasp_campaign_monitor import _relaxation_attention
+    from servers.vasp_campaign_snapshot import remote_campaign_summary_row_is_valid
+
+    folder = make(tmp_path, "sample", [0.4] * 5, False)
+    row = _remote_row(folder)
+    assert remote_campaign_summary_row_is_valid(row)
+    stage = dict(
+        stage="relax",
+        state="running",
+        task_family="relax",
+        scheduler_state="running",
+        workdir=str(folder),
+        metrics=row["metrics"],
+    )
+    dag = dict(backend="remote", tasks=[dict(stages=[stage])])
+    (entry,) = _relaxation_attention(dag)["review"]
+    assert entry["reason"] == "active_force_not_declining"
+    assert entry["scheduler_state"] == "running"
+    assert "review_request" not in entry
+    stage["state"] = "pending"
+    assert _relaxation_attention(dag)["review"] == []
+    stage["state"] = "running"
+    row["metrics"]["recent_force_cycles"][0][2] = "False"
+    assert not remote_campaign_summary_row_is_valid(row)
+    path = folder / "OUTCAR"
+    path.write_text(path.read_text().replace("Iteration 5(", "Iteration 7("))
+    stage["metrics"] = _remote_row(folder)["metrics"]
+    assert stage["metrics"]["recent_force_cycles"] == [[7, 0.4, True, 6]]
+    assert _relaxation_attention(dag)["limited_history_count"] == 1

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
@@ -73,6 +75,7 @@ def _monitor_result(dag: JsonDict, target: str | None, queue: JsonDict, nodes: J
         "campaign_classification": dag,
         "stage_dag": dag,
         "recent_failures": failures,
+        "relaxation_attention": _relaxation_attention(dag),
         "mcp_warnings": monitor_vasp_warnings(queue, nodes, dag),
         "can_promote_to_success": False,
     }
@@ -125,3 +128,63 @@ def monitor_vasp_warnings(queue: JsonDict, nodes: JsonDict, dag: JsonDict) -> li
     if not dag.get("tasks"):
         warnings.append("campaign_has_no_tasks")
     return warnings
+
+def _relaxation_attention(dag: JsonDict) -> JsonDict:
+    """Prioritize manual review, never change scheduling or convergence."""
+    from chem_compute_vasp.diagnostic_trends import _force_trend
+
+    review: list[JsonDict] = []
+    limited = observe = 0
+    for task in dag.get("tasks", []):
+        for stage in task.get("stages", []):
+            if stage["state"] in {"pending", "finished", "missing", "ready"}:
+                continue
+            if stage["task_family"] not in {"relax", "adsorption", "slab", "cell_relax", "generic"}:
+                continue
+            metrics = stage.get("metrics") or {}
+            rows = metrics.get("recent_force_cycles", [])
+            conflict = metrics.get("ionic_stop_conflict")
+            if not rows and not conflict:
+                continue
+            history = [
+                {"step": r[0], "ionic_iteration": r[0], "active_max_force_ev_per_ang": r[1]}
+                for r in rows
+            ]
+            trend = _force_trend(history, "active_max_force_ev_per_ang") or {}
+            label = trend.get("label", "unknown")
+            threshold = metrics.get("executed_ediffg", metrics.get("ediffg"))
+            failures = sum(r[2] is False for r in rows)
+            reason = conflict
+            if not reason and failures:
+                reason = "explicit_scf_failure"
+            if (not reason and threshold is not None and threshold < 0 and label in {"flat", "up"}
+                    and rows[-1][1] > -threshold):
+                reason = "alternating_active_force" if trend["alternating_last_five"] else "active_force_not_declining"
+            if not reason:
+                if label == "unknown":
+                    limited += 1
+                else:
+                    observe += 1
+                continue
+            limit = metrics.get("cycle_nelm")
+            item: JsonDict = {
+                "task": task.get("name"), "stage": stage["stage"], "workdir": stage["workdir"],
+                "state": stage["state"], "scheduler_state": stage.get("scheduler_state"),
+                "reason": reason, "observed_steps": len(rows),
+                "active_force_trend": label, "ediffg": threshold,
+                "active_max_force_ev_per_ang": metrics.get("active_max_force_ev_per_ang"),
+                "scf_failures": failures, "scf_unknown": sum(r[2] is None for r in rows),
+                "nelm": limit, "nelm_source": metrics.get("cycle_nelm_source"),
+                "nelm_contacts": sum(r[3] == limit for r in rows) if limit else None,
+            }
+            if dag["backend"] == "local" and Path(stage["workdir"]).is_absolute():
+                item["review_request"] = {
+                    "server": "vasp", "tool": "vasp_recovery_advice",
+                    "arguments": {"workdir": stage["workdir"], "compact": True},
+                }
+            review.append(item)
+    return {
+        "advisory_only": True, "scope": "terminal_conflicts_or_last_five_contiguous_force_tables_in_tail",
+        "review_count": len(review), "review": review,
+        "limited_history_count": limited, "observe_count": observe,
+    }

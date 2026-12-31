@@ -227,7 +227,7 @@ def _read_convergence(
 
 
 def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[str, Any]:
-    """Project the latest table only, without exporting coordinates or guessing a mask."""
+    """Project bounded contiguous tables, without exporting coordinates or guessing a mask."""
     values = incar_values(incar)
     try:
         ediffg = float(values.get("EDIFFG", "").upper().replace("D", "E"))
@@ -247,9 +247,23 @@ def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[st
         # A partially free atom in a changing cell needs the actual step lattice.
         forces.lattice = []
     stop = IonicStopTracker()
+    cycles = ElectronicCycleTracker()
+    rows: list[list[Any]] = []
     for line in window.splitlines():
+        previous = forces.steps
+        cycles.consume_line(line)
         forces.consume_line(line)
         stop.consume_line(line, forces)
+        if forces.steps > previous:
+            frame = forces.history[-1]
+            ionic = frame.get("ionic_iteration")
+            matched = cycles.last_iteration and cycles.last_iteration[0] == ionic
+            scf = None
+            if matched and cycles.recent and cycles.recent[-1]["ionic_iteration"] == ionic:
+                scf = cycles.recent[-1]["scf_converged"]
+            electronic = cycles.last_iteration[1] if matched and cycles.last_iteration else None
+            rows.append([ionic, frame.get("active_max_force_ev_per_ang"), scf, electronic])
+            del rows[:-5]
     result = forces.result()
     complete = result["latest_force_block_complete"]
     active = complete and result["active_atom_count"] and result["active_force_available"]
@@ -259,6 +273,14 @@ def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[st
     # preceding iteration's table, a frozen-atom peak or a missing value.
     stop_result = stop.result()
     extra: dict[str, Any] = {}
+    optimizer = forces.segment_parameters.get("IBRION", values.get("IBRION"))
+    if complete and rows and rows[-1][0] and optimizer in ("1", "2", "3"):
+        window_size = len(contiguous_force_window(forces.history[-5:]))
+        extra["recent_force_cycles"] = rows[-window_size:]
+        limit = forces.segment_parameters.get("NELM", values.get("NELM", ""))
+        if re.fullmatch(r"[1-9][0-9]{0,8}", limit):
+            extra["cycle_nelm"] = int(limit)
+            extra["cycle_nelm_source"] = "OUTCAR" if "NELM" in forces.segment_parameters else "INCAR"
     executed = forces.segment_parameters.get("EDIFFG")
     if executed is not None:
         try:
@@ -354,7 +376,7 @@ def _cluster_parser_source(*parsers: Any) -> str:
 def remote_campaign_force_source() -> str:
     return _cluster_parser_source(
         *_FORCE_PARSERS, ElectronicCycleTracker, IonicStopTracker, ionic_stop_check,
-        campaign_force_summary,
+        contiguous_force_window, campaign_force_summary,
     )
 
 

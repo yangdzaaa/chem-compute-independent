@@ -408,6 +408,13 @@ def build_vasp_stage_record(
             else {"failure_family": "unknown"}
         )
     next_action = "retry_observation" if task_payload.get("remote_error") else next_vasp_stage_action(normalized_state)
+    # A nonempty CONTCAR and ionic steps neither prove a job stopped nor
+    # verify the final frame. Do not direct an offline relaxation to restart.
+    if next_action == "prepare_restart" and (
+        normalize_task_family(task_family) in {"slab", "relax", "adsorption", "cell_relax"}
+        or task_payload.get("metrics", {}).get("recent_force_cycles")
+    ):
+        next_action = "check_job_status" if not task_payload.get("scheduler_state") else "manual_or_recovery_review"
     return {
         "stage": stage,
         "workdir": workdir,

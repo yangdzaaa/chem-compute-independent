@@ -161,6 +161,28 @@ def remote_campaign_summary_row_is_valid(row: JsonDict) -> bool:
         return False
     if "latest_force_block_complete" in metrics and type(metrics["latest_force_block_complete"]) is not bool:
         return False
+    rows = metrics.get("recent_force_cycles", [])
+    if not isinstance(rows, list) or len(rows) > 5:
+        return False
+    previous_step = None
+    for cycle in rows:
+        if not isinstance(cycle, list) or len(cycle) != 4:
+            return False
+        ionic, force, converged, electronic = cycle
+        if type(ionic) is not int or ionic < 1 or (previous_step and ionic != previous_step + 1):
+            return False
+        previous_step = ionic
+        if force is not None and (type(force) not in (int, float) or not 0 <= force < math.inf):
+            return False
+        if converged is not None and type(converged) is not bool:
+            return False
+        if electronic is not None and (type(electronic) is not int or electronic < 1):
+            return False
+    limit = metrics.get("cycle_nelm")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        return False
+    if metrics.get("cycle_nelm_source") not in (None, "INCAR", "OUTCAR"):
+        return False
     if metrics.get("ionic_stop_conflict") not in (
         None, "active_force_not_converged", "adjacent_ionic_energy_change_missing_or_above_threshold",
         "final_ionic_force_table_missing",
@@ -343,6 +365,12 @@ for raw in task_dirs:
     # A batch shares one bounded response. Preserve the exact ordered events
     # when the full record fits a single call but not its share of a batch.
     size = len(encoded.encode()) + 1
+    # The advisory window must never displace existing completion evidence.
+    if row_budget < size and "recent_force_cycles" in row["metrics"]:
+        for key in ("recent_force_cycles", "cycle_nelm", "cycle_nelm_source"):
+            row["metrics"].pop(key, None)
+        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        size = len(encoded.encode()) + 1
     if row_budget < size <= {_SUMMARY_BYTES}:
         events = row.pop("outcar_static_events")
         row["outcar_events_zlib"] = base64.b64encode(zlib.compress(events.encode())).decode("ascii")
@@ -422,6 +450,7 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
             "active_max_force_ev_per_ang", "max_force_atom_1based",
             "active_max_force_atom_1based", "latest_force_block_complete",
             "executed_ediffg", "absolute_ionic_energy_change_ev", "ionic_stop_conflict",
+            "recent_force_cycles", "cycle_nelm", "cycle_nelm_source",
         ) if key in row_metrics},
     }
     workdir = str(row.get("workdir") or "")
