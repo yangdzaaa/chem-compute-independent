@@ -1044,6 +1044,21 @@ A gain over the training median in these folds alone does not justify screening.
 ```
 
 - Use the same `evaluation_weights` map as in the explanation and compare `evaluation_weights_sha256` with `methods.evaluation_weights.sha256`. Defaults are one per row. Only within-group MAE uses weights; each group has one vote. Compare `overall`, `within_selected_marginals` and `outside_selected_marginals` against the training median. These are marginal ranges per fit, not joint or chemical support. A single group is descriptive only. Groups can occur in both range bins.
+- To compare a **prespecified** physical baseline, add `"linear_feature": "width"`
+  to the parity request for the CSV example above. Choose the descriptor before
+  viewing results, not by trying many on the test set. Only the reference line is
+  fitted (ordinary least squares, one vote per training row). For each OOF fold
+  use the complementary training folds. For `independent_test`, use only `train`,
+  never calibration or test rows. A constant training feature yields the training
+  mean with slope zero, keeping all held rows. The stored estimator is untouched.
+  Inspect `linear_reference.fits`: intercept in target units, slope in target units
+  per feature unit. Positive `model_minus_linear_group_mae` favors the line. Check
+  `overall` for identical model, training median and linear sample counts. Evaluation
+  weights affect within-group losses only. CSV includes linear residuals and range
+  flags; hollow diamonds in SVG show linear predictions on the same axes.
+  Do not expand a screen on a forest's apparent advantage over the median if the
+  simpler line does just as well. Even an improvement on both needs external checks.
+
 - Omit `export_format` for just the scores and up to ten groups with the highest model MAE. Save `export.content` as UTF-8 with unchanged newlines and check `export.sha256`. Use `csv` for all rows, connected groups, fold, weights, prediction minus label, and model and baseline group errors. The JSON column `outside_selected_features` lists each violating value, its unit and the corresponding fit's training minimum and maximum. Formula-like text fields are apostrophe-prefixed. Use `svg` for an equal-axis plot. Check `points_sha256` across both formats. For an oversized export, request the summary. If test predictions are absent, recover a complete receipt rather than substituting training-fold results.
 - Check `delta_group_mae` in target units alongside eligible groups, `distinct_orders`, and `cross_fold_consistency.interval_directions`. Positive permutation deltas indicate greater held-out error after the perturbation. `evaluation_weights` sets relative weights within each evaluated group, with weight one for unspecified rows. Groups retain equal weight. Use `permutation_donors="within_element"` to estimate reliance within metals and `conditional_on` for training-defined feature bins. Conditional donors and recipients must stay within the training marginal ranges of model-selected and perturbed columns. Use `detail_fold` and `by_fold.donor_support` for rejected complete groups and bins that lost their last compatible donor. Joint physical support remains unevaluated. Set `negative_control_repeats` to refit with grouped training-label shuffles and score against original held-out labels. `negative_control_donors` can set the training-label donor restriction independently. These are predictive diagnostics for the stated split and reference, with scientific qualification unevaluated.
 - Read `ranking_stability` separately for each perturbation method. Spearman agreement uses common supported effects and requires at least three contrasts with variation. Its fold summary samples at most twelve folds. Pointwise group-bootstrap intervals leave familywise error and false discovery unassessed. Correlated columns can share signal, so compare their joint perturbation and joint refit alongside individual effects.

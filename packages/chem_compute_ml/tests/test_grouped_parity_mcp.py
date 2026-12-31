@@ -9,6 +9,7 @@ from pathlib import Path
 from statistics import fmean
 from xml.etree import ElementTree
 
+import numpy as np
 import pytest
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.matrix_regression import digest
@@ -83,6 +84,23 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
             errors = [abs(float(r[pred]) - float(r["label"])) for r in rows[-2:]]
             assert float(rows[-1][key]) == pytest.approx((errors[0] + 4 * errors[1]) / 5)
 
+        paired = dict(query, linear_feature="d_center")
+        compared = ml(paired)["receipt"]
+        assert compared["overall"]["model"] == report["overall"]["model"]
+        assert compared["overall"]["training_median"] == report["overall"]["training_median"]
+        assert "Linear (d_center)" in compared["export"]["content"]
+        line, = compared["linear_reference"]["fits"]
+        y = [r["label"] for r in batch["rows"] if r["split"] == "train"]
+        slope, intercept = np.polyfit(expected, y, 1)
+        assert line["slope"] == pytest.approx(slope) and line["intercept"] == pytest.approx(intercept)
+        table = ml(dict(paired, export_format="csv"))["receipt"]
+        assert table["points_sha256"] == compared["points_sha256"]
+        paired_rows = list(csv.DictReader(io.StringIO(table["export"]["content"])))
+        assert float(paired_rows[-1]["linear_prediction"]) == pytest.approx(3*slope + intercept)
+        paired_errors = [abs(float(r["linear_prediction_minus_label"])) for r in paired_rows[-2:]]
+        assert float(paired_rows[-1]["linear_group_mae"]) == pytest.approx(
+            (paired_errors[0] + 4 * paired_errors[1]) / 5
+        )
         oof = dict(query, scope="out_of_fold")
         assert "evaluation_weights_out_of_scope" in ml(oof)["message"]
         oof.pop("evaluation_weights")

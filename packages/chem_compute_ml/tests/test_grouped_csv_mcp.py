@@ -1,10 +1,13 @@
 """Project-local grouped descriptors, without manual numeric row transcription."""
 
 import csv
+import io
 import json
 from hashlib import sha256
 from pathlib import Path
+from statistics import fmean
 
+import pytest
 from chem_compute_core.runtime_support import JsonDict
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
@@ -68,6 +71,18 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         parity = dict(_save(tmp_path / "model.json", result), operation="grouped_parity_v1",
                       scope="out_of_fold", export_format="csv")
         assert "training_median" in ml(parity)["receipt"]["export"]["content"]
+        linear = ml(dict(parity, linear_feature="width"))
+        assert linear["training_executed"] and not linear["independent_validation"]
+        report = linear["receipt"]
+        assert not report["refitted"] and report["baseline_fit_executed"]
+        assert all(report["overall"][method]["rows"] == len(rows)
+                   for method in ("model", "training_median", "linear"))
+        assert report["overall"]["linear"]["group_mae"] == pytest.approx(0.)
+        assert report["linear_reference"]["model_minus_linear_group_mae"] > 0
+        for line in report["linear_reference"]["fits"]:
+            assert line["slope"] == pytest.approx(3.)
+            assert line["intercept"] == pytest.approx(.25)
+        assert "linear_reference_unknown_feature" in ml(dict(parity, linear_feature="transfer"))["message"]
         path.write_bytes(path.read_bytes()+b"\n")
         assert "grouped_csv_digest_mismatch" in ml(query)["message"]
         for changes, code in (
@@ -80,3 +95,20 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
             _write(query, [*rows[:-1], dict(rows[-1], **changes)])
             refused = ml(query)
             assert code in refused["message"] and not refused["training_executed"]
+
+        # Only one group has a nonzero strain. Keeping all held rows requires an
+        # intercept-only comparator in the fold which holds this group out.
+        for i, row in enumerate(rows):
+            row["strain"] = float(i < 4)
+        _write(query, rows)
+        parity.update(_save(tmp_path / "constant.json", ml(query)), linear_feature="strain")
+        flat = ml(parity)["receipt"]
+        line, = [line for line in flat["linear_reference"]["fits"] if line["constant_feature"]]
+        observed = list(csv.DictReader(io.StringIO(flat["export"]["content"])))
+        by_id = {r["sample_id"]: r for r in observed}
+        train_mean = fmean(row["activity"] for row in rows
+                           if int(by_id[row["sample_id"]]["fold"]) != line["fold"])
+        assert len(observed) == 32 and flat["overall"]["linear"]["rows"] == 32
+        assert line["slope"] == 0 and line["intercept"] == pytest.approx(train_mean)
+        assert float(by_id["m0"]["linear_prediction"]) == pytest.approx(train_mean)
+        assert by_id["m0"]["outside_linear_range"] == "True"

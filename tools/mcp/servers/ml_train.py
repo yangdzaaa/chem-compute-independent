@@ -279,6 +279,8 @@ def tools() -> list[ToolSpec]:
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
+                " Optional linear_feature fits one prespecified training-only linear reference per fold, "
+                "using the training mean on constant features. The stored estimator is never refitted."
                 " For predict_grouped_v1 artifact may instead be {receipt_path, expected_file_sha256}:"
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
@@ -717,13 +719,15 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     return _preview_result(
                         operation, mode, receipt=parity_report(project, raw),
                         evaluation_executed=True, independent_validation=False,
-                        metric_origin=raw["scope"],
+                        metric_origin=raw["scope"], training_executed=raw.get("linear_feature") is not None,
+                        training_backend_available=raw.get("linear_feature") is not None,
                     )
                 if operation == "feature_explanation_v1":
                     return _preview_result(
                         operation, mode, receipt=explain_grouped_regression(raw),
                         evaluation_executed=True, independent_validation=False,
-                        metric_origin=raw["scope"],
+                        metric_origin=raw["scope"], training_executed=raw.get("linear_feature") is not None,
+                        training_backend_available=raw.get("linear_feature") is not None,
                     )
                 if operation in ("predict_grouped_v1", "predict_multiobjective_v1"):
                     grouped = operation == "predict_grouped_v1"

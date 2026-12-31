@@ -6,20 +6,46 @@ import json
 from collections.abc import Callable
 from hashlib import sha256
 from html import escape
-from math import isclose
+from math import isclose, isfinite
+from statistics import fmean, linear_regression
 from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ml.candidate_eligibility import finite_number
 from chem_compute_ml.feature_explanation_model import evaluations, read_batch
-from chem_compute_ml.feature_explanation_statistics import error_summary, group_error_records
+from chem_compute_ml.feature_explanation_statistics import (
+    error_summary,
+    group_error_records,
+    group_means,
+)
 from chem_compute_ml.grouped_regression import _dataset_version, select_training_columns
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
 
 
-def _points(receipt: JsonDict, scope: str, weights: dict[str, float]) -> tuple[JsonDict, list[JsonDict]]:
+def _reference_line(values: list[float], labels: list[float]) -> JsonDict:
+    """OLS on a prespecified descriptor. Never drop a constant training fold."""
+    low, high = min(values), max(values)
+    if low == high:
+        slope, offset = 0.0, fmean(labels)
+    else:
+        # Scale by the training range before taking products for tiny descriptors.
+        slope, offset = linear_regression([(x - low) / (high - low) for x in values], labels)
+        slope /= high - low
+    intercept = offset - slope * low
+    if not isfinite(slope) or not isfinite(intercept):
+        raise ValueError("linear_reference_numeric_range")
+    return dict(
+        slope=slope, intercept=intercept, train_min=low, train_max=high,
+        at_train_min=offset, training_mean=fmean(labels), training_rows=len(labels),
+        constant_feature=low == high,
+    )
+
+
+def _points(
+    receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
+) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
     import numpy as np
 
     raw = receipt.get("request")
@@ -57,7 +83,17 @@ def _points(receipt: JsonDict, scope: str, weights: dict[str, float]) -> tuple[J
     folds = [receipt] if test else receipt.get("folds")
     if not isinstance(folds, list) or len(folds) != len(plans):
         raise ValueError("saved_regression_fold_mismatch")
-    points = []
+    points: list[JsonDict] = []
+    linear: JsonDict | None = None
+    if linear_feature is not None:
+        if linear_feature not in names:
+            raise ValueError("linear_reference_unknown_feature")
+        axis = names.index(linear_feature)
+        linear = dict(
+            feature=batch.features[axis].model_dump(), target_unit=batch.target.unit,
+            method="ordinary_least_squares_with_intercept", fits=[],
+            training_weights="uniform_rows", constant_feature_policy="training_mean",
+        )
     for plan, fold in zip(plans, folds, strict=True):
         train = x[plan.train]
         median = float(np.median(y[plan.train]))
@@ -70,6 +106,9 @@ def _points(receipt: JsonDict, scope: str, weights: dict[str, float]) -> tuple[J
         low, high = train.min(axis=0), train.max(axis=0)
         selected_columns = set(selected)
         elements = {batch.rows[i].element for i in plan.train}
+        if linear is not None:
+            line = _reference_line(train[:, axis].tolist(), y[plan.train].tolist())
+            linear["fits"].append(dict(fold=plan.name, **line))
         for i in plan.held:
             sample = batch.rows[i]
             row = lookup[sample.sample_id]
@@ -97,15 +136,27 @@ def _points(receipt: JsonDict, scope: str, weights: dict[str, float]) -> tuple[J
                     for j in outside if j in selected_columns
                 ],
             ))
-    return batch.target.model_dump(), points
+            if linear is not None:
+                value = float(x[i, axis])
+                estimate = line["at_train_min"] + line["slope"] * (value - line["train_min"])
+                if not isfinite(estimate) or abs(estimate) > 1e140:
+                    raise ValueError("linear_reference_numeric_range")
+                points[-1].update(
+                    linear_feature=linear_feature, linear_value=value,
+                    linear_unit=batch.features[axis].unit, linear_prediction=estimate,
+                    linear_prediction_minus_label=estimate - sample.label,
+                    outside_linear_range=not line["train_min"] <= value <= line["train_max"],
+                )
+    return batch.target.model_dump(), points, linear
 
 
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
+    linear_feature: str | None = None,
 ) -> JsonDict:
     import numpy as np
 
-    target, points = _points(receipt, scope, weights)
+    target, points, linear = _points(receipt, scope, weights, linear_feature)
     groups = np.array([r["group"] for r in points])
     folds = {r["group"]: r["fold"] for r in points}
     relative = np.array([r["weight"] for r in points])
@@ -116,12 +167,22 @@ def grouped_parity(
     grouped: Callable[..., list[JsonDict]] = group_error_records
     by_group = grouped(residual, baseline, groups, relative, outside, None, folds)
 
+    if linear is not None:
+        errors = np.array([abs(r["linear_prediction_minus_label"]) for r in points])
+        means: Callable[..., Any] = group_means
+        losses = dict(zip(np.unique(groups).tolist(), means(errors, groups, relative).tolist(), strict=True))
+        for row in by_group:
+            row["linear_mae"] = losses[row["group"]]
+        for row in points:
+            row["linear_group_mae"] = losses[row["group"]]
+
     def scores(mask: Any) -> JsonDict:
         model = summarize(abs(residual[mask]), groups[mask], relative[mask])
         median = summarize(baseline[mask], groups[mask], relative[mask])
         count = model["groups"]
         return dict(
             model=model, training_median=median,
+            **({"linear": summarize(errors[mask], groups[mask], relative[mask])} if linear is not None else {}),
             status="unavailable" if not count else "single_group_descriptive_only" if count == 1 else "descriptive",
         )
 
@@ -144,6 +205,14 @@ def grouped_parity(
         limitation="Stored predictions only. Equal groups, weights within groups; row scores unweighted. "
                    "Inside selected ranges is not joint support. No model or source authenticity check.",
     )
+    if linear is not None:
+        linear["model_minus_linear_group_mae"] = overall["model"]["group_mae"] - overall["linear"]["group_mae"]
+        report.update(
+            linear_reference=linear, baseline_fit_executed=True,
+            limitation="Stored estimator predictions; only a single prespecified linear baseline was fitted. "
+                       "Equal groups, weights within groups; row scores unweighted. Published ranges refer to "
+                       "the estimator. No model selection, screening qualification or verification of origin.",
+        )
     if export_format:
         if export_format == "csv":
             content = _csv(points, by_group, report)
@@ -188,7 +257,9 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
     if not title.isprintable() or len(title) > 48:
         raise ValueError("parity_axis_label_not_displayable_use_csv")
     label = escape(title)
-    values = [row[k] for row in points for k in ("label", "prediction")]
+    linear = report.get("linear_reference")
+    axes = ["label", "prediction", "linear_prediction"] if linear else ["label", "prediction"]
+    values = [row[k] for row in points for k in axes]
     lo, hi = min(values), max(values)
     span = hi - lo
     if not span:
@@ -209,6 +280,14 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         f'<text x="390" y="708">Reference {label}</text>',
         f'<text transform="translate(23 392) rotate(-90)">Predicted {label}</text>',
     ]
+    if linear:
+        name = str(linear["feature"]["name"])
+        if not name.isprintable() or len(name) > 32:
+            raise ValueError("parity_axis_label_not_displayable_use_csv")
+        svg.append(
+            f'<text x="50" y="107" text-anchor="start" fill="#6b399e">◇ Linear ({escape(name)}): '
+            f'{actual["linear"]["group_mae"]:.5g} {escape(target["unit"])}</text>'
+        )
     ticks = [f"{lo + span * (i / 4):.5g}" for i in range(5)]
     if len(set(ticks)) != len(ticks):
         raise ValueError("parity_axis_precision_insufficient_use_csv")
@@ -228,6 +307,13 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
     for row in points:
         x = 140 + 500 * ((row["label"] - lo) / span)
         y = 640 - 500 * ((row["prediction"] - lo) / span)
+        if linear:
+            other = 640 - 500 * ((row["linear_prediction"] - lo) / span)
+            svg.append(
+                f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
+                f'fill="none" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
+                f'linear - label: {row["linear_prediction_minus_label"]:.6g}</title></path>'
+            )
         symbol = (
             '<path d="M0 -5L5 4H-5Z" fill="#b54413"/>' if row["outside_selected_features"] else
             '<circle r="4" fill="#006b73"/>'

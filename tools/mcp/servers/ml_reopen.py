@@ -30,6 +30,7 @@ class GroupedParity(SavedRegression):
 
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
+    linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
     export_format: Literal["csv", "svg"] | None = None
 
@@ -38,7 +39,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     options = GroupedParity.model_validate(request)
     return grouped_parity(
         _read(project, options), options.expected_file_sha256, options.scope,
-        options.evaluation_weights, options.export_format,
+        options.evaluation_weights, options.export_format, options.linear_feature,
     )
 
 
