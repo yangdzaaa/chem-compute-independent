@@ -267,6 +267,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             problems.append("poscar_unparseable")
         elif potcar["symbols"] and len(poscar["symbols"]) != potcar["entry_count"]:
             problems.append("potcar_entry_count_mismatch")
+        elif dataset_count and dataset_count != len(poscar["symbols"]):
+            problems.append("potcar_dataset_terminator_mismatch")
     expected_manifest = arguments.get("expected_manifest")
     identity_check = {"status": "not_requested", "blockers": []}
     if isinstance(expected_manifest, dict):
@@ -542,7 +544,10 @@ def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=
         problems.append("potcar_symbol_order_mismatch")
     if len(actual) != len(expected):
         problems.append("potcar_entry_count_mismatch")
-    if arguments.get("require_complete") and potcar_metadata["dataset_end_count"] != len(expected):
+    # A metadata-only proxy has no terminators. Once dataset boundaries
+    # are present, a missing or extra ending is inconsistent even in preview.
+    endings = potcar_metadata["dataset_end_count"]
+    if (arguments.get("require_complete") or endings) and endings != len(expected):
         problems.append("potcar_dataset_terminator_mismatch")
     expected_family = optional_string(arguments.get("potential_family"))
     actual_family = optional_string(potcar_metadata.get("potential_family"))
@@ -560,11 +565,10 @@ def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=
         elif not potcar_metadata.get("potential_mapping"):
             problems.append("potential_mapping_unverified")
         else:
-            actual_mapping = {
-                str(item["element"]): str(item["potential"])
-                for item in potcar_metadata["potential_mapping"]
-            }
-            if any(actual_mapping.get(symbol) != expected_mapping[symbol] for symbol in expected):
+            # A substitution can split an element into several POSCAR blocks.
+            # Check every occurrence, as the final identity manifest does.
+            declared = [{"element": symbol, "potential": expected_mapping[symbol]} for symbol in expected]
+            if potcar_metadata["potential_mapping"] != declared:
                 problems.append("potential_mapping_mismatch")
     return {
         "status": "ok" if not problems else "invalid",

@@ -77,3 +77,48 @@ def test_neutral_surface_defect_reuses_selected_site_and_mask(tmp_path):
     assert parsed.get_chemical_symbols() == ["Cu", "Ni", "Cu", "Cu"]
     assert parsed.constraints[0].get_indices().tolist() == [0, 2]
     assert "NELECT" not in {s.split("=")[0].strip() for s in (output / "INCAR").read_text().splitlines()}
+
+
+def _dataset(element, potential=None):
+    return f"TITEL = PAW_PBE {potential or element} 2005\nVRHFIN = {element}: s1\nEnd of Dataset\n"
+
+
+def test_repeated_species_order_must_match_every_declared_potential(tmp_path):
+    source = tmp_path / "POSCAR"
+    source.write_text(
+        "substitution\n1\n6 0 0\n0 6 0\n0 0 18\nCu Ni Cu\n1 1 2\nSelective dynamics\nDirect\n"
+        "0 0 .1 F F F\n.25 .25 .2 T F T\n.5 .5 .1 F F F\n.75 .75 .2 T T T\n"
+    )
+    potcar = tmp_path / "POTCAR"
+    output = tmp_path / "relax"
+    args = dict(workdir=str(output), poscar_path=str(source), potcar_path=str(potcar),
+                task_family="relax", periodic_boundary_flags=[True, True, False], kpoints=[3, 3, 1],
+                potential_mapping={"Cu": "Cu", "Ni": "Ni"})
+    mixture = _dataset("Cu", "Cu_pv") + _dataset("Ni") + _dataset("Cu")
+    potcar.write_text(mixture)
+    mixed = call("vasp_input_bundle_compile", **args)
+    assert mixed["status"] == "BLOCK" and "potential_mapping_mismatch" in mixed["blockers"]
+    assert not output.exists()
+    assert "TITEL" not in str(mixed)
+    same = mixture.replace("Cu_pv", "Cu")
+    potcar.write_text(same)
+    preview = call("vasp_input_bundle_compile", **args)
+    assert preview["status"] == "preview", preview.get("blockers")
+    assert preview["potcar_order"]["species_order"] == ["Cu", "Ni", "Cu"]
+    potcar.write_text(same.removesuffix("End of Dataset\n"))
+    truncated = call("vasp_input_bundle_compile", **args)
+    assert truncated["status"] == "BLOCK" and "potcar_dataset_terminator_mismatch" in truncated["blockers"]
+    assert not output.exists()
+    reasons = {k: f"合成置换样例逐项复核 {k}" for k in preview["missing_incar_parameter_reasons"]}
+    write = dict(args, write=True, project_root=str(tmp_path), parameter_reasons=reasons)
+    potcar.write_text(mixture)
+    assert call("vasp_input_bundle_compile", **write)["blockers"] == ["potential_mapping_mismatch"]
+    assert not output.exists()
+    potcar.write_text(same)
+    saved = call("vasp_input_bundle_compile", **write)
+    assert saved["status"] == "compiled", saved.get("blockers")
+    assert (output / "POSCAR").read_bytes() == source.read_bytes()
+    assert (output / "POTCAR").read_text() == same
+    (output / "POTCAR").write_text(same.removesuffix("End of Dataset\n"))
+    verified = call("vasp_validate_input_set", workdir=str(output))
+    assert "potcar_dataset_terminator_mismatch" in verified["problems"]

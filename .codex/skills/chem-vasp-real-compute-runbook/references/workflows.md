@@ -164,6 +164,8 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 将 `application_plan.preview_parameters` 与新目录的 `workdir` 一起传给
 `vasp_input_bundle_compile`。不重排原子，不重选冻结层。替位后同一元素可能
 分成多个块，例如 Cu、Ni、Cu，按实际分块核对 POTCAR 顺序、磁矩和各类元素参数。
+若指定了 `potential_mapping`，同一元素的每个块都须与声明相符。若已有部分数据集的
+结束标记而总数不匹配，重新核对拼接来源，勿将仅有标题的顺序核对视为完整赝势验收。
 带电候选不走中性预览；电荷、电子数和修正方案须单独核对。
 仅生成输入不能证明缺陷形成能、位点占据或催化活性。
 
