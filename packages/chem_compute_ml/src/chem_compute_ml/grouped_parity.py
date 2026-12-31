@@ -144,6 +144,7 @@ def _points(
                 label=sample.label, prediction=row["prediction"], training_median=median,
                 prediction_minus_label=row["prediction"] - sample.label,
                 absolute_error=abs(row["prediction"] - sample.label),
+                training_median_absolute_error=abs(median - sample.label),
                 weight=weights.get(sample.sample_id, 1.0),
                 training_element_status=element_status,
                 unseen_training_element=None if element_status == "unknown" else element_status == "unseen",
@@ -163,6 +164,7 @@ def _points(
                     linear_feature=linear_feature, linear_value=value,
                     linear_unit=batch.features[axis].unit, linear_prediction=estimate,
                     linear_prediction_minus_label=estimate - sample.label,
+                    linear_absolute_error=abs(estimate - sample.label),
                     outside_linear_range=not line["train_min"] <= value <= line["train_max"],
                 )
     return batch.target.model_dump(), points, linear
@@ -256,7 +258,7 @@ def _pair(
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
-    comparison: tuple[JsonDict, str] | None = None,
+    comparison: tuple[JsonDict, str] | None = None, plot: str = "parity",
 ) -> JsonDict:
     import numpy as np
 
@@ -358,7 +360,8 @@ def grouped_parity(
             content = _csv(points, by_group, report)
             media = "text/csv"
         else:
-            content = _svg(points, report)
+            content = _svg(points, report, plot == "absolute_error")
+            report["plot"] = plot
             media = "image/svg+xml"
         encoded = content.encode()
         if len(encoded) > 4_000_000:
@@ -394,7 +397,7 @@ def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> st
     return data.getvalue()
 
 
-def _svg(points: list[JsonDict], report: JsonDict) -> str:
+def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     """Square shared axes, all observed points, no smoothing or data-dependent clipping."""
     target = report["target"]
     title = f'{target["name"]} ({target["unit"]})'
@@ -406,12 +409,21 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
     axes = ["label", "prediction", "linear_prediction"] if linear else ["label", "prediction"]
     if comparison:
         axes.append("comparison_prediction")
+    heading, horizontal, vertical = "Predicted vs reference", "Reference", "Predicted"
+    equality = "prediction = label"
+    if error_plot:
+        opponent = "comparison" if comparison else "linear" if linear else "training_median"
+        name = "B" if comparison else "Linear" if linear else "Training median"
+        axes = ["absolute_error", opponent + "_absolute_error"]
+        heading, horizontal, vertical = "Paired absolute errors", "A |error| ·", name + " |error| ·"
+        equality = "equal absolute errors"
     values = [row[k] for row in points for k in axes]
-    lo, hi = min(values), max(values)
+    lo, hi = (0.0 if error_plot else min(values)), max(values)
     span = hi - lo
     if not span:
         span = max(abs(lo) * .1, 1.0)
-        lo -= span / 2
+        if not error_plot:
+            lo -= span / 2
     transfer = report["transfer"]
     elements = transfer["element_rows"]
     footer = (
@@ -419,7 +431,7 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         f' · parent overlap {transfer["overlapping_parent_rows"]}'
     )
     if linear:
-        footer += f' · ◆ Linear outside {transfer["outside_linear_rows"]}'
+        footer += f' · Linear outside {transfer["outside_linear_rows"]}'
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
     svg = [
@@ -427,26 +439,29 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         'font-family="sans-serif" fill="#163149" font-size="14">',
         f'<metadata>{report["points_sha256"]}</metadata>',
         '<rect width="720" height="780" fill="white"/>',
-        f'<text x="50" y="38" font-size="22">Predicted vs reference · {report["scope"]}</text>',
+        f'<text x="50" y="38" font-size="22">{heading} · {report["scope"]}</text>',
         f'<text x="50" y="65">{model["rows"]} rows · {model["groups"]} groups · {actual["status"]}</text>',
         f'<text x="50" y="87">Group MAE: {model["group_mae"]:.5g}  ·  '
         f'training median: {baseline["group_mae"]:.5g} {escape(target["unit"])}</text>',
         '<g text-anchor="middle">',
-        f'<text x="390" y="708">Reference {label}</text>',
-        f'<text transform="translate(23 392) rotate(-90)">Predicted {label}</text>',
+        f'<text x="390" y="708">{horizontal} {label}</text>',
+        f'<text transform="translate(23 392) rotate(-90)">{vertical} {label}</text>',
     ]
     if comparison:
+        marker = "" if error_plot else "◇ "
+        outside_mark = "" if error_plot else "◆ "
         svg.append(
             f'<text x="50" y="107" text-anchor="start" fill="#6b399e">A: {report["file_sha256"][:10]}'
-            f' · ◇ B: {comparison["file_sha256"][:10]} · B group MAE: '
-            f'{actual["comparison"]["group_mae"]:.5g} · ◆ outside: {comparison["comparison_outside_rows"]}</text>'
+            f' · {marker}B: {comparison["file_sha256"][:10]} · B group MAE: '
+            f'{actual["comparison"]["group_mae"]:.5g} · {outside_mark}B outside: {comparison["comparison_outside_rows"]}</text>'
         )
     if linear:
+        marker = "" if error_plot else "◇ "
         name = str(linear["feature"]["name"])
         if not name.isprintable() or len(name) > 32:
             raise ValueError("parity_axis_label_not_displayable_use_csv")
         svg.append(
-            f'<text x="50" y="107" text-anchor="start" fill="#6b399e">◇ Linear ({escape(name)}): '
+            f'<text x="50" y="107" text-anchor="start" fill="#6b399e">{marker}Linear ({escape(name)}): '
             f'{actual["linear"]["group_mae"]:.5g} {escape(target["unit"])}</text>'
         )
     ticks = [f"{lo + span * (i / 4):.5g}" for i in range(5)]
@@ -459,21 +474,26 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
             f'<text x="{x}" y="677">{tick}</text>',
             f'<text x="112" y="{y+5}" text-anchor="end">{tick}</text>',
         ])
+    diagonal = "M140 640L640 140" if error_plot else "M120 660L660 120"
     svg.extend([
-        '</g><path d="M120 660L660 120" stroke="#64748b" stroke-dasharray="6 4"/>',
-        '<text x="64" y="745" fill="#006b73">● Within selected ranges</text>',
+        f'</g><path d="{diagonal}" stroke="#64748b" stroke-dasharray="6 4"/>',
+        '<text x="64" y="745" fill="#006b73">● Within A selected ranges</text>',
         '<text x="300" y="745" fill="#b54413">▲ Outside</text>',
-        '<text x="470" y="745">Dashed: prediction = label</text>',
+        f'<text x="460" y="745">Dashed: {equality}</text>',
         f'<text x="360" y="769" font-size="12" text-anchor="middle">{footer}</text>',
     ])
     for row in points:
-        x = 140 + 500 * ((row["label"] - lo) / span)
-        y = 640 - 500 * ((row["prediction"] - lo) / span)
+        x = 140 + 500 * ((row[axes[0]] - lo) / span)
+        y = 640 - 500 * ((row[axes[1]] - lo) / span)
         origin = f'parent: {escape(row["parent_id"])} · request index: {row["request_index"]}'
         origin += f' · parent overlap: {row["parent_in_training"]} · element: {row["training_element_status"]}'
         if "csv_record_number" in row:
             origin += f' · CSV record: {row["csv_record_number"]}'
-        if linear or comparison:
+        if error_plot:
+            origin += f' · paired absolute error: {row[axes[1]]:.12g}'
+            if comparison:
+                origin += f' · B index: {row["comparison_request_index"]}'
+        elif linear or comparison:
             prefix = "linear" if linear else "comparison"
             other = 640 - 500 * ((row[prefix + "_prediction"] - lo) / span)
             outside = row["outside_linear_range"] if linear else bool(row["comparison_outside_selected_features"])

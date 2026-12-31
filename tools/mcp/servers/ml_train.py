@@ -308,6 +308,8 @@ def tools() -> list[ToolSpec]:
                 " Optional compare_to={receipt_path, expected_file_sha256} pairs two stored predictions"
                 " by sample ID with the same target, dataset and folds; reports primary minus comparator"
                 " absolute errors. Do not combine with linear_feature."
+                " SVG plot=absolute_error compares absolute model errors on x against the second model"
+                " or requested linear / default median baseline errors on y."
                 " Optional linear_feature fits one prespecified training-only linear reference per fold, "
                 "using the training mean on constant features. The stored estimator is never refitted."
                 " Read transfer for distinct parent overlap, element occurrence, and ranges of model and linear inputs."

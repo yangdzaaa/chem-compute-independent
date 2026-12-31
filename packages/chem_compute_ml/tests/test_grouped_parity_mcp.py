@@ -198,13 +198,31 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
                     y = 640 - 500 * (estimate - low) / (high - low)
                     assert mark.attrib["transform"] == f"translate({x:.3f} {y:.3f})"
                     assert str(mark.findtext("{*}title")).startswith(sid + " ·")
+            errors = ml(dict(query, plot="absolute_error", export_format="svg"))["receipt"]
+            assert errors["plot"] == "absolute_error" and errors["points_sha256"] == result["points_sha256"]
+            frame = ElementTree.fromstring(errors["export"]["content"])
+            assert "A |error| · energy (eV)" in list(frame.itertext())
+            assert "B |error| · energy (eV)" in list(frame.itertext())
+            high = max(float(row[k]) for row in rows for k in ("absolute_error", "comparison_absolute_error"))
+            marks = [node for node in frame.iter() if node.find("{*}title") is not None]
+            for mark, row in zip(marks, rows, strict=True):
+                x = 140 + 500 * float(row["absolute_error"]) / high
+                y = 640 - 500 * float(row["comparison_absolute_error"]) / high
+                assert mark.attrib["transform"] == f"translate({x:.3f} {y:.3f})"
+                assert str(mark.findtext("{*}title")).startswith(row["sample_id"] + " ·")
             expected = {g: sum(d*w for d, w in vals) / sum(w for _, w in vals) for g, vals in weights.items()}
             assert result["model_comparison"]["model_minus_comparison_group_mae"] == pytest.approx(
                 fmean(expected.values())
             )
             for row in rows:
                 assert float(row["model_minus_comparison_group_mae"]) == pytest.approx(expected[row["group"]])
+        assert "absolute_error_plot_requires_svg" in ml(dict(query, plot="absolute_error"))["message"]
         assert "parity_choose_saved_comparison" in ml(dict(query, linear_feature="noise"))["message"]
+        solo = dict(query, plot="absolute_error", export_format="svg")
+        solo.pop("compare_to")
+        for options, name in [({}, "Training median"), ({"linear_feature": "noise"}, "Linear")]:
+            baseline = ml(dict(solo, **options))["receipt"]
+            assert name + " |error| · energy (eV)" in baseline["export"]["content"]
         changed = ml(dict(alternate, target=dict(batch["target"], unit="meV")))["receipt"]
         assert "parity_incompatible_target" in ml(dict(query, compare_to=_save(path, changed)))["message"]
         changed = deepcopy(second)

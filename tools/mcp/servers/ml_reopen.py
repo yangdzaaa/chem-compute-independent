@@ -47,10 +47,13 @@ class GroupedParity(SavedRegression):
     linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
     export_format: Literal["csv", "svg"] | None = None
+    plot: Literal["parity", "absolute_error"] = "parity"
 
 
 def parity_report(project: Path, request: JsonDict) -> JsonDict:
     options = GroupedParity.model_validate(request)
+    if options.plot == "absolute_error" and options.export_format != "svg":
+        raise ValueError("absolute_error_plot_requires_svg")
     if options.compare_to and options.linear_feature is not None:
         raise ValueError("parity_choose_saved_comparison_or_linear_reference")
     receipt = _read(project, options)
@@ -73,7 +76,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         table_sha = source.expected_file_sha256
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
-        options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison,
+        options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot,
     )
 
 
