@@ -801,3 +801,43 @@ test("multi-job review and filters include live and failed siblings without perm
   assert.match(pane.compareTable.textContent,/成员状态待核对/);
   assert.doesNotMatch(pane.compareTable.textContent,/complete|可核对恢复来源/);
 });
+
+test("new preparation uses only the selected engine, input path and their own draft", async () => {
+  const requests = [], errors = [];
+  const api = {get:async()=>({tasks:[{task_id:"parent",engine:"orca",calculation_id:"old"}]}),
+    url:path=>path,request:async(...req)=>{requests.push(JSON.parse(JSON.stringify(req)));throw new Error("intercepted");}};
+  const pane = new TasksPane(new Element("section"),api,message=>errors.push(message),()=>false,()=>{});
+  await pane.selectTask("parent");
+  const previous = '{"input_path":"previous.inp","new_task_id":"existing-child","request_id":"old"}';
+  pane.argumentsEditor.value = previous;
+  pane.selectInput("a/current.gjf");
+  await pane.createTask();
+  assert.deepEqual(requests,[["tasks","POST",{engine:"gaussian",arguments:{input_path:"a/current.gjf"}}]]);
+  await pane.selectTask("parent");
+  assert.equal(pane.argumentsEditor.value,previous);
+  const editor = pane.preparationEditor;
+  editor.value = '{"charge":0}';
+  pane.selectInput("b/current.gjf");
+  assert.equal(editor.value,"{}");
+  editor.value = '{"charge":1}';
+  pane.engine.value="orca";pane.engine.onchange();
+  assert.equal(editor.value,"{}");
+  editor.value = '{"charge":-1}';
+  pane.engine.value="gaussian";pane.engine.onchange();
+  assert.equal(editor.value,'{"charge":1}');
+  pane.input.value="a/current.gjf";pane.input.oninput();
+  assert.equal(editor.value,'{"charge":0}');
+  await pane.createTask();
+  assert.deepEqual(requests[1][2],{engine:"gaussian",arguments:{input_path:"a/current.gjf",charge:0}});
+  for (const conflict of [{engine:"orca"},{input_file:"previous.gjf"},{input_path:"other.gjf"}]) {
+    editor.value = JSON.stringify(conflict);
+    await pane.createTask();
+    assert.match(errors.at(-1),/未创建任务/);
+  }
+  assert.equal(requests.length,2);
+  await pane.selectTask("parent");
+  assert.equal(pane.argumentsEditor.value,previous);
+  const other = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  other.selectInput("a/current.gjf");
+  assert.equal(other.preparationEditor.value,"{}");
+});

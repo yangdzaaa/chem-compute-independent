@@ -87,6 +87,8 @@ export class TasksPane {
   private readonly argumentDrafts = new Map<string, string>();
   private argumentScope = "";
   private readonly argumentsEditor = document.createElement("textarea");
+  private readonly preparationEditor = document.createElement("textarea");
+  private preparationScope = "";
   private readonly engine = document.createElement("select");
   private readonly input = document.createElement("input");
   private readonly config = document.createElement("div");
@@ -137,11 +139,19 @@ export class TasksPane {
     this.input.placeholder = "项目输入相对路径"; this.input.setAttribute("aria-label", "任务输入相对路径");
     const newTask = this.createButton; newTask.textContent = "检查并准备任务";
     newTask.onclick = () => void this.createTask();
-    create.append(summary, this.engine, this.input, newTask);
+    const preparation = document.createElement("label");
+    preparation.textContent = "新任务准备参数（可选 JSON，仅用于此引擎和输入路径，不沿用已选任务参数）";
+    this.preparationEditor.className = "wb-action-arguments";
+    this.preparationEditor.setAttribute("aria-label", "新任务准备参数 JSON");
+    this.preparationEditor.spellcheck = false;
+    this.engine.onchange = this.input.oninput = () => this.bindPreparation();
+    this.bindPreparation();
+    preparation.append(this.preparationEditor);
+    create.append(summary, this.engine, this.input, preparation, newTask);
     const argumentDetails = document.createElement("details");
     const argumentSummary = document.createElement("summary"); argumentSummary.textContent = "操作参数与现有配置";
-    const hint = document.createElement("p"); hint.textContent = "填写该引擎现有准备/运行参数和允许的资源；服务沿用启动时选择的 backend/profile 和项目范围。空对象沿用任务已有配置，未声明的科学参数不会自动生成。";
-    this.argumentsEditor.value = "{}"; this.argumentsEditor.spellcheck = false; this.argumentsEditor.className = "wb-action-arguments";
+    const hint = document.createElement("p"); hint.textContent = "以下操作参数仅用于已选任务。新任务请在“从项目输入创建任务”中填写准备参数。服务沿用启动时选择的 backend/profile 和项目范围。空对象沿用任务已有配置，未声明的科学参数不会自动生成。";
+    this.argumentsEditor.hidden = true; this.argumentsEditor.value = "{}"; this.argumentsEditor.spellcheck = false; this.argumentsEditor.className = "wb-action-arguments";
     this.argumentsEditor.setAttribute("aria-label", "任务操作参数 JSON");
     argumentDetails.append(argumentSummary, hint, this.config, this.argumentsEditor);
     argumentDetails.ontoggle = () => { if (argumentDetails.open && !this.config.childElementCount) void this.loadConfig(); };
@@ -165,6 +175,7 @@ export class TasksPane {
     else if (/\.inp$/i.test(path)) this.engine.value = "orca";
     else if (/\.(?:tpr|mdp|gro)$/i.test(path)) this.engine.value = "gromacs";
     else if (/(?:^|\/)(?:POSCAR|CONTCAR|INCAR|KPOINTS|POTCAR)(?:\..*)?$|\.(?:vasp|incar|poscar)$/i.test(path)) this.engine.value = "vasp";
+    this.bindPreparation();
   }
   leaveView(): void { this.selectionRevision++; }
 
@@ -255,14 +266,23 @@ export class TasksPane {
       task.input_revision, task.local_run_id, task.job_ids || task.job_id]);
   }
 
+  private switchDraft(editor: HTMLTextAreaElement, previous: string, scope: string): string {
+    if (scope === previous) return scope;
+    const text = editor.value;
+    if (text.trim() && text.trim() !== "{}") this.argumentDrafts.set(previous, text);
+    else this.argumentDrafts.delete(previous);
+    editor.value = this.argumentDrafts.get(scope) ?? "{}";
+    return scope;
+  }
+
+  private bindPreparation(): void {
+    const scope = JSON.stringify(["prepare", this.engine.value, this.input.value]);
+    this.preparationScope = this.switchDraft(this.preparationEditor, this.preparationScope, scope);
+  }
+
   private bindArguments(task?: Task): void {
-    const scope = task ? this.runKey(task) : "";
-    if (scope === this.argumentScope) return;
-    const text = this.argumentsEditor.value;
-    if (text.trim() && text.trim() !== "{}") this.argumentDrafts.set(this.argumentScope, text);
-    else this.argumentDrafts.delete(this.argumentScope);
-    this.argumentsEditor.value = this.argumentDrafts.get(scope) ?? "{}";
-    this.argumentScope = scope;
+    this.argumentsEditor.hidden = !task;
+    this.argumentScope = this.switchDraft(this.argumentsEditor, this.argumentScope, task ? this.runKey(task) : "");
   }
 
   private filtered(): Task[] {
@@ -757,8 +777,8 @@ export class TasksPane {
     host.append(list);
   }
 
-  private arguments(): Record<string, unknown> {
-    const result = JSON.parse(this.argumentsEditor.value);
+  private arguments(editor = this.argumentsEditor): Record<string, unknown> {
+    const result = JSON.parse(editor.value);
     if (!result || Array.isArray(result) || typeof result !== "object") throw new Error("操作参数必须是 JSON 对象。");
     return result;
   }
@@ -804,7 +824,14 @@ export class TasksPane {
     let operation: OperationView | undefined;
     try {
       if (this.dirty()) throw new Error("存在未保存草稿。先保存输入，再检查并准备其精确版本。");
-      const arguments_ = { input_path: this.input.value, ...this.arguments() };
+      this.bindPreparation();
+      const args = this.preparationEditor.value.trim() ? this.arguments(this.preparationEditor) : {};
+      const path = this.input.value;
+      const field = this.engine.value === "gromacs" ? "tpr_path" : this.engine.value === "ml" ? "manifest_path" : "input_file";
+      if ((args.engine !== undefined && args.engine !== this.engine.value) ||
+          (path && [args.input_path, args[field]].some(value => value !== undefined && value !== path)))
+        throw new Error("准备参数与所选引擎或输入路径不一致，未创建任务。");
+      const arguments_ = { input_path: path, ...args };
       this.selectedId = null; this.selectResult(null);
       operation = this.beginOperation("__create__", "检查并准备任务");
       const result = await this.api.request<{ operation_id: string }>(this.api.url("tasks"), "POST", {
