@@ -205,7 +205,7 @@ def geometry_review(
     if len(dirs) < 3:
         return {"status": "missing_images"}
     paths = [p / ("POSCAR" if i in (0, len(dirs)-1) else "CONTCAR") for i, p in enumerate(dirs)]
-    result = {"status": "incomplete", "missing_images": [
+    result: dict[str, object] = {"status": "incomplete", "missing_images": [
         p.parent.name for p in paths if p.parent.is_symlink() or p.is_symlink() or not p.is_file()
     ]}
     if result["missing_images"]:
