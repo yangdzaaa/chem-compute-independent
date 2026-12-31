@@ -165,9 +165,49 @@ WEIGHTS: dict[str, dict[str, JsonDict]] = {
 
 def mlip_select_model_weight(arguments: JsonDict) -> JsonDict:
     if arguments.get("execution_site") == "local":
-        from chem_compute_ml.local_runtime import local_select
+        from chem_compute_ml.local_catalog import select_local_model
 
-        return local_select(arguments)
+        try:
+            elements = arguments.get("elements")
+            if elements is not None:
+                from ase.data import atomic_numbers
+
+                if not isinstance(elements, list) or not elements or any(
+                    not isinstance(s, str) or not atomic_numbers.get(s) for s in elements
+                ):
+                    raise ValueError("invalid_element_symbols")
+            if arguments.get("system_kind") not in (None, "material", "molecule"):
+                raise ValueError("invalid_system_kind")
+            charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
+            if charge is not None and type(charge) is not int:
+                raise ValueError("charge_must_be_integer")
+            if multiplicity is not None and (type(multiplicity) is not int or multiplicity < 1):
+                raise ValueError("multiplicity_must_be_positive_integer")
+            if not arguments.get("system_kind") and (
+                charge is not None or multiplicity is not None
+                or any(arguments.get("external_field", ())) or elements is not None
+            ):
+                raise ValueError("local_state_requires_system_kind")
+            if arguments.get("special_electronic_state") is not None:
+                raise ValueError("local_worker_cannot_enforce_special_electronic_state")
+            recipe = select_local_model(arguments, symbols=elements)
+            capabilities = selection_capabilities(recipe)
+        except (ValueError, KeyError, OSError, TypeError, OverflowError) as exc:
+            return dict(status="blocked", execution_site="local", blockers=[str(exc)],
+                        can_promote_to_success=False)
+        return dict(
+            status="ok", execution_site="local", model=recipe["model_id"],
+            weight_ref=recipe["weight_ref"], recipe=recipe,
+            state_capabilities=capabilities, can_promote_to_success=False,
+        )
+    if (
+        arguments.get("charge") is not None or arguments.get("multiplicity") is not None
+        or arguments.get("magnetic_state") not in (None, "unknown")
+        or arguments.get("special_electronic_state") is not None or "elements" in arguments
+        or any(arguments.get("external_field", ()))
+    ):
+        return dict(status="blocked", blockers=["remote_model_state_or_elements_not_verified"],
+                    can_promote_to_success=False)
     model = optional_string(arguments.get("model"))
     weight_ref = optional_string(arguments.get("weight_ref"))
     task = (optional_string(arguments.get("task")) or "").lower()
@@ -176,6 +216,34 @@ def mlip_select_model_weight(arguments: JsonDict) -> JsonDict:
     if not weight_ref:
         weight_ref = _select_weight(model, task, preference)
     return _selection_payload(model, weight_ref, task, preference)
+
+
+def selection_capabilities(recipe: JsonDict) -> JsonDict:
+    """Describe the selected adapter and checkpoint, never infer state support from elements."""
+    scope = recipe["applicability"]
+    material = scope["boundary"] == "material"
+    # local_worker supplies charge and mult explicitly to AIMNet2ASE. Other
+    # adapters can store ASE info without the checkpoint consuming those keys.
+    aimnet = recipe["model_id"] == "aimnet2"
+    neutral_only = material or recipe["variant"] in {"off", "mp", "pet_mad", "pet_oam", "orb_v3"}
+    charge = mult = "unsupported" if neutral_only else "unverified"
+    if aimnet:
+        charged = recipe["metadata"].get("supports_charged_systems")
+        if type(charged) is bool:
+            charge = "supported" if charged else "unsupported"
+        mult = "unsupported"
+        if "aimnet2-nse" in recipe["weight_ref"]:
+            family = recipe["metadata"].get("family_name")
+            mult = "supported" if family == "aimnet2-nse" else "unverified"
+    return dict(
+        model_id=recipe["model_id"], weight_ref=recipe["weight_ref"], weights_sha256=recipe.get("weights_sha256"),
+        head=recipe.get("head"), boundary=scope["boundary"], element_coverage=scope["element_coverage"],
+        training_scope=scope.get("training_scope"), surface_adsorption=scope["surface_adsorption"],
+        magnetic_state_control="unsupported", nonzero_charge=charge,
+        adapter_state_inputs="explicit_charge_and_multiplicity" if aimnet else "see_recipe",
+        open_shell_multiplicity=mult, special_electronic_state="unsupported",
+        accuracy="unverified", decision_weight=None,
+    )
 
 
 def _normalize_model(model: str) -> str:

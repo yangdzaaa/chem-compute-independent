@@ -52,6 +52,8 @@ def _weight_identity(row):
 
 
 def _same_prediction(first, other):
+    from chem_compute_ml.dft_validation import STATE_FIELDS
+
     # Absolute energies can be very large. A relative tolerance would hide
     # differences in eV that matter to a within-model ranking.
     if _weight_identity(first) != _weight_identity(other):
@@ -65,13 +67,18 @@ def _same_prediction(first, other):
         for field in (
             "geometry_sha256", "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
             "active_mask", "mask_basis", "active_forces_ev_per_angstrom",
-            "charge", "multiplicity", "external_field",
+            *STATE_FIELDS,
+            "geometry", "applicability", "state_capabilities",
         )
     )
 
 
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
-    from chem_compute_ml.dft_validation import top_k_with_ties
+    from chem_compute_ml.dft_validation import (
+        STATE_FIELDS,
+        prediction_element_issue,
+        top_k_with_ties,
+    )
 
     if issue := _invalid_ranking_option(arguments):
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
@@ -170,22 +177,9 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             issues.append(dict(comparison_group=group, candidate_id=candidate,
                                model=model, reason="invalid_geometry"))
             continue
-        if "supported_elements" in row:
-            elements = row["supported_elements"]
-            if (
-                not isinstance(elements, list)
-                or not species
-                or any(s not in elements for s in species)
-            ):
-                issues.append(
-                    dict(
-                        comparison_group=group,
-                        candidate_id=candidate,
-                        model=model,
-                        reason="unsupported_elements" if species else "unknown_species",
-                    )
-                )
-                continue
+        if reason := prediction_element_issue(row):
+            issues.append(dict(comparison_group=group, candidate_id=candidate, model=model, reason=reason))
+            continue
         result_key = (group, candidate, model)
         if result_key in conflicted_results:
             continue
@@ -268,7 +262,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             item["source"] for candidate in candidates.values() for item in candidate.values()
         ]
         conflict = next((
-            field for field in ("charge", "multiplicity", "external_field")
+            field for field in STATE_FIELDS
             if any(row.get(field) != conditions[0].get(field) for row in conditions[1:])
         ), None)
         if conflict:
@@ -391,6 +385,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         for key in references.keys() - grouped.keys():
             issues.append(dict(comparison_group=key, reason="unmatched_dft_group"))
         invalid_groups = {issue["comparison_group"] for issue in issues}
+        unverified_groups = set()
         for comparison in comparisons:
             group = comparison["comparison_group"]
             try:
@@ -402,6 +397,10 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             except (ValueError, TypeError, OverflowError) as exc:
                 issues.append(dict(comparison_group=group, reason=str(exc)))
                 comparison["dft_check"] = dict(status="not_evaluated", reason=str(exc))
+                unverified_groups.add(group)
+        for item in diagnostics:
+            if item["comparison_group"] in unverified_groups:
+                item["advice"] = "retain_alternatives_for_dft"
     if "pair_plan" in arguments:
         from chem_compute_ml.aligned_validation import paired_export
 
@@ -435,7 +434,46 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev):
+def _facet_screen(
+    refs: dict[str, JsonDict], predicted: dict[str, float], reference: dict[str, float],
+    k: int, tolerance: float, state_verified: bool,
+) -> JsonDict:
+    """Retrospective within-facet selection. Never infer endpoint survival from SCF."""
+    from chem_compute_ml.dft_validation import top_k_with_ties
+
+    ranking = _spearman({
+        "model": _tie_aware_ranks(predicted, tolerance),
+        "dft": _tie_aware_ranks(reference, tolerance),
+    })[0]
+    selected = top_k_with_ties(predicted, k, tolerance)
+    best = top_k_with_ties(reference, k, tolerance)
+    rules = {
+        refs[key]["survival_rule"] for key in predicted if is_identifier(refs[key].get("survival_rule"))
+    }
+    known = [
+        refs[key]["survived"] for key in selected
+        if refs[key].get("independent_label") is True
+        and type(refs[key].get("survived")) is bool
+        and is_identifier(refs[key].get("survival_rule"))
+    ]
+    reason = None
+    if not state_verified:
+        reason = "unverified_electronic_state"
+    elif len(rules) > 1:
+        reason = "incompatible_survival_rules"
+    elif len(known) != len(selected):
+        reason = "incomplete_independent_labels"
+    return dict(
+        spearman_rho=ranking["rho"], top_k=k, selected_including_ties=len(selected),
+        dft_top_k_recall=len(best & selected) / len(best),
+        survival_rule=next(iter(rules)) if len(rules) == 1 else None,
+        labelled=len(known), unknown=len(selected) - len(known),
+        survival_fraction=sum(known) / len(selected) if reason is None else None,
+        survival_withheld_reason=reason,
+    )
+
+
+def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev, k, tolerance, verified):
     from statistics import mean
 
     groups = {}
@@ -491,6 +529,10 @@ def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev):
         ]
         by_facet.append(dict(
             metal=metal, facet=facet, species=species, parents=len(parents),
+            retrospective_screen=_facet_screen(
+                refs, {key: predicted_ev[key] - predicted_anchor for key in keys},
+                {key: reference_ev[key] - reference_anchor for key in keys}, k, tolerance, verified,
+            ),
             candidates=len(keys), force_parents=len(force_parents),
             parent_mean_relative_mae_ev=mean(
                 mean(abs((predicted_ev[k] - predicted_anchor) - (reference_ev[k] - reference_anchor))
@@ -548,6 +590,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
 
     from chem_compute_ml.dft_validation import (
         check_panel_constraints,
+        frame_state_issue,
         reference_energy_convention,
         top_k_with_ties,
     )
@@ -578,6 +621,9 @@ def _check_reference(comparison, candidates, rows, tolerance):
     models = {}
     force_by_model = {}
     predictions = comparison["model_comparisons"]
+    state_verified = all(
+        all(field in ref for field in ("charge", "magnetic_state")) for ref in refs.values()
+    )
     for model, data in predictions.items():
         if data["missing_candidates"]:
             raise ValueError("incomplete_model_coverage")
@@ -589,6 +635,8 @@ def _check_reference(comparison, candidates, rows, tolerance):
             source = candidates[key][model]["source"]
             if source.get("dft_settings_hash", settings) != settings:
                 raise ValueError("prediction_reference_settings_mismatch")
+            if issue := frame_state_issue(source, ref, require_metadata=False):
+                raise ValueError(issue)
             for field in ("metal", "facet", "species_label", "adsorbate", "parent_id"):
                 if field in source and field in ref and source[field] != ref[field]:
                     raise ValueError("prediction_reference_mismatch:" + field)
@@ -604,6 +652,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
                 "species" in reference_geometry and reference_geometry["species"] != species
             ):
                 raise ValueError("ordered_species_mismatch")
+            _check_explicit_geometry([source, ref])
             for field in ("geometry_sha256", "constraints_sha256"):
                 if (
                     not re.fullmatch("[0-9a-fA-F]{64}", ref.get(field, ""))
@@ -628,6 +677,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
             **_parent_strata(
                 refs, errors, force_errors,
                 {key: row["energy_ev"] for key, row in data["ranking"].items()}, energies,
+                comparison["top_k"], tolerance, state_verified,
             ),
             relative_mae_ev=sum(errors.values()) / len(errors),
             top_k_recall=len(best & kept) / len(best),
@@ -639,6 +689,8 @@ def _check_reference(comparison, candidates, rows, tolerance):
         )
     return dict(
         status="compared",
+        decision_state_verified=state_verified,
+        decision_weight=None,
         settings_hash=settings,
         energy_kind=kind,
         energy_reference=reference,
@@ -656,7 +708,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
     )
 
 
-def _spearman(results):
+def _spearman(results: dict[str, dict[str, JsonDict]]) -> list[JsonDict]:
     import numpy as np
     from scipy.stats import spearmanr
 
@@ -676,10 +728,32 @@ def _spearman(results):
     return pairs
 
 
+def _check_explicit_geometry(rows: list[JsonDict]) -> None:
+    """Same ordered hash cannot override contradictory supplied coordinates."""
+    from chem_compute_ml.dft_validation import _array
+
+    atom_count = len(rows[0].get("geometry", {}).get("species") or rows[0]["forces_ev_per_angstrom"])
+    for field in ("positions_angstrom", "cell_angstrom", "pbc"):
+        supplied = [row["geometry"][field] for row in rows if field in row.get("geometry", {})]
+        for value in supplied:
+            if field == "pbc":
+                if not isinstance(value, list) or len(value) != 3 or any(type(v) is not bool for v in value):
+                    raise ValueError("invalid_periodicity")
+            else:
+                _array(value, (atom_count if field == "positions_angstrom" else 3, 3))
+        if any(value != supplied[0] for value in supplied[1:]):
+            raise ValueError("ordered_geometry_mismatch:" + field)
+
+
 def _agreement(rows, arguments):
     import numpy as np
 
-    from chem_compute_ml.dft_validation import check_panel_constraints
+    from chem_compute_ml.dft_validation import (
+        check_frame_normal,
+        check_panel_constraints,
+        oriented_normal,
+        same_normal,
+    )
 
     heights = [r.get("height_A", r.get("adsorption", {}).get("com_height_A")) for r in rows]
     span = float(np.ptp(heights)) if None not in heights else None
@@ -723,6 +797,7 @@ def _agreement(rows, arguments):
     }
     if len(orders) > 1:
         raise ValueError("ordered_species_mismatch")
+    _check_explicit_geometry(rows)
     if not all(map(raw_prediction, rows)):
         raise ValueError("invalid_raw_force_vectors")
     f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
@@ -746,23 +821,20 @@ def _agreement(rows, arguments):
     groups = [s.get("policy", {}).get("adsorbate_indices") for s in surface]
     indices = groups[0]
     floor = arguments.get("force_floor_eV_A", 0)
-    if (
-        indices
-        and normals[0]
-        and all(g == indices for g in groups)
-        and all(n == normals[0] for n in normals)
-    ):
-        normal = np.array(normals[0], dtype=float)
-        if (
-            normal.shape != (3,)
-            or not np.isfinite(normal).all()
-            or not np.any(normal)
-            or any(type(i) is not int or not 0 <= i < f.shape[1] for i in indices)
-            or len(set(indices)) != len(indices)
-        ):
+    data["force_floor_eV_A"] = floor
+    for group in groups:
+        if group is None:
+            continue
+        if (not isinstance(group, list) or not group
+                or any(type(i) is not int or not 0 <= i < f.shape[1] for i in group)
+                or len(set(group)) != len(group)):
             raise ValueError("invalid_adsorption_force_projection")
-        normal /= np.max(np.abs(normal))
-        normal /= np.linalg.norm(normal)
+    if (indices and all(g == indices for g in groups)
+            and None not in normals and same_normal(normals)):
+        data["normal_comparison"] = "same_oriented_normal_and_group"
+        normal = oriented_normal(normals[0])
+        for row in rows:
+            check_frame_normal(row, normal)
         projected = f[:, indices].sum(axis=1) @ normal
         signs = np.sign(projected[np.abs(projected) > floor])
         data.update(net_normal_eV_A=projected.tolist(), net_normal_excluded=len(rows) - len(signs))
@@ -771,6 +843,8 @@ def _agreement(rows, arguments):
             data["advice"] = "retain_alternatives_for_dft"
         else:
             flags["net_normal_sign"] = True if len(signs) == len(rows) else None
+            if len(signs) < len(rows):
+                data["advice"] = "retain_alternatives_for_dft"
         metrics = [row.get("force_metrics") for row in rows]
         if all(part is not None for part in metrics):
             # A stored torque can refer to a different force basis. Rebuild it
@@ -839,6 +913,10 @@ def _agreement(rows, arguments):
                     if any(report[basis]["opposite_normal_signs"]
                            for report in fragment_reports for basis in ("raw", "active")):
                         data["advice"] = "retain_alternatives_for_dft"
+    elif any(value is not None for value in normals + groups):
+        flags["net_normal_sign"] = None
+        data["normal_comparison"] = "missing_or_incompatible_normal_or_group"
+        data["advice"] = "retain_alternatives_for_dft"
     pairs = []
     for i, j in combinations(range(len(rows)), 2):
         norms = np.hypot.reduce(f[[i, j]], axis=2)
@@ -847,12 +925,13 @@ def _agreement(rows, arguments):
             (f[i, valid] / norms[0, valid, None]) * (f[j, valid] / norms[1, valid, None]), axis=1
         )
         opposing = int((dots < 0).sum())
-        if opposing:
+        if opposing or not valid.any():
             data["advice"] = "retain_alternatives_for_dft"
         pairs.append(
             {
                 "models": [rows[i]["model"], rows[j]["model"]],
                 "excluded": int((~valid).sum()),
+                "comparable": int(valid.sum()),
                 "opposing_atoms": opposing,
                 "mean_cosine": float(np.mean(np.clip(dots, -1, 1)))
                 if valid.any()

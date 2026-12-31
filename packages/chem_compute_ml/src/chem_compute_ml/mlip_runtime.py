@@ -136,11 +136,21 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Select an MLIP model and exact weight. execution_site=local uses the installed catalog "
                 "and composition/state/reference routing; remote keeps the configured cluster registry. "
+                "For local selection supply system_kind and optional elements. Inspect state_capabilities "
+                "separately from element_coverage. Unsupported state requests are blocked. "
                 "Explicit model and weight_ref override automatic task selection."
             ),
             input_schema=object_schema(
                 {
                     "task": {"type": "string"},
+                    "elements": {
+                        "type": "array", "minItems": 1, "items": {"type": "string"},
+                        "description": "Local composition symbols for catalog screening. Supply system_kind.",
+                    },
+                    "special_electronic_state": {
+                        "type": "string", "minLength": 1,
+                        "description": "Required special state, e.g. an excited state. No current adapter can enforce it.",
+                    },
                     "model": {"type": "string"},
                     "weight_ref": {"type": "string"},
                     "preference": {
@@ -352,7 +362,8 @@ def tools() -> list[ToolSpec]:
                 {
                     "result_rows": {
                         "type": "array", "items": {"type": "object"},
-                        "description": "Group by composition, charge, multiplicity and external_field. "
+                        "description": "Group by composition, charge, multiplicity, magnetic_state, "
+                        "special_electronic_state and external_field. "
                         "Keep exact, trimmed, printable non-placeholder comparison_group, model and "
                         "candidate_id strings. Match DFT and screen IDs without numeric conversion. "
                         "Keep one weight digest, head, model_modal and config_sha256 per model within each group.",
@@ -415,7 +426,14 @@ def tools() -> list[ToolSpec]:
                                 "status",
                             ],
                         },
-                        "description": "One converged=true, status=ok or executed DFT energy per candidate. Use a common settings_hash per group. Include metal, species_label and parent_id for parent-balanced descriptive errors. Caller-supplied references only.",
+                        "description": (
+                            "One converged=true, status=ok or executed DFT energy per candidate. "
+                            "Use a common settings_hash per group. Include metal, species_label, facet and "
+                            "parent_id for grouped errors and ranking. For retrospective top-k survival, "
+                            "match charge and magnetic_state and supply independent_label=true, a common "
+                            "survival_rule and boolean survived on each selected DFT row. Missing labels "
+                            "withhold the fraction. Caller-supplied references only."
+                        ),
                     },
                     "height_tolerance_A": {"type": "number", "minimum": 0},
                     "force_floor_eV_A": {"type": "number", "minimum": 0},
@@ -566,13 +584,24 @@ def mlip_runtime_profile(arguments: JsonDict) -> JsonDict:
     return profile
 
 
+def _report_state_scope(receipt: JsonDict) -> JsonDict:
+    """Attach catalog information outside the original worker records and digests."""
+    from chem_compute_ml.mlip_model_selection import selection_capabilities
+
+    for item in receipt.get("models", [receipt]):
+        recipe = item.get("selection")
+        if isinstance(recipe, dict) and "applicability" in recipe:
+            item["state_capabilities"] = selection_capabilities(recipe)
+    return receipt
+
+
 def mlip_score_structure(arguments: JsonDict) -> JsonDict:
     if "weight_refs" in arguments:
         if arguments.get("execution_site") != "local":
             return {"status": "blocked", "blockers": ["weight_refs_require_execution_site_local"]}
         from chem_compute_ml.local_runtime import local_score_many
 
-        return local_score_many(arguments)
+        return _report_state_scope(local_score_many(arguments))
     if {"force_floor_eV_A", "top_k", "tie_tolerance_ev"} & arguments.keys():
         return {"status": "blocked", "blockers": ["comparison_options_require_weight_refs"]}
     if "model_workers" in arguments:
@@ -582,7 +611,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
     if arguments.get("execution_site") == "local":
         from chem_compute_ml.local_runtime import local_inference
 
-        return local_inference(arguments)
+        return _report_state_scope(local_inference(arguments))
     if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","frame_range","candidate_groups","max_new_frames","expected_input_sha256","expected_weight_sha256","result_view"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
@@ -614,7 +643,7 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
     if arguments.get("execution_site") == "local":
         from chem_compute_ml.local_runtime import local_inference
 
-        return local_inference(arguments, relax=True)
+        return _report_state_scope(local_inference(arguments, relax=True))
     if {"adsorption","threads","checkpoint","compact","atomic_archive","expected_input_sha256","expected_weight_sha256"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)

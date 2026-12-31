@@ -47,8 +47,8 @@ def _array(
     return data
 
 
-def _finite_scalar(value):
-    return type(value) in (int, float) and isfinite(value)
+def _finite_scalar(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
 
 def _check_active_vectors(
@@ -126,44 +126,134 @@ def _endpoint_label(key, value):
     return _finite_scalar(value)
 
 
-def frame_state_issue(ml, dft, *, require_metadata=True):
+STATE_FIELDS = ("charge", "magnetic_state", "multiplicity", "external_field", "special_electronic_state")
+
+
+def prediction_element_issue(prediction: Mapping[str, object]) -> str | None:
+    """Apply the same composition guard to direct scores and atom-mapped frames."""
+    geometry = prediction.get("geometry")
+    species = geometry.get("species") if isinstance(geometry, dict) else None
+    for scope in (prediction, prediction.get("applicability"), prediction.get("state_capabilities")):
+        if not isinstance(scope, dict):
+            continue
+        if scope.get("element_coverage") == "unsupported":
+            return "unsupported_elements"
+        if "supported_elements" in scope:
+            supported = scope["supported_elements"]
+            if not isinstance(species, list) or not species:
+                return "unknown_species"
+            if not isinstance(supported, list) or any(symbol not in supported for symbol in species):
+                return "unsupported_elements"
+    return None
+
+
+def _state_label(value: object) -> bool:
+    if isinstance(value, dict):
+        return bool(value) and all(is_identifier(k) and _state_label(v) for k, v in value.items())
+    if isinstance(value, list):
+        return bool(value) and all(_state_label(v) for v in value)
+    if isinstance(value, str):
+        return is_identifier(value) and value.casefold() not in {
+            "uncontrolled", "unverified", "unsupported", "unspecified", "not_evaluated",
+        }
+    return _finite_scalar(value)
+
+
+def electronic_checks(
+    ml: Mapping[str, object], dft: Mapping[str, object], *, require_metadata: bool = True,
+) -> dict[str, str]:
+    """Check every declared condition before downgrading missing or uncontrolled state."""
+    app = ml.get("applicability", {})
+    caps = ml.get("state_capabilities", {})
+    if not isinstance(app, dict) or not isinstance(caps, dict):
+        raise ValueError("invalid_prediction_applicability")
+    for key in ("weight_ref", "weights_sha256", "head"):
+        if key in caps and key in ml and caps[key] != ml[key]:
+            raise ValueError("model_capability_identity_conflict:" + key)
+    limits = app.get("limitations", ())
+    if not isinstance(limits, (tuple, list)) or any(not isinstance(x, str) for x in limits):
+        raise ValueError("invalid_prediction_applicability")
+    unsupported_spin = (
+        "magnetic_state_uncontrolled" in limits
+        or ("explicit_spin_control" in app and app["explicit_spin_control"] != "supported")
+        or ("magnetic_state_control" in caps and caps["magnetic_state_control"] != "supported")
+    )
+    checks = {}
+    for field in STATE_FIELDS:
+        if field not in ml and field not in dft and not (
+            require_metadata and field in ("charge", "magnetic_state")
+        ):
+            if field == "magnetic_state" and unsupported_spin:
+                checks[field] = "uncontrolled"
+            continue
+        values = (ml.get(field), dft.get(field))
+        if any(v is None or (isinstance(v, str) and not _state_label(v)) for v in values):
+            checks[field] = "uncontrolled" if field == "magnetic_state" and unsupported_spin else "unverified"
+        elif (
+            (field == "charge" and not all(_finite_scalar(v) for v in values))
+            or (field == "multiplicity" and any(type(v) is not int or v < 1 for v in values))
+            or (field == "external_field" and not all(
+                isinstance(v, list) and len(v) == 3 and all(_finite_scalar(x) for x in v) for v in values
+            ))
+        ):
+            checks[field] = "invalid"
+        elif not all(_state_label(v) for v in values):
+            checks[field] = "unverified"
+        elif values[0] != values[1]:
+            checks[field] = "mismatched"
+        elif (
+            (field == "magnetic_state" and unsupported_spin)
+            or (field == "multiplicity" and (
+                "material" in (app.get("boundary"), caps.get("boundary"))
+                or (values[0] != 1 and "open_shell_multiplicity" in caps
+                    and caps["open_shell_multiplicity"] != "supported")
+            ))
+            or (field == "charge" and values[0] != 0 and (
+                (app.get("charged_periodic_cell") == "unsupported" and app.get("boundary") == "material")
+                or "periodic_charge_not_conditioned" in limits
+                or ("nonzero_charge" in caps and caps["nonzero_charge"] != "supported")
+            ))
+            or (field == "special_electronic_state" and (
+                app.get("special_electronic_state", caps.get(field)) != "supported"
+                or (field in caps and caps[field] != "supported")
+            ))
+        ):
+            checks[field] = "uncontrolled"
+        else:
+            checks[field] = "matched"
+    return checks
+
+
+def frame_state_issue(
+    ml: Mapping[str, object], dft: Mapping[str, object], *, require_metadata: bool = True,
+) -> str | None:
     """Check declared state even for descriptive comparisons of legacy frame pairs."""
+    if issue := prediction_element_issue(ml):
+        return issue
+    settings = dft.get("settings_hash")
     if (
         ((require_metadata or "converged" in dft) and dft.get("converged") is not True)
         or ((require_metadata or "settings_hash" in dft) and (
-            not isinstance(dft.get("settings_hash"), str) or missing_group_label(dft["settings_hash"])
+            not is_identifier(settings)
         ))
         or reference_exclusion(dft)
     ):
         return "unconfirmed_dft_settings_or_convergence"
     if (
         ml.get("status", "ok") not in ("ok", "executed")
+        or reference_exclusion(ml)
         or ml.get("dft_settings_hash", dft.get("settings_hash")) != dft.get("settings_hash")
     ):
         return "failed_model_or_settings_conflict"
-    applicability = ml.get("applicability")
-    if applicability is not None:
-        if not isinstance(applicability, dict):
-            return "invalid_prediction_applicability"
-        if "magnetic_state_uncontrolled" in applicability.get("limitations", ()):
-            return "unverified_magnetic_state"
-    missing = []
-    for field in ("charge", "magnetic_state"):
-        if not require_metadata and field not in ml and field not in dft:
-            continue
-        values = (ml.get(field), dft.get(field))
-        if any(v is None or (isinstance(v, str) and (
-            missing_group_label(v) or v.strip().casefold() == "uncontrolled"
-        )) for v in values):
-            missing.append(field)
-        elif field == "charge" and not all(map(_finite_scalar, values)):
-            return "invalid_charge"
-        elif field == "magnetic_state" and any(isinstance(v, bool) or v in ([], {}) for v in values):
-            return "unverified_magnetic_state"
-        elif values[0] != values[1]:
-            return "mismatched_" + field
-    if missing:
-        return "unverified_" + missing[0]
+    checks = electronic_checks(ml, dft, require_metadata=require_metadata)
+    for field, status in checks.items():
+        if status in ("invalid", "mismatched"):
+            return status + "_" + field
+    if checks.get("magnetic_state") == "uncontrolled":
+        return "unverified_magnetic_state"
+    for field, status in checks.items():
+        if status in ("unverified", "uncontrolled"):
+            return "unverified_" + field
     if dft.get("label_scope") == "observation":
         return "reference_observation_only"
     return None
@@ -178,6 +268,7 @@ def withhold_endpoint_scores(metrics):
 def descriptive_comparison(issue, dft):
     return issue in {
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
+        "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",
     } or (
         dft.get("label_scope") == "observation"
         and issue == "unconfirmed_dft_settings_or_convergence"
@@ -204,6 +295,29 @@ def reference_energy_convention(rows):
     ):
         raise ValueError("incomplete_dft_energy_convention")
     return kind, reference
+
+
+def oriented_normal(value: object) -> NDArray[np.float64]:
+    normal = _array(value, (3,))
+    scale = abs(normal).max()
+    if scale == 0:
+        raise ValueError("invalid_normal_or_zero_tolerance")
+    normal /= scale
+    return normal / np.linalg.norm(normal)
+
+
+def same_normal(values: Iterable[object]) -> bool:
+    """Compare directions up to positive scaling and normalization roundoff only."""
+    vectors = [oriented_normal(value) for value in values]
+    return bool(vectors) and bool(np.allclose(vectors, vectors[0], rtol=0, atol=8 * np.finfo(float).eps))
+
+
+def check_frame_normal(frame: Mapping[str, object], normal: NDArray[np.float64]) -> None:
+    surface = frame.get("adsorption") or {}
+    policy = surface.get("policy") if isinstance(surface, dict) else None
+    for source in (frame, surface, policy, frame.get("force_metrics")):
+        if isinstance(source, dict) and "normal" in source and not same_normal([normal.tolist(), source["normal"]]):
+            raise ValueError("inconsistent_oriented_normal")
 
 
 @np.errstate(over="raise", invalid="raise")
@@ -314,12 +428,11 @@ def compare_frame(row):
     ):
         raise ValueError("force_basis_or_constraint_mismatch")
     threshold = row["near_zero_ev_per_angstrom"]
-    normal = _array(row["normal"], (3,))
-    scale = abs(normal).max()
-    if not _finite_scalar(threshold) or threshold < 0 or scale == 0:
+    normal = oriented_normal(row["normal"])
+    if not _finite_scalar(threshold) or threshold < 0:
         raise ValueError("invalid_normal_or_zero_tolerance")
-    normal /= scale
-    normal /= np.linalg.norm(normal)
+    for frame in (ml, dft):
+        check_frame_normal(frame, normal)
     a, b = [
         _array(frame["forces_ev_per_angstrom"], (n, 3), invalid="nonnumeric_force_component")
         for frame in (ml, dft)
@@ -556,7 +669,7 @@ def _finite_interval(totals):
     )
 
 
-def top_k_with_ties(energies, k, tolerance):
+def top_k_with_ties(energies: Mapping[str, float], k: int, tolerance: float) -> set[str]:
     """Retain the k lowest energies and everything within tolerance of the kth."""
     if not energies:
         return set()
@@ -1180,8 +1293,8 @@ def _screen_view(result, page):
     return result
 
 
-def _split_id(value):
-    if not isinstance(value, str) or value != value.strip() or missing_group_label(value):
+def _split_id(value: object) -> str:
+    if not is_identifier(value):
         raise ValueError("missing_calibration_split_identity")
     return value
 
@@ -1201,17 +1314,34 @@ def _calibration_units(rows, held):
         if not parent:
             raise ValueError("missing_calibration_split_identity")
         linked = {}
-        for field in ("metal", "material_id", "rotation_group"):
-            values = {_split_id(item[field]) for item in records if item.get(field) is not None}
+        aliases = list(records)
+        for record in records:
+            if "identity_refs" in record:
+                if not isinstance(record["identity_refs"], dict):
+                    raise ValueError("invalid_calibration_identity_refs")
+                aliases.append(record["identity_refs"])
+        for field in ("metal", "material_id", "rotation_group", "sample_id", "facet", "adsorbate"):
+            values = {_split_id(item[field]) for item in aliases if item.get(field) is not None}
             if len(values) > 1:
                 raise ValueError("calibration_identity_conflict:" + field)
             linked[field] = next(iter(values), None)
         # Only the sample source links rows. The prediction and DFT files have distinct hashes.
-        source = row.get("source_sha256")
+        sources = {
+            _split_id(item["source_sha256"]).lower()
+            for item in (row, row.get("identity_refs", {})) if item.get("source_sha256") is not None
+        }
+        if len(sources) > 1:
+            raise ValueError("calibration_identity_conflict:source_sha256")
+        source = next(iter(sources), None)
         if source is not None and (
             not isinstance(source, str) or not re.fullmatch("[a-fA-F0-9]{64}", source)
         ):
             raise ValueError("invalid_calibration_source_sha256")
+        if metal in metals and any(
+            _split_id(item["split"]).casefold() not in ("test", "holdout", "held_out")
+            for item in aliases if "split" in item
+        ):
+            raise ValueError("holdout_metal_split_leakage")
         units.append(SimpleNamespace(
             parent_id=parent, source_sha256=source, split="test" if metal in metals else "other",
             **linked,
@@ -1243,10 +1373,15 @@ def _calibration(rows, frames, plan):
     bins = defaultdict(lambda: defaultdict(list))
     methods = {}
     unverified = set()
+    conditions: dict[tuple[str, str, str | None, str, int], tuple[object, ...]] = {}
+    mixed_conditions = set()
+    other_metals = set()
     for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
+        if unit.split != "test":
+            other_metals.add(unit.metal)
+            continue
         if (
             "force_spread" not in row
-            or unit.split != "test"
             or "groups" not in result
             or result.get("force_basis", "raw") != "raw"
             or row["dft"].get("independent_label") is not True
@@ -1263,22 +1398,37 @@ def _calibration(rows, frames, plan):
             int(np.searchsorted(edges, spread, side="right")),
         )
         ml, dft = row.get("ml", {}), row["dft"]
-        method = (ml.get("weight_ref"), ml.get("weights_sha256"), dft.get("settings_hash"))
+        method = (
+            ml.get("weight_ref"), ml.get("weights_sha256"), ml.get("head"),
+            ml.get("model_modal"), ml.get("config_sha256"), dft.get("settings_hash"),
+        )
         if methods.setdefault(key[:-1], method) != method:
             raise ValueError("calibration_method_conflict")
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
-        if "ml" in row and frame_state_issue(row["ml"], row["dft"]):
+        if "ml" in row and (
+            frame_state_issue(row["ml"], row["dft"])
+            or result.get("status", "compared") != "compared"
+        ):
             unverified.add(key)
+        state = tuple(dft.get(field) for field in STATE_FIELDS)
+        if conditions.setdefault(key, state) != state:
+            mixed_conditions.add(key)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
         advice = None
-        if (
-            (model, metal, facet, ads, index) not in unverified
-            and limit is not None
-            and len(errors) >= minimum
-            and min(errors) > limit
-        ):
+        if (model, metal, facet, ads, index) in unverified:
+            reason = "unverified_state_or_reference"
+        elif (model, metal, facet, ads, index) in mixed_conditions:
+            reason = "mixed_electronic_conditions"
+        elif limit is None:
+            reason = "no_error_rule"
+        elif len(errors) < minimum:
+            reason = "insufficient_independent_parents"
+        elif min(errors) <= limit:
+            reason = "not_persistently_above_limit"
+        else:
+            reason = None
             advice = dict(
                 action="reduce_group_weight_and_retain_alternatives",
                 rule_id=plan["rule_id"],
@@ -1295,7 +1445,11 @@ def _calibration(rows, frames, plan):
                 adsorbate=ads,
                 group=plan["group"],
                 advice=advice,
-                decision_state_verified=(model, metal, facet, ads, index) not in unverified,
+                advice_withheld_reason=reason,
+                decision_weight=None,
+                decision_state_verified=reason not in {
+                    "unverified_state_or_reference", "mixed_electronic_conditions",
+                },
                 parent_rmse_range=[min(errors), max(errors)],
                 bin=index,
                 parents=len(errors),
@@ -1306,6 +1460,10 @@ def _calibration(rows, frames, plan):
         "status": "descriptive" if records else "insufficient_evidence",
         "edges": edges.tolist(),
         "records": records,
+        "holdout_metals": sorted(set(plan["holdout_metals"])),
+        "other_metals_in_batch": sorted(other_metals),
+        "training_exclusion_verified": False,
+        "scope": "Conditional on caller-declared holdout metals and independent labels. No automatic reweighting.",
         "reliability_probability": None,
     }
 

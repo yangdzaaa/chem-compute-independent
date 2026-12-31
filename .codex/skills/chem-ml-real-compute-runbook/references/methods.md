@@ -4,6 +4,110 @@
 
 Use [shared scientific execution](../../chem-real-compute-orchestration/SKILL.md). Discover actual scoring, relaxation, training and evaluation backends at runtime. A model catalog, dataset preview, training manifest or executable probe is not training execution. Keep missing training/fine-tuning/active-learning stages explicit and use a configured mature external backend only within the authorized task.
 
+## MLIP scope and force review
+
+Check the installed weight and its head on the `mlip` server before scoring.
+This catalog query needs no structure or inference.
+
+```json mcp=mlip_select_model_weight case=material_state_scope
+{
+  "execution_site": "local",
+  "system_kind": "material",
+  "purpose": "surface",
+  "elements": ["Fe", "Co", "Ni"],
+  "weight_ref": "7net-0-11jul2024"
+}
+```
+
+Read `state_capabilities` and `recipe.applicability.limitations`. Element coverage
+only checks registered species. Check training scope and surface validation
+separately. For a required state, supply the actual `charge`, `multiplicity`,
+`magnetic_state`, `external_field` or `special_electronic_state`. On a blocked
+request choose an adapter and checkpoint that consume the requested condition,
+or use a state-resolved reference calculation. Never drop a requested state to
+obtain a score. Record unconditioned predictions as geometry evidence only.
+Local score and relaxation receipts also report `state_capabilities` for
+each selected weight (under `models[]` for a panel). Passing a state to an
+adapter does not establish checkpoint accuracy for that state. An unknown
+training scope remains unverified even if the forces change with charge.
+
+For `mlip_compare_model_agreement`, preserve the original applicability and
+state fields on both frames. Supply the same ordered geometry and constraints
+for direct comparisons. Use `aligned_frames` with a DFT-to-ML atom map for
+reordered structures. Use the same outward normal and adsorbate group. Declare
+`force_floor_eV_A` for model comparisons and `near_zero_ev_per_angstrom` on
+mapped frames in eV/Å. At or below the chosen floor, omit direction and sign
+claims but keep vector errors. Retain competing geometries if signs disagree,
+the normals differ, or height and endpoint evidence conflict. Recheck the
+original geometry, label and state on `not_evaluated` or `geometry_only`.
+
+For held-out force calibration, keep all parent, material, sample, rotation
+and source identifiers through splitting. Declare the held-out metals before
+fitting. Verify that the training set excludes them. Examine independent
+parents per model, metal, facet, adsorbate and spread bin. Read
+`holdout_metals` and `other_metals_in_batch` as the declared evaluation split.
+`training_exclusion_verified` stays false without the original training records.
+Check `advice_withheld_reason` when a rule cannot be supported. A common bias can
+survive model agreement. No automatic reweighting or extrapolation follows.
+
+The synthetic example below checks a tie and a missing survival label. The
+repeated digits stand for fixture digests only. For real data use verified
+digests and carry independently reviewed endpoint labels on the corresponding
+same-frame DFT rows. Specify one `survival_rule` per stratum. Do not convert
+SCF convergence or an unrelated validity flag to `survived`.
+
+```json mcp=mlip_compare_model_agreement case=facet_survival
+{
+  "top_k": 1,
+  "tie_tolerance_ev": 0.01,
+  "result_rows": [
+    {
+      "comparison_group": "demo", "candidate_id": "left", "model": "toy", "model_ref": "toy-v1",
+      "geometry": {"species": ["Al", "He"]}, "status": "ok", "energy_ev": 0.0,
+      "charge": 0, "magnetic_state": "nonmagnetic",
+      "geometry_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "constraints_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "comparison_group": "demo", "candidate_id": "right", "model": "toy", "model_ref": "toy-v1",
+      "geometry": {"species": ["Al", "He"]}, "status": "ok", "energy_ev": 0.005,
+      "charge": 0, "magnetic_state": "nonmagnetic",
+      "geometry_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "constraints_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ],
+  "dft_rows": [
+    {
+      "comparison_group": "demo", "candidate_id": "left", "parent_id": "p1",
+      "metal": "Al", "facet": "100", "species_label": "He", "energy_ev": 0.2,
+      "status": "ok", "converged": true, "settings_hash": "demo-method",
+      "charge": 0, "magnetic_state": "nonmagnetic",
+      "independent_label": true, "survival_rule": "same_site", "survived": true,
+      "geometry_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "constraints_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "comparison_group": "demo", "candidate_id": "right", "parent_id": "p2",
+      "metal": "Al", "facet": "100", "species_label": "He", "energy_ev": 0.0,
+      "status": "ok", "converged": true, "settings_hash": "demo-method",
+      "charge": 0, "magnetic_state": "nonmagnetic",
+      "independent_label": true, "survival_rule": "same_site", "survived": null,
+      "geometry_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "constraints_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ]
+}
+```
+
+Inspect `dft_check.models.toy.facet_strata[0].retrospective_screen`. Rank and
+select within each metal, facet and species. Both candidates are selected
+because of the tie. Spearman correlation is undefined for the tied model.
+One endpoint is unknown, so the survival fraction is withheld. In this
+fixture, setting the second label to `false` gives 1/2. For real candidates
+recover the missing label under the original rule. This fraction counts
+selected candidates including ties, without claiming parent independence
+or estimating survival outside the supplied pool.
+
 ## MLP and MLMD
 
 Keep the original parent, trajectory and rotation group across imports and retries. Each belongs to a single split. A held-out label can be evaluated on its reserved split. Failed or contradictory source and SCF flags block training even when energies and raw forces are present. A numeric zero is a measurement. A missing file, a placeholder method or a boolean convergence surrogate cannot establish one. If `mlp_source_file_required` is returned, restore the original regular file inside the authorized input scope and verify its digest. Reimport the original report to check legacy receipts against these rules.

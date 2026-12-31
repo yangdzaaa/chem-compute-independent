@@ -9,11 +9,15 @@ import numpy as np
 
 from chem_compute_ml.candidate_eligibility import is_identifier
 from chem_compute_ml.dft_validation import (
+    STATE_FIELDS,
     check_panel_constraints,
     compare_frame,
     descriptive_comparison,
+    electronic_checks,
     frame_state_issue,
+    prediction_element_issue,
     reference_energy_convention,
+    same_normal,
     screening,
     withhold_endpoint_scores,
 )
@@ -533,28 +537,6 @@ def _shared_initial_observation(relaxed, scan_proposals, start):
     )
 
 
-def _electronic_checks(ml, dft):
-    unknown = (None, "", "unknown", "uncontrolled")
-    left_charge, right_charge = ml.get("charge"), dft.get("charge")
-    left_spin, right_spin = ml.get("magnetic_state"), dft.get("magnetic_state")
-    charge = (
-        "unverified" if left_charge in unknown or right_charge in unknown
-        else "invalid" if any(type(v) not in (int, float) or not isfinite(v)
-                              for v in (left_charge, right_charge))
-        else "matched" if left_charge == right_charge else "mismatched"
-    )
-    applicability = ml.get("applicability") or {}
-    if not isinstance(applicability, dict):
-        raise ValueError("invalid_prediction_applicability")
-    spin = (
-        "uncontrolled" if "magnetic_state_uncontrolled" in applicability.get("limitations", ())
-        else "unverified" if left_spin in unknown or right_spin in unknown
-        else "matched" if left_spin == right_spin else "mismatched"
-    )
-    return dict(charge=charge, magnetic_state=spin,
-                dft_convergence="reported" if dft.get("converged") is True else "unverified")
-
-
 def align(rows, *, allow_pending_references=False):
     reports = []
     grouped = defaultdict(list)
@@ -587,6 +569,8 @@ def align(rows, *, allow_pending_references=False):
                 ml, dft = row["ml"], row.get("dft")
             if not isinstance(ml, dict):
                 raise ValueError("missing_ml_prediction")
+            if issue := prediction_element_issue(ml):
+                raise ValueError(issue)
             model = report["weight_ref"] = ml.get("weight_ref")
             if not is_identifier(model):
                 raise ValueError("missing_comparison_identity")
@@ -600,7 +584,8 @@ def align(rows, *, allow_pending_references=False):
                     raise ValueError("invalid_weights_sha256")
                 if aliases.setdefault((name, sha), model) != model:
                     raise ValueError("duplicate_weight_alias")
-            if fingerprints.setdefault((name, model), sha) != sha:
+            identity = (sha, ml.get("head"), ml.get("model_modal"), ml.get("config_sha256"))
+            if fingerprints.setdefault((name, model), identity) != identity:
                 raise ValueError("weight_fingerprint_drift")
             if dft is None and row.get("reference_pending") is True:
                 if not allow_pending_references or row.get("endpoint"):
@@ -630,6 +615,7 @@ def align(rows, *, allow_pending_references=False):
                     )
                 seen.add((name, key, model))
                 grouped[name].append(dict(
+                    **{field: ml[field] for field in STATE_FIELDS if field in ml},
                     comparison_group=name, candidate_id=key, status="ok", model=model,
                     weight_ref=model, energy_ev=ml["energy_ev"], geometry=ml["geometry"],
                 ))
@@ -644,7 +630,10 @@ def align(rows, *, allow_pending_references=False):
             report["input_sha256"] = digest(row)
             metrics = compare_frame(row)
             report["geometry_checked"] = not row.get("endpoint")
-            report["electronic_checks"] = _electronic_checks(ml, dft)
+            report["electronic_checks"] = dict(
+                electronic_checks(ml, dft),
+                dft_convergence="reported" if dft.get("converged") is True else "unverified",
+            )
             reason = frame_state_issue(ml, dft)
             if reason:
                 if not descriptive_comparison(reason, dft):
@@ -675,6 +664,7 @@ def align(rows, *, allow_pending_references=False):
                 if any(len(set(flags)) > 1 for flags in mask) else mask
             )
             common = dict(
+                **{field: dft[field] for field in STATE_FIELDS if field in dft},
                 comparison_group=name,
                 candidate_id=key,
                 status="ok",
@@ -709,7 +699,10 @@ def align(rows, *, allow_pending_references=False):
     refs = []
     for name, items in grouped.items():
         pool = list(references[name].values())
-        if len({(v["charge"], digest(v["magnetic_state"]), v["settings_hash"]) for v in pool}) > 1:
+        if any(
+            ref.get(field) != pool[0].get(field)
+            for ref in pool[1:] for field in (*STATE_FIELDS, "settings_hash")
+        ):
             failed.add(name)
         if name not in failed:
             accepted.extend(items)
@@ -903,7 +896,6 @@ def summarize(aligned, rows, compact):
             digest(
                 [
                     row["dft"],
-                    row["normal"],
                     row["adsorbate_indices"],
                     row.get("surface_indices"),
                     row.get("rigid_groups"),
@@ -916,6 +908,7 @@ def summarize(aligned, rows, compact):
         if (
             len(signatures) != 1
             or len(items) < 2
+            or not same_normal(row["normal"] for row, _ in items)
             or len({r["weight_ref"] for _, r in items}) != len(items)
         ):
             continue
@@ -963,12 +956,15 @@ def summarize(aligned, rows, compact):
         if len(items) < 2:
             continue
         signatures = {
-            digest([row["dft"], row["normal"], row.get("groups"), row.get("adsorbate_indices"),
+            digest([row["dft"], row.get("groups"), row.get("adsorbate_indices"),
                     row.get("surface_indices"), row.get("rigid_groups"), row.get("mask_basis"),
                     row["near_zero_ev_per_angstrom"]])
             for row, _ in items
         }
-        if len(signatures) != 1 or len({report["weight_ref"] for _, report in items}) != len(items):
+        if (
+            len(signatures) != 1 or not same_normal(row["normal"] for row, _ in items)
+            or len({report["weight_ref"] for _, report in items}) != len(items)
+        ):
             incompatible_panels.append(dict(comparison_group=group, candidate_id=candidate,
                                             reason="reference_partition_or_weight_mismatch"))
             continue
@@ -1001,6 +997,7 @@ def summarize(aligned, rows, compact):
                     for c in comparisons
                     if c["action"] == "retain_alternatives"
                 }
+                | {(p["comparison_group"], p["candidate_id"]) for p in incompatible_panels}
                 | {
                     (r["comparison_group"], r["candidate_id"])
                     for r in reports
