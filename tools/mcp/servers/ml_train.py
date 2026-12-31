@@ -74,6 +74,7 @@ from chem_mcp_shared import B_DRIVE_MAIN_PYTHON, JsonDict, ToolSpec, object_sche
 from pydantic import ValidationError
 
 from servers.authorization import AuthorizationTicketRootPolicyError, resolve_project_root
+from servers.ml_adsorption_table import AdsorptionTable, adsorption_table
 from servers.ml_collected_feedback import tools as collected_feedback_tools
 from servers.ml_data import _check_dataset_paths, _dataset_schema
 from servers.ml_feedback import tools as feedback_tools
@@ -311,6 +312,9 @@ def tools() -> list[ToolSpec]:
                 " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
                 " JSON result (up to 32 MiB). Do not repeat dataset or adsorption_study."
                 " A study with known labels is replay-only at prediction, not an acquisition pool."
+                " For ordinary descriptor CSV and static XML without DOS, adsorption_table_v1 checks one "
+                "explicit isolated reference, frozen clean slab and adsorbed run per sample. Review CSV and "
+                "regression_request for grouped_regression_v1; no training or activity inference."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
@@ -580,7 +584,7 @@ def _evaluation_schema() -> JsonDict:
     variants = [props["request"]]
     for model in (
         GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
-        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
+        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, AdsorptionTable,
     ):
         regression = _dataset_schema("request", model)
         if model in (GroupedRegression, PredictGrouped):
@@ -830,6 +834,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "feature_explanation_v1",
             "grouped_parity_v1",
             "electronic_table_v1",
+            "adsorption_table_v1",
             "vasp_trajectory_labels_v1",
             "multiobjective_matrix_v1",
             "sparse_multiobjective_v1",
@@ -845,6 +850,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     raw, electronic = reopen_electronic(project, raw)
                 if operation == "vasp_trajectory_labels_v1":
                     return _preview_result(operation, mode, receipt=vasp_trajectory_labels(project, raw))
+                if operation == "adsorption_table_v1":
+                    return _preview_result(operation, mode, receipt=adsorption_table(project, raw))
                 if operation == "electronic_table_v1":
                     return _preview_result(operation, mode, receipt=saved_table(project, raw))
                 if operation == "grouped_parity_v1":

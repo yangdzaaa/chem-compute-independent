@@ -250,6 +250,50 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
 - 普通表不提供电子计算来源，不能据此生成选样或计算任务。
 
+### 普通描述符 CSV 配静态吸附能（固定基底）
+
+已有 electronic-post 的完整 study 时直接用 `matrix_regression_v1`。只有几何等普通
+描述符和静态 VASP XML 时可改用下例，不需要 DOS。项目 CSV 表头举例：
+`sample_id,task_id,material_id,parent_id,radius,radius_unit`，例如
+`000,Fe-H,Fe,base-Fe,1.0,angstrom`。每列描述符必须有单位列，单位与声明一致。
+标识按文本读入，可含 rotation_group；可选 source_sha256 只指吸附体系 XML。
+每个样本绑定其原任务，不按行号配对。以下为一组，批次最多 64 组。
+
+```json mcp=ml_train_evaluate_predictions case=static-adsorption
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "adsorption_table_v1",
+    "reference_mode": "frozen_slab",
+    "csv_path": "<absolute project path>/features.csv",
+    "expected_file_sha256": "<CSV SHA-256>",
+    "features": [{"name":"radius","unit":"angstrom","source":"geometry"}],
+    "species": ["H"],
+    "isolated": {"task_id":"H","path":"H.xml","source_sha256":"<H SHA-256>"},
+    "samples": {
+      "000": {
+        "adsorbed": {"task_id":"Fe-H","path":"Fe-H.xml","source_sha256":"<Fe-H SHA-256>"},
+        "clean": {"task_id":"Fe","path":"Fe.xml","source_sha256":"<Fe SHA-256>"},
+        "atoms_1based":[2], "facet":"111", "site_label":"top", "coverage_ml":0.25
+      }
+    },
+    "folds": 2,
+    "seed": 0
+  }
+}
+```
+
+- 路径相对项目根或项目内绝对路径。每份 XML 需提供完整方法信息、NSW=0、单个静态步和收敛证据。
+  本例按每胞一份显式孤立参考计量，`species` 顺序对应吸附体系 `atoms_1based`；
+  用 Vasprun.final_energy 算 **吸附体系 − 固定空基底 − 孤立参考**（eV/胞），不是自由能、
+  逐原子能或活性。不同参考/计量、表面胞、晶面、位点、覆盖度或方法要分批。
+  孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
+  不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
+- 核对 `receipt.rows`、`conditions` 和 `export.content` 中的三项能量、原任务和摘要。
+  CSV 的 id:、unit:、sha256: 是防止表格软件改写的文本前缀。此步不训练。独立组不足
+  只查表；足够时把 `receipt.regression_request` 原样交给同一工具，再核对分组留出误差。
+  不要把原能量项作为输入特征。外部 CSV 的数值与计算任务之间只核对声明的绑定，不证明物理含义。
+
 ### 查看已存的电子描述符与缺失来源
 
 将 `electronic-post/sumo_band_dos_render` 在 `dataset.detail=true` 下返回的完整结果
