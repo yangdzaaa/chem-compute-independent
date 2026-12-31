@@ -182,7 +182,7 @@ def _joined_report(items: list[JsonDict], source: JsonDict, by_id: dict[str, Ato
             raise MlpError("prediction_ordered_geometry_mismatch", row.frame_id)
         predictions[row.frame_id] = _prediction(prediction, source["columns"], row.frame_id)
         rows.append((row, values))
-    return _measure(rows, predictions, source)
+    return _measure(rows, predictions, source, items)
 
 
 def saved_prediction_report(
@@ -250,20 +250,23 @@ def saved_prediction_report(
     report = _measure(rows, predictions, dict(
         sha256=file_sha, model_sha256=model, energy_kind=rows[0][0].source.energy_kind,
         energy_reference=rows[0][0].source.energy_reference,
-    ))
+    ), items)
     report["evaluation_operation"] = operation
     for row in report["records"]:
         row["prediction_location"] = locations[row["frame_id"]]
     return report
 
 
-def _measure(rows: list[tuple[MlpLabeledFrame, Any]], predictions: JsonDict, source: JsonDict) -> JsonDict:
+def _measure(
+    rows: list[tuple[MlpLabeledFrame, Any]], predictions: JsonDict, source: JsonDict, items: list[JsonDict],
+) -> JsonDict:
     import numpy as np
 
     evaluate: Callable[..., JsonDict] = _evaluate
     components: Callable[..., Any] = _independent_blocks
     result = evaluate(None, rows, transferred=predictions)
-    blocks = components(rows)
+    history = {r["frame_id"]: r["source_history"] for r in items if r.get("source_history")}
+    blocks = components(rows, source_history=history)
     groups = len(set(blocks.values()))
     for i, record in enumerate(result["records"]):
         record["group"] = rows[blocks[i][1]][0].frame_id
@@ -301,6 +304,7 @@ def _measure(rows: list[tuple[MlpLabeledFrame, Any]], predictions: JsonDict, sou
     return dict(
         **result, prediction_sha256=source.get("sha256"), model_sha256=source["model_sha256"],
         model_digest_verified=False, energy_reference=source["energy_reference"], energy_kind=source["energy_kind"],
+        frames_with_source_history=len(history),
         groups=groups, scope_status="single_group_descriptive_only" if groups == 1 else "descriptive",
         stress_reference_frames=sum(values[3] is not None for _, values in rows),
         residual_direction="prediction_minus_reference", force_weighting="one_vote_per_cartesian_component",

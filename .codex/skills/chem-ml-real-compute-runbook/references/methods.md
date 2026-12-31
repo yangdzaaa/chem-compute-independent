@@ -447,6 +447,12 @@ group counts apply only to this page. Do not average page RMSEs or count a traje
 as independent across pages. Model origin, support and training independence cannot
 be verified from transferred predictions alone. Do not tune on test labels.
 
+For revised labels, `frames_with_source_history` counts evaluated frames whose
+dataset entries retain earlier source files. Grouping uses those shared file
+digests as well as current source, parent, trajectory and geometry links.
+Re-exporting one frame does not create independent evidence. Residuals and
+the CSV source columns still use the current labels only.
+
 For a **pooled** report set `section="dataset_prediction_summary"` and keep
 the same receipt and named split (up to 512 frames; offset 0, limit ignored).
 Pass the original single file or a list of 1–64 pinned files for each role

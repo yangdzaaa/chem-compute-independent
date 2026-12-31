@@ -1403,6 +1403,9 @@ def _dataset_page(request, revision, directory):
             for frame_id in frame_ids
         ],
     }
+    if request.section == "dataset_prediction_errors":
+        for item in result["items"]:
+            item["source_history"] = entries[item["frame_id"]].get("superseded_sources", ())
     if request.section == "dataset_labels":
         for item in result["items"]:
             frame = entries[item["frame_id"]]["frame"]
@@ -1507,7 +1510,9 @@ def _prediction_split(request, revision, directory):
             raise MlpError("mlp_dataset_capacity_exceeded")
         for key, entry in sorted(document["entries"].items()):
             if entry["frame"]["split"] == split:
-                items.append({**_dataset_item(key, entry), "frame": entry["frame"]})
+                items.append(dict(
+                    _dataset_item(key, entry), frame=entry["frame"], source_history=entry.get("superseded_sources", ()),
+                ))
         del document
     return dict(total=len(items), items=items, dataset_sha256=revision["dataset_sha256"], shard_bytes_read=size)
 
@@ -1571,6 +1576,7 @@ def _dataset_detail(project, scope, request, revision):
                 else:
                     for item in page["items"]:
                         item.pop("frame")
+                        item.pop("source_history")
                 page.update(
                     split=request.dataset_split, reports=reports,
                     scope="entire_split" if summary else "selected_page",

@@ -29,7 +29,7 @@ class ForceCalibration(MlpInput):
         return self
 
 
-def _independent_blocks(rows):
+def _independent_blocks(rows, *, source_history=None):
     from scipy.cluster.hierarchy import DisjointSet
 
     components = DisjointSet(range(len(rows)))
@@ -39,6 +39,12 @@ def _independent_blocks(rows):
         geometry = min(split_geometry_key(atoms), *cyclic_geometry_keys(atoms))
         for group in (*frame_groups(row), ("geometry", geometry)):
             components.merge(index, owners.setdefault(group, index))
+        # Replacing a label does not sever its original shared-file link.
+        # Match the active dataset revision's frame_groups source convention:
+        # different frame offsets do not make one source independent.
+        if source_history:
+            for sha, _ in source_history.get(row.frame_id, ()):
+                components.merge(index, owners.setdefault(("source", sha), index))
     groups = {}
     for component in components.subsets():
         splits = {rows[index][0].split for index in component}

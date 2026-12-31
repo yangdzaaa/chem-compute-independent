@@ -402,3 +402,39 @@ def test_reopen_saved_evaluation_without_fitting_or_loading_weights(tmp_path: Pa
         assert ml(query)["code"] == "mlp_source_digest_mismatch"
         missing = save("validate", dict(saved, records=saved["records"][1:]))
         assert ml(dict(query, predictions=missing))["code"] == "missing_prediction_labels"
+
+
+def test_replaced_source_does_not_split_a_transitive_holdout_group(tmp_path: Path) -> None:
+    import csv
+
+    labels = _labels()
+    # Frames 1/2 share their parent, frames 1/3 have distinct indices in a
+    # single file. Re-exporting frame 3 alone must not create a second group.
+    third = labels[3]
+    third["source"].update(labels[1]["source"], source_frame_index=1)
+    with _server(tmp_path) as ml:
+        revision = ml(dict(operation="revise_dataset", frames=dict(inline=labels)))
+        for step in (0, 1):
+            base = dict(operation="inspect", receipt=revision["receipt"], dataset_split="test")
+            page = ml(dict(base, section="dataset_prediction_extxyz"))["value"]
+            score = _score(tmp_path / "shift.extxyz", page["extxyz"], .09, "MACE")
+            for section in ("dataset_prediction_errors", "dataset_prediction_summary"):
+                result = ml(dict(base, section=section, predictions=score, export_format="csv"))["value"]
+                report = result["reports"]["predictions"]
+                assert report["frames_with_source_history"] == step
+                assert report["groups"] == 1 and report["scope_status"] == "single_group_descriptive_only"
+                records = list(csv.DictReader(io.StringIO(result["export"]["content"])))
+                assert len(records) == 3 and len({r["group"] for r in records}) == 1
+                assert len({r["source_sha256"] for r in records}) == 2 + step
+                assert all(r["split"] == "test" for r in records)
+                if section == "dataset_prediction_errors":
+                    assert all("source_history" not in item for item in result["items"])
+            if step == 0:
+                key = third["frame_id"]
+                pin = next(item["label_sha256"] for item in page["items"] if item["frame_id"] == key)
+                third["source"].update(source_ref="corrected", source_sha256=digest("new"), source_frame_index=0)
+                revision = ml(dict(
+                    operation="revise_dataset", previous=revision["receipt"], expected_labels={key: pin},
+                    frames=dict(inline=[third]),
+                ))
+                assert "receipt" in revision, str(revision)[:280]
