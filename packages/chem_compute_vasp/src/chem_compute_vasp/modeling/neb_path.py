@@ -147,6 +147,22 @@ def build_neb_candidate_path(
 def review_neb_candidate_path(path: NebCandidatePath | dict[str, Any]) -> dict[str, Any]:
     """Review exact image order and geometry without writing inputs or issuing authority."""
 
+    return _review_path(path, require_vasp=True)
+
+
+def review_neb_interpolation_geometry(path: NebCandidatePath) -> dict[str, Any]:
+    """Review modeling snapshots at their declared boundary without returning input files."""
+    result = _review_path(path, require_vasp=False)
+    result.pop("images", None)
+    if not all(path.initial_structure.pbc):
+        result["geometry_scope"] = "model_snapshots_only"
+        result["vasp_image_blockers"] = ["neb_vasp_images_require_fully_periodic_structure"]
+    return result
+
+
+def _review_path(
+    path: NebCandidatePath | dict[str, Any], *, require_vasp: bool,
+) -> dict[str, Any]:
     try:
         checked = NebCandidatePath.model_validate(
             path.model_dump(mode="json") if isinstance(path, NebCandidatePath) else path
@@ -160,6 +176,17 @@ def review_neb_candidate_path(path: NebCandidatePath | dict[str, Any]) -> dict[s
             "evidence": None,
             "images": [],
             "path_sha256": None,
+            "scientific_success": False,
+            "publication_ready": False,
+        }
+    if require_vasp and not all(checked.initial_structure.pbc):
+        return {
+            "status": "blocked",
+            "blockers": ["neb_vasp_images_require_fully_periodic_structure"],
+            "warnings": [],
+            "evidence": None,
+            "images": [],
+            "path_sha256": checked.content_sha256,
             "scientific_success": False,
             "publication_ready": False,
         }
@@ -185,17 +212,6 @@ def _review_validated_path(checked: NebCandidatePath) -> dict[str, Any]:
         *(candidate.structure for candidate in checked.candidates),
         checked.final_structure,
     )
-    if checked.initial_structure.pbc != (True, True, True):
-        return {
-            "status": "blocked",
-            "blockers": ["neb_vasp_images_require_fully_periodic_structure"],
-            "warnings": [],
-            "evidence": None,
-            "images": [],
-            "path_sha256": checked.content_sha256,
-            "scientific_success": False,
-            "publication_ready": False,
-        }
     images: list[dict[str, Any]] = []
     resolved_images = []
     for index, snapshot in enumerate(snapshots):
@@ -203,8 +219,9 @@ def _review_validated_path(checked: NebCandidatePath) -> dict[str, Any]:
         role: Literal["initial", "final", "internal"] = (
             "initial" if index == 0 else "final" if index == len(snapshots) - 1 else "internal"
         )
-        poscar = _render_poscar(snapshot)
-        digest = hashlib.sha256(poscar.encode("utf-8")).hexdigest()
+        poscar = _render_poscar(snapshot) if all(snapshot.pbc) else None
+        raw = (poscar if poscar is not None else snapshot.model_dump_json()).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
         semantic = StructureSemantic(
             periodic=any(snapshot.pbc),
             pbc=snapshot.pbc,
@@ -225,15 +242,17 @@ def _review_validated_path(checked: NebCandidatePath) -> dict[str, Any]:
                 ),
                 raw_source_binding=ArtifactDigestBinding(
                     role=f"neb_image:{image_id}:{role}",
-                    logical_path=f"{image_id}/POSCAR",
-                    media_type="text/x-vasp-poscar",
-                    byte_size=len(poscar.encode("utf-8")),
+                    logical_path=f"{image_id}/POSCAR" if poscar is not None else f"{image_id}/snapshot.json",
+                    media_type="text/x-vasp-poscar" if poscar is not None else "application/json",
+                    byte_size=len(raw),
                     sha256=digest,
                 ),
                 semantic=semantic,
                 semantic_sha256=canonical_structure_semantic_sha256(semantic),
             )
         )
+        if poscar is None:
+            continue
         images.append(
             {
                 "image_id": image_id,

@@ -23,13 +23,17 @@ def test_mcp_shortest_path_with_translated_support():
         initialize_mcp(server)
         ids = count(2)
 
-        def interpolate(*, pbc=(True, True, True), fixed_x=1, shortest=True):
+        def interpolate(*, pbc=(True, True, True), fixed_x=1, shortest=True, swap_height=None):
             def endpoint(name, x, h):
+                coords = [[x, 0.5, 0.25], [0.4, 0.4, 0.4], [h, 0.5, 0.6]]
+                if swap_height is not None:
+                    left, right = (0.3, 0.6) if name == "initial" else (0.6, 0.3)
+                    coords[1:] = [[left, 0.5, 0.01], [right, 0.5, 0.01 + swap_height / 16]]
                 return LocalStructureSnapshot.from_payload(
                     structure_id=name,
                     species=["Cu", "Cu", "H"],
                     lattice_angstrom=[[10, 0, 0], [2, 9, 0], [0, 0, 16]],
-                    fractional_coordinates=[[x, 0.5, 0.25], [0.4, 0.4, 0.4], [h, 0.5, 0.6]],
+                    fractional_coordinates=coords,
                     constraints=((0,),),
                     pbc=pbc,
                 ).model_dump(mode="json")
@@ -76,7 +80,22 @@ def test_mcp_shortest_path_with_translated_support():
         for negative in ({"fixed_x": 1.01}, {"pbc": (False, True, True)}, {"shortest": False}):
             assert "neb_fixed_atom_moved" in str(interpolate(**negative)["error"])
 
-        partial = interpolate(pbc=(True, True, False))["result"]["neb_path"]
+        slab = (True, True, False)
+        overlap = interpolate(pbc=slab, swap_height=0)["result"]
+        assert overlap["status"] == "BLOCK"
+        assert overlap["blockers"] == ["vasp.neb.linear_segment_collision"]
+        # No wrap along z in the slab. With z periodic the same two atoms
+        # instead pass 0.4 A apart across the upper and lower boundaries.
+        assert interpolate(swap_height=15.6)["result"]["status"] == "BLOCK"
+        separated = interpolate(pbc=slab, swap_height=15.6)["result"]
+        geometry = separated["geometry_review"]
+        assert geometry["status"] == "ok"
+        assert geometry["geometry_scope"] == "model_snapshots_only"
+        assert geometry["vasp_image_blockers"] == ["neb_vasp_images_require_fully_periodic_structure"]
+        assert "images" not in geometry
+        assert not review_neb_candidate_path(separated["neb_path"])["images"]
+
+        partial = interpolate(pbc=slab)["result"]["neb_path"]
         assert review_neb_candidate_path(partial)["blockers"] == [
             "neb_vasp_images_require_fully_periodic_structure"
         ]
