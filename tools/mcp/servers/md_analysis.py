@@ -503,7 +503,7 @@ def tools() -> list[ToolSpec]:
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
-                        "neighbor_exchange":{"type":"boolean","description":"Track changes of atom identity inside the coordination cutoff around one reference. XTC/TRR only; stride 1, sampling_tick_ps=max_interval_ps. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
+                        "neighbor_exchange":{"type":"boolean","description":"Track changes of atom identity inside the coordination cutoff around one reference. Stride 1. XTC/TRR requires sampling_tick_ps=max_interval_ps. For LAMMPS use native with the exact step grid and stable atom IDs. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
                         "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
                         "reference":atom_group,
                         "neighbors":atom_group,

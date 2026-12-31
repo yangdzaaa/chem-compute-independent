@@ -784,6 +784,14 @@ def native_frames(
             radial["lammps_ids"] = {
                 key: [identity[j] for j in radial[key]] for key in ("reference", "neighbors")
             }
+            turnover = radial.get("neighbor_exchange", {}).get("first_turnover")
+            if turnover:
+                for change in ("entering", "leaving"):
+                    atom = turnover[f"example_{change}_atom"]
+                    turnover[f"example_{change}_lammps_id"] = identity[atom]
+                for side in ("before", "after"):
+                    source_index = start + turnover[f"{side}_frame"]
+                    turnover[f"{side}_step"] = first + source_index * step
         radial["site_summary"] = {
             key: site_summary(radial[key], top, symbols) for key in ("reference", "neighbors")
         }

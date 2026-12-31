@@ -184,3 +184,88 @@ def test_empty_tiles_and_contact_carry():
     assert summary["mean_complete_residence_ps"] == 2
     assert summary["turnover_intervals"] == 0
     assert summary["right_censored"] == 1
+
+
+@pytest.mark.parametrize(("engine", "dt"), [("lammps_real", 12.5), ("lammps_metal", 0.0125)])
+def test_exchange_preserves_native_dump_ids(tmp_path, monkeypatch, exchange, engine, dt):
+    pytest.importorskip("ase")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    symbols = ["Na", "O", "O", "O"]
+    ids = [10, 22, 88, 141]
+
+    def frame(i, shift=0):
+        near = i // 2 + 1
+        return (
+            f"ITEM: TIMESTEP\n{i * 20}\nITEM: NUMBER OF ATOMS\n4\n"
+            "ITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id element x y z\n"
+            + "".join(
+                f"{ids[j]} {symbols[j]} {0 if j == 0 else 18.75 if j == near else 5} 0 0\n"
+                for j in np.roll([3, 1, 2, 0], i + shift)
+            )
+        )
+
+    primary = tmp_path / "primary.dump"
+    restart = tmp_path / "restart.dump"
+    primary.write_text(frame(0) + frame(1))
+    restart.write_text("".join(frame(i, 1) for i in [1, 2, 3, 4, 5]))
+    args = dict(
+        paths=[str(primary), str(restart)],
+        topology=exchange["topology"],
+        detail="rdf",
+        rdf_sites=exchange["rdf_sites"],
+        rdf_edges_nm=exchange["rdf_edges_nm"],
+        native=dict(engine=engine, dt=dt, first_step=0, step_interval=20, topology_symbols=symbols),
+        discard_ps=0,
+        stride=1,
+        extract=[1, 2],
+        expected_last_step=100,
+    )
+
+    def invoke(**updates):
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool=TOOL, arguments=args | updates)
+        )
+
+    reply = invoke()
+    assert reply["status"] == "ok", str(reply)[:830]
+    result = reply["result"]
+    report = result["rdf"]["neighbor_exchange"]
+    assert result["duplicates_removed"] == 1
+    assert result["sampling_tick_ps"] == 0.25
+    assert report["turnover_intervals"] == 2 and report["complete_spells"] == 1
+    assert report["mean_complete_residence_ps"] == 0.5
+    first = report["first_turnover"]
+    assert first["example_entering_lammps_id"] == 88 and first["example_leaving_lammps_id"] == 22
+    assert [first["before_step"], first["after_step"]] == [s["step"] for s in result["snapshots"]]
+    assert [s["source_path"] for s in result["snapshots"]] == args["paths"]
+    if engine == "lammps_real":
+        saved = invoke(
+            project_root=str(tmp_path),
+            discard_ps=0.25,
+            extract=[0, 1],
+            execute=True,
+            profile_report=dict(destination="native", label="salt"),
+        )
+        assert saved["status"] == "ok", str(saved)[:810]
+        with (tmp_path / "native/neighbor-exchange.csv").open() as stream:
+            row = next(csv.DictReader(stream))
+        assert (row["before_frame"], row["after_frame"]) == ("0", "1")
+        assert (row["before_step"], row["after_step"]) == ("20", "40")
+        assert (row["example_leaving_lammps_id"], row["example_entering_lammps_id"]) == ("22", "88")
+    assert invoke(stride=2)["status"] == "error"
+    restart.write_text("".join(frame(i) for i in [2, 4, 5]))
+    assert "inconsistent LAMMPS steps" in str(invoke()["error"])
+    for change, message in [
+        (frame(3).replace("88 O", "89 O"), "unstable LAMMPS atom IDs"),
+        (frame(3).replace("88 O", "22 O"), "unstable LAMMPS atom IDs"),
+        (frame(3).replace("ATOMS id ", "ATOMS ix "), "requires atom IDs"),
+    ]:
+        restart.write_text(frame(1, 1) + frame(2) + change + frame(4) + frame(5))
+        assert message in str(invoke()["error"])
+    restart.write_text(
+        frame(1, 1).replace("18.75", "17.5") + frame(2) + frame(3) + frame(4) + frame(5)
+    )
+    assert "conflicting LAMMPS restart" in str(invoke()["error"])

@@ -169,16 +169,35 @@ def bounded_frames(
     sites = groups(rdf_sites, x.shape[1])
     stats: JsonDict = {}
     options = dict(rdf_edges_nm=rdf_edges_nm, rdf_sites=rdf_sites)
-    observe_rdf(stats, options, x, cell, sites, _vectors, _bins)
+    exchange = rdf_sites.get("neighbor_exchange")
+    duration = None
+    if exchange:
+        if stride != 1 or len(times) < 2 or not (np.diff(times) > 0).all():
+            raise ValueError("native exchange requires at least two ordered frames and stride=1")
+        # Elapsed RDF involves a per-frame histogram. Keep the same bin budget
+        # as the chunked XDR reader, even for small systems with many frames.
+        chunk = max(1, 250_000 // max(1, len(rdf_edges_nm) - 1))
+        for start in range(0, len(times), chunk):
+            part = slice(start, start + chunk)
+            observe_rdf(stats, options, x[part], cell[part], sites, _vectors, _bins, times[part])
+        duration = float(times[-1] - times[0])
+    else:
+        observe_rdf(stats, options, x, cell, sites, _vectors, _bins)
     result: JsonDict = dict(
         detail="rdf",
-        rdf=summarize(stats, options, len(times), sites, None),
+        rdf=summarize(stats, options, len(times), sites, duration),
         frames=len(times),
         time_range_ps=[float(times[0]), float(times[-1])],
         sampled_geometry_sha256=sampled_geometry_digest("", x, cell),
         limitations="Frame-weighted full-cell atom RDF. Bounded native reader (5 million atom positions before discard or stride), not streaming. No pair independence or equilibrium qualification.",
         scientific_qualification_passed=False,
     )
+    if exchange:
+        result.update(
+            sampling_tick_ps=float(_step_lags_ps[1]),
+            observed_duration_ps=duration,
+            observed_time_range_ps=result["time_range_ps"],
+        )
     if extract:
         if any(not 0 <= i < len(times) for i in extract) or len(extract) * x.shape[1] > 50000:
             raise ValueError("invalid frame index or extract exceeds 50000 atom positions")

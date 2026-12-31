@@ -362,6 +362,10 @@ def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
         "after_ps",
         "example_entering_atom",
         "example_leaving_atom",
+        "before_step",
+        "after_step",
+        "example_entering_lammps_id",
+        "example_leaving_lammps_id",
     ]
     writer = csv.writer(transitions)
     for row in rows:
