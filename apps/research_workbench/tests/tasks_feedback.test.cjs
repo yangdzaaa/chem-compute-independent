@@ -841,3 +841,29 @@ test("new preparation uses only the selected engine, input path and their own dr
   other.selectInput("a/current.gjf");
   assert.equal(other.preparationEditor.value,"{}");
 });
+
+test("mounted project going offline disables preparation and recovery until rediscovery without losing drafts", async () => {
+  const requests = [];
+  const api = {project:{id:"one"},get:async()=>({tasks:[{task_id:"old",engine:"gaussian",available_actions:["recover"]}]}),
+    request:async(...args)=>requests.push(args)};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("old");
+  pane.argumentsEditor.value='{"recovery_mode":"original"}';
+  pane.selectInput("a/current.gjf");
+  pane.preparationEditor.value='{"charge":0}';
+  const nodes = el => [el,...el.children.flatMap(nodes)];
+  const button = () => nodes(pane.detail).find(el=>el.tagName==="button" && el.textContent==="恢复 / 下一轮");
+  assert.equal(button().disabled,false);
+  api.project.availability="unavailable";
+  pane.availabilityChanged();
+  assert.equal(button().disabled,true);
+  assert.equal(pane.createButton.disabled,true);
+  await pane.createTask();
+  assert.deepEqual(requests,[]);
+  delete api.project.availability;
+  pane.availabilityChanged();
+  assert.equal(button().disabled,false);
+  assert.equal(pane.createButton.disabled,false);
+  assert.equal(pane.argumentsEditor.value,'{"recovery_mode":"original"}');
+  assert.equal(pane.preparationEditor.value,'{"charge":0}');
+});

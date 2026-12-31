@@ -346,9 +346,19 @@ class Workbench {
 
   private updateCatalog(projects: Project[]): void {
     this.catalog = projects;
-    for (const project of projects) {
-      const workspace = this.workspaces.get(project.id);
-      if (workspace?.api.project.root === project.root) Object.assign(workspace.api.project, project);
+    const mounted = new Map(projects.map(project => [project.id, project]));
+    for (const [id, workspace] of this.workspaces) {
+      const current = workspace.api.project, project = mounted.get(id);
+      const wasOffline = current.availability === "unavailable";
+      // A healthy legacy entry can omit both fields. Never retain a stale
+      // error, or rebind an open editor to a new directory with the same ID.
+      if (project?.root === current.root)
+        Object.assign(current, project, { availability: project.availability, error: project.error });
+      else current.availability = "unavailable";
+      if (wasOffline !== (current.availability === "unavailable")) {
+        workspace.tasks.availabilityChanged();
+        if (wasOffline && this.active === workspace && this.view === "tasks") void workspace.tasks.refresh();
+      }
     }
     // Keep already opened workspaces even if discovery temporarily omits one.
     // Their editors, path and task selection are never reconstructed here.

@@ -178,6 +178,10 @@ export class TasksPane {
     this.bindPreparation();
   }
   leaveView(): void { this.selectionRevision++; }
+  availabilityChanged(): void {
+    this.selectionRevision++;
+    this.render();
+  }
 
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> {
@@ -760,7 +764,8 @@ export class TasksPane {
   }
 
   private renderOperation(): void {
-    this.createButton.disabled = this.operations.get("__create__")?.pending === true;
+    this.createButton.disabled = this.operations.get("__create__")?.pending === true ||
+      this.api.project?.availability === "unavailable";
     const state = this.operations.get(this.selectedId || "__create__");
     this.operationPanel.hidden = !state; this.operation.hidden = !state;
     if (!state) return;
@@ -823,6 +828,7 @@ export class TasksPane {
     if (this.operations.get("__create__")?.pending) return;
     let operation: OperationView | undefined;
     try {
+      if (this.api.project?.availability === "unavailable") throw new Error("任务来源暂不可用，请刷新后核对。");
       if (this.dirty()) throw new Error("存在未保存草稿。先保存输入，再检查并准备其精确版本。");
       this.bindPreparation();
       const args = this.preparationEditor.value.trim() ? this.arguments(this.preparationEditor) : {};
