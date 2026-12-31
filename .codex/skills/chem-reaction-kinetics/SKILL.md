@@ -1084,7 +1084,9 @@ forward barriers in eV, not increments. The parent remains unchanged.
 Only the chosen page is solved. Omit the grid, plot, reference energies and
 other barriers; they are not overrides. Do not replace NEB-derived barriers.
 Use the returned token with `barrier_variant:{"task_id":"trial-a"}` on the
-same parent. Compare each such pair of linked pages separately; use
+same parent. To reverse the sign, exchange the selected pages. Two
+hypotheses can also be compared when they share the identical parent
+page and digest. Compare each such pair of linked pages separately; use
 `page_ids` only for pages sharing the same upstream evidence.
 
 ### Save the editable figure and spreadsheet without copying data · 将扫描覆盖度导出 CSV

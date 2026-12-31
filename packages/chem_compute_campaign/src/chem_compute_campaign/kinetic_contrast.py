@@ -38,34 +38,60 @@ def _condition(row: Row) -> tuple[Any, ...]:
     )
 
 
-def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, variant: Row) -> Row:
-    """Preserve both sides including unmatched, failed and multiply sampled conditions."""
-    linked = variant["condition_context"].get("barrier_hypothesis")
-    if linked:
-        changes = linked["barriers_ev"]
-        compatible = (linked["baseline_task_id"] == original["item"]["task_id"]
-                      and linked["baseline_grid_sha256"] == base["grid_sha256"]
-                      and other["parents"].get(linked["baseline_task_id"]) == linked["baseline_digest"])
-    else:
+def _paired_barriers(original: Row, other: Row, base: Row, variant: Row) -> Row | None:
+    """Resolve two materialized networks, a parent/child in either order, or siblings."""
+    first = base["condition_context"].get("barrier_hypothesis")
+    second = variant["condition_context"].get("barrier_hypothesis")
+    if not first and not second:
         left, a = _network(original)
         right, b = _network(other)
-        compatible = same_input(left, right) and a.keys() == b.keys()
-        changes = {
-            ts: dict(baseline=value, variant=b[ts], delta=b[ts] - value)
-            for ts, value in a.items() if ts in b and value != b[ts]
-        }
+        if not same_input(left, right) or a.keys() != b.keys():
+            return None
+    else:
+        parent_id = (first or second)["baseline_task_id"]
+        grid = (first or second)["baseline_grid_sha256"]
+        digest = (first or second)["baseline_digest"]
+        reference: dict[str, float] = {}
+        for record, report, link in ((original, base, first), (other, variant, second)):
+            if not link:
+                if record["item"]["task_id"] != parent_id or report["grid_sha256"] != grid:
+                    return None
+                continue
+            if (link["baseline_task_id"] != parent_id or link["baseline_grid_sha256"] != grid
+                    or link["baseline_digest"] != digest or record["parents"].get(parent_id) != digest):
+                return None
+            for ts, values in link["barriers_ev"].items():
+                if reference.setdefault(ts, values["baseline"]) != values["baseline"]:
+                    return None
+
+        def applied(link: Row | None) -> dict[str, float]:
+            values = dict(reference)
+            if link:
+                values.update({ts: entry["variant"] for ts, entry in link["barriers_ev"].items()})
+            return values
+
+        a, b = applied(first), applied(second)
+    return {
+        ts: dict(baseline=value, variant=b[ts], delta=b[ts] - value)
+        for ts, value in a.items() if value != b[ts]
+    }
+
+
+def contrast(options: "RecordedSweep", original: Row, other: Row, base: Row, variant: Row) -> Row:
+    """Preserve both sides including unmatched, failed and multiply sampled conditions."""
+    changes = _paired_barriers(original, other, base, variant)
     meta: Row = dict(
         scope="finite_barrier_hypothesis", direction="variant_minus_baseline",
         baseline_task_id=original["item"]["task_id"], variant_task_id=other["item"]["task_id"],
         variant_grid_sha256=variant["grid_sha256"],
         variant_source_sha256=variant["condition_context"]["source_sha256"],
-        barriers_ev=changes, variant_status=variant["status"],
+        barriers_ev=changes or {}, variant_status=variant["status"],
         variant_source_ranges=variant["source_ranges"],
         variant_missing_ranges=variant["missing_ranges"], variant_excluded_pages=variant["excluded_pages"],
     )
-    if linked:
+    if linked := variant["condition_context"].get("barrier_hypothesis"):
         meta["hypothesis_ref"] = linked["hypothesis_ref"]
-    if not compatible:
+    if changes is None:
         meta["reason"] = "different_model_or_reference"
     elif not changes:
         meta["reason"] = "no_explicit_barrier_change"

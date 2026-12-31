@@ -174,6 +174,20 @@ def test_new_hypothesis_reuses_a_recorded_network_with_its_own_gate(project_sess
     table = save("trial.csv", task=read("trial"), format="csv")
     assert table["kinetic_sweep"]["barrier_hypothesis"] == result["barrier_hypothesis"]
     assert "synthetic shift" in (tmp_path / "project" / "trial.csv").read_text()
+    back = invoke(read("trial", include_table=True, barrier_variant={"task_id": "base"}))
+    assert back["status"] == "ok", back.get("caveats")
+    reverse = back["kinetic_sweep"]
+    assert reverse["barrier_contrast"]["barriers_ev"]["tsC"]["delta"] == pytest.approx(-0.03)
+    assert [r["value"] for r in reverse["table"]] == [-r["value"] for r in paired["table"]]
+    sibling = dict(change, task_id="lower", barrier_from_task=dict(
+        link, forward_barriers_ev={"tsC": 0.64}, hypothesis_ref="alternate assumption"))
+    second = invoke(dict(prior, changes=[sibling]))
+    request = read("trial", include_table=True, barrier_variant={"task_id": "lower"})
+    both = invoke(dict(request, since_token=second["snapshot_token"]))["kinetic_sweep"]
+    assert both["barrier_contrast"]["barriers_ev"]["tsC"]["delta"] == pytest.approx(-0.04)
+    assert both["barrier_contrast"]["hypothesis_ref"] == "alternate assumption"
+    assert both["condition_context"]["barrier_hypothesis"]["hypothesis_ref"] == "synthetic shift"
+    assert all(row["value"] > 0 for row in both["table"])
     for bad, reason in [
         (dict(gate_status="BLOCK"), "passing_source_task_required"),
         (dict(barrier_from_task=dict(link, grid_sha256="0"*64)), "matching_recorded_grid"),
