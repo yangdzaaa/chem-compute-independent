@@ -357,7 +357,13 @@ Inspect current schemas for operation-specific resource and write limits.
 1. 复核原任务记录与告警。`electronic_handoff` 只复用本地清单中的摘要，`same_run_verified=false`。同目录不足以证明 XML、结构、势文件和电荷密度同源。远端快照、链接、空件或超出解析上限的文件不能替代本地原件。
 2. 用 `electronic_handoff.xml_sample` 作下例的样本，`sample.next` 用核准的 `application_plan.electronic_next`。补上新 `next.directory` 和已确认同源的 `next.potcar`（可选用 `potcar_candidate`）。工作目录设为共同项目根。此入口沿用 XML 的电子设置，另有磁初态、偶极或冻结策略需要决策时请改用显式编译并复核。这里只传本机势文件引用，不传原文。若生成自洽 DOS，第二次请求改成 `task_family=dos` 并选择对应静态结构，复核 `nedos` 和采样间距。
 3. `next.structure` 绑定选择的结构及摘要。检查它和 XML 求值帧的晶胞、元素顺序、坐标及已声明的冻结约束。摘要变更或几何不符时先核对来源。仅逐字节继承的 CONTCAR 会写入 `scientific_spec.vasp_parent_geometry`。去除速度块后请比较 `structure_identity` 的源和计划摘要，不可声称两份文件相同。
-4. 静态回收后以 `task_family=static` 再做目录检查。可以直接把 `electronic_handoff.xml_readback` 交给 `chem_compute_call_tool` 做单文件只读解析。核对同源后，`native_pair_arguments_after_review` 可作 `vasp_parse_dos_band` 参数；`charge_candidate` 仅可作为下一步 `next.charge` 候选。没有同源证据时不要绑定。需要跨目录引用自洽 XML 时保留其摘要，并用共同项目根做路径检查。
+4. 静态回收后以 `task_family=static` 再做目录检查。可以直接把 `electronic_handoff.xml_readback` 交给 `chem_compute_call_tool` 做单文件只读解析。核对同源后，`native_pair_arguments_after_review` 可作 `vasp_parse_dos_band` 参数；`charge_candidate` 可作为固定密度能带的 `next.charge` 候选。`electronic_prepare_followup` 的 `next.target=dos` 是自洽 DOS，不能靠附带 CHGCAR 把它改为固定密度。
+
+**接续固定密度 DOS**：同一个本地静态目录以 `task_family=static` 做上述检查。只有静态自洽输入记录、XML、非空母电荷、结构及势文件引用齐备且 `charge_geometry.status=matched` 时，才会给出 `electronic_handoff.fixed_density_dos_after_review`。它不证明这些文件同源或收敛。核对原始回执、收敛、电子设置、势文件和许可后，才使用以下三个片段：
+
+1. 给 `recommendation_request.arguments` 补上真实 `periodic_boundary_flags` 和拟用的倒空间精度，通过 `chem_compute_call_tool` 取 `application_plan.preview_parameters`。
+2. 合并 `compile_source_parameters`，把 `workdir` 设为项目内新的输入目录，调用 `vasp_input_bundle_compile`。这是模板，须复核母任务 ENCUT、自旋、U 和其他方法设置，保留 `ICHARG=11`、`LCHARG=.FALSE.`，补齐逐项中文依据再写。不要手动把 CHGCAR 塞进这一目录。
+3. 给 `project_prepare` 补上 `project_root`、新 `task_id` 和上一步的 `source_directory`，用 `chem_compute_project_prepare` 预览。保留母文件的 `input_paths` 和 `scientific_spec`。摘要或几何变化须重新核对来源。确认后才在独立任务目录执行本地准备，复核 `input_identity.CHGCAR.sha256`，不自动提交。没有同源证据时不要绑定。需要跨目录引用自洽 XML 时保留其摘要，并用共同项目根做路径检查。
 
 先用 `electronic_prepare_followup` 预览。母任务是已收敛的弛豫时，选 `next.target=scf`，给定已核对的 `mesh`、`potcar` 和新目录。核对最终几何、元素顺序、约束、磁矩和 U 参数。只有初始结构记载选择性约束时按相同原子顺序继承，位置仍取末态。从建模记录传入 `next.periodic_boundary_flags`，分子、链、单层的非周期方向网格取 1。拿到自洽输出后，可选 `target=dos`（重新自洽，给定 `mesh` 和 `nedos`）或 `target=bands`（下例固定密度）。将 `vasp_kpoints_plan` 的 `content` 原样传入 `kpath`。替换下例路径与 SHA-256，核实 XML 和 CHGCAR 来自同一自洽任务。几何和电子数相符并不能证明同源。
 

@@ -195,6 +195,64 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         assert not dos["blockers"] and dos["project_prepare"]["task_family"] == "dos"
         assert not (root / "03_计算/dos").exists()
 
+        # This separate route deliberately chooses ICHARG=11, not a new SCF DOS.
+        fixed = result["fixed_density_dos_after_review"]
+        assert fixed["requires_same_run_and_method_review"] and not result["same_run_verified"]
+        request = fixed["recommendation_request"]
+        request["arguments"].update(
+            periodic_boundary_flags=[False, True, True],
+            maximum_reciprocal_spacing_inv_angstrom=.3,
+        )
+        recipe = call(request)["application_plan"]
+        inputs = root / "01_原始" / "dos"
+        values = dict(recipe["preview_parameters"], **fixed["compile_source_parameters"], workdir=str(inputs))
+        values["incar_overrides"].update(ENCUT=450, IVDW=11)
+        build = dict(server="vasp", tool=recipe["preview_tool"], arguments=values)
+        preview = call(build)
+        assert preview["status"] == "preview", preview.get("blockers")
+        assert "TITEL" not in json.dumps(preview)
+        assert not inputs.exists()
+        reasons = {
+            "NSW": "固定已核对的静态结构。",
+            "ENCUT": "保持静态母任务的 450 eV 截断能。",
+            "IVDW": "保留母计算所用的色散设置 11。",
+            "EDIFF": "与母计算 1E-5 eV 电子收敛阈值一致。",
+            "ISMEAR": "沿用母任务的高斯展宽设置。",
+            "SIGMA": "沿用母计算的 0.05 eV 展宽。",
+            "LCHARG": "不覆盖确认过的母密度。",
+            "LORBIT": "使用与母任务一致的逐位点投影。",
+            "NEDOS": "试用 2001 个点检查谱线。尚需验证峰宽。",
+            "ICHARG": "固定同一静态任务的密度以计算更细网格上的 DOS。",
+        }
+        values.update(write=True, parameter_reasons={
+            key: reasons[key] for key in preview["missing_incar_parameter_reasons"]
+        })
+        built = call(build)
+        assert built["status"] == "compiled", built.get("blockers")
+        assert not (inputs / "CHGCAR").exists()
+        child = root / "03_计算" / "fixed_dos_01"
+        params = dict(fixed["project_prepare"], project_root=str(root), task_id="fixed_dos",
+                      workdir=str(child), source_directory=str(inputs))
+        task = call_mcp_tool(server, "chem_compute_project_prepare", params, next(ids))
+        assert task["status"] == "planned", task.get("blockers")
+        assert not child.exists()
+        charge = static / "CHGCAR"
+        original = charge.read_bytes()
+        charge.write_bytes(original + b"\n")
+        stale = call_mcp_tool(server, "chem_compute_project_prepare", params, next(ids))
+        assert "vasp_parent_artifact_hash_mismatch:CHGCAR" in stale["blockers"]
+        charge.write_bytes(original.replace(b"0 0 4", b"0 0 5"))
+        conflict = audit(static, "static")
+        assert conflict["charge_geometry"]["reason"] == "fixed_density_cell_mismatch"
+        assert not {"fixed_density_dos_after_review", "charge_candidate"} & conflict.keys()
+        charge.write_bytes(original)
+        params["execute"] = True
+        prepared = call_mcp_tool(server, "chem_compute_project_prepare", params, next(ids))
+        assert prepared["status"] == "prepared", prepared.get("blockers")
+        assert (child / "CHGCAR").read_bytes() == charge.read_bytes() == original
+        assert (child / "POSCAR").read_bytes() == selected
+        assert prepared["input_identity"]["CHGCAR"]["sha256"] == result["charge_candidate"]["source_sha256"]
+
 
 def test_inventory_references_are_not_run_associations(tmp_path, monkeypatch):
     from _mcp_test_helpers import import_vasp_server

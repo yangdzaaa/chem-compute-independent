@@ -40,6 +40,33 @@ def vasp_rule_catalog(arguments: JsonDict) -> JsonDict:
     return load_vasp_audit_module().rule_catalog(arguments)
 
 
+def _fixed_density_dos(directory: Path, files: dict[str, JsonDict]) -> JsonDict:
+    """Bind the reviewed parent selections, not a method or a destination."""
+    charge = files["CHGCAR"]
+    return {
+        "requires_same_run_and_method_review": True,
+        "recommendation_request": {
+            "server": "vasp", "tool": "vasp_recommend_task_settings",
+            "arguments": {
+                "backend": "local", "workdir": str(directory), "task_family": "dos",
+                "structure_path": "POSCAR", "expected_structure_sha256": files["POSCAR"]["source_sha256"],
+            },
+        },
+        "compile_source_parameters": {
+            "write": False, "defer_potcar": False,
+            "potcar_path": files["POTCAR"]["path"],
+            "expected_potcar_sha256": files["POTCAR"]["source_sha256"],
+        },
+        # The project engine reads the original parent CHGCAR directly and
+        # checks its hash and grid. No staging copy in the child input folder.
+        "project_prepare": {
+            "engine": "vasp", "backend": "local", "task_family": "dos", "execute": False,
+            "input_paths": [charge["path"]],
+            "scientific_spec": {"vasp_parent_artifacts": {"CHGCAR": charge["source_sha256"]}},
+        },
+    }
+
+
 def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
     """Translate the existing local inventory, never assert that co-located files share a run."""
     from chem_compute_vasp.input_validation import int_or_none
@@ -51,7 +78,7 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
         return None
     files = audit["artifact_inventory"]
     references: dict[str, JsonDict] = {}
-    for name, limit in (("vasprun.xml", 512), ("POTCAR", 32), ("CHGCAR", 512),
+    for name, limit in (("vasprun.xml", 512), ("POSCAR", 8), ("POTCAR", 32), ("CHGCAR", 512),
                         ("DOSCAR", 128), ("EIGENVAL", 128)):
         item = files.get(name) or {}
         digest = item.get("sha256")
@@ -87,7 +114,14 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
             result["potcar_candidate"] = {"id": "local-potentials", **references["POTCAR"]}
         if (static_scf and "CHGCAR" in references
                 and settings.get("LCHARG", "").strip(".").upper() not in {"F", "FALSE", "0"}):
-            result["charge_candidate"] = references["CHGCAR"]
+            from chem_compute_vasp.electronic_restart import fixed_density_geometry
+
+            geometry = fixed_density_geometry(directory)
+            result["charge_geometry"] = geometry
+            if geometry["status"] != "mismatch":
+                result["charge_candidate"] = references["CHGCAR"]
+            if geometry["status"] == "matched" and {"POSCAR", "POTCAR"} <= references.keys():
+                result["fixed_density_dos_after_review"] = _fixed_density_dos(directory, references)
     pair = ("DOSCAR", "EIGENVAL")
     if static_scf and all(name in references for name in pair):
         with suppress(OSError):
