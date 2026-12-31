@@ -9,7 +9,7 @@ from itertools import pairwise
 from typing import Annotated, Literal
 
 import numpy as np
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from .kinetic_handoff import Input
 from .lattice_kmc_backends import input_receipt, probe_backends
@@ -82,6 +82,8 @@ class InventoryEventPage(Input):
 
 
 class Options(Input):
+    # Internal reducer projection; never changes simulation, options schema or receipt.
+    _comparison_products: tuple[str, ...] = PrivateAttr(default=())
     event_budget: Annotated[int, Field(ge=1, le=10_000_000)]
     stop_time_s: Positive | None = None
     rate_update: Literal["local", "full"] = "local"
@@ -1051,7 +1053,8 @@ def _run_single(
         # replicas would condition the ensemble on their elapsed physical time.
         usable = eligible if len(eligible) == len(records) else []
         windows[window] = aggregate_window(
-            model, compiled, layout, duration, usable, row_limit, row_offset=row_offset
+            model, compiled, layout, duration, usable, row_limit, row_offset=row_offset,
+            comparison_products=controls._comparison_products if window == "production" else (),
         )
         start = 0.0 if index == 0 else model.equilibration_s
         windows[window].update(start_s=start, end_s=end)

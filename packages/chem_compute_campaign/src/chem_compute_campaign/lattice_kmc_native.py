@@ -460,6 +460,7 @@ def _windows(model, controls, compiled, layout, sampling, observations, diagnost
         usable = eligible if len(eligible) == len(observations) else []
         result = aggregate_window(
             model, compiled, layout, duration, usable, row_limit, row_offset=controls.row_offset,
+            comparison_products=controls._comparison_products if name == "production" else (),
         )
         result.update(
             start_s=start, end_s=end, completed_replica_count=len(eligible),

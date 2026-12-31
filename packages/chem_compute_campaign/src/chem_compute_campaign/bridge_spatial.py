@@ -272,6 +272,12 @@ def bind_spatial(item, prediction):
         evidence["aimd_evidence"] = prediction["aimd_evidence"]
     if "mlp_trajectory" in source:
         evidence["mlp_trajectory"] = source["mlp_trajectory"]
+    if isinstance(handoff.get("options"), dict) and handoff["options"].get("detail") == "compact":
+        from .lattice_kmc import Options
+
+        options = Options.model_validate(handoff["options"])
+        options._comparison_products = tuple(products)
+        handoff = dict(handoff, options=options)
     return dict(handoff, document=mapped), evidence
 
 
@@ -280,6 +286,10 @@ def compare_spatial(result, evidence):
     if production["replica_count"] != len(result["replicas"]):
         raise ValueError("spatial_bridge_requires_completed_window")
     spatial = {row["reservoir"]: row["tof_per_site_s"] for row in production["reservoir_fluxes"]}
+    if "row_limit" in result:
+        available = production["row_counts"]["reservoir_fluxes"] - result["row_offset"]
+        visible = max(0, min(result["row_limit"], available))
+        del production["reservoir_fluxes"][visible:]
     mean = evidence["mean_field_flux_per_site_s"]
     products = evidence["products"]
     for name in products:

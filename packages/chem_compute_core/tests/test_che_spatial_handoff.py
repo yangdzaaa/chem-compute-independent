@@ -635,3 +635,39 @@ def test_spatial_from_saved_full_sweep_without_resolving_parent(invoke):
         assert rate["provenance"]["upstream_rate"]["forward_s_inv"] == point["prediction"]["rates"][0]["forward_s_inv"]
         designs.add(comparison["spatial_design_sha256"])
     assert len(designs) == 2
+
+
+def test_spatial_comparison_is_not_limited_to_visible_reservoir_page(invoke):
+    parent, child = mapped("spatial_che_protocol", "che")
+    handoff = child["handoff"]
+    handoff["document"]["production_blocks"] = 4
+    serial = iter(range(10, 20))
+
+    def project(detail, offset=0):
+        handoff["options"].update(detail=detail, row_offset=offset, row_limit=1)
+        batch = dict(task_family="bridge_batch", items=[child, parent], detail_ids=["sites"])
+        return invoke(dict(task=batch), next(serial))["details"]["sites"]
+
+    complete, = project("summary")["required_followups"]
+    assert set(complete["mean_field_comparison"]["kmc_flux_per_site_s"]) == {"H+"}
+    handoff["checkpoint"] = complete["checkpoint"]
+    for offset, visible in enumerate([["H+"], ["e"], []]):
+        result = project("compact", offset)
+        assert result["status"] == "ok", result["caveats"]
+        page, = result["required_followups"]
+        assert all(row["events_this_call"] == 0 for row in page["replicas"])
+        assert page["checkpoint"] == complete["checkpoint"]
+        assert page["mean_field_comparison"] == complete["mean_field_comparison"]
+        window = page["windows"]["production"]
+        assert window["row_counts"]["reservoir_fluxes"] == 2
+        assert [row["reservoir"] for row in window["reservoir_fluxes"]] == visible
+
+    # Declared but not exchanged by any lattice event: not an observed zero.
+    del handoff["checkpoint"]
+    species = parent["handoff"]["species"]
+    species["Ar"] = dict(species["H+"], formula="Ar", charge=0)
+    child["spatial_from_task"]["products"] = ["Ar"]
+    for detail in ("compact", "summary"):
+        missing = project(detail)
+        assert missing["status"] == "BLOCK"
+        assert missing["caveats"] == ["spatial_bridge_requires_matching_reservoir_products"]

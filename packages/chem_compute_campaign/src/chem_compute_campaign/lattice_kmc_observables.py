@@ -227,7 +227,9 @@ def _correlation(values, critical):
     return _summary(mean, error, critical)
 
 
-def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None, *, row_offset=0):
+def aggregate_window(
+    model, compiled, layout, duration, replicas, row_limit=None, *, row_offset=0, comparison_products=(),
+):
     count = len(replicas)
     result = {"duration_s": duration, "replica_count": count}
     if not count:
@@ -293,6 +295,12 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
         }
         for index, rule in islice(enumerate(model.rules), row_offset, stop)
     ]
+    names = list(islice(reservoir[0], row_offset, stop))
+    if row_limit is not None and comparison_products:
+        # Keep the requested page first. The spatial reducer also needs off-page
+        # products, including their block errors. Never invent an unmapped flux.
+        shown = set(names)
+        names.extend(name for name in comparison_products if name in reservoir[0] and name not in shown)
     result["reservoir_fluxes"] = [
         {
             "reservoir": name,
@@ -303,6 +311,6 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
                 [row[name] / compiled.tof_site_count for row in reservoir], critical
             ),
         }
-        for name in islice(reservoir[0], row_offset, stop)
+        for name in names
     ]
     return result
