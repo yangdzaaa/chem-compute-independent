@@ -130,6 +130,12 @@ def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
     return dict(review, status="unverified" if issues else "structure_matched", blockers=issues)
 
 
+def frame_digest(metadata: JsonDict, structure_sha256: str) -> str:
+    """Detect mixed preview records, not authenticate the source calculation."""
+    record = {"recovery_frame": metadata, "structure_sha256": structure_sha256}
+    return hashlib.sha256(json.dumps(record, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, iteration: int) -> JsonDict:
     """Expose one reviewed ionic geometry as a new inline input, not a continuation."""
     from chem_compute_vasp.calculation_analysis import compare_geometry_text
@@ -206,13 +212,17 @@ def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, ite
             return dict(result, reason="frame_structure_mismatch", blockers=checks["blockers"])
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         return dict(result, reason="frame_structure_unreadable")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    metadata = {key: result[key] for key in ("poscar_sha256", "outcar_sha256", "ionic_iteration", "force_table_line")}
+    metadata["parent_convergence"] = (diagnosis.get("convergence") or {}).get("status", "unknown")
     return dict(
         result, status="candidate", lattice_source="fixed_POSCAR" if fixed else "force_iteration",
         preview={
             "server": "vasp", "tool": "vasp_input_bundle_compile",
             "arguments": {
                 "task_family": "relax", "write": False, "defer_potcar": True,
-                "expected_structure_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "expected_structure_sha256": digest,
+                "recovery_frame": {**metadata, "review_sha256": frame_digest(metadata, digest)},
                 "poscar_content": text,
             },
             "supply": ["workdir", "periodic_boundary_flags", "kpoints"],

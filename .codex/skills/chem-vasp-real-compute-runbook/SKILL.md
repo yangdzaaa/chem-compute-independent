@@ -445,7 +445,9 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/second","compact":true,"candidate_iteration":2}}
 ```
 
-仅在 `geometry_candidate.status="candidate"` 时取 `preview.arguments`，原样保留内联 POSCAR、摘要与 `write=false`，补新目录 `workdir`、物理周期方向 `periodic_boundary_flags` 和核定的 `kpoints`，调用 `vasp_input_bundle_compile` 预览。坐标来自 OUTCAR 力表（有打印精度限制），原子顺序和选择性约束来自该段 POSCAR。只传几何，不传速度、磁矩、检查点或原 INCAR。该步电子收敛不是离子收敛，也不是建议改算法。核对原参数、磁态和赝势后另行决定；不覆盖原目录。变胞缺当步晶胞、电子状态不明或失败、初始原子身份不明时看 `reason`，不退回最后一帧凑数。
+仅在 `geometry_candidate.status="candidate"` 时取 `preview.arguments`，原样保留内联 POSCAR、摘要、`recovery_frame` 与 `write=false`，补新目录 `workdir`、物理周期方向 `periodic_boundary_flags` 和核定的 `kpoints`，调用 `vasp_input_bundle_compile` 预览。坐标来自 OUTCAR 力表（有打印精度限制），原子顺序和选择性约束来自该段 POSCAR。只传几何，不传速度、磁矩、检查点或原 INCAR。该步电子收敛不是离子收敛，也不是建议改算法。核对原参数、磁态和赝势后另行决定；不覆盖原目录。变胞缺当步晶胞、电子状态不明或失败、初始原子身份不明时看 `reason`，不退回最后一帧凑数。
+
+如果只想在该试探几何上做单点，可在这份预览中明确改用 `task_family="static"`。若要从原子密度做自洽 DOS，选 `task_family="dos"` 并显式传 `incar_overrides={"ISTART":0,"ICHARG":2}`，核对网格、展宽和磁态。默认 DOS 为 ICHARG=11，需另核同一几何的静态 CHGCAR 来源，见 `recovery_frame.charge_density_review`。该候选不带任何电子文件。不要把它标作已优化结构。输入预览和写出的 `runbook.md` 都保留 `recovery_frame`：原 POSCAR/OUTCAR 的摘要、力表行号与离子步、原任务的收敛判定，以及候选和计划写出 POSCAR 的各自摘要。它是恢复时的记录，不会再读原始日志，不证明原文件当前未变；原任务收敛也不代表所选中间步离子收敛。若提示 `recovery_frame_mismatch`，回到同一份候选重新取整组参数，不混用不同步的记录。
 
 用 `chem_compute_list_tools` 在 `server="vasp"` 下按 `query="结构优化 卡住"` 或 `query="NELM 活动力"` 可找到短报。要把吸附结构中的编号对回原始基底和分子，提供建模时的候选清单。例如：
 

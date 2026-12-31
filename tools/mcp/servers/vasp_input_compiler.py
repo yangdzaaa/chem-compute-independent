@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import importlib.util
+import json
 import math
 import re
 import shutil
@@ -1002,6 +1003,21 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
             "status": "BLOCK", "blockers": ["structure_identity_changed"],
             "files_written": False, "can_promote_to_success": False,
         })
+    recovery_frame = arguments.get("recovery_frame")
+    if recovery_frame is not None:
+        from servers.vasp_force_identity import frame_digest
+
+        metadata = dict(recovery_frame) if isinstance(recovery_frame, dict) else {}
+        review_hash = metadata.pop("review_sha256", None)
+        if (
+            inline_poscar is None or not source_sha256 or arguments.get("expected_structure_sha256") != source_sha256
+            or set(metadata) != {"poscar_sha256", "outcar_sha256", "ionic_iteration", "force_table_line", "parent_convergence"}
+            or not all(re.fullmatch("[0-9a-f]{64}", str(metadata[k])) for k in ("poscar_sha256", "outcar_sha256"))
+            or not all(type(metadata[k]) is int and metadata[k] > 0 for k in ("ionic_iteration", "force_table_line"))
+            or metadata["parent_convergence"] not in ("converged", "not_converged", "unknown")
+            or review_hash != frame_digest(metadata, source_sha256)
+        ):
+            return {"status": "BLOCK", "blockers": ["recovery_frame_mismatch"], "files_written": False}
     potcar_assembly = None
     if potcar_root_value:
         structure = parse_poscar_summary_text(planned.get("POSCAR", b"").decode("utf-8", "replace"))
@@ -1037,6 +1053,19 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         vasp_version,
         incar_annotations,
     )
+    frame_record = None
+    if recovery_frame is not None:
+        frame_record = {
+            **recovery_frame, "scope": "reported_geometry_only", "source_files_rechecked": False,
+            "reported_scf_converged": True, "selected_ionic_convergence": "not_assessed",
+            "candidate_sha256": source_sha256, "planned_poscar_sha256": hashlib.sha256(planned["POSCAR"]).hexdigest(),
+        }
+        if "INCAR" in planned:
+            active = incar_values(planned["INCAR"].decode("utf-8", "replace"))
+            if active.get("ICHARG") in {"1", "11"}:
+                frame_record["charge_density_review"] = "CHGCAR_not_transferred_verify_same_geometry_source"
+        files["runbook.md"] = runbook_text + "recovery_frame: " + json.dumps(frame_record, sort_keys=True) + "\n"
+        planned["runbook.md"] = files["runbook.md"].encode("utf-8")
     incar_annotation_warnings = []
     if vasp_version and vasp_version != DEFAULT_VASP_VERSION:
         incar_annotation_warnings.append(
@@ -1114,6 +1143,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
             for name, content in files.items()
         },
         "copied_files": copied_files,
+        **({"recovery_frame": frame_record} if frame_record else {}),
         "structure_identity": {
             "source_sha256": source_sha256,
             "planned_sha256": hashlib.sha256(planned["POSCAR"]).hexdigest() if "POSCAR" in planned else None,

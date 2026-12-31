@@ -292,3 +292,57 @@ def test_missing_second_lattice_does_not_report_zero_projected_force(tmp_path, s
     assert b["active_max_force_ev_per_ang"] is None and b["active_max_force_atom_1based"] is None
     assert b["max_force_ev_per_ang"] == 9
     assert c["active_max_force_ev_per_ang"] == pytest.approx(.1 / 2**.5)
+
+
+def test_recovery_preview_and_new_inputs_keep_the_parent_record_without_rereading(tmp_path):
+    import json
+
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    source = tmp_path / "run"
+    _run(source, [0., .1, .2], [.9, .2, .1], failures=(3,), stop="")
+    poscar = source / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("T T T", "T F T"))
+    old = {p.name: p.read_bytes() for p in source.iterdir()}
+    args = {"workdir": str(source), "compact": True}
+    candidate = _call(**args, candidate_iteration="last_scf_converged")["geometry_candidate"]
+    earlier = _call(**args, candidate_iteration=1)["geometry_candidate"]["preview"]["arguments"]
+    # The preview record is a snapshot, not a claim about the current parent.
+    source.rename(tmp_path / "archived")
+    compiler = candidate["preview"]["tool"]
+    base = dict(candidate["preview"]["arguments"], project_root=str(tmp_path),
+                periodic_boundary_flags=[True, True, False], kpoints=[3, 3, 1])
+    for family in ("relax", "static", "dos"):
+        dest = tmp_path / family
+        params = dict(base, workdir=str(dest), task_family=family)
+        if family == "dos":
+            default = _call(compiler, **params)
+            assert incar_values(default["files"]["INCAR"]["content"])["ICHARG"] == "11"
+            assert "CHGCAR_not_transferred" in default["recovery_frame"]["charge_density_review"]
+            params["incar_overrides"] = {"ISTART": 0, "ICHARG": 2}
+        pre = _call(compiler, **params)
+        assert pre["status"] == "preview" and not dest.exists()
+        record = pre["recovery_frame"]
+        assert record["parent_convergence"] == "unknown" and record["reported_scf_converged"]
+        assert record["selected_ionic_convergence"] == "not_assessed"
+        assert record["ionic_iteration"] == 2 and record["force_table_line"] == candidate["force_table_line"]
+        assert record["source_files_rechecked"] is False
+        for name in ("OUTCAR", "POSCAR"):
+            assert record[name.lower() + "_sha256"] == hashlib.sha256(old[name]).hexdigest()
+        reasons = {k: f"合成候选结构已复核 {k}" for k in pre["missing_incar_parameter_reasons"]}
+        write = dict(params, write=True, parameter_reasons=reasons)
+        crossed = _call(compiler, **dict(write, recovery_frame=earlier["recovery_frame"]))
+        assert crossed["blockers"] == ["recovery_frame_mismatch"] and not dest.exists()
+        saved = _call(compiler, **write)
+        assert saved["status"] == "partial" and saved["recovery_frame"] == record
+        assert json.loads((dest / "runbook.md").read_text().split("recovery_frame: ")[1]) == record
+        assert record["candidate_sha256"] == record["planned_poscar_sha256"]
+        assert hashlib.sha256((dest / "POSCAR").read_bytes()).hexdigest() == record["planned_poscar_sha256"]
+        assert (dest / "POSCAR").read_text().splitlines()[-2:] == ["0.0 0.0 0.0 F F F", "0.1 0.0 1.0 T F T"]
+        active = incar_values((dest / "INCAR").read_text())
+        assert (int(active.get("NSW", "0")) > 0) == (family == "relax")
+        assert active.get("ICHARG") != "11"
+        if family == "dos":
+            assert "charge_density_review" not in record
+            assert active["ICHARG"] == "2" and active["ISTART"] == "0"
+    assert old == {p.name: p.read_bytes() for p in (tmp_path / "archived").iterdir()}

@@ -18,6 +18,21 @@ from servers.vasp_submission_materialization import tools as vasp_submission_mat
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
 
 
+def _recovery_frame_schema() -> JsonDict:
+    digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    fields = {
+        "poscar_sha256": digest, "outcar_sha256": digest, "review_sha256": digest,
+        "ionic_iteration": {"type": "integer", "minimum": 1},
+        "force_table_line": {"type": "integer", "minimum": 1},
+        "parent_convergence": {"enum": ["converged", "not_converged", "unknown"]},
+    }
+    return {
+        **object_schema(fields, required=list(fields)),
+        "description": "原样沿用 vasp_recovery_advice 的候选来源记录。Keep the reviewed inline geometry "
+                       "and source hashes together in runbook.md, not as convergence or restart approval.",
+    }
+
+
 def _expected_moments_schema() -> JsonDict:
     return {
         "type": "array", "items": {"type": "number"}, "minItems": 1,
@@ -2273,6 +2288,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
+                    "recovery_frame": _recovery_frame_schema(),
                     "supercell_source": object_schema({
                         "path": {"type": "string", "minLength": 1},
                         "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
