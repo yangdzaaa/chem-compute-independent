@@ -349,6 +349,13 @@ def test_short_vasp_submit_receipt_preserves_only_reported_node_facts(role):
     Draft202012Validator(schemas.project_facade_output_schema(compact_submit=True)).validate(compact)
     reused = results.mcp_success_call_result(dict(payload, status="already_running")).structuredContent
     assert reused == dict(compact, status="already_running")
+    preview = dict(payload, status="already_running", source_mode="preview", submission_reused=True,
+                   can_submit=False, submit_executed=False, retry_permitted=False, next_action="monitor")
+    short = results.mcp_success_call_result(preview).structuredContent
+    assert short["submission_reused"] and short["source_mode"] == "preview"
+    assert short["can_submit"] is short["submit_executed"] is short["retry_permitted"] is False
+    assert short["next_action"] == "monitor"
+    Draft202012Validator(schemas.project_facade_output_schema(compact_submit=True)).validate(short)
     failed = results.mcp_success_call_result(
         dict(payload, persistence_status="failed", next_action="reconcile", retry_permitted=False)
     ).structuredContent

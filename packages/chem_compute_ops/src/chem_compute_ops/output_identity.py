@@ -138,6 +138,28 @@ def _declared_facts(item: Mapping[str, Any]) -> tuple[str, int | None]:
     return digest, size
 
 
+def matches_input_identity(expected: object, measured: object) -> bool:
+    """Compare the entire pin without dropping malformed entries as a display projection would."""
+    if not isinstance(expected, Mapping) or not expected or not isinstance(measured, Mapping):
+        return False
+    if expected.keys() != measured.keys():
+        return False
+    for name, pin in expected.items():
+        fact = measured[name]
+        if not isinstance(name, str) or not name or not isinstance(pin, Mapping) or not isinstance(fact, Mapping):
+            return False
+        if any(item.get("name", name) != name or not item.get("sha256") for item in (pin, fact)):
+            return False
+        try:
+            digest, size = _declared_facts(pin)
+            actual_digest, actual_size = _declared_facts(fact)
+        except ValueError:
+            return False
+        if digest != actual_digest or (size is not None and size != actual_size):
+            return False
+    return True
+
+
 def _path(value: object) -> Path:
     if not isinstance(value, (str, Path)) or not str(value) or "\x00" in str(value):
         raise ValueError("output_manifest_path_mismatch")

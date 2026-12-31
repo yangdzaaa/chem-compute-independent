@@ -22,7 +22,7 @@ SUBMIT_MAY_DISPATCH = "Submission reserved; reconcile before any retry.\n"
 SUBMIT_NOT_DISPATCHED = b"PRE_DISPATCH\n"
 
 
-def _call_arguments(arguments: dict[str, Any]) -> Any:
+def _call_arguments(arguments: dict[str, Any], *, action: str) -> Any:
     if arguments.get("task_id") and not arguments.get("project_root"):
         arguments = {**arguments, "project_root": os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or str(Path.cwd())}
     background_monitor_fields = (
@@ -41,6 +41,14 @@ def _call_arguments(arguments: dict[str, Any]) -> Any:
         if key not in background_monitor_fields and key != "_project_preparation_plan"
     }
     execute = arguments.get("execute") is True and arguments.get("dry_run") is not True
+    if action == "submit":
+        nested = arguments.get("submit_arguments")
+        if isinstance(nested, dict) and nested.get("dry_run") is True:
+            execute = False
+    if action in {"prepare", "submit", "collect", "analyze"}:
+        # Pass the actual decision downstream. An omitted top-level flag
+        # must not be filled in from engine arguments after tracking began.
+        arguments["execute"] = execute
     return arguments, background_monitor_options, execute
 
 
@@ -108,6 +116,7 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
         "execution_allowed": False,
         "execute_requested": bool(arguments.get("execute") is True),
         "execution_performed": False,
+        **({"can_submit": False} if action == "submit" else {}),
         "quality_status": "not_evaluated",
         "scientific_warnings": [],
         "evidence_level": "none",
@@ -184,6 +193,7 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
     blockers = result.get("blockers")
     if not isinstance(blockers, list):
         blockers = ["project_operation_blocked"]
+    preview = call_arguments.get("execute") is not True or call_arguments.get("dry_run") is True
     return {
         "contract_version": "chem.mcp.project-facade.v1",
         "status": result.get("status", "blocked"),
@@ -198,6 +208,9 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
         "execution_allowed": False,
         "execute_requested": call_arguments.get("execute") is True,
         "execution_performed": False,
+        **({"source_mode": "preview"} if preview else {}),
+        **({"can_submit": False} if action == "submit" else {}),
+        **({"submit_executed": False} if action == "submit" and result.get("execution_performed", False) is False else {}),
         "files_written": False,
         "quality_status": "not_evaluated",
         "scientific_warnings": [],
@@ -207,7 +220,9 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
             "沿用已确认的作业编号，等待监控事件或按需查看状态。"  # noqa: RUF001
             if result.get("status") == "already_running"
             else "提交结果尚未确认，先对账，不要重复提交。"  # noqa: RUF001
-            if result.get("status") == "uncertain"
+            if result.get("next_action") == "reconcile"
+            else "沿用已有运行记录。按 next_action 继续。"
+            if result.get("submission_reused")
             else "先处理阻塞原因, 再重复当前项目入口。"
         ),
         "details": {
@@ -227,15 +242,21 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
 
 
 def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, record: Any, *, execute: Any, mode: Any) -> Any:
-    context = (record or {}).get("context", {})
-    if execute and action in {"prepare", "submit"} and (context.get("aimd_run_id") or context.get("openmm_seeds")):
+    # Preview the same dispatch decision as execution, before rebuilding a
+    # script or contacting an engine. A read-only input check remains available.
+    if action != "submit" and not (action == "prepare" and execute):
+        return None
+    if not record:
+        return None
+    context = record.get("context") or {}
+    if context.get("aimd_run_id") or context.get("openmm_seeds"):
         return _finish(action, hydrated, _blocked_projection(action, hydrated, {
             "status": "blocked", "blockers": [
                 "aimd_run_managed_by_native_runner" if context.get("aimd_run_id") else "openmm_run_managed_by_native_runner"
             ],
             "retry_permitted": False, "next_action": "monitor",
         }, execution_mode=mode))
-    if execute and record and record.get("local_run_id") and action in {"prepare", "submit"}:
+    if record.get("local_run_id"):
         card = tasks.task_recovery_card(record)
         same = action == "submit" and tasks._same_submission_request(arguments, record)
         uncertain = record.get("submission_uncertain") is True
@@ -250,10 +271,13 @@ def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, rec
             "next_action": "reconcile" if uncertain else card["next_action"] if same else "new_task",
             "task_card": card,
         }, execution_mode=mode))
-    if action == "submit" and execute and record and record.get("mlip_batch"):
+    if record.get("mlip_batch") and not record.get("submission_uncertain"):
         batch = record["mlip_batch"]
         supplied = tasks._mlip_request_fields(arguments)
-        same_request = all(batch["request_fields"].get(key) == value for key, value in supplied.items())
+        same_request = (
+            action == "submit" and tasks._same_submission_request(arguments, record)
+            and all(batch["request_fields"].get(key) == value for key, value in supplied.items())
+        )
         card = tasks.task_recovery_card(record)
         return _finish(action, hydrated, _blocked_projection(action, hydrated, {
             "status": card["stage"] if same_request else "blocked",
@@ -265,12 +289,7 @@ def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, rec
             **({"result_summary": batch["result_summary"]} if same_request else {}),
             "calculation_id": tasks._calculation_id(record),
         }, execution_mode=mode))
-    if (
-        action in {"prepare", "submit"}
-        and execute
-        and record
-        and (record.get("job_ids") or record.get("submission_uncertain"))
-    ):
+    if record.get("job_ids") or record.get("submission_uncertain"):
         if (
             action == "submit"
             and record.get("job_ids")
@@ -304,6 +323,9 @@ def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, rec
                     execution_mode=mode,
                 ),
             )
+        card = tasks.task_recovery_card(record)
+        if card.get("next_action") != "reconcile":
+            card.pop("next_call", None)
         return _finish(action,
             hydrated,
             _blocked_projection(action,
@@ -315,12 +337,22 @@ def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, rec
                     "retry_permitted": False,
                     "next_action": "reconcile",
                     "submission_uncertain": bool(record.get("submission_uncertain")),
-                    "task_card": {**tasks.task_recovery_card(record), "next_action": "reconcile"},
+                    "task_card": {**card, "next_action": "reconcile"},
                 },
                 execution_mode=mode,
             ),
         )
     return None
+
+
+def _reservation_conflict(hydrated: JsonDict, mode: Any) -> JsonDict:
+    return _finish("submit", hydrated, _blocked_projection("submit", hydrated, {
+        "status": "uncertain",
+        "blockers": ["task_submission_requires_reconciliation"],
+        "retry_permitted": False,
+        "next_action": "reconcile",
+        "submission_uncertain": True,
+    }, execution_mode=mode))
 
 
 def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
@@ -348,20 +380,7 @@ def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
                 return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
             replace_text(reservation, SUBMIT_MAY_DISPATCH)
     except FileExistsError:
-        return _finish(action,
-            hydrated,
-            _blocked_projection(action,
-                hydrated,
-                {
-                    "status": "uncertain",
-                    "blockers": ["task_submission_requires_reconciliation"],
-                    "retry_permitted": False,
-                    "next_action": "reconcile",
-                    "submission_uncertain": True,
-                },
-                execution_mode=mode,
-            ),
-        )
+        return _reservation_conflict(hydrated, mode)
     except (OSError, ValueError) as exc:
         return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
     return reservation
@@ -710,7 +729,7 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
     @wraps(handler)
     def tracked(arguments: dict[str, Any]) -> Any:
         action = action_name or handler.__name__.rsplit("_", 1)[-1]
-        arguments, background_monitor_options, execute = _call_arguments(arguments)
+        arguments, background_monitor_options, execute = _call_arguments(arguments, action=action)
         if action == "prepare" and (not arguments.get("project_root") or not arguments.get("task_id")):
             return handler(arguments)
         try:
@@ -724,22 +743,16 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
             mode = active_execution_mode() or normalize_execution_mode(
                 arguments.get("execution_mode"), default=configured_execution_mode()
             )
-            # New, self-contained previews can run offline. A recorded task
-            # must use the same restart and script bindings as real execution.
+            # Self-contained input checks can run offline. A submission can
+            # be bound in the authority even without a local event directory.
             offline_preview = (
-                action in {"prepare", "submit"}
+                action == "prepare"
                 and not execute
                 and mode is not ExecutionMode.CONTROLLED
                 and tasks._task_authority_dsn()
                 and not arguments.get("reviewed_slurm_script")
                 and not arguments.get("reviewed_slurm_script_sha256")
-                and not (
-                    arguments.get("task_id") and (
-                        tasks.task_directory(arguments)[0].is_dir()
-                        or (action == "submit" and not arguments.get("remote_workdir")
-                            and arguments.get("backend") != "local")
-                    )
-                )
+                and not (arguments.get("task_id") and tasks.task_directory(arguments)[0].is_dir())
             )
             if offline_preview:
                 hydrated, record = dict(arguments), None
@@ -757,9 +770,19 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
             return _finish(action, arguments, _early_failure(action, arguments, execute, exc))
         if hydrated.get("backend") == "local" and action in {"analyze", "collect"}:
             hydrated.pop("remote_workdir", None)
-        reused = _reuse_submission(action, arguments, hydrated, record, execute=execute, mode=mode)
-        if reused is not None:
-            return reused
+        try:
+            reused = _reuse_submission(action, arguments, hydrated, record, execute=execute, mode=mode)
+            if reused is not None:
+                return reused
+            if action == "submit" and not execute and tasks.submission_reserved(hydrated):
+                return _reservation_conflict(hydrated, mode)
+            if (action == "submit" and record and record.get("input_identity")
+                    and not tasks.submission_inputs_match(arguments, record["input_identity"])):
+                return _blocked_projection(action, hydrated, {
+                    "blockers": ["expected_input_identity_mismatch"], "next_action": "check",
+                }, execution_mode=mode)
+        except (OSError, ValueError) as exc:
+            return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
         if hydrated.get("project_root") and hydrated.get("task_id") and action in {"prepare", "submit"}:
             try:
                 from chem_compute_ops.project_layout import bind_project_paths
@@ -785,6 +808,7 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 "status": "uncertain", "submission_uncertain": True,
                 "blockers": ["submission_connection_interrupted"], "exception_type": type(exc).__name__,
                 "execution_performed": None, "side_effects_executed": None,
+                "mutating_side_effects_executed": None,
                 "next_action": "reconcile", "retry_permitted": False,
             }, execution_mode=mode)
         except Exception:

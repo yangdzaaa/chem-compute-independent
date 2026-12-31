@@ -21,8 +21,9 @@ from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
 
-from chem_compute_ops.output_identity import safe_file_identity
+from chem_compute_ops.output_identity import matches_input_identity, safe_file_identity
 from chem_compute_ops.project_authorization import (
+    EVIDENCE_ROOT_ENV,
     assert_no_reparse_path,
     configured_authorization_context,
 )
@@ -948,8 +949,6 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
                        else observation.get("next_action") or "monitor")
     if context.get("openmm_seeds") and next_action != "done":
         next_action = "monitor"
-    if record.get("submission_uncertain"):
-        next_action = "reconcile"
     preparation = record.get("preparation_plan") or {}
     native_check = preparation.get("check")
     observations = preparation.get("source_input_observations") or {}
@@ -962,6 +961,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
             next_action = "prepare"
     if stage == "prepared" and isinstance(native_check, dict) and native_check.get("can_submit") is not True:
         next_action = "configure"
+    if record.get("submission_uncertain"):
+        next_action = "reconcile"
     diagnosis = record.get("failure_diagnosis") or {}
     observations = diagnosis.get("observations") if isinstance(diagnosis, dict) else []
     if not isinstance(observations, list):
@@ -1562,6 +1563,14 @@ def task_directory(arguments: JsonDict, *, task_id: str | None = None) -> tuple[
     return path, Path(context["project_root"])
 
 
+def submission_reserved(arguments: JsonDict) -> bool:
+    """Observe an interrupted reservation without taking its lock or releasing it."""
+    if not arguments.get("task_id") or not (arguments.get("evidence_root") or os.environ.get(EVIDENCE_ROOT_ENV)):
+        return False
+    reservation = task_directory(arguments)[0] / "submit-reservation"
+    return reservation.is_symlink() or reservation.exists()
+
+
 def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
     """Read only the requested current records and preserve the caller's order."""
     tasks = arguments["task_ids"]
@@ -2085,6 +2094,16 @@ def _submission_prepare_request_identity(arguments: JsonDict, record: JsonDict) 
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def submission_inputs_match(arguments: JsonDict, measured: object) -> bool:
+    """A nested submit override must never displace a caller's explicit input pin."""
+    nested = arguments.get("submit_arguments")
+    return all(
+        matches_input_identity(source["expected_input_identity"], measured)
+        for source in (arguments, nested)
+        if isinstance(source, dict) and source.get("expected_input_identity") is not None
+    )
+
+
 def _same_submission_request(arguments: JsonDict, record: JsonDict) -> bool:
     """Reuse confirmed jobs only for the persisted input and execution request."""
     context = record.get("context") or {}
@@ -2107,10 +2126,7 @@ def _same_submission_request(arguments: JsonDict, record: JsonDict) -> bool:
     )
     if requested_jobs and {str(job) for job in requested_jobs} != jobs:
         return False
-    expected = requested.get("expected_input_identity")
-    if expected is not None and safe_file_identity(expected) != safe_file_identity(
-        _safe_input_identity(record)
-    ):
+    if not submission_inputs_match(arguments, record.get("input_identity")):
         return False
     if requested.get("input_revision_reason"):
         return False

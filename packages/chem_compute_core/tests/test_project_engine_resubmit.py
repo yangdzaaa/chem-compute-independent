@@ -10,6 +10,109 @@ from test_project_task_continuation import seed
 pytest_plugins = ["test_project_execution_flow"]
 
 
+@pytest.mark.parametrize("options", [
+    {"submit_arguments": {"execute": True}},
+    {"execute": False, "submit_arguments": {"execute": True}},
+    {"execute": True, "submit_arguments": {"dry_run": True}},
+    {"execute": True, "dry_run": True},
+])
+def test_engine_receives_the_same_preview_decision_as_tracker(project, monkeypatch, options):
+    from project_tasks import latest_task
+
+    server, args, _ = project
+    received = []
+
+    def engine(request, **_):
+        received.append(request.get("execute"))
+        return {"status": "planned", "source_mode": "preview"}
+
+    monkeypatch.setattr(load_mcp_module("mcp_project_submission"), "_project_facade_engine_submit", engine)
+    outcome = server.chem_compute_project_submit({**args, **options})
+    assert outcome["status"] == "planned" and received == [False], outcome
+    assert latest_task(args) is None
+
+
+@pytest.mark.parametrize("failure", [ConnectionError, TimeoutError])
+def test_lost_reply_is_schema_valid_and_never_claims_the_job_was_unsent(project, failure):
+    from jsonschema import Draft202012Validator
+    from project_host import project_task_call
+
+    _, args, _ = project
+    calls = []
+
+    @project_task_call
+    def interrupted_project_submit(values):
+        calls.append(values["task_id"])
+        raise failure("connection lost during dispatch")
+
+    result = interrupted_project_submit({**args, "execute": True})
+    schemas = load_mcp_module("mcp_schemas")
+    results = load_mcp_module("mcp_results")
+    validator = Draft202012Validator(schemas.project_facade_output_schema(compact_submit=True))
+    for full in (False, True):
+        wire = results.mcp_success_call_result(result, full_receipt=full).structuredContent
+        validator.validate(wire)
+        assert wire["status"] == "uncertain" and wire["next_action"] == "reconcile"
+        assert wire["scheduler_request_sent"] is wire["scheduler_accepted"] is None
+        assert wire["execution_performed"] is wire["mutating_side_effects_executed"] is None
+        assert wire.get("submit_executed") is None and not wire["retry_permitted"]
+        assert results.mcp_business_result_status(wire) == "partial"
+        assert not validator.is_valid({**wire, "status": "submitted"})
+    for execute in (False, True):
+        retry = interrupted_project_submit({**args, "execute": execute})
+        assert retry["status"] == "uncertain" and retry["next_action"] == "reconcile"
+        assert retry["can_submit"] is False and retry["execution_performed"] is False
+    assert calls == [args["task_id"]]
+
+
+@pytest.mark.parametrize(("case", "status", "next_action"), [
+    ("active", "already_running", "monitor"),
+    ("finished", "completed", "collect"),
+    ("uncertain", "uncertain", "reconcile"),
+    ("changed", "blocked", "reconcile"),
+    ("reservation", "uncertain", "reconcile"),
+])
+def test_submit_preview_observes_bound_runs_without_replanning(project, case, status, next_action):
+    from project_host import project_task_call
+    from project_tasks import latest_task, save_task_event, task_directory
+
+    _, args, _ = project
+    if case == "reservation":
+        save_task_event(args, action="prepare", result={"status": "prepared"})
+        reservation = task_directory(args)[0] / "submit-reservation"
+        reservation.write_bytes(b"PRE_DISPATCH\n")
+    else:
+        args = seed(args, job=case != "uncertain")
+    if case == "finished":
+        save_task_event(args, action="status", result={
+            "status": "completed", "scheduler_terminal_confirmed": True,
+        })
+    if case == "changed":
+        args["expected_input_identity"] = {"POSCAR": {"sha256": "f" * 64, "bytes": 100}}
+    previous = latest_task(args)
+
+    @project_task_call
+    def fake_project_submit(values):
+        pytest.fail("bound submit preview reached engine")
+
+    for options in ({}, {"execute": False}, {"execute": True, "dry_run": True}):
+        result = fake_project_submit({**args, **options})
+        assert result["status"] == status, result
+        assert result["next_action"] == next_action
+        assert result["can_submit"] is result["submit_executed"] is False
+        assert result["execution_allowed"] is result["execution_performed"] is False
+        assert result["retry_permitted"] is False
+        assert result["source_mode"] == "preview"
+        if case in {"active", "finished"}:
+            assert result["submission_reused"] and result["job_id"] == "123"
+            assert not result["blockers"]
+        else:
+            assert result["blockers"] == ["task_submission_requires_reconciliation"]
+    assert latest_task(args)["event_id"] == previous["event_id"]
+    if case == "reservation":
+        assert reservation.read_bytes() == b"PRE_DISPATCH\n"
+
+
 def test_confirmed_submission_is_reused_without_dispatch_or_new_event(project, monkeypatch):
     server, args, _ = project
     from project_tasks import latest_task

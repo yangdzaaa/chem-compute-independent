@@ -46,7 +46,7 @@ from chem_compute_ops.project_remote_inputs import (
     stage_new_remote_files,
     valid_remote_root,
 )
-from chem_compute_ops.project_task_store import latest_task
+from chem_compute_ops.project_task_store import latest_task, submission_inputs_match
 from chem_compute_ops.remote_artifact_manifest import (
     artifact_manifest_command,
     parse_artifact_manifest,
@@ -389,6 +389,8 @@ class ProjectExecutionRuntime:
             return _blocked("checked_input_revision_required"), record
         if plan.get("check", {}).get("can_submit") is not True:
             return _blocked("prepared_execution_configuration_incomplete"), record
+        if not submission_inputs_match(arguments, record.get("input_identity")):
+            return _blocked("expected_input_identity_mismatch"), record
         if not source_inputs_current(Path(arguments["project_root"]), plan.get("source_input_identity") or {}):
             return _blocked("source_inputs_changed_check_stale", check_stale=True), record
         if plan.get("configuration_sha256") != _signature(resource_configuration(arguments)):

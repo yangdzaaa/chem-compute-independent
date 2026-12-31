@@ -78,6 +78,27 @@ def test_postgres_known_task_preview_restores_restart_identity_without_writes(pr
     assert latest_task(args)["event_id"] == record["event_id"]
 
 
+def test_postgres_submit_preview_reuses_job_without_local_event_directory(project, task_postgres, monkeypatch):
+    from project_host import project_task_call
+    from project_tasks import latest_task, task_directory
+
+    _, args, evidence = project
+    args = seed(args)
+    prior = latest_task(args)
+    other = evidence.parent / "second-device"
+    other.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(other))
+    directory = task_directory(args)[0]
+    assert not directory.exists()
+    preview = project_task_call(lambda _: pytest.fail("second device replanned an existing job"),
+                                action_name="submit")
+    result = preview({**args, "execute": False})
+    assert result["submission_reused"] and result["job_id"] == "123"
+    assert result["can_submit"] is False and result["next_action"] == "monitor"
+    assert not directory.exists()
+    assert latest_task(args)["event_id"] == prior["event_id"]
+
+
 @pytest.mark.parametrize("count", [
     1000,
     pytest.param(10000, marks=pytest.mark.skipif(

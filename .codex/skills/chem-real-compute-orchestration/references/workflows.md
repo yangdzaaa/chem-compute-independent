@@ -275,6 +275,18 @@ and set the appropriate action kind and action ID for each step. On binding drif
 compare the stored attempt to the original input before proceeding. If an older
 client created multiple attempts, reconcile those records before trying to submit again.
 
+Only top-level `execute=true` requests submission. A top-level or nested
+`dry_run=true` keeps `chem_compute_project_submit` in preview.
+Pass the complete `input_identity` from
+preparation as `expected_input_identity` when pinning the version. If it
+differs, check the task and its inputs before continuing. A submit preview
+also checks for an existing run. On `submission_reused=true` continue that
+run via `next_action`. On `next_action=reconcile` resolve the original attempt
+first. If the connection drops during dispatch, null execution or side-effect
+flags mean the outcome is unknown. Never infer that the job was unsent.
+Neither response grants permission to submit again. Use a separate
+task for a changed calculation.
+
 Remote VASP preparation returns `prepared` and `can_submit=true` once staging
 and the submission preflight agree. The nested scheduler dry run stays
 `planned`. No job has been sent. A mismatch (`prepared_vasp_input_readback_changed`)

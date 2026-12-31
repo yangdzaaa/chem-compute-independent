@@ -14,7 +14,7 @@ INPUTS = {"INCAR": "ENCUT = 400\n", "KPOINTS": "Mesh\n0\nGamma\n1 1 1\n0 0 0\n",
 
 @pytest.mark.parametrize(
     "case", ["bundle", "compile", "preview", "check_failed", "changed_after_stage", "submit_drift",
-             "prepare", "prepare_changed", "prepare_size_changed", "prepare_missing"]
+             "pin_drift", "prepare", "prepare_changed", "prepare_size_changed", "prepare_missing"]
 )
 def test_vasp_inline_prepare_submit(project, monkeypatch, case):
     server, args, _ = project
@@ -46,6 +46,12 @@ def test_vasp_inline_prepare_submit(project, monkeypatch, case):
     args["local_bundle_dir"] = "03_计算/Cu111_static_01"
     args["execute"] = case != "preview"
     args["background_monitor"] = False
+    if case == "pin_drift":
+        args["expected_input_identity"] = {
+            name: {"sha256": hashlib.sha256(content.encode()).hexdigest(), "bytes": len(content)}
+            for name, content in INPUTS.items()
+        }
+        args["expected_input_identity"]["POSCAR"]["sha256"] = "0" * 64
     calls = []
     staged_identity = {}
 
@@ -162,11 +168,13 @@ def test_vasp_inline_prepare_submit(project, monkeypatch, case):
         assert result["status"] == "planned", result
         assert calls == ["resource_plan", "vasp_input_bundle_compile"]
         assert not (bundle / "POSCAR").exists()
-    elif case in {"check_failed", "changed_after_stage", "submit_drift"}:
+    elif case in {"check_failed", "changed_after_stage", "submit_drift", "pin_drift"}:
         assert result["status"] == "blocked", result
         assert not result.get("job_id")
         assert result["blockers"]
         assert ("submit" in calls) is (case == "submit_drift")
+        if case == "pin_drift":
+            assert "expected_input_identity_mismatch" in result["blockers"]
     else:
         assert result["status"] == "submitted", result
         assert result["job_id"] == "123"

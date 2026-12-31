@@ -77,6 +77,68 @@ def test_native_prepare_snapshot_history_and_stale_check(application):
     assert not app.task("water").get("submission_uncertain")
 
 
+def test_changed_source_cannot_reopen_a_submitted_task(application):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    app, _, root, _ = application
+    assert prepare_gaussian(app)["can_submit"]
+    key = {"project_root": str(root), "task_id": "water"}
+    assert app.call("submit", {**key, "execute": False})["can_submit"]
+    save_task_event(key, action="submit", result={"status": "submitted", "job_id": "732"})
+    (root / "inputs/water.gjf").write_text("next research question")
+    row = app.call("tasks", {"view": "full"})["tasks"][0]
+    assert row["check_stale"] and not row["can_submit"]
+    assert not {"prepare", "submit"}.intersection(row["available_actions"])
+    assert row["task_card"]["next_action"] == "monitor"
+    assert "不能重复提交" in row["action_reasons"]["submit"]
+    preview = app.call("submit", {**key, "execute": False})
+    assert preview["status"] == "already_running" and preview["job_id"] == "732"
+    assert preview["can_submit"] is False
+
+
+def test_pending_reservation_needs_reconciliation_before_a_new_submit(application):
+    from chem_compute_ops.project_task_store import task_directory
+    from chem_compute_ops.project_task_tracking import SUBMIT_NOT_DISPATCHED
+
+    app, _, root, _ = application
+    assert prepare_gaussian(app)["can_submit"]
+    key = {"project_root": str(root), "task_id": "water"}
+    marker = task_directory(key)[0] / "submit-reservation"
+    marker.write_bytes(SUBMIT_NOT_DISPATCHED)
+    row = app.call("tasks", {"view": "full"})["tasks"][0]
+    assert not row["can_submit"] and row["submission_uncertain"]
+    assert "reconcile" in row["available_actions"] and "submit" not in row["available_actions"]
+    assert row["task_card"]["next_action"] == "reconcile"
+    assert row["task_card"]["next_call"] == {"tool": "chem_compute_project_reconcile", "arguments": key}
+    assert marker.read_bytes() == SUBMIT_NOT_DISPATCHED
+    assert app.call("reconcile", {**key, "execute": True})["status"] == "submission_not_dispatched"
+    assert app.call("tasks", {"view": "full"})["tasks"][0]["can_submit"]
+
+
+def test_submit_checks_explicit_input_pin_before_first_dispatch(application):
+    app, runtime, _, _ = application
+    expected = prepare_gaussian(app)["input_identity"]
+    name, = expected
+    request = {"task_id": "water", "execute": False}
+    runtime.executor = lambda **_: pytest.fail("a mismatched input pin contacted the cluster")
+    for invalid in (
+        {}, {name: {"sha256": "0" * 64}}, {name: {**expected[name], "bytes": 1}},
+        {**expected, "foreign.chk": {}}, {name: {**expected[name], "remote_sha256": "f" * 64}},
+    ):
+        for execute in (False, True):
+            result = app.call("submit", {**request, "execute": execute, "expected_input_identity": invalid})
+            assert "expected_input_identity_mismatch" in result["blockers"], result
+            assert result["can_submit"] is False and not result.get("submit_executed")
+            assert not app.task("water").get("submission_uncertain")
+    for pin in (expected, {name: {"sha256": expected[name]["sha256"].upper()}}):
+        assert app.call("submit", {**request, "expected_input_identity": pin})["can_submit"]
+    for top, nested in ((expected, {}), ({}, expected)):
+        conflict = {**request, "expected_input_identity": top, "submit_arguments": {"expected_input_identity": nested}}
+        assert "expected_input_identity_mismatch" in app.call("submit", conflict)["blockers"]
+    assert runtime.check_prepared({**request, "project_root": str(app.project_root),
+                                   "expected_input_identity": {}})[0]["blockers"] == ["expected_input_identity_mismatch"]
+
+
 def test_protection_snapshot_replays_history_once_and_retains_old_input_paths(application, monkeypatch):
     import chem_compute_ops.project_application as module
 
@@ -928,6 +990,12 @@ def test_native_mlip_manifest_binds_remote_inputs_and_reuses_completed_batch(app
     assert first["status"] == "completed", json.dumps(first, ensure_ascii=False, indent=2)
     assert first["mlip_batch_completed"] is True
     assert first["result_summary"]["remote_manifest_path"] == remote_manifest
+    row = app.call("tasks", {"view": "full"})["tasks"][0]
+    assert not row["can_submit"]
+    assert not {"prepare", "submit"}.intersection(row["available_actions"])
+    preview = app.call("submit", {"task_id": "batch", "execute": False})
+    assert preview["submission_reused"] and preview["can_submit"] is False
+    assert preview["next_action"] == "collect"
     second = app.call("submit", {"task_id": "batch", "execute": True})
     assert second["submission_reused"] is True, second
     assert calls.count("mlip_submit_batch") == 1

@@ -736,7 +736,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "remote_root and task workdir; resources such as walltime and memory are never guessed. "
                 "If passing reviewed_slurm_script, also pass its exact SHA-256 and resources that "
                 "match its scheduler directives. Use prepare first when the task input identity has "
-                "not yet been registered; execute will fail closed rather than submit unpinned inputs."
+                "not yet been registered. Preview and execution both check prior runs. Follow next_action "
+                "on reuse or uncertainty. A reused job is not a new dispatch."
             ),
             input_schema=object_schema(
                 {
@@ -764,7 +765,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     },
                     "expected_input_identity": {
                         "type": "object",
-                        "description": "Prepared VASP/Gaussian/GROMACS input hashes used to stop submission if remote files changed after preparation.",
+                        "description": "Pin the complete prepared input_identity by file name, SHA-256 and byte count when known. Conflicting pins block submission and job reuse.",
                     },
                     "task_intent": TASK_INTENT_SCHEMA,
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
@@ -813,7 +814,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "logical_task_id": {"type": "string"},
                     "parameters": {"type": "object"},
                     "resources": {"type": "object", "description": "Explicit Slurm resources. Generated VASP scripts with fixed ntasks use site sharing defaults unless exclusive=true or whole_node=true. Supply nodes, ntasks (or whole-node max_ntasks), partition and memory as required by the adapter, plus authorized_nodes when pinning hosts. Use walltime=UNLIMITED for an untimed VASP or Gaussian job. Omitting walltime uses the observed Slurm partition default. Values must match reviewed Slurm directives. For one heterogeneous whole node use nodes=1, whole_node=true, max_ntasks=<CPU ceiling>, partition=<comma-separated allowed partitions>, and optional exclude_nodes=[...], omitting ntasks. MPI ranks come from SLURM_CPUS_ON_NODE at runtime."},
-                    "submit_arguments": {"type": "object"},
+                    "submit_arguments": {"type": "object", "description": "Engine parameters. Only top-level execute=true requests dispatch. A nested dry_run=true keeps the entire call in preview."},
+                    "dry_run": {"type": "boolean", "description": "Force a preview even when execute=true."},
                     **adsorption_policy_schema_properties(),
                     "execute": {"type": "boolean"},
                     "background_monitor": {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+from chem_compute_ops.project_task_store import submission_inputs_match
 from chem_compute_ops.remote_observation import submission_acknowledged, unconfirmed_job_ids
 from chem_mcp_shared import JsonDict
 from mcp_identity import runtime_server_version as runtime_server_version
@@ -246,7 +247,10 @@ def _project_facade_prepare_and_submit_vasp(arguments: JsonDict, *, project_root
         if key in prepared
     }
     ready = prepared["status"] in {"planned", "prepared"}
-    if execute and ready and (
+    if ready and not submission_inputs_match(arguments, matched_identity):
+        prepared = {**prepared, "status": "blocked", "blockers": ["expected_input_identity_mismatch"],
+                    "can_submit": False}
+    elif execute and ready and (
         stages.get("readback_verified") is not True
         or not plan or prepared.get("can_submit") is False or prepared.get("blockers")
         or not prepared_vasp_inputs_match(staged_identity, matched_identity)

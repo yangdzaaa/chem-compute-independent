@@ -37,6 +37,7 @@ from chem_compute_ops.project_task_store import (
     read_task_authority_scope,
     read_task_record,
     selected_latest_tasks,
+    submission_reserved,
     task_integrations,
     task_integrations_scope,
     task_recovery_card,
@@ -703,9 +704,16 @@ class ProjectApplication:
                 not source_observations_current(self.project_root, plan.get("source_input_observations") or {})
                 or plan.get("configuration_sha256") != _signature(resource_configuration(hydrated))
             )
-            can_submit = bool(plan.get("check_id")) and check.get("can_submit") is True and not stale and not (
+            bound = bool(
                 full.get("job_ids") or full.get("local_run_id") or full.get("submission_uncertain")
+                or full.get("mlip_batch") or hydrated.get("aimd_run_id") or hydrated.get("openmm_seeds")
             )
+            if not bound and plan.get("check_id") and submission_reserved({
+                **self.configuration, "project_root": str(self.project_root), "task_id": record["task_id"],
+            }):
+                full = {**full, "submission_uncertain": True}
+                bound = True
+            can_submit = bool(plan.get("check_id")) and check.get("can_submit") is True and not stale and not bound
             actions = ["status", "history", "check"]
             if full.get("job_ids"):
                 actions.append("logs")
@@ -713,7 +721,7 @@ class ProjectApplication:
                     actions.append("cancel")
             if full.get("local_run_id"):
                 actions.append("logs")
-            if not (full.get("job_ids") or full.get("local_run_id") or full.get("submission_uncertain")):
+            if not bound:
                 actions.append("prepare")
             if can_submit:
                 actions.append("submit")
@@ -763,10 +771,10 @@ class ProjectApplication:
                 "cancel": "尚未核实作业归属。请先查询状态。已结束作业不需要取消。",
                 "logs": "本任务尚未登记作业号。",
             }
-            if stale:
-                action_reasons["submit"] = "输入或资源配置已变化。请重新检查。"
-            elif full.get("job_ids") or full.get("local_run_id"):
+            if bound:
                 action_reasons["submit"] = "本任务已经提交。不能重复提交。"
+            elif stale:
+                action_reasons["submit"] = "输入或资源配置已变化。请重新检查。"
             if full.get("submission_uncertain"):
                 action_reasons["submit"] = "原提交结果尚未确认。请先核对提交。"
             identity_failure = (job_error or {}).get("failure_class")
@@ -819,15 +827,19 @@ class ProjectApplication:
             state = "analyzed" if full.get("action") == "analyze" and full.get("parser_contract") else (
                 full.get("lifecycle_stage") or full.get("status") or "planned")
             card = dict(record.get("task_card") or {})
-            if incomplete:
+            if incomplete or full.get("submission_uncertain"):
                 card = task_recovery_card(full)
                 state = card["stage"]
+            elif bound:
+                # A changed source can affect a new run, never the continuation of this one.
+                card = card or task_recovery_card(full)
             elif stale:
                 card.update(next_action="prepare", submission_state="check_stale")
             elif not can_submit and state == "prepared":
                 card.update(next_action="configure", submission_state="configuration_required")
             check_status = "stale" if stale else ("blocked" if check.get("blockers") else (
-                "ready" if can_submit else "configuration_required" if plan.get("check_id") else "not_checked"))
+                "ready" if check.get("can_submit") is True and plan.get("check_id") else
+                "configuration_required" if plan.get("check_id") else "not_checked"))
             base = {key: value for key, value in record.items() if not listing or key not in {
                 "operation_results", "last_observation", "preparation_plan", "input_snapshots"}}
             if listing:

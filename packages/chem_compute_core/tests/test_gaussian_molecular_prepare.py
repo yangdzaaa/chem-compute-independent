@@ -92,7 +92,7 @@ def linux_executor(tmp_path):
     return execute
 
 
-@pytest.mark.parametrize("case", ["smiles", "structure", "named", "preview", "missing_basis"])
+@pytest.mark.parametrize("case", ["smiles", "structure", "named", "preview", "missing_basis", "pin_drift"])
 def test_project_submit_can_prepare_and_stage_molecular_input(
     setup, monkeypatch, linux_executor, case
 ):
@@ -102,7 +102,9 @@ def test_project_submit_can_prepare_and_stage_molecular_input(
     if case != "named":
         args.pop("input_file")
     name = args.get("input_file", "input.gjf")
-    executing_cases = {"smiles", "structure", "named"}
+    executing_cases = {"smiles", "structure", "named", "pin_drift"}
+    if case == "pin_drift":
+        args["expected_input_identity"] = {name: {"sha256": "0" * 64}}
     args["background_monitor"] = False
     if case == "structure":
         source = Path(args["project_root"]) / "water.xyz"
@@ -149,7 +151,10 @@ def test_project_submit_can_prepare_and_stage_molecular_input(
     )
     assert outcome["call_status"] == "ok", outcome
     result = outcome["payload"]
-    if case in executing_cases:
+    if case == "pin_drift":
+        assert result["status"] == "blocked" and "expected_input_identity_mismatch" in result["blockers"]
+        assert not result.get("job_id") and calls == ["preflight"]
+    elif case in executing_cases:
         assert result["status"] == "submitted", result.get("blockers")
         assert result["job_id"] == "job-123"
         assert result["details"]["preparation"]["readback_verified"]

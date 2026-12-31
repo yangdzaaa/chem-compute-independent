@@ -779,8 +779,27 @@ def project_facade_output_schema(*, compact_submit: bool = False) -> JsonDict:
         ],
     )
     if compact_submit:
+        # A lost reply leaves the outcome unknown. Only that non-retryable
+        # receipt may carry null effects, never an ordinary success or preview.
+        effects = ("execution_performed", "side_effects_executed", "mutating_side_effects_executed")
+        schema["properties"].update({key: {"type": ["boolean", "null"]} for key in effects})
+        schema["if"] = {
+            "properties": {
+                "status": {"const": "uncertain"},
+                "retry_permitted": {"const": False},
+                "next_action": {"const": "reconcile"},
+            },
+            "required": ["status", "retry_permitted", "next_action"],
+        }
+        schema["else"] = {"properties": {key: {"type": "boolean"} for key in effects}}
         schema["properties"].update(
             job_id={"type": "string", "minLength": 1},
+            can_submit={"type": "boolean"},
+            submit_executed={"type": "boolean"},
+            submission_reused={"type": "boolean"},
+            retry_permitted={"type": "boolean"},
+            scheduler_terminal_confirmed={"type": "boolean"},
+            next_action={"type": "string"},
             selected_nodes={"type": "array", "items": {"type": "string"}},
             selected_nodes_role={
                 "enum": ["recommendation_only", "reviewed_script_nodelist", "scheduler_selected"],

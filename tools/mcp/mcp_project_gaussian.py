@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from chem_compute_ops.project_task_store import submission_inputs_match
 from chem_mcp_shared import JsonDict
 from mcp_project_context import _project_facade_projection as _project_facade_projection
 
@@ -28,7 +29,10 @@ def _project_facade_prepare_and_submit_gaussian(arguments: JsonDict, *, project_
             "input_file": name,
             "input_identity": identity,
         }
-    if execute and prepared["status"] == "planned" and (
+    if prepared["status"] == "planned" and not submission_inputs_match(arguments, identity):
+        prepared = {**prepared, "status": "blocked", "blockers": ["expected_input_identity_mismatch"],
+                    "can_submit": False}
+    elif execute and prepared["status"] == "planned" and (
         preparation.get("readback_verified") is not True
         or preflight.get("can_submit") is not True
         or not name

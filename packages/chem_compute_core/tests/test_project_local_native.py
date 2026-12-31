@@ -821,6 +821,9 @@ def test_native_local_run_reconciles_without_redispatch(native_case, fault, monk
             assert running["status"] == "running", running
             assert running["persistence_status"] == "saved"
             assert running["local_pid"] == int((directory / "invocations").read_text())
+            preview = call_mcp_tool(second, SUBMIT, {**submit, "execute": False, "receipt_detail": "full"}, 18)
+            assert preview["submission_reused"] and preview["local_run_id"] == running["local_run_id"]
+            assert preview["can_submit"] is preview["submit_executed"] is False
             blocked = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 9)
             assert "completed_local_run_required" in blocked["blockers"], blocked
             with ThreadPoolExecutor(max_workers=2) as workers:

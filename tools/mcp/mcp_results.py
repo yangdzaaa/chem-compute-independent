@@ -680,6 +680,12 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
         # submissions. Keep the recovery instructions in those receipts.
         keep_evidence = mcp_business_result_status(payload) != "ok"
         reused = payload.get("submission_reused") is True
+        reuse_fields = {
+            key: payload[key] for key in (
+                "submission_reused", "source_mode", "can_submit", "submit_executed",
+                "retry_permitted", "next_action", "scheduler_terminal_confirmed",
+            ) if key in payload
+        } if reused and payload.get("source_mode") == "preview" else {}
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = dict(payload) if keep_evidence else {
                 key: payload[key] for key in ("status", "task_id", "job_id")
@@ -695,6 +701,7 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 return receipt
             if reused and status != "already_running":
                 receipt["submission_reused"] = True
+            receipt.update(reuse_fields)
             monitor = payload.get("background_monitor")
             if isinstance(monitor, dict) and (monitor.get("status") or monitor.get("monitor_id")):
                 receipt["background_monitor"] = {
@@ -719,6 +726,7 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             }
             if reused:
                 receipt["submission_reused"] = True
+            receipt.update(reuse_fields)
             return receipt
     if payload.get("parse_requested") is True and status == "ok":
         return _project_collect_parse_receipt(payload)
