@@ -387,6 +387,10 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"vasp","tool":"vasp_dos_band_check","arguments":{"workdir":"/path/to/collected-dos"}}
 ```
 
+已有本地回收目录时，`chem_compute_project_analyze` 选 `analysis_kind="dos"`、`dos_projection="element_spd"`、`dos_elements=["Fe"]` 可读取 XML 的元素投影。核对 `analysis_result.plot_data` 的来源摘要、`fermi_energy_ev` 和图例；`↑`、`↓` 是原始共线通道，未对负向显示取反。两套计算逐位点对照时，给 `sumo_band_dos_render.dos_batch` 的选择指定 `mapped=true`、元素及轨道，并在每个样本的 `site_atoms` 中按各自结构填写一基行号。不能直接沿用另一任务的行号。每套曲线的 `E-E_F` 都相对各自费米能量，不是共同真空零点。
+
+若出现 `projection_ion_order_mismatch` 或 `invalid_projection_spin`，请核对同次归档 XML 的离子编号和自旋标记，不要据此汇总受影响的投影。仍可单独请求 `dos_projection="total"` 复查合法的总 DOS。非共线磁化分量不能当共线上下自旋通道。
+
 对 VASPKIT 分自旋投影态密度，两个通道需要来自同次计算的独立文件，并使用相同能量网格。先核对轨道表头和能量零点。导出 DAT 保留原始符号。若通道或请求的导出不可用，总状态为 `partial`，请检查 `projected_dos` 和 `plot_artifact` 后恢复缺失部分。
 
 ```json mcp=vasp_parse_dos_band case=signed_pdos

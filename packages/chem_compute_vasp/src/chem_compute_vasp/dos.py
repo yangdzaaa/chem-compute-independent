@@ -97,6 +97,22 @@ def dos_reader():
 
     class CheckedDos(Vasprun):
         def _parse_dos(self, elem):
+            # KPOINTS_OPT is parsed into a separate object; it must not reset
+            # identity checks for the ordinary DOS that these readers export.
+            if elem.get("comment") == "kpoints_opt":
+                return super()._parse_dos(elem)
+
+            def spin_labels(groups: Sequence[Any]) -> set[str]:
+                # Pymatgen otherwise treats every non-"spin 1" label as down.
+                labels = set()
+                for group in groups:
+                    tag = group.get("comment", "").strip()
+                    if match := re.fullmatch(r"spin\s*([12])", tag):
+                        tag = "spin " + match[1]
+                        group.set("comment", tag)
+                    labels.add(tag)
+                return labels
+
             def axis(group):
                 return np.fromiter((float(r.text.split()[0]) for r in group.findall("r")), float)
 
@@ -104,7 +120,21 @@ def dos_reader():
                 return len({g.get("comment") for g in groups}) != len(groups)
 
             totals = elem.findall("total/array/set/set")
+            total_labels = spin_labels(totals)
+            self.invalid_total_spin = not total_labels <= {"spin 1", "spin 2"}
             self.duplicate_total_spin = duplicate_spin(totals)
+            self.invalid_projection_spins = set()
+            ions = elem.findall("partial/array/set/set")
+            # All-unlabelled legacy arrays use row order. Never guess when
+            # explicit numbering conflicts with that order or is incomplete.
+            labels = [ion.get("comment", "").strip() for ion in ions]
+            self.projection_ion_order_mismatch = bool(ions) and len(ions) != len(self.atomic_symbols)
+            if any(labels):
+                for i, tag in enumerate(labels, 1):
+                    match = re.fullmatch(r"ion\s*([0-9]+)", tag)
+                    if not match or match[1].lstrip("0") != str(i):
+                        self.projection_ion_order_mismatch = True
+                        break
             self.duplicate_projection_spins = set()
             self.bad_projection_axes = set()
             self.total_grid_conflict = False
@@ -113,8 +143,15 @@ def dos_reader():
                 self.total_grid_conflict = any(
                     not np.array_equal(grid, axis(g)) for g in totals[1:]
                 )
-                for index, ion in enumerate(elem.findall("partial/array/set/set"), 1):
+                for index, ion in enumerate(ions, 1):
                     groups = ion.findall("set")
+                    if not spin_labels(groups) <= total_labels:
+                        self.invalid_projection_spins.add(index)
+                        # Isolate unreadable channels before the library can
+                        # mislabel them or discard a valid total DOS.
+                        for group in groups:
+                            ion.remove(group)
+                        continue
                     if duplicate_spin(groups):
                         self.duplicate_projection_spins.add(index)
                     for group in groups:
@@ -208,6 +245,8 @@ def parse_vasp_dos(
         raise ValueError("vasp_dos_noncollinear_not_supported")
     if getattr(run, "duplicate_total_spin", False):
         raise ValueError("vasp_dos_duplicate_total_spin")
+    if getattr(run, "invalid_total_spin", False):
+        raise ValueError("vasp_dos_spin_channels_invalid")
     if getattr(run, "total_grid_conflict", False):
         raise ValueError("vasp_dos_spin_energy_grid_mismatch")
     if getattr(run, "tdos", None) is None:
@@ -224,6 +263,11 @@ def parse_vasp_dos(
         raise ValueError("vasp_dos_energy_grid_invalid")
     selected = [("Total", run.tdos)]
     if projection != "total":
+        if getattr(run, "projection_ion_order_mismatch", False):
+            raise ValueError("vasp_dos_projection_ion_order_mismatch")
+        for i in getattr(run, "invalid_projection_spins", ()):
+            if projection == "spd" or run.atomic_symbols[i - 1] in elements:
+                raise ValueError("vasp_dos_invalid_projection_spin")
         for i in getattr(run, "duplicate_projection_spins", ()):
             if projection == "spd" or run.atomic_symbols[i - 1] in elements:
                 raise ValueError("vasp_dos_duplicate_projection_spin")
@@ -256,6 +300,8 @@ def parse_vasp_dos(
     total_spins = {int(spin) for spin in run.tdos.densities}
     if total_spins not in ({1}, {1, -1}):
         raise ValueError("vasp_dos_spin_channels_invalid")
+    if parameters.get("ISPIN") == 1 and total_spins != {1}:
+        raise ValueError("vasp_dos_spin_channels_mismatch")
     if parameters.get("ISPIN") == 2 and total_spins != {1, -1}:
         raise ValueError("vasp_dos_spin_channels_missing")
     for label, data in selected:

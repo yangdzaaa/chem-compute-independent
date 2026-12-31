@@ -383,7 +383,10 @@ class DosStream(BandStream):
                         and self.atom_symbols[self.index - 1] not in self.elements
                     )
                 ):
-                    self.parts.append("<set/>")
+                    # The ion label still participates in identity validation
+                    # even when its unrequested projection rows are discarded.
+                    label = quoteattr(attrs["comment"]) if "comment" in attrs else None
+                    self.parts.append(f"<set comment={label}/>" if label else "<set/>")
                     self.suppress = True
         if not self.suppress:
             super().start(tag, attrs)

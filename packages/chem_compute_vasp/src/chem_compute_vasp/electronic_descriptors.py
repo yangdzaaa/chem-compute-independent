@@ -140,10 +140,14 @@ def projected(run, selection, spin):
         if selection.get("element") or "atoms" in selection:
             raise ValueError("total_is_cell_only")
         return [], np.asarray(run.tdos.densities[spin], float)
+    if getattr(run, "projection_ion_order_mismatch", False):
+        raise ValueError("projection_ion_order_mismatch")
     if not run.pdos or len(run.pdos) != len(symbols):
         raise ValueError("projection_missing")
     values = []
     for i in ids:
+        if i in getattr(run, "invalid_projection_spins", ()):
+            raise ValueError("invalid_projection_spin")
         if i in getattr(run, "duplicate_projection_spins", ()):
             raise ValueError("duplicate_projection_spin")
         if (i, "spin 1" if int(spin) == 1 else "spin 2") in getattr(run, "bad_projection_axes", ()):
@@ -185,6 +189,8 @@ def site_dos_curves(root, sample, options, *, verified=None):
         raise ValueError("noncollinear_not_supported")
     if getattr(run, "duplicate_total_spin", False):
         raise ValueError("duplicate_total_spin")
+    if getattr(run, "invalid_total_spin", False):
+        raise ValueError("invalid_total_spin")
     if getattr(run, "total_grid_conflict", False):
         raise ValueError("spin_energy_grid_mismatch")
     if getattr(run, "dos_has_errors", False):
@@ -358,7 +364,7 @@ def compare_doscar_xml(root, request, structure, table, options, *, cache):
             raise ValueError("doscar_comparison_xml_invalid") from exc
         return json.dumps([info, rows], allow_nan=False)
 
-    key = ["doscar_xml.v1", reference, selectors]
+    key = ["doscar_xml.v2", reference, selectors]
     info, rows = json.loads(cache.get(key, compute) if cache else compute())
     unchanged([verified])
     if len(info["symbols"]) != table["ion_count"]:
@@ -1107,7 +1113,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v4", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v5", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1118,7 +1124,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v11", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v12", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:
