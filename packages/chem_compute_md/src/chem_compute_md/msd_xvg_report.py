@@ -12,7 +12,7 @@ from pathlib import Path
 from chem_compute_core.scientific_plot_render import render_plot
 
 from .aimd_sampling_export import _write_new_bundle
-from .msd_report import msd_plot
+from .msd_report import lag_plot
 from .msd_xvg_files import Record
 
 
@@ -113,7 +113,7 @@ def write_xvg_report(destination: Path, result: Record, readiness: Record, compa
         title = f"{result['requested_window']['dimensions']}D MSD"
         if any(row["display"]["sampled"] for row in rows[start : start + 6]):
             title += " (sampled display)"
-        plot = msd_plot(figure, title, datasets, common)
+        plot = lag_plot(figure, title, datasets, common)
         files.extend(
             [
                 (figure + ".plot.json", plot.model_dump_json().encode()),

@@ -92,6 +92,15 @@ def test_plateau_review_stdio(tmp_path):
                 assert row["state_sha256"] == receipt["sha256"]
                 assert row["samples"] == receipt["samples"]
                 assert row["result"]["lag_ps"] == [] and "gk_stream_state" not in row["result"]
+            archived = await call(
+                request
+                | dict(
+                    project_root=str(tmp_path), execute=True, gk_report=dict(destination="stored")
+                )
+            )
+            assert archived["report"]["units"] == "mPa*s"
+            assert (tmp_path / "stored/gk-shear.png").is_file()
+            assert archived["replica_summary"] == summary
             request.pop("plateau_window_ps")
             endpoint = (await call(request))["replica_summary"]
             assert endpoint["statistic"] == "endpoint"

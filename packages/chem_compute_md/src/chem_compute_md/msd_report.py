@@ -152,7 +152,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         if "marker" in motion:
             lo, hi = motion["layer_nm"]
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"
-        plot = msd_plot(f"msd-{i}", f"{condition['label']}: {title}", datasets, support)
+        plot = lag_plot(f"msd-{i}", f"{condition['label']}: {title}", datasets, support)
         files.extend(
             [
                 (f"msd-{i}.plot.json", plot.model_dump_json().encode()),
@@ -163,16 +163,22 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
     return files
 
 
-def msd_plot(
-    figure_id: str, title: str, datasets: list[Record], support: list[float] | None
+def lag_plot(
+    figure_id: str,
+    title: str,
+    datasets: list[Record],
+    support: list[float] | None,
+    *,
+    y_label: str = "Mean squared displacement",
+    y_unit: str = "nm²",
 ) -> ScientificPlot:
-    """Plot observed ps / nm² samples. Vertical guides use common measured endpoints only."""
+    """Plot observed physical lags in ps. Vertical guides use common measured endpoints only."""
     return ScientificPlot.model_validate(
         dict(
             figure_id=figure_id,
             title=title,
             x_axis=dict(label="Lag", unit="ps"),
-            y_axis=dict(label="Mean squared displacement", unit="nm²"),
+            y_axis=dict(label=y_label, unit=y_unit),
             style=_style()
             | dict(
                 show_legend=len(datasets) <= 9, legend_font=dict(family="DejaVu Sans", size_pt=12)

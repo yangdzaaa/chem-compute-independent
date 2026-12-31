@@ -154,12 +154,16 @@ def _curve_sections(spec, result, **curves):
     if page is None:
         result.update({name: values.tolist() for name, values in curves.items()})
         return
+    bounds, result["curve_page"] = curve_bounds(page, length)
+    result.update({name: values[bounds].tolist() for name, values in curves.items()})
+
+
+def curve_bounds(page: Record, length: int) -> tuple[slice, Record]:
     offset, limit = page.get("offset", 0), page.get("limit", 128)
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 2048:
         raise ValueError("curve_page requires offset >= 0 and a limit of 0-2048")
     stop = min(offset + limit, length)
-    result.update({name: values[offset:stop].tolist() for name, values in curves.items()})
-    result["curve_page"] = dict(
+    return slice(offset, stop), dict(
         total=length,
         offset=offset,
         count=max(0, stop - offset),

@@ -687,6 +687,12 @@ def tools() -> list[ToolSpec]:
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
                 "project_root":{"type":"string","minLength":1},
+                "execute":{"type":"boolean"},
+                "gk_report":object_schema({
+                    "destination":{"type":"string","minLength":1},
+                },required=["destination"]) | {
+                    "description":"Write all evaluated lags from shear_xvg (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                },
                 "shear_xvg":{
                     "oneOf":[pressure_file, object_schema({
                         "runs":{"type":"array","minItems":1,"maxItems":16,"items":object_schema({
@@ -1459,20 +1465,44 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     from chem_compute_md.transport_properties import analyze_transport
     options = dict(arguments)
     method = options.pop("method")
-    source: JsonDict = {}
-    if "shear_xvg" in options or "project_root" in options:
-        from chem_compute_md.shear_xvg import load_shear, review_shear_runs
+    report = options.pop("gk_report", None)
+    project = options.pop("project_root", None)
+    spec = options.pop("shear_xvg", None)
+    if bool(report) != options.pop("execute",False):
+        raise ValueError("gk_report requires execute=true; no other writes supported")
+    if bool(project) != bool(report or spec):
+        raise ValueError("project_root is required with shear_xvg or gk_report")
+    paths = _project_paths(project) if project else None
+    destination = None
+    if report and paths is not None:
+        if method!="green_kubo" or not (spec or "gk_stream_states" in options) or (
+            spec and (not 1<=options.get("max_lag",0)<=1024 or "gk_stream_state" in options)
+        ):
+            raise ValueError("gk_report requires complete gk_stream_states or standalone shear_xvg with explicit max_lag <=1024")
+        try:
+            destination = paths.destination(report["destination"])
+        except FileExistsError as exc:
+            raise ValueError("Green-Kubo destination_already_exists") from exc
+        page = options.get("curve_page", {"limit":128} if spec else None)
+        options["curve_page"] = {"limit":1025}
+    if spec and paths is not None and "runs" in spec:
+        from chem_compute_md.shear_xvg import review_shear_runs
 
-        if not options.get("project_root") or not options.get("shear_xvg"):
-            raise ValueError("shear_xvg requires project_root")
-        paths = _project_paths(options.pop("project_root"))
-        spec = options.pop("shear_xvg")
-        if "runs" in spec:
-            result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
-            return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
-        options,source["shear_source"] = load_shear(paths.file(spec["path"]),spec,method,options)
-    result = analyze_transport(method, options)
-    return md_boundary_payload({"status":"ok", "readiness":readiness, **source, **result})
+        result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
+    else:
+        source = None
+        if spec and paths is not None:
+            from chem_compute_md.shear_xvg import load_shear
+
+            options, source = load_shear(paths.file(spec["path"]), spec, method, options)
+        result = analyze_transport(method, options)
+        if source:
+            result["shear_source"] = source
+    if destination is not None:
+        from chem_compute_md.gk_report import write_gk_report
+
+        write_gk_report(destination,result,readiness,page)
+    return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 
 def md_analysis_readiness_gate(arguments: JsonDict) -> JsonDict:

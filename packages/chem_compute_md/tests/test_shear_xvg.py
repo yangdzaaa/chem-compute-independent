@@ -1,7 +1,9 @@
 """End-to-end pressure XVG selection, segmented Green-Kubo and irregular Helfand."""
 
 import asyncio
+import csv
 import hashlib
+import json
 
 import numpy as np
 import pytest
@@ -117,6 +119,44 @@ def test_shear_file_to_transport_stdio(tmp_path):
                 rtol=1e-6,
                 atol=0,
             )
+            report = runs | dict(gk_report=dict(destination="review"), curve_page=dict(limit=0))
+            review = tmp_path / "review"
+            await call(report, True)
+            assert not review.exists()
+            report["execute"] = True
+            receipt = await call(report)
+            assert receipt["replicas"][0]["result"]["running_estimate"] == []
+            assert receipt["replica_summary"]["running"] == dict(status="no_display_points")
+            for name, digest in receipt["report"]["file_sha256"].items():
+                assert hashlib.sha256((review / name).read_bytes()).hexdigest() == digest
+            archive = json.loads((review / "analysis.json").read_text())["result"]
+            assert archive["replica_summary"]["running"] == trace
+            with (review / "green-kubo.csv").open() as stream:
+                table = list(csv.DictReader(stream))
+            assert len(table) == 3 * 3 * 7
+            assert table[6]["lag_pairs"] == "50"
+            assert float(table[6]["coefficient"]) == pytest.approx(curves[0, -1, 0])
+            assert float(table[6]["raw_integral"]) == pytest.approx(
+                run_a["result"]["cumulative_integral"][-1][0]
+            )
+            for j, component in enumerate(("xy", "xz", "yz")):
+                plot = json.loads((review / f"gk-{component}.plot.json").read_text())
+                assert plot["y_axis"]["unit"] == "mPa*s"
+                assert [g["value"] for g in plot["guides"]] == [0.5, 1.0]
+                mean = plot["datasets"][-1]
+                assert (
+                    mean["source"]["source_sha256"]
+                    == receipt["report"]["file_sha256"]["analysis.json"]
+                )
+                assert [p["y"] for p in mean["points"]] == pytest.approx(
+                    curves[:, :, j].mean(axis=0)
+                )
+                assert [p["error"] for p in mean["points"]] == pytest.approx(
+                    np.asarray(trace["sem"])[:, j]
+                )
+                assert (review / f"gk-{component}.png").read_bytes().startswith(b"\x89PNG")
+            await call(report, True)
+
             a, b = runs["shear_xvg"]["runs"]
             one = await call(runs | dict(shear_xvg=dict(runs=[a])))
             assert one["samples"] == 56
