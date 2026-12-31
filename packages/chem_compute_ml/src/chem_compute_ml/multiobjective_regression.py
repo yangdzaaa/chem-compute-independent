@@ -33,6 +33,7 @@ from chem_compute_ml.regression_acquisition import (
     _pareto_ranks,
     feedback_choices,
     forecast_review,
+    late_prediction_times,
     multiobjective_bayesian,
     propose,
 )
@@ -212,7 +213,7 @@ def _objective_feedback(feedback, units):
         target_plan = dict(
             method=plan["method"], parameters={"predicted_at": plan["parameters"]["predicted_at"]},
             selected=list(choices.values()), **proof,
-            **({"late_from_plan": late} if late else {}),
+            **({"late_from_plan": late, "late_prediction_times": late_prediction_times(feedback, late)} if late else {}),
         )
         checksum = digest(target_plan)
         projected[key] = dict(

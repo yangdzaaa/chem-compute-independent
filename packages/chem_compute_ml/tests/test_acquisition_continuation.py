@@ -393,13 +393,14 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
         assert rpc(fit)["receipt"]["next_round"]["reason"] == "retry_requires_all_failed"
 
 
-def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke) -> None:
+def test_reentry_requires_fresh_time_after_the_appended_measurement(rpc: Invoke) -> None:
+    call = rpc
     fit, query = _query(call)
     for label in fit["labels"]:
         label["reference_available_at"] = "2025-07-01T10:00:00Z"
     original = call(fit)["receipt"]
     query.update(artifact=original["artifact"], expected_sha256=original["artifact_sha256"])
-    query["acquisition"].update(budget=6, predicted_at="2025-07-03T00:00:00Z")
+    query["acquisition"].update(budget=6, predicted_at="2025-07-03T00:00:00Z", manual_sample_ids=["s12", "s13"])
     plan = call(query)["receipt"]["acquisition"]
     complete = plan["selected"][0]
     identity = {k: complete[k] for k in (
@@ -420,7 +421,21 @@ def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke
     assert params["predicted_at"] == options["predicted_at"]
     again = dict(query, acquisition=dict(params, rows=query["acquisition"]["rows"]),
                  artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"])
-    assert call(again)["receipt"]["acquisition"]["cost"] <= params["budget"]
+    second = call(again)["receipt"]["acquisition"]
+    assert second["cost"] <= params["budget"]
+    # A result may finish before the next selection but reach the project
+    # afterwards. It is not a label for a forecast made on the sixth.
+    late = plan["selected"][1]
+    late_label = dict(label, **{k: late[k] for k in identity})
+    fit["feedback"] = dict(previous=fit["feedback"], plan=second, expected_plan_sha256=second["plan_sha256"],
+                           outcomes=[dict(sample_id=late["sample_id"], status="completed")])
+    fit["additional_batches"].append(dict(feature_matrix=query["feature_matrix"], labels=[late_label]))
+    audit = call(fit)["receipt"]["matrix"]["feedback"]["forecast_review"]
+    observation, = audit["rows"]
+    assert observation["plan_sha256"] == plan["plan_sha256"]
+    assert observation["predicted_at"] == "2025-07-03T00:00:00Z"
+    late_label["reference_available_at"] = observation["predicted_at"]
+    assert "acquisition_feedback_reference_predates_prediction:s13" in call(fit)["message"]
 
 
 def _review(root: Path, ml: Invoke, fit: JsonDict, query: JsonDict, plan: JsonDict) -> JsonDict:

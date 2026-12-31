@@ -889,6 +889,20 @@ def feedback_choices(
     return selected, late
 
 
+def late_prediction_times(
+    feedback: AcquisitionFeedback | MultiobjectiveFeedback, late: dict[str, str],
+) -> dict[str, str | None]:
+    """Use the originating attempt, not the later reconciliation round."""
+    if not late:
+        return {}
+    clocks = {}
+    previous = feedback.previous
+    while previous:
+        clocks[previous.expected_plan_sha256] = previous.plan["parameters"].get("predicted_at")
+        previous = previous.previous
+    return {key: clocks[pin] for key, pin in late.items()}
+
+
 def _check_feedback_budget(
     plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = Acquisition,
     *, previous: AcquisitionFeedback | MultiobjectiveFeedback | None = None,
@@ -1077,7 +1091,10 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
     for key, outcome in outcomes.items():
         if (outcome.status == "completed") != (key in ids):
             raise ValueError("acquisition_feedback_label_status_mismatch:" + key)
-    predicted_at = plan["parameters"].get("predicted_at")
+    late_times = (
+        plan.get("late_prediction_times", {}) if joint_projection
+        else late_prediction_times(feedback, late)
+    )
     for row, source in zip(incoming, provenance, strict=True):
         key = row["sample_id"]
         choice = selected[key]
@@ -1100,6 +1117,7 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
             )
         ):
             raise ValueError("acquisition_feedback_source_or_split_mismatch:" + key)
+        predicted_at = late_times[key] if key in late else plan["parameters"].get("predicted_at")
         if predicted_at is not None and (
             row.get("reference_available_at") is None
             or timestamp(row["reference_available_at"]) <= timestamp(predicted_at)
