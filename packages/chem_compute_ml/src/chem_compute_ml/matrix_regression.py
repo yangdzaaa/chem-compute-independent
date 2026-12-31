@@ -816,7 +816,13 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             raise ValueError(f"label_task_mismatch:{key}")
         if label.source_sha256.lower() != src["source_sha256"].lower():
             raise ValueError(f"label_source_mismatch:{key}")
-        rows.append(dict(**label.model_dump(), values=values))
+        row = dict(**label.model_dump(), values=values)
+        if request.dataset:
+            # Equality links folds, not labels: distinct calculations stay distinct.
+            structure = request.dataset["source_checks"][key]["structure"].get("sha256")
+            if structure is not None:
+                row["structure_sha256"] = structure
+        rows.append(row)
         provenance.append(src)
     return dict(
         request.model_dump(

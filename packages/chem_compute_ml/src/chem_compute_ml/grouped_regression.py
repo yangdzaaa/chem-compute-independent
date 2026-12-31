@@ -60,6 +60,9 @@ class Sample(Candidate):
     settings_hash: str | None = None
     task_id: ExactIdentifier | None = None
     source_sha256: str | None = Field(default=None, pattern="^[a-fA-F0-9]{64}$")
+    structure_sha256: str | None = Field(
+        default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda value: value is None,
+    )
     material_class: str | None = None
     material_id: GroupKey
     parent_id: GroupKey
@@ -405,8 +408,10 @@ def _check_groups(rows: Iterable[_GroupRow], field: str | None) -> None:
 
             if not atomic_numbers.get(category):
                 raise ValueError(f"{row.sample_id}: invalid element {category}")
-        for key in GROUP_KEYS:
-            value = getattr(row, key)
+        for key in (*GROUP_KEYS, "structure_sha256"):
+            value = getattr(row, key, None)
+            if value is None:
+                continue
             previous = owners.setdefault((key, value), row)
             if getattr(previous, field) != category:
                 raise ValueError(

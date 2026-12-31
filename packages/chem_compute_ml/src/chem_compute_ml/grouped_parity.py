@@ -81,6 +81,7 @@ def _points(
     names = [column.name for column in batch.features]
     cohort = [row for row in batch.rows if test or row.split in (None, "train")]
     indices = {r.sample_id: g for r, g in zip(cohort, components(cohort), strict=True)}
+    has_structure = any(row.structure_sha256 for row in cohort)
     folds = [receipt] if test else receipt.get("folds")
     if not isinstance(folds, list) or len(folds) != len(plans):
         raise ValueError("saved_regression_fold_mismatch")
@@ -127,6 +128,7 @@ def _points(
             points.append(dict(
                 sample_id=sample.sample_id, material_id=sample.material_id, parent_id=sample.parent_id,
                 request_index=int(i), task_id=sample.task_id, source_sha256=sample.source_sha256,
+                **({"structure_sha256": sample.structure_sha256} if has_structure else {}),
                 element=sample.element, species=sample.species, group=str(groups[i]), fold=plan.name,
                 label=sample.label, prediction=row["prediction"], training_median=median,
                 prediction_minus_label=row["prediction"] - sample.label,

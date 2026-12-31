@@ -156,7 +156,13 @@ class Disagreement(_Record):
 
 
 def _identity(rows):
-    return {row.sample_id: {key: getattr(row, key) for key in _IDENTITY} for row in rows}
+    return {
+        row.sample_id: {
+            **{key: getattr(row, key) for key in _IDENTITY},
+            **({"structure_sha256": row.structure_sha256} if row.structure_sha256 else {}),
+        }
+        for row in rows
+    }
 
 
 def _objective_feedback(feedback, units):

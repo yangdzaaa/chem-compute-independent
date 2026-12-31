@@ -59,7 +59,7 @@ def components(
     for i, row in enumerate(rows):
         for field in (
             "material_id", "parent_id", "rotation_group", "sample_id", "source_sha256",
-            "dft_observation_key",
+            "dft_observation_key", "structure_sha256",
         ):
             value = getattr(row, field, None)
             if value is not None:
