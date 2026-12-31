@@ -552,17 +552,18 @@ def _absorbance(
     import csv
     import io
 
-    if not rows or any(
-        r.get("status") != "available"
-        or r.get("kind") != "uv_vis"
-        or r["x_unit"] != rows[0]["x_unit"]
-        or not r["parameters"]["normalize"]
-        or r["parameters"].get("wavelength_density")
-        or not any(p["y"] > 0 for p in r["points"])
+    if not rows or any(r.get("status") != "available" for r in rows):
+        raise ValueError("absorbance_requires_available_calculations")
+    kind, axis = rows[0]["kind"], rows[0]["x_unit"]
+    if kind not in ("ir", "uv_vis") or any(
+        r["kind"] != kind or r["x_unit"] != axis or not any(p["y"] > 0 for p in r["points"])
         for r in rows
     ):
+        raise ValueError("absorbance_requires_common_ir_or_uv_axis_and_nonzero_signals")
+    if kind == "uv_vis" and any(
+        not r["parameters"]["normalize"] or r["parameters"].get("wavelength_density") for r in rows
+    ):
         raise ValueError("absorbance_requires_normalized_uv_curves_on_common_non_density_axis")
-    axis = rows[0]["x_unit"]
     if not isinstance(spec, dict):
         raise ValueError("experimental_trace_source_required")
     if set(spec) == {"from_archive"} and spec["from_archive"] is True:
@@ -584,13 +585,14 @@ def _absorbance(
             raise ValueError("experimental_trace_revision_mismatch")
         reader = csv.reader(io.StringIO(payload.decode("utf-8-sig")), strict=True)
         header = next(reader, [])
-        if header not in (["energy_ev", "absorbance"], ["wavelength_nm", "absorbance"]):
-            raise ValueError("absorbance_csv_requires_wavelength_nm_or_energy_ev_and_absorbance")
+        units = {"wavenumber_cm1": "cm^-1"} if kind == "ir" else {"wavelength_nm": "nm", "energy_ev": "eV"}
+        if len(header) != 2 or header[0] not in units or header[1] != "absorbance":
+            raise ValueError("absorbance_csv_axis_or_ordinate_mismatch")
         original = dict(
             path=spec["path"],
             sha256=digest,
             label=spec["label"],
-            x_unit="nm" if header[0] == "wavelength_nm" else "eV",
+            x_unit=units[header[0]],
             y_unit="absorbance",
         )
         raw = []
@@ -599,7 +601,7 @@ def _absorbance(
                 raise ValueError("two_absorbance_columns_required")
             raw.append(dict(row=i, x=num(fields[0]), absorbance=num(fields[1])))
     if (
-        original["x_unit"] not in ("nm", "eV")
+        original["x_unit"] not in (("cm^-1",) if kind == "ir" else ("nm", "eV"))
         or original["y_unit"] != "absorbance"
         or not isinstance(original["label"], str)
         or not original["label"].strip()
@@ -631,7 +633,7 @@ def _absorbance(
         raise ValueError("nonfinite_absorbance_projection")
     lo, hi = sorted((points[0]["x"], points[-1]["x"]))
     if any(
-        max(lo, r["parameters"]["bounds"][0]) >= min(hi, r["parameters"]["bounds"][1]) for r in rows
+        max(lo, r["points"][0]["x"]) >= min(hi, r["points"][-1]["x"]) for r in rows
     ):
         raise ValueError("experimental_trace_does_not_overlap_calculation")
     return dict(
@@ -659,8 +661,20 @@ def attach_absorbance(
 
     try:
         if report["weighted"]:
-            raise ValueError("absorbance_overlay_requires_unweighted_uv_sources")
-        trace = _absorbance(spec, report["rows"], source, previous)
+            groups = report["weighted"]
+            if (spec.get("normalize_after_weighting") is not True
+                    or any(g.get("status") != "available" or g["kind"] != "ir" for g in groups)):
+                raise ValueError("weighted_absorbance_requires_ir_and_normalize_after_weighting")
+            options = {k: v for k, v in spec.items() if k != "normalize_after_weighting"}
+            trace = _absorbance(options, groups, source)
+            # Never normalize individual conformers: this would change their
+            # relative contributions to the physical spectrum.
+            trace["weighted_maxima"] = [max(p["y"] for p in group["points"]) for group in groups]
+        else:
+            if any(r.get("kind") == "ir" and not r.get("parameters", {}).get("normalize")
+                   for r in report["rows"]):
+                raise ValueError("absorbance_requires_normalized_ir_curves")
+            trace = _absorbance(spec, report["rows"], source, previous)
         if spec.get("from_archive") is True:
             trace.update(reading_origin="archived_readings", archive_source=report["archive_source"])
         else:

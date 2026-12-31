@@ -74,6 +74,17 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
     trace = report.get("experimental_trace")
     if trace and trace["status"] != "available":
         raise ValueError(trace["reason"])
+    if trace and "weighted_maxima" in trace:
+        if selection != "weighted":
+            raise ValueError("post_weighting_normalization_requires_weighted_display")
+        for row, maximum in zip(rows, trace["weighted_maxima"], strict=True):
+            # _ensemble_row built a presentation row; replace its points
+            # instead of mutating the shared, physically weighted array.
+            row["parameters"].update(normalize=True, normalization_stage="after_weighting",
+                                     weighted_y_unit=row["y_unit"])
+            row.update(y_unit="relative", normalization_divisor=maximum,
+                       processing_id=identity([row["processing_id"], "after_weighting", maximum]),
+                       points=[{"x": p["x"], "y": p["y"] / maximum} for p in row["points"]])
     plot = spectrum_plot(rows, report["analysis_id"], weighted=selection == "weighted")
     if trace:
         from chem_compute_core.scientific_plot import PlotDataset, PlotSeriesStyle, PlotSource

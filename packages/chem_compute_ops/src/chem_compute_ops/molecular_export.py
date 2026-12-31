@@ -658,10 +658,13 @@ def molecular_sheets(book, document):
                  "source_conformer", "stationary_identity"],
                 members,
             )
+            maxima = document.get("experimental_trace", {}).get("weighted_maxima")
             table(
                 "Weighted curves",
-                ["ensemble", "x", "y"],
-                ({"ensemble": i, **point} for i, row in enumerate(weighted) for point in row.get("points", [])),
+                ["ensemble", "x", "y", *(["y_unit", "normalization_divisor", "relative_y"] if maxima else [])],
+                ({"ensemble": i, **point, **({"y_unit": row["y_unit"], "normalization_divisor": maxima[i],
+                                              "relative_y": point["y"] / maxima[i]} if maxima else {})}
+                 for i, row in enumerate(weighted) for point in row.get("points", [])),
             )
         return
     if document.get("schema_version") == "molecular.native.v1":

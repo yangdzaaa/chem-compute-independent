@@ -7014,3 +7014,86 @@ def test_absorbance_overlay_reopens_only_selected_uv_roots_without_resampling_ex
         "archived_absorbance_reading_mismatch",
         expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
+
+
+def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analysis):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    folder = root / "ir-mixture"
+    folder.mkdir()
+    inputs = batch(folder, "gaussian")
+    thermal = inputs["parameters"]
+    del thermal["species"]["ts"], thermal["reactions"][0]["ts"]
+    for species in thermal["species"].values():
+        for conf in species["conformers"]:
+            path = folder / conf["path"]
+            intensities = "0 9 0" if path.name == "second.out" else "5 0 0"
+            raw = (
+                path.read_text()
+                .replace(
+                    "Frequencies -- 100 200 300\n",
+                    f"Frequencies -- 100 200 300\n IR Inten -- {intensities}\n",
+                )
+                .replace("Frequencies -- 400\n", "Frequencies -- 400\n IR Inten -- 0\n")
+            )
+            path.write_text(raw)
+            conf["path"] = path.relative_to(root).as_posix()
+    table = call(**inputs, output_path="ir-mixture.json")
+    measurement = root / "ir-trace.csv"
+    measurement.write_text("wavenumber_cm1,absorbance\n380,0.01\n202,0.4\n101,0.1\n65,0.01\n")
+    spec = dict(
+        reaction_path=table["path"],
+        reaction_sha256=table["sha256"],
+        species="reactant",
+        kind="ir",
+        fwhm=12,
+        options=dict(bounds=[50, 450], samples=201),
+    )
+    args = dict(
+        operation="spectra_batch",
+        parameters=dict(
+            ensemble=spec,
+            detail="compact",
+            experimental_trace=dict(
+                path=measurement.name, label="reference", normalize_after_weighting=True
+            ),
+        ),
+    )
+    report = call(**args, plot_path="ir-mixture.plot.json")
+    plot = call(
+        tool="visualization_scientific_plot", operation="load", path="ir-mixture.plot.json"
+    )["document"]
+    assert plot["x_axis"]["reverse"] and plot["x_axis"]["unit"] == "cm^-1"
+    calculated, experiment = plot["datasets"]
+    assert [p["x"] for p in experiment["points"]] == [380, 202, 101, 65]
+    assert [p["y"] for p in experiment["points"]] == pytest.approx([0.025, 1, 0.25, 0.025])
+    (physical,) = report["weighted"]
+    assert [m["weight"] for m in physical["members"]] == pytest.approx([0.25, 0.75])
+    assert physical["y_unit"] == "(km/mol)/(cm^-1)" and calculated["y_unit"] == "relative"
+    intensity = max(p["y"] for p in physical["points"])
+    meta = calculated["source"]["spectrum_parameters"]
+    assert (
+        meta["normalization_stage"] == "after_weighting"
+        and meta["normalization_divisor"] == intensity
+    )
+    assert [p["y"] for p in calculated["points"]] == pytest.approx(
+        [p["y"] / intensity for p in physical["points"]]
+    )
+    assert calculated["points"][25]["y"] == pytest.approx(0.25 * 5 / (0.75 * 9))
+    assert calculated["points"][75]["y"] == pytest.approx(1)
+    assert [
+        p["intensity_km_mol"] for p in calculated["raw_sticks"] if p["intensity_km_mol"]
+    ] == pytest.approx([1.25, 6.75])
+    call(operation="export_data", format="xlsx", document=report, output_path="ir-mixture.xlsx")
+    book = load_workbook(root / "ir-mixture.xlsx", read_only=True)
+    head, *records = book["Weighted curves"].values
+    assert records[25][head.index("relative_y")] == pytest.approx(0.25 * 5 / (0.75 * 9))
+    assert records[75][head.index("y")] == pytest.approx(intensity)
+    book.close()
+    for header in ("wavenumber_cm1,transmittance", "wavelength_nm,absorbance"):
+        measurement.write_text(header + "\n202,0.4\n101,0.1\n")
+        blocked = call(**args, plot_path="ir-mismatch.plot.json")
+        assert blocked["experimental_trace"]["reason"] == "absorbance_csv_axis_or_ordinate_mismatch"
+        assert blocked["weighted"] == report["weighted"] and blocked["plot"]["status"] == "blocked"
+    assert not (root / "ir-mismatch.plot.json").exists()

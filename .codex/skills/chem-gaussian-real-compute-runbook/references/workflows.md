@@ -639,3 +639,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **UV–Vis 与实测吸光度叠图。** 在 `spectra_batch.parameters` 与 `sources` 同级加 `"experimental_trace":{"path":"obs.csv","label":"样品及条件"}`（可给 `expected_sha256`），各 UV 来源的 `options` 设 `normalize:true`、相同的 `axis:"nm"` 或 `"eV"`，不要选 `wavelength_density`。用 `plot_path` 存图，`output_path` 存复查用 JSON。CSV 为 UTF-8 单次单调扫描，首行 `wavelength_nm,absorbance` 或 `energy_ev,absorbance`。吸光度点只换横轴，不展宽、移峰、扣基线或乘雅可比。各曲线各除自身采样范围内的最大值；宜用一致范围，只比较形状，不能据此认定绝对消光系数或归属。无效实验数据只阻断叠图，先查 `experimental_trace.status`。
 重开后用 `uv_template` 取选定构型；保留 `experimental_trace:{"from_archive":true}` 可复用已保存读数，无需重传 CSV。若要换样，再显式给新路径与标签。XLSX 的 Experimental source 和 Absorbance 页列出原单位、读数、图示量及来源，计算跃迁仍在 Sticks。
+
+**IR 与实测吸光度。** 使用同样的 `experimental_trace`，CSV 首行为 `wavenumber_cm1,absorbance`，不要直接传透射率或 Raman 数据。单构型用 `options.normalize:true`。构象布居加权时，所有成员保留未归一化的原强度，在 `experimental_trace` 内显式加 `normalize_after_weighting:true`，先按布居混合，再仅为展示除各混合谱自身的最大值。Weighted curves 表同时保留物理强度、单位、归一化除数和显示值。
