@@ -719,6 +719,9 @@ class ProjectAnalysisService:
                 plot = spectrum_plot([{"parser_contract": molecular.VERSION, **document["source"],
                                        **result, "engine": document["engine"]}], result["processing_id"])
                 result["plot"] = self._save_plot(request, plot)
+            if (operation in {"ir", "raman"} and result["status"] == "available"
+                    and request.get("path") and "document" not in request and document.get("schema_version") == molecular.VERSION):
+                molecular.link_spectrum_modes(document, request["path"], result)
         elif operation == "orbitals":
             result = molecular.frontier_orbitals(document)
         elif operation in {"tables", "trajectory"}:
@@ -1074,6 +1077,9 @@ class ProjectAnalysisService:
                 if replay["status"] != "ok":
                     return replay
                 current = replay["result"]
+                # Legacy bound scenes predate the derived per-atom display table.
+                if "mode_motion" not in origin:
+                    current["source"].pop("mode_motion", None)
                 if any(current[k] != document.get(k) for k in ("atomnos", "frames", "source")):
                     raise ValueError("reviewed_mode_scene_mismatch")
                 indices = current["source"]["extrema_indices"]
@@ -1137,6 +1143,7 @@ class ProjectAnalysisService:
                     "molecular.cycles.v1", "molecular.crosscheck.v1", "molecular.spectra.v1",
                     "molecular.native.v1", "molecular.reaction.v1", "molecular.summary.v1",
                 )
+                or document.get("schema_version") == "chem.compute.molecular-scene.v1"
                 or "channels" in document or "excited_states" in document
                 or ("points" in document and "processing_id" in document)
                 or is_molecular_rate_prediction(document)

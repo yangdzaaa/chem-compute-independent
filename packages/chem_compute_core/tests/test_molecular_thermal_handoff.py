@@ -4323,6 +4323,9 @@ def test_imaginary_review_opens_both_negative_modes_from_compact_summary(analysi
             and scene["source"]["frequency_cm1"] == mode["frequency_cm1"]
         )
         assert scene["frames"][1][atom][0] - scene["frames"][3][atom][0] == pytest.approx(0.4)
+        motion = scene["source"]["mode_motion"]["atoms"]
+        assert [a["source_atom_index"] for a in motion] == [2, 0, 1]
+        assert motion[atom]["positive_displacement_angstrom"] == [.2, 0, 0]
     changed = deepcopy(first["vibration_request"])
     changed["parameters"]["mode_index"] = 1
     assert call(**changed)["reason"] == "vibration_source_or_mode_mismatch"
@@ -6044,3 +6047,120 @@ def test_cross_case_spectra_distinguish_printed_solvent_models(analysis, engine)
     assert first[header.index("route_conflict")] is None
     assert json.loads(second[header.index("route_conflict")]) == cross["route_conflict"]
     workbook.close()
+
+
+def test_stick_motion_reopens_hess_isotopes_and_degenerate_columns(analysis):
+    root, call = analysis
+    log = root / "atom-motion.hess"
+    # Synthetic equal C/D displacement for mode 7; the equal-frequency 8 is along D z.
+    rows = _mode_hess(True).replace("H 1.008", "H 2.014").replace("8 400", "8 300")
+    rows = rows.replace("0 0 0 0 0\n1 0 0 0 0", "0 0 0 1 0\n1 0 0 0 0")
+    freqs = [0] * 5 + [-100, 200, 300, 300]
+    ir = "$ir_spectrum\n9\n" + "".join(f"{v} 0 {i + 1} 0 0 0\n" for i, v in enumerate(freqs))
+    raman = "$raman_spectrum\n# Wavenumber Activity Depolarization\n9\n" + "".join(
+        f"{v} {i + 3} 0.34\n" for i, v in enumerate(freqs)
+    )
+    log.write_text(rows.replace("$end", ir + raman + "$end"))
+    path = "atom-motion.json"
+    call(operation="import", engine="orca", source_path=log.name, output_path=path)
+    log.unlink()  # All evidence is in the archive, not an inferred filename.
+    options = dict(scale_factor=0.97, fwhm=8, samples=101)
+    stick = call(operation="ir", path=path, parameters=options)
+    assert [s["x"] for s in stick["sticks"]] == [194, 291, 291]
+    assert [s["index"] for s in stick["sticks"]] == [6, 7, 8]
+    call(operation="export_data", document=stick, format="xlsx", output_path="mode-peaks.xlsx")
+    book = load_workbook(root / "mode-peaks.xlsx", read_only=True)
+    header, _, selected, other = book["Sticks"].values
+    request = json.loads(selected[header.index("vibration_request")])
+    alternate = json.loads(other[header.index("vibration_request")])
+    book.close()
+    raman = call(
+        operation="raman",
+        path=path,
+        parameters=dict(
+            options, temperature_k=300, laser_wavelength_nm=532, activity_convention="static"
+        ),
+    )
+    assert request == raman["sticks"][1]["vibration_request"]
+    wrong = deepcopy(request)
+    wrong["parameters"]["mode_index"] = 8
+    assert call(**wrong)["blockers"] == ["spectrum_source_or_mode_mismatch"]
+    direct = dict(operation="vibration", path=path)
+    assert call(
+        **direct,
+        parameters=dict(
+            mode_index=7, amplitude_angstrom=0.2, displacement_convention="mass_weighted"
+        ),
+    )["blockers"] == ["mode_displacement_convention_conflict"]
+    zero = call(**direct, parameters=dict(mode_index=0, amplitude_angstrom=0.1))
+    assert zero["source"]["mode_motion"]["zero_frequency"]
+    alternate["parameters"].update(frame_count=2)
+    z = call(**alternate)
+    assert [f[2][2] for f in z["frames"]] == pytest.approx([0.1, -0.1])
+    request["parameters"].update(frame_count=4, amplitude_angstrom=0.2)
+    call(**request, output_path="mode-scene.json")
+    scene = call(operation="load", path="mode-scene.json")["document"]
+    assert scene["source"]["frequency_cm1"] == 300
+    motion = scene["source"]["mode_motion"]
+    assert motion["native_mode_index"] == 7 and not motion["zero_frequency"]
+    atoms = motion["atoms"]
+    assert [a["mass_dalton"] for a in atoms] == [12.011, 15.999, 2.014]
+    assert [a["cartesian_squared_fraction"] for a in atoms] == pytest.approx([0.5, 0, 0.5])
+    assert [a["positive_displacement_angstrom"] for a in atoms] == [
+        [0.2, 0, 0],
+        [0, 0, 0],
+        [0, 0.2, 0],
+    ]
+    assert [f[2][1] for f in scene["frames"]] == pytest.approx([0, 0.2, 0, -0.2])
+    call(
+        operation="export_data",
+        path="mode-scene.json",
+        format="xlsx",
+        output_path="atom-motion.xlsx",
+    )
+    book = load_workbook(root / "atom-motion.xlsx", read_only=True)
+    head, *entries = book["Atom motion"].values
+    assert entries[-1][head.index("mass_dalton")] == 2.014
+    assert entries[-1][head.index("dy_angstrom")] == 0.2
+    assert list(book["Mode frames"].values)[-1][-1] == pytest.approx(-0.2)
+    book.close()
+
+
+def test_stick_motion_missing_displacement_is_not_the_next_column(analysis):
+    from chem_compute_core.molecular_analysis import result_document
+
+    root, call = analysis
+    path = "cropped-modes.json"
+    data = dict(
+        atomnos=[1, 1],
+        atomcoords=[[[0, 0, 0], [0, 0, 1]]],
+        atommasses=[1, 2],
+        vibfreqs=[100, 100.001],
+        vibirs=[1, 2],
+        mode_indices=[5, 6],
+        vibdisps=[[[1, 0, 0], [0, 1, 0]]],
+        displacement_convention="mass_weighted",
+    )
+
+    def save():
+        doc = result_document(data, engine="gaussian", source=dict(path="source.log"))
+        (root / path).write_text(json.dumps(doc))
+        return call(operation="ir", path=path, parameters=dict(fwhm=10, samples=101))
+
+    cropped = save()
+    assert len(cropped["sticks"]) == 2 and "vibration_request" not in cropped["sticks"][0]
+    assert cropped["vibration_unavailable"] == "mode_displacement_inventory_mismatch"
+    assert call(
+        operation="vibration", path=path, parameters=dict(mode_index=0, amplitude_angstrom=0.1)
+    )["blockers"] == ["mode_displacement_inventory_mismatch"]
+    data["vibdisps"].insert(0, None)
+    partial = save()
+    assert partial["sticks"][0]["vibration_unavailable"] == "missing_mode_displacement"
+    req = partial["sticks"][1]["vibration_request"]
+    assert req["parameters"]["mode_index"] == 1
+    mode = call(**req)["source"]["mode_motion"]
+    assert mode["native_mode_index"] == 6
+    assert [a["cartesian_squared_fraction"] for a in mode["atoms"]] == pytest.approx([2 / 3, 1 / 3])
+    data["atommasses"].reverse()
+    save()
+    assert call(**req)["blockers"] == ["spectrum_source_or_mode_mismatch"]

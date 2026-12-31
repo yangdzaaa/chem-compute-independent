@@ -322,39 +322,103 @@ def checked_mode_document(document: dict[str, Any], parameters: dict[str, Any]) 
               "atomcoords": [[data["atomcoords"][-1][i] for i in mapping]],
               "vibdisps": list(data["vibdisps"])}
     mapped["vibdisps"][index] = [data["vibdisps"][index][i] for i in mapping]
-    return {**document, "data": mapped}
+    if len(data.get("atommasses") or []) == len(mapping):
+        mapped["atommasses"] = [data["atommasses"][i] for i in mapping]
+    return {**document, "data": mapped, "source_atom_indices": mapping}
+
+
+def _spectrum_mode(document: dict[str, Any], index: int) -> dict[str, Any]:
+    data = document["data"]
+    selected = dict(analysis_id=document["analysis_id"], mode_index=index, frequency_cm1=data["vibfreqs"][index])
+    if "mode_indices" in data:
+        selected["native_mode_index"] = data["mode_indices"][index]
+    return selected
+
+
+def link_spectrum_modes(document: dict[str, Any], path: str, spectrum: dict[str, Any]) -> None:
+    """Reference saved displacement columns directly, never match by nearest peak."""
+    data = document["data"]
+    if not data.get("vibdisps"):
+        return
+    if len(data["vibdisps"]) != len(data["vibfreqs"]):
+        spectrum["vibration_unavailable"] = "mode_displacement_inventory_mismatch"
+        return
+    for stick in spectrum["sticks"]:
+        index = stick["index"]
+        if data["vibdisps"][index] is None:
+            stick["vibration_unavailable"] = "missing_mode_displacement"
+            continue
+        stick["vibration_request"] = dict(
+            operation="vibration", path=path, parameters=dict(
+                mode_index=index, amplitude_angstrom=0.1, spectrum_selection=_spectrum_mode(document, index),
+            ),
+        )
 
 
 def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_angstrom: float,
-    frame_count: int = 24, frame_index: int = -1, displacement_convention: str = "cartesian",
+    frame_count: int = 24, frame_index: int = -1, displacement_convention: str | None = None,
+    spectrum_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if type(frame_count) is not int or not 2 <= frame_count <= 360 or not finite(amplitude_angstrom) or amplitude_angstrom < 0:
         raise ValueError("invalid_vibration_amplitude_or_frame_count")
     data = document["data"]
-    coordinates = np.asarray(data["atomcoords"][frame_index], dtype=float)
     if type(mode_index) is not int or mode_index < 0:
         raise ValueError("zero_based_mode_index_required")
+    freqs = data.get("vibfreqs", [])
+    if mode_index >= len(freqs) or not finite(freqs[mode_index]):
+        raise ValueError("printed_frequency_for_mode_required")
+    if len(data.get("vibdisps") or []) != len(freqs):
+        raise ValueError("mode_displacement_inventory_mismatch")
+    if spectrum_selection is not None and (
+        spectrum_selection != _spectrum_mode(document, mode_index) or frame_index != -1
+    ):
+        raise ValueError("spectrum_source_or_mode_mismatch")
+    coordinates = np.asarray(data["atomcoords"][frame_index], dtype=float)
     vector = np.asarray(data["vibdisps"][mode_index], dtype=float)
     if vector.shape != coordinates.shape or coordinates.shape != (len(data["atomnos"]), 3):
         raise ValueError("mode_atom_inventory_mismatch")
+    declared = data.get("displacement_convention")
+    if displacement_convention is None:
+        displacement_convention = declared if declared is not None else "cartesian"
+    elif declared is not None and displacement_convention != declared:
+        raise ValueError("mode_displacement_convention_conflict")
+    masses = data.get("atommasses") or []
     if displacement_convention == "mass_weighted":
-        masses = np.asarray(data["atommasses"], dtype=float)
-        if masses.shape != (len(coordinates),) or not np.isfinite(masses).all() or (masses <= 0).any():
+        weights = np.asarray(masses, dtype=float)
+        if weights.shape != (len(coordinates),) or not np.isfinite(weights).all() or (weights <= 0).any():
             raise ValueError("positive_atomic_masses_required")
-        vector = vector / np.sqrt(masses[:, None])
+        vector = vector / np.sqrt(weights[:, None])
     elif displacement_convention != "cartesian":
         raise ValueError("explicit_displacement_convention_required")
     norm = float(np.max(np.linalg.norm(vector, axis=1)))
-    if not np.isfinite(vector).all() or not np.isfinite(coordinates).all() or norm <= 0:
+    if not np.isfinite(vector).all() or not np.isfinite(coordinates).all() or not math.isfinite(norm) or norm <= 0:
         raise ValueError("finite_nonzero_mode_required")
     vector = vector / norm
-    frames = [(coordinates + amplitude_angstrom * math.sin(2 * math.pi * index / frame_count) * vector).tolist()
-              for index in range(frame_count)]
+    # Two sine samples at 0 and pi are both the equilibrium geometry.
+    factors = [1., -1.] if frame_count == 2 else [math.sin(2 * math.pi * i / frame_count) for i in range(frame_count)]
+    frames = [(coordinates + amplitude_angstrom * factor * vector).tolist() for factor in factors]
+    squared = np.sum(vector ** 2, axis=1)
+    fractions = squared / np.sum(squared)
+    order = document.get("source_atom_indices", range(len(coordinates)))
+    motion = [
+        dict(atom_index=i, source_atom_index=order[i], atomic_number=number,
+             mass_dalton=masses[i] if len(masses) == len(coordinates) and finite(masses[i]) and masses[i] > 0 else None,
+             relative_motion=math.sqrt(float(squared[i])), cartesian_squared_fraction=float(fractions[i]),
+             positive_displacement_angstrom=(amplitude_angstrom * vector[i]).tolist())
+        for i, number in enumerate(data["atomnos"])
+    ]
     return {"atomnos": data["atomnos"], "frames": frames, "unit": "angstrom", "mode_index": mode_index,
-        "frequency_cm1": data.get("vibfreqs", [])[mode_index], "analysis_id": document["analysis_id"],
+        "frequency_cm1": freqs[mode_index], "analysis_id": document["analysis_id"],
         "amplitude_angstrom": amplitude_angstrom, "displacement_convention": displacement_convention,
         "frame_index": frame_index % len(data["atomcoords"]),
         **({"task_id": document["source"]["task_id"]} if document.get("source", {}).get("task_id") else {}),
+        "mode_motion": {
+            "atoms": motion, "frame_factors": factors,
+            "native_mode_index": data["mode_indices"][mode_index] if "mode_indices" in data else None,
+            "displacement_convention_declared": declared,
+            "interpretation": "squared Cartesian displacement fraction, not spectral intensity or kinetic energy",
+            "zero_frequency": freqs[mode_index] == 0,
+        },
         "normalization": "maximum Cartesian atom displacement equals requested amplitude"}
 
 

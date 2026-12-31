@@ -548,3 +548,6 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 分片末尾截断后，先恢复原字节或给出新分片的正确摘要。重新轮询时，前缀分片的路径、文件身份与摘要均一致才会复用检查点。用 `io.verified_prefix_bytes` 和 `io.read_bytes` 核对，也可用 `refresh=true` 冷读。
 
 单文件 cclib 归档用 `tables` 查看全部激发能，用 `uv_vis` 只展宽已有 f 的跃迁；两者的 XLSX 在有对应 `etsecs` 时均含 `cclib components`。按零基状态、轨道和自旋通道索引回查，通道 0 也可能是限制性轨道；系数采用读取器口径，不等同于日志打印值或百分比。状态数不一致时不自动配对。
+
+
+**从单谱峰查原子位移。** 用 `import` 保存带位移的分析 JSON，再以 `path` 请求 `ir` 或 `raman`。把所选 `sticks[].vibration_request`（也在 XLSX 的 Sticks 页）直接交给同一工具，可调 `amplitude_angstrom`、`frame_count`。按原数组列号回看，不拿缩放峰位查找相邻或简并模。查看 `source.mode_motion.atoms` 或导出场景 XLSX 的 Atom motion、Mode frames 页。零基 `source_atom_index` 是来源原子序，`mass_dalton` 缺失时不猜同位素。位移为笛卡尔量，按最大单原子位移缩放；以正向位移乘各帧 factor 得到相对平衡位置的偏移（Å）。两帧时直接显示正负极值。`cartesian_squared_fraction` 是该原子位移平方占比，不是光谱强度、动能或官能团归属。简并子空间内各向量可随基选择改变；零频可涉及平移或转动，不凭序号指认。

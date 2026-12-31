@@ -244,6 +244,24 @@ def molecular_sheets(book, document):
         book.active = book["Rates"]
         return
 
+    if document.get("schema_version") == "chem.compute.molecular-scene.v1":
+        source = document.get("source", {})
+        if "mode_motion" not in source:
+            return
+        motion = source["mode_motion"]
+        table("Mode", ["analysis_id", "mode_index", "native_mode_index", "frequency_cm1",
+                       "zero_frequency", "frame_index", "amplitude_angstrom", "displacement_convention",
+                       "displacement_convention_declared", "normalization", "interpretation"], [{**source, **motion}])
+        table("Atom motion", ["atom_index", "source_atom_index", "atomic_number", "mass_dalton",
+                              "relative_motion", "cartesian_squared_fraction", "dx_angstrom", "dy_angstrom",
+                              "dz_angstrom"],
+              ({**atom, **dict(zip(("dx_angstrom", "dy_angstrom", "dz_angstrom"),
+                                  atom["positive_displacement_angstrom"], strict=True))}
+               for atom in motion["atoms"]))
+        table("Mode frames", ["frame_index", "factor", "signed_amplitude_angstrom"],
+              (dict(frame_index=i, factor=f, signed_amplitude_angstrom=f * source["amplitude_angstrom"])
+               for i, f in enumerate(motion["frame_factors"])))
+        return
     if document.get("schema_version") == "molecular.cycles.v1":
         runs = document["runs"]
         if "archive_source" in document:
@@ -684,7 +702,7 @@ def molecular_sheets(book, document):
         return
     if "points" in document and "processing_id" in document:
         table("Spectrum", ["x", "y"], document["points"])
-        extras = [key for key in ("etsyms", "etsecs_status", "etsyms_status")
+        extras = [key for key in ("etsyms", "etsecs_status", "etsyms_status", "vibration_request", "vibration_unavailable")
                   if any(key in line for line in document["sticks"])]
         table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev", "mode_index",
                          "activity_angstrom4_dalton", "depolarization_ratio", "root", "energy_cm1",
