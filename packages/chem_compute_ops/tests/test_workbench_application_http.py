@@ -665,3 +665,46 @@ def test_recovery_rechecks_each_scheduler_member_when_work_leaves_queue(setup, m
         worker(*args)
         result = service.operations[project.id].get(receipt["operation_id"])["result"]
         assert result["blockers"] == ["scheduler_members_not_terminal_confirmed"]
+
+
+def test_preparation_explicit_request_reuses_only_matching_submission(setup, monkeypatch):
+    service, project, application = setup
+    queued = []
+    monkeypatch.setattr(service, "start", lambda: None)
+    monkeypatch.setattr(service._executor, "submit", lambda *args: queued.append(args))
+    args = {"input_path": "INCAR", "request_id": "prepare-once", "settings": {"a": 1, "b": 2}}
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/"
+        request = {"engine": "vasp", "arguments": args}
+        first = client.post(url, json=request)
+        assert first.status_code == 202
+        receipt = first.json()
+        same = client.post(url, json={**request, "arguments": {**args, "settings": {"b": 2, "a": 1}}})
+        assert same.status_code == 202 and same.json() == receipt
+        top = {**request, "request_id": args["request_id"],
+               "arguments": {key: value for key, value in args.items() if key != "request_id"}}
+        assert client.post(url, json=top).json() == receipt
+        project.defaults["engine"] = "vasp"
+        assert client.post(url, json={"arguments": args}).json() == receipt
+        project.defaults["engine"] = "orca"
+        assert client.post(url, json={"arguments": args}).status_code == 409
+        assert client.post(url, json={**request, "request_id": "different"}).status_code == 400
+        another = OperationStore(service.operations[project.id].store, "other-project")
+        other, accepted = another.accept("prepare", receipt["task_id"], {**args, "engine": "vasp"})
+        assert accepted and other["operation_id"] != receipt["operation_id"]
+        for change in ({"engine": "orca"}, {"task_id": "explicit"},
+                       {"arguments": {**args, "input_path": "other/INCAR"}},
+                       {"arguments": {**args, "settings": {"a": 2, "b": 1}}}):
+            conflict = client.post(url, json={**request, **change})
+            assert conflict.status_code == 409 and conflict.json()["error"] == "request_identity_conflict"
+        assert len(queued) == 1 and not application.calls
+        worker, *values = queued[0]
+        worker(*values)
+        replay = client.post(url, json=request).json()
+        assert replay["operation_id"] == receipt["operation_id"] and replay["status"] == "completed"
+        assert replay["task_id"] == receipt["task_id"] and len(queued) == 1
+        assert [action for action, _ in application.calls] == ["prepare"]
+        plain = {"engine": "vasp", "arguments": {"input_path": "INCAR"}}
+        a, b = (client.post(url, json=plain).json() for _ in range(2))
+        assert a["operation_id"] != b["operation_id"] and a["task_id"] != b["task_id"]
+        assert len(queued) == 3

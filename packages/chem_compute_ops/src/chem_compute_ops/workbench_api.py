@@ -385,11 +385,26 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         project = service.project(request.path_params["project_id"])
         if request.method == "POST":
             payload = await _body(request)
-            queued_task_id = str(payload.get("task_id") or "workbench-" + uuid.uuid4().hex[:16])
+            action = payload.get("action", "prepare")
             queued_arguments = dict(payload.get("arguments") or {})
             if "engine" in payload:
                 queued_arguments["engine"] = payload["engine"]
-            result = service.enqueue(project, queued_task_id, payload.get("action", "prepare"), queued_arguments)
+            task_id = payload.get("task_id")
+            if action == "prepare":
+                if ("request_id" in payload
+                        and queued_arguments.setdefault("request_id", payload["request_id"]) != payload["request_id"]):
+                    raise ValueError("conflicting_request_ids")
+                if not task_id and queued_arguments.get("request_id") is not None:
+                    delivery = service.operations[project.id].delivery_id(queued_arguments["request_id"])
+                    task_id = "workbench-" + delivery[:16]
+            queued_task_id = str(task_id or "workbench-" + uuid.uuid4().hex[:16])
+            try:
+                result = await run_in_threadpool(service.enqueue, project, queued_task_id, action, queued_arguments)
+            except ValueError as exc:
+                if action != "prepare" or str(exc) != "request_identity_conflict":
+                    raise
+                return JSONResponse({"error": str(exc), "message": "此请求标识已用于不同的任务或参数。请核对原回执。另建任务时使用新标识。"},
+                                    status_code=409)
             return JSONResponse(result, status_code=202)
         task_id = request.path_params.get("task_id")
         history = request.url.path.endswith("/history")

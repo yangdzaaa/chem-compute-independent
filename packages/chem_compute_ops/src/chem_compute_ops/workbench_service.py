@@ -197,6 +197,11 @@ class OperationStore:
         record = self.store.read(self._key(operation_id))
         return self._payload(record, operation_id) if record else None
 
+    def delivery_id(self, request_id: object) -> str:
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("invalid_request_id")
+        return hashlib.sha256(f"{self.project_id}:{request_id}".encode()).hexdigest()[:32]
+
     def accept(
         self, action: str, task_id: str, supplied: dict[str, Any], *, allow_new: bool = True,
     ) -> tuple[dict[str, Any], bool]:
@@ -204,10 +209,10 @@ class OperationStore:
         request_id = supplied.get("request_id")
         operation_id = uuid.uuid4().hex
         identity = None
-        if action in _RECEIPT_ACTIONS and request_id is not None:
-            if not isinstance(request_id, str) or not request_id.strip():
-                raise ValueError("invalid_request_id")
-            operation_id = hashlib.sha256(f"{self.project_id}:{request_id}".encode()).hexdigest()[:32]
+        # Preparation can be retried idempotently without classifying a
+        # failed local preparation as an uncertain scheduler submission.
+        if (action in _RECEIPT_ACTIONS or action == "prepare") and request_id is not None:
+            operation_id = self.delivery_id(request_id)
             body = json.dumps([action, task_id, supplied], sort_keys=True, separators=(",", ":"))
             identity = hashlib.sha256(body.encode()).hexdigest()
 
@@ -865,6 +870,9 @@ class WorkbenchService:
         supplied = dict(supplied)
         arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id},
                                    action=action, parent_calculation_id=parent_calculation_id)
+        if action == "prepare" and supplied.get("request_id") and arguments.get("engine"):
+            # A changed default engine cannot claim the old preparation.
+            supplied.setdefault("engine", arguments["engine"])
         if parent_calculation_id:
             # Receipt digest only; never leak a UI identity assertion into engine parameters.
             supplied["_parent_calculation_id"] = parent_calculation_id

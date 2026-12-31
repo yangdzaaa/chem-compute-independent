@@ -159,7 +159,7 @@ def test_untrusted_or_rebound_worker_record_cannot_resume_a_task(bench, failure)
         assert service.events[-1]["event"] == "monitor.error"
 
 
-@pytest.mark.parametrize("action", ["submit", "cancel"])
+@pytest.mark.parametrize("action", ["submit", "cancel", "prepare"])
 def test_same_request_has_one_operation_across_two_instances(bench, action):
     services = [bench.start(), bench.start()]
 
