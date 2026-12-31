@@ -443,7 +443,7 @@ def _next_jobs(service, request, settings, stem):
         check_isotopes(masses, parent, parent_map)
 
     rows, evidence, sources, plans = {}, {}, {}, {}
-    frequency_seeds, path_geometry = {}, {}
+    frequency_seeds, path_geometry, minimum_geometry = {}, {}, {}
     for direction in directions:
         spec = outputs.get(direction)
         side = assignment[direction]
@@ -536,6 +536,7 @@ def _next_jobs(service, request, settings, stem):
                 target, selected, _ = read(minimum, side)
             endpoint_frames = _checked_frames(target, minimum_map, numbers, side, parent["state"], model, masses, settings)
             check_minimum_modes(target, endpoint_frames[-1], side)
+            minimum_geometry[side] = endpoint_frames[-1]
             sources[side] = _handoff_source(selected, minimum_map)
             evidence[side] = _handoff_record(selected, target)
             row.update(status="endpoint_collected", endpoint_source=selected)
@@ -601,6 +602,34 @@ def _next_jobs(service, request, settings, stem):
             if write_xyz:
                 result["structures"] = _stationary_xyz(service, stem, origins, checked, origin)
         return {"status": "ok", "result": result}
+    # One side may finish before the other. Do not hand off a minimum
+    # inconsistent with that path, or infer uniqueness from a single pair.
+    for direction in directions:
+        side = assignment[direction]
+        if side not in sources:
+            continue
+        row = rows[direction]
+        try:
+            alignment = _endpoint_alignment(irc, path_geometry[direction][-1], minimum_geometry[side])
+            row["endpoint_preview"] = {
+                **alignment, "scope": "one_branch_not_an_assignment", "status": "blocked",
+                "atomnos": numbers, "minimum_atom_map": sources[side]["atom_map"],
+                "path_atom_map": sources[direction]["atom_map"],
+                "terminal_angstrom": path_geometry[direction][-1].tolist(),
+                "optimized_angstrom": minimum_geometry[side].tolist(),
+            }
+            if "expected_bonds" in irc:
+                wanted = expected_bonds(irc, side)
+                row["endpoint_preview"]["expected_bonds"] = wanted
+                if wanted != alignment["optimized_bonds"]:
+                    raise ValueError(side + "_expected_connectivity_mismatch")
+            if not alignment["geometry_consistent"]:
+                raise ValueError("optimized_geometry_does_not_match_irc_endpoint")
+            row["endpoint_preview"]["status"] = (
+                "geometry_and_expected_bonds_consistent" if "expected_bonds" in irc else "geometry_only"
+            )
+        except _OUTPUT_ERRORS as exc:
+            row.update(status="blocked", reason=str(exc), rejected_minimum=sources.pop(side))
     pending = set(frequency_seeds) | {d for d, plan in plans.items() if plan[0] == "endpoint"}
     thermal = settings.get("thermal") or {}
     if pending and ("irc_min_abs_mode_overlap" in thermal or "irc_mode_source" in thermal):
@@ -830,6 +859,19 @@ def _initial_mode_preview(
             "vibration_request": row["vibration_request"]}
 
 
+def _endpoint_alignment(irc: dict[str, Any], endpoint: Any, minimum: Any) -> dict[str, Any]:
+    """Compare mapped geometries, without assigning a chemical identity."""
+    scale, numbers, limit = irc["bond_scale"], irc["atomnos"], irc["max_rmsd_angstrom"]
+    if not finite(scale) or scale <= 0:
+        raise ValueError("positive_irc_bond_scale_required")
+    distance = _rmsd(numbers, endpoint, minimum)
+    terminal = molecular_bonds(numbers, endpoint, scale)
+    optimized = molecular_bonds(numbers, minimum, scale)
+    return dict(rmsd_angstrom=distance, max_rmsd_angstrom=limit, bond_scale=scale,
+                terminal_bonds=terminal, optimized_bonds=optimized,
+                geometry_consistent=distance <= limit and terminal == optimized)
+
+
 def _frequency_job(
     service: Any, engine: str, version: str, reader: Any, snapshot: Any, settings: dict[str, Any],
     optimization: dict[str, Any], mapping: list[int], stem: str, role: str, endpoint: Any = None,
@@ -856,13 +898,8 @@ def _frequency_job(
             or record["state"] != [irc["charge"], irc["multiplicity"]]):
         raise ValueError("optimization_electronic_state_mismatch")
     frame = mapped_frames(record, mapping, numbers, role)[-1]
-    if endpoint is not None:
-        scale = irc["bond_scale"]
-        if not finite(scale) or scale <= 0:
-            raise ValueError("positive_irc_bond_scale_required")
-        if (_rmsd(numbers, endpoint, frame) > irc["max_rmsd_angstrom"]
-                or molecular_bonds(numbers, frame, scale) != molecular_bonds(numbers, endpoint, scale)):
-            raise ValueError("optimized_geometry_does_not_match_irc_endpoint")
+    if endpoint is not None and not _endpoint_alignment(irc, endpoint, frame)["geometry_consistent"]:
+        raise ValueError("optimized_geometry_does_not_match_irc_endpoint")
     text = record["inputs"]["frequency"]
     name = f"{stem}-{role}-freq-{tag[:10]}"
     job: dict[str, Any] = dict(

@@ -290,3 +290,72 @@ def test_next_only_selected_direction_retries_then_seeds_its_endpoint(irc, engin
     options.pop("directions")
     both = run(engine, "irc_next", stem + "-default", **options)["result"]
     assert {j["direction"] for j in both["jobs"]} == {"forward", "reverse"}
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_partial_irc_previews_mapped_minimum_without_assigning_other_side(irc, engine):
+    root, run = irc
+    batch(root, engine)
+    order = [1, 2, 0]
+    settings = dict(
+        directions=["reverse"],
+        parent_atom_map=order,
+        irc=dict(
+            charge=0,
+            multiplicity=2,
+            atomnos=[8, 1, 6],
+            bond_scale=1.2,
+            max_rmsd_angstrom=0.1,
+            expected_bonds={"reactant": [[1, 2]], "product": [[0, 1]]},
+            expected_assignment={"forward": "product", "reverse": "reactant"},
+        ),
+        paths={"reverse": dict(path="reverse.out", atom_map=order)},
+        minima={"reactant": dict(path="product.out", atom_map=order)},
+    )
+
+    def review():
+        result = run(engine, "irc_next", engine + "-preview", **settings)["result"]
+        assert not result["jobs"] and "reaction_request" not in result
+        return result, result["directions"]["reverse"]
+
+    bad, row = review()
+    assert row["status"] == "blocked" and row["reason"] == "reactant_expected_connectivity_mismatch"
+    assert row["rejected_minimum"]["path"] == "product.out"
+    assert row["endpoint_preview"]["optimized_bonds"] == [[0, 1]]
+    assert set(bad["irc"]["sources"]) == {"reverse"}
+    displaced = root / "displaced.out"
+    displaced.write_text((root / "reactant.out").read_text().replace("2.8 0 0", "3.6 0 0"))
+    settings["minima"]["reactant"]["path"] = displaced.name
+    wrong, row = review()
+    assert (
+        row["reason"] == "optimized_geometry_does_not_match_irc_endpoint"
+        and "reactant" not in wrong["irc"]["sources"]
+    )
+    assert row["endpoint_preview"]["rmsd_angstrom"] > 0.1 and row["endpoint_preview"][
+        "optimized_bonds"
+    ] == [[1, 2]]
+    settings["minima"]["reactant"]["path"] = "reactant.out"
+    partial, row = review()
+    assert row["status"] == "endpoint_collected" and partial["status"] == "partial"
+    assert "endpoint_check" not in partial and set(partial["irc"]["sources"]) == {
+        "reverse",
+        "reactant",
+    }
+    pair = row["endpoint_preview"]
+    assert (
+        pair["status"] == "geometry_and_expected_bonds_consistent"
+        and pair["scope"] == "one_branch_not_an_assignment"
+    )
+    assert (
+        pair["terminal_angstrom"]
+        == pair["optimized_angstrom"]
+        == [[2.8, 0, 0], [1.08, 0, 0], [0, 0, 0]]
+    )
+    assert pair["rmsd_angstrom"] == pytest.approx(0)
+    settings["paths"]["forward"] = dict(path="forward.out", atom_map=order)
+    settings["minima"]["product"] = dict(path="product.out", atom_map=order)
+    complete, _ = review()
+    assert (
+        complete["status"] == "endpoints_matched"
+        and complete["endpoint_check"]["assignment"] == settings["irc"]["expected_assignment"]
+    )
