@@ -1500,7 +1500,7 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                             },
                             "reference_inputs": {
                                 "type": "string",
-                                "description": "Directory under workdir containing the matching INCAR, POTCAR and KPOINTS (or INCAR KSPACING). Requires output_directory.",
+                                "description": "For neutral preparation only. Directory under workdir with matching INCAR, POTCAR and KPOINTS (or INCAR KSPACING). A parent CHGCAR must match the PAW neutral count within 0.001 e. Requires output_directory.",
                             },
                             "nbands_reference_outcar": {
                                 "type": "string",

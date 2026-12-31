@@ -152,12 +152,24 @@ def charge_difference_fragment_plan(
 ) -> dict[str, Any]:
     """Split the exact density-reference structure without relaxing either fragment."""
     from pymatgen.io.vasp.inputs import Poscar
-    from pymatgen.io.vasp.outputs import Chgcar
 
+    parent_density: dict[str, Any] = {}
     if fft_grid is None:
-        parent = Chgcar.from_file(str(system_path))
-        poscar = parent.poscar
-        mesh = tuple(map(int, parent.data["total"].shape))
+        from chem_compute_vasp.electronic_field import observed_grid, read_grid_header, reduce_grid
+
+        # The first CHGCAR block stores V*rho. Its voxel mean (not its
+        # voxel sum, nor the mean of a spin difference) is the electron count.
+        with observed_grid(system_path, parent_density) as stream:
+            parent, mesh = read_grid_header(stream)
+            reduced = reduce_grid([stream], mesh, planar=False)
+        integral = reduced["input_means"][0]
+        if not math.isfinite(integral):
+            raise ValueError("nonfinite_charge_density")
+        parent_density.update(
+            integral_e=integral, component_count=reduced["component_counts"][0],
+            grid_shape=list(mesh), same_run_verified=False,
+        )
+        poscar = Poscar(parent)
     else:
         poscar = Poscar.from_file(system_path, check_for_potcar=False)
         mesh = fft_grid
@@ -194,6 +206,7 @@ def charge_difference_fragment_plan(
         "status": "planned",
         "method": "chgdiff_auto.fixed_parent_geometry.v1",
         "parent_structure_file" if fft_grid is not None else "parent_chgcar": str(system_path),
+        **({"parent_density": parent_density} if parent_density else {}),
         "parent_species_order": poscar.site_symbols,
         "parent_species_counts": poscar.natoms,
         "index_base": 0,
@@ -269,10 +282,17 @@ def charge_difference_fragment_inputs(
         raise ValueError("charge_reference_requires_explicit_dipole_center")
     if any(tag in incar for tag in ("FERWE", "FERDO", "NUPDOWN", "M_CONSTR", "I_CONSTRAINED_M")):
         raise ValueError("charge_reference_requires_unconstrained_fragment_occupations_and_moments")
-    if "NELECT" in incar:
-        neutral = sum(n * p.nelectrons for n, p in zip(parent_counts, potentials, strict=True))
-        if not math.isclose(float(incar.pop("NELECT")), neutral, rel_tol=0, abs_tol=1e-6):
-            raise ValueError("charge_reference_requires_neutral_electron_count")
+    neutral = math.fsum(n * p.nelectrons for n, p in zip(parent_counts, potentials, strict=True))
+    if not math.isfinite(neutral) or not math.isclose(
+        float(incar.pop("NELECT", neutral)), neutral, rel_tol=0, abs_tol=1e-6
+    ):
+        raise ValueError("charge_reference_requires_neutral_electron_count")
+    if density := plan.get("parent_density"):
+        residual = density["integral_e"] - neutral
+        # Use the existing CHGCAR checkpoint electron-count tolerance.
+        density.update(paw_neutral_e=neutral, excess_e=residual, tolerance_e=1e-3)
+        if abs(residual) > density["tolerance_e"]:
+            raise ValueError("charge_parent_density_neutral_paw_mismatch")
 
     kpoints = reference / "KPOINTS"
     shared_files = {"KPOINTS": kpoints.read_bytes()} if kpoints.is_file() else {}

@@ -438,7 +438,19 @@ def _prepare_charge_difference_fragments(workdir: Path, settings: JsonDict) -> J
         for filename in ("INCAR", "KPOINTS", "POTCAR"):
             if not (reference / filename).resolve().is_relative_to(workdir):
                 raise ValueError(f"charge_reference_input_outside_workdir:{filename}")
-        bundles = charge_difference_fragment_inputs(plan, reference)
+        try:
+            bundles = charge_difference_fragment_inputs(plan, reference)
+        except ValueError as exc:
+            if str(exc) != "charge_parent_density_neutral_paw_mismatch":
+                raise
+            return {
+                "status": "BLOCK", "blockers": ["charge_fragment_preparation_failed"],
+                "reason": str(exc), "parent_density": plan["parent_density"],
+                "next_actions": [
+                    "Check the parent CHGCAR, PAW datasets and electron count. "
+                    "For charged models, choose fragment electron counts explicitly outside this neutral preparation."
+                ],
+            }
         plan["reference_input_directory"] = str(reference)
     else:
         bundles = {
