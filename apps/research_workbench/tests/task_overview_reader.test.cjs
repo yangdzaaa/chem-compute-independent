@@ -44,12 +44,16 @@ test("project task lists require live scoped validation and cannot replay edited
     return response;
   } });
   const project = {id:"first",root:"a"}, api = new exports.WorkbenchApi(project);
-  const url = "/api/projects/first/tasks/", tag = 'W/"list"';
-  const data = {status:"ok",tasks:[{task_id:"same",review:{value:1}}]};
+  const base = "/api/projects/first/tasks/", url = base + "?compact_logs=1", tag = 'W/"list"';
+  const logs = {text:"[stderr]\nfailed", files:[{name:"stderr",status:"observed",text:"failed"}]};
+  const data = {status:"ok",tasks:[{task_id:"same",review:{value:1},logs}]};
   response = Response.json(data,{headers:{ETag:tag}});
   (await api.get("tasks")).tasks[0].review.value=999;
   response = new Response(null,{status:304,headers:{ETag:tag}});
-  assert.equal((await api.get("tasks")).tasks[0].review.value,1);
+  const oldServer=(await api.get("tasks")).tasks[0];
+  assert.equal(oldServer.review.value,1);
+  assert.equal(oldServer.logs.text,logs.text);
+  assert.equal(oldServer.logs.files[0].text,"failed");
   await assert.rejects(api.get("tasks","same"),/304/);
   project.root="replacement";
   await assert.rejects(api.get("tasks"),/304/);
@@ -57,7 +61,13 @@ test("project task lists require live scoped validation and cannot replay edited
   await api.get("tasks");
   response=new Response(null,{status:304,headers:{ETag:tag}});
   await assert.rejects(api.get("tasks"),/304/);
-  assert.deepEqual(requests,[[url,undefined],[url,tag],[url+"same",undefined],[url,undefined],[url,undefined],[url,undefined]]);
+  delete logs.files[0].text;
+  response=Response.json(data,{headers:{ETag:tag}});
+  assert.equal((await api.get("tasks")).tasks[0].logs.text,logs.text);
+  assert.equal(api.url("tasks"),base);
+  response=Response.json({task_id:"same",events:[]});
+  await api.get("tasks","same/history");
+  assert.deepEqual(requests,[[url,undefined],[url,tag],[base+"same",undefined],[url,undefined],[url,undefined],[url,undefined],[url,undefined],[base+"same/history",undefined]]);
 });
 
 test("hub reads once at the initial SSE cursor, refreshes across gaps, and tolerates a stalled stream", () => {

@@ -125,7 +125,9 @@ export class WorkbenchApi {
 
   get<T>(resource: string, path = ""): Promise<T> {
     const url = this.url(resource, path);
-    return resource === "tasks" && !path ? this.taskList<T>(url) : this.request<T>(url);
+    // Only lists use the combined log text. Old servers may still include
+    // the same bytes in files[].text; detail and history keep their full URLs.
+    return resource === "tasks" && !path ? this.taskList<T>(url + "?compact_logs=1") : this.request<T>(url);
   }
 }
 
