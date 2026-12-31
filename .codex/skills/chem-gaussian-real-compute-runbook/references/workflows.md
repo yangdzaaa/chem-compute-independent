@@ -296,6 +296,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 以下 OH 双重态用独立的优化、频率和 MP2 单点作自参照，只核对交接与记账。示例方法与容差不构成推荐。先执行 `output_summaries`，将三个 `rows[].thermal_source` 分别合并进下方 `thermal_correction` 构象的 `optimization`、构象本身和 `single_point`，保留各处的容差与简并度。若从 `conformer_inputs` 开始，可在首例每个来源填写实际回显的 `candidate_id`。只在单文件结果可用时给出交接对象，分片清单或失败行不能作为完整日志传递。
 
+已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"SCF"}`。用任务的引擎、唯一已登记日志、摘要和分析段号，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
+
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"gaussian","path":"oh-opt.log","level":"SCF"},{"engine":"gaussian","path":"oh-freq.log","level":"SCF"},{"engine":"gaussian","path":"oh-sp.log","level":"MP2"}]}}}
 ```

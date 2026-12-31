@@ -403,6 +403,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 下面用 OH 双重态的优化、独立频率和 MP2 单点作自参照。先核对三行输出，把 `thermal_source` 按顺序合并进下方 `thermal_correction` 的 `optimization`、构象本身和 `single_point`。保留简并度与各项显式容差。若优化的 FINAL 能量尚未核实，先检查收敛后的最终求能和终止标志。摘要变动、自旋和能量表核查见[分子交接](../chem-gaussian-real-compute-runbook/references/workflows.md#复用已核对的优化频率和单点输出)。
 
+已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"FINAL"}`。用任务的引擎、唯一已登记日志、摘要和分析段号，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
+
 ```json mcp=visualization_molecular_analysis case=thermal_sources
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","include_thermal_sources":true,"sources":[{"engine":"orca","path":"oh-opt.out","level":"FINAL"},{"engine":"orca","path":"oh-freq.out","level":"FINAL"},{"engine":"orca","path":"oh-sp.out","level":"MP2"}]}}}
 ```

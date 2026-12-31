@@ -2015,3 +2015,50 @@ def test_matched_irc_scene_reuses_actual_direction_frames_and_mapped_atom_order(
     stale = call(**check)
     assert stale["status"] == "blocked"
     assert "document" not in stale["path_scene"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(analysis, engine):
+    root, call = analysis
+    project = root / ("summary-" + engine)
+    project.mkdir()
+    (opt, _, _), _, _ = _outputs(engine, "8" * 64)
+    log = project / "opt.out"
+    log.write_text(opt)
+    task = "summary-" + engine
+    receipt = call(tool="chem_compute_project_analyze", engine=engine, task_id=task, backend="local",
+                   log_path=str(log), workdir=str(project), analysis_kind="log", execute=True)
+    assert receipt["status"] == "ok", receipt.get("blockers")
+    review = _example(engine, "thermal_sources")
+    level = review["parameters"]["sources"][0]["level"]
+    source = dict(task_id=task, level=level)
+    alternate = project / "other.out"
+    alternate.write_text(opt)
+    explicit = dict(source, engine=engine, path=alternate.relative_to(root).as_posix())
+    review["parameters"].update(workers=2, sources=[
+        source, explicit, dict(source, task_id=task+"-absent"),
+        dict(source, engine="gaussian" if engine == "orca" else "orca"),
+        dict(source, segment_index=2), dict(source, expected_sha256="0"*64),
+    ])
+    report = call(**review)
+    good, wrong_path, absent, wrong_engine, wrong_segment, wrong_hash = report["rows"]
+    assert wrong_path["status"] == "blocked", wrong_path
+    assert good["status"] == "available", good
+    assert good["task_id"] == task and good["engine"] == engine
+    assert good["path"] == log.relative_to(root).as_posix()
+    assert good["thermal_source"]["expected_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert absent["reason"] == "analyzed_project_task_required"
+    assert wrong_engine["reason"] == "task_engine_mismatch"
+    assert wrong_segment["reason"] == "task_segment_mismatch"
+    assert wrong_hash["reason"] == "task_output_identity_mismatch"
+    assert report["source_counts"] == {"available": 1, "blocked": 5}
+    followup = _example(engine, "optimized_inputs")
+    followup["output_stem"] = task + "-followup"
+    followup["parameters"]["optimization_source"] = good["thermal_source"]
+    candidate, = call(**followup)["candidates"]
+    assert candidate["multiplicity"] == 2
+    log.write_text(opt.replace("0.97", "0.98"))
+    review["parameters"]["sources"] = [source]
+    stale, = call(**review)["rows"]
+    assert stale["status"] == "blocked" and "thermal_source" not in stale
+    assert stale["reason"] == "task_output_identity_mismatch"

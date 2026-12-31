@@ -118,6 +118,27 @@ def _summary_page(sources, page):
     )
 
 
+def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a task row against one analyzed log; do not trust a supplied alternate path."""
+    if "parts" in spec or not isinstance(spec["task_id"], str) or not spec["task_id"]:
+        raise ValueError("analyzed_project_task_required")
+    request = {"operation": "from_task", "task_id": spec["task_id"], "engine": spec.get("engine")}
+    if "path" in spec:
+        request["source_path"] = spec["path"]
+    task, record, result, parsed = service._task_source(request)
+    if record.get("local_terminal_confirmed") and record.get("local_process_status") in {"failed", "timeout", "stopped"}:
+        raise ValueError("local_task_confirmed_failed")
+    if not result or not parsed:
+        raise ValueError("task_analysis_required_before_review")
+    path, digest = registered_log(service, request, task, record, result)
+    if spec.get("expected_sha256", digest) != digest:
+        raise ValueError("task_output_identity_mismatch")
+    segment = task_segment(parsed)
+    if segment is None or spec.get("segment_index", segment) != segment:
+        raise ValueError("task_segment_mismatch")
+    return {**spec, **task, "path": path, "segment_index": segment, "expected_sha256": digest}
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
@@ -150,14 +171,16 @@ def summaries(service, request):
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             return {"status": "blocked", "reason": str(exc)}
 
-    def projection(spec, parsed):
+    def projection(spec: Any, parsed: dict[str, Any]) -> dict[str, Any]:
         row = {
             key: spec[key]
-            for key in ("path", "level", "engine", "segment_index", "candidate_id")
+            for key in ("path", "level", "engine", "segment_index", "candidate_id", "task_id", "task_analysis_id", "calculation_id")
             if isinstance(spec, dict) and key in spec
         }
         result = parsed.copy()
         try:
+            if "task_id" in row and "sha256" in result and result["sha256"] != spec.get("expected_sha256"):
+                raise ValueError("task_output_identity_mismatch")
             if result["status"] == "available" and "expected_sha256" in spec and (
                 "sha256" not in result or spec["expected_sha256"] != result["sha256"]
             ):
@@ -206,10 +229,18 @@ def summaries(service, request):
     unique = dict(zip(source_keys, sources, strict=True))
     operations = {}
     operation_keys = {}
+    records = {}
     for key, spec in unique.items():
+        if isinstance(spec, dict) and "task_id" in spec:
+            try:
+                spec = unique[key] = _summary_task_source(service, spec)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                records[key] = projection(spec, {"status": "blocked", "reason": str(exc)})
+                continue
         parsing_spec = (
             {k: v for k, v in spec.items() if k not in (
                 "candidate_id", "expected_sha256", "expected_segment_sha256", "atom_map",
+                "task_id", "task_analysis_id", "calculation_id",
             )}
             if isinstance(spec, dict)
             else spec
@@ -219,7 +250,8 @@ def summaries(service, request):
         operations[operation] = parsing_spec
     with ThreadPoolExecutor(max_workers=workers) as pool:
         parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
-    records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
+    for key, operation in operation_keys.items():
+        records[key] = projection(unique[key], parsed[operation])
     rows = [records[key] for key in source_keys]
     # Count requested entries on this page, before changed_only hides unchanged failures.
     available = sum(row["status"] == "available" for row in rows)
