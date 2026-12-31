@@ -305,15 +305,32 @@ def check_hessian_subspace(mask: Sequence[Sequence[bool]], cell: Any, ibrion: st
                 raise ValueError("cartesian_hessian_differs_from_relaxation_subspace")
 
 
-def displacement_review(poscar: str, ibrion: str, *, observed_modes: int | None = None) -> dict[str, Any]:
+def displacement_review(
+    poscar: str, ibrion: str, *, observed_modes: int | None = None,
+    planned_fixed_indices: Sequence[int] | None = None,
+) -> dict[str, Any]:
     """Compare the selective finite differences with the relaxation's allowed span."""
     blockers = []
     active = None
+    preview: dict[str, Any] = {}
     try:
         geometry = ForceMetrics.from_poscar(poscar)
         if not geometry.mask:
             raise ValueError("poscar_force_mask_incomplete")
-        active = sum(sum(flags) for flags in geometry.mask)
+        mask = geometry.mask
+        if planned_fixed_indices is not None:
+            fixed = set(planned_fixed_indices)
+            if not fixed.issubset(range(len(mask))):
+                raise ValueError("planned_fixed_index_out_of_range")
+            preview = {
+                "basis_source": "planned_constraints_before_vaspkit",
+                "input_components": sum(sum(row) for row in mask),
+                "generated_poscar_verified": False,
+            }
+            mask = tuple(
+                (False, False, False) if i in fixed else row for i, row in enumerate(mask)
+            )
+        active = sum(sum(flags) for flags in mask)
         if not active:
             blockers.append("no_active_displacements")
         elif ibrion == "5" and active < 3 * len(geometry.mask) and observed_modes and active != observed_modes:
@@ -321,7 +338,7 @@ def displacement_review(poscar: str, ibrion: str, *, observed_modes: int | None 
         if geometry.lattice is not None:
             _check_projection_cell(geometry.lattice)
         # Only mixed flags need a cell. Fully fixed atoms still require IBRION=5.
-        check_hessian_subspace(geometry.mask, geometry.lattice or (), ibrion)
+        check_hessian_subspace(mask, geometry.lattice or (), ibrion)
     except (ValueError, IndexError, TypeError) as exc:
         blockers.append(str(exc) if str(exc) in {
             "selective_displacements_require_ibrion5",
@@ -330,6 +347,7 @@ def displacement_review(poscar: str, ibrion: str, *, observed_modes: int | None 
     return {
         "status": "review" if blockers else "compatible",
         "requested_components": active,
+        **preview,
         "ibrion": ibrion,
         "relaxation_basis": "direct",
         "displacement_basis": "cartesian",

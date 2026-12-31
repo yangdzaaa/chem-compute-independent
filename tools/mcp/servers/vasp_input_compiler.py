@@ -1059,7 +1059,11 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     if profile == "phonon" and "POSCAR" in planned and "INCAR" in planned:
         ibrion = incar_values(planned["INCAR"].decode("utf-8", "replace")).get("IBRION")
         if ibrion in {"5", "6"}:
-            review = displacement_review(planned["POSCAR"].decode("utf-8", "replace"), ibrion)
+            fixed = (selective_policy_summary or {}).get("planned_fixed_indices_0based")
+            review = displacement_review(
+                planned["POSCAR"].decode("utf-8", "replace"), ibrion,
+                planned_fixed_indices=fixed if not write else None,
+            )
     require_complete = inline_poscar is not None or native_potcar or potcar_assembly is not None
     publication, order = _validate_and_publish_inputs(
         arguments,
@@ -1233,6 +1237,7 @@ def apply_selective_dynamics_policy_to_poscar(
             return raw_poscar, {
                 **summary,
                 "generation_source": "preview_requires_vaspkit_402" if menu else "preview",
+                "planned_fixed_indices_0based": resolved["expected_fixed_indices"],
                 "planned_menu": menu,
             }
         if not menu:

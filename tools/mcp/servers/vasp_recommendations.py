@@ -203,6 +203,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         result["structure_path"] = str(path)
         # A read-only remote snapshot is not a collected input for the local compiler.
         (result.get("application_plan") or {}).pop("electronic_next", None)
+        ((result.get("recommendation") or {}).get("adsorbate_vibration") or {}).pop(
+            "preview_parameters", None,
+        )
         remote_preview = (result.get("application_plan") or {}).get("preview_parameters")
         if isinstance(remote_preview, dict):
             remote_preview.pop("poscar_path", None)
@@ -393,6 +396,12 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 preview["poscar_content"] = candidate_content.decode()
             else:
                 preview["poscar_path"] = str(workdir / selected)
+    local_modes = recommendation.get("adsorbate_vibration")
+    if (preview and isinstance(local_modes, dict) and local_modes.get("status") == "candidate"
+            and not (workdir / ".chem_remote_snapshot_manifest.json").exists()):
+        local_modes["preview_parameters"] = {
+            **preview, "selective_dynamics_policy": local_modes["selective_dynamics_policy"],
+        }
     electronic_next = None
     if (preview and intent in {"static", "dos"} and arguments.get("periodic_boundary_flags") is not None
             and not preview.get("incar_overrides") and not preview.get("selective_dynamics_policy")
