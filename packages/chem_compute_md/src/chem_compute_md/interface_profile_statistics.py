@@ -32,7 +32,8 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
         raise ValueError("need a complete interface result")
     if source.get("schema_version", SCHEMA) != SCHEMA:
         raise ValueError("unknown interface profile schema")
-    motion = source.get("detail") == "msd"
+    radial = source.get("detail") == "rdf"
+    motion = source.get("detail") in ("msd", "rdf")
     if not motion and "edges_nm" not in source:
         raise ValueError("missing interface profile edges_nm")
     edges = None if motion else _grid(source["edges_nm"])
@@ -41,8 +42,8 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
         raise ValueError("no measured interface profiles")
     rows = []
     for run in replicas:
-        if motion and ("edges_nm" in run or "block_msd" not in run):
-            raise ValueError("require a standalone tracer MSD profile")
+        if motion and ("edges_nm" in run or ("rdf" if radial else "block_msd") not in run):
+            raise ValueError("require a consistent standalone trajectory profile")
         if edges is not None and not np.array_equal(run.get("edges_nm", edges), edges):
             raise ValueError("replica profile edges differ")
         row = {
@@ -72,7 +73,9 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             row["transport"] = region_archive(run["transport"], edges.tolist())
         if run.get("time_ps"):
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
-        if not row.get("frames") or not row.get("blocks"):
+        if radial:
+            row["rdf"] = run["rdf"]
+        if not row.get("frames") or (not radial and not row.get("blocks")):
             raise ValueError("missing frame or complete block counts")
         for key in () if motion else ("C", "N"):
             if key not in run or "mol_L" not in run[key]:
@@ -101,7 +104,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             raise ValueError("replicas have missing or repeated sampled geometry")
     return dict(
         schema_version=SCHEMA,
-        **(dict(detail="msd") if edges is None else dict(edges_nm=edges.tolist())),
+        **(dict(detail=source["detail"]) if edges is None else dict(edges_nm=edges.tolist())),
         replicas=rows,
         selection=selection or source.get("selection", {}),
         scientific_qualification_passed=False,
@@ -115,9 +118,7 @@ def _vector(values: Any, bins: int) -> Vector:
     return data
 
 
-def _merge(values: Vector, edges: Vector, target: Vector) -> Vector:
-    if np.array_equal(edges, target):
-        return values
+def _merge_indices(edges: Vector, target: Vector) -> NDArray[np.intp]:
     indices = np.searchsorted(edges, target)
     if (
         edges[0] != target[0]
@@ -125,8 +126,15 @@ def _merge(values: Vector, edges: Vector, target: Vector) -> Vector:
         or not np.array_equal(edges[indices], target)
     ):
         raise ValueError("profile_edges_nm must merge whole bins and preserve endpoints")
+    return indices[:-1]
+
+
+def _merge(values: Vector, edges: Vector, target: Vector) -> Vector:
+    if np.array_equal(edges, target):
+        return values
+    indices = _merge_indices(edges, target)
     # Each row is a density. Integrate along z, then normalize by the new width.
-    return np.add.reduceat(values * np.diff(edges), indices[:-1], axis=-1) / np.diff(target)
+    return np.add.reduceat(values * np.diff(edges), indices, axis=-1) / np.diff(target)
 
 
 def _single(
@@ -195,6 +203,71 @@ def _single(
     )
 
 
+def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None) -> Record:
+    from .bulk_rdf import curves
+
+    source = runs[0]["rdf"]
+    edges = _grid(source["edges_nm"])
+    target = edges if target_edges is None else _grid(target_edges)
+    indices = _merge_indices(edges, target)
+    nref, neighbors = len(source["reference"]), len(source["neighbors"])
+    pairs = nref * (neighbors - int(source["same_group"]))
+    if edges[0] != 0 or pairs < 1:
+        raise ValueError("invalid RDF grid or group sizes")
+    members = []
+    for run in runs:
+        radial = run["rdf"]
+        if radial["ordered_pairs_per_frame"] != pairs or any(
+            source[k] != radial[k]
+            for k in ("site_summary", "reference", "neighbors", "same_group", "edges_nm")
+        ):
+            raise ValueError("RDF selections or grids disagree between replicas")
+        if weighting == "elapsed":
+            data = radial.get("elapsed")
+            if not data or data["duration_ps"] <= 0:
+                raise ValueError("elapsed RDF requires measured time exposure")
+            count, exposure, weight = (
+                data["pair_time_ps"],
+                data["integral_inverse_volume_ps_nm3"],
+                data["duration_ps"],
+            )
+        else:
+            data = radial
+            count, exposure, weight = (
+                data["pair_counts"],
+                data["sum_inverse_volume_nm3"],
+                run["frames"],
+            )
+        counts = _vector(count, len(edges) - 1)
+        native = curves(edges, counts, pairs, nref, exposure, weight)
+        if counts.sum() > pairs * weight * (1 + 1e-10) or any(
+            not np.allclose(_vector(data[key], len(edges) - 1), native[key], rtol=1e-9, atol=1e-12)
+            for key in native
+        ):
+            raise ValueError("stored RDF is inconsistent with measured pair or volume exposure")
+        merged = np.add.reduceat(counts, indices)
+        members.append(curves(target, merged, pairs, nref, exposure, weight))
+    result: Record = dict(
+        detail="rdf",
+        edges_nm=target.tolist(),
+        native_edges_nm=edges.tolist(),
+        weighting=weighting,
+        site_summary=source["site_summary"],
+        ordered_pairs_per_frame=pairs,
+        same_group=source["same_group"],
+    )
+    for key in ("g_r", "coordination"):
+        values = np.asarray([row[key] for row in members])
+        result[key] = dict(
+            mean=values.mean(axis=0).tolist(),
+            sem_kind="replica" if len(values) > 1 else "unavailable",
+            sem=(values.std(axis=0, ddof=1) / np.sqrt(len(values))).tolist()
+            if len(values) > 1
+            else [None] * (len(target) - 1),
+        )
+    return result
+
+
 def summarize(
     profile: Record, label: str, weighting: str, target_edges: list[float] | None, sem: str
 ) -> Record:
@@ -204,10 +277,14 @@ def summarize(
         replica_count=len(runs),
         selection=profile["selection"],
         runs=[
-            {k: v for k, v in row.items() if k not in ("C", "N", "block_msd", "transport")}
+            {k: v for k, v in row.items() if k not in ("C", "N", "block_msd", "transport", "rdf")}
             for row in runs
         ],
     )
+    if profile.get("detail") == "rdf":
+        if sem != "block":
+            raise ValueError("RDF reports support between-replica SEM only")
+        return dict(summary, **_radial(runs, weighting, target_edges))
     if profile.get("detail") == "msd":
         if target_edges is not None or weighting != "frame" or sem != "block":
             raise ValueError("standalone MSD has no density bins or density weighting")

@@ -25,6 +25,20 @@ def groups(selection: JsonDict, atoms: int) -> tuple[list[int], list[int], bool]
     return ref, ref if same else neighbors, same
 
 
+def curves(
+    edges: Any, counts: Any, pairs: int, nref: int, exposure: float, weight: float
+) -> JsonDict:
+    observed = np.asarray(counts)
+    ideal = pairs * (4 * np.pi / 3 * np.diff(np.asarray(edges) ** 3)) * exposure
+    if not np.isfinite(ideal).all() or (ideal <= 0).any() or not 0 < weight < np.inf:
+        raise ValueError("RDF requires positive finite shell exposures and observation weight")
+    return dict(
+        ideal_pairs=ideal.tolist(),
+        g_r=(observed / ideal).tolist(),
+        coordination=(observed.cumsum() / (weight * nref)).tolist(),
+    )
+
+
 def summarize(
     stats: JsonDict,
     options: JsonDict,
@@ -36,17 +50,6 @@ def summarize(
     nref = len(ref)
     pairs = nref * (len(neighbors) - int(same))
     edges = np.asarray(options["rdf_edges_nm"], dtype=float)
-    shell_volume = 4 * np.pi / 3 * np.diff(edges**3)
-
-    def curves(counts: Any, exposure: float, weight: float) -> JsonDict:
-        observed = np.asarray(counts)
-        ideal = pairs * shell_volume * exposure
-        return dict(
-            ideal_pairs=ideal.tolist(),
-            g_r=(observed / ideal).tolist(),
-            coordination=(observed.cumsum() / (weight * nref)).tolist(),
-        )
-
     result = dict(
         edges_nm=edges.tolist(),
         reference=ref,
@@ -55,7 +58,7 @@ def summarize(
         ordered_pairs_per_frame=pairs,
         pair_counts=stats["hist"],
         sum_inverse_volume_nm3=stats["inverse_volume"],
-        **curves(stats["hist"], stats["inverse_volume"], frames),
+        **curves(edges, stats["hist"], pairs, nref, stats["inverse_volume"], frames),
         counting="Directed pairs per reference. Self excluded; within identical groups each unordered pair counts twice. No bonded exclusions.",
         normalization="Observed pairs divided by shell volume times eligible ordered pairs times summed inverse volume. Full-cell homogeneous reference.",
         coordination_definition="Mean neighbors per reference atom up to each upper edge (exclusive except last, inclusive).",
@@ -68,7 +71,7 @@ def summarize(
             integral_inverse_volume_ps_nm3=integral[-1],
             weighting="Left-held directed pair counts and inverse volume between saved observations.",
             **(
-                curves(integral[:-1], integral[-1], duration)
+                curves(edges, integral[:-1], pairs, nref, integral[-1], duration)
                 if duration > 0
                 else dict(reason="zero_duration")
             ),

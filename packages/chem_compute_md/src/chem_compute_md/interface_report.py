@@ -96,44 +96,56 @@ def _snapshots(raw: Record, condition: int) -> tuple[list[tuple[str, bytes]], li
 
 
 def _plot(rows: list[Record], key: str) -> ScientificPlot:
+    radial = key in {"g_r", "coordination"}
+    y_label = {"g_r": "g(r)", "coordination": "Coordination number"}.get(
+        key, "Atomic concentration"
+    )
+    unit = "1" if radial else "mol/L"
     datasets = []
     palette = ["#11658C", "#BB491C", "#2A804E", "#864895"]
     for i, row in enumerate(rows):
         edges = np.asarray(row["edges_nm"])
-        centers = (edges[:-1] + edges[1:]) / 2
+        centers = edges[1:] if key == "coordination" else (edges[:-1] + edges[1:]) / 2
         data = row[key]
+        values, errors = (
+            (data["mean"], data["sem"]) if radial else (data["mol_L"], data["sem_mol_L"])
+        )
         points = [
             dict(x=x, y=y, error=error, point_id=f"condition-{i}-bin-{j}")
-            for j, (x, y, error) in enumerate(
-                zip(centers, data["mol_L"], data["sem_mol_L"], strict=True)
-            )
+            for j, (x, y, error) in enumerate(zip(centers, values, errors, strict=True))
         ]
         datasets.append(
             dict(
                 dataset_id=f"condition-{i}",
-                label=f"{row['label']} ({data['sem_kind']} SEM)",
+                label=row["label"]
+                if data["sem_kind"] == "unavailable"
+                else f"{row['label']} ({data['sem_kind']} SEM)",
                 x_unit="nm",
-                y_unit="mol/L",
+                y_unit=unit,
                 points=points,
                 style=dict(color=palette[i], marker="circle", marker_size_pt=5, width_pt=1.6),
                 source=dict(
                     engine="md_analysis_interface",
                     source_sha256=row["profile_sha256"],
                     source_ref={"file": row["profile_file"]},
-                    data_note="Layer means at bin centers. Missing errors are unavailable. Independence not verified.",
+                    data_note="Directed pair g(r) at shell midpoints; cumulative coordination at upper edges. Missing SEM unavailable."
+                    if radial
+                    else "Layer means at bin centers. Missing errors are unavailable. Independence not verified.",
                 ),
             )
         )
     return ScientificPlot.model_validate(
         dict(
-            figure_id=f"density-{key}",
-            title=f"{key} atomic concentration ({rows[0]['weighting']})",
+            figure_id=f"rdf-{key}" if radial else f"density-{key}",
+            title=f"{y_label} ({rows[0]['weighting']})"
+            if radial
+            else f"{key} atomic concentration ({rows[0]['weighting']})",
             x_axis=dict(
-                label="Signed surface distance",
+                label="Radius" if radial else "Signed surface distance",
                 unit="nm",
                 bounds=[min(r["edges_nm"][0] for r in rows), max(r["edges_nm"][-1] for r in rows)],
             ),
-            y_axis=dict(label="Atomic concentration", unit="mol/L"),
+            y_axis=dict(label=y_label, unit=unit),
             style=_style() | {"show_legend": True},
             datasets=datasets,
         )
@@ -143,6 +155,43 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
 def _csv(rows: list[Record]) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
+    if rows[0].get("detail") == "rdf":
+        writer.writerow(
+            [
+                "condition",
+                "weighting",
+                "replicas",
+                "left_nm",
+                "right_nm",
+                "mid_nm",
+                "g_r",
+                "g_r_sem",
+                "coordination_at_right",
+                "coordination_sem",
+                "sem_kind",
+            ]
+        )
+        for row in rows:
+            edges = row["edges_nm"]
+            g, cn = row["g_r"], row["coordination"]
+            for j, left in enumerate(edges[:-1]):
+                right = edges[j + 1]
+                writer.writerow(
+                    [
+                        row["label"],
+                        row["weighting"],
+                        row["replica_count"],
+                        left,
+                        right,
+                        (left + right) / 2,
+                        g["mean"][j],
+                        g["sem"][j],
+                        cn["mean"][j],
+                        cn["sem"][j],
+                        g["sem_kind"],
+                    ]
+                )
+        return stream.getvalue().encode()
     writer.writerow(
         [
             "condition",
@@ -200,6 +249,9 @@ def compare_profiles(
         raise ValueError("need distinct nonempty condition labels")
     if not raw or len(raw) != len(sources):
         raise ValueError("need one measured result per condition")
+    radial = raw[0].get("detail") == "rdf"
+    if any((item.get("detail") == "rdf") != radial for item in raw) or (radial and msd_comparison):
+        raise ValueError("compare bulk RDF separately from density or MSD profiles")
     motion_only = raw[0].get("detail") == "msd"
     if any((item.get("detail") == "msd") != motion_only for item in raw):
         raise ValueError("compare standalone MSD separately from density profiles")
@@ -227,7 +279,7 @@ def compare_profiles(
             if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
                 row["shared_geometry"].append(prior["label"])
                 prior["shared_geometry"].append(label)
-        if rows and not motion_only:
+        if rows and not motion_only and not radial:
             baseline = rows[0]
             same_grid = baseline["edges_nm"] == row["edges_nm"]
             same_range = all(baseline["edges_nm"][j] == row["edges_nm"][j] for j in (0, -1))
@@ -260,6 +312,14 @@ def compare_profiles(
         "Within-run block SEM assumes independent blocks; autocorrelation SEM assumes stationarity. "
         "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
     )
+    if radial:
+        summary.update(
+            detail="rdf",
+            interpretation="Homogeneous reference. Directed counts, no self. Whole measured shells "
+            "only; g(r) displayed at midpoint, cumulative coordination at upper edge. "
+            "Elapsed uses left-held exposure. Equal replica means; SEM requires independent seeds. "
+            "Check group identity and conditions; no automated peak or shell assignment.",
+        )
     if motion_only:
         summary.update(
             detail="msd",
@@ -273,8 +333,9 @@ def compare_profiles(
 
             files.extend(msd_files(rows))
         if not motion_only:
-            files.append(("density.csv", _csv(rows)))
-        for key in () if motion_only else ("C", "N"):
+            files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
+        names = ("g_r", "coordination") if radial else ("C", "N")
+        for key in () if motion_only else names:
             plot = _plot(rows, key)
             files.extend(
                 [

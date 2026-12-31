@@ -1,6 +1,8 @@
 """Count independently enumerated minimum-image pairs in changing periodic cells."""
 
 import asyncio
+import csv
+import json
 from itertools import pairwise, product
 
 import numpy as np
@@ -103,12 +105,19 @@ def test_bulk_rdf_stdio(tmp_path):
         async with _router(tmp_path) as session:
             await session.call_tool("chem_compute_list_servers", {"compact": True})
 
-            async def call(**updates):
+            async def call(*, saved=False, error=False, **updates):
                 reply = await session.call_tool(
                     "chem_compute_call_tool",
-                    dict(server="md-analysis", tool=TOOL, arguments=args | updates),
+                    dict(
+                        server="md-analysis",
+                        tool=TOOL,
+                        arguments=updates if saved else args | updates,
+                    ),
                 )
                 payload = reply.structuredContent
+                if error:
+                    assert payload["status"] == "error", str(payload)[:800]
+                    return
                 assert payload["status"] == "ok", str(payload)[:800]
                 return payload["result"]
 
@@ -137,15 +146,77 @@ def test_bulk_rdf_stdio(tmp_path):
             replay = await call(resume_state=joined["resume_state"], resume_response="delta")
             assert replay["new_frames"] == 0 and replay["rdf"] == result
             combined = await call(
-                seed=5, replicas=[dict(seed=9, paths=[str(tmp_path / "other.trr")])]
+                seed=5,
+                replicas=[dict(seed=9, paths=[str(tmp_path / "other.trr")])],
+                project_root=str(tmp_path),
+                execute=True,
+                profile_report=dict(destination="fresh", label="Hydration"),
             )
-            _, alt, _ = _reference(XYZ[::-1], [0], [1, 2, 3], weights)
+            _, alt, alt_cn = _reference(XYZ[::-1], [0], [1, 2, 3], weights)
             np.testing.assert_allclose(combined["rdf"]["elapsed"]["g_r"]["mean"], (h + alt) / 2)
             np.testing.assert_allclose(
                 combined["rdf"]["elapsed"]["g_r"]["replica_sem"], abs(h - alt) / 2, atol=1e-12
             )
 
+            fresh = combined["profile_report"]["conditions"][0]
+            np.testing.assert_allclose(fresh["g_r"]["mean"], combined["rdf"]["g_r"]["mean"])
+            assert not (tmp_path / "fresh/density.csv").exists()
+            for f in [*tmp_path.glob("*.trr"), tmp_path / "sites.gro"]:
+                f.unlink()
+            source = dict(
+                saved=True,
+                project_root=str(tmp_path),
+                saved_profiles=[
+                    dict(
+                        label="Hydration",
+                        path="fresh/profile-0.json",
+                        sha256=fresh["profile_sha256"],
+                    )
+                ],
+                profile_weighting="elapsed",
+                profile_edges_nm=[0, 0.5, 0.75],
+            )
+            replay = await call(**source, execute=True, profile_report=dict(destination="merged"))
+            merged = replay["profile_report"]["conditions"][0]
+            mean = (h + alt) / 2
+            # Two shells have volume ratio 1:7, not equal g(r) weight.
+            expected = [(mean[0] + 7 * mean[1]) / 8, mean[2]]
+            np.testing.assert_allclose(merged["g_r"]["mean"], expected)
+            assert not np.isclose(expected[0], np.mean(mean[:2]))
+            np.testing.assert_allclose(
+                merged["coordination"]["mean"], ((weighted_coord + alt_cn) / 2)[1:]
+            )
+            np.testing.assert_allclose(
+                merged["coordination"]["sem"], (abs(weighted_coord - alt_cn) / 2)[1:], atol=1e-12
+            )
+            dest = tmp_path / "merged"
+            with (dest / "rdf.csv").open() as stream:
+                table = list(csv.DictReader(stream))
+            assert [float(r["g_r"]) for r in table] == pytest.approx(expected)
+            for key, x in (("g_r", [0.25, 0.625]), ("coordination", [0.5, 0.75])):
+                plot = json.loads((dest / f"{key}.plot.json").read_text())
+                points = plot["datasets"][0]["points"]
+                assert [pt["x"] for pt in points] == x
+                assert [pt["y"] for pt in points] == pytest.approx(merged[key]["mean"])
+                assert [pt["error"] for pt in points] == pytest.approx(merged[key]["sem"])
+                assert (dest / f"{key}.png").read_bytes().startswith(b"\x89PNG")
+            await call(**(source | dict(profile_edges_nm=[0, 0.37, 0.75])), error=True)
+
     asyncio.run(invoke())
+
+
+def test_rdf_archive_cannot_invent_exposure_or_errors(tmp_path):
+    from chem_compute_md.interface_report import compare_profiles
+
+    source = analyze_segments(**_fixture(tmp_path))
+
+    def review():
+        return compare_profiles([source], [dict(label="Hydration")], None)["conditions"][0]
+
+    assert review()["g_r"]["sem"] == [None] * 3
+    source["rdf"]["sum_inverse_volume_nm3"] *= 2
+    with pytest.raises(ValueError, match="inconsistent"):
+        review()
 
 
 def test_tiled_pairs_exclude_only_self():
