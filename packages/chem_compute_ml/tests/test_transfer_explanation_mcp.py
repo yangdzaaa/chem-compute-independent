@@ -102,3 +102,60 @@ def test_held_element_explanation_without_calibration_radius(tmp_path: Path) -> 
         assert outside["groups"] == outside["rows"] == 1
         assert outside["status"] == "single_group_descriptive_only"
         assert calibrated["test_group_validation"]["groups"] == 12
+
+
+def test_incomplete_elements_keep_one_interpretation_from_fit_to_replay(tmp_path: Path) -> None:
+    import csv
+    import io
+
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    rows = []
+    for i in range(31):
+        split = "train" if i < 16 else "calibration" if i < 24 else "test"
+        element = ("Ti", "Fe" if i < 24 else "V", "FeTi", "unknown")[i % 4]
+        x = 1.7 + i * .05
+        rows.append(dict(
+            sample_id=f"sp{i:02}", parent_id=f"p{i}", rotation_group=f"g{i}", material_id=f"m{i}",
+            element=element, species="Li", values=[x, x*x], label=4.2-x/3, split=split,
+        ))
+    batch = dict(
+        operation="grouped_regression_v1", rows=rows, seed=11, trees=7, folds=4, coverage=.8, export_model=True,
+        features=[dict(name="bond", unit="angstrom", source="synthetic"),
+                  dict(name="area", unit="angstrom^2", source="synthetic")],
+        target=dict(name="voltage", unit="V", source="synthetic"),
+    )
+    with _server(tmp_path) as ml:
+        fit = ml(batch)["receipt"]
+        test = fit["calibration"]["tests"]
+        assert [r["unseen_training_element"] for r in test] == [False, None, None, None, False, None, None]
+        assert sum(r["rows"] for r in fit["test_transfer"] if r["unseen_training_element"] is None) == 5
+        parity = dict(operation="grouped_parity_v1", **_save(tmp_path / "a.json", fit),
+                      scope="independent_test", export_format="csv")
+        # Two complete fits, one missing the final sample. Do not score the intersection.
+        other = ml(dict(batch, rows=rows[:-1], seed=59))["receipt"]
+        mismatch = ml(dict(parity, compare_to=_save(tmp_path / "b.json", other)))
+        assert "parity_incompatible_target_features_or_dataset" in mismatch["message"]
+        report = ml(parity)["receipt"]
+        assert report["transfer"]["element_rows"] == dict(seen=2, unseen=0, unknown=5)
+        table = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+        explain = dict(
+            operation="feature_explanation_v1", regression=batch, scope="independent_test",
+            permutation_repeats=0, bootstrap_repeats=0, source_kind="synthetic", ablate=False,
+            expected_regression_receipt_sha256=digest(fit), regression_receipt=fit,
+        )
+        held = ml(dict(explain, local_sample_ids=[r["sample_id"] for r in test]))["receipt"]
+        for row, local in zip(table, held["local"], strict=True):
+            assert row["sample_id"] == local["sample_id"]
+            expected = "represented_in_fit" if row["training_element_status"] == "seen" else "unknown"
+            assert local["element_support"]["status"] == expected
+        candidates = dict(
+            candidates=[dict(sample_id="v", values=[1.8, 1.8**2])],
+            contexts=dict(v=dict(material_id="vmat", parent_id="vparent", composition="VLi", species="Li",
+                                 coverage_ml=.25, element="V", reference="bulk", settings_hash="synthetic")),
+        )
+        replay = ml(dict(explain, scope="training", replay_model=True, expected_artifact_sha256=fit["artifact_sha256"],
+                         candidate_explanation=candidates))["receipt"]
+        candidate, = replay["portable_replay"]["candidates"]["records"]
+        assert candidate["element_support"]["status"] == "unknown"
+        assert candidate["element_support"]["reason"] == "incomplete_training_elements"

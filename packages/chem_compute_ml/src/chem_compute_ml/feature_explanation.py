@@ -39,7 +39,11 @@ from chem_compute_ml.feature_explanation_statistics import (
     paired_effect,
     rank_stability,
 )
-from chem_compute_ml.grouped_regression import _Record, reporting_atomic_numbers
+from chem_compute_ml.grouped_regression import (
+    _Record,
+    reporting_atomic_numbers,
+    training_element_states,
+)
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_boosting import FORMATS, booster_version
 from chem_compute_ml.portable_forest import versions
@@ -955,9 +959,9 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget, tuning=No
         if local_indices:
             for index in plan.train:
                 element = rows[index].element
-                if element:
-                    element_counts[element] += 1
-                    element_groups[element].add(groups[index])
+                element_counts[element] += 1
+                element_groups[element].add(groups[index])
+            states = training_element_states(element_counts, atomic_numbers)
         background_evidence = None
         if local_indices and request.local_attribution == "native_tree_shap":
             work = len(local_indices) * batch.trees * len(plan.train) * len(selected)
@@ -1032,18 +1036,15 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget, tuning=No
                 details["method"] = "tree_shap"
             if background_evidence is not None:
                 details["background"] = background_evidence
+            state = states.get(rows[index].element)
             local.append(dict(
                 sample_id=rows[index].sample_id,
                 group=groups[index].item(),
                 element=rows[index].element,
                 element_support=dict(
-                    training_rows=element_counts[rows[index].element],
-                    training_groups=len(element_groups[rows[index].element]),
-                    status=(
-                        "represented_in_fit" if element_counts[rows[index].element]
-                        else "unseen_in_fit" if element_counts and rows[index].element
-                        else "unknown"
-                    ),
+                    training_rows=element_counts[rows[index].element] if state else None,
+                    training_groups=len(element_groups[rows[index].element]) if state else None,
+                    status={"seen": "represented_in_fit", "unseen": "unseen_in_fit"}.get(state, "unknown"),
                 ),
                 fold=plan.name,
                 unit=batch.target.unit,

@@ -25,6 +25,7 @@ from chem_compute_ml.grouped_regression import (
     _dataset_version,
     reporting_atomic_numbers,
     select_training_columns,
+    training_element_states,
 )
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
@@ -191,8 +192,7 @@ def _points(
             raise ValueError("saved_regression_selection_mismatch")
         low, high = train.min(axis=0), train.max(axis=0)
         selected_columns = set(selected)
-        elements = {batch.rows[i].element for i in plan.train}
-        complete = all(atomic_numbers.get(name) for name in elements)
+        states = training_element_states((batch.rows[i].element for i in plan.train), atomic_numbers)
         parents = {batch.rows[i].parent_id for i in plan.train}
         if linear is not None:
             line = _reference_line(train[:, axis].tolist(), y[plan.train].tolist())
@@ -211,14 +211,7 @@ def _points(
                 or not finite_number(row.get("prediction")) or abs(row["prediction"]) > 1e140
             ):
                 raise ValueError(f"saved_regression_evaluation_drift:{sample.sample_id}")
-            # A known match is usable even with partial metadata. Absence is
-            # informative only when every training element was specified.
-            element_status = "unknown"
-            if atomic_numbers.get(sample.element):
-                if sample.element in elements:
-                    element_status = "seen"
-                elif complete:
-                    element_status = "unseen"
+            element_status = states.get(sample.element, "unknown")
             points.append(dict(
                 sample_id=sample.sample_id, material_id=sample.material_id, parent_id=sample.parent_id,
                 request_index=int(i), task_id=sample.task_id, source_sha256=sample.source_sha256,

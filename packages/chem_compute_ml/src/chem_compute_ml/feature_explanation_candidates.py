@@ -260,6 +260,8 @@ def comparison_reasons(records, contexts, artifact):
         reasons.append("descriptor_support_incomplete")
     if any(row.get("element_support", {}).get("status") == "unseen_in_fit" for row in records):
         reasons.append("element_outside_training_coverage")
+    if any(row.get("element_support", {}).get("reason") == "incomplete_training_elements" for row in records):
+        reasons.append("incomplete_training_elements")
     return reasons
 
 

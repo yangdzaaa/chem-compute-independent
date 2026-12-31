@@ -320,20 +320,21 @@ def _test_transfer(
     tests: list[JsonDict], training: list[Sample], selected: list[str],
 ) -> list[JsonDict]:
     """Separate unseen elements from marginal extrapolation of final model inputs."""
-    elements = {r.element for r in training}
+    states = training_element_states(r.element for r in training)
     columns = set(selected)
-    bins: dict[tuple[bool, bool], list[JsonDict]] = defaultdict(list)
+    bins: dict[tuple[str, bool], list[JsonDict]] = defaultdict(list)
     for row in tests:
-        row["unseen_training_element"] = row["element"] not in elements
+        status = states.get(row["element"], "unknown")
+        row["unseen_training_element"] = None if status == "unknown" else status == "unseen"
         outside = [key for key in row["outside_features"] if key in columns]
         row["outside_selected_features"] = outside
-        bins[row["unseen_training_element"], bool(outside)].append(row)
+        bins[status, bool(outside)].append(row)
     return [
         dict(
-            unseen_training_element=unseen, outside_selected_marginals=outside,
-            rows=len(items), **_group_error(items),
+            unseen_training_element=None if status == "unknown" else status == "unseen",
+            outside_selected_marginals=outside, rows=len(items), **_group_error(items),
         )
-        for (unseen, outside), items in sorted(bins.items())
+        for (status, outside), items in sorted(bins.items())
     ]
 
 
@@ -409,6 +410,19 @@ def reporting_atomic_numbers() -> dict[str, int]:
     except ImportError:
         return {}
     return dict(atomic_numbers)
+
+
+def training_element_states(
+    elements: Iterable[str | None], atomic_numbers: dict[str, int] | None = None,
+) -> dict[str | None, str]:
+    """Only assert absence from a fit with complete, recognized element symbols."""
+    symbols = reporting_atomic_numbers() if atomic_numbers is None else atomic_numbers
+    supplied = set(elements)
+    complete = bool(supplied) and all(e and symbols.get(e) for e in supplied)
+    return {
+        e: "seen" if e in supplied else "unseen"
+        for e, number in symbols.items() if number and (complete or e in supplied)
+    }
 
 
 def _check_groups(rows: Iterable[_GroupRow], field: str | None) -> None:

@@ -35,6 +35,7 @@ from chem_compute_ml.grouped_regression import (
     fit_request,
     label_provenance,
     select_training_columns,
+    training_element_states,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
 from chem_compute_ml.portable_boosting import FORMATS, booster_version, score_booster
@@ -733,6 +734,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
     thermal_unverified = training_label_basis(artifact)["basis"] == "thermal_reference_unverified"
     training_rows = [row for row in batch.rows if row.split in (None, "train")]
     training_elements = Counter(row.element for row in training_rows if row.element)
+    states = training_element_states(row.element for row in training_rows)
     element_groups = {}
     for row, group in zip(training_rows, components(training_rows), strict=True):
         if row.element:
@@ -752,16 +754,20 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
         context = request.contexts.get(sample_id)
         element = context.element if context else None
         element_rows = training_elements.get(element, 0)
-        unseen_element = element is not None and bool(training_elements) and not element_rows
+        state = states.get(element)
+        # Missing metadata cannot turn an unmatched candidate into an extrapolation
+        # claim, or upgrade it to an eligible comparison.
+        unmatched = element is not None and bool(training_elements) and not element_rows
         element_support = dict(
             element=element,
             identity_basis="candidate_context" if element is not None else "unavailable",
-            status=("unseen_in_fit" if unseen_element else "represented_in_fit" if element_rows
-                    else "unknown"),
-            training_rows=element_rows if element is not None else None,
-            training_groups=len(element_groups.get(element, ())) if element is not None else None,
+            status={"seen": "represented_in_fit", "unseen": "unseen_in_fit"}.get(state, "unknown"),
+            training_rows=element_rows if state else None,
+            training_groups=len(element_groups.get(element, ())) if state else None,
         )
-        withheld = request.domain_policy == "supported_only" and (not in_support or unseen_element)
+        if unmatched and not state:
+            element_support["reason"] = "incomplete_training_elements"
+        withheld = request.domain_policy == "supported_only" and (not in_support or unmatched)
         path = {}
         if not withheld and trees is not None and (len(vectors) <= 1000 or sample_id in used_pairs):
             path = portable_contributions(
@@ -788,7 +794,8 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
         interval = dict(
             status="empirical" if show_interval
             else "descriptor_support_incomplete" if not in_support
-            else "element_outside_training_coverage" if unseen_element
+            else "element_outside_training_coverage" if state == "unseen"
+            else "incomplete_training_elements" if unmatched
             else "training_thermal_reference_unverified" if calibrated and thermal_unverified
             else "candidate_calibration_reference_unverified" if calibrated and not same_reference
             else "candidate_calibration_stratum_unverified" if calibrated

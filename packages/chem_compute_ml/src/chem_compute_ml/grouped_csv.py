@@ -17,7 +17,7 @@ from chem_compute_ml.grouped_regression import (
     Column,
     GroupedRegression,
     Sample,
-    reporting_atomic_numbers,
+    training_element_states,
 )
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
@@ -290,7 +290,6 @@ def expand_pool(
 
 
 def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
-    atomic_numbers = reporting_atomic_numbers()
 
     partitions: dict[str, set[str]] = {}
     elements = set()
@@ -299,17 +298,14 @@ def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
             partitions.setdefault(row.structure_sha256, set()).add(row.split or "train")
         if row.split in (None, "train"):
             elements.add(row.element)
-    complete = all(e and atomic_numbers.get(e) for e in elements)
+    states = training_element_states(elements)
     for record in records:
         structure = record.get("structure_sha256")
         if structure and structure in partitions:
             record.setdefault("structure_partitions", sorted(partitions[structure]))
         element = record.get("element")
         if element or record.get("species"):
-            record["training_element_status"] = (
-                "unknown" if not atomic_numbers.get(element) else
-                "seen" if element in elements else "unseen" if complete else "unknown"
-            )
+            record["training_element_status"] = states.get(element, "unknown")
 
 
 def _review(
