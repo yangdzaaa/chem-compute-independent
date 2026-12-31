@@ -250,6 +250,13 @@ export class HubPane {
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
+    if (group?.failures.length) {
+      const terms = this.search.value.trim().split(/\s+/);
+      const named = group.failures.filter(value => terms.includes(value.split(" ")[0]));
+      const shown = (named.length ? named : group.failures).slice(0, 3);
+      const more = group.failures.length - shown.length;
+      values.push(["失败成员", shown.join(" · ") + (more ? ` · 另 ${more} 项，打开任务查看` : "")]);
+    }
     const progress = progressReading(task);
     if (progress) values.push([progress.images ? "逐图像进度" : "OUTCAR 受力", progress.text, task.scientific_progress ?? task.progress]);
     const endpoint = formatEndpointReview(task);

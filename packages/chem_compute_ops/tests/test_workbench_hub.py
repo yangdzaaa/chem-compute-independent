@@ -529,7 +529,10 @@ def test_recorded_members_are_scoped_to_one_sample_and_not_first_job(hub, tmp_pa
     jobs = ["510_1", "510_2", "510_3"]
     lookup = {key: {"JobId": key, "JobState": state}
               for key, state in zip(jobs, ["COMPLETED", "RUNNING", "TIMEOUT"], strict=True)}
-    lookup["510_4"] = {"JobState": "NODE_FAIL"}
+    lookup["510_1"].update(Reason="Healthy", ExitCode="0:0")
+    lookup["510_2"].update(Reason="Waiting", ExitCode="1:3")
+    lookup["510_3"].update(Reason="TimeLimit", ExitCode="0:9", stderr="private logs")
+    lookup["510_4"] = {"JobState": "NODE_FAIL", "Reason": "HardwareFailure", "ExitCode": "2:7"}
     sample = {"job_ids": jobs[::-1], "scheduler_states": ["TIMEOUT", "RUNNING", "COMPLETED"],
               "scheduler_identity_verified": True, "scheduler": {"jobs": {"lookup_by_job": lookup}}}
     _seed_record(project, target="offline", cpu=1, extra={"job_ids": jobs, "last_observation": sample})
@@ -542,13 +545,17 @@ def test_recorded_members_are_scoped_to_one_sample_and_not_first_job(hub, tmp_pa
             assert [row["job_id"] for row in members] == jobs
             assert [row["state"] for row in members] == ["COMPLETED", "RUNNING", "TIMEOUT"]
             assert [row["terminal"] for row in members] == [True, False, True]
+            assert members[2] == {"job_id": "510_3", "state": "TIMEOUT", "observation": "confirmed",
+                                  "terminal": True, "reason": "TimeLimit", "exit_code": "0:9"}
+            assert not any("reason" in item or "exit_code" in item for item in members[:2])
 
 
 def test_unverified_member_cannot_become_a_failure_or_confirm_termination():
     from chem_compute_ops.task_record_storage import scheduler_member_fields
 
     jobs = ["510_1", "510_2", "510_3"]
-    rows = {"510_1": {"JobState": "COMPLETED"}, "510_2": {"JobState": "NODE_FAIL"}}
+    rows = {"510_1": {"JobState": "COMPLETED"},
+            "510_2": {"JobState": "NODE_FAIL", "Reason": "HardwareFailure", "ExitCode": "3:6"}}
     errors = {"510_2": {"failure_class": "scheduler_job_identity_mismatch"}}
     sample = {"job_ids": jobs, "scheduler_states": ["COMPLETED", "UNKNOWN", "UNKNOWN"],
               "scheduler_identity_verified": False,
@@ -556,6 +563,7 @@ def test_unverified_member_cannot_become_a_failure_or_confirm_termination():
     members = scheduler_member_fields(jobs, sample)["members"]
     assert [row["observation"] for row in members] == ["confirmed", "unverified", "unobserved"]
     assert [row["state"] for row in members] == ["COMPLETED", "UNKNOWN", "UNKNOWN"]
+    assert "reason" not in members[1] and "exit_code" not in members[1]
     assert scheduler_member_fields(jobs[:1], sample) == {}
     for order in (jobs[1:], [*jobs[:2], "510_4"], [*jobs[:2], "510_1"]):
         assert not any(row["terminal"] for row in scheduler_member_fields(jobs, {**sample, "job_ids": order})["members"])

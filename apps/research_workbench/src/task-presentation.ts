@@ -787,7 +787,7 @@ export function formatMonitor(value: unknown): string {
 }
 
 /** A member's terminal state describes scheduling only, not scientific success. */
-type Member = { job_id: string; observation: string; state: string; terminal: boolean };
+type Member = { job_id: string; observation: string; state: string; terminal: boolean; reason?: string; exit_code?: string };
 export function jobGroup(task: Record<string, any>) {
   const ids = task.job_ids;
   if (task.backend === "local" || !Array.isArray(ids) || ids.length < 2) return;
@@ -803,7 +803,9 @@ export function jobGroup(task: Record<string, any>) {
     const known = row.observation === "confirmed";
     const label = known ? formatStatus(row.state) : row.observation === "unobserved" ? "未观测" : "未核实";
     counts.set(label, 1 + (counts.get(label) || 0));
-    const text = row.job_id + " " + label;
+    const diagnostic = known && row.terminal && row.state !== "COMPLETED" ?
+      [row.reason && "原因 " + row.reason, row.exit_code && "退出码:信号 " + row.exit_code].filter(Boolean).join("，") : "";
+    const text = row.job_id + " " + label + (diagnostic ? "（" + diagnostic + "）" : "");
     if (!known) uncertain = true;
     else if (!row.terminal) active = true;
     else if (row.state !== "COMPLETED") failures.push(text);

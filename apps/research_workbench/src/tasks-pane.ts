@@ -1035,7 +1035,8 @@ export class TasksPane {
         const sources = ["本次原始输入", "已回收的最终结构"];
         const choice = await InputDialog.getItem({
           title: "从选定父计算创建新运行",
-          label: `父计算：${task.calculation_id || task.run_id || task.current_run_id || this.id(task)}。新运行使用独立目录，父输入和产物保持原样。`,
+          label: `父计算：${task.calculation_id || task.run_id || task.current_run_id || this.id(task)}。新运行使用独立目录，父输入和产物保持原样。` +
+            (jobGroup(task) ? "此操作按整项计算准备输入，不会只重试某个作业成员，也不会提交。" : ""),
           items: sources, current: 0, okLabel: "创建新运行", cancelLabel: "取消"
         });
         if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||

@@ -1103,3 +1103,27 @@ test("mount receipt opens only its current root without clearing a later path dr
     assert.equal(opened.length,1);
   }
 });
+
+test("failure search surfaces the matching member's codes, never an unverified or live sibling's", () => {
+  const {HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const opened=[];
+  const hub=new HubPane((p,id)=>opened.push(id),()=>{},()=>{});
+  const project={id:"a",name:"sample",root:"/lab/sample"};
+  const members=Array.from({length:6},(_,i)=>({job_id:"510_"+i,state:"TIMEOUT",observation:"confirmed",
+    terminal:true,reason:"TimeLimit",exit_code:"0:"+i}));
+  members[0].observation="unverified";
+  members[1].state="RUNNING"; members[1].terminal=false;
+  const t={task_id:"mixed",project_id:"a",project_root:project.root,project_name:"sample",engine:"orca",
+    job_ids:members.map(m=>m.job_id),scheduler:{members}};
+  const group=presentation.jobGroup(t);
+  assert.equal(group.failures.length,4);
+  assert.doesNotMatch(group.details,/0:[01]/);
+  assert.match(group.details,/510_5 超时.*TimeLimit.*0:5/);
+  assert.match(group.reason,/仍有作业未结束/);
+  hub.update([project],{tasks:[t]});
+  hub.search.value="510_5 超时";hub.search.oninput();
+  assert.match(hub.tasksNode.textContent,/失败成员510_5 超时.*0:5.*另 3 项/);
+  assert.doesNotMatch(hub.tasksNode.textContent,/0:[01234]/);
+  all(hub.tasksNode).find(el=>el.className==="wb-hub-task-open").onclick();
+  assert.deepEqual(opened,["mixed"]);
+});

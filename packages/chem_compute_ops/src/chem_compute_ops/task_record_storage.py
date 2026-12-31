@@ -317,10 +317,23 @@ def scheduler_member_fields(jobs: list[str], observation: JsonDict) -> JsonDict:
             and str(row.get("JobId") or row.get("JobID") or job) == job
             and by_id.get(job, state) == state
         )
+        terminal = confirmed and (state in SLURM_TERMINAL_STATES or state == "PREEMPTED")
+        diagnostic: dict[str, str] = {}
+        if terminal and state != "COMPLETED" and isinstance(row, dict):
+            # Project only compact scheduler codes from this confirmed row,
+            # never sibling logs, arbitrary messages or resource snapshots.
+            reason = row.get("Reason")
+            if (isinstance(reason, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", reason)
+                    and reason.lower() not in {"none", "unknown"}):
+                diagnostic["reason"] = reason
+            exit_code = row.get("ExitCode")
+            if isinstance(exit_code, str) and re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", exit_code):
+                diagnostic["exit_code"] = exit_code
         members.append({
             "job_id": job,
             "state": state if confirmed else "UNKNOWN",
             "observation": "confirmed" if confirmed else "unverified" if row else "unobserved",
-            "terminal": confirmed and (state in SLURM_TERMINAL_STATES or state == "PREEMPTED"),
+            "terminal": terminal,
+            **diagnostic,
         })
     return {"members": members}
