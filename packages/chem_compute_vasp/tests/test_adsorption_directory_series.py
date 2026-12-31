@@ -1,6 +1,10 @@
 """Collected adsorption comparisons, using synthetic files and the public compute router."""
 
+import csv
+import io
+from collections import Counter
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from jsonschema import validate
@@ -11,15 +15,21 @@ from .test_real_adsorption_outputs import _write_run
 
 
 def _inputs(root):
-    args = skill_example("chem-vasp-real-compute-runbook", "vasp_real_adsorption_qualify", case="three_runs")["arguments"]
+    args = skill_example(
+        "chem-vasp-real-compute-runbook", "vasp_real_adsorption_qualify", case="three_runs"
+    )["arguments"]
     for role, energy, atoms in (
-        ("clean_slab", -10, (0,)), ("isolated_adsorbate", -1.5, (1,)), ("slab_adsorbate", -13.8, (0, 1, 2)),
+        ("clean_slab", -10, (0,)),
+        ("isolated_adsorbate", -1.5, (1,)),
+        ("slab_adsorbate", -13.8, (0, 1, 2)),
     ):
         directory = _write_run(root, role, energy, atoms=atoms)
         for filename in ("POSCAR", "CONTCAR"):
             path = directory / filename
             path.write_text(path.read_text().replace("Pt C O\n1 1 1", "Pt C\n1 2"))
-            args[role]["expected_" + filename.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+            args[role]["expected_" + filename.lower() + "_sha256"] = sha256(
+                path.read_bytes()
+            ).hexdigest()
         args[role].update(output_directory=str(directory), expected_atom_count=len(atoms))
     return args
 
@@ -29,7 +39,9 @@ def _call(args, tool="vasp_real_adsorption_qualify"):
     request = {"server": tool.split("_")[0], "tool": tool}
     [spec] = server.chem_compute_list_tools({**request, "detail": "input"})["tools"]
     validate(args, spec["inputSchema"])
-    reply = server.chem_compute_call_tool({**request, "execution_mode": "assist", "arguments": args})
+    reply = server.chem_compute_call_tool(
+        {**request, "execution_mode": "assist", "arguments": args}
+    )
     assert reply["call_status"] == "ok", reply.get("error")
     return reply["result"]
 
@@ -44,5 +56,110 @@ def test_multiple_isolated_units_are_explicit_and_checked_against_atom_balance(t
     result = _call(dict(args, isolated_reference_units=2))
     assert result["status"] == "PASS", result
     assert not result["publication_ready"]
-    assert result["report"]["adsorption_energy_ev"] == pytest.approx(-.8)
-    assert result["report"]["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.4)
+    assert result["report"]["adsorption_energy_ev"] == pytest.approx(-0.8)
+    assert result["report"]["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-0.4)
+
+
+def _series(root):
+    args = _inputs(root)
+    covered = args.pop("slab_adsorbate")
+    covered.update(isolated_reference_units=2, adsorbed_faces=2)
+    single = dict(
+        covered,
+        isolated_reference_units=1,
+        adsorbed_faces=1,
+        task_id="single",
+        execution_evidence_ref="execution.single",
+        expected_atom_count=2,
+        output_directory=str(_write_run(root, "single", -12.1, atoms=(0, 1))),
+    )
+    for role in (args["clean_slab"], covered, single):
+        for name in ("POSCAR", "CONTCAR"):
+            path = Path(role["output_directory"]) / name
+            lines = path.read_text().splitlines()
+            lines[2:5] = ["3 0 0", "1 20 0", "1 0 4"]
+            path.write_text("\n".join(lines) + "\n")
+            role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    missing = dict(covered, task_id="missing", output_directory=str(root / "missing"))
+    args.update(
+        slab_adsorbate=[single, missing, covered], periodic_boundary_flags=[True, False, True]
+    )
+    return args
+
+
+def test_qualified_tasks_share_reads_and_keep_face_basis_and_original_sources(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = _series(project)
+    reads = Counter()
+    read = Path.read_bytes
+
+    def tracked(path):
+        if path.name == "OUTCAR":
+            reads[path.parent.name] += 1
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked)
+    result = _call(args)
+    assert result["status"] == "partial", result
+    assert reads["clean_slab"] == reads["isolated_adsorbate"] == 1
+    assert result["references"]["projected_area_angstrom2"] == pytest.approx(12)
+    single, missing, double = result["rows"]
+    assert single["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-0.6)
+    assert double["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-0.4)
+    assert double["adsorption_energy_ev_per_adsorbed_angstrom2"] == pytest.approx(-0.8 / 24)
+    assert missing["blockers"] and "adsorption_energy_ev" not in missing
+    table = list(csv.DictReader(io.StringIO(result["csv"])))
+    assert table[1]["task_id"] == "missing" and not table[1]["adsorption_energy_ev"]
+    assert float(table[2]["adsorption_energy_ev"]) == pytest.approx(-0.8)
+    assert table[2]["counts"] == "[1, 2]" and float(table[2]["isolated_adsorbate_energy_ev"]) == -1.5
+    assert table[2]["clean_slab_output_directory"] == args["clean_slab"]["output_directory"]
+    doc = result["document"]
+    file = dict(project_root=str(project), path="comparison.plot.json")
+    assert (
+        _call(dict(file, operation="save", document=doc), "visualization_scientific_plot")["status"]
+        == "saved"
+    )
+    loaded = _call(dict(file, operation="load"), "visualization_scientific_plot")["document"]
+    first, second = loaded["datasets"]
+    assert first["points"][0]["y"] == pytest.approx(-0.6)
+    assert second["points"][0]["x"] == 3
+    assert second["points"][0]["y"] == pytest.approx(-0.4)
+    source = second["source"]
+    assert (
+        source["point_sources"]["3"]["contcar_sha256"]
+        == args["slab_adsorbate"][2]["expected_contcar_sha256"]
+    )
+    assert source["analysis_input_identity"]["references"]["clean_slab"]["energy_ev"] == -10
+
+
+def test_unmatched_surface_or_coverage_not_plotted(tmp_path):
+    args = _series(tmp_path)
+    single, _, double = args["slab_adsorbate"]
+    del single["adsorbed_faces"]
+    single.update(coverage_known=False)
+    double.update(isolated_reference_units=1)
+    path = Path(double["output_directory"]) / "CONTCAR"
+    path.write_text(path.read_text().replace("3 0 0", "4 0 0"))
+    double["expected_contcar_sha256"] = sha256(path.read_bytes()).hexdigest()
+    result = _call(args)
+    assert result["status"] == "blocked" and "document" not in result
+    assert {"adsorbed_faces_required", "surface_coverage_unknown"} <= set(
+        result["rows"][0]["blockers"]
+    )
+    assert {"covered_clean_cell_mismatch", "adsorption_reference_composition_mismatch"} <= set(
+        result["rows"][2]["blockers"]
+    )
+
+
+def test_unmarked_plane_does_not_default_to_first_two_vectors(tmp_path):
+    args = _series(tmp_path)
+    del args["periodic_boundary_flags"]
+    result = _call(args)
+    assert "document" not in result and result["references"]["projected_area_angstrom2"] is None
+    assert result["rows"][0]["energy_ev"] == pytest.approx(-12.1)
+    assert "shared_surface_basis_unavailable" in result["rows"][0]["blockers"]

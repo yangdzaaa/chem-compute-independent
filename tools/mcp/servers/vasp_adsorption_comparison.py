@@ -1,0 +1,265 @@
+"""Read-only comparison of covered cells against one collected pair of references."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from io import StringIO
+
+from chem_compute_vasp.analyze import (
+    VaspRealAdsorptionAnalysisRequest,
+    analyze_vasp_real_adsorption_outputs,
+)
+from chem_compute_vasp.parse import (
+    VaspRealOutputDirectoryRequest,
+    VaspRealOutputPackage,
+    parse_vasp_real_output_directory,
+)
+from chem_mcp_shared import JsonDict
+
+
+def _source(run: VaspRealOutputPackage) -> JsonDict:
+    data = run.parsed_result.data
+    structure = data["contcar_summary"]
+    return {
+        "species": structure["species"],
+        "counts": structure["counts"],
+        "task_id": run.task_id,
+        "output_directory": run.output_directory,
+        "execution_evidence_ref": run.provenance_event.metadata.get("execution_evidence_ref"),
+        **data["structure_hashes"],
+        "energy_source": data["energy_summary"]["selected_energy_source"],
+        "energy_ev": data["energy_summary"]["selected_total_energy_ev"],
+        "output_sha256": {
+            k: v["sha256"]
+            for k, v in data["file_manifest"].items()
+            if k in {"OUTCAR", "vasprun.xml"}
+        },
+    }
+
+
+def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
+    import numpy as np
+
+    items = arguments["slab_adsorbate"]
+    if not 1 <= len(items) <= 32 or "isolated_reference_units" in arguments:
+        raise ValueError(
+            "adsorption_series_requires_one_to_32_runs_with_individual_reference_counts"
+        )
+    flags = arguments.get("periodic_boundary_flags", [])
+    axes = [i for i, active in enumerate(flags) if active is True]
+    clean = common["clean_slab"]
+    lattice = clean.parsed_result.data["contcar_summary"].get("lattice_angstrom")
+    area = None
+    if lattice and len(flags) == 3 and len(axes) == 2:
+        area = float(np.linalg.norm(np.cross(*(lattice[i] for i in axes))))
+        if not 0 < area < math.inf:
+            area = None
+    references = {k: _source(common[k]) for k in ("clean_slab", "isolated_adsorbate")}
+    references.update(
+        method_profile_ref=common["method_profile_ref"],
+        reference_state_ref=common["reference_state_ref"],
+        periodic_boundary_flags=flags,
+        projected_area_angstrom2=area,
+    )
+    counts = Counter(item["task_id"] for item in items)
+    rows: list[JsonDict] = []
+    eligible: list[JsonDict] = []
+    for i, item in enumerate(items, 1):
+        units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")
+        row: JsonDict = dict(
+            index=i,
+            task_id=item["task_id"],
+            output_directory=item["output_directory"],
+            isolated_reference_units=units,
+            adsorbed_faces=faces,
+            status="excluded",
+        )
+        rows.append(row)
+        try:
+            run = {k: item[k] for k in VaspRealOutputDirectoryRequest.model_fields if k in item}
+            covered = parse_vasp_real_output_directory(
+                VaspRealOutputDirectoryRequest.model_validate(run)
+            )
+            row.update(_source(covered))
+            settings = {
+                **common,
+                **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
+            }
+            request = VaspRealAdsorptionAnalysisRequest(
+                **settings,
+                task_id=covered.task_id,
+                slab_adsorbate=covered,
+                isolated_reference_units=units,
+            )
+            report = analyze_vasp_real_adsorption_outputs(request).report
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
+            row["blockers"] = ["covered_run_unreadable_or_invalid"]
+            continue
+        row.update(
+            {
+                k: report[k]
+                for k in (
+                    "structure_package_ref",
+                    "compositions",
+                    "force_values_ev_per_ang",
+                    "force_threshold_ev_per_ang",
+                    "qualification_status",
+                    "blockers",
+                )
+            }
+        )
+        issues = list(row["blockers"])
+        if (
+            counts[covered.task_id] != 1
+            or len({clean.task_id, common["isolated_adsorbate"].task_id, covered.task_id}) != 3
+        ):
+            issues.append("ambiguous_task_id")
+        if area is None:
+            issues.append("shared_surface_basis_unavailable")
+        if type(faces) is not int or faces not in (1, 2):
+            issues.append("adsorbed_faces_required")
+        cell = covered.parsed_result.data["contcar_summary"].get("lattice_angstrom")
+        if cell and lattice and not np.allclose(cell, lattice, atol=2e-5, rtol=0):
+            issues.append("covered_clean_cell_mismatch")
+        row["blockers"] = issues
+        delta = report["adsorption_energy_ev"]
+        if issues or area is None or not isinstance(delta, float):
+            continue
+        row.update(
+            status="review",
+            adsorption_energy_ev=delta,
+            adsorption_energy_ev_per_reference_unit=delta / units,
+            adsorbed_area_angstrom2=area * faces,
+            reference_units_per_adsorbed_angstrom2=units / (area * faces),
+            adsorption_energy_ev_per_adsorbed_angstrom2=delta / (area * faces),
+        )
+        eligible.append(row)
+    return {
+        "status": "review" if len(rows) == len(eligible) else "partial" if eligible else "blocked",
+        "task_id": arguments["task_id"],
+        "tool": "vasp_real_adsorption_qualify",
+        "references": references,
+        "rows": rows,
+        "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
+        "scope": "Declared tasks, not verified final site occupations. Area averages over declared adsorbed faces. "
+        "No cross-coverage ranking, thermochemical correction or activity inference.",
+        "publication_ready": False,
+        "can_promote_to_success": False,
+        "can_promote_to_claim_evidence": False,
+        **_export(references, rows, eligible),
+    }
+
+
+def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]) -> JsonDict:
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotSeriesStyle,
+        PlotSource,
+        ScientificPlot,
+    )
+
+    fields = [
+        "index",
+        "task_id",
+        "status",
+        "isolated_reference_units",
+        "adsorbed_faces",
+        "adsorbed_area_angstrom2",
+        "reference_units_per_adsorbed_angstrom2",
+        "adsorption_energy_ev",
+        "adsorption_energy_ev_per_reference_unit",
+        "adsorption_energy_ev_per_adsorbed_angstrom2",
+        "output_directory",
+        "poscar_sha256",
+        "contcar_sha256",
+        "structure_package_ref",
+        "energy_ev",
+        "energy_source",
+        "species",
+        "counts",
+        "blockers",
+    ]
+    table = StringIO()
+    writer = csv.writer(table, lineterminator="\n")
+    shared = {
+        k: references[k]
+        for k in ("reference_state_ref", "method_profile_ref", "projected_area_angstrom2")
+    }
+    for role in ("clean_slab", "isolated_adsorbate"):
+        for field in (
+            "task_id",
+            "output_directory",
+            "contcar_sha256",
+            "energy_ev",
+            "energy_source",
+            "species",
+            "counts",
+        ):
+            shared[role + "_" + field] = references[role][field]
+    writer.writerow([*fields, *shared])
+
+    def safe(value: object) -> object:
+        if isinstance(value, list):
+            return json.dumps(value)
+        if isinstance(value, str) and value.lstrip().startswith(("=", "-", "+", "@")):
+            return "'" + value
+        return value
+
+    for row in rows:
+        writer.writerow([safe(row.get(k)) for k in fields] + [safe(v) for v in shared.values()])
+    output: JsonDict = {
+        "csv": table.getvalue(),
+        "csv_sha256": hashlib.sha256(table.getvalue().encode()).hexdigest(),
+    }
+    if not eligible:
+        return output
+    key = hashlib.sha256(
+        json.dumps([references, rows], sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()[:20]
+    groups: dict[tuple[int, int], list[JsonDict]] = defaultdict(list)
+    for row in eligible:
+        groups[row["isolated_reference_units"], row["adsorbed_faces"]].append(row)
+    datasets = []
+    unit = "eV/reference unit"
+    for (n, faces), group in groups.items():
+        datasets.append(
+            PlotDataset(
+                dataset_id=f"ads-{key}-{n}-{faces}",
+                label=f"N={n}, faces={faces}",
+                y_unit=unit,
+                style=PlotSeriesStyle(marker="circle"),
+                source=PlotSource(
+                    engine="vasp",
+                    data_status="bounded_electronic_energy_review",
+                    analysis_input_identity={"references": references},
+                    point_sources={str(r["index"]): r for r in group},
+                ),
+                points=[
+                    PlotPoint(
+                        point_id=str(r["index"]),
+                        x=r["index"],
+                        y=r["adsorption_energy_ev_per_reference_unit"],
+                    )
+                    for r in group
+                ],
+            )
+        )
+    doc = ScientificPlot(
+        figure_id="adsorption-" + key,
+        title="Adsorption energy by collected task (electronic only)",
+        kind="scatter",
+        x_axis=PlotAxis(label="Task", tick_labels={r["index"]: r["task_id"] for r in eligible}),
+        y_axis=PlotAxis(label="Mean adsorption energy", unit=unit),
+        datasets=datasets,
+    )
+    return dict(
+        output,
+        document=doc.model_dump(mode="json", exclude_none=True),
+        figure_identity=doc.identity(),
+    )

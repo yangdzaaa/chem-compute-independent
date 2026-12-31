@@ -101,15 +101,9 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
         isolated_adsorbate = parse_vasp_real_output_directory(
             VaspRealOutputDirectoryRequest.model_validate(arguments["isolated_adsorbate"])
         )
-        slab_adsorbate = parse_vasp_real_output_directory(
-            VaspRealOutputDirectoryRequest.model_validate(arguments["slab_adsorbate"])
-        )
-        request = VaspRealAdsorptionAnalysisRequest(
-            task_id=str(arguments["task_id"]),
+        common: JsonDict = dict(
             clean_slab=clean_slab,
             isolated_adsorbate=isolated_adsorbate,
-            slab_adsorbate=slab_adsorbate,
-            isolated_reference_units=arguments.get("isolated_reference_units", 1),
             reference_state_ref=optional_string(arguments.get("reference_state_ref")),
             method_profile_ref=optional_string(arguments.get("method_profile_ref")),
             structure_package_ref=optional_string(arguments.get("structure_package_ref")),
@@ -126,6 +120,19 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
             coverage_known=bool(arguments.get("coverage_known", False)),
             kpoint_density_ok=bool(arguments.get("kpoint_density_ok", False)),
             force_threshold_ev_per_ang=float(arguments.get("force_threshold_ev_per_ang", 0.05)),
+        )
+        if isinstance(arguments["slab_adsorbate"], list):
+            from servers.vasp_adsorption_comparison import comparison
+
+            return comparison(arguments, common)
+        slab_adsorbate = parse_vasp_real_output_directory(
+            VaspRealOutputDirectoryRequest.model_validate(arguments["slab_adsorbate"])
+        )
+        request = VaspRealAdsorptionAnalysisRequest(
+            task_id=str(arguments["task_id"]),
+            slab_adsorbate=slab_adsorbate,
+            isolated_reference_units=arguments.get("isolated_reference_units", 1),
+            **common,
         )
         package = analyze_vasp_real_adsorption_outputs(request)
     except (KeyError, TypeError, ValueError, ValidationError) as error:

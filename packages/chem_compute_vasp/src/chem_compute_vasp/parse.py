@@ -901,7 +901,7 @@ def _parse_contcar_text(text: str) -> dict[str, Any]:
     # The comment is positional and may be empty. Do not shift the header.
     lines = [line.strip() for line in raw_lines]
     try:
-        _, volume = scaled_lattice(lines[1], lines[2:5])
+        lattice, volume = scaled_lattice(lines[1], lines[2:5])
         species = lines[5].split()
         counts = [int(value) for value in lines[6].split()]
         if len(species) != len(counts):
@@ -948,6 +948,7 @@ def _parse_contcar_text(text: str) -> dict[str, Any]:
         "selective_dynamics": selective_dynamics,
         "coordinate_mode": "direct" if coordinate_mode.startswith("d") else "cartesian",
         "cell_volume_angstrom3": volume,
+        "lattice_angstrom": lattice,
     }
 
 

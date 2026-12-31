@@ -2534,7 +2534,28 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "task_id": {"type": "string"},
                     "clean_slab": {"type": "object"},
                     "isolated_adsorbate": {"type": "object"},
-                    "slab_adsorbate": {"type": "object"},
+                    "slab_adsorbate": {
+                        "description": "单个已回收构型或共同参考态下的多构型吸附能对照。For a series provide "
+                                       "isolated_reference_units and adsorbed_faces per task and top-level "
+                                       "periodic_boundary_flags for the clean surface. No ranking.",
+                        "oneOf": [{"type": "object"}, {
+                            "type": "array", "minItems": 1, "maxItems": 32,
+                            "items": object_schema({
+                                "task_id": {"type": "string", "minLength": 1},
+                                "run_label": {"const": "slab_adsorbate"},
+                                "output_directory": {"type": "string", "minLength": 1},
+                                "expected_contcar_sha256": {"type": "string"},
+                                "expected_poscar_sha256": {"type": "string"},
+                                "execution_evidence_ref": {"type": "string"},
+                                "expected_atom_count": {"type": "integer", "minimum": 1},
+                                "isolated_reference_units": {"type": "integer", "minimum": 1, "maximum": 1_000_000},
+                                "adsorbed_faces": {"type": "integer", "enum": [1, 2]},
+                                "coverage_known": {"type": "boolean"},
+                                "structure_package_ref": {"type": "string", "minLength": 1},
+                            }, required=["task_id", "output_directory", "run_label", "isolated_reference_units"]),
+                        }],
+                    },
+                    "periodic_boundary_flags": _periodic_boundary_schema(),
                     "isolated_reference_units": {
                         "type": "integer", "minimum": 1, "maximum": 1_000_000,
                         "description": "Explicit number of isolated reference cells consumed per covered cell. "
