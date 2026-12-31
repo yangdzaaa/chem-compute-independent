@@ -444,6 +444,30 @@ def test_physical_model_skill_examples_over_stdio(tmp_path):
         assert rec["recommendation"]["magnetic_order"]["candidates"][1]["moments_mu_b"] == [4, -4, 0, 0]
 
 
+def test_remote_preview_binds_bytes_without_reusing_snapshot_path(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    from servers import vasp_campaign_paths
+
+    model(tmp_path, (1, 2, 0), 1)
+    selected = tmp_path / "other.vasp"
+    (tmp_path / "POSCAR").rename(selected)
+
+    def snapshot(**kw):
+        assert kw["structure_name"] == selected.name
+        return {"status": "ok", "local_workdir": str(tmp_path)}
+
+    monkeypatch.setattr(vasp_campaign_paths, "snapshot_remote_single_vasp_workdir", snapshot)
+    result = vasp.vasp_recommend_task_settings({
+        "workdir": "/scratch/input", "target": "test-cluster", "backend": "remote",
+        "task_family": "relax", "periodic_boundary_flags": [False, False, True],
+        "structure_path": selected.name,
+    })
+    plan = result["application_plan"]["preview_parameters"]
+    assert result["structure_path"] == "/scratch/input/other.vasp"
+    assert plan["expected_structure_sha256"] == hashlib.sha256(selected.read_bytes()).hexdigest()
+    assert "poscar_path" not in plan and "workdir" not in plan and plan["write"] is False
+
+
 def test_general_recommendation_preserves_axis_order_and_spacing(tmp_path):
     model(tmp_path, (1, 2, 0), 1)
     tool = "chem_compute_recommend_engine_settings"
@@ -457,6 +481,10 @@ def test_general_recommendation_preserves_axis_order_and_spacing(tmp_path):
         }, 7)["result"]
         routed = call_mcp_tool(process, tool, req, 8)
         assert routed["recommendation_result"]["recommendation"] == direct["recommendation"]
+        for result in (direct, routed["recommendation_result"]):
+            plan = result["application_plan"]["preview_parameters"]
+            assert plan["poscar_path"] == str(tmp_path / "POSCAR")
+            assert plan["expected_structure_sha256"] == result["structure_sha256"]
         mesh = direct["recommendation"]["kpoints"]["mesh"]
         assert mesh[:2] == [1, 1] and mesh[2] > 1
 

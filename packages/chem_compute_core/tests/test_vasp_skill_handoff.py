@@ -74,10 +74,26 @@ def test_reviewed_structure_handoff_is_bound_before_velocity_removal(public):
     assert preview["structure_identity"] == {
         "source_sha256": identity, "planned_sha256": hashlib.sha256(geometry).hexdigest(),
     }
+    ready = run("vasp_recommend_task_settings", "selected_static", workdir=str(source),
+                periodic_boundary_flags=[True, True, False])
+    bound = ready["application_plan"]["preview_parameters"]
+    assert bound["poscar_path"] == str(selected)
+    assert bound["expected_structure_sha256"] == identity
+    assert not bound["write"] and "workdir" not in bound
+    delegated = dict(action, arguments=dict(bound, workdir=str(target)))
+    reply = call("chem_compute_call_tool", delegated)["result"]
+    assert reply["status"] == "preview" and reply["structure_identity"] == preview["structure_identity"]
     selected.write_bytes(original)
     args["write"] = True
     blocked = call("chem_compute_call_tool", action)["result"]
     assert blocked["blockers"] == ["structure_identity_changed"]
+    assert call("chem_compute_call_tool", delegated)["result"]["blockers"] == ["structure_identity_changed"]
+    selected.unlink()
+    delegated["arguments"]["write"] = True
+    missing = call("chem_compute_call_tool", delegated)
+    assert missing["call_status"] == "ok" and missing["result_status"] == "blocked"
+    assert missing["result"]["blockers"] == ["structure_source_missing"]
+    assert not missing["result"]["files_written"]
     assert not target.exists()
     target.mkdir()
     check = call("chem_compute_call_tool", {

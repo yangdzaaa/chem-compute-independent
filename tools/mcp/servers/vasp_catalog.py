@@ -1856,7 +1856,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recommend_task_settings",
-            description="Recommend settings with evidence and review boundaries. For phonon, inspect displacement_review before reusing relaxation constraints.",
+            description="Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2017,7 +2017,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "poscar_content": {"type": "string"},
                     "expected_structure_sha256": {
                         "type": "string", "pattern": "^[0-9a-f]{64}$",
-                        "description": "Require the reviewed source structure digest before transforming the POSCAR.",
+                        "description": "Require the reviewed source digest before transforming the POSCAR. If the bound file is missing or changed, recover the reviewed file or review the new selection again.",
                     },
                     "potcar_path": {
                         "type": "string",

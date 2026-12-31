@@ -130,6 +130,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         result["source_workdir"] = source_workdir
         result["snapshot_workdir"] = str(snapshot["local_workdir"])
         result["structure_path"] = str(path)
+        # A read-only remote snapshot is not a collected input for the local compiler.
+        remote_preview = (result.get("application_plan") or {}).get("preview_parameters")
+        if isinstance(remote_preview, dict):
+            remote_preview.pop("poscar_path", None)
         result["remote"] = {
             "status": snapshot.get("status"),
             "files": snapshot.get("files", []),
@@ -298,6 +302,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     preview = None
     if not blockers and boundary.get("periodic_boundary_flags") is not None:
         preview = _sampling_preview(recommendation, family, digest)
+        if preview is not None:
+            # Carry the selection across output directories, keeping the compiler's path checks.
+            preview["poscar_path"] = str(workdir / selected)
     return {
         "status": status,
         "tool": "vasp_recommend_task_settings",

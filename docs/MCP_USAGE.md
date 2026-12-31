@@ -382,6 +382,8 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 
 已有远端完整的 `INCAR`、`POSCAR`、`KPOINTS`、`POTCAR` 时，以上调用直接检查并提交。POTCAR 来自用户已有的软件环境，回执只保存摘要。需要先生成输入时，使用本地 bundle 引用或已确定的建模参数，避免重复在请求中展开 POSCAR。程序自动保存授权和执行记录。
 
+从弛豫转入静态任务时，可在 `vasp_recommend_task_settings` 选择 `structure_path="CONTCAR"` 并声明物理周期轴。核对返回的 `application_plan.preview_parameters`。本地预览已带源路径和摘要，补目标 `workdir` 后调用 `vasp_input_bundle_compile`。远端推荐保留摘要，回收后再补同源 `poscar_path`。源文件缺失或发生变化时，找回原件或重新核对结构，禁止改用目标目录的旧 POSCAR。
+
 同一 task、输入和资源已绑定可信 job ID 时，重复提交返回 `already_running` 和原 job ID，不重新投递。只有提交回执丢失或身份冲突等实际不确定状态需要 reconcile；`uncertain` 回执的 `next_action` 为 `reconcile`，不能直接重投。输入修正保留原目标和未受影响的执行设置，准备成功后恢复 `submit_ready`。提交、调度完成、回收、解析和科学资格分别记录。
 
 显式重复 prepare 时，输入、资源计划、脚本和项目 lease 身份不变就复用已有 preparation revision，并在最终提交边界重新校验；身份变化时保存新 revision 与修改原因。选中的候选结构保留 candidate identity 和文件 hash，后续优先传本地 bundle 或结构文件引用。

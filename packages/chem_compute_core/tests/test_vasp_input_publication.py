@@ -427,6 +427,20 @@ def test_missing_explicit_source_cannot_silently_reuse_old_target(inputs, source
     assert _stats(inputs["workdir"]) == stats
 
 
+def test_missing_reviewed_file_blocks_republication_even_with_identical_target(inputs):
+    vasp = import_vasp_server()
+    source = Path(inputs["poscar_path"])
+    inputs["expected_structure_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert vasp.vasp_input_bundle_compile(inputs)["status"] == "compiled"
+    before, stats = _files(inputs["workdir"]), _stats(inputs["workdir"])
+    assert before["POSCAR"] == source.read_bytes()
+    source.unlink()
+    result = vasp.vasp_input_bundle_compile(inputs)
+    assert result["status"] == "BLOCK" and result["blockers"] == ["structure_source_missing"]
+    assert result["files_written"] is False and not result.get("submit_handoff")
+    assert _files(inputs["workdir"]) == before and _stats(inputs["workdir"]) == stats
+
+
 def test_existing_in_place_structure_sources_are_preserved(inputs):
     vasp = import_vasp_server()
     workdir = Path(inputs["workdir"])

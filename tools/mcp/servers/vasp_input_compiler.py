@@ -470,9 +470,11 @@ def _read_input_sources(
                 "status": "BLOCK", "workdir": str(workdir), "task_family": family,
                 "blockers": [reason], "files": {}, "files_written": False, "can_promote_to_success": False,
             })
-        if arguments.get(field) and not exists:
-            raise FileNotFoundError(f"VASP input source missing: {source_path}")
-        if exists:
+        if not exists and not arguments.get(field):
+            continue
+        try:
+            if not exists:
+                raise FileNotFoundError(f"VASP input source missing: {source_path}")
             if not source_path.is_file():
                 raise _InputCompilationBlocked(
                     {
@@ -486,11 +488,18 @@ def _read_input_sources(
                     }
                 ) from None
             content = source_path.read_bytes()
-            if name == "POSCAR":
-                source_sha256 = hashlib.sha256(content).hexdigest()
-                transfer_structure = source_path != workdir / name
-            planned[name] = content
-            copied_files.append(name)
+        except FileNotFoundError:
+            if name != "POSCAR" or not arguments.get("expected_structure_sha256"):
+                raise
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": ["structure_source_missing"],
+                "files_written": False, "can_promote_to_success": False,
+            }) from None
+        if name == "POSCAR":
+            source_sha256 = hashlib.sha256(content).hexdigest()
+            transfer_structure = source_path != workdir / name
+        planned[name] = content
+        copied_files.append(name)
     if transfer_structure and family not in {"aimd", "restart"}:
         planned["POSCAR"] = strip_poscar_velocity_block(planned["POSCAR"])
     return copied_files, source_sha256

@@ -59,11 +59,11 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 {"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/relax","backend":"local","task_family":"static","structure_path":"CONTCAR"}}
 ```
 
-`REVIEW` 表示参数待核对。确认后在 `vasp_input_bundle_compile` 中指定同一 `poscar_path`、选定的参数和 `write=false` 做预览。远端文件需先回收并核对摘要。检查已有的 `<parent>/static` 目录时可给 `vasp_canonical_directory_check` 传 `task_family="static"` 和以 `-static` 结尾的逻辑任务名。
+`REVIEW` 表示参数待核对。已有本地 `application_plan.preview_parameters` 时保留其中的 `poscar_path` 和摘要，补目标 `workdir` 后传给 `vasp_input_bundle_compile`，保持 `write=false`。远端推荐不传临时快照路径，先回收原文件并指定同源本地路径。若改用 `poscar_content`，去掉 `poscar_path` 并保留原摘要。检查已有的 `<parent>/static` 目录时可给 `vasp_canonical_directory_check` 传 `task_family="static"` 和以 `-static` 结尾的逻辑任务名。
 
 表面法向 `surface_axis` 使用笛卡尔 x、y 或 z。按面内晶格矢量确定真空层和 [k 点网格](https://vasp.at/wiki/KPOINTS)，按晶格编号核对 [IDIPOL](https://vasp.at/wiki/IDIPOL)。真空方向晶格矢量倾斜时不自动推荐偶极修正。若无法按指定法向确定两个面内矢量，先核对模型取向。净带电模型还要检查 [LDIPOL 的适用条件](https://vasp.at/wiki/LDIPOL)。
 
-将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。前者绑定原始来源，后者绑定实际拟写的 POSCAR。从文件或文本转入新静态、DOS 或频率目录时会去除标准离子速度块，AIMD 和重启保留。应用约束也可能改变字节。遇到 `structure_identity_changed` 时检查来源并重新预览。
+将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。前者绑定原始来源，后者绑定实际拟写的 POSCAR。从文件或文本转入新静态、DOS 或频率目录时会去除标准离子速度块，AIMD 和重启保留。应用约束也可能改变字节。遇到 `structure_source_missing` 或 `structure_identity_changed` 时找回已核实的文件，或重新选择、核对并预览。
 
 将预览的 `planned_sha256` 传给 `vasp_validate_input_set.expected_poscar_sha256`，同时传 `expected_kpoints` 和选定的 `expected_collinear_moments_mu_b`。核对 `input_settings.poscar_matches`、`collinear_seed_matches` 和实际 INCAR。出现 `poscar_hash_mismatch` 时，即使磁矩数值相同也无法确认位点绑定。重新核对结构、原子顺序与固定轴。预览不能代替本次写入和提交凭据。
 
@@ -99,7 +99,7 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 阈值按研究量选择。固定结构、无表面参照的 `kpoints` 或 `encut` 扫描可加 `force_tolerance_ev_per_ang`。至少保留三个点，检查每原子能量极差和所有点对的同一原子力矢量差最大值（含固定原子，eV/Å）。后者见 `details.remaining_max_force_difference_ev_per_ang`。省略力阈值只判能量。平台判据不判断离子弛豫收敛。未达标时看 `details.refinement`，缺件只补 `retry_points`。
 
-检查 `application_plan.preview_parameters`，补本地 `workdir` 与同源 `poscar_path` 后传给 `vasp_input_bundle_compile`。预览保留结构哈希及网格预期。检查写入依据后再物化，用同一 `periodic_boundary_flags` 和 `expected_kpoints` 调 `vasp_validate_input_set`，核对 `input_settings` 的网格、偏移、INCAR 和约束数。材料维度不能单独决定偶极修正。直接编译时给出周期标记会移除模板假定的 c 向修正，采用前需明确传入已核实的覆盖值。
+按上文传递预览参数，保留结构哈希及网格预期。检查写入依据后再物化，用同一 `periodic_boundary_flags` 和 `expected_kpoints` 调 `vasp_validate_input_set`，核对 `input_settings` 的网格、偏移、INCAR 和约束数。材料维度不能单独决定偶极修正。直接编译时给出周期标记会移除模板假定的 c 向修正，采用前需明确传入已核实的覆盖值。
 
 态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
 
