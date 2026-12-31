@@ -171,3 +171,98 @@ def test_explicit_activity_axis_never_merges_other_controls_or_imputes_omissions
     assert csv_rows[0]["activity"] == "0" and csv_rows[3]["activity"] == ""
     assert csv_rows[0]["activity_species"] == "A" and csv_rows[0]["activity_unit"] == "dimensionless"
     assert csv_rows[3]["value"] == ""
+
+
+def thermal_network():
+    report = receipt()
+    h = report["harmonic_barriers"]
+    h["temperature_rows"] = []
+    for role, state in h["states"].items():
+        u, s = (0.07, 0.0001) if role == "transition" else (0.01, 0)
+        state["temperature_rows"] = [
+            dict(temperature_k=t, zero_point_energy_ev=0.01, vibrational_internal_energy_ev=u,
+                 vibrational_entropy_ev_per_k=s, frequency_correction_ev=u-t*s)
+            for t in (300, 350, 400)
+        ]
+    for t in (300, 350, 400):
+        h["temperature_rows"].append(dict(temperature_k=t, reaction_harmonic_free_energy_ev=0.2, **{
+            name: dict(delta_vibrational_internal_energy_ev=0.06, delta_entropy_ev_per_k=0.0001,
+                       harmonic_free_energy_barrier_ev=b + 0.06 - t*0.0001)
+            for name, b in (("forward", 0.8), ("reverse", 0.6))
+        }))
+    h["temperature_rows"][1]["status"] = "failed"
+    model = network(report)
+    model["condition_sweep"] = dict(temperatures=[
+        dict(temperature_k=t, evidence="synthetic fixed minima",
+             species_g_ev={n: sp["g_ev"] for n, sp in model["species"].items()},
+             forward_barriers_ev={s["ts"]: s["forward_barrier_ev"] for s in model["steps"][:-1]})
+        for t in (400, 300, 350, 375)
+    ])
+    return model
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_temperature_grid_uses_only_matching_reviewed_barriers(invoke, reverse):
+    model = thermal_network()
+    hop = model["steps"][-1]
+    if reverse:
+        hop["reactants"], hop["products"] = hop["products"], hop["reactants"]
+        hop["neb"]["direction"] = "reverse"
+    reply = invoke(task("thermal", model))
+    assert reply["status"] == "ok", reply["caveats"]
+    page, = reply["required_followups"]
+    assert page["evaluated_conditions"] == 2
+    _, _, bad, absent = page["conditions"]
+    assert "neb_temperature_source_invalid" in bad["reason"]
+    assert "temperature_specific_barriers" in absent["reason"]
+    for offset, barrier in enumerate((0.82, 0.83)):
+        full = dict(model, page=dict(detail="full", limit=1, offset=offset))
+        one, = invoke(task("full", full))["required_followups"]
+        row, = one["conditions"]
+        step = row["prediction"]["rates"][-1]
+        ev = step["neb_evidence"]
+        assert ev["temperature_k"] == row["temperature_k"]
+        assert ev["forward"]["harmonic_free_energy_barrier_ev"] == pytest.approx(barrier)
+        for side in ("forward", "reverse"):
+            expected = barrier - (0.2 if reverse == (side == "forward") else 0)
+            assert step[side+"_barrier_ev"] == pytest.approx(expected)
+            kt = Boltzmann * ev["temperature_k"]
+            assert step[side+"_s_inv"] == pytest.approx(kt / Planck * math.exp(-expected * electron_volt / kt))
+    first = model["condition_sweep"]["temperatures"][0]
+    first["species_g_ev"]["H_bridge"] += 0.1
+    changed, = invoke(task("closure", model))["required_followups"]
+    assert "network_neb_free_energy_mismatch" in changed["conditions"][0]["reason"]
+    assert changed["conditions"][1]["status"] == "evaluated"
+    first["forward_barriers_ev"]["diffusion"] = 0.7
+    assert "duplicate" in str(invoke(task("override", model))["caveats"])
+
+
+def test_reuse_auxiliary_temperature_for_cantera_summary_without_retyping_barriers(invoke):
+    pytest.importorskip("cantera")
+    model = thermal_network()
+    model["condition_sweep"]["temperatures"] = model["condition_sweep"]["temperatures"][:2]
+    gas = model["species"]["N2"]
+    gas.update(pressure_bar=gas.pop("activity"), standard_pressure_bar=1.0)
+    hop = model["steps"][-1]
+    report = hop["neb"].pop("report")
+    del hop["neb"]["method_version"], hop["connectivity_evidence"]
+    parent = dict(task("barrier", dict(neb_qualification=report, system_ref="fixture")),
+                  task_family="periodic_review")
+    sweep = dict(task("grid", model), depends_on=["barrier"], neb_from_task_ids={"diffusion": "barrier"})
+    native = dict(task("mapped", dict(cantera_mapped=dict(
+        site_density_mol_cm2=2e-9, site_density_ref="synthetic", source="synthetic thermal NEB",
+    ))), depends_on=["grid"], cantera_from_task=dict(task_id="grid", condition_index=0))
+    scope = dict(task_family="bridge_batch", batch_ref="thermal", project_id="fixture",
+                 source_ref="synthetic", changes_only=True)
+    stored = invoke(dict(scope, items=[parent, sweep], detail_ids=["grid"]))
+    page, = stored["details"]["grid"]["required_followups"]
+    high = page["conditions"][0]
+    assert high["temperature_k"] == 400 and "rates" not in high["prediction"]
+    assert high["neb_barriers_ev"]["diffusion"]["forward"] == pytest.approx(0.82)
+    linked = invoke(dict(scope, since_token=stored["snapshot_token"], changes=[native], detail_ids=["mapped"]))
+    assert linked["reused"] == 2 and linked["solver_invocations"] == 1
+    mapped = linked["details"]["mapped"]
+    assert mapped["status"] == "ok", mapped["caveats"]
+    check = mapped["required_followups"][0]["parent_comparison"]
+    assert check["grid_sha256"] == page["grid_sha256"] and check["condition_index"] == 0
+    assert max(map(abs, check["coverage_difference"].values())) < 1e-7

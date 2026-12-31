@@ -1792,10 +1792,23 @@ Check `neb_reference.channels` and each row's `reservoir`. The model uses
 Eyring rates (kBT/h, unit transmission) at the reviewed temperature, not
 fitted prefactors. This is not constant-potential barrier evidence. Changing
 reservoir activity affects mass action, not the stored standard barriers.
-Do not use one report across temperatures or apply a second potential-response
+Do not reuse one temperature across a scan or apply a second potential-response
 grid. Inspect `page:{"limit":1,"detail":"full","offset":0}` for
 `prediction.rates[].neb_evidence`, including source direction, frequency hashes
 and the adjustment of the reverse barrier for the network endpoints.
+
+### Temperature-dependent NEB barriers · 多温振动势垒与温度扫描
+
+When every linked NEB report has a reviewed harmonic temperature grid,
+keep the same hop mappings. In each `condition_sweep.temperatures` row,
+give `temperature_k`, `evidence`, all `species_g_ev` on the same basis, and
+`forward_barriers_ev` for **only** the other steps ({} if none). A single
+signed state table is not a multi-temperature species reference.
+Read `conditions[].neb_barriers_ev` in network direction, not the baseline
+`neb_reference`. Full detail retains source-direction terms and the exact
+grid index. This uses fixed geometries, not temperature-relaxed structures.
+Missing, unresolved or thermodynamically inconsistent points fail locally;
+no interpolation, copied enthalpy or double counting of zero-point energy.
 
 ### Coverage versus reservoir activity · 表面覆盖度随活度变化
 

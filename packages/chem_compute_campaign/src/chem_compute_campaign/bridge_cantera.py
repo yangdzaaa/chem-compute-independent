@@ -39,14 +39,14 @@ def _grid_point(
         if not same_input(mapped, page.get("periodic_state")):
             raise ValueError("cantera_condition_periodic_binding_mismatch")
         context.update(periodic_species=mapped["species"], periodic_system_ref=mapped["system_ref"])
-    cfg, base, identity, _ = prepare_sweep(source)
+    cfg, base, identity, channels = prepare_sweep(source)
     if identity != page["grid_sha256"]:
         raise ValueError("cantera_condition_grid_mismatch")
     cases = cfg.condition_sweep.temperatures
     case = next((c for c in cases if c.temperature_k == row["temperature_k"]), None)
     if cases and case is None:
         raise ValueError("cantera_condition_temperature_mismatch")
-    network = _temperature_document(base, case)
+    network, _ = _temperature_document(base, case, channels)
     network.pop("steady_review", None)
     if "history" in observed:
         network["sample_times_s"] = [sample["time_s"] for sample in observed["history"]]

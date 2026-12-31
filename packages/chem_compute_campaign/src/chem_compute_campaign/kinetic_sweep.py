@@ -5,7 +5,7 @@ from collections.abc import Callable
 from hashlib import sha256
 from typing import Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, model_validator
 
 from .kinetic_conditions import (
     Conditions,
@@ -22,7 +22,9 @@ from .open_kinetics import OpenNetwork, Positive, attach_neb_evidence
 class TemperatureCase(Input):
     temperature_k: Positive
     species_g_ev: dict[Name, float]
-    forward_barriers_ev: dict[Name, float]
+    forward_barriers_ev: dict[Name, float] = Field(
+        description="Every non-NEB step by TS. Omit steps bound to a reviewed NEB grid at this exact K."
+    )
     evidence: Name
 
 
@@ -192,7 +194,7 @@ class SweepNetwork(OpenNetwork):
     system_ref, a complete free_energy receipt and species (one name, or a
     list matching all its surface states). List mode can supply absent surface
     records. Use reference rows, not shifted plot energies; omit bound g_ev.
-    An isothermal step may obtain forward_barrier_ev from the same reviewed
+    A step may obtain forward_barrier_ev from the same reviewed
     steps[].neb handoff as a single condition, before schema validation.
     """
 
@@ -203,7 +205,7 @@ class SweepNetwork(OpenNetwork):
     page: SweepPage = Field(default_factory=SweepPage)
 
     @model_validator(mode="after")
-    def check_conditions(self):
+    def check_conditions(self, info: ValidationInfo) -> Self:
         grid = self.condition_sweep
         if self.che and self.potential_response:
             raise ValueError("potential_energy_grid_cannot_reapply_CHE")
@@ -220,18 +222,56 @@ class SweepNetwork(OpenNetwork):
         ):
             raise ValueError("sweep_electrochemical_temperature_mismatch")
         validate_reservoir_targets(self, grid.reservoir_cases)
+        linked = (info.context or {}).get("neb_ts", set())
         for row in grid.temperatures:
+            if linked.intersection(row.forward_barriers_ev):
+                raise ValueError("duplicate_neb_temperature_barrier")
             if row.species_g_ev.keys() != self.species.keys() or set(row.forward_barriers_ev) != {
-                step.ts for step in self.steps
+                step.ts for step in self.steps if step.ts not in linked
             }:
                 raise ValueError("sweep_temperature_requires_complete_species_and_barrier_energies")
         return self
 
 
-def _temperature_document(base: dict[str, Any], case: TemperatureCase | None) -> dict[str, Any]:
+def _temperature_document(
+    base: dict[str, Any], case: TemperatureCase | None, channels: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Join a measured grid row by exact K. Never transfer the reference T's H, S or rates."""
     if case is None:
-        return base
+        return base, channels
     t = case.temperature_k
+    barriers = case.forward_barriers_ev.copy()
+    selected = {}
+    for ts, channel in channels.items():
+        grid = channel["thermal_grid"]
+        rates = grid["network_tst"]["rows"]
+        index = next((i for i, r in enumerate(rates) if r["temperature_k"] == t), None)
+        if index is None:
+            raise ValueError(f"neb_sweep_requires_matched_temperature_specific_barriers:{ts}:{t}")
+        rate = rates[index]
+        if rate["status"] != "review":
+            raise ValueError(f"neb_temperature_unresolved:{ts}:{t}:{rate['reason']}")
+        terms = grid["rows"][index]
+        ends = channel["source_endpoint_species"]
+        delta = case.species_g_ev[ends["final"]] - case.species_g_ev[ends["initial"]]
+        if channel["network_forward_source_direction"] == "reverse":
+            delta = -delta
+        adjustment = rate["reaction_free_energy_ev"] - delta
+        if abs(adjustment) > channel["tolerance_ev"]:
+            raise ValueError(f"network_neb_free_energy_mismatch:{ts}:{t}")
+        barriers[ts] = rate["forward_barrier_ev"]
+        selected[ts] = dict(
+            {k: channel[k] for k in (
+                "status", "qualification_id", "transition_image_id", "energy_convention",
+                "electronic_path_checked", "path_review", "downhill_relaxations_verified", "frequency_sha256",
+                "excluded_imaginary_mode_index", "constant_potential_barrier", "tolerance_ev",
+                "zero_point_from_modes_checked", "full_frequency_modes_checked", "reference_state_source",
+                "network_forward_source_direction", "source_endpoint_species",
+            )},
+            scope=grid["scope"], basis=grid["basis"], temperature_k=t, thermal_grid_index=index,
+            forward=terms["forward"], reverse=terms["reverse"], network_tst=rate,
+            network_reaction_ev=delta, reverse_barrier_adjustment_ev=adjustment,
+        )
     return dict(
         base,
         species={
@@ -239,10 +279,10 @@ def _temperature_document(base: dict[str, Any], case: TemperatureCase | None) ->
             for name, row in base["species"].items()
         },
         steps=[
-            dict(row, temperature_k=t, forward_barrier_ev=case.forward_barriers_ev[row["ts"]])
+            dict(row, temperature_k=t, forward_barrier_ev=barriers[row["ts"]])
             for row in base["steps"]
         ],
-    )
+    ), selected
 
 
 def _position_hash(grid_sha256, offset):
@@ -392,7 +432,7 @@ def sweep_base(cfg: SweepNetwork) -> tuple[dict[str, Any], str]:
 def prepare_sweep(
     data: dict[str, Any],
 ) -> tuple[SweepNetwork, dict[str, Any], str, dict[str, Any]]:
-    """Resolve isothermal surface hops once, before typed grid validation."""
+    """Resolve reviewed surface hops once, before typed grid validation."""
     bindings = [s["neb"] for s in data.get("steps", []) if isinstance(s, dict) and "neb" in s]
     evidence: dict[str, Any] = {}
     if bindings:
@@ -400,11 +440,13 @@ def prepare_sweep(
 
         if "potential_response" in data:
             raise ValueError("potential_energy_grid_cannot_reapply_CHE_or_NEB")
-        if (data.get("condition_sweep") or {}).get("temperatures"):
-            raise ValueError("neb_sweep_requires_matched_temperature_specific_barriers")
         bind: Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]] = bind_neb
         data, evidence = bind(data)
-    cfg = SweepNetwork.model_validate(data)
+        if (data.get("condition_sweep") or {}).get("temperatures") and any(
+            "thermal_grid" not in channel for channel in evidence.values()
+        ):
+            raise ValueError("neb_sweep_requires_matched_temperature_specific_barriers")
+    cfg = SweepNetwork.model_validate(data, context={"neb_ts": set(evidence)})
     base, digest = sweep_base(cfg)
     if bindings:
         # Do not page across different evidence with coincidentally equal barriers.
@@ -461,20 +503,7 @@ def condition_sweep(data, solve):
         vi, rest = divmod(rest, per_potential)
         pi, ri = divmod(rest, len(reservoirs))
         case, voltage, ph, reservoir = cases[ti], potentials[vi], ph_values[pi], reservoirs[ri]
-        if ti not in by_temperature:
-            by_temperature[ti] = _temperature_document(base, case)
-        document = by_temperature[ti].copy()
-        if reservoir is not None:
-            document = with_reservoir_activities(document, reservoir)
         t = case.temperature_k if case else cfg.steps[0].temperature_k
-        if convention:
-            local = dict(convention.model_dump(exclude_none=True), potential_v=voltage)
-            if case is not None:
-                local["temperature_k"] = case.temperature_k
-            if cfg.che:
-                document["che"] = dict(local, ph=ph)
-            else:
-                document["potential_response"] = local
         row: dict[str, Any] = {
             "index": index,
             "temperature_k": t,
@@ -486,9 +515,30 @@ def condition_sweep(data, solve):
         if reservoir is not None:
             row["reservoir"] = reservoir.model_dump()
         try:
+            if ti not in by_temperature:
+                by_temperature[ti] = _temperature_document(base, case, channels)
+            template, selected = by_temperature[ti]
+            document = template.copy()
+            if reservoir is not None:
+                document = with_reservoir_activities(document, reservoir)
+            if convention:
+                local = dict(convention.model_dump(exclude_none=True), potential_v=voltage)
+                if case is not None:
+                    local["temperature_k"] = case.temperature_k
+                if cfg.che:
+                    document["che"] = dict(local, ph=ph)
+                else:
+                    document["potential_response"] = local
+            if case and selected:
+                row["neb_barriers_ev"] = {
+                    ts: dict(forward=ev["network_tst"]["forward_barrier_ev"],
+                             reverse=ev["network_tst"]["forward_barrier_ev"] - ev["network_reaction_ev"],
+                             thermal_grid_index=ev["thermal_grid_index"])
+                    for ts, ev in selected.items()
+                }
             prediction = solve(document)
             if channels and page.detail == "full":
-                attach_neb_evidence(prediction, channels)
+                attach_neb_evidence(prediction, selected)
             row["status"] = "evaluated"
             row["prediction"] = (
                 prediction
