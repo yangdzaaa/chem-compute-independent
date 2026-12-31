@@ -8,6 +8,7 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 from chem_compute_vasp.band_path import read_line_path
+from chem_compute_vasp.electronic_compatibility import dipole_controls
 from chem_compute_vasp.electronic_descriptors import VerifiedFile, unchanged, verified_file
 from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
 from chem_compute_vasp.periodic_sampling import grid_problems, periodic_flags
@@ -554,9 +555,14 @@ def scf_reference(run, ref):
         "LMETAGGA",
     ]
     keys += [
-        key for key in ("SAXIS", "LDIPOL", "IDIPOL", "DIPOL", "IVDW", "LASPH")
+        key for key in ("SAXIS", "IVDW", "LASPH")
         if key in p or key in run.parameters
     ]
+    # Equal EFIELD amplitudes do not establish a common potential if their
+    # directions differ. EFIELD itself is checked by _reference_controls.
+    scf_dipole, band_dipole = dipole_controls(parent), dipole_controls(run)
+    if any(scf_dipole[k] != band_dipole[k] for k in ("LDIPOL", "IDIPOL", "DIPOL")):
+        raise ValueError("scf_method_mismatch")
     if p.get("LDAU"):
         keys += ["LDAUTYPE", "LDAUU", "LDAUJ", "LDAUL"]
     if p.get("LHFCALC"):
@@ -894,7 +900,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v11"
+                version = "analysis_bands.v12"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

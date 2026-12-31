@@ -157,3 +157,85 @@ def test_project_dos_labels_site_selection_and_cached_comparison(tmp_path):
                 "invalid_projection_spin" if tag == "component" else "projection_ion_order_mismatch"
             )
             assert rows[tag, "cell", "sum"]["states"] == 38
+
+
+def test_dos_and_band_comparison_use_incar_field_direction(tmp_path):
+    def source(name, content):
+        filename = name + ".xml"
+        (tmp_path / filename).write_text(content)
+        return dict(
+            id=name, path=filename, source_sha256=hashlib.sha256(content.encode()).hexdigest()
+        )
+
+    base = xml(["H", "H"], -1, 1)
+    band = (
+        base.replace('name="efermi">0', 'name="efermi">7')
+        .replace('name="ICHARG">2', 'name="ICHARG">11')
+        .replace("</parameters>", '<i type="int" name="NBANDS">2</i></parameters>')
+        .replace(
+            "</calculation>",
+            '<eigenvalues><array><set><set comment="spin 1">'
+            '<set comment="kpoint 1"><r>-1 1</r><r>3 0</r></set></set></set>'
+            "</array></eigenvalues></calculation>",
+        )
+    )
+
+    def field(content, axis, value=0.1, *, section="incar"):
+        tags = (
+            '<i type="logical" name="LDIPOL">T</i>'
+            f'<i type="int" name="IDIPOL">{axis}</i><i name="EFIELD">{value}</i>'
+        )
+        if section == "incar":
+            return content.replace("<incar/>", f"<incar>{tags}</incar>")
+        return content.replace("</parameters>", tags + "</parameters>")
+
+    scf = source("scf", field(base, 3))
+    bands = [
+        dict(source("matched", field(band, 3, section="parameters")), scf=scf),
+        dict(source("changed", field(band, 1)), scf=scf),
+        source("alone", field(band, 1)),
+    ]
+    dos = [scf, source("other-axis", field(base, 1)), source("other-strength", field(base, 3, 0.2))]
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as server:
+        initialize_mcp(server)
+
+        def run(number, **request):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "electronic-post",
+                    "tool": "sumo_band_dos_render",
+                    "arguments": dict(workdir=str(tmp_path), parse_only=True, **request),
+                },
+                number,
+            )
+            assert response.get("result"), response.get("error")
+            return response["result"]
+
+        result = run(2, analysis_batch=dict(detail=True, samples=bands))
+        rows = {r["id"]: r for r in result["records"]}
+        assert rows["matched"]["reference"] == "E-E_F of matched SCF"
+        assert rows["matched"]["fermi_ev"] == 0
+        assert rows["alone"]["fermi_ev"] == 7 and rows["alone"]["edges"]["type"] == "unknown"
+        assert [(r["id"], r["reason"]) for r in result["errors"]] == [
+            ("changed", "scf_method_mismatch")
+        ]
+
+        report = run(
+            3,
+            dos_batch=dict(
+                samples=[dict(r, task_id=r["id"]) for r in dos],
+                selections=[dict(site="cell", orbital="total")],
+                window_ev=[-1, 1],
+                near_fermi_ev=0.25,
+            ),
+        )
+        assert report["compatibility"]["status"] == "incompatible"
+        assert report["compatibility"]["mismatches"] == {
+            "EFIELD": {"scf": 0.1, "other-axis": 0.1, "other-strength": 0.2},
+            "IDIPOL": {"scf": 3, "other-axis": 1, "other-strength": 3},
+        }
+        assert [row["states"] for row in report["rows"]] == [2, 2, 2]

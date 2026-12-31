@@ -373,6 +373,8 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"electronic-post","tool":"sumo_band_dos_render","arguments":{"workdir":"/path/to/project","parse_only":true,"analysis_batch":{"detail":true,"samples":[{"id":"bands","path":"bands/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","kpath":"line\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","scf":{"id":"static","path":"scf/vasprun.xml","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}]}}}
 ```
 
+使用外场或偶极修正时，还要对照母计算和能带的 `EFIELD`、`LDIPOL`、`IDIPOL`、`DIPOL`，包括仅记录在 XML 的 INCAR 段中的值。场强相同而方向不同也不能共用母计算的费米能量。若是有意改变电场，分开读取各自 DOS，查看 `compatibility.mismatches`；各自 `E-E_F` 的变化不能直接解释为相对于共同真空的能级移动。
+
 物化后在实际输入目录做预检。常规固定母密度能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。预检只确认文件存在且非空，不确认来源或收敛。
 
 ```json mcp=vasp_task_family_check case=band_preflight

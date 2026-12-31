@@ -13,7 +13,11 @@ from threading import Lock, local
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
-from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
+from chem_compute_vasp.electronic_compatibility import (
+    compare_methods,
+    dipole_controls,
+    method_evidence,
+)
 from chem_compute_vasp.electronic_sources import check_sources
 
 FileStamp = tuple[int, int, int, int, int]
@@ -212,8 +216,8 @@ def site_dos_curves(root, sample, options, *, verified=None):
         "electronic_converged": getattr(run, "converged_electronic", None),
         "ionic_converged": getattr(run, "converged_ionic", None),
         "output_parameters": {
-            key: params.get(key)
-            for key in ("NSW", "ICHARG", "LAECHG", "LVHAR", "LVTOT", "LELF", "LDIPOL", "IDIPOL", "DIPOL")
+            **{key: params.get(key) for key in ("NSW", "ICHARG", "LAECHG", "LVHAR", "LVTOT", "LELF")},
+            **dipole_controls(run),
         },
         **method_evidence(run),
         "symbols": run.atomic_symbols,
@@ -586,7 +590,7 @@ def procar_xml_comparison(root, options, native, *, cache=None):
         }, allow_nan=False)
 
     key = [
-        "procar_xml.v3", reference["source_sha256"].lower(), selection, native["dimensions"],
+        "procar_xml.v4", reference["source_sha256"].lower(), selection, native["dimensions"],
         options.get("noncollinear", False), parent["source_sha256"].lower() if parent else None,
     ]
     xml = json.loads(cache.get(key, read) if cache else read())
@@ -1113,7 +1117,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v5", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v6", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1124,7 +1128,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v12", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v13", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:

@@ -3,6 +3,16 @@
 import json
 import math
 from collections import defaultdict
+from typing import Any
+
+
+def dipole_controls(run: Any) -> dict[str, Any]:
+    """Retain the field and its frame even when VASP lists them only in INCAR."""
+    incar = getattr(run, "incar", {})
+    return {
+        key: run.parameters.get(key, incar.get(key))
+        for key in ("EFIELD", "LDIPOL", "IDIPOL", "DIPOL")
+    }
 
 
 def method_evidence(run):
@@ -142,6 +152,12 @@ def compare_methods(samples, sources, errors, rows):
                 by_field[field][key] = value
         for el, title in source["potential_titles"].items():
             by_field["potential." + el][key] = title
+    # An inactive default and an omitted tag need no new evidence. Once a
+    # field or correction is active, compare its axis and center as well.
+    profiles = {s["id"]: s.get("output_parameters", {}) for s in sources}
+    if any(p.get("EFIELD") or p.get("LDIPOL") for p in profiles.values()):
+        for name in ("EFIELD", "LDIPOL", "IDIPOL", "DIPOL"):
+            by_field[name] = {key: profile.get(name) for key, profile in profiles.items()}
     for row in rows:
         if row["spin"] is None or row.get("projection_error"):
             issues[row["id"]].append("projection_unavailable")
