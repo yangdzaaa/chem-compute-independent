@@ -30,7 +30,9 @@ class ChannelSelection(Input):
     Omit the mapping to see missing fields. Supplying reference_from_task_id
     previews the adsorption table; complete the mapping for a linked fragment.
     Initial/final always name the source endpoints, even for reverse direction.
-    All channels share the reference state and jointly cover the signed table.
+    All channels share the reference state and jointly cover the signed table
+    when preparing a model. For a minima-only path review, inspect the signed
+    table task itself and supply pathways without a NEB mapping.
     """
 
     additional_channels: list[SurfaceHop] = Field(default_factory=list, max_length=255)
@@ -64,6 +66,24 @@ def recorded_channel(
     """Use source endpoint names in both directions. Never infer identities from energy differences."""
     record = records[anchor]
     data = _receipt(record)
+    if selection.pathways and data.get("rows"):
+        # Reuse the complete signed-state checks. Do not ask for a dummy saddle
+        # or allow an intended mapping to disappear on a table-only request.
+        if selection.model_dump(
+            exclude_defaults=True, exclude={"pathways", "zero_state", "reference_state"},
+        ):
+            raise ValueError("kinetic_channel_mapping_requires_NEB_parent")
+        rows = data["rows"]
+        system = rows[0]["system_ref"]
+        if record["item"].get("system_ref", system) != system:
+            raise ValueError("kinetic_channel_system_mismatch")
+        _bind_signed_state({"species": {}}, dict(
+            species=[row["state_id"] for row in rows], system_ref=system, free_energy=data,
+        ))
+        result = path_report(selection.pathways, selection.zero_state, data, anchor, {})
+        if selection.reference_state is not None and selection.reference_state != result["reference_state"]:
+            raise ValueError("kinetic_channel_context_mismatch")
+        return result
     if "neb_qualification" not in data:
         raise ValueError("kinetic_channel_requires_NEB_parent")
     proof = review_periodic(data)

@@ -1952,6 +1952,11 @@ barrier to the starting level of each leg. Check source barriers and the
 binding-direction reverse adjustment before interpreting the path. These
 are not constant-potential barriers, kinetic rankings or verified geometries.
 
+If no NEBs are available, inspect `task_id:"minima"` directly, passing only
+`pathways` and optionally `zero_state` in `kinetic_channel`. Use e.g.
+`"transition_states":[null,null]` for three minima. The source table retains
+unknown legs with blank barriers, endpoint differences and missing-state reasons.
+
 Reuse the same `task` in `visualization_scientific_plot` with `operation:"save"`,
 `project_root` and `path:"paths.plot.json"` (no document). Repeat with
 `format:"csv",path:"paths.csv"` for the per-path source table. Match

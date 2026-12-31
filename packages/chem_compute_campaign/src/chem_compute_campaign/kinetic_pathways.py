@@ -51,6 +51,7 @@ def _path(path: SurfacePath, rows: dict[str, Row], transitions: dict[str, Row], 
         start = levels[-1]
         end = _state(rows[b], zero, task_id)
         level: Row = dict(role="transition", name=name, reactant=a, product=b, relative_g_ev=None,
+                          forward_barrier_ev=None, reverse_barrier_ev=None,
                           reaction_free_energy_ev=end["delta_g_ev"] - start["delta_g_ev"])
         bound = transitions.get(name) if name is not None else None
         if not bound:
@@ -107,7 +108,7 @@ def path_report(
         support_sha256=origin["static_sources"]["support"]["artifact_sha256"],
         zero_artifact_sha256=origin["static_sources"]["adsorbed"]["artifact_sha256"],
         reservoir_origin=table.get("che_profile", {}).get("reference"),
-        basis="signed_minima_and_directionally_bound_harmonic_barriers",
+        basis="signed_minima_and_directionally_bound_harmonic_barriers" if transitions else "signed_minima_only",
         endpoint_mapping="caller_supplied", geometry_equivalence_verified=False, constant_potential_verified=False,
     )
 

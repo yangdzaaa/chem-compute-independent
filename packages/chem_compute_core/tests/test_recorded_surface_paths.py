@@ -120,3 +120,53 @@ def test_compare_and_export_named_neb_routes(tmp_path):
         task["since_token"] = "0"*64
         assert plot(operation="save", path="bad.csv", format="csv", task=task)["status"] == "blocked"
         assert not (project / "bad.csv").exists()
+
+
+def test_minima_only_snapshot_partial_paths_without_dummy_neb(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        ids = count(2)
+
+        def call(tool, args):
+            return call_mcp_tool(process, tool, args, next(ids))
+
+        table = call("chem_compute_project_free_energy", minima())
+        scope = dict(task_family="bridge_batch", project_id="test", batch_ref="minima-only",
+                     source_ref="synthetic", changes_only=True)
+        item = dict(task_id="minima", task_family="periodic_review", gate_status="PASS",
+                    system_ref="fixture-h", handoff=table)
+        snapshot = call(TOOL, dict(task=dict(scope, items=[item])))
+        assert not snapshot["failed"]
+        mapping = dict(pathways=[
+            dict(path_id="via", states=["H*", "H_bridge*", "H_hollow*"], transition_states=[None, None]),
+            dict(path_id="unmeasured", states=["H*", "H_side*"], transition_states=[None]),
+        ])
+        task = dict(scope, since_token=snapshot["snapshot_token"],
+                    snapshot_page=dict(inspect=dict(task_id="minima", kinetic_channel=mapping)))
+        reply = call(TOOL, dict(task=task))
+        assert reply["status"] == "ok", reply.get("caveats")
+        report = reply["kinetic_channel"]
+        assert report["basis"] == "signed_minima_only" and report["status"] == "partial"
+        via, missing = report["pathways"]
+        assert missing["reason"] == "missing_minima" and missing["missing_states"] == ["H_side*"]
+        assert via["reaction_free_energy_ev"] == pytest.approx(.08)
+        assert [p["relative_g_ev"] for p in via["levels"][::2]] == pytest.approx([0, .04, .08])
+        assert all(p["relative_g_ev"] is None for p in via["levels"][1::2])
+        args = dict(operation="save", project_root=str(project), path="minima.csv", task=task, format="csv")
+        saved = call("chem_compute_call_tool", dict(
+            server="visualization", tool="visualization_scientific_plot", arguments=args,
+        ))["result"]
+        assert saved["status"] == "saved"
+        with (project / "minima.csv").open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 6 and rows[-1]["reason"] == "missing_minima"
+        assert rows[1]["forward_barrier_ev"] == rows[1]["reverse_barrier_ev"] == ""
+        assert rows[1]["relative_g_ev"] == "" and float(rows[1]["reaction_free_energy_ev"]) == pytest.approx(.04)
+        mapping["reference_state"] = "incompatible"
+        assert "kinetic_channel_context_mismatch" in str(call(TOOL, dict(task=task)).get("caveats"))
+        mapping.pop("reference_state")
+        mapping["ts"] = "unbound"
+        assert "requires_NEB_parent" in str(call(TOOL, dict(task=task)).get("caveats"))
