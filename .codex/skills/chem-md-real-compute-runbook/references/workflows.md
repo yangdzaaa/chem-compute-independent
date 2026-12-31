@@ -1954,3 +1954,24 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 对照前核对表面法向、原子选择、力场和时间窗。浓度为原子 mol/L，乘 0.602214076 得 atoms/nm³；沿法向按实际层宽积分为 atoms/nm²。只在同网格给出相对首条件的逐箱差；同外边界才能比较积分。可显式传共同的 `profile_edges_nm` 合并完整箱，不拆分或插值。默认 `profile_weighting="frame"`，流式统计只计完整块；`elapsed` 须已有左端保持的时间加权结果。跨箱合并先求每个完整块或副本的积分，再估 SEM；无所需联合统计时留空，不将边缘方差相加。
 
 单次运行默认显示分块 SEM。若原分析用 `sampling_diagnostics=true`，可用 `single_run_sem="autocorrelation"` 取原生等间距逐帧网格的时间相关修正 SEM 和有效样本数；常数列、样本不足时留空。多副本始终等权，SEM 来自副本均值间差异，不用帧数或有效样本数冒充独立重复。检查 `shared_geometry` 与原始来源；种子不同、指纹不同或误差较小均不能证明独立、平稳或收敛。
+
+### 比较不同副本的方向性 MSD 与扩散候选值
+
+`md_analysis_interface` 对等间隔 XTC/TRR 使用 `detail="density"`、`msd_block_max_lag_frames` 和 `msd_directional`。下面用两个步距均为 0.25 ps 的短对照展示交接，不把示范窗当成真实体系的扩散区间。
+
+```json mcp=md_analysis_interface case=replica_msd
+{
+  "project_root": ".", "paths": ["walk-a.trr"], "topology":"top.gro", "seed":11,
+  "replicas":[{"seed":19,"paths":["walk-b.trr"]}],
+  "surface":[0], "carbon":[1], "nitrogen":[2], "edges_nm":[-0.5,0.5],
+  "discard_ps":0, "stride":1, "block_frames":5, "detail":"density",
+  "msd_block_max_lag_frames":3,
+  "msd_directional":{"drift_atoms":[0],"fit_ps":[0.25,0.75]},
+  "msd_comparison":{"basis":"nonaffine","component":"parallel"},
+  "execute":true, "profile_report":{"destination":"walk","label":"Walk"}
+}
+```
+
+查看 `profile_report.conditions[0].msd_comparison`；只读单次分析移除 project_root、execute 及 profile_report，直接查 `msd_comparison`。已有新版方向性分析结果或精简 profile-0.json 时，可改传上节的 saved_profiles 加 msd_comparison，不再读轨迹。旧结果未记录 source_stride 时须重读，避免沿用降采样导致的错误跨胞位移。核对表面、原子组和漂移参考。这里是全部选定 C/N 原子的联合 MSD，不按分箱筛选；层内存留条件改用 transport_fit_ps。非均匀采样不可套用等间隔块分析。
+
+`basis` 可取 lab（含仿射运动）或 nonaffine，`component` 为 parallel、normal 或 total，对应 2、1、3 维。仅同滞后网格等权汇总，不按块数或重叠原点数加权。拟合支撑不一致时不给合并斜率，检查原始时钟或提供 step_clock。保留非正斜率，检查 nonpositive_slope_seeds。正的均值斜率可用 fit_handoff.arguments 直接调 md_analysis_diffusion_from_msd，核对实际拟合窗、残差和对数斜率；受控模式另补证据引用。比较图 msd-0.png 和可编辑 msd-0.plot.json 按条件编号，竖线表示共同拟合窗端点；单副本误差棒是块 SEM，多副本仅对均值画副本间 SEM，逐行数值在 msd.csv。副本独立性、扩散区间和有限尺寸影响仍须另验。

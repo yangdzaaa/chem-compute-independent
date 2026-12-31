@@ -355,6 +355,10 @@ def tools() -> list[ToolSpec]:
                         "type": "integer", "minimum": 1, "maximum": 64,
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames. Integrate minimum-image motion at all saved frames before stride. Lag spacing uses the verified step clock or the mean selected interval. Supply step_clock if rounding changes fit support.",
                     },
+                    "msd_comparison": object_schema({
+                        "basis": {"enum": ["lab", "nonaffine"]},
+                        "component": {"enum": ["parallel", "normal", "total"]},
+                    }, required=["basis", "component"]) | {"description": "Compare current directional block MSDs by seed, with equal-replica means only on matching lag grids and signed slopes on shared fit support. Optional fit_handoff and profile_report plots. Also works with saved_profiles."},
                     "msd_directional": object_schema({
                         "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
                         "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
@@ -902,6 +906,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         k: v for k, v in arguments.items()
         if arguments.get("detail") == "density" or not k.endswith("_ref")
     }
+    motion = options.pop("msd_comparison", None)
     saved = options.pop("saved_profiles", None)
     report = options.pop("profile_report", None)
     project = options.pop("project_root", None)
@@ -922,6 +927,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             destination = paths.destination(report["destination"] if report else None)
         except FileExistsError as exc:
             raise ValueError("interface destination_already_exists") from exc
+        comparison["msd_comparison"] = motion
         comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
         if saved:
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
@@ -970,11 +976,16 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)
+    if motion and not report and result.get("status", "ok") == "ok":
+        from chem_compute_md.msd_comparison import compare_msd
+
+        result["msd_comparison"] = compare_msd(result.get("replicas", [result]), **motion)
     if report and result.get("status", "ok") == "ok":
         selection = {k:options[k] for k in (
             "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
+            "msd_directional", "msd_block_max_lag_frames",
         ) if k in options}
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection, **comparison

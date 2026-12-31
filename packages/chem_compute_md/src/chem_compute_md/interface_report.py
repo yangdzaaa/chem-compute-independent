@@ -190,6 +190,7 @@ def compare_profiles(
     *,
     selection: Record | None = None,
     export_snapshots: bool = False,
+    msd_comparison: Record | None = None,
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
     single_run_sem: str = "block",
@@ -203,6 +204,10 @@ def compare_profiles(
         try:
             profile = capture_profile(result, selection)
             row = summarize(profile, label, profile_weighting, profile_edges_nm, single_run_sem)
+            if msd_comparison:
+                from .msd_comparison import compare_msd
+
+                row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
             if export_snapshots:
                 snapshots, row["snapshot_index"] = _snapshots(result, i)
                 files.extend(snapshots)
@@ -249,6 +254,10 @@ def compare_profiles(
         "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
     )
     if destination is not None:
+        if msd_comparison:
+            from .msd_report import msd_files
+
+            files.extend(msd_files(rows))
         files.append(("density.csv", _csv(rows)))
         for key in ("C", "N"):
             plot = _plot(rows, key)

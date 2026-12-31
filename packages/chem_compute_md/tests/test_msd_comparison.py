@@ -1,0 +1,155 @@
+"""Balanced signed increments with known MSD, unequal block counts and wrapped motion."""
+
+import asyncio
+import csv
+import hashlib
+import json
+from itertools import product
+
+import numpy as np
+import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_md.tests.test_aimd_mcp import _router
+
+
+def _walk(path, step, spacing=0.25, *, copies=1, periodic=False):
+    md = pytest.importorskip("mdtraj")
+    increments = np.tile(np.asarray(list(product((-step, step), repeat=4))), (copies, 1))
+    if periodic:
+        increments[:] = [step, 0, -step, step]
+    x = np.column_stack([np.zeros(len(increments)), increments.cumsum(axis=1)]).ravel()
+    ids = np.arange(len(x), dtype=np.int32)
+    xyz = np.tile([[0.0, 0.0, 0.0], [1.875, 0.0, 0.125], [0.125, 0.0, 0.125]], (len(ids), 1, 1))
+    xyz[:, 1:, 0] += x[:, None]
+    xyz[:, :, 0] += ids[:, None] / 16  # periodic common drift
+    with md.open(str(path), "w") as writer:
+        writer.write(
+            xyz % 2, time=ids * spacing, step=ids, box=np.tile(2 * np.eye(3), (len(ids), 1, 1))
+        )
+
+
+def _inputs(tmp_path):
+    args = skill_example(
+        "chem-md-real-compute-runbook", "md_analysis_interface", case="replica_msd"
+    )
+    (tmp_path / "top.gro").write_text(
+        "cell\n3\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n 2 2 2\n"
+    )
+    _walk(tmp_path / "walk-a.trr", 0.125)
+    _walk(tmp_path / "walk-b.trr", 0.25, copies=2)
+    return args | dict(project_root=str(tmp_path))
+
+
+def test_directional_comparison_stdio(tmp_path):
+    args = _inputs(tmp_path)
+    expected = np.arange(1, 4) * (0.125**2 + 0.25**2) / 2
+    sem = np.arange(1, 4) * (0.25**2 - 0.125**2) / 2
+
+    async def invoke():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+            server = "md-analysis"
+            interface = "md_analysis_interface"
+            diffusion = "md_analysis_diffusion_from_msd"
+            schema = await client.call_tool(
+                "chem_compute_list_tools",
+                dict(detail="full", selections={server: [interface, diffusion]}),
+            )
+            assert schema.structuredContent["tool_count"] == 2
+
+            async def call(tool, options):
+                reply = await client.call_tool(
+                    "chem_compute_call_tool", dict(server=server, tool=tool, arguments=options)
+                )
+                payload = reply.structuredContent
+                assert payload["status"] == "ok", str(payload)
+                return payload["result"]
+
+            fresh = await call(interface, args)
+            report = fresh["profile_report"]["conditions"][0]
+            observed = report["msd_comparison"]
+            assert observed["sem_kind"] == "replica"
+            assert [m["completed_blocks"] for m in observed["replicas"]] == [16, 32]
+            np.testing.assert_allclose(observed["msd_nm2"], expected)
+            np.testing.assert_allclose(observed["sem_nm2"], sem)
+            assert observed["slope_replica_sem_nm2_ps"] == pytest.approx(sem[0] / 0.25)
+            assert observed["candidate_diffusion_cm2_s"] == pytest.approx(0.000390625)
+            handoff = observed["fit_handoff"]
+            assert handoff["tool"] == diffusion
+            fit = await call(diffusion, handoff["arguments"])
+            diagnostics = fit["msd_fit_diagnostics"]
+            assert diagnostics["log_log_exponent"] == pytest.approx(1)
+            assert diagnostics["candidate_diffusion_cm2_s"] == pytest.approx(0.000390625)
+            bundle = tmp_path / "walk"
+            plot = json.loads((bundle / "msd-0.plot.json").read_text())
+            assert [g["value"] for g in plot["guides"]] == [0.25, 0.75]
+            assert len(plot["datasets"]) == 3
+            assert plot["datasets"][0]["points"][0]["error"] is None
+            assert [p["error"] for p in plot["datasets"][-1]["points"]] == pytest.approx(sem)
+            assert (bundle / "msd-0.png").read_bytes().startswith(b"\x89PNG")
+            with (bundle / "msd.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert len(rows) == 9 and rows[-1]["sem_kind"] == "replica"
+            assert float(rows[-1]["msd_nm2"]) == pytest.approx(expected[-1])
+            for path in tmp_path.glob("*.trr"):
+                path.unlink()
+            (tmp_path / "top.gro").unlink()
+            profile = bundle / report["profile_file"]
+            saved = dict(
+                project_root=str(tmp_path),
+                saved_profiles=[
+                    dict(
+                        label="Walk",
+                        path=str(profile),
+                        sha256=hashlib.sha256(profile.read_bytes()).hexdigest(),
+                    )
+                ],
+                msd_comparison=args["msd_comparison"],
+            )
+            replay = await call(interface, saved)
+            assert replay["profile_report"]["conditions"][0]["msd_comparison"] == observed
+
+    asyncio.run(invoke())
+
+
+def test_keep_nonpositive_slopes_and_native_support(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.msd_comparison import compare_msd
+
+    args = _inputs(tmp_path)
+    selection = args["msd_comparison"]
+    options = {
+        k: v
+        for k, v in args.items()
+        if k
+        not in (
+            "project_root",
+            "execute",
+            "profile_report",
+            "msd_comparison",
+            "paths",
+            "replicas",
+            "topology",
+            "seed",
+        )
+    }
+
+    def runs():
+        return analyze_segments(
+            [str(tmp_path / "walk-a.trr")],
+            str(tmp_path / "top.gro"),
+            seed=11,
+            replicas=[dict(seed=19, paths=[str(tmp_path / "walk-b.trr")])],
+            **options,
+        )["replicas"]
+
+    _walk(tmp_path / "walk-b.trr", 0.125, periodic=True)
+    result = compare_msd(runs(), **selection)
+    assert result["nonpositive_slope_seeds"] == [19]
+    assert result["slope_nm2_ps"] == pytest.approx((0.0625 - 0.75 * 0.125**2 / 0.5) / 2)
+    options["msd_directional"] = {"drift_atoms": [0]}
+    _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5)
+    mismatch = compare_msd(runs(), **selection)
+    assert mismatch["status"] == "different_lag_grid"
+    assert "msd_nm2" not in mismatch and "fit_handoff" not in mismatch
+    assert [r["lag_ps"][0] for r in mismatch["replicas"]] == [0.25, 0.5]

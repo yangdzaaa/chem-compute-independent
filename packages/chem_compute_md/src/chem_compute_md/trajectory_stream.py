@@ -1802,6 +1802,7 @@ def density(
         result["block_msd"] = report_msd(
             msd_state, width, lag, direction=direction, verified_lags=verified_lags
         )
+        result["block_msd"]["source_stride"] = stride
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

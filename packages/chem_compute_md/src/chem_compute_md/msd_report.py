@@ -1,0 +1,131 @@
+"""Render measured MSD curves without pooling mismatched grids or block errors."""
+
+from __future__ import annotations
+
+import csv
+import io
+
+from chem_compute_core.scientific_plot import ScientificPlot
+from chem_compute_core.scientific_plot_render import render_plot
+
+from .bias_report import _style
+from .msd_comparison import Record
+
+
+def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
+    files = []
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(
+        [
+            "condition",
+            "basis",
+            "component",
+            "series",
+            "seed",
+            "blocks",
+            "lag_ps",
+            "msd_nm2",
+            "sem_nm2",
+            "sem_kind",
+            "fit_point",
+            "slope_nm2_ps",
+            "candidate_diffusion_cm2_s",
+        ]
+    )
+    for i, condition in enumerate(conditions):
+        motion = condition["msd_comparison"]
+        series = list(motion["replicas"])
+        if len(series) > 1 and motion["status"] == "common_grid":
+            series.append(motion)
+        datasets = []
+        for j, curve in enumerate(series):
+            aggregate = curve is motion
+            fit = motion if aggregate else curve.get("fit") or {}
+            support = curve.get("fit_lag_ps") or []
+            errors = curve.get("sem_nm2" if aggregate else "block_sem_nm2")
+            points = []
+            for k, (t, y) in enumerate(zip(curve["lag_ps"], curve["msd_nm2"], strict=True)):
+                error = errors[k] if errors is not None else None
+                writer.writerow(
+                    [
+                        condition["label"],
+                        motion["basis"],
+                        motion["component"],
+                        "mean" if aggregate else "run",
+                        curve.get("seed"),
+                        curve.get("completed_blocks"),
+                        t,
+                        y,
+                        error,
+                        "replica" if aggregate else "block",
+                        t in support,
+                        fit.get("slope_nm2_ps"),
+                        fit.get("candidate_diffusion_cm2_s"),
+                    ]
+                )
+                # Do not superimpose within- and between-replica errors.
+                points.append(
+                    dict(
+                        x=t,
+                        y=y,
+                        point_id=f"series-{j}-lag-{k}",
+                        error=error if aggregate or len(series) == 1 else None,
+                    )
+                )
+            label = (
+                "Mean (replica SEM)"
+                if aggregate
+                else f"Seed {curve['seed']}"
+                if curve.get("seed") is not None
+                else "Run"
+            )
+            if len(series) == 1 and errors is not None:
+                label += " (block SEM)"
+            datasets.append(
+                dict(
+                    dataset_id=f"series-{j}",
+                    label=label,
+                    x_unit="ps",
+                    y_unit="nm²",
+                    points=points,
+                    style=dict(
+                        marker="circle",
+                        marker_size_pt=4,
+                        color="#161616" if aggregate else None,
+                        width_pt=2.4 if aggregate else 1.4,
+                        opacity=0.6 if len(series) > 1 and not aggregate else 1,
+                    ),
+                    source=dict(
+                        engine="md_analysis_interface",
+                        source_sha256=condition["profile_sha256"],
+                        source_ref={"file": condition["profile_file"]},
+                        data_note=motion["scope"],
+                    ),
+                )
+            )
+        support = motion.get("fit_lag_ps")
+        plot = ScientificPlot.model_validate(
+            dict(
+                figure_id=f"msd-{i}",
+                title=f"{condition['label']}: {motion['basis']} {motion['component']} MSD",
+                x_axis=dict(label="Lag", unit="ps"),
+                y_axis=dict(label="Mean squared displacement", unit="nm²"),
+                style=_style() | dict(show_legend=len(series) <= 9),
+                datasets=datasets,
+                guides=[
+                    dict(guide_id=f"fit-{k}", axis="x", value=t)
+                    for k, t in enumerate((support[0], support[-1]))
+                ]
+                if support
+                else [],
+            )
+        )
+        files.extend(
+            [
+                (f"msd-{i}.plot.json", plot.model_dump_json().encode()),
+                (f"msd-{i}.png", render_plot(plot, dpi=160)),
+            ]
+        )
+    files.append(("msd.csv", stream.getvalue().encode()))
+    return files

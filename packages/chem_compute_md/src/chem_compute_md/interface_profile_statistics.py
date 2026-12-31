@@ -49,6 +49,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
                 "frames",
                 "blocks",
                 "pending_frames",
+                "block_msd",
                 "sampled_geometry_sha256",
                 "source_format",
                 "ordered_symbols_sha256",
@@ -200,7 +201,7 @@ def summarize(
         weighting=weighting,
         replica_count=len(runs),
         selection=profile["selection"],
-        runs=[{k: v for k, v in row.items() if k not in ("C", "N")} for row in runs],
+        runs=[{k: v for k, v in row.items() if k not in ("C", "N", "block_msd")} for row in runs],
     )
     for key in ("C", "N"):
         members = [
