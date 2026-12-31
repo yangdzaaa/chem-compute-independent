@@ -289,52 +289,107 @@ def bind_periodic_state(data, render, free_energy):
     )
 
 
+def _check_che_origin(
+    receipt: dict[str, object], che: object, references: set[str],
+) -> None:
+    """Compare reservoir origins, not a plotted condition with a sweep target."""
+    from chem_compute_core.electrochemistry import (
+        ElectrochemicalReservoirConvention,
+        electrochemical_reservoir_corrections,
+    )
+
+    from .free_energy_profile import Reservoir
+    from .kinetic_conditions import Conditions
+
+    if "che_profile" not in receipt:
+        return
+    profile = receipt["che_profile"]
+    if (not isinstance(profile, dict) or profile.get("basis") != "cumulative_from_common_reference"
+            or profile.get("unit") != "eV" or not _finite_number(profile.get("temperature_k"))
+            or profile["temperature_k"] != receipt["temperature_k"]
+            or any(profile.get("reference_ref") != ref for ref in references)):
+        raise ValueError("periodic_che_reference_mismatch")
+    origin = Reservoir.model_validate(profile.get("reference"))
+    if che is None:
+        return
+    target = Conditions.model_validate(che)
+    if (target.temperature_k != receipt["temperature_k"] or target.reference_ref != profile["reference_ref"]
+            or target.ph_reference != origin.ph):
+        raise ValueError("periodic_che_reference_mismatch")
+    # SHE and RHE may name the same physical potential. Check each carrier
+    # separately: cancellation for a paired transfer is not enough for a split step.
+    electron, _ = electrochemical_reservoir_corrections(
+        convention=ElectrochemicalReservoirConvention(
+            potential_scale=target.convention.potential_reference_scale,
+            potential_reference_scale=origin.scale,
+        ),
+        electrons_consumed=1, protons_consumed=0, temperature_k=target.temperature_k,
+        potential_v=target.potential_reference_v, potential_reference_v=origin.potential_v,
+        ph=target.ph_reference, ph_reference=origin.ph,
+    )
+    if abs(electron) > 1e-12:
+        raise ValueError("periodic_che_reference_mismatch")
+
+
 def _bind_signed_state(
     request: dict[str, object], binding: dict[str, object]
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Reuse a corrected adsorption state without applying its references twice."""
-    from .free_energy_checks import signed_energy_kind
+    """Reuse corrected adsorption states without applying their references twice."""
+    from .free_energy_checks import check_energy_context, signed_energy_kind
 
     if set(binding) != {"species", "system_ref", "free_energy"}:
         raise ValueError("provide_one_periodic_energy_source")
     receipt = binding["free_energy"]
-    name = binding["species"]
-    if not isinstance(receipt, dict) or not isinstance(name, str):
+    selected = binding["species"]
+    names = [selected] if isinstance(selected, str) else selected
+    if (not isinstance(receipt, dict) or not isinstance(names, list) or not names
+            or not all(isinstance(name, str) and name.strip() == name and name for name in names)
+            or len(set(names)) != len(names)):
         raise ValueError("periodic_free_energy_receipt_required")
-    verified = review_periodic(receipt)
-    states = verified.get("states")
-    if not isinstance(states, dict) or set(states) != {name}:
-        raise ValueError("single_matching_periodic_state_required")
-    row = states[name]
-    if signed_energy_kind(row) == "electronic":
-        raise ValueError("free_energy_requires_gibbs_basis")
+    states = review_periodic(receipt).get("states")
+    if not isinstance(states, dict) or set(states) != set(names):
+        if isinstance(selected, str):
+            raise ValueError("single_matching_periodic_state_required")
+        raise ValueError("periodic_state_set_mismatch")
     network = request["species"]
-    if not isinstance(network, dict) or not isinstance(network.get(name), dict):
-        raise ValueError("periodic_species_or_reference_mismatch")
-    species = network[name]
-    if (
-        not isinstance(binding["system_ref"], str) or not binding["system_ref"].strip()
-        or binding["system_ref"] != row.get("system_ref")
-        or not row.get("static_sources")
-        or "trajectory" not in row
-        or row.get("net_formula") != species["formula"]
-        or type(row.get("charge")) is not int
-        or type(row.get("imaginary_modes")) is not int or row["imaginary_modes"] != 0
-        or not species["sites"] or any(type(v) is not int for v in row["sites"].values())
-        or any(row[k] != species[k] for k in (
-            "sites", "unit", "method_profile", "reference_state", "charge", "temperature_k",
-        ))
-    ):
+    if not isinstance(network, dict):
         raise ValueError("periodic_species_or_reference_mismatch")
     sweep = request.get("condition_sweep", {})
-    if (
-        "g_ev" in species or "potential_response" in request
-        or not isinstance(sweep, dict) or sweep.get("temperatures")
-    ):
+    if "potential_response" in request or not isinstance(sweep, dict) or sweep.get("temperatures"):
         raise ValueError("periodic_free_energy_override")
-    request["species"] = {**network, name: dict(species, g_ev=row["delta_g_ev"])}
-    return request, dict(
-        species=name, system_ref=binding["system_ref"], free_energy=receipt,
+    resolved = dict(network)
+    for name in names:
+        row = states[name]
+        if signed_energy_kind(row) == "electronic":
+            raise ValueError("free_energy_requires_gibbs_basis")
+        if (
+            not isinstance(binding["system_ref"], str) or not binding["system_ref"].strip()
+            or binding["system_ref"] != row.get("system_ref")
+            or not row.get("static_sources") or "trajectory" not in row
+            or not row.get("net_formula") or type(row.get("charge")) is not int
+            or type(row.get("imaginary_modes")) is not int or row["imaginary_modes"] != 0
+            or not isinstance(row.get("sites"), dict) or not row["sites"]
+            or any(type(v) is not int for v in row["sites"].values())
+        ):
+            raise ValueError("periodic_species_or_reference_mismatch")
+        fields = ("sites", "unit", "method_profile", "reference_state", "charge", "temperature_k")
+        identity = dict(formula=row["net_formula"], **{k: row[k] for k in fields})
+        species = network.get(name)
+        if name not in network and isinstance(selected, list):
+            # Explicit opt-in: use the checked surface record, never infer a
+            # reservoir, site inventory, initial coverage or barrier from it.
+            species = dict(identity, evidence=row["evidence"][0])
+        if not isinstance(species, dict):
+            raise ValueError("periodic_species_or_reference_mismatch")
+        if "g_ev" in species:
+            raise ValueError("periodic_free_energy_override")
+        if any(not same_evidence_value(species.get(k), v) for k, v in identity.items()):
+            raise ValueError("periodic_species_or_reference_mismatch")
+        resolved[name] = dict(species, g_ev=row["delta_g_ev"])
+    check_energy_context(states.values())
+    _check_che_origin(receipt, request.get("che"), {row["reference_state"] for row in states.values()})
+    return dict(request, species=resolved), dict(
+        species=selected, system_ref=binding["system_ref"], free_energy=receipt,
         scientific_qualification_passed=False,
     )
 

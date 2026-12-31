@@ -746,6 +746,59 @@ the end states from both initial coverages. A failed point leaves other conditio
 Restore the missing source, mode or barrier before retrying the affected child. This exercise
 does not verify a catalyst, an elementary hydrogenation mechanism or a constant-potential surface.
 
+### Two signed adsorbates from one energy table
+
+A list in `periodic_state.species` selects the full set of surface rows in the
+receipt by name, not by row number. This lets you omit those species from
+`handoff.species`. The solver uses their checked formula, site counts, charge,
+method, temperature, reference and `delta_g_ev`. Keep independent barriers,
+reservoirs and initial populations in the network. To use only a subset, build a
+receipt for just those states, not a mix of competing calculations and past attempts.
+
+For a synthetic check, copy H* in `adsorption-backfill` as H_bridge*. Change both
+state IDs (row and adsorbed point), set the new adsorbed energy to −115.87 eV,
+replace its artifact hash and corresponding evidence entry by 64 lowercase b's,
+and set `delta_static_ev=-0.01`. Use the same support and H₂ reference with
+coefficient −0.5. Add this `che_profile` to the free-energy request:
+
+```json
+{"basis":"cumulative_from_common_reference","reference_ref":"CHE",
+ "reference":{"scale":"RHE","potential_v":0,"ph":7},
+ "conditions":[{"scale":"RHE","potential_v":0.3,"ph":7}],
+ "counts":{"H*":{"electrons":1,"protons":1},"H_bridge*":{"electrons":1,"protons":1}}}
+```
+
+Insert the **entire** successful result in `periodic_state.free_energy` below.
+At 300 K and pH 7, the baseline 0 V vs RHE is −0.4166850053263134 V vs SHE.
+The target here is 0.02 V vs SHE at pH 0. The two baseline energies are −0.01
+and +0.03 eV, **not** the plotted +0.29 and +0.33 eV. Check `rates[].reaction_ev`:
+adsorption is +0.01 eV and the hop is +0.04 eV (reverse barrier 0.58 eV).
+The hop exchanges no reservoir particles. Snapshot coverage is not a turnover rate.
+
+```json mcp=chem_compute_campaign_plan_followups case=signed-surface-pair
+{"task":{"task_id":"two-positions","task_family":"microkinetics","gate_status":"PASS","handoff":{
+ "model":"open","pools":{"M":1},"initial":{"*":1,"H*":0,"H_bridge*":0},
+ "time_s":1,"residual_tolerance_s_inv":1e-8,
+ "periodic_state":{"species":["H_bridge*","H*"],"system_ref":"fixture-h","free_energy":{}},
+ "species":{
+   "*":{"formula":"","charge":0,"sites":{"M":1},"g_ev":0,"evidence":"fixture","temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE"},
+   "H+":{"formula":"H","charge":1,"sites":{},"activity":1,"g_ev":0,"evidence":"fixture","temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE"},
+   "e":{"formula":"","charge":-1,"sites":{},"activity":1,"g_ev":0,"evidence":"fixture","temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE"}},
+ "steps":[
+   {"ts":"tsC","reactants":{"*":1,"H+":1,"e":1},"products":{"H*":1},"forward_barrier_ev":0.65,"connectivity_evidence":"synthetic adsorption","imaginary_modes":1,"temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE"},
+   {"ts":"hop","reactants":{"H*":1},"products":{"H_bridge*":1},"forward_barrier_ev":0.62,"connectivity_evidence":"synthetic diffusion","imaginary_modes":1,"temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE"}],
+ "che":{"temperature_k":300,"reference_ref":"CHE","model":"linear_free_energy",
+   "electron":"e","proton":"H+","transfer_coefficients":{"tsC":0.5},
+   "potential_v":0.02,"ph":0,"potential_reference_v":-0.4166850053263134,"ph_reference":7,
+   "convention":{"potential_scale":"SHE","potential_reference_scale":"SHE"}}
+}}}
+```
+
+If `periodic_che_reference_mismatch` appears, check temperature, reference name,
+reference pH and the physical potential on the stated scale. Do not relabel
+shifted energies or supply a second `g_ev`. For a shared slab or reservoir
+conflict, reconcile the actual static sources before rerunning the pair.
+
 ## Fit and replay kinetic conditions
 
 Resume with the unmodified checkpoint and the same physical conditions. A matching digest alone

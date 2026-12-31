@@ -32,6 +32,7 @@ def interface(tmp_path_factory):
             assert schema["required"]
         spec = call(tool, {"task": {"task_family": "microkinetics", "schema": "condition_sweep"}})
         assert "che" in spec["schema"]["properties"]
+        assert "periodic_state" in spec["schema"]["description"]
 
         def batch(items):
             return call(tool, {"task": {
@@ -299,3 +300,89 @@ def test_partial_receipt_or_second_energy_grid_cannot_replace_bound_evidence(int
     }.items():
         row = result["details"][name]
         assert row["status"] == "BLOCK" and reason in str(row["caveats"]), row
+
+
+def two_positions():
+    args = components()
+    first = args["states"][0]
+    second = deepcopy(first)
+    second.update(state_id="H_bridge*", delta_static_ev=-0.01)
+    second["static_sources"]["adsorbed"].update(
+        artifact_sha256="b" * 64, state_id="H_bridge*", energy_ev=-115.87,
+    )
+    second["evidence"][0] = "b" * 64
+    args["states"].append(second)
+    args["reference_stoichiometry"]["H_bridge*"] = {"H2": -0.5}
+    args["che_profile"] = dict(
+        basis="cumulative_from_common_reference", reference_ref="CHE",
+        reference=dict(scale="RHE", potential_v=0, ph=7),
+        conditions=[dict(scale="RHE", potential_v=0.3, ph=7)],
+        counts={key: dict(electrons=1, protons=1) for key in args["reference_stoichiometry"]},
+    )
+    return args
+
+
+def two_position_network(receipt):
+    net = skill_example(
+        "chem-reaction-kinetics", "chem_compute_campaign_plan_followups", case="signed-surface-pair",
+    )["task"]["handoff"]
+    net["periodic_state"]["free_energy"] = receipt
+    return net
+
+
+def test_multiple_signed_adsorbates_use_baseline_once_and_check_shared_references(interface):
+    batch, free = interface
+    receipt = free(two_positions())
+    assert receipt["che_profile"]["series"][0]["energies_ev"] == pytest.approx([0.29, 0.33])
+    net = two_position_network(receipt)
+    reply = batch([item("both", net, "microkinetics")])["details"]["both"]
+    assert reply["status"] == "ok", reply["caveats"]
+    prediction, = reply["required_followups"]
+    assert prediction["periodic_state"]["free_energy"] == receipt
+    assert prediction["species"]["H*"]["g_ev"] == pytest.approx(-0.01)
+    assert prediction["species"]["H_bridge*"]["g_ev"] == pytest.approx(0.03)
+    rates = {step["ts"]: step for step in prediction["rates"]}
+    assert rates["tsC"]["reaction_ev"] == pytest.approx(0.01)
+    assert rates["hop"]["reaction_ev"] == pytest.approx(0.04)
+    assert rates["hop"]["reverse_barrier_ev"] == pytest.approx(0.58)
+    assert sum(prediction["coverage"].values()) == pytest.approx(1)
+    issues = {
+        "ph": "periodic_che_reference_mismatch",
+        "voltage": "periodic_che_reference_mismatch",
+        "temperature": "periodic_che_reference_mismatch",
+        "duplicate": "periodic_free_energy_receipt_required",
+        "overwrite": "periodic_free_energy_override",
+        "foreign": "periodic_species_or_reference_mismatch",
+        "reused": "site_static_frame_reused",
+        "support": "site_static_source_mismatch",
+    }
+    jobs = []
+    for case in issues:
+        data = deepcopy(net)
+        binding = data["periodic_state"]
+        second = binding["free_energy"]["rows"][1]
+        if case == "ph":
+            data["che"]["ph_reference"] = 0
+        elif case == "voltage":
+            data["che"]["potential_reference_v"] = 0
+        elif case == "temperature":
+            data["che"]["temperature_k"] = 310
+        elif case == "duplicate":
+            binding["species"].append("H*")
+        elif case == "overwrite":
+            data["species"]["H_bridge*"] = {"g_ev": 0.33}
+        elif case == "foreign":
+            data["species"]["H_bridge*"] = dict(prediction["species"]["H_bridge*"], formula="O")
+            del data["species"]["H_bridge*"]["g_ev"]
+        elif case == "reused":
+            sha = receipt["rows"][0]["evidence"][0]
+            second["evidence"][0] = second["static_sources"]["adsorbed"]["artifact_sha256"] = sha
+        elif case == "support":
+            for role in ("adsorbed", "support"):
+                second["static_sources"][role]["energy_ev"] += 1
+        jobs.append(item(case, data, "microkinetics"))
+    jobs.append(item("restored", net, "microkinetics"))
+    checked = batch(jobs)["details"]
+    for case, reason in issues.items():
+        assert checked[case]["status"] == "BLOCK" and reason in str(checked[case]["caveats"]), checked[case]
+    assert checked["restored"]["required_followups"] == [prediction]

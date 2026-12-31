@@ -77,6 +77,14 @@ class SweepPage(Input):
 
 
 class SweepNetwork(OpenNetwork):
+    """Resolved open network for independent conditions.
+
+    Before validation the microkinetics handoff can take periodic_state with
+    system_ref, a complete free_energy receipt and species (one name, or a
+    list matching all its surface states). List mode can supply absent surface
+    records. Use reference rows, not shifted plot energies; omit bound g_ev.
+    """
+
     che: Conditions | None = None
     potential_response: PotentialResponse | None = None
     condition_sweep: SweepGrid
