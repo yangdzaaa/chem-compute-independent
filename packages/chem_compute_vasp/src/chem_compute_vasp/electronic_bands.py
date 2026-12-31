@@ -338,7 +338,9 @@ def preview(run, request):
         },
         "submitted": False,
         "mode": "preview",
-        "policy": "static.aimd_frame.v1" if aimd else "static.gamma.v1",
+        "policy": "static.aimd_frame.v1" if aimd else (
+            "static.reciprocal_line.v1" if target == "bands" else "static.gamma.v1"
+        ),
     }
 
 
@@ -889,7 +891,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v10"
+                version = "analysis_bands.v11"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

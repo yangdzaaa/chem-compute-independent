@@ -370,6 +370,11 @@ _GROUP_RELAXATION_SCF_DEFAULTS = {"NELMIN": "5", "NELM": "200"}
 
 
 FINITE_DIFFERENCE_PROFILE = "vasp.gamma_finite_difference.v1"
+METHOD_DEFAULT_VERSIONS = {
+    "phonon": FINITE_DIFFERENCE_PROFILE,
+    "dos": "vasp.mesh_dos.v1",
+    "band": "vasp.fixed_density_line.v1",
+}
 
 
 INCAR_PROFILE_DEFAULTS: dict[str, dict[str, str]] = {

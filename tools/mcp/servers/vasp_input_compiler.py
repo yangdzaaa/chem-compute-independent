@@ -44,8 +44,8 @@ from chem_mcp_shared import (
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
 from servers.structure_poscar import strip_poscar_velocity_block
 from servers.vasp_incar_profiles import (
-    FINITE_DIFFERENCE_PROFILE,
     INCAR_PROFILE_DEFAULTS,
+    METHOD_DEFAULT_VERSIONS,
     VASP_TASK_FAMILY_MATRIX,
 )
 
@@ -889,8 +889,10 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     use_fd_profile = profile == "phonon" and not (
         "IBRION" in overrides or arguments.get("vaspkit_incar_template")
     )
+    method_defaults = None if arguments.get("vaspkit_incar_template") else METHOD_DEFAULT_VERSIONS.get(profile)
     if profile == "phonon" and not use_fd_profile:
         defaults.clear()
+        method_defaults = None
     defaults.update(overrides)
     if profile == "band" and defaults.get("ICHARG") not in {"10", "11", "12"}:
         return {"status": "BLOCK", "blockers": ["line_mode_requires_fixed_density"], "files_written": False}
@@ -940,7 +942,7 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
             [
                 f"method_profile: {profile}",
                 f"task_family: {family}",
-                *([f"method_defaults: {FINITE_DIFFERENCE_PROFILE}"] if use_fd_profile else []),
+                *([f"method_defaults: {method_defaults}"] if method_defaults else []),
                 "acceptance_tool: vasp_acceptance_check" if native_frequency else "acceptance_tool: vasp_acceptance_by_family",
                 "postprocess_route_tool: vasp_postprocess_route",
             ]
@@ -1081,7 +1083,7 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         "workdir": str(workdir),
         "task_family": family,
         "profile": profile,
-        **({"method_defaults": FINITE_DIFFERENCE_PROFILE} if use_fd_profile else {}),
+        **({"method_defaults": method_defaults} if method_defaults else {}),
         **({"displacement_review": review} if review else {}),
         "required_inputs": matrix["required_inputs"],
         "expected_outputs": ["OUTCAR", "OSZICAR"] if native_frequency else matrix["expected_outputs"],

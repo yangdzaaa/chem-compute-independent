@@ -33,6 +33,7 @@ def test_followup_preserves_spin_and_path():
     )
     path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
     result = preview(run, dict(target="bands", kpath=path))
+    assert result["policy"] == "static.reciprocal_line.v1"
     assert "LSORBIT = True" in result["inputs"]["INCAR"]
     assert "ICHARG = 11" in result["inputs"]["INCAR"]
     assert "EDIFFG" not in result["inputs"]["INCAR"]

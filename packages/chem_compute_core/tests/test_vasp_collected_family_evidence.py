@@ -452,6 +452,8 @@ def test_preflight_distinguishes_band_and_scf_dos(route, tmp_path):
     args = dict(task_family="band", line_path=["G 0 0 0", "X 0.5 0 0"], write=False)
     compiled = route("vasp_input_bundle_compile", tmp_path, **args)
     assert compiled["profile"] == "band", compiled
+    assert compiled["method_defaults"] == "vasp.fixed_density_line.v1"
+    assert plan["recommendation"]["incar"]["ICHARG"]["source"] == compiled["method_defaults"]
     for name in ("INCAR", "KPOINTS", "runbook.md"):
         (tmp_path / name).write_text(compiled["files"][name]["content"])
     incar = Incar.from_file(tmp_path / "INCAR")

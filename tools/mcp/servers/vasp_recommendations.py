@@ -20,8 +20,8 @@ from chem_compute_vasp.periodic_sampling import boundary_geometry, periodic_flag
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.vasp_incar_profiles import (
-    FINITE_DIFFERENCE_PROFILE,
     INCAR_PROFILE_DEFAULTS,
+    METHOD_DEFAULT_VERSIONS,
     VASP_TASK_FAMILY_MATRIX,
 )
 
@@ -805,7 +805,7 @@ def vasp_recommend_incar_settings(family: str, method_profile: str, system_type:
     return {
         key: {
             "recommended": defaults[key],
-            "source": FINITE_DIFFERENCE_PROFILE if profile == "phonon" else "method_profile_defaults",
+            "source": METHOD_DEFAULT_VERSIONS.get(profile, "method_profile_defaults"),
             "requires_review": True,
         }
         for key in ordered_keys
