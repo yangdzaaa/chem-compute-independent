@@ -152,6 +152,77 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
     )
 
 
+def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
+    """Only overlay equal physical shell definitions, never interpolate discrete states."""
+    groups: dict[tuple[float, bool], list[Record]] = {}
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(
+        [
+            "condition",
+            "cutoff_nm",
+            "inclusive",
+            "neighbors",
+            "weighting",
+            "probability",
+            "replica_sem",
+            "replicas",
+        ]
+    )
+    for i, row in enumerate(rows):
+        data = row.get("coordination_population")
+        if not data:
+            continue
+        cutoff = data["cutoff_nm"]
+        inclusive = data["inclusive"]
+        points = []
+        for n, p, sem in zip(data["neighbors"], data["mean"], data["sem"], strict=True):
+            writer.writerow(
+                [row["label"], cutoff, inclusive, n, row["weighting"], p, sem, row["replica_count"]]
+            )
+            points.append(dict(x=n, y=p, error=sem, point_id=f"condition-{i}-count-{n}"))
+        groups.setdefault((cutoff, inclusive), []).append(
+            dict(
+                dataset_id=f"condition-{i}",
+                label=row["label"] + (" (replica SEM)" if data["sem_kind"] == "replica" else ""),
+                x_unit="1",
+                y_unit="1",
+                points=points,
+                style=dict(width_pt=1.4),
+                source=dict(
+                    engine="md_analysis_interface",
+                    source_sha256=row["profile_sha256"],
+                    source_ref={"file": row["profile_file"]},
+                    data_note="Observed atom counts at the original cutoff. Unobserved counts are not excluded states. Check selections and independence.",
+                ),
+            )
+        )
+    if not groups:
+        return []
+    files = [("coordination-population.csv", stream.getvalue().encode())]
+    for idx, ((cutoff, inclusive), datasets) in enumerate(groups.items()):
+        slug = "coordination-population" + (f"-{idx}" if len(groups) > 1 else "")
+        relation = "<=" if inclusive else "<"
+        plot = ScientificPlot.model_validate(
+            dict(
+                figure_id=slug,
+                kind="bar",
+                title=f"Neighbors: r {relation} {cutoff} nm ({rows[0]['weighting']})",
+                x_axis=dict(label="Atom neighbors per reference", unit="1"),
+                y_axis=dict(label="Probability", unit="1"),
+                style=_style() | {"show_legend": True},
+                datasets=datasets,
+            )
+        )
+        files.extend(
+            [
+                (slug + ".plot.json", plot.model_dump_json().encode()),
+                (slug + ".png", render_plot(plot, dpi=160)),
+            ]
+        )
+    return files
+
+
 def _csv(rows: list[Record]) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
@@ -364,6 +435,8 @@ def compare_profiles(
             files.extend(hydrogen_files(rows))
         elif not motion_only:
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
+        if radial:
+            files.extend(_population_files(rows))
         names = ("g_r", "coordination") if radial else ("C", "N")
         for key in () if motion_only or hydrogen else names:
             plot = _plot(rows, key)

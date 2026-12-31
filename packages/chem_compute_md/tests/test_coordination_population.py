@@ -112,3 +112,79 @@ def test_resumed_coordination_and_indexed_examples(tmp_path, monkeypatch):
     assert [r["frame"] for r in replay["indexed_snapshots"]] == frames
     for record in replay["indexed_snapshots"]:
         np.testing.assert_allclose(record["xyz_nm"], XYZ[record["frame"]])
+
+
+def test_saved_weighted_distribution_and_grouped_bars(tmp_path, monkeypatch):
+    import csv
+    import hashlib
+    import json
+
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_profile_statistics import capture_profile
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _fixture(tmp_path)
+    args["rdf_sites"]["coordination_cutoff_nm"] = 0.5
+
+    def call(**options):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool=TOOL,
+                arguments=dict(project_root=str(tmp_path), **options),
+            )
+        )
+
+    response = call(
+        **args,
+        seed=5,
+        replicas=[dict(seed=9, paths=[str(tmp_path / "other.trr")])],
+        execute=True,
+        profile_report=dict(destination="first", label="Pair"),
+    )
+    assert response["status"] == "ok", str(response)[:700]
+    first = response["result"]["profile_report"]["conditions"][0]
+    # Native occupancies: [2,0,2,2] and [2,1,0,2] at t = 0,0.25,1,1.5 ps.
+    assert first["coordination_population"]["mean"] == pytest.approx([0.25, 0.125, 0.625])
+    saved = [dict(label="Pair", path="first/profile-0.json", sha256=first["profile_sha256"])]
+
+    def archive(label, data):
+        payload = json.dumps(data).encode()
+        name = label + ".json"
+        (tmp_path / name).write_bytes(payload)
+        return dict(label=label, path=name, sha256=hashlib.sha256(payload).hexdigest())
+
+    for label, cutoff in [("Single", 0.5), ("Inclusive", 0.75)]:
+        args["rdf_sites"]["coordination_cutoff_nm"] = cutoff
+        profile = capture_profile(analyze_segments(**args))
+        saved.append(archive(label, profile))
+    for path in [*tmp_path.glob("*.trr"), tmp_path / "sites.gro"]:
+        path.unlink()
+    response = call(
+        saved_profiles=saved,
+        profile_weighting="elapsed",
+        profile_edges_nm=[0.0, 0.75],
+        execute=True,
+        profile_report=dict(destination="replay"),
+    )
+    assert response["status"] == "ok", str(response)[:800]
+    summary = response["result"]["profile_report"]["conditions"]
+    a, b, c = [item["coordination_population"] for item in summary]
+    native = np.array([[0.75, 0.0, 0.75], [0.5, 0.75, 0.25]]) / 1.5
+    np.testing.assert_allclose(a["mean"], native.mean(axis=0))
+    np.testing.assert_allclose(a["sem"], np.abs(native[0] - native[1]) / 2)
+    assert b["sem"] == [None, None] and c["inclusive"]
+    folder = tmp_path / "replay"
+    with (folder / "coordination-population.csv").open() as handle:
+        table = [r for r in csv.DictReader(handle) if r["condition"] == "Pair"]
+    assert [int(r["neighbors"]) for r in table] == [0, 1, 2]
+    assert [float(r["probability"]) for r in table] == pytest.approx(a["mean"])
+    graph = json.loads((folder / "coordination-population-0.plot.json").read_text())
+    assert graph["kind"] == "bar" and len(graph["datasets"]) == 2
+    assert [x["error"] for x in graph["datasets"][0]["points"]] == pytest.approx(a["sem"])
+    assert (folder / "coordination-population-1.png").read_bytes().startswith(b"\x89PNG")
+    profile["replicas"][0]["rdf"]["coordination_population"]["states"][0]["site_frames"] += 1
+    assert call(saved_profiles=[archive("bad", profile)])["status"] != "ok"

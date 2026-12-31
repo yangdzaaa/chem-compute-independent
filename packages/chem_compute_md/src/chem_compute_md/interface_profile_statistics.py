@@ -217,6 +217,59 @@ def _single(
     )
 
 
+def _population(runs: list[Record], weighting: str, edges: Vector, pairs: int, nref: int) -> Record:
+    """Use original exposure, even when plotting a coarser RDF grid."""
+    original = runs[0]["rdf"]["coordination_population"]
+    cutoff = original["cutoff_nm"]
+    if cutoff not in edges[1:]:
+        raise ValueError("coordination cutoff must be an original RDF upper edge")
+    index = int(np.searchsorted(edges, cutoff)) - 1
+    inclusive = bool(cutoff == edges[-1])
+    elapsed = weighting == "elapsed"
+    probabilities = []
+    for run in runs:
+        radial = run["rdf"]
+        population = radial["coordination_population"]
+        if population["cutoff_nm"] != cutoff or population["inclusive"] != inclusive:
+            raise ValueError("coordination cutoffs differ between replicas or RDF support")
+        stats = radial["elapsed"] if elapsed else radial
+        total = nref * (stats["duration_ps"] if elapsed else run["frames"])
+        values: dict[int, float] = {}
+        for state in population["states"]:
+            number = state["neighbors"]
+            observed = state["site_ps" if elapsed else "site_frames"]
+            if (
+                type(number) is not int
+                or not 0 <= number <= pairs // nref
+                or number in values
+                or not 0 <= observed <= total * (1 + 1e-10)
+                or (not elapsed and type(observed) is not int)
+            ):
+                raise ValueError("invalid coordination count or exposure")
+            values[number] = observed / total
+        if not np.isclose(sum(values.values()), 1, rtol=1e-9, atol=1e-12) or not np.isclose(
+            sum(n * p for n, p in values.items()),
+            stats["coordination"][index],
+            rtol=1e-9,
+            atol=1e-12,
+        ):
+            raise ValueError("coordination population inconsistent with native RDF counts")
+        probabilities.append(values)
+    numbers = sorted({n for p in probabilities for n in p})
+    samples = np.asarray([[p.get(n, 0.0) for n in numbers] for p in probabilities])
+    count = len(samples)
+    return dict(
+        cutoff_nm=cutoff,
+        inclusive=inclusive,
+        neighbors=numbers,
+        mean=samples.mean(axis=0).tolist(),
+        sem=(samples.std(axis=0, ddof=1) / np.sqrt(count)).tolist()
+        if count > 1
+        else [None] * len(numbers),
+        sem_kind="replica" if count > 1 else "unavailable",
+    )
+
+
 def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None) -> Record:
     from .bulk_rdf import curves
 
@@ -270,6 +323,8 @@ def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None
         ordered_pairs_per_frame=pairs,
         same_group=source["same_group"],
     )
+    if any("coordination_population" in run["rdf"] for run in runs):
+        result["coordination_population"] = _population(runs, weighting, edges, pairs, nref)
     for key in ("g_r", "coordination"):
         values = np.asarray([row[key] for row in members])
         result[key] = dict(
