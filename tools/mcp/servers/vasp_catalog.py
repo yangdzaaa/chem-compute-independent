@@ -1409,7 +1409,10 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                             },
                             "locpot_windows": _vacuum_windows(),
                             "locpot_component": {"enum": ["scalar", "spin_up", "spin_down"]},
-                            "max_range_ev": {"type": "number", "minimum": 0},
+                            "max_range_ev": {
+                                "type": "number", "minimum": 0,
+                                "description": "Required for varying LOCPOT windows. Without it, only numerically constant windows (1e-10 eV from the voltage fit resolution plus roundoff) may enter a fit.",
+                            },
                             "points": {
                                 "type": "array",
                                 "minItems": 2,

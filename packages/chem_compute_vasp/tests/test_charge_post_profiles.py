@@ -238,3 +238,55 @@ def test_shifted_vacuum_windows_keep_the_same_native_planes(tmp_path, charge):
     # of the lower bound beyond the grid knot must not be snapped back.
     assert observe(.1, [0, .2])["sides"]["lower"]["work_function_ev"] == pytest.approx(4.5)
     assert observe(.1, [.200000001, .5])["sides"]["lower"]["work_function_ev"] == pytest.approx(3.5)
+
+
+def test_charge_fit_uses_only_screened_windows_and_reports_the_failed_point(tmp_path, charge):
+    points = [dict(charge_e=n, outcar=f"out{n}", locpot=f"pot{n}") for n in range(3)]
+    options = dict(points=points, vacuum_side="upper", reference_energy_ev=4.5, target_potential_v=2.,
+                   locpot_windows={"lower": [0, .25], "upper": [.75, 1]})
+
+    def potential(n, span):
+        profile = PROFILE.copy()
+        profile[0] += 1.5  # the unselected face is not a plateau
+        profile[-1] += span
+        (tmp_path / f"pot{n}").write_bytes(native_field(
+            [profile.transpose(1, 2, 0) + n], cell=CELL[[1, 2, 0]], positions=".25 .5 .5",
+        ))
+
+    def run(**extra):
+        return charge(tmp_path, "fixed_charge_series", **options, **extra)
+
+    for n in range(3):
+        potential(n, 1e-10)
+        (tmp_path / f"out{n}").write_text(
+            outcar(1.5-n/2).replace("5 0 0\n 3 4 0\n 0 0 2", "3 4 0\n 0 0 2\n 5 0 0")
+            .replace("NGXF = 8", "NGXF = 2").replace("NGZF = 2", "NGZF = 8")
+        )
+    flat = run()
+    assert flat["fit_available"] and flat["target"]["estimated_charge_e"] == pytest.approx(2/3)
+    point = flat["points"][0]
+    assert point["lower_vacuum_ev"] is None
+    assert point["locpot_review"]["max_range_ev"] is None
+    assert point["locpot_review"]["series_point_separation_v"] == 1e-10
+    assert 1e-10 <= point["locpot_review"]["sides"]["upper"]["numerical_resolution_ev"] < 1.001e-10
+    assert point["locpot_review"]["sides"]["lower"]["window_mean_ev"] == 5.75
+    assert point["locpot_review"]["sides"]["upper"]["range_review"] == "numerically_constant"
+    assert run(max_range_ev=0)["reason"] == "nonflat_vacuum_window:upper"
+
+    potential(2, 4.)
+    rejected = run()
+    assert rejected["status"] == "BLOCK" and rejected["reason"] == "locpot_max_range_required:upper"
+    assert not rejected["fit_available"] and "fit" not in rejected and "target" not in rejected
+    failed = rejected["failed_point"]
+    assert failed["charge_e"] == 2 and failed["vacuum_source"] == str(tmp_path / "pot2")
+    side = failed["locpot_review"]["sides"]["upper"]
+    assert side["window_mean_ev"] == 11 and side["range_ev"] == 4
+    assert side["work_function_ev"] is None and side["vacuum_ev"] is None
+    assert side["profile_slice_0based"] == [6, 8] and side["range_review"] == "tolerance_required"
+    assert run(max_range_ev=.05)["reason"] == "nonflat_vacuum_window:upper"
+
+    potential(2, .01)
+    accepted = run(max_range_ev=.05)
+    assert accepted["fit_available"]
+    assert accepted["points"][2]["locpot_review"]["max_range_ev"] == .05
+    assert accepted["points"][2]["locpot_review"]["sides"]["upper"]["range_review"] == "explicit_range_passed"

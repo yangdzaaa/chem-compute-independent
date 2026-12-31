@@ -1214,6 +1214,8 @@ Read `distance_angstrom` and `planar_potential_ev` together. The distance follow
 
 For two-channel LOCPOT choose `component` explicitly (`spin_up` or `spin_down`), and treat the result as channel-specific. Four-channel spinor potentials need separate interpretation. In a fixed-charge series use `locpot_component` and supply every point's own potential and fractional c-axis windows. Reusing one LOCPOT across charges does not establish independent vacuum levels. A supplied fallback is unused when native OUTCAR levels suffice unless explicitly selecting a spin channel.
 
+定电荷序列用 LOCPOT 补读时，先按目标精度指定 `max_range_ev`。省略时仅按拟合区分相邻电位点的数值精度（1e−10 V，对单电子对应 1e−10 eV，加首尾浮点末位误差）判断数值相同（`numerically_constant`）。这不是文件打印精度声明或物理真空判据。显式容差优先，`explicit_range_passed` 仅说明通过该跨度检查。被拒窗口只保留 `window_mean_ev` 等原始统计，不把它作为该面的真空能。若所选面不合格，`fit_available=false`，按 `failed_point` 中的 OUTCAR、LOCPOT 路径和 `locpot_review.sides` 的窗口，用 `work_function`、`axis="c"` 复查。不要为通过检查而直接放宽容差。
+
 ### Density cross-check and data sets
 
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.

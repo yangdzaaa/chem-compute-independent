@@ -99,6 +99,11 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             "frame": summary["final_ionic_step"], "input_cell": summary["initial_geometry"]["cell_ang"]}
 
 
+# Same numerical separation as the series fit and interpolation below.
+# An energy per electron in eV has the same numeric difference in volts.
+_SERIES_POINT_SEPARATION_V = 1e-10
+
+
 def _potential_profile(
     point: dict[str, Any], locpot: Path, *, axis: str, component: str,
     windows: dict[str, list[float]], origin: float, max_range: float | None, clearance: float = 0,
@@ -184,6 +189,11 @@ def _potential_profile(
         gap = float(min(distances) * height)
         vacuum = float(selected.mean()) if selected.size else None
         span = float(np.ptp(selected)) if selected.size else None
+        # Allow a final-place error at each end of the range; this is not
+        # a physical plateau tolerance or a claim about file print precision.
+        resolution = _SERIES_POINT_SEPARATION_V + (
+            2 * math.ulp(float(np.max(np.abs(selected)))) if selected.size else 0.
+        )
         reason = None
         if gap < clearance - 1e-8 or (side == "upper" and ions.max() >= lo - 2 * math.ulp(1.)):
             reason = "vacuum_window_overlaps_or_too_close_to_slab"
@@ -191,16 +201,28 @@ def _potential_profile(
             reason = "insufficient_vacuum_planes"
         elif span is not None and max_range is not None and span > max_range:
             reason = "nonflat_vacuum_window"
+        elif span is not None and max_range is None and span > resolution:
+            reason = "locpot_max_range_required"
         sides[side] = {
             "window": [lo, hi], "planes": int(selected.size), "clearance_angstrom": gap,
             "profile_slice_0based": [start, stop],
-            "range_ev": span, "vacuum_ev": vacuum, "reason": reason,
+            "range_ev": span, "window_mean_ev": vacuum, "reason": reason,
+            **({"numerical_resolution_ev": resolution} if max_range is None else {}),
+            "vacuum_ev": vacuum if not reason else None,
+            "range_review": (
+                "tolerance_required" if reason == "locpot_max_range_required" else
+                "rejected" if reason else "numerically_constant" if max_range is None else "explicit_range_passed"
+            ),
             "work_function_ev": vacuum - point["fermi"] if not reason and vacuum is not None else None,
         }
     return {
         **geometry, **identity, "grid": list(shape), "component": component,
         "outcar_sha256": point["sha256"], "fermi_energy_ev": point["fermi"],
         "origin_fraction": origin, "max_range_ev": max_range, "sides": sides,
+        **({
+            "numerical_resolution_basis": "series_point_separation_per_electron_plus_two_endpoint_ulps",
+            "series_point_separation_v": _SERIES_POINT_SEPARATION_V,
+        } if max_range is None else {}),
         "potential_definition": "ionic_hartree" if ionic_hartree else "total_local" if total_local else None,
         "source_pairing": "caller_supplied", "vacuum_density_checked": False,
         "outcar_lattice_checked": cell is not None, "outcar_positions_checked": bool(xyz),
@@ -289,7 +311,19 @@ def fixed_charge_work_function_series(
             sides = evidence["sides"]
             for side, result in sides.items():
                 if result["reason"] and vacuum_side in (side, "mean"):
-                    raise ValueError(result["reason"] + ":" + side)
+                    return {
+                        "status": "BLOCK", "blockers": ["fixed_charge_series_analysis_failed"],
+                        "reason": result["reason"] + ":" + side,
+                        "fit_available": False, "constant_potential_verified": False,
+                        "failed_point": {
+                            "charge_e": charge, "source_outcar": str(path), "vacuum_source": str(locpot),
+                            "side": side, "locpot_review": evidence,
+                        },
+                        "next_action": (
+                            "Review this point's c-axis profile with work_function. Check the vacuum "
+                            "window and supply a justified max_range_ev before fitting."
+                        ),
+                    }
             upper = sides.get("upper", {}).get("vacuum_ev")
             lower = sides.get("lower", {}).get("vacuum_ev")
             vacuum_source = str(locpot)
@@ -315,7 +349,7 @@ def fixed_charge_work_function_series(
         neutral = counts[0]
     charges = np.asarray([row["charge_e"] for row in rows])
     potentials = np.asarray([row["potential_v"] for row in rows])
-    if len(set(charges)) < 2 or not np.isfinite(potentials).all() or np.ptp(potentials) < 1e-10:
+    if len(set(charges)) < 2 or not np.isfinite(potentials).all() or np.ptp(potentials) < _SERIES_POINT_SEPARATION_V:
         raise ValueError("distinct_fixed_charge_and_potential_points_required")
     slope, intercept = np.polyfit(potentials, charges, 1)
     residual = np.sum((charges - (slope * potentials + intercept)) ** 2)
@@ -337,7 +371,7 @@ def fixed_charge_work_function_series(
             raise ValueError("invalid_charge_curve_uncertainty_or_tolerance")
         order = np.argsort(potentials)
         v, q = potentials[order], charges[order]
-        if np.any(np.diff(v) < 1e-10) or not (np.all(np.diff(q) > 0) or np.all(np.diff(q) < 0)):
+        if np.any(np.diff(v) < _SERIES_POINT_SEPARATION_V) or not (np.all(np.diff(q) > 0) or np.all(np.diff(q) < 0)):
             raise ValueError("target_requires_monotone_charge_potential_series")
         targets = []
         for requested in curve["target_potentials_v"]:
@@ -373,7 +407,7 @@ def fixed_charge_work_function_series(
         differences = np.diff(charges[order])
         if not ordered[0] <= target_potential_v <= ordered[-1]:
             raise ValueError("target_potential_outside_observed_range")
-        if np.any(np.diff(ordered) < 1e-10) or not (np.all(differences > 0) or np.all(differences < 0)):
+        if np.any(np.diff(ordered) < _SERIES_POINT_SEPARATION_V) or not (np.all(differences > 0) or np.all(differences < 0)):
             raise ValueError("target_requires_monotone_charge_potential_series")
         target["target"] = {
             "potential_v": target_potential_v,
@@ -388,7 +422,7 @@ def fixed_charge_work_function_series(
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
         "observed_settings": series_context, "charge_binding": "caller_supplied",
         "neutral_electron_count": neutral, "charge_sign": "positive_removes_electrons",
-        "locpot_fractional_c_windows": windows,
+        "locpot_fractional_c_windows": windows, "fit_available": True,
         "fit": {
             "slope_e_per_v": float(slope), "intercept_e": float(intercept),
             "zero_charge_potential_v": float(-intercept / slope) if abs(slope) >= 1e-12 else None,
