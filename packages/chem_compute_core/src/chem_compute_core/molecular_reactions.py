@@ -1059,7 +1059,7 @@ def _saved_followups(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Read a complete linked inventory. Thermal readers still check every source."""
     selected = species["followup_summary"]
-    if (not model.get("ensemble_only") or "conformers" in species or not isinstance(selected, dict)
+    if ("conformers" in species or not isinstance(selected, dict)
             or set(selected) != {"path", "expected_sha256", "use_single_point"}
             or not isinstance(selected["path"], str) or not selected["path"]):
         raise ValueError("exclusive_ensemble_followup_summary_required")
@@ -1141,11 +1141,11 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         raise ValueError("thermal_temperature_selection_requires_orca_ensemble")
     if type(only) is not bool or (only and p.get("reactions", []) != []):
         raise ValueError("ensemble_only_excludes_reaction_definitions")
-    if only and (not p.get("species") or any(
+    if (only and not p.get("species")) or any(
         spec.get("role") != "minimum" or not spec.get("smiles")
         or not finite(spec.get("rmsd_angstrom")) or spec["rmsd_angstrom"] <= 0
-        for spec in p["species"].values()
-    )):
+        for spec in p["species"].values() if only or "followup_summary" in spec
+    ):
         raise ValueError("ensemble_only_requires_minima_smiles_and_rmsd")
     temperature = p["temperature_k"]
     if (
@@ -1259,6 +1259,9 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         geometries = []
         align = None
         followup = None
+        # A saved minimum keeps the same task, symmetry and route checks
+        # when used as a reactant or product instead of a standalone study.
+        population = only or "followup_summary" in spec
         if "followup_summary" in spec:
             inventory, followup = _saved_followups(engine, p, spec, snapshot)
         else:
@@ -1281,7 +1284,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 tasks: dict[str, dict[str, Any]] = {}
-                if only:
+                if population:
                     conf = dict(conf)
                     for role in ("stationary", "optimization", "single_point"):
                         origin = conf if role == "stationary" else conf.get(role)
@@ -1342,7 +1345,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 if "smiles" in spec:
                     z, positions = record["frames"][-1]
                     checked = _checked_geometry(z, positions, spec, conf.get("atom_map", list(range(len(z)))))
-                    if only and checked["smiles"] != spec["smiles"]:
+                    if population and checked["smiles"] != spec["smiles"]:
                         # Canonicalization may change the original atom order.
                         row["input_smiles"] = spec["smiles"]
                     row.update(
@@ -1353,7 +1356,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     ordered = [positions[j] for j in checked["atom_map"]]
                     record["frames"][-1] = (checked["atomnos"], ordered)
                     for previous, other in geometries:
-                        if only:
+                        if population:
                             if align is None:
                                 align = _symmetry_alignment(spec["smiles"], expected_masses)
                             distance, permutation = align(ordered, other)
@@ -1553,7 +1556,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                             raise ValueError("ts_irc_origin_mismatch")
                     if overlap_limit is not None:
                         project_irc_mode(engine, row, record, conf, overlap_limit, reader, snapshot)
-                _population_routes(engine, row, compare_dispersion=only)
+                _population_routes(engine, row, compare_dispersion=population)
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append((i, ordered))
@@ -1569,7 +1572,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         # Compare independently at each level. A correlated SP may legitimately
         # use a different dispersion treatment from the thermal calculation.
         used = [r for r in rows if r["status"] == "used"]
-        if only:
+        if population:
             corrections = {identity([r["route_corrections"], r.get("single_point", {}).get("route_corrections")])
                            for r in used}
             conflict = "mixed_conformer_route_corrections"

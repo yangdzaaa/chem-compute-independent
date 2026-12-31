@@ -6601,3 +6601,159 @@ def test_selected_optimization_only_sp_reopens_no_frequency_or_thermal_claim(ana
     assert call(**request)["status"] == "blocked"
     parent.write_text(parent.read_text() + "\n")
     assert call(**review)["followup_review"]["reason"] == "optimization_source_revision_mismatch"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_archived_minima_feed_same_irc_composite_profile(analysis, engine):
+    from chem_compute_core.molecular_reactions import KJ
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    stem = "archived-profile-" + engine
+    thermal = batch(root, engine)["parameters"]
+    high = dict(method="MP2", basis="def2-TZVP", environment="gas")
+    corrected = deepcopy(thermal)
+    corrected["single_point_model"] = dict(high, max_rmsd_angstrom=0.001)
+    review = _example(engine, "thermal_sources")
+    parent, _, point = review["parameters"]["sources"]
+    archives = {}
+    for role, x, energy, smiles in [
+        ("reactant", "1.08", -112.60, "[CH].[O]"),
+        ("product", "1.85", -112.62, "[C].[OH]"),
+        ("ts", "1.4", -112.59, None),
+    ]:
+        tag = role[0] * 64
+        if smiles:
+            origin = root / (role + ".out")
+            text = origin.read_text().replace("def2-SVP", "def2-SVP Opt Freq")
+            if engine == "orca":
+                text = text.replace(
+                    "FINAL SINGLE POINT ENERGY -112.5\nTemperature", "Temperature"
+                ).replace(
+                    "VIBRATIONAL FREQUENCIES",
+                    "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+                    "*** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY -112.5\n"
+                    "OPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES",
+                )
+            origin.write_text(text)
+            review["parameters"]["sources"] = [dict(parent, path=origin.name)]
+            ref = call(**review)["rows"][0]["thermal_source"]
+            setup = _example(engine, "optimized_inputs")
+            setup["output_stem"] = stem + "-" + role
+            opts = setup["parameters"]
+            opts.pop("spin_tolerance")
+            opts.update(smiles=smiles, optimization_source=ref, followup_kind="single_point")
+            job = call(**setup)
+            assert job["status"] == "complete", job
+            (candidate,) = job["candidates"]
+            tag = candidate["candidate_id"]
+        (_, _, sample), geometry, _ = _outputs(engine, tag)
+        if engine == "gaussian":
+            frame = geometry.replace("1 8 0 0 0 0", "1 6 0 0 0 0\n 2 8 0 2.8 0 0").replace(
+                "2 1 0 0.97", f"3 1 0 {x}"
+            )
+        else:
+            frame = geometry.replace(" O 0 0 0", " C 0 0 0\n O 2.8 0 0").replace("0.97", x)
+        sp = root / f"{stem}-{role}.out"
+        sp.write_text(
+            sample.replace(geometry, frame).replace("-75.2", str(energy)).replace("-75.0", "-112.5")
+        )
+        if not smiles:
+            review["parameters"]["sources"] = [dict(point, path=sp.name)]
+            corrected["species"]["ts"]["conformers"][0]["single_point"] = call(**review)["rows"][0][
+                "thermal_source"
+            ]
+            continue
+        saved = call(
+            operation="output_summaries",
+            output_path=stem + "-" + role + ".json",
+            parameters=dict(
+                sources=[dict(candidate["review_sources"]["single_point"], path=sp.name)],
+                include_thermal_sources=True,
+                followup_review=dict(
+                    candidates=[candidate],
+                    degeneracies={tag: 1},
+                    max_rmsd_angstrom=0.001,
+                    use_optimization_frequencies=True,
+                ),
+            ),
+        )
+        assert saved["followup_status"] == "linked", saved
+        archives[role] = saved
+        for name, model in (("thermal", thermal), ("corrected", corrected)):
+            member = saved["ensemble_templates"][name]["parameters"]["species"]["molecule"]
+            model["species"][role] = dict(member, rmsd_angstrom=0.001)
+    paired = dict(
+        cases=[
+            dict(id="thermal", engine=engine, parameters=thermal),
+            dict(id="corrected", engine=engine, parameters=corrected),
+        ],
+        compare_single_point=[["thermal", "corrected"]],
+        plot_reaction=dict(label="transfer", compare=["thermal", "corrected"]),
+    )
+    result = call(
+        operation="reaction_free_energies", parameters=paired, plot_path=stem + ".plot.json"
+    )
+    assert all(r["status"] == "complete" for r in result["runs"]), [
+        (
+            r.get("reason"),
+            [(c["species"], c.get("reason")) for c in r.get("conformers", [])],
+            r.get("reactions", [{}])[0].get("reason"),
+        )
+        for r in result["runs"]
+    ]
+    (delta,) = result["comparisons"]
+    assert delta["forward_barrier_shift_kj_mol"]["transfer"] == pytest.approx(0.01 * KJ)
+    assert delta["reverse_barrier_shift_kj_mol"]["transfer"] == pytest.approx(0.03 * KJ)
+    graph = call(tool="visualization_scientific_plot", operation="load", path=stem + ".plot.json")[
+        "document"
+    ]
+    assert [item["points"][0]["y"] for item in graph["datasets"]] == pytest.approx(
+        [0, 0.02 * KJ, -0.01 * KJ, 0, 0.03 * KJ, -0.03 * KJ]
+    )
+    source = graph["datasets"][3]["source"]
+    witness = archives["reactant"]
+    assert source["output_identity"][witness["path"]]["sha256"] == witness["sha256"]
+    assert source["point_sources"]["left"]["members"][0]["followup_summary"]["use_single_point"]
+
+    call(operation="export_data", document=result, format="xlsx", output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    headings, base, high = book["Cycles"].values
+    assert base[headings.index("delta_g_kj_mol")] == pytest.approx(-0.01 * KJ)
+    assert high[headings.index("forward_barrier_kj_mol")] == pytest.approx(0.03 * KJ)
+    assert high[headings.index("reverse_barrier_kj_mol")] == pytest.approx(0.06 * KJ)
+    assert high[headings.index("included_standard_shift_kj_mol")] == pytest.approx(0)
+    headings, *rows = book["Conformers"].values
+    entry = dict(zip(headings, rows[3], strict=True))
+    assert json.loads(entry["followup_summary"])["sha256"] == witness["sha256"]
+    assert json.loads(entry["single_point"])["energy_hartree"] == pytest.approx(-112.60)
+    book.close()
+    bad = deepcopy(corrected)
+    bad["species"]["ts"] = dict(bad["species"]["reactant"], role="ts")
+    assert (
+        call(operation="reaction_free_energies", engine=engine, parameters=bad)["status"]
+        == "blocked"
+    )
+    # A different receipt with the same underlying logs may be valid on its
+    # own but cannot be silently used as the baseline in this comparison.
+    newer = root / (stem + "-new.json")
+    newer.write_bytes((root / witness["path"]).read_bytes() + b"\n")
+    change = deepcopy(paired)
+    change["cases"][0]["parameters"]["species"]["reactant"]["followup_summary"].update(
+        path=newer.name, expected_sha256=hashlib.sha256(newer.read_bytes()).hexdigest()
+    )
+    other = call(
+        operation="reaction_free_energies", parameters=change, plot_path=stem + "-other.plot.json"
+    )
+    assert other["comparisons"][0]["reason"] == "single_point_thermal_sources_or_conditions_differ"
+    assert other["plot"]["status"] == "blocked"
+    # Any modified source invalidates the linked point and its level.
+    sp = root / (stem + "-reactant.out")
+    sp.write_text(sp.read_text() + "\n")
+    stale = call(
+        operation="reaction_free_energies", parameters=paired, plot_path=stem + "-stale.plot.json"
+    )
+    assert stale["runs"][1]["conformers"][0]["reason"] == "single_point_source_revision_mismatch"
+    assert (
+        stale["plot"]["status"] == "blocked" and not (root / (stem + "-stale.plot.json")).exists()
+    )

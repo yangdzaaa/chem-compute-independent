@@ -196,6 +196,7 @@ def _level_member(member: dict[str, Any]) -> dict[str, Any]:
     evidence = {k: member[k] for k in (
         "species", "path", "sha256", "segment_index", "g_hartree", "weight", "state", "atom_map", "spin_check",
         "candidate_id", "degeneracy", "optimization", "single_point", "irc_mode_source", "irc_mode_alignment",
+        "followup_summary",
     ) if k in member}
     if paths := irc_witnesses(member):
         evidence["irc_witnesses"] = paths
@@ -206,7 +207,7 @@ def _level_sources(members: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     sources = {}
     for member in members:
         for record in (member, *member.get("irc_witnesses", [])):
-            for source in (record, record.get("trajectory"), record.get("optimization"),
+            for source in (record, record.get("followup_summary"), record.get("trajectory"), record.get("optimization"),
                            record.get("single_point"), record.get("irc_mode_source")):
                 if source and "path" in source and "sha256" in source:
                     sources[source["path"]] = {"sha256": source["sha256"]}

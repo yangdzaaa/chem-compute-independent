@@ -563,3 +563,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 若所选优化段内已有完整频率与热校正，且准备按极小值复核，可在上述 `followup_review` 再加 `use_optimization_frequencies:true` 和 `degeneracies`（以每个新单点的 `candidate_id` 为键，逐个填写已核实的正整数）。保存并重开后用 `ensemble_templates.thermal` 或 `.corrected`，按实际温度、标准态和几何阈值调用 `reaction_free_energies`。原段标题可以不同于优化后结构的标题；不跨段借用频率，模板不是已经通过虚频与热力学检查的结果。
 
 **复核过渡态。** `irc_endpoints` 的 `prepare.phase="frequency"` 已给 `optimization` 完整路径、段和两级摘要时，顶层不用再抄路径和段号；两处都填则必须一致。直接准备 `paths` 或 `endpoint` 时，若已知目标态，可带上 `prepare.irc` 的 `charge`、`multiplicity`；要核对顺序，同时传 `atomnos` 和 `prepare.parent_atom_map`（规范顺序对应日志从零计的原子下标）。回执 `source` 列出实际电荷、多重度和 `printed_atomnos`；映射用于核对，不重排输入。
+
+**反应物和产物已有归档。** 在 `reaction_free_energies` 的反应算例里，将各自 `ensemble_templates.thermal` 或 `.corrected` 下的 `parameters.species.molecule` 整项放到实际物种名下，补 `rmsd_angstrom`；不要同时传该物种的 `conformers`，也不要传 `ensemble_only:true`。保留相同的模型、温度与标准态约定，明确填写反应计量，TS 仍需独立虚频与 IRC 端点证据。比较单点校正前后时使用同一份归档，分别选原始和校正模板。图中保留归档及原始日志摘要。

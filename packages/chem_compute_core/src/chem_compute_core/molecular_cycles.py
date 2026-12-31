@@ -130,6 +130,11 @@ def _single_point_shifts(
     if not model or "single_point_model" in original or left["engine"] != right["engine"]:
         raise ValueError("single_point_comparison_requires_base_then_corrected")
     for species in thermal["species"].values():
+        if "followup_summary" in species:
+            # The same locked inventory must supply both sides of the
+            # comparison. Normalize only the explicit SP selection.
+            species["followup_summary"]["use_single_point"] = False
+            continue
         for member in species["conformers"]:
             member.pop("single_point")
     if thermal != original:
