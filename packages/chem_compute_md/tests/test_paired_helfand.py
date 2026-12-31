@@ -132,3 +132,99 @@ def test_pressure_drift_report(tmp_path, router):
     previous = row["recorded_statistics"]["paired_helfand"]
     assert previous["fit_lag_bounds_ps"] == [0.25, 1.25]
     assert "helfand_msd" not in previous
+
+
+def test_rewindow_paired_replica_difference(tmp_path, router):
+    from chem_compute_md.shear_xvg import load_shear
+    from chem_compute_md.transport_properties import green_kubo, paired_helfand
+    from packages.chem_compute_md.tests.test_gk_saved import _save
+
+    runs = []
+    expected = []
+    factor = 8e-26 / (Boltzmann * 300)
+    for seed in range(3):
+        path = tmp_path / f"stress-{seed}.xvg"
+        values = np.random.default_rng(seed).normal(loc=0.5 * seed, size=(64, 3))
+        _write(path, np.arange(64) * 0.25, values, [2, 0, 1], "ps")
+        options, source = load_shear(
+            path,
+            dict(path=path.name),
+            "green_kubo",
+            dict(
+                property="viscosity",
+                temperature_k=300,
+                volume_nm3=8,
+                blocks=2,
+                max_lag=8,
+                plateau_window_ps=[0.25, 0.75],
+            ),
+        )
+        result = green_kubo(options)
+        result["shear_source"] = source
+        result["paired_helfand"] = paired_helfand(options, result)
+        runs.append(_save(tmp_path, str(seed), result))
+        path.unlink()
+        pos = np.vstack([np.zeros(3), np.cumsum((values[1:] + values[:-1]) * 0.125, axis=0)])
+        moments = [np.mean((pos[k:] - pos[:-k]) ** 2, axis=0) for k in range(4, 9)]
+        estimate = np.polyfit(np.arange(4, 9) * 0.25, moments, 1)[0] * factor / 2
+        x = values - values.mean(axis=0)
+        acf = np.asarray([(x[: 64 - k] * x[k:]).mean(axis=0) for k in range(9)])
+        mean = np.cumsum((acf[1:] + acf[:-1]) * 0.125, axis=0)[3:].mean(axis=0) * factor
+        expected.append(estimate - mean)
+    params = dict(
+        property="viscosity",
+        plateau_window_ps=[1.0, 2.0],
+        paired_helfand=True,
+        curve_page=dict(limit=1),
+    )
+    response = router(
+        **params,
+        gk_saved=dict(runs=runs, independent_replicas=True),
+        execute=True,
+        gk_report=dict(destination="comparison"),
+    )
+    assert response["status"] == "ok", str(response)[:600]
+    saved = response["result"]
+    for row, target in zip(saved["replicas"], expected, strict=True):
+        new = row["result"]["paired_helfand"]
+        assert new["fit_lag_bounds_ps"] == [1.0, 2.0]
+        assert new["lag_ps"] == [0]
+        assert "block_uncertainty" not in new
+        assert "block_uncertainty" in row["recorded_statistics"]["paired_helfand"]
+        np.testing.assert_allclose(new["estimate_minus_green_kubo"], target)
+    diff = saved["replica_summary"]["paired_helfand"]["estimate_minus_green_kubo"]
+    np.testing.assert_allclose(diff["mean"], np.mean(expected, axis=0))
+    np.testing.assert_allclose(diff["sem"], np.std(expected, axis=0, ddof=1) / np.sqrt(3))
+    folder = tmp_path / "comparison"
+    with (folder / "paired-estimates.csv").open() as handle:
+        table = list(csv.DictReader(handle))
+    assert len(table) == 9
+    np.testing.assert_allclose(
+        [float(r["helfand_minus_green_kubo"]) for r in table], np.ravel(expected)
+    )
+    graph = json.loads((folder / "helfand-xy.plot.json").read_text())
+    assert [len(ds["points"]) for ds in graph["datasets"]] == [9, 9, 9]
+    repeated = router(
+        **params,
+        gk_saved=dict(
+            runs=[*runs, runs[0] | dict(replica_id="copy", trajectory_ref="copy")],
+            independent_replicas=True,
+        ),
+    )
+    assert repeated["result"]["replica_summary_status"] == "reused_signal"
+    assert "replica_summary" not in repeated["result"]
+    original = result.pop("paired_helfand")
+    for i, invalid in enumerate(
+        [
+            {},
+            dict(helfand_msd_units="bar"),
+            dict(origin_counts=[9]),
+            dict(helfand_msd=original["helfand_msd"][:-1]),
+        ]
+    ):
+        payload = dict(result)
+        if invalid:
+            payload["paired_helfand"] = original | invalid
+        bad = _save(tmp_path, f"bad-{i}", payload)
+        refused = router(**params, gk_saved=dict(runs=[bad]))
+        assert refused["status"] != "ok"

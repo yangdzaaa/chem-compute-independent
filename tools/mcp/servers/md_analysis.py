@@ -879,7 +879,7 @@ def tools() -> list[ToolSpec]:
                 "variable_volume": {"type": "boolean"},
                 "paired_helfand": {
                     "type":"boolean",
-                    "description":"Compare a Green-Kubo plateau mean and a raw-flux Einstein-Helfand slope on the same lag window using one fixed-volume file source. Requires plateau_window_ps and max_lag <=1024. Not independent samples.",
+                    "description":"Compare a Green-Kubo plateau mean and a raw-flux Einstein-Helfand slope on the same lag window using one fixed-volume file source. Requires plateau_window_ps. Use max_lag <=1024 with fresh files or gk_saved with complete paired archives. Not independent samples.",
                 },
                 "plateau_window_ps": {
                     **samples, "minItems": 2, "maxItems": 2,
@@ -1703,12 +1703,13 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     saved = options.pop("gk_saved", None)
     paired = options.pop("paired_helfand", False)
     if paired and (
-        method != "green_kubo" or not (spec or lammps or trr or dump)
-        or saved or (spec and "runs" in spec) or options.get("variable_volume")
-        or "plateau_window_ps" not in options or not 2 <= options.get("max_lag", 0) <= 1024
+        method != "green_kubo" or not (spec or lammps or trr or dump or saved)
+        or (spec and "runs" in spec) or options.get("variable_volume")
+        or "plateau_window_ps" not in options
+        or (not saved and not 2 <= options.get("max_lag", 0) <= 1024)
         or {"fit_start_ps", "fit_end_ps", "gk_stream_state", "gk_stream_states"}.intersection(options)
     ):
-        raise ValueError("paired_helfand needs one fixed-volume Green-Kubo file source, plateau_window_ps as the only fit window and max_lag 2-1024")
+        raise ValueError("paired_helfand needs plateau_window_ps as the only fit window, and a fixed-volume GK file source (max_lag 2-1024) or gk_saved archives with paired moments")
     if saved and (method != "green_kubo" or spec or lammps or trr or dump):
         raise ValueError("review saved Green-Kubo archives without new trajectory sources")
     if (lammps or trr or dump) and (
@@ -1741,7 +1742,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     if saved and paths is not None:
         from chem_compute_md.gk_saved import review_archives
 
-        result = review_archives(paths.file, saved, options)
+        result = review_archives(paths.file, saved, options, paired=paired)
         if destination is None:
             from chem_compute_md.gk_report import page_curves
 

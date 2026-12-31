@@ -567,7 +567,12 @@ def _helfand_msd(time, values):
     return np.maximum(msd, 0), counts
 
 
-def _helfand_fit_support(time, msd, counts, slopes):
+def _helfand_fit_support(
+    time: NDArray[np.float64],
+    msd: NDArray[np.float64],
+    counts: NDArray[np.int64],
+    slopes: NDArray[np.float64],
+) -> Record:
     """Report finite-length support and whether the fit changes across its interval."""
     midpoint = len(time) // 2
     half_slopes = None
@@ -615,6 +620,32 @@ def _irregular_helfand_msd(time, lag_times, values):
         msd[row] = (displacement**2).mean(axis=0)
     msd[0] = 0
     return msd, counts
+
+
+def fit_helfand_moments(
+    kind: str,
+    labels: list[str],
+    fit_bounds: list[float],
+    fit_time: NDArray[np.float64],
+    msd: NDArray[np.float64],
+    counts: NDArray[np.int64],
+) -> Record:
+    """Fit the actual lag support, whether directly calculated or archived."""
+    slopes = np.polyfit(fit_time, msd, 1)[0]
+    return dict(
+        method="einstein_helfand",
+        property=kind,
+        components=labels,
+        msd_flux_units=slopes.tolist(),
+        fit_slope=slopes.tolist(),
+        fit_interval_ps=fit_bounds,
+        fit_lag_bounds_ps=fit_time[[0, -1]].tolist(),
+        fit_lag_point_count=len(fit_time),
+        fit_min_origin_count=int(counts[-1]),
+        fit_support=_helfand_fit_support(fit_time, msd, counts, slopes),
+        qualification="not_evaluated",
+        limitations="Overlapping origins are correlated. The raw flux retains drift. Check equilibrium, window stability, volume and independent blocks before interpreting a coefficient.",
+    )
 
 
 def einstein_helfand(spec: Record) -> Record:
@@ -678,24 +709,15 @@ def einstein_helfand(spec: Record) -> Record:
         return _helfand_msd(lags, signal)
 
     msd, counts = evaluate(time, lag_time, values)
-    slopes = np.polyfit(fit_time, msd[selection], 1)[0]
-    result = dict(
-        method="einstein_helfand",
-        property=kind,
-        components=labels,
-        msd_flux_units=slopes.tolist(),
-        fit_slope=slopes.tolist(),
-        fit_interval_ps=fit_bounds,
-        fit_lag_bounds_ps=fit_time[[0, -1]].tolist(),
-        fit_lag_point_count=len(fit_time),
-        fit_min_origin_count=int(counts[selection][-1]),
-        fit_support=_helfand_fit_support(fit_time, msd[selection], counts[selection], slopes),
+    result = fit_helfand_moments(
+        kind, labels, fit_bounds, fit_time, msd[selection], counts[selection]
+    )
+    slopes = np.asarray(result["fit_slope"])
+    result.update(
         mean_flux=values.mean(axis=0).tolist(),
         lag_sampling="interpolated_observed_origins"
         if explicit_lags
         else "uniform_observed_origins",
-        qualification="not_evaluated",
-        limitations="Overlapping origins are correlated. The raw flux retains drift. Check equilibrium, window stability, volume and independent blocks before interpreting a coefficient.",
     )
     _curve_sections(spec, result, lag_ps=lag_time, origin_counts=counts, helfand_msd=msd)
     if blocks:
@@ -742,7 +764,10 @@ def paired_helfand(spec: Record, gk: Record) -> Record:
     options["flux_unit"] = options.pop("observable_unit")
     options["fit_start_ps"], options["fit_end_ps"] = options.pop("plateau_window_ps")
     options.pop("plateau_tolerance", None)
-    eh: Record = einstein_helfand(options)
+    return compare_helfand(einstein_helfand(options), gk)
+
+
+def compare_helfand(eh: Record, gk: Record) -> Record:
     plateau = gk["plateau"]
     if (
         eh["fit_lag_bounds_ps"] != plateau["lag_bounds_ps"]
@@ -750,7 +775,9 @@ def paired_helfand(spec: Record, gk: Record) -> Record:
         or eh["components"] != gk["components"]
         or eh["units"] != gk["units"]
     ):
-        raise ValueError("Green-Kubo and Einstein-Helfand require matched lag support and components")
+        raise ValueError(
+            "Green-Kubo and Einstein-Helfand require matched lag support and components"
+        )
     eh.update(
         helfand_msd_units="bar^2 ps^2" if gk["property"] == "viscosity" else "e^2 nm^2",
         green_kubo_plateau_mean=plateau["mean"],

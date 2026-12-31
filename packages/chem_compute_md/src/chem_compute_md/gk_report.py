@@ -115,54 +115,96 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
     return files
 
 
-def _helfand_files(eh: Record, digest: str) -> list[tuple[str, bytes]]:
+def _helfand_files(curves: list[Record], digest: str) -> list[tuple[str, bytes]]:
     """Use the measured moment grid, never a second coefficient axis."""
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
-    writer.writerow(["component", "lag_ps", "origins", "helfand_msd", "msd_units", "in_fit"])
-    datasets = []
-    unit = eh["helfand_msd_units"]
-    bounds = eh["fit_lag_bounds_ps"]
-    for j, component in enumerate(eh["components"]):
-        points = []
-        for k, t in enumerate(eh["lag_ps"]):
-            y = eh["helfand_msd"][k][j]
-            writer.writerow(
-                [component, t, eh["origin_counts"][k], y, unit, bounds[0] <= t <= bounds[1]]
-            )
-            points.append(dict(x=t, y=y, point_id=f"{component}-{k}"))
-        datasets.append(
-            dict(
-                dataset_id=component,
-                label=component,
-                points=points,
-                x_unit="ps",
-                y_unit=unit,
-                source=dict(
-                    engine="md_analysis_transport_properties",
-                    source_sha256=digest,
-                    source_ref={
-                        "file": "analysis.json",
-                        "section": "paired_helfand",
-                        "component": component,
-                    },
-                    data_note=eh["comparison_note"],
-                ),
-            )
-        )
-    plot = lag_plot(
-        "helfand",
-        "Einstein-Helfand: raw flux",
-        datasets,
-        bounds,
-        y_label="Mean squared moment increment",
-        y_unit=unit,
+    writer.writerow(["component", "lag_ps", "origins", "helfand_msd", "msd_units", "in_fit", "run"])
+    summary = io.StringIO(newline="")
+    fit = csv.writer(summary)
+    fit.writerow(
+        [
+            "run",
+            "component",
+            "lag_start_ps",
+            "lag_end_ps",
+            "lag_points",
+            "units",
+            "green_kubo_mean",
+            "helfand_estimate",
+            "helfand_minus_green_kubo",
+        ]
     )
-    return [
+    datasets: dict[str, list[Record]] = {}
+    unit = curves[0]["paired_helfand"]["helfand_msd_units"]
+    windows = [c["paired_helfand"]["fit_lag_bounds_ps"] for c in curves]
+    common = windows[0] if all(w == windows[0] for w in windows) else None
+    for i, curve in enumerate(curves, 1):
+        eh = curve["paired_helfand"]
+        bounds = windows[i - 1]
+        for j, component in enumerate(eh["components"]):
+            fit.writerow(
+                [
+                    i,
+                    component,
+                    *bounds,
+                    eh["fit_lag_point_count"],
+                    eh["units"],
+                    eh["green_kubo_plateau_mean"][j],
+                    eh["estimate"][j],
+                    eh["estimate_minus_green_kubo"][j],
+                ]
+            )
+            points = []
+            for k, t in enumerate(eh["lag_ps"]):
+                y = eh["helfand_msd"][k][j]
+                writer.writerow(
+                    [component, t, eh["origin_counts"][k], y, unit, bounds[0] <= t <= bounds[1], i]
+                )
+                points.append(dict(x=t, y=y, point_id=f"{component}-{i}-{k}"))
+            # Keep the one-run overlay compact. Separate components for comparisons.
+            key = component if len(curves) > 1 else ""
+            datasets.setdefault(key, []).append(
+                dict(
+                    dataset_id=f"{component}-{i}" if key else component,
+                    label=f"Run {i}" if key else component,
+                    points=points,
+                    x_unit="ps",
+                    y_unit=unit,
+                    source=dict(
+                        engine="md_analysis_transport_properties",
+                        source_sha256=digest,
+                        source_ref={
+                            "file": "analysis.json",
+                            "run": str(i),
+                            "section": "paired_helfand",
+                            "component": component,
+                        },
+                        data_note=eh["comparison_note"],
+                    ),
+                )
+            )
+    files = [
         ("helfand.csv", stream.getvalue().encode()),
-        ("helfand.plot.json", plot.model_dump_json().encode()),
-        ("helfand.png", render_plot(plot, dpi=160)),
+        ("paired-estimates.csv", summary.getvalue().encode()),
     ]
+    for key, series in datasets.items():
+        slug = f"helfand-{key}" if key else "helfand"
+        plot = lag_plot(
+            slug,
+            f"Einstein-Helfand: raw flux ({key})" if key else "Einstein-Helfand: raw flux",
+            series,
+            common,
+            y_label="Mean squared moment increment",
+            y_unit=unit,
+        )
+        files.extend(
+            [
+                (slug + ".plot.json", plot.model_dump_json().encode()),
+                (slug + ".png", render_plot(plot, dpi=160)),
+            ]
+        )
+    return files
 
 
 def write_gk_report(
@@ -179,8 +221,8 @@ def write_gk_report(
         ("analysis.json", data),
         *_running_files(result, curves, digest),
     ]
-    if "paired_helfand" in result:
-        files.extend(_helfand_files(result["paired_helfand"], digest))
+    if "paired_helfand" in curves[0]:
+        files.extend(_helfand_files(curves, digest))
     manifest: Record = dict(
         schema_version="chem.compute.md.gk-report.v1",
         file_sha256={},

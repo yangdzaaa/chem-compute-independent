@@ -11,11 +11,14 @@ from numpy.typing import NDArray
 from .trajectory_state import ANALYSIS_REFS
 from .transport_properties import (
     Record,
+    _block_uncertainty,
     _integral,
     _interval_mask,
     _period_roundoff,
     _replica_summary,
     _si_factor,
+    compare_helfand,
+    fit_helfand_moments,
     plateau_statistics,
 )
 
@@ -84,7 +87,69 @@ def _identities(source: Record) -> set[str]:
     return {str(key) for key in keys}
 
 
-def review_archives(resolve: Callable[[str], Path], saved: Record, options: Record) -> Record:
+def _refit_moments(
+    curve: Record,
+    previous: Record | None,
+    time: NDArray[np.float64],
+    mask: NDArray[np.bool_],
+    window: list[float],
+) -> Record:
+    """Only stored total moment curves can be re-fitted, never old block or group slopes."""
+    if not previous:
+        raise ValueError("paired_helfand requires complete measured moments in every saved run")
+    kind = curve["property"]
+    unit = "bar^2 ps^2" if kind == "viscosity" else "e^2 nm^2"
+    msd = np.asarray(previous.get("helfand_msd"), dtype=float)
+    if (
+        previous.get("method") != "einstein_helfand"
+        or previous.get("property") != kind
+        or previous.get("units") != curve["units"]
+        or previous.get("components") != curve["components"]
+        or previous.get("helfand_msd_units") != unit
+        or previous.get("lag_sampling") != "uniform_observed_origins"
+        or previous.get("lag_ps") != curve["lag_ps"]
+        or previous.get("origin_counts") != curve["lag_pair_counts"]
+        or msd.shape != (len(time), 3)
+        or not np.isfinite(msd).all()
+        or np.any(msd < 0)
+        or np.any(msd[0] != 0)
+    ):
+        raise ValueError("stored Helfand moments, units or origin support do not match GK")
+    counts = np.asarray(previous["origin_counts"], dtype=np.int64)
+    fit = fit_helfand_moments(
+        kind, curve["components"], window, time[mask], msd[mask], counts[mask]
+    )
+    fit.update(
+        estimate=(np.asarray(fit["fit_slope"]) * (_si_factor(curve) / 2)).tolist(),
+        units=curve["units"],
+        origin_counts=previous["origin_counts"],
+        lag_ps=previous["lag_ps"],
+        lag_sampling=previous["lag_sampling"],
+        helfand_msd=previous["helfand_msd"],
+        mean_flux=previous.get("mean_flux"),
+        refit_source="stored_total_moments",
+    )
+    return compare_helfand(fit, curve)
+
+
+def _paired_summary(rows: list[Record]) -> Record:
+    """Use the covariance within each run by differencing before estimating SEM."""
+    summary: Record = dict(
+        replica_count=len(rows),
+        note="SEM and Student intervals across declared independent runs. Subtract paired coefficients within each run, not independent estimates across methods.",
+    )
+    for field in ("estimate", "estimate_minus_green_kubo"):
+        samples = np.array([row["result"]["paired_helfand"][field] for row in rows])
+        stats = _block_uncertainty(samples)
+        summary[field] = dict(
+            mean=samples.mean(axis=0).tolist(), sem=stats["sem"], ci95=stats["ci95"]
+        )
+    return summary
+
+
+def review_archives(
+    resolve: Callable[[str], Path], saved: Record, options: Record, *, paired: bool = False
+) -> Record:
     """Use exactly the observed integration grid even for a later plateau window."""
     if set(options) - {
         "property",
@@ -95,6 +160,8 @@ def review_archives(resolve: Callable[[str], Path], saved: Record, options: Reco
     }:
         raise ValueError("saved GK uses stored temperature, volume, lag support and signals")
     window = options.get("plateau_window_ps")
+    if paired and window is None:
+        raise ValueError("specify plateau_window_ps to refit paired saved runs")
     tolerance = options.get("plateau_tolerance")
     if tolerance is not None and (window is None or not 0 < tolerance < np.inf):
         raise ValueError("a positive plateau_tolerance needs plateau_window_ps")
@@ -144,11 +211,12 @@ def review_archives(resolve: Callable[[str], Path], saved: Record, options: Reco
             for key in ("plateau", "block_uncertainty", "current_decomposition")
             if key in curve
         }
-        if "paired_helfand" in curve:
+        previous = curve.pop("paired_helfand", None)
+        if previous is not None:
             # Keep the original comparison distinct from any newly selected GK window.
             recorded["paired_helfand"] = {
                 k: v
-                for k, v in curve.pop("paired_helfand").items()
+                for k, v in previous.items()
                 if k not in ("lag_ps", "helfand_msd", "origin_counts", "curve_page")
             }
         rows.append(
@@ -171,6 +239,8 @@ def review_archives(resolve: Callable[[str], Path], saved: Record, options: Reco
             )
             mask = _interval_mask(t, window, "Green-Kubo plateau", rounding)
             plateau = curve["plateau"] = plateau_statistics(t, running, mask, tolerance)
+            if paired:
+                curve["paired_helfand"] = _refit_moments(curve, previous, t, mask, window)
             count = plateau["lag_point_count"]
             values = plateau["mean"]
             t = t[: np.flatnonzero(mask)[-1] + 1]
@@ -222,4 +292,6 @@ def review_archives(resolve: Callable[[str], Path], saved: Record, options: Reco
             plateau_lag_bounds_ps=plateau["lag_bounds_ps"],
             plateau_lag_point_count=plateau["lag_point_count"],
         )
+        if paired:
+            reviewed["replica_summary"]["paired_helfand"] = _paired_summary(rows)
     return reviewed
