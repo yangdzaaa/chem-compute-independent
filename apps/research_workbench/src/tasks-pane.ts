@@ -5,6 +5,25 @@ import { comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeRea
 
 type Task = Record<string, any>;
 
+function validRelative(path: string): boolean {
+  return !path.includes("\\") && path.split("/").every(part => !!part && part !== "." && part !== "..");
+}
+
+// Use the staged bytes, never a working source file that may since have changed.
+function sealedInput(task: Task, root: string) {
+  const engine = taskEngine(task).toLowerCase();
+  const extension = engine === "gaussian" ? /\.(gjf|com)$/i : engine === "orca" ? /\.inp$/i : null;
+  const context = task.context, folder = context?.local_bundle_dir || context?.workdir;
+  const inputs = task.input_files || task.input_identity || {};
+  const names = Object.keys(inputs), name = names[0];
+  if (!root || !extension || names.length !== 1 || !extension.test(name) || name.includes("/") ||
+      typeof folder !== "string" || !folder.startsWith(root + "/")) return;
+  const path = folder.slice(root.length + 1) + "/" + name;
+  const sha = inputs[name]?.sha256;
+  if (validRelative(path) && typeof sha === "string" && /^[a-f0-9]{64}$/.test(sha))
+    return { path, name, sha, extension, engine };
+}
+
 function taskStage(task: Task): string {
   return snapshotOnly(task) ? "文件快照" : formatStatus(task.phase || task.stage || task.status);
 }
@@ -103,6 +122,7 @@ export class TasksPane {
   private readonly engine = document.createElement("select");
   private readonly input = document.createElement("input");
   private readonly config = document.createElement("div");
+  private readonly createPanel = document.createElement("details");
   private readonly createButton = document.createElement("button");
 
   constructor(
@@ -144,7 +164,7 @@ export class TasksPane {
     this.compareTable.className = "wb-review-table";
     this.comparison.append(compare, this.compareTable);
     this.comparison.ontoggle = () => this.renderComparison(this.filtered());
-    const create = document.createElement("details");
+    const create = this.createPanel;
     const summary = document.createElement("summary"); summary.textContent = "从项目输入创建任务";
     for (const id of ["vasp", "gaussian", "orca", "gromacs", "ml"]) { const option = document.createElement("option"); option.value = id; option.textContent = id; this.engine.append(option); }
     this.engine.setAttribute("aria-label", "新任务引擎");
@@ -663,6 +683,14 @@ export class TasksPane {
         toolbar.append(choose);
       }
     }
+    const source = sealedInput(task, this.api.project?.root);
+    if (source) {
+      const copy = document.createElement("button"); copy.textContent = "复制输入为新文件";
+      copy.title = "核对原输入，编辑并对照另存，不运行或提交。";
+      copy.disabled = !this.listConfirmed || this.api.project.availability === "unavailable";
+      copy.onclick = () => void this.copyInput(task, source);
+      toolbar.append(copy);
+    }
     const actionReasons = document.createElement("div"); actionReasons.className = "wb-task-action-reasons";
     for (const [reason, labels] of unavailable) { const note = document.createElement("p"); note.textContent = `${labels.join("、")}：${reason}`; actionReasons.append(note); }
     const observation = task.scheduler || task.scheduler_observation || task.observation || {};
@@ -809,6 +837,102 @@ export class TasksPane {
       button.onclick = () => void this.selectTask(id);
       this.detail.append(button);
     }
+  }
+
+  private async copyInput(task: Task, source: NonNullable<ReturnType<typeof sealedInput>>): Promise<void> {
+    if (this.artifactDialog) return;
+    const revision = this.selectionRevision, key = this.id(task), run = this.runKey(task);
+    const current = () => {
+      const row = this.tasks.find(item => this.id(item) === key);
+      return !this.closed && revision === this.selectionRevision && this.listConfirmed &&
+        this.api.project.availability !== "unavailable" && this.selectedId === key && row &&
+        this.runKey(row) === run && sealedInput(row, this.api.project.root)?.sha === source.sha;
+    };
+    const dialog = document.createElement("dialog"), title = document.createElement("h3");
+    const note = document.createElement("p"), cancel = document.createElement("button");
+    title.textContent = "复制输入 · " + key;
+    dialog.setAttribute("aria-label", title.textContent);
+    note.textContent = "正在核对任务登记的输入版本…";
+    cancel.textContent = "取消"; cancel.onclick = () => dialog.close();
+    dialog.onclose = () => { dialog.remove(); if (this.artifactDialog === dialog) this.artifactDialog = undefined; };
+    dialog.append(title, note, cancel);
+    this.artifactDialog = dialog; this.host.append(dialog); dialog.showModal();
+    try {
+      const file = await this.api.request<Task>(this.api.url("contents", source.path) + "?content=1&format=text");
+      if (!dialog.open) return;
+      if (!current() || file.path !== source.path || file.hash !== source.sha ||
+          file.format !== "text" || typeof file.content !== "string")
+        throw new Error("任务或封存输入与登记版本不符，未复制。请刷新核对。");
+      note.textContent = "只保存单个输入文件。请核对文内检查点、外部引用和资源设置；不复制依赖、调度参数或任务身份，不运行。";
+      const compare = document.createElement("div"), change = document.createElement("p");
+      compare.className = "wb-diff";
+      const editor = (label: string, readOnly: boolean) => {
+        const field = document.createElement("label"), text = document.createElement("textarea");
+        field.textContent = label; text.spellcheck = false; text.readOnly = readOnly;
+        text.value = file.content;
+        field.append(text); compare.append(field); return text;
+      };
+      const old = editor(source.path + " · SHA-256 " + source.sha, true);
+      const draft = editor("新输入草稿", false);
+      const refs = document.createElement("pre");
+      refs.className = "wb-collected-preview";
+      const lines = old.value.split("\n");
+      const preview = () => {
+        const next = draft.value.split("\n");
+        const linked = next.filter(line => source.engine === "gaussian" ?
+          /^\s*(?:%\s*(?:oldchk|chk|rwf|int|d2e)\s*=|@)/i.test(line) :
+          /^\s*(?:%(?:moinp|base)\b|\*\s*xyzfile\b)|\.(?:gbw|xyz|hess|engrad)\b/i.test(line));
+        refs.hidden = !linked.length;
+        refs.textContent = linked.length ? "以下引用未随稿复制或改名，运行前请确认不会覆盖旧输出或误读旧文件：\n" + linked.join("\n") : "";
+        let i = 0;
+        while (i < lines.length && lines[i] === next[i]) i++;
+        change.textContent = i === lines.length && i === next.length ? "文本相同" :
+          "首处差异：第 " + (i + 1) + " 行 · 原 " + lines.length + " 行 → 新 " + next.length + " 行";
+      };
+      draft.oninput = preview; preview();
+      const dest = document.createElement("input"), save = document.createElement("button");
+      dest.setAttribute("aria-label", "新输入相对路径"); dest.value = source.name.replace(/\.[^.]+$/, "-copy$&");
+      save.textContent = "另存并填入新任务";
+      const status = document.createElement("p"); status.setAttribute("role", "status");
+      dialog.append(compare, change, refs, dest, save, status);
+      save.onclick = async () => {
+        if (save.disabled || !dialog.open) return;
+        const path = dest.value.trim();
+        if (!current()) { status.textContent = "任务已变化，未保存。请刷新核对。"; return; }
+        if (!source.extension.test(path) || !validRelative(path) || !draft.value.trim()) {
+          status.textContent = "请填写有效的新输入相对路径和内容，保留引擎对应扩展名。"; return;
+        }
+        const scope = JSON.stringify(["prepare", source.engine, path]);
+        const args = scope === this.preparationScope ? this.preparationEditor.value : this.argumentDrafts.get(scope);
+        if (args?.trim() && args.trim() !== "{}") {
+          status.textContent = "此路径已有准备参数草稿，请换用新路径。"; return;
+        }
+        save.disabled = cancel.disabled = dest.disabled = draft.disabled = true;
+        dialog.oncancel = event => event.preventDefault();
+        try {
+          const receipt = await this.api.request<Task>(this.api.url("contents", path), "PUT", {
+            type: "file", format: "text", base_sha256: null,
+            content: draft.value === old.value ? file.content :
+              file.content.includes("\r\n") && !/(?:^|[^\r])\n/.test(file.content) ? draft.value.replace(/\n/g, "\r\n") : draft.value
+          });
+          if (!dialog.open) return;
+          if (receipt.path !== path || !receipt.saved || receipt.external_change_detected ||
+              receipt.recording_status === "pending" || !current()) {
+            status.textContent = "写入后版本或任务待核对，请检查 " + path + "，未填入新任务。";
+            return;
+          }
+          dialog.close();
+          this.selectInput(path); this.createPanel.open = true;
+          this.input.focus();
+          this.notify("已从 " + key + " 另存 " + path + "，已填入新任务，尚未检查或运行。");
+        } catch (error) {
+          status.textContent = "未确认另存，不覆盖已有文件。请检查路径。 " + errorText(error);
+        } finally {
+          save.disabled = cancel.disabled = dest.disabled = draft.disabled = false;
+          dialog.oncancel = null;
+        }
+      };
+    } catch (error) { note.textContent = errorText(error); }
   }
 
   private async chooseArtifacts(task: Task): Promise<void> {

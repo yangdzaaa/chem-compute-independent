@@ -153,13 +153,20 @@ class Workbench {
       button.onclick = () => this.selectMode(workspace, mode);
       workspace.modeButtons.set(mode, button); modes.append(button);
     }
-    workspace.structure = new StructurePane(views.structure, api, this.notify, () => {
-      void (async () => {
-        const path = await workspace.files.chooseProjectFile("structure");
-        if (path) await workspace.structure.open(path);
-      })();
-    });
-    workspace.parameters = new ParametersPane(views.parameters, api, this.notify, async () => workspace.files.chooseProjectFile("parameters"));
+    const choose = async (kind: "structure" | "parameters") => {
+      const path = await workspace.files.chooseProjectFile(kind);
+      if (!path || this.active !== workspace || this.view !== kind) return;
+      const previous = workspace.files.currentPath;
+      // The editor may still ask whether to discard a draft, or fail to load.
+      // Do not retarget preparation on a cancelled or superseded selection.
+      const pane = workspace[kind];
+      if (await pane.open(path) && pane.path === path && this.active === workspace &&
+          this.view === kind && workspace.files.currentPath === previous) {
+        workspace.files.selectOpened(path);
+      }
+    };
+    workspace.structure = new StructurePane(views.structure, api, this.notify, () => void choose("structure"));
+    workspace.parameters = new ParametersPane(views.parameters, api, this.notify, () => void choose("parameters"));
     const taskNotice = (text: string, error?: boolean) => {
       if (this.active === workspace && this.view !== "hub") this.notify(text, error);
     };

@@ -469,13 +469,16 @@ export class FilePane {
       if (!result.button.accept) return null;
       const selected = result.value?.find(item => item.type !== "directory");
       if (!selected) { this.notify(`请选择一个${kind === "parameters" ? "参数" : "结构"}文件；目录可双击进入。`); return null; }
-      this.selectedPath = selected.path;
-      this.selected(selected.path);
       return selected.path;
     } catch (error) {
       this.notify(`项目文件读取失败，无法选择${kind === "parameters" ? "参数" : "结构"}：${errorText(error)}`, true);
       return null;
     }
+  }
+
+  selectOpened(path: string): void {
+    this.selectedPath = path;
+    this.selected(path);
   }
 
   private publishActive(): void {

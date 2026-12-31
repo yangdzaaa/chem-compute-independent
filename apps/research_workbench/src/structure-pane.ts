@@ -106,22 +106,22 @@ export class StructurePane {
   get sourceHash(): string | null { return this.source?.source_sha256 ?? null; }
   get needsRefresh(): boolean { return this.external || !!this.source && !this.viewer; }
 
-  async open(path: string): Promise<void> {
+  async open(path: string): Promise<boolean> {
     if (this.dirty) {
       const result = await showDialog({ title: "切换结构来源", body: "当前结构有未保存几何草稿。切换或重新读取将重建该来源的 Undo/Redo 栈。", buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "丢弃结构草稿并读取" })] });
-      if (!result.button.accept) return;
+      if (!result.button.accept) return false;
     }
     const sequence = ++this.sequence;
     this.controls.loading.hidden = false; this.controls.loading.textContent = "读取权威结构与格式能力…";
     try {
       const source = await this.api.get<Structure>("structures", path);
-      if (sequence !== this.sequence) return;
+      if (sequence !== this.sequence) return false;
       if (!source.symbols.length || source.metadata?.is_ordered === false || source.metadata?.partial_occupancy) {
         this.dispose(); this.source = source; this.candidate = null; this.external = false; this.aliases.clear();
         this.controls.setSource(source); this.modeling.setSource(source);
         const unavailable = document.createElement("p"); unavailable.className = "wb-structure-unavailable";
         unavailable.textContent = "此来源没有可显示的有序真实站点。无序或部分占据结构须先明确处理占据与构型；原文件、占据信息和格式能力可在右侧查看。"; this.stage.replaceChildren(unavailable);
-        this.stage.dataset.atomCount = "0"; this.controls.loading.hidden = true; this.renderStatus(); return;
+        this.stage.dataset.atomCount = "0"; this.controls.loading.hidden = true; this.renderStatus(); return true;
       }
       this.source = source; this.draftConstraints = source.constraints || []; this.draftSiteProperties = source.site_properties || source.metadata?.site_properties || {}; this.candidate = null; this.external = false; this.aliases.clear();
       const atoms = new Atoms({ symbols: source.symbols, positions: source.positions, cell: source.cell, pbc: source.pbc, attributes: { atom: { [siteAttribute]: source.site_ids } } });
@@ -222,11 +222,13 @@ export class StructurePane {
       this.fields.clear();
       this.stage.dataset.atomCount = String(source.symbols.length);
       this.refreshCell(); this.renderStatus(); this.resize(); fitVisible(this.viewer);
+      return true;
     } catch (error) {
-      if (sequence !== this.sequence) return;
+      if (sequence !== this.sequence) return false;
       const message = errorText(error);
       this.status.textContent = `结构读取失败 · ${message}`;
       this.notify(message, true);
+      return false;
     }
     finally { if (sequence === this.sequence) this.controls.loading.hidden = true; }
   }

@@ -686,6 +686,8 @@ async function run() {
     assert.match(await parameterRegressionStatus.innerText(), /retry\.in 读取失败/);
     assert.match(await parameterRegressionStatus.innerText(), /仍保留 INCAR 及其草稿/);
     assert.equal(await parameterRegressionView.getByLabel("参数引擎", { exact: true }).inputValue(), "vasp");
+    const nextInput = page.locator('.wb-workspace:not([hidden]) [aria-label="任务输入相对路径"]');
+    assert.equal(await nextInput.inputValue(), "INCAR", "a failed scientific read cannot retarget new task preparation");
     parameterOutage = false;
     const saveOldSource = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/parameters/INCAR"));
     await parameterRegressionView.getByRole("button", { name: "保存字段修改", exact: true }).click();
@@ -725,6 +727,8 @@ async function run() {
     assert.equal(await parameterRegressionView.getByLabel("ENCUT", { exact: true }).inputValue(), "350");
     assert.match(await parameterRegressionStatus.innerText(), /retry\.in/);
 
+    assert.equal(await nextInput.inputValue(), "retry.in", "declining a dirty switch keeps the accepted input for preparation");
+
     // Selecting another file must detect its engine rather than reuse a
     // previous GROMACS choice for this VASP INCAR.
     await parameterRegressionView.getByLabel("参数引擎", { exact: true }).selectOption("gromacs");
@@ -739,6 +743,8 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.wb-view-parameters:not([hidden]) .wb-input-status')?.textContent.includes("INCAR"));
     assert.equal(await parameterRegressionView.getByLabel("ENCUT", { exact: true }).inputValue(), "460");
     assert.equal(await parameterRegressionView.getByLabel("参数引擎", { exact: true }).inputValue(), "vasp");
+
+    assert.equal(await nextInput.inputValue(), "INCAR", "a confirmed successful switch updates preparation");
 
     await page.getByRole("button", { name: "检查 · 提交 · 跟踪", exact: true }).click();
     await page.locator(".wb-task-list button").first().click();

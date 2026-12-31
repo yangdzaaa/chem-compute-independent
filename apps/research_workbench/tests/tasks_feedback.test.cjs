@@ -1127,3 +1127,59 @@ test("failure search surfaces the matching member's codes, never an unverified o
   all(hub.tasksNode).find(el=>el.className==="wb-hub-task-open").onclick();
   assert.deepEqual(opened,["mixed"]);
 });
+
+test("copy a sealed molecular input with live references, preserving drafts and task identity", async () => {
+  for (const [engine,name,ref] of [["gaussian","a.gjf","%oldchk=read.chk\n%chk=write.chk"],["orca","b.inp",'%moinp "old.gbw"\n* xyzfile 0 1 old.xyz']]) {
+    const root = "/first/sample", hash = "a".repeat(64), path = "sealed/" + name;
+    const task = {task_id:"one",calculation_id:"calc",engine,context:{workdir:root+"/sealed",input_path:"mutable/" + name},
+      input_files:{[name]:{sha256:hash}}};
+    const writes = [], notices = [];
+    let read = {path,hash,format:"text",content:"test\n"+ref+"\n"};
+    const api = {project:{root},get:async()=>({tasks:[task]}),url:(kind,path)=>kind+"/"+path,
+      request:async(url,method,body)=>{
+        if(!method) {assert.equal(url,"contents/"+path+"?content=1&format=text");return read}
+        writes.push([url,method,{...body}]);
+        if(writes.length===1)throw new Error("collision");
+        return {saved:true,path:"new/"+name};
+      }};
+    const pane = new TasksPane(new Element("section"),api,m=>notices.push(m),()=>false,()=>{});
+    await pane.selectTask("one");
+    pane.selectInput("other/"+name);
+    pane.preparationEditor.value='{"request_id":"old"}';
+    const nodes = el => [el,...el.children.flatMap(nodes)];
+    const copy = ()=>nodes(pane.detail).find(e=>e.textContent==="复制输入为新文件");
+    copy().onclick();await settle();
+    const dialog = pane.artifactDialog;
+    const [original,editor] = nodes(dialog).filter(e=>e.tagName==="textarea");
+    assert.ok(original.readOnly);
+    assert.equal(editor.value,read.content);
+    assert.ok(dialog.textContent.includes(ref));
+    const save = nodes(dialog).find(e=>e.textContent==="另存并填入新任务");
+    const dest = nodes(dialog).find(e=>e.tagName==="input");
+    editor.value="changed\n"+ref+"\n";editor.oninput();
+    assert.match(dialog.textContent,/首处差异：第 1 行/);
+    for (dest.value of ["../"+name,"other/"+name,"bad.txt"]) await save.onclick();
+    assert.equal(writes.length,0);
+    dest.value="new/"+name;
+    await save.onclick();
+    assert.match(dialog.textContent,/collision/);assert.ok(dialog.open);
+    assert.equal(editor.value,"changed\n"+ref+"\n");
+    pane.input.focus=()=>{};
+    await save.onclick();
+    assert.deepEqual(writes[1],["contents/new/"+name,"PUT",{type:"file",format:"text",base_sha256:null,content:editor.value}]);
+    assert.equal(pane.engine.value,engine);assert.equal(pane.input.value,"new/"+name);
+    assert.equal(pane.preparationEditor.value,"{}");assert.ok(pane.createPanel.open);
+    pane.selectInput("other/"+name);assert.equal(pane.preparationEditor.value,'{"request_id":"old"}');
+    read.hash="b".repeat(64);
+    copy().onclick();await settle();
+    assert.match(pane.artifactDialog.textContent,/登记版本不符/);
+    assert.ok(!nodes(pane.artifactDialog).some(e=>e.tagName==="textarea"));
+    pane.leaveView();
+    for(const folder of ["/second/sample/sealed",root+"/../sealed"]) {
+      task.context.workdir=folder;await pane.refresh();assert.equal(copy(),undefined);
+    }
+    task.context.workdir=root+"/sealed";task.input_files.extra={sha256:hash};await pane.refresh();
+    assert.equal(copy(),undefined);
+    assert.equal(writes.length,2);
+  }
+});

@@ -38,7 +38,7 @@ export class ParametersPane {
     readonly host: HTMLElement,
     readonly api: WorkbenchApi,
     readonly notify: (text: string, error?: boolean) => void,
-    readonly chooseFile?: () => Promise<string | null>
+    readonly chooseFile?: () => void
   ) {
     host.classList.add("wb-parameters-pane");
     const toolbar = document.createElement("div"); toolbar.className = "wb-toolbar";
@@ -47,10 +47,7 @@ export class ParametersPane {
     }
     this.engine.setAttribute("aria-label", "参数引擎");
     this.choose.textContent = "选择参数文件";
-    this.choose.onclick = () => {
-      if (!this.chooseFile) return;
-      void this.chooseFile().then(path => { if (path) void this.open(path); });
-    };
+    this.choose.onclick = () => this.chooseFile?.();
     this.saveFields.textContent = "保存字段修改"; this.saveRaw.textContent = "保存原文";
     this.saveFields.onclick = () => void this.save("fields").catch(error => notify(errorText(error), true));
     this.saveRaw.onclick = () => void this.save("raw").catch(error => notify(errorText(error), true));
@@ -70,10 +67,10 @@ export class ParametersPane {
   get sourceHash(): string | null { return this.source?.source_sha256 ?? null; }
   get needsRefresh(): boolean { return this.external; }
 
-  async open(path: string, engine?: string): Promise<void> {
+  async open(path: string, engine?: string): Promise<boolean> {
     if (this.dirty) {
       const result = await showDialog({ title: "切换参数文件", body: "当前参数有未保存草稿；切换成功后会丢弃这份草稿，读取失败时仍保留原草稿。", buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "丢弃草稿并读取" })] });
-      if (!result.button.accept) return;
+      if (!result.button.accept) return false;
     }
     const previousEngine = this.engine.value;
     const previousSourceEngine = this.source?.engine;
@@ -84,16 +81,18 @@ export class ParametersPane {
       // Each newly selected file is identified by the scientific registry.
       // A previous file's engine must not restrict this file's reader.
       const source = await this.api.request<Parameters>(this.api.url("parameters", path) + (engine ? `?engine=${encodeURIComponent(engine)}` : ""));
-      if (sequence !== this.sequence) return;
+      if (sequence !== this.sequence) return false;
       this.load(source);
+      return true;
     } catch (error) {
-      if (sequence !== this.sequence) return;
+      if (sequence !== this.sequence) return false;
       // A failed read leaves the previous source and browser draft in place.
       // Restore its engine selector too, otherwise the visible controls would
       // describe the failed target while saves still address the old source.
       this.engine.value = previousSourceEngine || previousEngine;
       this.loadError = `参数文件 ${path} 读取失败：${errorText(error)}。可重新选择文件重试。${this.source ? `下方仍保留 ${this.source.path} 及其草稿。` : ""}`;
       this.notify(errorText(error), true);
+      return false;
     } finally { if (sequence === this.sequence) { this.loadingPath = null; this.renderStatus(); } }
   }
 
