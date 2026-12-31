@@ -954,6 +954,37 @@ For a film coupled to an electrochemical stage sequence, inspect `film_inventory
 }
 ```
 
+### Compare pulse windows · 复用阶跃电位或进料程序，对比净产量与时均速率
+
+For a saved continuous `potential_protocol`, including `detail:"summary"`,
+inspect the task ID alone to find stage count and species in
+`kinetic_protocol_options`. This is **not** an independent condition sweep.
+Replace the batch references and token below. The synthetic example assumes
+four stages, an H+ reservoir and H* on the surface.
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-protocol-comparison
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"segments",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"pulse","kinetic_protocol":{
+   "species":"H+","surface_species":"H*","include_plot":true,
+   "windows":[{"first_stage":1,"last_stage":2},{"first_stage":3,"last_stage":4}]
+ }}}}}
+```
+
+Select one or two contiguous windows of whole stages, **one-based and
+inclusive**. Omitting `windows` covers the complete program. Each
+`kinetic_protocol.windows` entry sums signed reaction exchange
+(positive production, negative consumption) per reference site and
+divides by actual duration. `second_minus_first` uses the requested order.
+Compare starting and final surface amounts: the second pulse inherits
+the state and is not an independent replicate. `stages[].endpoint_rate_per_site_s`
+is not the mean. The editable `plot.document` uses disconnected stage means,
+not transient samples or interpolated values. Film bulk influx and stored
+inventory are separate from reaction exchange. No current, efficiency
+or steady-state qualification is inferred.
+
+### Independent conditions
+
 Discover `schema=condition_sweep` for independent conditions over temperature, potential, pH and reservoir activity. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid varies reservoir cases fastest, then pH, potential and temperature. Each named `reservoir_cases` row replaces the specified dimensionless activities for that condition and keeps the others at baseline. Set electron and proton conditions through CHE. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
 
 ### Export one condition page without transcribing results

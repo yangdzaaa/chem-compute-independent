@@ -526,7 +526,10 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
-        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep", "kinetic_channel", "kinetic_fit"}
+        projections = {
+            "md_elapsed", "local_exposure", "finite_film", "kinetic_sweep", "kinetic_channel",
+            "kinetic_fit", "kinetic_protocol",
+        }
         if (
             not isinstance(request, dict)
             or request.keys() - ({"task_id", "input"} | projections)
@@ -568,6 +571,19 @@ class Snapshot:
             from .kinetic_sweep_report import recorded_options
 
             reply["kinetic_sweep_options"] = recorded_options(result, record)
+        if (not request.keys() & projections and response.get("status") == "ok" and isinstance(result, dict)
+                and result.get("type") == "open_potential_protocol" and result.get("segments")):
+            first = result["segments"][0]["prediction"]
+            reply["kinetic_protocol_options"] = dict(
+                stage_count=len(result["segments"]), time_s=result["time_s"], indexing="one_based_inclusive",
+                species=sorted(result["yield_per_site"])[:12], surface_species=sorted(first["coverage"])[:12],
+                species_count=len(result["yield_per_site"]), surface_species_count=len(first["coverage"]),
+            )
+        if "kinetic_protocol" in request:
+            from .kinetic_protocol_review import ProtocolReview, recorded_protocol
+
+            selection_protocol = ProtocolReview.model_validate(request["kinetic_protocol"])
+            reply["kinetic_protocol"] = recorded_protocol(record, selection_protocol, token)
         if "kinetic_fit" in request or (
             not request.keys() & projections and isinstance(result, dict) and result.get("mode") == "fit"
             and record["item"].get("handoff", {}).get("model") == "fit_kinetics"
