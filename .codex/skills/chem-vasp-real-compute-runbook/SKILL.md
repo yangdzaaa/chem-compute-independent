@@ -103,6 +103,14 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
 
+按 [VASP 线模式](https://vasp.at/wiki/KPOINTS) 逐段提供两个端点。下例仅演示 b、c 周期，路径 Γ→Y→M。连续两段要重复公共端点，段内点数含两端。坐标为倒格矢分量，真空向保持零。路径与标签须针对实际晶胞核实。
+
+```json mcp=vasp_kpoints_plan case=band_pairs
+{"server":"vasp","tool":"vasp_kpoints_plan","arguments":{"strategy":"line","periodic_boundary_flags":[false,true,true],"line_path":["G 0 0 0","Y 0 0.5 0","Y 0 0.5 0","M 0 0.5 0.5"],"points_per_segment":20}}
+```
+
+向 `vasp_input_bundle_compile` 传 `task_family=band`、`kpoints_strategy=line`、相同的周期标记、`line_path` 和 `points_per_segment`，不传网格或偏移。参数里标签在前，原生文件中坐标在前，标签在 `!` 后。若旧文件报 `line_path_label_first_requires_regeneration`，核对 `input_settings.kpoints` 中的端点及点数，重新预览，不要直接提交旧文件。普通非自洽能带需另核实自洽母算例的 CHGCAR 和 ICHARG=11。
+
 自由起伏单层用普通 `relax`。下例以 a 为真空向，即使原子分成不同高度，也不会仅凭二维周期假定存在支撑层或需要偶极修正。看到 `layer_constraints_require_confirmed_slab` 时，若确有基底，可传 `slab_indices`，或明确选用 `task_family=slab` 或 `system_type=slab` 并复核分层。偶极修正另按[体系电荷和偶极矩](https://vasp.at/wiki/LDIPOL)核实，必要时在编译的 `incar_overrides` 中明确指定。
 
 ```json mcp=vasp_recommend_task_settings case=free_sheet

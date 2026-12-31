@@ -43,7 +43,6 @@ from chem_mcp_shared import (
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
 from servers.structure_poscar import strip_poscar_velocity_block
 from servers.vasp_incar_profiles import (
-    DEFAULT_BAND_LINE_PATH,
     FINITE_DIFFERENCE_PROFILE,
     INCAR_PROFILE_DEFAULTS,
     VASP_TASK_FAMILY_MATRIX,
@@ -242,13 +241,22 @@ def _plan_input_providers(arguments, matrix, workdir, family):
     )
     strategy_id = kpoints_strategy.strip().lower().replace("_", "-")
     flags = periodic_flags(arguments.get("periodic_boundary_flags"))
-    auto_dos = (not arguments.get("kpoints_strategy") and "line_path" not in arguments
-                and str(arguments.get("task_family")).strip().lower() == "dos")
+    requested_family = str(arguments.get("task_family")).strip().lower()
+    auto_dos = not arguments.get("kpoints_strategy") and requested_family == "dos"
     if auto_dos:
         kpoints_strategy = strategy_id = "gamma"
     if (flags is not None and not arguments.get("kpoints_strategy")
             and (auto_dos or strategy_id in {"gamma", "slab-2d"})):
         kpoints_strategy = strategy_id = ("gamma-only", "wire-1d", "slab-2d", "gamma")[sum(flags)]
+    line_mode = strategy_id in {"line", "line-mode", "band"}
+    if requested_family == "dos" and (line_mode or "line_path" in arguments):
+        raise _InputCompilationBlocked(
+            {"status": "BLOCK", "blockers": ["vasp_dos_requires_brillouin_zone_sampling"], "files_written": False}
+        )
+    if not line_mode and (requested_family == "band" or "line_path" in arguments):
+        raise _InputCompilationBlocked(
+            {"status": "BLOCK", "blockers": ["band_path_requires_line_mode"], "files_written": False}
+        )
     gamma_strategies = {"gamma", "gamma-only"}
     mp_strategies = {"monkhorst", "monkhorst-pack", "mp"}
     kspacing = arguments.get("vaspkit_kspacing")
@@ -325,7 +333,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
                 "strategy": kpoints_strategy,
                 "periodic_boundary_flags": flags,
                 **grid,
-                "line_path": arguments.get("line_path", DEFAULT_BAND_LINE_PATH),
+                **({"line_path": arguments["line_path"]} if "line_path" in arguments else {}),
                 "points_per_segment": arguments.get("points_per_segment", 20),
             }
         )

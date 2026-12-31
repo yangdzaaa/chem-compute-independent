@@ -401,11 +401,6 @@ def vaspkit_generate_kpoints(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     mode = str(arguments["mode"]).lower().replace("_", "-")
     mesh = [int(value) for value in arguments.get("mesh") or [1, 1, 1]]
-    line_path = [
-        str(value)
-        for value in arguments.get("line_path")
-        or ["G 0 0 0", "X 0.5 0 0", "M 0.5 0.5 0", "G 0 0 0"]
-    ]
     if mode in {"gamma", "gamma-only"}:
         mesh = [1, 1, 1]
         content = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
@@ -415,9 +410,14 @@ def vaspkit_generate_kpoints(arguments: JsonDict) -> JsonDict:
         mesh[2] = 1
         content = f"Slab 2D\n0\nGamma\n{mesh[0]} {mesh[1]} 1\n0 0 0\n"
     elif mode in {"line", "line-mode", "band"}:
-        content = (
-            "\n".join(["Line-mode band path", "20", "Line-mode", "reciprocal", *line_path]) + "\n"
+        from chem_compute_vasp.band_path import render_line_path, validate_kpoints_line_path
+
+        path_rows, problems = validate_kpoints_line_path(
+            arguments.get("line_path", ["G 0 0 0", "X 0.5 0 0", "M 0.5 0.5 0", "G 0 0 0"])
         )
+        if problems:
+            return {"status": "invalid", "written": False, "content": None, "problems": problems}
+        content = render_line_path(path_rows, 20)
     else:
         raise ValueError(f"unsupported KPOINTS mode: {mode}")
     path = workdir / "KPOINTS"

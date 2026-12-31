@@ -136,6 +136,8 @@ def parse_incar(path: Path) -> JsonDict:
 
 
 def parse_kpoints(path: Path) -> JsonDict:
+    from chem_compute_vasp.band_path import read_line_path
+
     from servers.vasp_input_compiler import observed_kpoints_mesh
 
     if not path.exists():
@@ -147,12 +149,16 @@ def parse_kpoints(path: Path) -> JsonDict:
         grid = observed_kpoints_mesh(text)
     except (IndexError, TypeError, ValueError):
         return {"exists": True, "parseable": False, "mesh": None, "line_mode": False}
+    line_mode = mode.lower().startswith("l")
+    if line_mode:
+        path_info, problems = read_line_path(text, None)
+        grid.update(path_info, problems=problems)
     return {
         "exists": True,
-        "parseable": bool(mode),
+        "parseable": bool(mode) and not grid.get("problems"),
         "mode": mode or None,
         **grid,
-        "line_mode": mode.lower().startswith("l"),
+        "line_mode": line_mode,
     }
 
 

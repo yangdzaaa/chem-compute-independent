@@ -8,6 +8,12 @@ import math
 import re
 from pathlib import Path
 
+from chem_compute_vasp.band_path import (
+    line_path_problems,
+    read_line_path,
+    render_line_path,
+    validate_kpoints_line_path,
+)
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
@@ -134,8 +140,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             warnings.append("INCAR missing explicit ENCUT")
         if "EDIFF" not in incar:
             warnings.append("INCAR missing explicit EDIFF")
+    kpoints = raw.get("KPOINTS", b"").decode("utf-8", errors="replace")
     if "KPOINTS" in raw:
-        kpoints = raw["KPOINTS"].decode("utf-8", errors="replace")
         if not kpoints.strip():
             problems.append("empty_kpoints")
         elif "expected_kpoints" in arguments:
@@ -153,7 +159,13 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             except (IndexError, TypeError, ValueError):
                 problems.append("kpoints_mesh_invalid")
     flags = periodic_flags(arguments.get("periodic_boundary_flags"))
-    if flags is not None and not all(flags):
+    rows = kpoints.splitlines()
+    if len(rows) >= 3 and rows[2].strip().lower().startswith("l"):
+        path_info, path_errors = read_line_path(kpoints, flags)
+        problems.extend(path_errors)
+        if grid is not None:
+            grid.update(path_info)
+    if flags is not None and not all(flags) and not (grid and grid.get("coordinate_system") == "reciprocal"):
         if grid is None or not grid.get("mesh") or not grid.get("shift"):
             problems.append("periodic_boundary_requires_verifiable_mesh")
         else:
@@ -340,10 +352,8 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
             problems.append("line_mode_requires_path_without_mesh_or_shift")
         raw_line_path = arguments.get("line_path", DEFAULT_BAND_LINE_PATH)
         points = arguments.get("points_per_segment", 20)
-        line_path, line_path_problems = validate_kpoints_line_path(raw_line_path)
-        problems.extend(line_path_problems)
-        if type(points) is not int or points < 1:
-            problems.append("points_per_segment_must_be_positive_integer")
+        line_path, path_errors = validate_kpoints_line_path(raw_line_path)
+        problems.extend(path_errors)
     elif strategy not in {
         "gamma",
         "gamma-only",
@@ -364,12 +374,14 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
     if flags is not None:
         if strategy in {"slab-2d", "slab", "2d"} and sum(flags) != 2:
             problems.append("slab_requires_two_periodic_axes")
-        if strategy in {"line", "line-mode", "band"} and not all(flags):
-            problems.append("low_dimensional_line_path_requires_periodic_axis_review")
-        elif mesh and shift:
+        if strategy not in {"line", "line-mode", "band"} and mesh and shift:
             problems.extend(grid_problems(flags, mesh, shift))
     elif strategy in {"slab-2d", "slab", "2d"} and mesh and shift and (mesh[2] != 1 or shift[2] != 0):
         problems.append("slab_requires_nz_1_and_zero_z_shift")
+    if strategy in {"line", "line-mode", "band"}:
+        problems.extend(line_path_problems(line_path, points, flags))
+        if flags is not None and not all(flags) and "line_path" not in arguments:
+            problems.append("low_dimensional_line_path_requires_periodic_axis_review")
     requested = {"requested_mesh": arguments.get("mesh"), "requested_shift": arguments.get("shift")}
     if flags is not None:
         requested["periodic_boundary_flags"] = flags
@@ -390,10 +402,7 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         shifted = " ".join(str(int(v)) if v.is_integer() else repr(v) for v in shift)
         content = f"{title}\n0\n{scheme}\n{mesh[0]} {mesh[1]} {mesh[2]}\n{shifted}\n"
     else:
-        content = (
-            "\n".join(["Line-mode band path", str(points), "Line-mode", "reciprocal", *line_path])
-            + "\n"
-        )
+        content = render_line_path(line_path, points)
         mode = "Line-mode"
     return {
         **requested,
@@ -407,50 +416,6 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         "content": content,
         "can_promote_to_success": False,
     }
-
-
-def validate_kpoints_line_path(value: object) -> tuple[list[str], list[str]]:
-    if not isinstance(value, (list, tuple)):
-        return [], ["line_path_must_be_a_list_of_points"]
-    points: list[str] = []
-    segment_lengths: list[int] = []
-    current_segment = 0
-    problems = []
-    for item in value:
-        if not isinstance(item, str):
-            problems.append("line_path_point_must_be_text")
-            continue
-        point = item.strip()
-        if not point:
-            if current_segment:
-                segment_lengths.append(current_segment)
-                current_segment = 0
-                points.append("")
-            continue
-        fields = point.split()
-        if len(fields) != 4:
-            problems.append("line_path_point_requires_label_and_three_coordinates")
-            continue
-        try:
-            coordinates = [float(field) for field in fields[1:]]
-        except ValueError:
-            problems.append("line_path_coordinates_must_be_numeric")
-            continue
-        if not all(math.isfinite(value) for value in coordinates):
-            problems.append("line_path_coordinates_must_be_finite")
-            continue
-        if not re.fullmatch(r"[^\s]+", fields[0]):
-            problems.append("line_path_label_invalid")
-            continue
-        points.append(point)
-        current_segment += 1
-    if current_segment:
-        segment_lengths.append(current_segment)
-    if sum(segment_lengths) < 2:
-        problems.append("line_path_requires_at_least_two_points")
-    if any(length < 2 for length in segment_lengths):
-        problems.append("line_path_segment_requires_at_least_two_points")
-    return points, problems
 
 
 def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:

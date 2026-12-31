@@ -171,7 +171,8 @@ def test_vasp_kpoints_plan_validates_line_path_and_preserves_supported_modes(
     assert "2 3 4" in monkhorst["content"]
     assert slab["content"] is None
     assert line["mode"] == "Line-mode"
-    assert line["content"].endswith("G 0 0 0\nX 0.5 0 0\n")
+    assert line["line_path"] == ["G 0 0 0", "X 0.5 0 0"]
+    assert line["content"].endswith("0 0 0 ! G\n0.5 0 0 ! X\n")
 
     compiled = vasp.vasp_input_bundle_compile(
         {
