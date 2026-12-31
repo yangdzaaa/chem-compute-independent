@@ -2424,8 +2424,17 @@ Check the control evidence and `pressure_basis` in `parent_comparison`.
 If you selected a saved `barrier_from_task` child, use its ID as both
 dependency and `cantera_from_task.task_id`. Check `control_source` or
 `barrier_hypothesis` in `parent_comparison`. This compares the resolved
-baseline or hypothetical condition, not its local derivatives. No
-second solve of the original grid or its TS perturbations is needed.
+baseline or hypothetical condition. No second solve of the original
+grid is needed.
+
+To cross-check local control, explicitly request Cantera `sensitivity`
+on a reviewed TS using the same `shift_ev` as `steady_review.step_ev`
+and list the desired products. This triggers paired native solves. Inspect
+`parent_comparison.steady_control_comparison`: differences are dimensionless
+Cantera minus parent. Both must support stationary control, but the native
+terminal-pair and parent multiple-start criteria differ. A finite-time
+derivative alone is insufficient. Selectivity-control differences also
+require identical product sets.
 With only summary evidence, `comparison_scope=recorded_endpoint`:
 the new adapter's time series does not turn the old endpoint into an
 observed history. Use `detail="full"` with `limit=1` at that index to

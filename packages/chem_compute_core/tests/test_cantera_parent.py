@@ -153,6 +153,20 @@ def test_cantera_reopens_original_and_derived_reversible_gas_pages(tmp_path, mon
     from _mcp_router_helpers import load_mcp_module
 
     ct = pytest.importorskip("cantera")
+    from chem_compute_campaign import cantera_kinetics
+
+    phases = cantera_kinetics._mapped_phases
+    constants = {}
+
+    def audit_phases(engine, network, *args):
+        resolved = phases(engine, network, *args)
+        surface = resolved[1]
+        constants[network.steps[0].forward_barrier_ev] = (
+            surface.forward_rate_constants[0], surface.reverse_rate_constants[0],
+        )
+        return resolved
+
+    monkeypatch.setattr(cantera_kinetics, "_mapped_phases", audit_phases)
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "data"))
     run = getattr(load_mcp_module("mcp_campaign_tools"), TOOL)
@@ -180,6 +194,9 @@ def test_cantera_reopens_original_and_derived_reversible_gas_pages(tmp_path, mon
     assert solved["status"] == "ok"
     checks = [dict(task, task_id="ct-"+name, depends_on=[name],
                    cantera_from_task=dict(task_id=name, condition_index=0)) for name in ["grid", "review", "changed"]]
+    checks[1]["handoff"] = dict(cantera_mapped=dict(
+        mapped, sensitivity=dict(transition_state="ads", shift_ev=review["step_ev"]),
+    ))
     result = run(dict(task=dict(scope, since_token=solved["snapshot_token"], changes=checks,
                                 detail_ids=[row["task_id"] for row in checks])))
     assert result["reused"] == 3
@@ -207,3 +224,45 @@ def test_cantera_reopens_original_and_derived_reversible_gas_pages(tmp_path, mon
         assert native["endpoint"]["coverage"]["X"] == pytest.approx(theta, abs=1e-8)
         flux = k2*(theta-.04*(1-theta))
         assert native["endpoint"]["reservoir_production_per_site_s"]["B"] == pytest.approx(flux, abs=1e-8)
+        if name == "review":
+            probe = evidence["steady_control_comparison"]
+            assert probe["transition_state"] == "ads"
+            assert probe["shift_ev"] == review["step_ev"]
+            product = probe["products"]["B"]
+            assert product["parent_rate_control"] == pytest.approx(1.04*k2/decay, abs=1e-6)
+            assert abs(product["rate_control_difference"]) < 1e-6
+            assert "selectivity_control_difference" not in product
+        else:
+            assert "steady_control_comparison" not in evidence
+    for sign in (-1, 1):
+        shift = sign * review["step_ev"]
+        factor = math.exp(-shift * elementary_charge / (Boltzmann * 300))
+        for perturbed, original in zip(constants[.76 + shift], constants[.76], strict=True):
+            assert perturbed / original == pytest.approx(factor, rel=2e-9)
+
+
+def test_control_comparison_requires_stationary_pairs_and_matching_product_basis():
+    from chem_compute_campaign.bridge_cantera import _steady_comparison
+
+    network = dict(steps=[dict(ts="ads", temperature_k=310, forward_barrier_ev=.75)])
+    review = dict(
+        status="consistent_sampled_endpoints", product="B", step_ev=.0001, degree_of_rate_control={"ads": .4},
+        degree_of_selectivity_control={"B": {"ads": -.3}}, selectivity={"B": .1, "C": .9},
+        control_probe=dict(parameter="paired_transition_state_shift_at_fixed_state_energies", step_ev=.0001,
+                           channels={"ads": {"forward_barrier_ev": .75}}),
+    )
+    steady = dict(status="sampled_window_stationary", products={
+        "B": dict(status="evaluated", rate_control=.41, selectivity_control=-.35),
+        "C": dict(status="positive_resolved_production_required"),
+    })
+    measure = dict(method="paired_transition_state_energy_central_difference", transition_state="ads",
+                   shift_ev=.0001, steady_control=steady)
+    native = dict(temperature_k=310, sensitivity=measure)
+    response = _steady_comparison(review, native, network)["products"]["B"]
+    assert response["rate_control_difference"] == pytest.approx(.01)
+    assert response["selectivity_control_difference"] == pytest.approx(-.05)
+    steady["products"].pop("C")
+    assert "selectivity_control_difference" not in _steady_comparison(review, native, network)["products"]["B"]
+    for other in [dict(native, temperature_k=320), dict(native, sensitivity=dict(measure, shift_ev=.001)),
+                  dict(native, sensitivity=dict(measure, steady_control={"status": "steady_window_unresolved"}))]:
+        assert _steady_comparison(review, other, network)["status"] == "unavailable"

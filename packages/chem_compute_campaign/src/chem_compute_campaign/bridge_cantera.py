@@ -84,6 +84,51 @@ def bind_cantera(
     return {"cantera_mapped": options}, parent, context
 
 
+def _steady_comparison(
+    review: dict[str, Any], native: dict[str, Any], network: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare only matched stationary paired shifts, not finite-time flux slopes."""
+    from .kinetic_sweep import RATE_CONTROL, SELECTIVITY_CONTROL, recorded_controls
+
+    sensitivity = native["sensitivity"]
+    steady = sensitivity.get("steady_control", {})
+    ts, shift = sensitivity["transition_state"], sensitivity["shift_ev"]
+    probe = review.get("control_probe", {})
+    output: dict[str, Any] = dict(
+        status="unavailable", transition_state=ts, shift_ev=shift, temperature_k=native["temperature_k"],
+        parent_review=review["status"], cantera_window=steady.get("status"),
+        difference_convention="cantera_minus_parent",
+    )
+    if review.get("control_unavailable") or review["status"] != "consistent_sampled_endpoints":
+        return dict(output, reason=review.get("control_unavailable", "parent_review_unresolved"))
+    if steady.get("status") != "sampled_window_stationary":
+        return dict(output, reason=steady.get("reason") or sensitivity.get("reason") or "no_native_steady_control")
+    target = next((step for step in network["steps"] if step["ts"] == ts), None)
+    channel = probe.get("channels", {}).get(ts, {})
+    if (not target or target["temperature_k"] != native["temperature_k"]
+            or channel.get("forward_barrier_ev") != target["forward_barrier_ev"]
+            or sensitivity.get("method") != "paired_transition_state_energy_central_difference"
+            or probe.get("parameter") != "paired_transition_state_shift_at_fixed_state_energies"
+            or probe.get("step_ev") != shift or review.get("step_ev") != shift):
+        return dict(output, reason="paired_shift_or_reference_not_matched")
+    rates = recorded_controls(review, RATE_CONTROL)
+    fractions = recorded_controls(review, SELECTIVITY_CONTROL)
+    same_products = set(review.get("selectivity", {})) == set(steady["products"])
+    pairs: dict[str, Any] = {}
+    for name, row in steady["products"].items():
+        rate = rates.get(name, {}).get(ts)
+        if row["status"] != "evaluated" or rate is None:
+            continue
+        pairs[name] = dict(parent_rate_control=rate, rate_control_difference=row["rate_control"] - rate)
+        fraction = fractions.get(name, {}).get(ts)
+        if same_products and fraction is not None:
+            pairs[name].update(parent_selectivity_control=fraction,
+                               selectivity_control_difference=row["selectivity_control"] - fraction)
+    if not pairs:
+        return dict(output, reason="no_common_resolved_product")
+    return dict(output, status="compared", dimensionless=True, products=pairs)
+
+
 def compare_parent(
     task_id: str, digest: str, parent: dict[str, Any], native: dict[str, Any],
     mapped: dict[str, Any], context: dict[str, Any],
@@ -120,6 +165,8 @@ def compare_parent(
                 for row in native["history"] for k, v in row["reservoir_production_per_site_s"].items()
             ),
         )
+    if "steady_review" in parent and "sensitivity" in native:
+        comparison["steady_control_comparison"] = _steady_comparison(parent["steady_review"], native, network)
     products = mapped.get("selectivity_products", [])
     if products and "flux_resolution_per_site_s" not in parent:
         return dict(comparison, selectivity_status="parent_flux_resolution_not_recorded")
