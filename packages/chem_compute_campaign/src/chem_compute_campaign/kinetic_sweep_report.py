@@ -19,6 +19,14 @@ class ProductComparison(Input):
 
 
 class RecordedSweep(SweepPlot):
+    """bridge_batch snapshot_page.inspect.kinetic_sweep on a saved snapshot.
+
+    Select the anchor alone, additional page_ids or a common task_prefix. Controls
+    require a recorded transition_state for the selected product. Only net product
+    selectivity accepts compare and a product list or electron equivalents; omitting
+    both product fields retains the reviewed product set. No solver is run.
+    """
+
     compare: ProductComparison | None = None
     page_ids: list[Name] = Field(default_factory=list)
     task_prefix: Name | None = None

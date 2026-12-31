@@ -154,3 +154,52 @@ def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
         assert blocked["status"] == "BLOCK" and "no_verified_constant_potential" in repr(
             blocked["caveats"]
         )
+
+
+def test_sdk_saved_sweep_schema_follows_guide_without_network_or_snapshot(tmp_path):
+    import anyio
+    from _mcp_test_helpers import router_stdio_parameters
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession
+
+    server = router_stdio_parameters(
+        tmp_path, CHEM_COMPUTE_AUTHORITY_DB="", CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+    )
+
+    async def check():
+        async with (
+            stdio_client(server) as (reader, writer),
+            ClientSession(reader, writer) as client,
+        ):
+            await client.initialize()
+            reply = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            binding = reply.structuredContent["skill_binding"]
+            entry = Path(binding["root"]) / binding["guide"]
+
+            def lookup(*args):
+                cmd = [sys.executable, "-I", "-B", str(entry), *args, "--json"]
+                return json.loads(subprocess.check_output(cmd, cwd=tmp_path))
+
+            schema = None
+            for question in ("哪种产物占优", "已保存的动力学控制度表图", "将扫描覆盖度导出 CSV"):
+                (hit,) = lookup("--examples", question, "--limit", "1")
+                assert "schema_call" not in hit and "template" not in hit
+                detail = lookup("--example", hit["id"])
+                call = detail["schema_call"]
+                if schema is None:
+                    response = await client.call_tool(call["tool"], call["arguments"])
+                    assert not response.isError
+                    result = response.structuredContent
+                    assert result["status"] == "ok" and result["can_promote_to_success"] is False
+                    assert "snapshot_token" not in result
+                    schema = result["schema"]
+                    assert {"compare", "include_plot", "transition_state"} <= schema["properties"].keys()
+                selection = detail["template"]
+                for part in detail["schema_path"]:
+                    selection = selection[part]
+                jsonschema.validate(selection, schema)
+                with pytest.raises(jsonschema.ValidationError):
+                    jsonschema.validate(dict(selection, potential_scale="unspecified"), schema)
+
+    anyio.run(check)

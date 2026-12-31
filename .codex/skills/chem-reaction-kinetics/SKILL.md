@@ -1008,6 +1008,12 @@ and dependent jobs whose parent digests change. Independent successful solves
 remain reusable. Check any blocked rows and use the **returned token** for the
 report; the original snapshot stays readable. No blanket `refresh:true` needed.
 
+For just the selection schema, send `{"task":{"task_family":"bridge_batch","schema":"kinetic_sweep"}}`
+to `chem_compute_campaign_plan_followups`. This describes `snapshot_page.inspect.kinetic_sweep`
+only, **not** a new simulation. For a recorded example use its `schema_call` directly;
+follow `schema_path` from the root of the returned template to validate that selection.
+No project or snapshot identifier is needed to read the schema.
+
 Store the pages as separate `microkinetics` items of one persistent
 `bridge_batch`. For example, give the same complete network and grid to
 `part-a`, `part-b` and `part-c` with page offsets 0, 2, 4 and limit 2.

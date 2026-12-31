@@ -412,6 +412,18 @@ def navigate(args, parser):
                 route = (dict(server=row["server"], tool=row["tool"], detail="input") if row["server"]
                          else dict(query=row["tool"], detail="index"))
                 row["next_call"] = dict(tool="chem_compute_list_tools", arguments=route)
+                if row.get("template_kind") == "recorded":
+                    prefix = ["arguments"] if "arguments" in row["template"] else []
+                    path = [*prefix, "task", "snapshot_page", "inspect", "kinetic_sweep"]
+                    selection = row["template"]
+                    for part in path:
+                        selection = selection.get(part) if isinstance(selection, dict) else None
+                    if isinstance(selection, dict):
+                        row["schema_path"] = path
+                        row["schema_call"] = dict(
+                            tool="chem_compute_campaign_plan_followups",
+                            arguments={"task": {"task_family": "bridge_batch", "schema": "kinetic_sweep"}},
+                        )
             else:
                 row["text"] = card["text"]
         items.append(row)
@@ -426,6 +438,8 @@ def navigate(args, parser):
                   row.get("template_kind", ""))
             if "usage" in row:
                 print(row["usage"])
+            if "schema_call" in row:
+                print("schema_call:", json.dumps(row["schema_call"]), "selection:", ".".join(row["schema_path"]))
             if target:
                 print(json.dumps(row["template"], ensure_ascii=False, indent=2) if examples else row["text"])
 

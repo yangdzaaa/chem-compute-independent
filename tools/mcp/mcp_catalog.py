@@ -1483,6 +1483,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
                 " once with since_token and changes=[] before paging. Read saved condition pages"
                 " with bridge_batch snapshot_page.inspect.kinetic_sweep and since_token, not new items."
+                " For saved-page fields (task_prefix, transition_state, compare, include_table, include_plot)"
+                " request task {task_family: bridge_batch, schema: kinetic_sweep}."
                 " For spatial kMC query task "
                 "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
                 "task_family=microkinetics, passing source gate and handoff containing "
