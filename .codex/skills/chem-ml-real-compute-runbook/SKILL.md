@@ -1103,6 +1103,7 @@ Replace the empty `rows` with independent groups and aligned labels. The energy 
 }
 ```
 
+- For exported random forests, the same `predict_grouped_v1` request accepts up to 32 `local_sample_ids` without refitting. Inspect [model replay, support and local contributions](references/workflows.md#重开随机森林并解释新增候选). The method is `tree_path`, not SHAP.
 - Native Tree SHAP reports the model baseline, per-column contributions in target units, and the checked additivity residual. Review each candidate's training support before interpreting the contributions. Values outside the domain and the descriptive baseline give no causal or independent error evidence. For the next page keep the complete ordered input, use `page.next_offset` and pin `expected_pool_sha256` to `page.pool_sha256`. Screening and acquisition still see the whole candidate pool. Set `cache_policy="use"` to reuse a checked analysis in the same process. After restart, submit the same inputs and digest to recover the page. Use `refresh` to recompute or `discard` to evict. Recover a digest mismatch using the original input and independently retained artifact digest.
 
 - Native replay parses model data in a bounded local worker. If loading fails, restore the original trusted artifact and use the library version recorded at export. For replay, pin `expected_prediction_sha256` from `page.prediction_sha256` to detect changes to predictions and their bounds. Pin `expected_analysis_sha256` from `page.analysis_sha256` when the screen's reference evidence or the acquisition result also needs to match.

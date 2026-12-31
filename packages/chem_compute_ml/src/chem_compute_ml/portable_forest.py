@@ -1,12 +1,13 @@
 """Data-only snapshots for grouped tree regression."""
 
 import platform
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from math import isfinite
 from statistics import median
 from typing import TYPE_CHECKING, Literal
 
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field
 
 from chem_compute_ml.candidate_eligibility import ExactIdentifier
@@ -404,6 +405,40 @@ def _score_forest(
     return means, spread
 
 
+def _local_forest(
+    artifact: JsonDict, rows: list[int], values: list[list[float]], predictions: list[JsonDict],
+) -> list[JsonDict]:
+    """Reuse explanation's root-to-leaf deltas on already validated portable nodes."""
+    from chem_compute_ml.feature_explanation_model import portable_contributions
+
+    attribute: Callable[..., JsonDict] = portable_contributions
+    names = [column["name"] for column in artifact["features"]]
+    selected = artifact["selected_features"]
+    if (
+        len(set(names)) != len(names) or not isinstance(selected, list) or not selected
+        or len(set(selected)) != len(selected) or not set(selected) <= set(names)
+    ):
+        raise ValueError("invalid_forest_selected_features")
+    allowed = {i for i, name in enumerate(names) if name in selected}
+    if any(
+        node[0] != -1 and node[2] not in allowed
+        for tree in artifact["trees"] for node in tree
+    ):
+        raise ValueError("forest_split_outside_selected_features")
+    result = []
+    for i in rows:
+        prediction = predictions[i]
+        path = attribute(artifact["trees"], values[i], prediction["prediction"])
+        path["contributions"] = dict(zip(names, path["contributions"], strict=True))
+        result.append(dict(
+            **path, sample_id=prediction["sample_id"], method="tree_path",
+            feature_values=dict(zip(names, values[i], strict=True)), values_sha256=digest(values[i]),
+            baseline_scope="mean training root across fitted trees",
+            **({"interval_evidence": prediction["interval_evidence"]} if "interval_evidence" in prediction else {}),
+        ))
+    return result
+
+
 def _local_booster(scores, rows, selected, features, ids, predictions):
     import numpy as np
 
@@ -553,9 +588,9 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
     forest = artifact.get("format") == "grouped_rf_json_v1"
     family = artifact.get("model_family")
     symbolic = family in ("pysr", "sissopp") and artifact.get("format") == f"grouped_{family}_formula_v1"
-    if forest and artifact.get("preprocessing") == "ordered_float32":
-        if request.local_sample_ids:
-            raise ValueError("forest_local_attribution_requires_feature_explanation")
+    if forest:
+        if artifact.get("preprocessing") != "ordered_float32":
+            raise ValueError("unknown_forest_format")
     elif symbolic and artifact.get("preprocessing") == "ordered_numeric":
         if request.local_sample_ids:
             raise ValueError("symbolic_replay_has_explicit_formula")
@@ -574,7 +609,9 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
     else:
         raise ValueError("unknown_forest_format")
     _check_runtime_versions(artifact)
-    verify_group_scope(artifact, require=bool(request.acquisition or request.screen))
+    verify_group_scope(
+        artifact, require=bool(request.acquisition or request.screen or (forest and request.local_sample_ids)),
+    )
     provenance = []
     candidate_context = {}
     if request.feature_matrix is not None or request.feature_matrices:
@@ -652,6 +689,13 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         if not np.isfinite(coarse).all():
             raise ValueError("invalid_coarse_values")
         x = np.concatenate([x, coarse])
+    local_rows = []
+    if request.local_sample_ids:
+        index = {key: i for i, key in enumerate(ids)}
+        requested = request.local_sample_ids
+        if len(set(requested)) != len(requested) or not set(requested) <= index.keys():
+            raise ValueError("invalid_local_prediction_sample_ids")
+        local_rows = [index[key] for key in requested]
     spread = None
     if forest:
         means, spread = _score_forest(artifact["trees"], x, len(ids) if request.acquisition else 0)
@@ -675,11 +719,6 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
                 Column.model_validate(artifact["target"]),
             )
         else:
-            index = {key: i for i, key in enumerate(ids)}
-            requested = request.local_sample_ids
-            if len(set(requested)) != len(requested) or not set(requested) <= index.keys():
-                raise ValueError("invalid_local_prediction_sample_ids")
-            local_rows = [index[key] for key in requested]
             means, contributions = replay_booster(family, artifact["native_model"], x, local_rows)
             means = np.asarray(means)
     if means.shape != (len(x),) or not np.isfinite(means).all():
@@ -787,17 +826,42 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         result["domain_scope"] = (
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."
         )
-    if request.local_sample_ids:
-        attribution = _local_booster(
-            contributions, local_rows, selected, features, ids, predictions
-        )
-        domains = {row["sample_id"]: row for row in result.get("domain", [])}
-        for item in attribution:
-            item["domain"] = domains.get(item["sample_id"], {"status": "unverified"})
-        result["local_attribution"] = attribution
     _qualify_intervals(
         request, predictions, result.get("domain", []), candidate_context, provenance, calibration
     )
+    if local_rows:
+        if forest:
+            attribution = _local_forest(artifact, local_rows, values, predictions)
+            version = artifact["dataset_version"]
+            result["local_model_context"] = dict(
+                training_request_sha256=artifact["request_sha256"], dataset_sha256=version["sha256"],
+                partitions=version["partitions"], features=features, selected_features=artifact["selected_features"],
+                label_context=artifact["label_context"], leave_out_by=artifact["leave_out_by"],
+                held_out_categories=artifact["held_out_categories"],
+                scope="Prediction path deltas in target units. Not SHAP, causal effects or validation.",
+            )
+        else:
+            attribution = _local_booster(
+                contributions, local_rows, selected, features, ids, predictions
+            )
+        domains = {row["sample_id"]: row for row in result.get("domain", [])}
+        for item in attribution:
+            key = item["sample_id"]
+            item["domain"] = domains.get(key, {"status": "unverified"})
+            axis = artifact.get("leave_out_by")
+            if forest and axis:
+                labels = {candidate_context.get(key, {}).get(axis),
+                          getattr(request.interval_contexts.get(key), axis, None)}
+                for plan in (request.acquisition, request.screen):
+                    if plan:
+                        labels.update(getattr(row, axis, None) for row in plan.rows if row.sample_id == key)
+                labels.discard(None)
+                if len(labels) > 1:
+                    raise ValueError("conflicting_local_candidate_category:" + key)
+                protected = labels.intersection(artifact["held_out_categories"])
+                if protected:
+                    item["held_out_category"] = protected.pop()
+        result["local_attribution"] = attribution
     if request.screen:
         result.update(
             evaluate_screen(

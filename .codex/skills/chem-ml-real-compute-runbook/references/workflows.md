@@ -137,3 +137,13 @@ request["additional_batches"].append({**source, "labels": new_labels})
   }
 }
 ```
+
+## 重开随机森林并解释新增候选
+
+使用 `ml-train/ml_train_evaluate_predictions` 的 `predict_grouped_v1`。保留原模型的 `artifact`、独立保存的 `expected_sha256`，以及训练数据版本的 `expected_dataset_sha256`。交给模型的新候选必须沿用原特征的顺序、单位和来源。训练使用电子矩阵时给新的 `feature_matrix` 和对应的 `dataset`，不要改成普通数值行。
+
+对需要核查的至多 32 个 ID 给出 `local_sample_ids`。与内联预测相同，`receipt.local_attribution` 按请求 ID 返回，不受当前预测分页截断。逐项检查：
+
+- `local_model_context` 给出原训练请求和数据版本摘要、各分区数量和摘要、模型选用的特征以及参考和设置。只有声明了标签来源才有 `training_label_provenance`；摘要不证明原始计算有效。
+- `baseline` 是各树根节点值的平均值。按 [scikit-learn 的决策路径](https://scikit-learn.org/stable/auto_examples/tree/plot_unveil_tree_structure.html) 逐边取子节点值与父节点值之差，按分裂特征合计再对树取平均。加回基线应在 `additivity_tolerance` 内还原预测，数值单位同目标。未选特征贡献为零。它不是 SHAP，也不是化学因果效应。
+- `domain` 只衡量数值特征。即使在范围内，所声明元素仍可能属于留出组，见 `held_out_category`。使用 `interval_policy="supported_only"` 和候选 `interval_contexts` 后检查 `interval_evidence`。区间被扣留或超出适用域时，只将分解用于模型诊断。若未提供化学类别，不能根据没有留出提示推断类别已验证。
