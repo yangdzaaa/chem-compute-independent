@@ -1178,6 +1178,14 @@ def _checked_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
 
 
 def vasp_input_bundle_compile(arguments: JsonDict) -> JsonDict:
+    if "supercell_source" in arguments:
+        from servers.vasp_supercell import replay
+
+        try:
+            prepared, receipt = replay(arguments)
+        except (ValueError, OSError, ImportError, RuntimeError, ArithmeticError) as exc:
+            return {"status": "BLOCK", "blockers": [str(exc)], "files_written": False}
+        return {**_checked_input_bundle(prepared), "supercell_source": receipt}
     if "adsorption_batch" in arguments:
         from servers.vasp_adsorption_batch import compile_adsorption_batch
 

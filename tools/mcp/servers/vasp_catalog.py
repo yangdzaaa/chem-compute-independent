@@ -43,6 +43,18 @@ def _step_forecast_schema() -> JsonDict:
     }, required=["parent_id", "coverage", "calibration", "validation"])
 
 
+def _supercell_matrix() -> JsonDict:
+    return {
+        "type": "array", "minItems": 3, "maxItems": 3,
+        "items": {
+            "type": "array", "minItems": 3, "maxItems": 3,
+            "items": {"type": "integer", "minimum": -16, "maximum": 16},
+        },
+        "description": "Integer rows acting on the parent lattice. Supply parent periodic flags. "
+                       "Local only, up to 4096 atoms after expansion, whole-atom constraints only.",
+    }
+
+
 def _periodic_boundary_schema() -> JsonDict:
     return {
         "type": "array",
@@ -2055,7 +2067,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recommend_task_settings",
-            description="推荐 VASP 输入参数。超胞候选保留周期方向与冻结原子。Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
+            description="推荐 VASP 输入参数。支持 POSCAR 扩胞与超胞候选复用。保留周期方向与冻结原子。Recommend settings for review. Local preview_parameters carry the source path and digest. Supply the destination workdir. For remote structures, collect a matching local file first. For phonon, review displacement_review before reusing relaxation constraints.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2068,6 +2080,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     **periodic_sampling_properties(),
                     **vasp_structure_selection_properties(),
+                    "supercell_matrix": _supercell_matrix(),
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",
@@ -2224,6 +2237,13 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
+                    "supercell_source": object_schema({
+                        "path": {"type": "string", "minLength": 1},
+                        "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "parent_pbc": _periodic_boundary_schema(),
+                        "scaling_matrix": _supercell_matrix(),
+                    }, required=["path", "source_sha256", "output_sha256", "parent_pbc", "scaling_matrix"]),
                     "expected_structure_sha256": {
                         "type": "string", "pattern": "^[0-9a-f]{64}$",
                         "description": "Require the reviewed source digest before transforming the POSCAR. If the bound file is missing or changed, recover the reviewed file or review the new selection again.",

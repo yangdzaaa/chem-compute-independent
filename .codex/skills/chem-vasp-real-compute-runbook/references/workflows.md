@@ -344,6 +344,14 @@ Available operations include:
 
 ### 超胞候选直接复用
 
+手里只有原胞 POSCAR 时，先用专属推荐入口给扩胞矩阵，不必展开逐原子坐标。下面以 a、b 周期，沿 a 复制两份，换序为 2a、c、−b 为例：
+
+```json mcp=vasp_recommend_task_settings case=local_supercell
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/parent","task_family":"relax","periodic_boundary_flags":[true,true,false],"supercell_matrix":[[2,0,0],[0,0,1],[0,-1,0]],"maximum_reciprocal_spacing_inv_angstrom":0.35}}
+```
+
+矩阵左乘原胞行晶格。此处 `periodic_boundary_flags` 指原胞，`application_plan.preview_parameters.periodic_boundary_flags` 指超胞（此例为 true、false、true，b 方向只取 Γ）。补新目录 `workdir` 后直接调用 `vasp_input_bundle_compile`。保留 `supercell_source` 内的原文件路径、原文件摘要、原周期方向、矩阵及快照摘要，无须传 POSCAR 文本。推荐时的 `expected_structure_sha256` 可核对原胞文件；返回的预览参数里同名字段核对生成的超胞 POSCAR，不能互换。源文件变更后重新核对。此快捷入口限本地、原胞无约束或整原子固定、扩胞后最多 4096 个原子。部分方向冻结请保留原文件另查约束变换，勿用整原子冻结替代。
+
 已经运行 `vasp_modeling_supercell` 时，把原样的 `candidates[0]` 传给本地 `vasp_recommend_task_settings.modeling_candidate`，不再填写 `structure_path`。选 `task_family="relax"`、`"static"` 或 `"phonon"`，指定目标倒空间间距。直接沿用变换后的周期方向；不要再填原胞的轴顺序。若建模时未明确物理边界，先确认快照中的 pbc，不能凭真空距离自动决定。
 
 核对 `modeling_source.snapshot_pbc`、`output_sha256` 和原子映射。按输出 POSCAR 行序，`source_indices` 为各副本的唯一编号，`parent_source_indices` 为原胞中对应的源编号，均从 0 起。整原子冻结随副本保留。把 `application_plan.preview_parameters` 直接交给 `vasp_input_bundle_compile`，另填新目录 `workdir`。预览不是执行许可，也不会推定超胞磁序。

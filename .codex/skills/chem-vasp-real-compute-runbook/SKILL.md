@@ -335,6 +335,8 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+- [超胞候选直接复用](references/workflows.md#超胞候选直接复用)。从已有 POSCAR 用整数矩阵扩胞，或从选定的超胞候选准备弛豫、静态和振动输入。
+
 - [缺陷与收敛序列](references/workflows.md#缺陷与收敛序列)。比较能量前核对电荷、带边、截断能、网格和参考态。
 - [表面热力学与振动](references/workflows.md#表面热力学与振动)。按实际暴露面积、参考分子和自由度选择归一化。
 - [晶胞与约束建模](references/workflows.md#晶胞与约束建模)。核对 k 点、真空方向、变形矩阵约定及固定层。

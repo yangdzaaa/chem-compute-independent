@@ -162,6 +162,16 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
 
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
+    supercell_source = None
+    if "supercell_matrix" in arguments:
+        from servers.vasp_supercell import recommendation_source
+
+        try:
+            if is_remote_backend(backend):
+                raise ValueError("supercell_preview_local_only")
+            arguments, supercell_source = recommendation_source(arguments)
+        except (ValueError, OSError, ImportError, RuntimeError, ArithmeticError) as exc:
+            return {**_invalid_structure(backend, source_workdir, ""), "blockers": [str(exc)]}
     candidate_content = None
     candidate_identity: JsonDict | None = None
     if "candidate_batch" in arguments:
@@ -506,7 +516,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         preview = _sampling_preview(recommendation, intent, digest)
         if preview is not None:
             # Carry the selection across output directories, keeping the compiler's path checks.
-            if candidate_content is not None:
+            if supercell_source:
+                preview["supercell_source"] = supercell_source
+            elif candidate_content is not None:
                 preview["poscar_content"] = candidate_content.decode()
             else:
                 preview["poscar_path"] = str(workdir / selected)
@@ -540,6 +552,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "method_profile": method_profile,
         "structure_path": None if candidate_content is not None else str(structure_path),
         **({"modeling_source": candidate_identity} if candidate_identity else {}),
+        **({"supercell_source": supercell_source} if supercell_source else {}),
         "structure_sha256": digest,
         "structure_summary": structure_summary,
         "recommendation": recommendation,
