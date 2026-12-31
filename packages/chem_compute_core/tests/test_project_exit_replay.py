@@ -46,8 +46,19 @@ def test_confirmed_allocation_requires_consistent_exit_after_history_reopen(proj
         reply = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, {**key, **request})
         return reply["payload"]["task"]
 
+    def history(reference, recorded_action, current_action):
+        snapshot = read(record_ref=reference)
+        assert snapshot["historical"] and snapshot["history_is_authorization"] is False
+        assert snapshot["job_ids"] == [job] and snapshot["task_id"] == key["task_id"]
+        assert snapshot["next_action"] == "review" and snapshot["recorded_next_action"] == recorded_action
+        follow = snapshot["next_call"]
+        assert follow == {"tool": "chem_compute_project_tasks", "arguments": key}
+        current = server.invoke_mcp_tool("compute", follow["tool"], tools, follow["arguments"])
+        assert current["payload"]["task"]["next_action"] == current_action
+        return snapshot
+
     changed = task_record_ref(latest_task(args))
-    assert read(record_ref=old)["next_action"] == "collect"
+    assert history(old, "collect", "reconcile")["stage"] == "completed"
     card = read()
     assert card["next_action"] == "reconcile"
     assert card["next_call"]["tool"] == "chem_compute_project_reconcile"
@@ -64,4 +75,5 @@ def test_confirmed_allocation_requires_consistent_exit_after_history_reopen(proj
     assert read()["next_action"] == "reconcile"
     assert reconcile("0:0")["scheduler_terminal_confirmed"]
     assert read()["next_action"] == "collect"
-    assert read(record_ref=changed)["next_action"] == "reconcile"
+    conflict = history(changed, "reconcile", "collect")
+    assert conflict["scheduler_exit_conflicts"][job] == {"exit_code": exit_code, "reason": reason}
