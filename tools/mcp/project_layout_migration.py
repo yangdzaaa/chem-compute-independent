@@ -162,6 +162,33 @@ def _touches_active(source, active):
                or str(source).startswith(path + "/") for path in active)
 
 
+# A relative directory such as "relax" is also a common task ID, family
+# or label. Only project-relative path slots can use relative mappings.
+_LOCAL_PATH_FIELDS = {
+    "workdir", "local_bundle_dir", "source_directory", "input_path", "input_paths",
+    "manifest_path", "project_lease_path", "tpr_path",
+}
+
+
+def _source_file_maps(record):
+    # Native preparation stores project-relative paths as dictionary keys.
+    for section in (record, record.get("preparation_plan") or {}):
+        for key in ("source_input_identity", "source_input_observations"):
+            if isinstance(section.get(key), dict):
+                yield section, key
+
+
+def _local_paths(record):
+    for section in ("context", "preparation_plan"):
+        values = record.get(section) or {}
+        for field in _LOCAL_PATH_FIELDS.intersection(values):
+            yield values, field
+        # A bare input_file names a member of the sealed bundle, not a
+        # relative source at the project root.
+        if "/" in str(values.get("input_file") or ""):
+            yield values, "input_file"
+
+
 def _current_references(arguments):
     from project_tasks import read_task_authority_scope
 
@@ -182,6 +209,13 @@ def _current_references(arguments):
         record = row["payload"].get("record") or {}
         for key in ("context", "preparation_plan", "input_identity", "output_identity", "analysis_input_identity"):
             visit(record.get(key))
+        for values, field in _local_paths(record):
+            value = values[field]
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, str) and item:
+                    paths.add(str(root / item))
+        for values, field in _source_file_maps(record):
+            paths.update(str(root / path) for path in values[field])
         retained = record.get("retained_vasp_collection") or {}
         if retained.get("directory_relative"):
             paths.add(str(root / retained["directory_relative"]))
@@ -192,6 +226,7 @@ def _plan(arguments):
     root = Path(arguments["project_root"]).resolve()
     planned, reserved = [], set()
     active = _active_paths(arguments)
+    referenced = None
     requested = list(arguments.get("layout_moves") or [])
     sources = {str(_source(root, item["source"])) for item in requested}
     for path in sorted(root.glob("*.md")):
@@ -218,9 +253,14 @@ def _plan(arguments):
             raise ValueError("migration_destination_inside_source")
         dest = _unique_destination(dest, reserved)
         reserved.add(str(dest))
+        state = "pending_active" if _touches_active(source, active) else "planned"
+        if dest.relative_to(root).parts[0] == "回收站":
+            if referenced is None:
+                referenced = _current_references(arguments)
+            if _touches_active(source, referenced):
+                state = "pending_reference"
         planned.append({"source": str(source), "destination": str(dest),
-                        "reason": item["reason"], "archive": bool(item.get("archive")),
-                        "state": "pending_active" if _touches_active(source, active) else "planned"})
+                        "reason": item["reason"], "archive": bool(item.get("archive")), "state": state})
     # Parent/child moves make interruption order ambiguous. Flatten leaves first.
     for index, item in enumerate(planned):
         if any(Path(other["source"]).is_relative_to(item["source"])
@@ -396,14 +436,6 @@ def _rebind_site_layout(payload, mappings, target):
     return updated
 
 
-# A relative directory such as "relax" is also a common task ID, family
-# or label. Only project-relative path slots can use relative mappings.
-_LOCAL_PATH_FIELDS = {
-    "workdir", "local_bundle_dir", "source_directory", "input_path", "input_paths",
-    "manifest_path", "project_lease_path", "tpr_path",
-}
-
-
 def _rebind_task_paths(record, mappings, relative):
     for key in ("context", "preparation_plan", "input_identity", "output_identity",
                 "analysis_input_identity", "retained_vasp_collection", "prepared_local_bundle_dir"):
@@ -411,14 +443,14 @@ def _rebind_task_paths(record, mappings, relative):
             record[key] = mapped_document(record[key], mappings)
     if not relative:
         return
-    for section in ("context", "preparation_plan"):
-        values = record.get(section) or {}
-        for field in _LOCAL_PATH_FIELDS.intersection(values):
-            values[field] = mapped_document(values[field], relative)
-        # A bare input_file names a member of the sealed bundle, not a
-        # relative source at the project root.
-        if "/" in str(values.get("input_file") or ""):
-            values["input_file"] = mapped_path(values["input_file"], relative)
+    for values, field in _local_paths(record):
+        values[field] = mapped_document(values[field], relative)
+    for values, field in _source_file_maps(record):
+        indexed = values[field]
+        updated = {mapped_path(path, relative): identity for path, identity in indexed.items()}
+        if len(updated) != len(indexed):
+            raise ValueError("migration_binding_conflict")
+        values[field] = updated
     retained = record.get("retained_vasp_collection") or {}
     if "directory_relative" in retained:
         retained["directory_relative"] = mapped_path(retained["directory_relative"], relative)

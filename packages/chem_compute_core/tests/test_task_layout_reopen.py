@@ -61,3 +61,47 @@ def test_move_relative_run_named_after_task_family_then_resume(project, monkeypa
     assert latest_task(other) == prior
     assert _tasks(project, **move, execute=True)["status"] == "organized"
     assert latest_task(args)["event_id"] == current["event_id"]
+
+
+def test_prepared_relative_sources_move_without_losing_identity_or_archiving_live_inputs(project):
+    from chem_compute_campaign.project_workbench import build_project_engines
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_execution import ProjectExecutionRuntime, source_inputs_current
+
+    root = Path(project[1]["project_root"])
+    source = root / "inputs" / "water.gjf"
+    source.parent.mkdir()
+    data = b"%nprocshared=1\n%mem=1GB\n#p hf/sto-3g sp\n\nwater\n\n0 1\nO 0.0 0.0 0.0\nH 0.0 0.0 0.95\nH 0.0 0.9 -0.3\n\n"
+    source.write_bytes(data)
+    config = dict(backend="remote", target="fixture", remote_root="/fixture/project",
+                  resources=dict(nodes=1, ntasks=1, mem="1GB", partition="test", walltime="00:01:00"))
+
+    def reopen():
+        return ProjectApplication(root, configuration=config, engines=build_project_engines(ProjectExecutionRuntime()))
+
+    first = reopen().call("prepare", dict(task_id="water", engine="gaussian", input_file="inputs/water.gjf",
+                                          display_name="水分子_单点", remote_name="water_sp", execute=True))
+    assert first["status"] == "prepared", first.get("blockers")
+    archive = dict(view="organize", layout_moves=[dict(
+        source="inputs", destination="回收站/retired/inputs.tar.gz", reason="remove old files", archive=True,
+    )])
+    for execute in (False, True):
+        assert _tasks(project, **archive, execute=execute)["moves"][0]["state"] == "pending_reference"
+        assert source.read_bytes() == data
+    dest = "02_模型/Water"
+    result = _tasks(project, view="organize", execute=True, layout_moves=[
+        dict(source="inputs", destination=dest, reason="organize inputs"),
+    ])
+    assert result["status"] == "organized"
+    app = reopen()
+    record = app.task("water")
+    original = _tasks(project, view="full", record_ref=first["task_record_ref"])["task"]
+    path = dest + "/water.gjf"
+    for key in ("source_input_identity", "source_input_observations"):
+        assert record["preparation_plan"][key] == {path: original["preparation_plan"][key]["inputs/water.gjf"]}
+    assert (root / path).read_bytes() == data
+    assert source_inputs_current(root, record["preparation_plan"]["source_input_identity"])
+    assert not app.call("tasks", {"view": "summary"})["tasks"][0]["check_stale"]
+    (root / path).write_bytes(data.replace(b"0.95", b"0.96"))
+    assert app.call("tasks", {"view": "summary"})["tasks"][0]["check_stale"]
+    assert not source_inputs_current(root, record["preparation_plan"]["source_input_identity"])
