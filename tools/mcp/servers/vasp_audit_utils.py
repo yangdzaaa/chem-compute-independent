@@ -162,8 +162,10 @@ def parse_kpoints(path: Path) -> JsonDict:
     }
 
 
-def parse_poscar(path: Path, *, text: str | None = None) -> JsonDict:
-    if not path.exists():
+def parse_poscar(path: Path, *, text: str | None = None, inline: bool = False) -> JsonDict:
+    if inline and text is None:
+        raise ValueError("inline_poscar_content_required")
+    if not inline and not path.exists():
         return {"exists": False, "parseable": False, "problems": ["missing"]}
     problems: list[str] = []
     try:

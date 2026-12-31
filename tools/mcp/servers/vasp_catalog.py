@@ -1906,6 +1906,16 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "description": "For a supported model specify slab or slab_adsorbate. Two periodic axes alone do not establish a support or a dipole correction.",
                     },
                     **periodic_sampling_properties(),
+                    "modeling_candidate": {
+                        "type": "object",
+                        "description": (
+                            "Local slab or adsorption: pass one unchanged candidates[i] from "
+                            "vasp_modeling_slab_candidates or vasp_modeling_adsorbate_candidates instead "
+                            "of structure_path. Confirm periodic_boundary_flags=[true,true,false] for a "
+                            "slab simulated in a three-periodic cell. Returns inline POSCAR preview."
+                        ),
+                        "required": ["structure", "candidate_id", "operation", "output_sha256"],
+                    },
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",

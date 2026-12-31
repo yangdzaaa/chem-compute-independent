@@ -42,6 +42,66 @@ def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _surface_candidate(arguments: JsonDict) -> tuple[bytes, JsonDict, JsonDict]:
+    """Bridge one generated surface without regrouping atoms or reinterpreting its PBC."""
+    from io import StringIO
+
+    from ase.io.vasp import write_vasp
+    from chem_compute_vasp.modeling.adapters import snapshot_to_ase
+    from chem_compute_vasp.modeling.common import LocalModelCandidate
+
+    if any(key in arguments for key in (
+        "structure_path", "magnetic_order", "bare_slab_workdir",
+        "adsorbate_indices", "slab_indices", "atom_indices_index_base",
+    )):
+        raise ValueError("modeling_candidate_source_or_atom_groups_conflict")
+    try:
+        candidate = LocalModelCandidate.model_validate(arguments["modeling_candidate"])
+    except (ValueError, TypeError):
+        raise ValueError("modeling_candidate_invalid_structure_or_digest") from None
+    snapshot = candidate.structure
+    if snapshot.content_sha256 != candidate.output_sha256:
+        raise ValueError("modeling_candidate_output_sha256_mismatch")
+    family = normalize_task_family(str(arguments.get("task_family") or "relax"))
+    if (candidate.operation, family) not in {
+        ("slab_generation", "slab"), ("adsorbate_coverage_enumeration", "adsorption"),
+    }:
+        raise ValueError("modeling_candidate_requires_matching_slab_or_adsorption_task")
+    # SlabGenerator may keep the 3-D simulation cell periodic. That is not
+    # evidence for sampling a reciprocal vector across the vacuum.
+    physical = [True, True, False]
+    flags = arguments.get("periodic_boundary_flags", list(snapshot.pbc))
+    if flags != physical or snapshot.pbc[:2] != (True, True):
+        raise ValueError("confirm_slab_periodic_boundary_flags_true_true_false")
+    substrate, adsorbate = [], []
+    for i, atom in enumerate(snapshot.atom_identity, 1):
+        if atom.role == "substrate" or (family == "slab" and atom.role == "unspecified"):
+            substrate.append(i)
+        elif family == "adsorption" and atom.role == "adsorbate":
+            adsorbate.append(i)
+        else:
+            raise ValueError("modeling_candidate_review_custom_atom_roles")
+    if not substrate or (family == "adsorption" and not adsorbate):
+        raise ValueError("modeling_candidate_requires_identified_surface_groups")
+    try:
+        buf = StringIO()
+        write_vasp(buf, snapshot_to_ase(snapshot), direct=True, sort=False)
+        content = buf.getvalue().encode()
+    except (ValueError, KeyError, RuntimeError, ArithmeticError):
+        raise ValueError("modeling_candidate_poscar_conversion_failed") from None
+    if len(content) > 8_000_000:
+        raise ValueError("modeling_candidate_poscar_size_limit")
+    identity = {
+        "candidate_id": candidate.candidate_id, "operation": candidate.operation,
+        "output_sha256": candidate.output_sha256, "snapshot_pbc": list(snapshot.pbc),
+        "adsorbate_indices_1based": adsorbate, "slab_indices_1based": substrate,
+        "atom_order": "unchanged", "source_run_verified": False,
+    }
+    return content, identity, {
+        "periodic_boundary_flags": physical, "adsorbate_indices": adsorbate, "slab_indices": substrate,
+    }
+
+
 def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_compute_audit import load_vasp_audit_utils_module
@@ -50,6 +110,17 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
 
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
+    candidate_content = None
+    candidate_identity: JsonDict | None = None
+    if "modeling_candidate" in arguments:
+        try:
+            if is_remote_backend(backend):
+                raise ValueError("modeling_candidate_local_only")
+            candidate_content, candidate_identity, groups = _surface_candidate(arguments)
+            arguments = {**arguments, **groups}
+        except ValueError as exc:
+            return {**_invalid_structure(backend, source_workdir, ""), "structure_path": None,
+                    "blockers": [str(exc)]}
     selected = str(arguments.get("structure_path", "POSCAR"))
     if not selected.strip() or ".." in PurePosixPath(selected).parts:
         return _invalid_structure(backend, source_workdir, selected)
@@ -157,15 +228,15 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             "can_apply_automatically": False,
             "can_promote_to_success": False,
         }
-    structure_path = (workdir / selected).resolve()
+    structure_path = Path("POSCAR") if candidate_content is not None else (workdir / selected).resolve()
     try:
-        content = structure_path.read_bytes()
+        content = candidate_content if candidate_content is not None else structure_path.read_bytes()
     except OSError:
         content = None
     poscar: JsonDict = {"parseable": False}
     if content is not None:
         poscar = load_vasp_audit_utils_module().parse_poscar(
-            structure_path, text=content.decode("utf-8", errors="replace")
+            structure_path, text=content.decode("utf-8", errors="replace"), inline=candidate_content is not None,
         )
     blockers: list[str] = []
     warnings: list[str] = []
@@ -309,7 +380,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         preview = _sampling_preview(recommendation, intent, digest)
         if preview is not None:
             # Carry the selection across output directories, keeping the compiler's path checks.
-            preview["poscar_path"] = str(workdir / selected)
+            if candidate_content is not None:
+                preview["poscar_content"] = candidate_content.decode()
+            else:
+                preview["poscar_path"] = str(workdir / selected)
     electronic_next = None
     if (preview and intent in {"static", "dos"} and arguments.get("periodic_boundary_flags") is not None
             and not preview.get("incar_overrides") and not preview.get("selective_dynamics_policy")
@@ -332,7 +406,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "task_family": family,
         "system_type": system_type,
         "method_profile": method_profile,
-        "structure_path": str(structure_path),
+        "structure_path": None if candidate_identity else str(structure_path),
+        **({"modeling_source": candidate_identity} if candidate_identity else {}),
         "structure_sha256": digest,
         "structure_summary": structure_summary,
         "recommendation": recommendation,
