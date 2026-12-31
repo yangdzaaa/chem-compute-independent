@@ -558,3 +558,12 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         cold = ml(dict(replay, cache_policy="bypass"))["receipt"]
         for field in ("domain", "predictions", "candidate_table"):
             assert cold[field] == current[field]
+
+        short = ml(dict(replay, compact=True, page_size=1, page_offset=1))["receipt"]["candidate_table"]
+        assert short["joined_input_sha256"] == audit["joined_input_sha256"]
+        assert [s["record_numbers_by_primary_record"] for s in short["descriptor_tables"]] == [{"3": 2}, {"3": 3}]
+        assert all(s["rows"] == 2 and "record_numbers_in_primary_order" not in s for s in short["descriptor_tables"])
+        off_page = ml(dict(replay, compact=True, page_size=1,
+                           candidates=dict(pool, review_sample_ids=["0012"])))["receipt"]["candidate_table"]
+        assert off_page["descriptor_tables"][0]["record_numbers_by_primary_record"] == {"2": 3, "3": 2}
+        assert list(csv.DictReader(io.StringIO(short["export"]["content"]))) == exported[1:]

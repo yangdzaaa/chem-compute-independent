@@ -538,6 +538,14 @@ def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
         )
     else:
         audit["records"] = audit["records"][offset:offset + len(receipt["predictions"])]
+    if "domain_summary" in receipt and audit.get("descriptor_tables") and ("page" in receipt or audit.get("review_only")):
+        # Project only after computing the complete joined-input digest.
+        # Mixed tables include labelled records between candidate positions.
+        primary = {row.get("csv_record_number", i) for i, row in enumerate(audit["records"], offset + 2)}
+        primary.update(item["csv_record_number"] for item in audit.get("review", []))
+        for source in audit["descriptor_tables"]:
+            positions = source.pop("record_numbers_in_primary_order")
+            source["record_numbers_by_primary_record"] = {str(n): positions[n - 2] for n in sorted(primary)}
     if audit.get("export_format"):
         audit["export"] = candidate_export(receipt, audit, offset)
         if "domain_summary" in receipt:  # compact: discard row arrays only after the checked export.
