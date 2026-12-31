@@ -194,6 +194,8 @@ def molecular_sheets(book, document):
 
     if document.get("schema_version") == "molecular.cycles.v1":
         runs = document["runs"]
+        if "archive_source" in document:
+            table("Archive", ["path", "sha256", "analysis_id", "scope", "selection"], [document["archive_source"]])
 
         def context(run: dict[str, Any]) -> dict[str, Any]:
             return {"id": run["id"], "temperature_k": run.get("conditions", {}).get("temperature_k"),
@@ -284,7 +286,14 @@ def molecular_sheets(book, document):
                 ["left", "right", "species", "left_temperature_k", "right_temperature_k", "left_index",
                  "right_index", "degeneracy", "left_weight", "right_weight", "right_minus_left_percentage_points",
                  "kind", "reference_left_index", "reference_right_index", "left_relative_g_kj_mol",
-                 "right_relative_g_same_reference_kj_mol", "stationary_identity", "analysis_ids"],
+                 "right_relative_g_same_reference_kj_mol", "stationary_identity", "analysis_ids",
+                 *(["reference_rule", "reference_stationary_identity", "right_minus_left_relative_g_kj_mol",
+                 "left_standard_shift_kj_mol", "right_standard_shift_kj_mol",
+                 "left_relative_electronic_kj_mol", "right_relative_electronic_kj_mol",
+                 "left_relative_thermal_kj_mol", "right_relative_thermal_kj_mol",
+                 "left_relative_qh_kj_mol", "right_relative_qh_kj_mol"]
+                   if any("reference_rule" in change for group in document["comparisons"]
+                          for change in group.get("population_changes", [])) else [])],
                 ({**item, **row} for item in document["comparisons"] for row in item.get("population_changes", [])),
             )
         path_table(runs)

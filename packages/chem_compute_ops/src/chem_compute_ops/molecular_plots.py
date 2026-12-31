@@ -196,9 +196,10 @@ def _level_sources(members: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
     pair, name = selection["compare"], selection["species"]
-    if ("case_id" in selection or not isinstance(pair, list) or len(pair) != 2
-            or selection["quantity"] != "weight"):
-        raise ValueError("plot_ensemble_pair_requires_weight_and_ordered_cases")
+    quantity = selection["quantity"]
+    energy = quantity == "relative_g_kj_mol"
+    if "case_id" in selection or not isinstance(pair, list) or len(pair) != 2:
+        raise ValueError("plot_ensemble_pair_requires_ordered_cases")
     matches = [
         row for row in report.get("comparisons", [])
         if row.get("kind") in ("temperature_populations", "single_point_populations") and row["status"] == "compared"
@@ -208,21 +209,42 @@ def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> Sc
         raise ValueError("plot_requires_unique_compared_populations")
     change = matches[0]
     mapping = [row for row in change["population_changes"] if row["species"] == name]
-    first, second = [ensemble_plot(report, dict(species=name, quantity="weight", case_id=key)) for key in pair]
+    if not mapping:
+        raise ValueError("compared_ensemble_species_required")
+    if energy and any("reference_rule" not in row for row in mapping):
+        raise ValueError("checked_common_reference_required")
+    first, second = [ensemble_plot(report, dict(species=name, quantity=quantity, case_id=key)) for key in pair]
     left, right = first.datasets[0], second.datasets[0]
     for side, data, color in (("left", left, "#0072B2"), ("right", right, "#D55E00")):
-        data.dataset_id = side + ".weight"
+        data.dataset_id = side + "." + quantity
         data.label = f"{change[side + '_temperature_k']:g} K"
         if change["kind"] == "single_point_populations":
             low = data.source.field_parameters["conditions"]
             model = low.get("single_point_model", low)
             data.label += f" · {model['method']}/{model['basis']}"
         data.style.color = color
-        # Only the plotted abscissa changes. Point IDs remain the original
+        if energy:
+            index = mapping[0]["reference_" + side + "_index"]
+            data.label += f" · zero #{index}"
+            data.source.data_note = (
+                "Zero is the lowest-G conformer of the first case, evaluated at each condition. "
+                "No degeneracy term is subtracted from individual G values."
+            )
+            data.source.field_parameters.update(
+                selection=selection, reference_index=index,
+                reference_stationary_identity=mapping[0]["reference_stationary_identity"],
+            )
+        # Point IDs remain the original
         # per-case indices so that links to the table are still valid.
         data.points = [data.points[row[side + "_index"]] for row in mapping]
         for point, row in zip(data.points, mapping, strict=True):
             point.x = row["left_index"]
+            if energy:
+                point.y = row["left_relative_g_kj_mol" if side == "left" else "right_relative_g_same_reference_kj_mol"]
+                evidence = data.source.point_sources[str(point.point_id)]
+                evidence["local_relative_g_kj_mol"] = evidence.pop("relative_g_kj_mol")
+                evidence["local_reference_index"] = evidence.pop("reference_conformer_index")
+                evidence.update(relative_g_kj_mol=point.y, reference_conformer_index=row["reference_" + side + "_index"])
             data.source.point_sources[str(point.point_id)]["comparison"] = row
     first.figure_id = identity([report["analysis_id"], selection, "population-pair-v1"])
     first.title = f"{name} · {pair[0]} vs {pair[1]}"
@@ -231,8 +253,14 @@ def _paired_populations(report: dict[str, Any], selection: dict[str, Any]) -> Sc
     first.style.show_legend = True
     first.style.legend_position = "upper right"
     first.style.legend_font.size_pt = 12
-    first.y_axis.bounds = (0, 120)
-    first.y_axis.tick_labels = {i: str(i) for i in range(0, 101, 20)}
+    if energy:
+        first.title += f" · zero: {pair[0]} minimum"
+        values = [p.y for d in first.datasets for p in d.points if p.y is not None]
+        span = max(values) - min(values) or 1
+        first.y_axis.bounds = (min(values) - .1 * span, max(values) + .35 * span)
+    else:
+        first.y_axis.bounds = (0, 120)
+        first.y_axis.tick_labels = {i: str(i) for i in range(0, 101, 20)}
     return first
 
 

@@ -368,6 +368,11 @@ class ProjectAnalysisService:
                 try:
                     if populations is not None and selection is not None:
                         raise ValueError("select_one_of_plot_ensemble_or_plot_reaction")
+                    if (isinstance(populations, dict) and "compare" in populations
+                            and populations.get("quantity") == "relative_g_kj_mol"):
+                        from chem_compute_core.molecular_cycles import archived_populations
+
+                        result = archived_populations(result, populations)
                     plot = ensemble_plot(result, populations) if populations is not None else reaction_plot(result, selection)
                 except ValueError as exc:
                     result["plot"] = {"status": "blocked", "reason": str(exc)}
@@ -589,7 +594,32 @@ class ProjectAnalysisService:
                 source={**animation, "mode_binding": binding, "frames": None},
             )
             return self._finish(request, scene.model_dump(mode="json"))
-        if operation == "scene" and "document" not in request:
+        paired_plot: ScientificPlot | None = None
+        if operation == "export_data" and "plot_ensemble" in (request.get("parameters") or {}):
+            from chem_compute_core.molecular_cycles import archived_populations
+
+            from chem_compute_ops.molecular_plots import ensemble_plot
+
+            options = request["parameters"]
+            if ("document" in request or not request.get("path") or request.get("format") != "xlsx"
+                    or not request.get("plot_path") or not request.get("output_path")
+                    or set(options) != {"plot_ensemble", "expected_sha256"}):
+                raise ValueError("pinned_ensemble_report_and_distinct_xlsx_plot_paths_required")
+            paths = [Path(request[k]) for k in ("path", "output_path", "plot_path")]
+            if len(set(paths)) != 3:
+                raise ValueError("pinned_ensemble_report_and_distinct_xlsx_plot_paths_required")
+            raw, digest = self._source(request["path"])
+            if digest != options["expected_sha256"]:
+                raise ValueError("archived_ensemble_revision_mismatch")
+            selection = options["plot_ensemble"]
+            document = archived_populations(json.loads(raw), selection)
+            archive = {"path": request["path"], "sha256": digest, "analysis_id": document["analysis_id"],
+                       "scope": "saved_comparison_only_not_reparsed", "selection": selection}
+            document["archive_source"] = archive
+            paired_plot = ensemble_plot(document, selection)
+            for series in paired_plot.datasets:
+                series.source.field_parameters["archive_source"] = archive
+        elif operation == "scene" and "document" not in request:
             raw, digest = self._source(request["path"])
             document = json.loads(raw)
             if document.get("schema_version") in ("molecular.reaction.v1", "molecular.cycles.v1"):
@@ -655,7 +685,10 @@ class ProjectAnalysisService:
         elif operation in {"tables", "trajectory"}:
             result = getattr(molecular, operation)(document, **parameters)
         elif operation == "export_data":
-            return {"status": "exported", "result": self._export_data(request, document)}
+            exported = self._export_data(request, document)
+            if paired_plot is not None:
+                exported.update(archive_source=document["archive_source"], plot=self._save_plot(request, paired_plot))
+            return {"status": "exported", "result": exported}
         else:
             raise ValueError("unknown_scientific_analysis_operation")
         return self._finish(request, result)

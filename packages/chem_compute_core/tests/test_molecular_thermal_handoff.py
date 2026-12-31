@@ -4453,3 +4453,177 @@ def test_imaginary_review_task_scene_to_two_adjustable_optimization_candidates(a
     path.write_text(text + "\n")
     assert call(**export, path=saved["path"], output_path="old.xyz")["status"] == "blocked"
     assert not (root / "wrong.xyz").exists() and not (root / "old.xyz").exists()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_archived_common_reference_with_inverted_order_and_standard_shift(analysis, engine):
+    from scipy.constants import R, atm
+
+    root, call = analysis
+    stem = engine + "-common"
+    direction = 1 if engine == "gaussian" else -1
+    cases = []
+    files = []
+    for label, t in [("cold", 298.15), ("hot", 400.0)]:
+        params = _only_ensemble(root, engine, t)
+        params.update(
+            reference="1atm" if direction == 1 else "1M", target="1M" if direction == 1 else "1atm"
+        )
+        rows = params["species"]["OH"]["conformers"]
+        for i, member in enumerate(rows):
+            # Deliberately large absolute offset. Index 1 has lower E at both temperatures.
+            energy = ("-100075.000", "-100075.002")[i]
+            gibbs = (
+                ("-100074.989", "-100074.990")
+                if label == "cold"
+                else ("-100074.985", "-100074.982")
+            )[i]
+            for record in (member, member["optimization"]):
+                path = root / record["path"]
+                text = (
+                    path.read_text()
+                    .replace("-75.0", energy)
+                    .replace(("-74.989", "-74.99")[i], gibbs)
+                )
+                if direction < 0:
+                    text = text.replace("1.00 atm", f"{R * t * 1000 / atm:.8f} atm")
+                path.write_text(text)
+                files.append(path)
+        if label == "hot":
+            rows.reverse()
+        cases.append(dict(id=label, engine=engine, parameters=params))
+
+    corrected = deepcopy(cases[0]["parameters"])
+    corrected["single_point_model"] = _example(engine, "thermal_correction")["parameters"][
+        "single_point_model"
+    ]
+    members = corrected["species"]["OH"]["conformers"]
+    for i, member in enumerate(members):
+        sp = _outputs(engine, member["candidate_id"])[0][2]
+        sp = sp.replace("-75.0", ("-100075.000", "-100075.002")[i]).replace(
+            "-75.2", ("-100075.203", "-100075.200")[i]
+        )
+        path = root / f"{stem}-{i}-sp.out"
+        path.write_text(sp.replace("0.97", "1.00") if i else sp)
+        member["single_point"] = dict(path=path.name, candidate_id=member["candidate_id"])
+        files.append(path)
+    members.reverse()
+    cases.append(dict(id="MP2", engine=engine, parameters=corrected))
+    pair = ["cold", "hot"]
+    selection = dict(species="OH", quantity="relative_g_kj_mol", compare=pair)
+    request = dict(
+        operation="reaction_free_energies",
+        parameters=dict(cases=cases, compare=[pair], compare_single_point=[["cold", "MP2"]]),
+    )
+    saved = call(**request, output_path=stem + ".json")
+    report = call(operation="load", path=saved["path"])["document"]
+    item = report["comparisons"][0]
+    assert item["status"] == "compared", report
+    assert "reference_rule" not in item["population_changes"][0]
+    request["parameters"]["plot_ensemble"] = selection
+    direct = call(**request, plot_path=stem + ".fresh.plot.json")
+    assert direct["plot"]["status"] == "saved", direct["plot"]
+    common = direct["comparisons"][0]["population_changes"]
+    # Change the declared comparison direction, not the order of cases in the panel.
+    request["parameters"]["compare"] = [pair[::-1]]
+    request["parameters"]["plot_ensemble"] = dict(selection, compare=pair[::-1])
+    reversed_result = call(**request, plot_path=stem + ".reversed.plot.json")
+    assert reversed_result["plot"]["status"] == "saved"
+    other, anchor = reversed_result["comparisons"][0]["population_changes"]
+    assert (
+        anchor["stationary_identity"]
+        == common[0]["stationary_identity"]
+        == other["reference_stationary_identity"]
+    )
+    assert other["left_relative_g_kj_mol"] == pytest.approx(3 * 2.62549964)
+    assert other["right_relative_g_same_reference_kj_mol"] == pytest.approx(-2.62549964)
+    assert anchor["left_relative_g_kj_mol"] == anchor["right_relative_g_same_reference_kj_mol"] == 0
+    for path in files:
+        path.rename(path.with_suffix(".archived"))
+    options = dict(expected_sha256=saved["sha256"], plot_ensemble=selection)
+    replay = dict(
+        operation="export_data",
+        path=saved["path"],
+        format="xlsx",
+        parameters=options,
+        output_path=stem + ".xlsx",
+        plot_path=stem + ".plot.json",
+    )
+    receipt = call(**replay)
+    assert receipt["plot"]["status"] == "saved", receipt
+    assert receipt["archive_source"]["sha256"] == saved["sha256"]
+    book = load_workbook(root / replay["output_path"], read_only=True)
+    assert next(book["Archive"].values)[1] == "sha256"
+    heading, first, last, *_ = book["Population changes"].values
+    change, zero = [dict(zip(heading, row, strict=True)) for row in (first, last)]
+    book.close()
+    assert (change["reference_left_index"], change["reference_right_index"]) == (1, 0)
+    assert change["reference_stationary_identity"] == zero["stationary_identity"]
+    assert change["reference_rule"] == "left_minimum_at_each_condition"
+    assert change["degeneracy"] == 3 and change["right_minus_left_percentage_points"] > 0
+    for key, delta in {
+        "left_relative_g_kj_mol": 1,
+        "right_relative_g_same_reference_kj_mol": -3,
+        "right_minus_left_relative_g_kj_mol": -4,
+        "left_relative_electronic_kj_mol": 2,
+        "right_relative_electronic_kj_mol": 2,
+        "left_relative_thermal_kj_mol": -1,
+        "right_relative_thermal_kj_mol": -5,
+    }.items():
+        assert change[key] == pytest.approx(delta * 2.62549964, abs=1e-6)
+        assert common[0][key] == pytest.approx(change[key])
+        assert zero[key] == 0
+    for side, t in (("left", 298.15), ("right", 400)):
+        expected = direction * R * t / 1000 * math.log(R * t * 1000 / atm)
+        assert change[side + "_standard_shift_kj_mol"] == pytest.approx(expected)
+        assert zero[side + "_standard_shift_kj_mol"] == pytest.approx(expected)
+    tool = "visualization_scientific_plot"
+    chart = call(tool=tool, operation="load", path=replay["plot_path"])["document"]
+    assert chart["y_axis"]["unit"] == "kJ/mol" and chart["y_axis"]["bounds"][0] < -7.87
+    left, right = chart["datasets"]
+    assert "zero #1" in left["label"] and "zero #0" in right["label"]
+    assert left["points"][1]["y"] == right["points"][1]["y"] == 0
+    assert right["points"][0]["y"] == pytest.approx(
+        change["right_relative_g_same_reference_kj_mol"]
+    )
+    evidence = right["source"]["point_sources"]["1"]
+    assert evidence["relative_g_kj_mol"] < 0 and evidence["local_relative_g_kj_mol"] == 0
+    assert right["source"]["field_parameters"]["archive_source"] == receipt["archive_source"]
+    call(tool=tool, operation="export", path=replay["plot_path"], output_stem=stem, formats=["svg"])
+    assert (root / (stem + ".svg")).stat().st_size > 500
+    corrected_options = dict(options, plot_ensemble=dict(selection, compare=["cold", "MP2"]))
+    sp_replay = dict(
+        replay,
+        parameters=corrected_options,
+        plot_path=stem + "-sp.plot.json",
+        output_path=stem + "-sp.xlsx",
+    )
+    assert call(**sp_replay)["plot"]["status"] == "saved"
+    book = load_workbook(root / sp_replay["output_path"], read_only=True)
+    heading, _, _, changed, _ = book["Population changes"].values
+    corrected_data = dict(zip(heading, changed, strict=True))
+    assert corrected_data["right_relative_electronic_kj_mol"] == pytest.approx(-3 * 2.62549964)
+    assert corrected_data["right_relative_thermal_kj_mol"] == pytest.approx(-2.62549964)
+    assert corrected_data["right_relative_g_same_reference_kj_mol"] == pytest.approx(
+        -4 * 2.62549964
+    )
+    assert corrected_data["right_minus_left_relative_g_kj_mol"] == pytest.approx(-5 * 2.62549964)
+    book.close()
+    locked = (root / replay["plot_path"]).read_bytes()
+    conflict = call(**dict(replay, output_path=stem + "-conflict.xlsx", plot_base_sha256="0" * 64))
+    assert conflict["plot"] == {"status": "blocked", "reason": "file_revision_conflict"}
+    assert (root / conflict["path"]).is_file() and (
+        root / replay["plot_path"]
+    ).read_bytes() == locked
+    replay.update(output_path=stem + "-invalid.xlsx", plot_path=stem + "-invalid.plot.json")
+    backward = dict(options, plot_ensemble=dict(selection, compare=pair[::-1]))
+    assert call(**dict(replay, parameters=backward))["blockers"] == [
+        "plot_requires_unique_compared_populations"
+    ]
+    path = root / saved["path"]
+    report["runs"][1]["conformers"][0]["standard_shift_hartree"] = 0
+    path.write_text(json.dumps(report))
+    assert call(**replay)["blockers"] == ["archived_ensemble_revision_mismatch"]
+    options["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert call(**replay)["blockers"] == ["archived_conformer_energy_terms_mismatch"]
+    assert not (root / replay["output_path"]).exists() and not (root / replay["plot_path"]).exists()

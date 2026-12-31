@@ -11,7 +11,13 @@ from typing import Any
 from scipy.constants import R, physical_constants
 
 from .molecular_analysis import finite, identity
-from .molecular_reactions import ERRORS, reaction_batch
+from .molecular_reactions import (
+    ERRORS,
+    check_thermal_reference,
+    checked_population,
+    reaction_batch,
+    standard_shift_hartree,
+)
 
 F = physical_constants["Faraday constant"][0] / 1000
 KJ_PER_HARTREE = physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
@@ -148,8 +154,20 @@ def _comparison_context(model: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _relative_terms(row: dict[str, Any], zero: dict[str, Any]) -> dict[str, float]:
+    """Differences within one case; use the actual SP energy, never add it to the low-level E."""
+    e = row.get("single_point", {}).get("energy_hartree", row["electronic_hartree"])
+    baseline = zero.get("single_point", {}).get("energy_hartree", zero["electronic_hartree"])
+    return {
+        "electronic": (e - baseline) * KJ_PER_HARTREE,
+        "thermal": (row["thermal_correction_hartree"] - zero["thermal_correction_hartree"]) * KJ_PER_HARTREE,
+        "qh": (row["qh_shift_hartree"] - zero["qh_shift_hartree"]) * KJ_PER_HARTREE,
+    }
+
+
 def _population_changes(
     left: dict[str, Any], right: dict[str, Any], x: dict[str, Any], y: dict[str, Any], *, sp: bool = False,
+    common_reference: bool = False,
 ) -> dict[str, Any]:
     """Match the actual stationary witnesses, independent of list order or user labels."""
     if left["status"] != "complete" or right["status"] != "complete" or left["engine"] != right["engine"]:
@@ -186,20 +204,32 @@ def _population_changes(
                     "rotational_symmetry_number", "route_corrections",
                 ))):
             raise ValueError("incompatible_population_evidence")
-        shift = {}
         if sp:
             if ("single_point" in u or "single_point" not in v or any(u.get(field) != v.get(field) for field in (
                 "sha256", "segment_index", "thermal_block", "optimization", "atom_map", "printed_g_hartree",
             ))):
                 raise ValueError("single_point_thermal_sources_or_conditions_differ")
-            # Keep the original minimum as zero, even after a change in ranking.
-            anchor = references[key[0]]
-            shift = dict(reference_left_index=a[anchor]["index"], reference_right_index=b[anchor]["index"],
-                         left_relative_g_kj_mol=u["relative_g_kj_mol"],
-                         right_relative_g_same_reference_kj_mol=(v["g_hartree"] - b[anchor]["g_hartree"]) * KJ_PER_HARTREE)
         elif (u.get("single_point") != v.get("single_point")
               or abs(u["observed_temperature_k"] - v["observed_temperature_k"]) <= .001):
             raise ValueError("incompatible_population_evidence")
+        shift: dict[str, Any] = {}
+        if sp or common_reference:
+            # One physical conformer but two zeros: each run subtracts its own value for this structure.
+            anchor = references[key[0]]
+            left_relative = u["relative_g_kj_mol"]
+            right_relative = (v["g_hartree"] - b[anchor]["g_hartree"]) * KJ_PER_HARTREE
+            shift.update(reference_left_index=a[anchor]["index"], reference_right_index=b[anchor]["index"],
+                         left_relative_g_kj_mol=left_relative, right_relative_g_same_reference_kj_mol=right_relative)
+            if common_reference:
+                lhs, rhs = _relative_terms(u, a[anchor]), _relative_terms(v, b[anchor])
+                shift.update(
+                    reference_rule="left_minimum_at_each_condition", reference_stationary_identity=anchor[1],
+                    right_minus_left_relative_g_kj_mol=right_relative - left_relative,
+                    left_standard_shift_kj_mol=u["standard_shift_hartree"] * KJ_PER_HARTREE,
+                    right_standard_shift_kj_mol=v["standard_shift_hartree"] * KJ_PER_HARTREE,
+                    **{f"{side}_relative_{term}_kj_mol": value
+                       for side, terms in (("left", lhs), ("right", rhs)) for term, value in terms.items()},
+                )
         changes.append(dict(
             **shift,
             species=key[0], stationary_identity=key[1], degeneracy=u["degeneracy"],
@@ -211,6 +241,52 @@ def _population_changes(
         left_temperature_k=first_t, right_temperature_k=second_t, population_changes=changes,
         **({"single_point_model": right["conditions"]["single_point_model"]} if sp else {}),
     )
+
+
+def archived_populations(report: dict[str, Any], selection: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild only a previously accepted comparison. No source acquisition or condition changes."""
+    if (not isinstance(report, dict) or report.get("schema_version") != "molecular.cycles.v1"
+            or not isinstance(selection, dict)):
+        raise ValueError("saved_conformer_comparison_required")
+    pair = selection.get("compare")
+    matches = [item for item in report["comparisons"] if item["status"] == "compared"
+               and item.get("kind") in ("temperature_populations", "single_point_populations")
+               and pair == [item["left"], item["right"]]]
+    cases = {run["id"]: run for run in report["runs"]}
+    if len(matches) != 1 or len(cases) != len(report["runs"]):
+        raise ValueError("plot_requires_unique_compared_populations")
+    item = matches[0]
+    a, b = cases[item["left"]], cases[item["right"]]
+    for case in (a, b):
+        conditions = case["conditions"]
+        if set(case["ensembles"]) != {row["species"] for row in case["conformers"]}:
+            raise ValueError("archived_population_comparison_mismatch")
+        standard = standard_shift_hartree(conditions["temperature_k"], conditions["reference"], conditions["target"])
+        for name in case["ensembles"]:
+            for row in checked_population(case, name, check_reference=True):
+                check_thermal_reference(conditions, row["observed_temperature_k"], row["observed_pressure_atm"])
+                electronic = row.get("single_point", {}).get("energy_hartree", row["electronic_hartree"])
+                thermal = row["printed_g_hartree"] - row["electronic_hartree"]
+                expected = electronic + thermal + standard + row["qh_shift_hartree"]
+                if any(not finite(x) or not math.isclose(x, y, rel_tol=0, abs_tol=1e-9) for x, y in (
+                    (row["thermal_correction_hartree"], thermal),
+                    (row["electronic_shift_hartree"] if "single_point" in row else 0, electronic - row["electronic_hartree"]),
+                    (row["standard_shift_hartree"], standard), (row["g_hartree"], expected),
+                )):
+                    raise ValueError("archived_conformer_energy_terms_mismatch")
+    checked = _population_changes(a, b, dict(a["conditions"]), dict(b["conditions"]),
+                                  sp=item["kind"] == "single_point_populations", common_reference=True)
+    # Older temperature panels retained weights and stationary IDs only.
+    if (any(item.get(k) != v for k, v in checked.items() if k != "population_changes")
+            or len(item["population_changes"]) != len(checked["population_changes"])):
+        raise ValueError("archived_population_comparison_mismatch")
+    for original, rebuilt in zip(item["population_changes"], checked["population_changes"], strict=True):
+        if (not {"stationary_identity", "species", "left_index", "right_index", "left_weight", "right_weight"}
+                <= original.keys() or any(rebuilt.get(k) != v for k, v in original.items())):
+            raise ValueError("archived_population_comparison_mismatch")
+    return {**report, "comparisons": [
+        {**item, **checked} if other is item else other for other in report["comparisons"]
+    ]}
 
 
 def evaluate(p, source, readers, *, cached_parse=None, resolve_task=None):

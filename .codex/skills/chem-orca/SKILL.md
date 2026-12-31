@@ -495,6 +495,10 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 如需可编辑的构象柱状图，在下例与 `output_path` 同层给 `plot_path:"butane.plot.json"`，并在 `parameters` 中给 `"plot_ensemble":{"species":"butane","quantity":"weight"}`；只画多温度表中的一个案例时，在该选择中另给明确 `case_id`。若已按上文算出温度间的占比变化，改用 `"plot_ensemble":{"species":"butane","quantity":"weight","compare":["room","hot"]}` 画两温度并排柱；左右顺序须与表中的比较一致。横轴沿用第一组构象编号，第二组按驻点身份对齐，点来源仍保留第二组原编号。图上是百分比，点来源保留表中的 0–1 权重。把 `quantity` 换成 `"relative_g_kj_mol"` 可画相对最低 G 的自由能（不把简并度乘入能差）。横轴为原表零基构象编号。选中物种有未通过的构象时不画，先看该行原因。用 `visualization_scientific_plot` 的 `load` 和 `export` 重开及导出。
 
+有两温度或单点校正前后的已通过配对时，用相同的 `compare` 顺序加 `"quantity":"relative_g_kj_mol"`。两组都以**左组最低 G 对应的同一驻点**为零，各自减去该驻点在本条件下的 G；所以右组可为负。原构象表仍按各组最低值归零。`Population changes` 中 `right_minus_left_relative_g_kj_mol` 是右减左；相对电子能（有单点则替换）、热校正和准谐校正均为 kJ/mol。标准态项按每个分子列出，在同条件构象差中抵消，不要再加。
+
+重画已保存的配对不用重读日志。调 `visualization_molecular_analysis`，给 `operation:"export_data"`、原报告 `path`、`format:"xlsx"`、新 `output_path` 和 `plot_path`，并给 `parameters:{"expected_sha256":"原报告摘要","plot_ensemble":{"species":"butane","quantity":"relative_g_kj_mol","compare":["room","hot"]}}`。先核实摘要、配对与表内数值，不代表重新验收原计算。核对返回的 `plot.status`，表格写入成功不代表图稿没有文件冲突。
+
 ```json mcp=visualization_molecular_analysis case=conformer_populations
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"operation":"reaction_free_energies","engine":"orca","project_root":"/path/to/project","output_path":"populations.json","parameters":{"ensemble_only":true,"method":"B3LYP","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","species":{"butane":{"smiles":"CCCC","atomnos":[6,6,6,6,1,1,1,1,1,1,1,1,1,1],"charge":0,"multiplicity":1,"rmsd_angstrom":0.1,"role":"minimum","conformers":[{"path":"anti.out","degeneracy":1},{"path":"gauche.out","degeneracy":2}]}}}}}
 ```

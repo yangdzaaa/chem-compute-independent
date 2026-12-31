@@ -328,6 +328,19 @@ def assemble_sd_records(contents: list[bytes], options: _Assembly) -> tuple[str,
     )
 
 
+def check_thermal_reference(p: dict[str, Any], temperature: float, source_pressure: float) -> None:
+    if not finite(temperature) or not finite(source_pressure):
+        raise ValueError("temperature_or_reference_pressure_mismatch")
+    # A concentration reference requires an equivalent ideal-gas pressure in the source.
+    pressure = 1 if p["reference"] == "1atm" else R * temperature * 1000 / atm
+    pressure_tolerance = 0.0001 if p["reference"] == "1atm" else 0.005
+    if (
+        abs(temperature - p["temperature_k"]) > 0.001
+        or abs(source_pressure - pressure) > pressure_tolerance
+    ):
+        raise ValueError("temperature_or_reference_pressure_mismatch")
+
+
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     numbers, xyz = record["frames"][-1]
     n = len(numbers)
@@ -365,14 +378,7 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         if not finite(printed) or not math.isclose(printed, correction, rel_tol=0, abs_tol=2e-6):
             raise ValueError("printed_gibbs_correction_mismatch")
         row["printed_gibbs_correction_hartree"] = printed
-    # A concentration reference requires an equivalent ideal-gas pressure in the source.
-    pressure = 1 if p["reference"] == "1atm" else R * record["temperature"] * 1000 / atm
-    pressure_tolerance = 0.0001 if p["reference"] == "1atm" else 0.005
-    if (
-        abs(record["temperature"] - p["temperature_k"]) > 0.001
-        or abs(record["pressure"] - pressure) > pressure_tolerance
-    ):
-        raise ValueError("temperature_or_reference_pressure_mismatch")
+    check_thermal_reference(p, record["temperature"], record["pressure"])
     if not np.isfinite(xyz).all():
         raise ValueError("nonfinite_coordinates")
     freqs = record["frequencies_cm1"]
@@ -873,6 +879,36 @@ def _checked_geometry(
     return checked
 
 
+def checked_population(case: dict[str, Any], name: str, *, check_reference: bool = False) -> list[dict[str, Any]]:
+    """Reconcile a complete saved ensemble independently of any coordinate or plot request."""
+    conditions = case["conditions"]
+    group = case["ensembles"][name]
+    inventory = [row for row in case["conformers"] if row["species"] == name]
+    temperature = conditions["temperature_k"]
+    if (conditions.get("ensemble_only") is not True or group["status"] != "complete"
+            or not finite(temperature) or temperature <= 0 or not inventory
+            or not len(inventory) == group["requested"] == group["used"]
+            or any(row["status"] != "used" or type(row["index"]) is not int or row["index"] != index
+                   or not finite(row["g_hartree"]) or type(row["degeneracy"]) is not int or row["degeneracy"] < 1
+                   for index, row in enumerate(inventory))):
+        raise ValueError("complete_thermochemical_ensemble_required")
+    rows = [dict(row) for row in inventory]
+    recomputed = _ensemble(rows, Boltzmann * temperature / EH, temperature)
+    if not finite(group["g_hartree"]) or not math.isclose(
+        group["g_hartree"], recomputed["g_hartree"], rel_tol=0, abs_tol=1e-10
+    ):
+        raise ValueError("ensemble_scene_population_mismatch")
+    if any(not finite(row[key]) or not math.isclose(row[key], checked[key], rel_tol=1e-10, abs_tol=1e-14)
+           for row, checked in zip(inventory, rows, strict=True) for key in ("weight", "relative_g_kj_mol")):
+        raise ValueError("ensemble_scene_population_mismatch")
+    if check_reference and (
+        group.get("minimum_conformer_index") != recomputed["minimum_conformer_index"]
+        or any(row["reference_conformer_index"] != recomputed["minimum_conformer_index"] for row in inventory)
+    ):
+        raise ValueError("ensemble_reference_conformer_mismatch")
+    return inventory
+
+
 def ensemble_scene(
     table: dict[str, Any], path: str, digest: str, options: dict[str, Any],
     source: Callable[[str], tuple[bytes, str]], readers: dict[str, Any],
@@ -896,25 +932,8 @@ def ensemble_scene(
     if not isinstance(name, str) or not name or case.get("schema_version") != "molecular.reaction.v1":
         raise ValueError("explicit_ensemble_scene_species_required")
     conditions = case["conditions"]
-    group = case["ensembles"][name]
-    inventory = [row for row in case["conformers"] if row["species"] == name]
     temperature = conditions["temperature_k"]
-    if (conditions.get("ensemble_only") is not True or group["status"] != "complete"
-            or not finite(temperature) or temperature <= 0 or not inventory
-            or not len(inventory) == group["requested"] == group["used"]
-            or any(row["status"] != "used" or type(row["index"]) is not int or row["index"] != index
-                   or not finite(row["g_hartree"]) or type(row["degeneracy"]) is not int or row["degeneracy"] < 1
-                   for index, row in enumerate(inventory))):
-        raise ValueError("complete_thermochemical_ensemble_required")
-    rows = [dict(row) for row in inventory]
-    recomputed = _ensemble(rows, Boltzmann * temperature / EH, temperature)
-    if not finite(group["g_hartree"]) or not math.isclose(
-        group["g_hartree"], recomputed["g_hartree"], rel_tol=0, abs_tol=1e-10
-    ):
-        raise ValueError("ensemble_scene_population_mismatch")
-    if any(not finite(row[key]) or not math.isclose(row[key], checked[key], rel_tol=1e-10, abs_tol=1e-14)
-           for row, checked in zip(inventory, rows, strict=True) for key in ("weight", "relative_g_kj_mol")):
-        raise ValueError("ensemble_scene_population_mismatch")
+    rows = checked_population(case, name)
     indices = options.get("conformer_indices", list(range(len(rows))))
     if (not isinstance(indices, list) or not indices
             or any(type(i) is not int or i < 0 or i >= len(rows) for i in indices)
@@ -958,7 +977,7 @@ def ensemble_scene(
         population_source="saved_ensemble", geometry_source="reopened_frequency_segment",
     )
     for index, frame in zip(indices, scene["source"]["frame_sources"], strict=True):
-        entry = inventory[index]
+        entry = rows[index]
         frame["conformer_index"] = index
         frame["optimized_id"] = frame.pop("candidate_id")
         frame.update({key: entry[key] for key in (
@@ -1028,6 +1047,14 @@ def _saved_followups(
                      "use_single_point": corrected}
 
 
+def standard_shift_hartree(temperature: float, reference: str, target: str) -> float:
+    """Per-species ideal standard-state change, from the printed reference to the requested target."""
+    if reference not in ("1atm", "1M") or target not in ("1atm", "1M"):
+        raise ValueError("explicit_temperature_and_standard_states_required")
+    return float(Boltzmann * temperature / EH * math.log(R * temperature * 1000 / atm)
+                 * ((target == "1M") - (reference == "1M")))
+
+
 def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     only = p.get("ensemble_only", False)
     by_temperature = p.get("select_thermal_by_temperature", False)
@@ -1052,11 +1079,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     if not all(isinstance(p[k], str) and p[k].strip() for k in ("method", "basis", "environment")):
         raise ValueError("explicit_electronic_model_required")
     rt = Boltzmann * temperature / EH
-    shift = (
-        rt
-        * math.log(R * temperature * 1000 / atm)
-        * ((p["target"] == "1M") - (p["reference"] == "1M"))
-    )
+    shift = standard_shift_hartree(temperature, p["reference"], p["target"])
     cache = {}
     snapshots: dict[str, tuple[bytes, str]] = {}
 
