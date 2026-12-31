@@ -15,7 +15,8 @@ from chem_mcp_shared import JsonDict
 def _site_map(path: Path, config: JsonDict) -> tuple[bytes, JsonDict]:
     from servers.vasp_force_identity import candidate_rows
 
-    structure = path.parent / "POSCAR"
+    folder = path.parent / config.get("relaxation_workdir", ".")
+    structure = folder / "POSCAR"
     if structure.is_symlink() or not structure.is_file():
         raise ValueError("vasp_site_poscar_missing")
     raw = structure.read_bytes()
@@ -30,7 +31,7 @@ def _site_map(path: Path, config: JsonDict) -> tuple[bytes, JsonDict]:
     if not all(groups.get(name) for name in requested):
         raise ValueError("vasp_site_directed_placement_required")
     selected = sorted({i for name in requested for i in groups[name]})
-    return raw, {
+    mapping: JsonDict = {
         "scope": "original_builder_roles_not_final_site_classification",
         "atom_identity_map_sha256": digest, "poscar_sha256": hashlib.sha256(raw).hexdigest(),
         "site_atoms": {name: [i + 1 for i in groups[name]] for name in requested},
@@ -40,6 +41,31 @@ def _site_map(path: Path, config: JsonDict) -> tuple[bytes, JsonDict]:
             for i in selected
         ],
     }
+    if "relaxation_workdir" not in config:
+        return raw, mapping
+
+    # Reuse the existing force-frame and initial atom-order checks. Merely
+    # finding a CONTCAR, or matching elements without positions, is insufficient.
+    from servers.vasp_recovery import vasp_recovery_advice
+
+    report = vasp_recovery_advice(folder.resolve(), compact=True, include_static_recommendation=True)
+    static = report.get("static_recommendation")
+    source = report.get("step_review", {}).get("atom_mapping", {})
+    if not static or source.get("status") != "initial_rows_matched" or source["poscar_sha256"] != mapping["poscar_sha256"]:
+        raise ValueError("vasp_site_relaxation_unverified")
+    final = folder / "CONTCAR"
+    if final.is_symlink() or not final.is_file():
+        raise ValueError("vasp_site_contcar_missing")
+    content = final.read_bytes()
+    endpoint = hashlib.sha256(content).hexdigest()
+    if endpoint != static["arguments"]["expected_structure_sha256"]:
+        raise ValueError("vasp_site_contcar_changed")
+    mapping["relaxation"] = {
+        "contcar_sha256": endpoint,
+        "outcar_sha256": report["diagnosis"]["outcar_summary"]["source_sha256"],
+        "terminal_iteration": report["diagnosis"]["terminal_geometry_review"]["ionic_iteration"],
+    }
+    return content, mapping
 
 
 def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDict:
@@ -56,16 +82,24 @@ def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDic
     if len(channels) * len(axis) > 50_000:
         raise ValueError("vasp_dos_total_point_limit")
     datasets = []
+    inputs = {"POSCAR": {"sha256": mapping["poscar_sha256"]}}
+    if parent := mapping.get("relaxation"):
+        inputs["relaxation.CONTCAR"] = {"sha256": parent["contcar_sha256"]}
+        inputs["relaxation.OUTCAR"] = {"sha256": parent["outcar_sha256"]}
+    atom_rows = {atom["atom_1based"]: atom for atom in mapping["rows"]}
     for row in channels:
         site = row["site"]
         params = {key: row[key] for key in ("site", "orbital", "spin", "atoms", "species")}
-        params.update(fermi_ev=info["fermi_ev"], energy_reference="E-E_F",
-                      atom_identity_map_sha256=mapping["atom_identity_map_sha256"])
+        params.update(
+            fermi_ev=info["fermi_ev"], energy_reference="E-E_F",
+            atom_identity_map_sha256=mapping["atom_identity_map_sha256"],
+            original_rows=[atom_rows[i] for i in row["atoms"]],
+        )
         label = " ".join((site, row["orbital"], row["spin"]))
         datasets.append(PlotDataset(
             dataset_id=label.replace(" ", "-"), label=label, x_unit="eV", y_unit="states/eV/cell",
             source=PlotSource(engine="vasp", source_sha256=info["source_sha256"], spectrum_parameters=params,
-                              input_identity={"POSCAR": {"sha256": mapping["poscar_sha256"]}},
+                              input_identity=inputs,
                               data_note="Original atom groups. Raw spin channels, no mirroring."),
             points=[PlotPoint(x=x, y=y) for x, y in zip(axis, row["density_states_per_ev"], strict=True)],
         ))

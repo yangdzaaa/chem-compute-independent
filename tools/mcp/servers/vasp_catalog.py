@@ -1749,6 +1749,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
                             "description": "Native adsorption builder manifest. Resolve paths relative to XML. "
                                            "Bind exact POSCAR, not guessed final site labels.",
                         },
+                        "relaxation_workdir": {
+                            "type": "string", "minLength": 1,
+                            "description": "Optional preceding local relaxation. Match builder POSCAR there and "
+                                           "compare its verified endpoint to XML instead of the starting geometry.",
+                        },
                         "groups": {
                             "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
                             "items": {"type": "string", "enum": ["adsorbate", "binding_atom", "initial_site"]},

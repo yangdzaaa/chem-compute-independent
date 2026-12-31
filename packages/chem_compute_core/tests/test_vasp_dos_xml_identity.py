@@ -328,10 +328,52 @@ def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp
     assert saved["status"] == "saved", saved
     loaded = call("visualization_scientific_plot", operation="load", **args)["document"]
     assert loaded["title"] == doc["title"]
-    assert loaded["datasets"][2]["source"]["spectrum_parameters"]["atoms"] == [2]
+    binding = loaded["datasets"][2]["source"]["spectrum_parameters"]
+    assert binding["atoms"] == [2]
+    assert binding["original_rows"] == [mapping["rows"][1]]
     exported = call("visualization_scientific_plot", operation="export", output_stem="oh", formats=["svg"], **args)
     assert exported["status"] == "exported", exported
     assert b"<svg" in (project / "oh.svg").read_bytes()
     positions = model.findall(".//structure[@name='finalpos']/varray/v")
     positions[0].text, positions[1].text = positions[1].text, positions[0].text
     assert measure()["reason"] == "ordered_positions_mismatch"
+
+    # The ordered geometry changes between the original build and a DOS
+    # calculation after relaxation. The final position alone is not lineage.
+    positions[0].text, positions[1].text = positions[1].text, positions[0].text
+    folder = project / "relaxed"
+    folder.mkdir()
+    (folder / "POSCAR").write_bytes(content)
+    (folder / "INCAR").write_text("IBRION=2\nNSW=18\nEDIFFG=-0.03\nNELM=2\nEDIFF=1E-5\n")
+    log = (
+        "vasp.6.4.3\nNELM = 2\nIBRION = 2\nNSW = 18\nEDIFFG = -0.03\n"
+        "VRHFIN =O:\n VRHFIN =Cu:\n VRHFIN =H:\n ions per type = 2 2 1\n NIONS = 5\n"
+        "direct lattice vectors reciprocal lattice vectors\n12 0 0\n0 12 0\n2 0 24\n"
+        "position of ions in fractional coordinates (direct lattice)\n"
+    )
+    log += "".join(" ".join(map(str, row)) + "\n" for row in parsed["fractional"])
+    final = "trial\n1\n12 0 0\n0 12 0\n2 0 24\nO Cu H\n2 2 1\nSelective dynamics\nCartesian\n"
+    for step in [1, 2]:
+        log += f"Iteration {step}( 1)\nIteration {step}( 2)\naborting loop because EDIFF is reached\n"
+        log += " POSITION TOTAL-FORCE\n ---\n"
+        for index, (x, y, z) in enumerate(parsed["cartesian"]):
+            if index == 1 and step == 2:
+                x += .12
+            log += f"{x} {y} {z} 0 0 {0.2 if step == 1 else 0.01}\n"
+            if step == 2:
+                flags = " ".join("T" if value else "F" for value in parsed["selective_flags"][index])
+                final += f"{x} {y} {z} {flags}\n"
+        log += " ---\n FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n free energy TOTEN = -1.5 eV\n"
+    (folder / "OUTCAR").write_text(log + "reached required accuracy\nGeneral timing and accounting informations\n")
+    (folder / "CONTCAR").write_text(final)
+    xyz = list(map(float, positions[1].text.split()))
+    xyz[0] += .01
+    positions[1].text = " ".join(map(str, xyz))
+    assert measure()["reason"] == "ordered_positions_mismatch"
+    config["adsorption"]["relaxation_workdir"] = "relaxed"
+    restored = measure()
+    assert restored["status"] == "ok", restored
+    assert restored["site_mapping"]["relaxation"]["terminal_iteration"] == 2
+    assert restored["csv"] == result["csv"]
+    (folder / "CONTCAR").write_bytes(content)
+    assert measure()["reason"] == "vasp_site_relaxation_unverified"

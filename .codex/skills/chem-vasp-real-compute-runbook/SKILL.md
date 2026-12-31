@@ -342,11 +342,13 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## 从建模清单定位吸附物的投影态密度
 
-同种元素同时在基底和吸附物里时，按元素求和无法区分它们。对已有静态 vasprun.xml，用原生 `structure_build_adsorption_sites` 清单核对原子来源。XML 同目录需有清单记录的原始 POSCAR，XML 末帧晶胞、物种、坐标与顺序须匹配。路径相对 XML 所在目录，摘要换成该 XML 实际 SHA-256。
+同种元素同时在基底和吸附物里时，按元素求和无法区分它们。对已有静态 vasprun.xml，用原生 `structure_build_adsorption_sites` 清单核对原子来源。直接计算建模构型时，XML 同目录需有清单记录的原始 POSCAR，XML 末帧晶胞、物种、坐标与顺序须匹配。路径相对 XML 所在目录，摘要换成该 XML 实际 SHA-256。
 
 ```json mcp=vasp_parse_dos case=adsorption_sites
 {"server":"vasp","tool":"vasp_parse_dos","arguments":{"path":"/project/vasprun.xml","source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","projection":"adsorption","adsorption":{"candidate_manifest_path":"poses/adsorption_candidates.json","groups":["adsorbate","binding_atom","initial_site"],"orbital":"s"}}}
 ```
+
+先优化再算 DOS 时，在上例的 `adsorption` 内补 `"relaxation_workdir":"../relax"`。这时从该目录核对清单绑定的初始 POSCAR、首次输入和已验证的终态 CONTCAR，再与 XML 末帧按行比较。查看 `site_mapping.relaxation` 中的末步号及 OUTCAR、CONTCAR 摘要。只提供名称相同的文件或元素清单不能证明交接；初始原子身份或末帧依据不全时保留总 DOS，不猜吸附物身份。
 
 `site_mapping.rows` 给出从 1 起的 POSCAR 行号、原始文件摘要和源原子号。`adsorbate` 为整个吸附物；仅显式定位构型有 `binding_atom` 和 `initial_site`（最初指定的表面原子）。结合原子已经计入吸附物，不能二次累加；原始角色不证明松弛后仍占据同一位点。轨道可选 s/p/d/f，默认 ldos 为可用投影之和，不等于全晶胞总态密度。
 
