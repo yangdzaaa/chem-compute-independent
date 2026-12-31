@@ -58,7 +58,9 @@ def nitrogen():
 
 def test_cross_reference_state_diagram_preserves_comparable_branch(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
-    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path.parent / (tmp_path.name + "-evidence")))
+    monkeypatch.setenv(
+        "CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path.parent / (tmp_path.name + "-evidence"))
+    )
     free = load_mcp_module("project_vasp")._ProjectVaspActions(None).free_energy
     plot = load_mcp_module("servers.visualization").visualization_scientific_plot
     task = nitrogen()
@@ -92,3 +94,90 @@ def test_cross_reference_state_diagram_preserves_comparable_branch(tmp_path, mon
     task["states"][2].update(energy_reference="A", delta_static_ev=-0.9)
     restored = free(task)["che_profile"]
     assert restored["document"]["datasets"][0]["points"][-1]["y"] == pytest.approx(-0.56)
+
+
+def test_two_distinct_path_origins_csv_from_saved_plot(tmp_path, monkeypatch):
+    import csv
+    import json
+    from copy import deepcopy
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    free = load_mcp_module("project_vasp")._ProjectVaspActions(None).free_energy
+    plot = load_mcp_module("servers.visualization").visualization_scientific_plot
+    task = nitrogen()
+    cfg = task["che_profile"]
+    cfg["counts"].pop("H2NO*")
+    task["reference_stoichiometry"].pop("H2NO*")
+    task["states"].pop()
+    cfg["pathways"].pop()
+    for i, state in enumerate(deepcopy(task["states"])):
+        name = state["state_id"]
+        key = "alt-" + name
+        state.update(
+            state_id=key,
+            energy_reference="B",
+            delta_static_ev=state["delta_static_ev"] - 9,
+            delta_frequency_ev=0.03 + 0.15 * i,
+            delta_reference_ev=0.01 + 0.05 * i,
+        )
+        task["states"].append(state)
+        task["reference_stoichiometry"][key] = task["reference_stoichiometry"][name]
+        cfg["counts"][key] = cfg["counts"][name]
+    cfg["pathways"].append(
+        dict(
+            path_id="alt",
+            steps=[
+                dict(step_id="=reverse", stoichiometry={"alt-NO*": 2, "alt-HNO*": -2}),
+            ],
+        )
+    )
+    cfg["potential_comparison"] = dict(
+        condition_index=0, window_v=[-0.2, 0.6], plot="net_delta_g_ev"
+    )
+    report = free(task)["che_profile"]
+    assert "document" not in report
+    assert len(report["potential_comparison"]["document"]["datasets"]) == 2
+    expected = {"r0": (-0.5, -0.35), "alt": (0.6, 0.3)}
+    for path, values in expected.items():
+        cfg["plot_path_id"] = path
+        profile = free(task)["che_profile"]
+        args = dict(project_root=str(root), path=path + ".plot.json")
+        doc = profile["document"]
+        doc["title"] = "Edited caption"
+        saved = plot(dict(args, operation="save", document=doc))
+        assert saved["status"] == "saved", saved
+        result = plot(dict(args, operation="export", format="csv", output_stem=path))
+        assert result["status"] == "exported", result
+        assert result["source_revision"] == saved["sha256"]
+        with (root / result["path"]).open() as stream:
+            table = list(csv.DictReader(stream))
+        assert len(table) == 4
+        for start, end, energy in zip(table[::2], table[1::2], values, strict=True):
+            assert not start["step_delta_g_ev"] and float(start["relative_g_ev"]) == 0
+            assert end["path_id"] == path and end["potential_scale"] == "RHE"
+            assert float(end["step_delta_g_ev"]) == pytest.approx(energy)
+            assert float(end["relative_g_ev"]) == pytest.approx(energy)
+            assert end["figure_identity"] == result["figure_identity"]
+        if path == "alt":
+            assert json.loads(end["step_id"]) == "=reverse"
+            assert float(end["step_static_ev"]) == pytest.approx(1)
+            assert float(end["step_frequency_ev"]) == pytest.approx(-0.3)
+            assert float(end["step_reference_correction_ev"]) == pytest.approx(-0.1)
+            assert float(end["step_electron_shift_ev"]) + float(
+                end["step_proton_shift_ev"]
+            ) == pytest.approx(-0.3)
+    conflict = deepcopy(doc)
+    for curve in conflict["datasets"]:
+        curve["source"]["analysis_input_identity"]["alt-NO*"]["energy_reference"] = "A"
+    args["path"] = "mixed.plot.json"
+    assert plot(dict(args, operation="save", document=conflict))["status"] == "saved"
+    denied = plot(dict(args, operation="export", format="csv", output_stem="mixed"))
+    assert denied["status"] == "blocked" and not (root / "mixed.csv").exists()
+    doc["datasets"][-1]["points"][-1]["y"] = 9.0
+    args["path"] = "edited.plot.json"
+    assert plot(dict(args, operation="save", document=doc))["status"] == "saved"
+    denied = plot(dict(args, operation="export", format="csv", output_stem="edited"))
+    assert denied["status"] == "blocked" and not (root / "edited.csv").exists()

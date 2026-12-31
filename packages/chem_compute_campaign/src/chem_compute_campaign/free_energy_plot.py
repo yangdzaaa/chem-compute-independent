@@ -145,3 +145,91 @@ def path_figure(
                        levels=levels, series=curves, unit="eV"),
         **figure(labels, datasets, temperature, path_id=path_id),
     )
+
+
+def path_levels_csv(document: ScientificPlot) -> str:
+    """Reconcile a saved CHE path with its own ledger, not with a fresh external calculation."""
+    import csv
+    import io
+
+    from .free_energy_checks import check_energy_context
+    from .free_energy_profile import ReactionStep, Reservoir
+    from .kinetic_sweep_artifact import _cell
+
+    issue = "che_path_plot_source_mismatch"
+    if (not document.datasets or document.figure_id != "che-reaction-path"
+            or document.kind != "line" or document.y_axis.unit != "eV"):
+        raise ValueError(issue)
+    origin = document.datasets[0].source
+    states = origin.analysis_input_identity
+    check_energy_context(states.values())
+    ref = origin.source_ref
+    if not states or any(row["reference_state"] != ref["reference"] for row in states.values()):
+        raise ValueError(issue)
+    for state in states.values():
+        expected = 0.0 if state.get("support_zero") else math.fsum(
+            state[key] for key in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
+        )
+        if not math.isclose(expected, state["delta_g_ev"], abs_tol=1e-9, rel_tol=0):
+            raise ValueError(issue)
+    initial = origin.point_sources["0"]
+    reference = Reservoir.model_validate(initial["reference"])
+    ids = [str(i) for i in range(len(origin.point_sources))]
+    steps = []
+    for key in ids[1:]:
+        level = origin.point_sources[key]
+        step = ReactionStep(step_id=level["after_step"], stoichiometry=level["stoichiometry"])
+        energy = math.fsum(states[name]["delta_g_ev"] * n for name, n in step.stoichiometry.items())
+        steps.append(dict(step.model_dump(), reference_delta_g_ev=energy))
+    if not steps:
+        raise ValueError(issue)
+    levels = _levels(steps, states)
+    identity = document.identity()
+    rows = []
+    for index, dataset in enumerate(document.datasets):
+        source = dataset.source
+        detail = source.point_sources
+        if (source.source_ref != ref or source.analysis_input_identity != states or set(detail) != set(ids)
+                or dataset.y_unit != "eV"):
+            raise ValueError(issue)
+        target = Reservoir.model_validate(detail["0"]["condition"])
+        values = {p.point_id: p.y for p in dataset.points if p.point_id is not None}
+        heights = []
+        for i, key in enumerate(ids):
+            recorded = detail[key]
+            height = values[key]
+            if (height is None or recorded["temperature_k"] != initial["temperature_k"]
+                    or recorded["reference"] != initial["reference"]
+                    or recorded["condition"] != detail["0"]["condition"]
+                    or any(recorded[k] != v for k, v in levels[i].items())
+                    or not math.isclose(height, math.fsum((levels[i]["reference_ev"], recorded["electron_ev"],
+                                                          recorded["proton_ev"])), abs_tol=1e-9, rel_tol=0)):
+                raise ValueError(issue)
+            heights.append(height)
+            prior = detail[ids[i - 1]] if i else None
+            terms = recorded.get("stoichiometry", {})
+            row = dict(
+                path_id=ref["path_id"], dataset_id=dataset.dataset_id, index=i,
+                temperature_k=initial["temperature_k"], potential_v=target.potential_v,
+                potential_scale=target.scale, ph=target.ph, step_id=recorded["after_step"],
+                amounts=recorded["amounts"], stoichiometry=terms or None, relative_g_ev=height,
+                step_delta_g_ev=height - heights[i - 1] if i else None,
+                reference_state=ref["reference"], reference_potential_v=reference.potential_v,
+                reference_scale=reference.scale, reference_ph=reference.ph, method_profile=ref["method_profile"],
+                figure_identity=identity,
+            )
+            for field, label in (
+                ("delta_static_ev", "step_static_ev"), ("delta_frequency_ev", "step_frequency_ev"),
+                ("delta_reference_ev", "step_reference_correction_ev"),
+                ("electron_ev", "step_electron_shift_ev"), ("proton_ev", "step_proton_shift_ev"),
+            ):
+                row[label] = recorded[field] - prior[field] if prior else None
+            rows.append(row)
+        if dataset.points != plateaus(ids, heights, index, len(document.datasets)):
+            raise ValueError(issue)
+
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows({k: _cell(v) for k, v in row.items()} for row in rows)
+    return output.getvalue()

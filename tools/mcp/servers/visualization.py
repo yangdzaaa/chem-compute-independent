@@ -30,7 +30,7 @@ def tools() -> list[ToolSpec]:
         "project_root": {"type": "string"}, "path": {"type": "string"},
         "task_id": {"type": "string"}, "figure_id": {"type": "string"},
         "task": {"type": "object", "description": "Read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep or, for save, kinetic_channel.pathways. For coverage save instead use {source_plot, conditions or partial_pressures_bar, optional plot} to recompute from a project coverage ledger at a new path."},
-        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep or save with kinetic_channel or source_plot task: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
+        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep or save with kinetic_channel or source_plot task: editable plot or CSV table at path. export: csv for saved CHE coverage points or signed reaction path levels and steps (output_stem.csv)."},
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
@@ -236,8 +236,14 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 if arguments.get("formats"):
                     raise ValueError("choose_coverage_csv_or_image_formats")
                 output = stem + ".csv"
+                if document.figure_id == "che-reaction-path":
+                    from chem_compute_campaign.free_energy_plot import path_levels_csv
+
+                    content = path_levels_csv(document)
+                else:
+                    content = coverage_csv(document)
                 result = files.save(output, {"type": "file", "format": "text",
-                    "content": coverage_csv(document), "base_sha256": arguments.get("base_sha256")})
+                    "content": content, "base_sha256": arguments.get("base_sha256")})
                 return {"status": "exported", "path": output, "sha256": result["hash"],
                         "figure_identity": document.identity(), "source_revision": revision}
             return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview", formats=arguments.get("formats"))}
