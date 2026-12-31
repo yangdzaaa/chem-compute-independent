@@ -265,6 +265,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_import_candidate_predictions",
             description=(
+                "导入外部预测结果: 按候选编号核对已有分数和不确定性。不运行模型。 "
                 "Import transferred prediction/score/standard-deviation rows for an entire "
                 "candidate CSV pool. Preserve source failures and parent holdouts. "
                 "Keep exact, trimmed, printable candidate IDs in both sources. "
@@ -290,9 +291,12 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
-                "已保存模型的候选预测与结构复核用 predict_grouped_v1; 分组留出、最差样本与误差复核用 grouped_parity_v1。"
-                "Recompute explicit holdout MAE/RMSE from transferred predictions and frozen CSV. "
-                "Verify opaque model bytes and declared provenance without loading a model or "
+                "用已有模型预测两行或整表: predict_grouped_v1 传 artifact={receipt_path,expected_file_sha256}、"
+                "expected_sha256、features、candidates。分组留出与误差复核: grouped_parity_v1。 "
+                "重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
+                "已保存模型的候选预测与结构复核按样本核对 predictions 和 domain。最差样本请查留组误差。 "
+                "For transferred predictions and frozen CSV, recompute explicit holdout MAE/RMSE. "
+                "This evaluation mode verifies opaque model bytes and declared provenance without loading a model or "
                 "training/inference. CSV source_path values must be absolute project paths; "
                 "artifact uri values also accept local file URIs and an explicit artifact_read_root "
                 "within the current evidence root. Dataset sources remain project-local. "
@@ -475,6 +479,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_rank_candidates",
             description=(
+                "候选排序: 按已有分数和预算生成选样建议。不运行模型或提交任务。 "
                 "Revalidate a full project evaluation_request and rank caller-supplied candidate "
                 "scores using the established ML proposal contract. Return a replayable JSON "
                 "snapshot without training, inference, saving or queueing tasks. "
@@ -504,6 +509,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_validate_ranking",
             description=(
+                "复核排序: 从已保存的排序快照和摘要重放候选建议。 "
                 "Restore a project ranking JSON snapshot, verify its SHA-256 and rederive "
                 "the full bridge/proposals. Attached prediction evaluations also reverify "
                 "project-local sources; external artifacts require artifact_read_root redeclared on replay. "

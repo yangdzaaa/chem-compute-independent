@@ -202,6 +202,18 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `baseline` 是各树根节点值的平均值。按 [scikit-learn 的决策路径](https://scikit-learn.org/stable/auto_examples/tree/plot_unveil_tree_structure.html) 逐边取子节点值与父节点值之差，按分裂特征合计再对树取平均。加回基线应在 `additivity_tolerance` 内还原预测，数值单位同目标。未选特征贡献为零。它不是 SHAP，也不是化学因果效应。
 - `domain` 只衡量数值特征。即使在范围内，所声明元素仍可能属于留出组，见 `held_out_category`。使用 `interval_policy="supported_only"` 和候选 `interval_contexts` 后检查 `interval_evidence`。区间被扣留或超出适用域时，只将分解用于模型诊断。若未提供化学类别，不能根据没有留出提示推断类别已验证。
 
+### 只预测两行
+
+已有模型时，用 `chem_compute_list_tools` 查 `server="ml-train"`、`query="已有模型"`、
+`detail="index"`。检索用空格分词（如 `已有模型 预测两行`），不要输入整句标点。
+已有外部结果、已有候选分数或已有排序快照时，分别改查 `导入外部预测结果`、
+`候选排序` 或 `复核排序`，这些操作不做新预测。
+
+下例去掉 `local_sample_ids` 即可只做候选预测而不计算局部贡献。
+不要用 `compact=true` 替代这一步：它会把逐行适用域合成计数。按 `sample_id` 核对
+`predictions` 和 `domain`；`interval_evidence` 标为 withheld 时不报告数值区间。
+若要的是大表中的两行，改用本页 `review_only` 示例，避免复制整表。
+
 ### 从项目内训练回执重开
 
 将 `export_model=true` 的单目标随机森林训练 **完整 receipt** 保存为项目内 UTF-8 JSON（至多 32 MiB）。也可保存成功的 `grouped_regression_v1` 或 `matrix_regression_v1` 工具结果。不要保存成 pickle，或只存下指标。以下示例中的特征取自合成样本，实际使用应换为原 `receipt.request.features` 和本轮候选：

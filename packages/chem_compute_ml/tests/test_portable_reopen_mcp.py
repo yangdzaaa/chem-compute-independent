@@ -54,6 +54,9 @@ def _server(project: Path, *, queries: tuple[str, ...] = ()) -> Iterator[Invoke]
                 "server": "ml-train", "query": query, "detail": "index",
             }, next(seq))["tools"]
             assert name in [r["name"] for r in rows]
+            if query == "已有模型":
+                summary = next(r["description"] for r in rows if r["name"] == name)
+                assert all(field in summary for field in ("predict_grouped_v1", "receipt_path", "grouped_parity_v1"))
         yield invoke
     finally:
         process.terminate()
@@ -182,6 +185,12 @@ def test_project_receipt_after_restart_rechecks_file_rows_and_model(reopened: Re
     assert evidence["partitions"] == fit["dataset_version"]["partitions"]
     assert not evidence["refitted"] and not evidence["original_label_sources_reread"]
     assert loaded == direct and path.read_bytes() == content
+    simple = ml({k: v for k, v in query.items() if k != "local_sample_ids"})
+    assert simple["prediction_executed"] and not simple["training_executed"]
+    assert "local_attribution" not in simple["receipt"]
+    assert "local_model_context" not in simple["receipt"]
+    for field in ("predictions", "domain", "target"):
+        assert simple["receipt"][field] == loaded[field]
     wrong = deepcopy(query)
     wrong["features"][0]["unit"] = "eV"
     assert "preprocessing_mismatch" in ml(wrong)["message"]
@@ -503,7 +512,7 @@ def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Pat
     import csv
     import io
 
-    queries = ("已保存模型 候选预测", "分组留出 最差样本", "候选 结构 复核")
+    queries = ("已有模型", "重开模型", "保存的随机森林", "已保存模型 候选预测", "分组留出 最差样本", "候选 结构 复核")
     with _server(tmp_path, queries=queries) as ml:
         fit = ml(_training())["receipt"]
         path = tmp_path / "forest.json"
