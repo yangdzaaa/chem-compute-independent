@@ -598,7 +598,7 @@ def molecular_sheets(book, document):
                 ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
                  "spectral_ensemble_analysis_id",
                  "temperature_k", "kind", "x_unit", "y_unit", "members", "request", "case_id", "spectral_case_id",
-                 "spectral_case_temperature_k"],
+                 "spectral_case_temperature_k", "route_conflict"],
                 summaries,
             )
             table(

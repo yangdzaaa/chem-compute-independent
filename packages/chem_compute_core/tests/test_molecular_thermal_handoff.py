@@ -5902,6 +5902,24 @@ def test_reaction_balance_distinguishes_declarations_and_reservoir_terms(analysi
     book.close()
 
 
+def _with_ir_intensity(engine, f, value):
+    if engine == "gaussian":
+        f = f.replace(
+            " Frequencies -- 3500.00\n",
+            f" Frequencies -- 3500.00\n IR Inten -- {value}.0\n",
+        )
+    else:
+        table = (
+            "IR SPECTRUM\n-----------\n\n"
+            "Mode   freq       eps      Int      T**2         TX        TY        TZ\n"
+            "      cm**-1   L/(mol*cm) km/mol    a.u.\n"
+            "---------------------------------------------------------------------\n"
+            f"5: 3500.00 0.0001 {value}.0 0.1 ( 0.0 0.0 0.0 )\n\n"
+        )
+        f = f.replace("NORMAL MODES\n", "NORMAL MODES\n" + table)
+    return f
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_ir_donor_alignment_after_reopening_reversed_populations(analysis, engine):
     root, call = analysis
@@ -5910,23 +5928,7 @@ def test_ir_donor_alignment_after_reopening_reversed_populations(analysis, engin
     hot["species"]["OH"]["conformers"].reverse()
     for i, member in enumerate(cold["species"]["OH"]["conformers"]):
         p = root / member["path"]
-        f = p.read_text()
-        if engine == "gaussian":
-            f = f.replace(
-                " Frequencies -- 3500.00\n",
-                f" Frequencies -- 3500.00\n IR Inten -- {5 + 2 * i}.0\n",
-            )
-        else:
-            table = (
-                "IR SPECTRUM\n-----------\n\n"
-                "Mode   freq       eps      Int      T**2         TX        TY        TZ\n"
-                "      cm**-1   L/(mol*cm) km/mol    a.u.\n"
-                "---------------------------------------------------------------------\n"
-                f"5: 3500.00 0.0001 {5 + 2 * i}.0 0.1 ( 0.0 0.0 0.0 )\n\n"
-            )
-            f = f.replace("NORMAL MODES\n", "NORMAL MODES\n" + table)
-
-        p.write_text(f)
+        p.write_text(_with_ir_intensity(engine, p.read_text(), 5 + 2 * i))
 
     cases = [dict(id=k, engine=engine, parameters=m) for k, m in (("cold", cold), ("hot", hot))]
     receipt = call(
@@ -5991,3 +5993,54 @@ def test_ir_donor_alignment_after_reopening_reversed_populations(analysis, engin
         reaction_path=path.name, reaction_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
     )
     assert call(**req)["blockers"] == ["spectral_temperature_conformer_inventory_mismatch"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_cross_case_spectra_distinguish_printed_solvent_models(analysis, engine):
+    root, call = analysis
+    cases = []
+    for label, temperature, model in (("cold", 298.15, "CPCM"), ("hot", 400.0, "SMD")):
+        params = _only_ensemble(root, engine, temperature)
+        params["environment"] = "Water"
+        marker = f"SCRF=({model},Solvent=Water)" if engine == "gaussian" else f"{model}(Water)"
+        for item in params["species"]["OH"]["conformers"]:
+            for part in (item, item["optimization"]):
+                path = root / part["path"]
+                text = path.read_text().replace("def2-SVP", "def2-SVP " + marker)
+                if part is item:
+                    text = _with_ir_intensity(engine, text, 5)
+                path.write_text(text)
+        cases.append(dict(id=label, engine=engine, parameters=params))
+    batch = call(
+        operation="reaction_free_energies",
+        parameters=dict(cases=cases, compare=[["cold", "hot"]]),
+        output_path=engine + "-solvent-spectra.json",
+    )
+    loaded = call(operation="load", path=batch["path"])
+    assert loaded["document"]["comparisons"][0]["reason"] == "incompatible_population_evidence"
+    req = next(a for a in loaded["ensemble_actions"] if a["case_id"] == "cold")["spectra_template"]
+    req["parameters"]["ensemble"].update(
+        kind="ir", fwhm=14, options={"samples": 101}, case_ids=["cold", "hot"]
+    )
+    path = engine + "-mixed-solvents.plot.json"
+    report = call(**req, plot_path=path)
+    direct, cross = report["weighted"]
+    assert direct["status"] == "available"
+    assert (
+        cross["status"] == "blocked"
+        and cross["reason"] == "spectral_temperature_route_corrections_mismatch"
+    )
+    assert cross["route_conflict"]["thermal"]["solvation_keywords"] == ["SMD"]
+    assert cross["route_conflict"]["spectral"]["solvation_keywords"] == ["CPCM"]
+    assert (
+        "points" not in cross
+        and report["plot"]["status"] == "blocked"
+        and not (root / path).exists()
+    )
+    file = engine + "-mixed-solvents.xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=file)
+    workbook = load_workbook(root / file, read_only=True)
+    header, first, second = workbook["Weighted spectra"].values
+    assert first[header.index("route_conflict")] is None
+    assert json.loads(second[header.index("route_conflict")]) == cross["route_conflict"]
+    workbook.close()

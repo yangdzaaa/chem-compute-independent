@@ -966,6 +966,17 @@ def weighted_spectrum(request, rows, read, *, readers=None):
                 or any(conf["degeneracy"] != anchor_rows[i]["degeneracy"] for i, conf in conformers.items())
             ):
                 raise ValueError("spectral_temperature_conformer_inventory_mismatch")
+            # Identical harmonic modes do not identify the solvent or dispersion
+            # treatment. Compare the frequency routes, not optional SP corrections.
+            for i, conf in conformers.items():
+                thermal_route = conf.get("route_corrections")
+                donor_route = anchor_rows[i].get("route_corrections")
+                if thermal_route is not None and donor_route is not None and thermal_route != donor_route:
+                    result["route_conflict"] = dict(
+                        conformer=i, source_conformer=anchor_rows[i]["index"],
+                        thermal=thermal_route, spectral=donor_route,
+                    )
+                    raise ValueError("spectral_temperature_route_corrections_mismatch")
         t = report["conditions"].get("temperature_k")
         if not finite(t) or t <= 0 or not conformers or len(conformers) != ensemble["requested"]:
             raise ValueError("complete_temperature_population_required")
