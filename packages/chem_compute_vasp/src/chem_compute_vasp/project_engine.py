@@ -334,6 +334,8 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
                 # paths belongs to the separate, source-bound assessment.
                 rules = {k: v for k, v in (scientific_spec or {}).items()
                          if k in {"bonds", "hydrogen_owners", "adsorbate_indices_1based", "surface_contact"}}
+                if "surface_contact" in rules and scientific_spec and "periodic_boundary_flags" in scientific_spec:
+                    rules["periodic_boundary_flags"] = scientific_spec["periodic_boundary_flags"]
                 geometry = compare_geometry_text(initial, final, rules, allow_cell_change=variable_cell)
                 result["endpoint_identity"] = classify_endpoint(geometry, scientific_spec or {})
                 result["endpoint_identity"].update(

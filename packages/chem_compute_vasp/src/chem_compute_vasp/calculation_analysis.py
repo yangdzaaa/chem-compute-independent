@@ -24,6 +24,7 @@ from chem_compute_vasp.endpoint_identity import (
     image_distances,
     parent_geometry,
     surface_contacts,
+    surface_periodicity,
 )
 from chem_compute_vasp.execution_settings import (
     METHOD_TAGS,
@@ -541,6 +542,9 @@ def compare_geometry_text(
                 blockers.append(f"frozen_mother_coordinate_changed:{j + 1}")
     elif parent_mapping:
         blockers.append("frozen_parent_reference_missing")
+    # Physical periodicity applies to chemistry, not to the earlier checks
+    # that POSCAR, CONTCAR and the VASP frame describe the same simulation cell.
+    pbc = surface_periodicity(spec)
     distances: list[dict[str, Any]] = []
     bonds = spec.get("bonds", [])
     if not isinstance(bonds, list) or not isinstance(spec.get("hydrogen_owners", []), list):
@@ -551,8 +555,10 @@ def compare_geometry_text(
             raise ValueError("bond_atom_index_invalid")
     if pairs:
         first, second = np.asarray(pairs).T
-        before = image_distances(parent.positions[second] - parent.positions[first], parent.cell)
-        after = before if parent is atoms else image_distances(atoms.positions[second] - atoms.positions[first], atoms.cell)
+        before = image_distances(parent.positions[second] - parent.positions[first], parent.cell, pbc=pbc)
+        after = before if parent is atoms else image_distances(
+            atoms.positions[second] - atoms.positions[first], atoms.cell, pbc=pbc
+        )
     for n, (i, j) in enumerate(pairs):
         rule = bonds[n]
         distance, initial = float(after[n]), float(before[n])
@@ -579,7 +585,7 @@ def compare_geometry_text(
         assigned.add(h)
         _, upper = _distance_bounds(rule, hydrogen=True)
         owners.append((h, owner, upper))
-    assignments = list(hydrogen_assignments(parent, atoms, owners))
+    assignments = list(hydrogen_assignments(parent, atoms, owners, pbc=pbc))
     for assignment in assignments:
         if assignment["state"] == "ambiguous":
             blockers.append(f"hydrogen_owner_ambiguous:{assignment['h_1based']}")
@@ -644,18 +650,23 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("endpoint_alignment_mapping_cell_or_constraint_invalid")
     normal = normal / np.linalg.norm(normal)
+    pbc = surface_periodicity(spec)
+    if pbc is not None:
+        candidate.set_pbc(pbc)
+        dft.set_pbc(pbc)
     delta = candidate.positions[order] - dft.positions
     # Unwrap all support shifts relative to one shift before averaging. An
     # absolute MIC per atom can cancel a drift close to half a lattice vector.
     anchor = delta[stable[0]]
-    relative, _ = find_mic(delta[stable] - anchor, dft.cell)  # type: ignore[no-untyped-call]
+    relative, _ = find_mic(delta[stable] - anchor, dft.cell, pbc=dft.pbc)  # type: ignore[no-untyped-call]
     shift = anchor + relative.mean(axis=0)
-    offsets, distance = find_mic(delta - shift, dft.cell)  # type: ignore[no-untyped-call]
+    offsets, distance = find_mic(delta - shift, dft.cell, pbc=dft.pbc)  # type: ignore[no-untyped-call]
     residual = float(distance[stable].max())
     result = {
         "method": "ASE.MIC.stable_substrate_translation.v1",
         "candidate_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "parameters": {k: v for k, v in config.items() if k != "candidate_poscar"},
+        **({"periodic_boundary_flags": pbc} if pbc is not None else {}),
         "translation_removed_ang": shift.tolist(),
         "max_stable_residual_ang": residual,
         "dissociation_agreement": "not_evaluated",

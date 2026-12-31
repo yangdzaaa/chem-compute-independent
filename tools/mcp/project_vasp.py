@@ -1979,7 +1979,9 @@ def _project_vasp_action_tools(actions):
             "scientific_spec": {"type": "object", "description":
                 "Assessment and advance patch this attempt's last criteria. For surface contact, provide "
                 "adsorbate_indices_1based and surface_contact.max_distance_angstrom, optionally "
-                "surface_contact.equivalent_sites_1based. Review endpoint_identity before reusing species labels. "
+                "surface_contact.equivalent_sites_1based. For slabs declare scientific_spec.periodic_boundary_flags "
+                "as three booleans with two periodic axes for contacts, bonds, hydrogen owners and alignment. "
+                "Otherwise contacts use a,b. Review endpoint_identity before reusing species labels. "
                 "Relaxation-only endpoint_alignment: "
                 "candidate_poscar, candidate_indices_in_dft_order_1based, "
                 "stable_substrate_1based, adsorbate_indices_1based, surface_normal and max_stable_residual_ang."},

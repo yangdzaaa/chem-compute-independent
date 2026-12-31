@@ -44,9 +44,11 @@ from chem_compute_vasp.endpoint_identity import (
     hydrogen_assignments,
     image_distances,
     surface_contacts,
+    surface_periodicity,
 )
 from chem_compute_vasp.execution_settings import METHOD_TAGS
 from chem_compute_vasp.force_metrics import poscar_mask_text
+from chem_compute_vasp.periodic_sampling import periodic_flags
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 from chem_compute_vasp.text_output import observe_outcar_completion
 from chem_compute_vasp.vaspkit_runtime import (
@@ -498,6 +500,8 @@ def recovery_script(source, arguments, record, *, old, new):
         _pair_indices,
         _geometry_tolerance,
         _distance_bounds,
+        periodic_flags,
+        surface_periodicity,
         image_distances,
         _distance_rows,
         _hydrogen_assignment,

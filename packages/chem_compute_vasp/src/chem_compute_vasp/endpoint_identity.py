@@ -1,8 +1,8 @@
 """Identity of a VASP endpoint under explicitly declared geometric checks.
 
 Distances are observations, not bond orders or mechanistic assignments. Indices
-refer to the ordered VASP rows. Surface contacts use the two in-plane lattice
-vectors, as in adsorption_policy. Site equivalence is never inferred from element.
+refer to the ordered VASP rows. Surface contacts use the declared in-plane lattice
+vectors (a and b for legacy reviews). Site equivalence is never inferred from element.
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 from chem_compute_core.energy_evidence import energy_evidence_issue, species_metric_issue
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_vasp.periodic_sampling import periodic_flags
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
@@ -24,14 +26,26 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
-def image_distances(vectors: NDArray[np.float64], cell: Cell, *, in_plane: bool = False) -> NDArray[np.float64]:
+def surface_periodicity(spec: JsonDict) -> list[bool] | None:
+    """Only an explicit physical slab declaration changes legacy MIC conventions."""
+    if "surface_contact" not in spec or "periodic_boundary_flags" not in spec:
+        return None
+    flags = periodic_flags(spec["periodic_boundary_flags"])
+    if flags is None or sum(flags) != 2:
+        raise ValueError("surface_contact_requires_two_periodic_axes")
+    return flags
+
+
+def image_distances(
+    vectors: NDArray[np.float64], cell: Cell, *, in_plane: bool = False, pbc: list[bool] | None = None,
+) -> NDArray[np.float64]:
     from ase.geometry import find_mic
 
     # ASE accepts a batch of Cartesian vectors and returns one length per row.
     mic: Callable[
         [NDArray[np.float64], Cell, list[bool]], tuple[NDArray[np.float64], NDArray[np.float64]]
     ] = find_mic
-    _, distances = mic(vectors, cell, [True, True, not in_plane])
+    _, distances = mic(vectors, cell, pbc if pbc is not None else [True, True, not in_plane])
     return distances
 
 
@@ -49,7 +63,7 @@ def parent_geometry(raw: bytes, expected: object) -> JsonDict:
 
 
 def _distance_rows(
-    frame: Atoms, centers: list[int], neighbors: list[int] | None = None,
+    frame: Atoms, centers: list[int], neighbors: list[int] | None = None, *, pbc: list[bool] | None = None,
 ) -> Iterator[NDArray[np.float64]]:
     """Batch MIC evaluations without allocating an all-atoms distance matrix."""
     targets = frame.positions if neighbors is None else frame.positions[neighbors]
@@ -59,16 +73,18 @@ def _distance_rows(
     for start in range(0, len(centers), stride):
         positions = frame.positions[centers[start:start + stride]]
         vectors = targets[None, :, :] - positions[:, None, :]
-        lengths = image_distances(vectors.reshape(-1, 3), frame.cell, in_plane=neighbors is not None)
+        lengths = image_distances(
+            vectors.reshape(-1, 3), frame.cell, in_plane=neighbors is not None, pbc=pbc
+        )
         yield from lengths.reshape(len(positions), len(targets))
 
 
 def hydrogen_assignments(
-    parent: Atoms, atoms: Atoms, rules: list[tuple[int, int, float]],
+    parent: Atoms, atoms: Atoms, rules: list[tuple[int, int, float]], *, pbc: list[bool] | None = None,
 ) -> Iterator[JsonDict]:
     centers = [h for h, _, _ in rules]
-    previous = _distance_rows(parent, centers)
-    for (h, owner, upper), current in zip(rules, _distance_rows(atoms, centers), strict=True):
+    previous = _distance_rows(parent, centers, pbc=pbc)
+    for (h, owner, upper), current in zip(rules, _distance_rows(atoms, centers, pbc=pbc), strict=True):
         initial = current if parent is atoms else next(previous)
         yield _hydrogen_assignment(initial, current, h, owner, upper)
 
@@ -119,6 +135,7 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
     import numpy as np
 
     config = spec["surface_contact"]
+    pbc = surface_periodicity(spec) or [True, True, False]
     if not isinstance(config, dict) or config.keys() - {"max_distance_angstrom", "equivalent_sites_1based"}:
         raise ValueError("endpoint_contact_rule_invalid")
     distance = config.get("max_distance_angstrom")
@@ -155,7 +172,7 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
     def contacts(frame: Atoms) -> list[tuple[int, int]]:
         selected = [j - 1 for j in slab]
         pairs: list[tuple[int, int]] = []
-        rows = _distance_rows(frame, [i - 1 for i in ads], selected)
+        rows = _distance_rows(frame, [i - 1 for i in ads], selected, pbc=pbc)
         for i, distances in zip(ads, rows, strict=True):
             pairs.extend((i, slab[j]) for j in np.flatnonzero(distances <= maximum))
         return pairs
@@ -182,7 +199,7 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
         "final_pairs_1based": [list(pair) for pair in after],
         "equivalent_sites_1based": equivalents,
         "internal_graph_connected": len(ads) == 1 or _components(set(ads), internal) == 1,
-        "adsorbate_indices_1based": ads, "pbc": [True, True, False],
+        "adsorbate_indices_1based": ads, "pbc": pbc,
     }
 
 

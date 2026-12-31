@@ -61,7 +61,7 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 在工作台按同一计算与分析记录比较 `endpoint_review`。它反映已登记文件的评估，未实时重读目录。独立目录的“文件快照”未绑定回收记录。将结构复用、数值收敛与原物种指标分开判读。评估力阈值可能严于运行时的 EDIFFG，核对两个阈值各自对应的来源。若显示证据不匹配，刷新后核对任务版本、POSCAR、CONTCAR 和 OUTCAR 的摘要再评估。迁氢或脱附候选仍需用轨迹和位点映射确认。
 
-以下为 Cu、Cu、O、H 顺序的受控示例，按实际项目替换目录、任务、方法、原子行号和距离范围。使用计算时的 POSCAR、同一作业的 CONTCAR 和 OUTCAR。示例的 2.3 Å 只用于这个几何测试。多原子吸附物按一个连通片段声明内部键或氢归属，未选中的行均视为基底。表面接触按晶胞前两个方向的最小镜像和全部接触对比较。体相体系不要套用该表面规则。
+以下为 Cu、Cu、O、H 顺序的受控示例，按实际项目替换目录、任务、方法、原子行号和距离范围。使用计算时的 POSCAR、同一作业的 CONTCAR 和 OUTCAR。示例的 2.3 Å 只用于这个几何测试。多原子吸附物按一个连通片段声明内部键或氢归属，未选中的行均视为基底。表面接触默认按晶胞前两个方向的最小镜像和全部接触对比较。若已核实表面周期方向，在 `scientific_spec.periodic_boundary_flags` 按 a、b、c 写三个布尔值且恰有两项为真，例如真空沿 a 时传 `[false,true,true]`；此时接触、键、氢归属与对齐都不跨真空取像。体相体系不要套用该表面规则。
 
 ```json mcp=chem_compute_project_vasp_assess case=adsorbate_endpoint
 {
