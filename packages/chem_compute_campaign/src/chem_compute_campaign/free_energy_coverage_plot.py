@@ -129,7 +129,7 @@ def _checked_source(document: ScientificPlot) -> Row:
     if not document.datasets or document.kind != "scatter":
         raise ValueError("expected_che_coverage_scatter")
     replay = document.datasets[0].source.input_identity.get("coverage")
-    if (not replay or not isinstance(replay.get("baseline"), dict)
+    if (not isinstance(replay, dict) or not isinstance(replay.get("baseline"), dict)
             or not isinstance(replay.get("profile"), dict)
             or not isinstance(replay["profile"].get("coverage_series"), dict)):
         raise ValueError("expected_che_coverage_scatter")
