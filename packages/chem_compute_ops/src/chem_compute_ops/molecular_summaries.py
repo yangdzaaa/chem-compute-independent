@@ -51,8 +51,23 @@ def registered_log(
             or not isinstance(expected, dict) or not expected.get("sha256") or type(expected.get("bytes")) is not int):
         raise ValueError(missing)
     root = service.files.root
+    # A local batch's generated task directory need not contain the imported
+    # log. Use only a recorded project source, never a basename search.
     path = Path(directory) / name
-    if not path.is_relative_to(root) or ".." in path.parts:
+    if result.get("analysis_id") and result["analysis_id"] != task.get("task_analysis_id"):
+        raise ValueError("task_analysis_identity_mismatch")
+    if record.get("output_origin") == "local_import":
+        analysis = result.get("analysis_result") or {}
+        if "source_project_path" in analysis:
+            relative_source = analysis["source_project_path"]
+            if not isinstance(relative_source, str) or Path(relative_source).is_absolute():
+                raise ValueError("task_output_identity_mismatch")
+            path = root / relative_source
+        elif task["engine"] == "gaussian" and isinstance(analysis.get("source"), str):
+            original = Path(analysis["source"])
+            if original.is_absolute():
+                path = original
+    if path.name != name or not path.is_relative_to(root) or ".." in path.parts:
         raise ValueError(missing)
     relative = path.relative_to(root).as_posix()
     if request.get("source_path", relative) != relative:
@@ -130,6 +145,10 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
     if "path" in spec:
         request["source_path"] = spec["path"]
     task, record, result, parsed = service._task_source(request)
+    for key in ("analysis_id", "task_analysis_id", "calculation_id"):
+        field = "task_analysis_id" if key == "analysis_id" else key
+        if key in spec and (not spec[key] or spec[key] != task.get(field)):
+            raise ValueError("task_analysis_identity_mismatch")
     if record.get("local_terminal_confirmed") and record.get("local_process_status") in {"failed", "timeout", "stopped"}:
         raise ValueError("local_task_confirmed_failed")
     if not result or not parsed:
@@ -140,7 +159,8 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
     segment = task_segment(parsed)
     if segment is None or spec.get("segment_index", segment) != segment:
         raise ValueError("task_segment_mismatch")
-    return {**spec, **task, "path": path, "segment_index": segment, "expected_sha256": digest}
+    selection = {k: v for k, v in spec.items() if k != "analysis_id"}
+    return {**selection, **task, "path": path, "segment_index": segment, "expected_sha256": digest}
 
 
 def _review_optimization(
@@ -446,6 +466,11 @@ def summaries(service, request):
                 spec = unique[key] = _summary_task_source(service, spec)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                 records[key] = projection(spec, {"status": "blocked", "reason": str(exc)})
+                if str(exc) == "task_complete_scientific_arrays_unavailable_reanalyze_or_import_output":
+                    records[key]["recovery"] = {
+                        "action": "reanalyze_or_select_exact_project_log_without_task_binding",
+                        "source_fields": ["path", "engine", "level", "segment_index"],
+                    }
                 continue
         parsing_spec = (
             {k: v for k, v in spec.items() if k not in (

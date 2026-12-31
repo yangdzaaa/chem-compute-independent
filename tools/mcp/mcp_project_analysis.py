@@ -92,6 +92,7 @@ def _analyze_orca_output(
         source_mode="real.local", output_collected=True, output_parsed=True, integrity_passed=True,
         analysis_result={
             "analysis_kind": arguments.get("analysis_kind") or "log",
+            "source_project_path": path.relative_to(project_root).as_posix(),
             "normal_termination": True, "segment": row["segment"],
             "energy_hartree": row["energy_hartree"], "energy_selection": row["energy_selection"],
             "thermochemistry": evidence["thermochemistry"], "vibrations": evidence["vibrations"],

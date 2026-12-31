@@ -144,7 +144,7 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts-water.out","segment_index":0,"output_stem":"water-check","parameters":{"prepare":{"phase":"mode_seeds","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"Water","solvation_model":"SMD"},"irc":{"atomnos":[8,6,1],"charge":0,"multiplicity":2},"nprocshared":1,"memory":"1GB","parent_atom_map":[1,0,2],"min_imaginary_cm1":50,"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000","mode_review":{"analysis_id":"analysis.0000000000000000000000000000000000000000000000000000000000000000","mode_index":0,"frequency_cm1":-100,"amplitude_angstrom":0.1,"unit":"angstrom","frame_index":0,"displacement_convention":"cartesian"}}},"engine":"gaussian"}}
 ```
 
-已有任务只保存了解析摘要时，先用 `visualization_molecular_analysis` 的 `operation:"from_task"`，给出 `project_root` 和 `task_id`。例如登记项目内 `run/ts.out` 时，用 `chem_compute_project_analyze`、`backend:"local"`，将 `workdir` 明确设为该输出所在的 `run` 目录，`log_path` 给文件的项目内绝对路径。仅当已回收或本地登记的输出清单唯一、位置、字节数、摘要和所选段可核对时，才能自动重读。多文件或登记目录与实际位置不符时不会猜测；按已核对的 `source_path`、`segment_index` 显式 `import`。回读出的数组不代表计算已收敛，也不补造缺失的位移。
+已有任务只保存了解析摘要时，先用 `visualization_molecular_analysis` 的 `operation:"from_task"`，给出 `project_root` 和 `task_id`。例如登记项目内 `run/ts.out` 时，用 `chem_compute_project_analyze`、`backend:"local"`，将 `workdir` 明确设为该输出所在的 `run` 目录，`log_path` 给文件的项目内绝对路径。批量 `local_outputs` 不传 `workdir`，用本地分析登记的确切项目源路径。仅当已回收或本地登记的输出清单唯一、位置、字节数、摘要和所选段可核对时，才能自动重读。旧任务没有记录项目源路径时仅检查原登记目录。多文件、日志移动或原件缺失时不要改用同名文件；按已核对的 `source_path`、`segment_index` 显式 `import`。回读出的数组不代表计算已收敛，也不补造缺失的位移。
 
 如果 TS 通过本地输出登记或已回收任务取得，`import` 时携带登记的 `task_id` 与项目内 `source_path`、`segment_index`。复查 `vibration` 后，保持场景 `source` 不变，并将同一个 `task_id` 放到 `irc_endpoints` 请求顶层。已绑定任务的场景不能去掉任务号改作普通文件续算；有摘要但无坐标或位移不代表有可用虚频。
 
@@ -296,7 +296,7 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 以下 OH 双重态用独立的优化、频率和 MP2 单点作自参照，只核对交接与记账。示例方法与容差不构成推荐。先执行 `output_summaries`，将三个 `rows[].thermal_source` 分别合并进下方 `thermal_correction` 构象的 `optimization`、构象本身和 `single_point`，保留各处的容差与简并度。若从 `conformer_inputs` 开始，可在首例每个来源填写实际回显的 `candidate_id`。只在单文件结果可用时给出交接对象，分片清单或失败行不能作为完整日志传递。
 
-已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"SCF"}`。用任务的引擎、唯一已登记日志、摘要和分析段号，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
+已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"SCF"}`。从 `chem_compute_project_tasks` 的 `view="results"` 取任务时，可同时带上原行 `analysis_id`、`calculation_id` 核对分析版本。只按任务登记的唯一日志、引擎、摘要和分析段号读取，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
 
 需要从一批同物种、同方法的结果挑选优化结构时，在 `output_summaries` 给顶层 `output_stem`，再将下面的 `optimized_inputs.parameters` 去掉 `optimization_source`，补上预期的 `charge`、`multiplicity`，作为 `parameters.optimization_review.gaussian`。不同引擎分别填；自旋污染按显式 `spin_tolerance` 核对。
 

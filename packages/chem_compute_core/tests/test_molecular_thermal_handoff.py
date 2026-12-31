@@ -72,7 +72,7 @@ def analysis(tmp_path_factory):
         schemas = {TOOL: catalog["tools"][0]["inputSchema"]}
 
         def call(*, tool=TOOL, **kw):
-            if tool == "chem_compute_project_analyze":
+            if tool in {"chem_compute_project_analyze", "chem_compute_project_tasks"}:
                 from _mcp_test_helpers import mcp_request
 
                 response = mcp_request(process, dict(jsonrpc="2.0", id=next(ids), method="tools/list", params={}))
@@ -2031,7 +2031,18 @@ def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(an
     assert receipt["status"] == "ok", receipt.get("blockers")
     review = _example(engine, "thermal_sources")
     level = review["parameters"]["sources"][0]["level"]
-    source = dict(task_id=task, level=level)
+    listing = call(tool="chem_compute_project_tasks", view="results", task_ids=[task, task + "-not-found"])
+    assert listing["missing_task_ids"] == [task + "-not-found"]
+    listed, = listing["tasks"]
+    assert listed["task_id"] == task and listed.get("analysis_id"), sorted(listed)
+    source = dict(task_id=listed["task_id"], analysis_id=listed["analysis_id"], level=level)
+    stale_selection = call(operation="output_summaries", parameters=dict(
+        sources=[dict(source, analysis_id="previous-analysis"), dict(source, calculation_id="other")],
+        include_thermal_sources=True,
+    ))
+    assert stale_selection["source_counts"] == {"available": 0, "blocked": 2}
+    assert all(row["reason"] == "task_analysis_identity_mismatch" and "thermal_source" not in row
+               for row in stale_selection["rows"])
     alternate = project / "other.out"
     alternate.write_text(opt)
     explicit = dict(source, engine=engine, path=alternate.relative_to(root).as_posix())
@@ -2275,3 +2286,64 @@ def test_review_prior_optimization_without_promoting_failed_last_segment(analysi
     assert call(**approved["optimization"]["followup_request"])["status"] == "complete"
     log.write_text(log.read_text() + end)
     assert call(**history)["optimization_counts"]["ready"] == 0
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_batch_import_result_list_reopens_same_name_logs_in_distinct_folders(analysis, engine):
+    root, call = analysis
+    files = {}
+    for i in (1, 2):
+        task = f"import-{engine}-{i}"
+        folder = root / task
+        folder.mkdir()
+        log = folder / "opt.out"
+        log.write_text(_outputs(engine, str(i)*64)[0][0])
+        files[task] = log.relative_to(root).as_posix()
+    receipt = call(tool="chem_compute_project_analyze", engine=engine, backend="local",
+                   local_outputs=files, analysis_kind="log", execute=True)
+    assert receipt["status"] == "ok", receipt.get("blockers")
+    tasks = list(reversed(files))
+    listing = call(tool="chem_compute_project_tasks", view="results", task_ids=tasks)
+    level = _example(engine, "thermal_sources")["parameters"]["sources"][0]["level"]
+    sources = [dict(task_id=t["task_id"], analysis_id=t["analysis_id"], level=level) for t in listing["tasks"]]
+    review = dict(operation="output_summaries", parameters=dict(sources=sources, include_thermal_sources=True))
+    report = call(**review)
+    assert report["source_counts"] == {"available": 2, "blocked": 0}, report["rows"]
+    assert [row["path"] for row in report["rows"]] == [files[t] for t in tasks]
+    assert [row["thermal_source"]["candidate_id"] for row in report["rows"]] == ["2"*64, "1"*64]
+    wrong = dict(sources[0], path=files[tasks[1]])
+    review["parameters"]["sources"] = [wrong]
+    assert call(**review)["rows"][0]["reason"] == "task_output_identity_mismatch"
+    (root / files[tasks[0]]).unlink()
+    review["parameters"]["sources"] = sources
+    missing, valid = call(**review)["rows"]
+    assert missing["status"] == "blocked" and "thermal_source" not in missing
+    assert missing["recovery"]["action"] == "reanalyze_or_select_exact_project_log_without_task_binding"
+    assert valid["status"] == "available" and valid["path"] == files[tasks[1]]
+
+
+def test_registered_log_accepts_legacy_directory_only_without_contradictory_source(tmp_path):
+    from types import SimpleNamespace
+
+    from chem_compute_ops.molecular_summaries import registered_log
+
+    workdir = tmp_path / "legacy"
+    workdir.mkdir()
+    output = workdir / "a.out"
+    output.write_bytes(b"known")
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    service = SimpleNamespace(files=SimpleNamespace(root=tmp_path, open_binary=lambda p: (tmp_path / p).open("rb")))
+    record = dict(output_origin="local_import", output_identity={"a.out": dict(bytes=5, sha256=digest)},
+                  context=dict(engine="orca", workdir=str(workdir)))
+    task = dict(engine="orca", task_analysis_id="verified")
+    assert registered_log(service, {}, task, record, {}) == ("legacy/a.out", digest)
+    # This fixture opens plain paths, so a missing recorded source must reach
+    # FileNotFoundError rather than silently falling back to legacy/a.out.
+    with pytest.raises(FileNotFoundError):
+        registered_log(service, {}, task, record, dict(analysis_result=dict(source_project_path="other/a.out")))
+    for invalid in ("legacy/../legacy/a.out", str(output), "legacy/b.out"):
+        wrong = dict(analysis_result=dict(source_project_path=invalid))
+        with pytest.raises(ValueError):
+            registered_log(service, {}, task, record, wrong)
+    with pytest.raises(ValueError, match="task_analysis_identity_mismatch"):
+        registered_log(service, {}, task, record, dict(analysis_id="stale"))

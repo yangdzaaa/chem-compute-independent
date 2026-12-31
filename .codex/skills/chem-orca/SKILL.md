@@ -47,7 +47,7 @@ H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩�
 {"engine":"orca","task_id":"read-water","backend":"local","log_path":"water.out","analysis_kind":"log","execute":true}
 ```
 
-已有任务只保存了解析摘要时，先用 `visualization_molecular_analysis` 的 `operation:"from_task"`，给出 `project_root` 和 `task_id`。例如登记项目内 `run/ts.out` 时，用 `chem_compute_project_analyze`、`backend:"local"`，将 `workdir` 明确设为该输出所在的 `run` 目录，`log_path` 给文件的项目内绝对路径。仅当已回收或本地登记的输出清单唯一、位置、字节数、摘要和所选段可核对时，才能自动重读。多文件或登记目录与实际位置不符时不会猜测；按已核对的 `source_path`、`segment_index` 显式 `import`。回读出的数组不代表计算已收敛，也不补造缺失的位移。
+已有任务只保存了解析摘要时，先用 `visualization_molecular_analysis` 的 `operation:"from_task"`，给出 `project_root` 和 `task_id`。例如登记项目内 `run/ts.out` 时，用 `chem_compute_project_analyze`、`backend:"local"`，将 `workdir` 明确设为该输出所在的 `run` 目录，`log_path` 给文件的项目内绝对路径。批量 `local_outputs` 不传 `workdir`，用本地分析登记的确切项目源路径。仅当已回收或本地登记的输出清单唯一、位置、字节数、摘要和所选段可核对时，才能自动重读。旧任务没有记录项目源路径时仅检查原登记目录。多文件、日志移动或原件缺失时不要改用同名文件；按已核对的 `source_path`、`segment_index` 显式 `import`。回读出的数组不代表计算已收敛，也不补造缺失的位移。
 
 已有 `.out` 时优先按下方 `thermal_source` 示例只读解析。用 `rows[].energy_hartree` 读取电子能，用 `evidence.thermochemistry.sum_electronic_thermal_gibbs_hartree` 读取打印的 G，同时检查温压、对称数及 `evidence.vibrations.status`。缺频率时保留电子能和已打印的数值，不能据此确认驻点或自由能。与 Gaussian 对照时先统一参考态、对称数及低频处理。
 
@@ -403,7 +403,7 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 下面用 OH 双重态的优化、独立频率和 MP2 单点作自参照。先核对三行输出，把 `thermal_source` 按顺序合并进下方 `thermal_correction` 的 `optimization`、构象本身和 `single_point`。保留简并度与各项显式容差。若优化的 FINAL 能量尚未核实，先检查收敛后的最终求能和终止标志。摘要变动、自旋和能量表核查见[分子交接](../chem-gaussian-real-compute-runbook/references/workflows.md#复用已核对的优化频率和单点输出)。
 
-已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"FINAL"}`。用任务的引擎、唯一已登记日志、摘要和分析段号，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
+已分析的项目任务可直接列入同一批 `output_summaries.parameters.sources`，例如 `{"task_id":"oh-opt","level":"FINAL"}`。从 `chem_compute_project_tasks` 的 `view="results"` 取任务时，可同时带上原行 `analysis_id`、`calculation_id` 核对分析版本。只按任务登记的唯一日志、引擎、摘要和分析段号读取，不按文件名搜索。不同任务可混列；缺失、文件已变或给定路径与任务冲突时按该行 `reason` 补齐或重审。若要审查另一段，改用明确的文件与段号而不绑定原任务。读到能量不等于优化收敛。
 
 需要从一批同物种、同方法的结果挑选优化结构时，在 `output_summaries` 给顶层 `output_stem`，再将下面的 `optimized_inputs.parameters` 去掉 `optimization_source`，补上预期的 `charge`、`multiplicity`，作为 `parameters.optimization_review.orca`。不同引擎分别填；自旋污染按显式 `spin_tolerance` 核对。
 
