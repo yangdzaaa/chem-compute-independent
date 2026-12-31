@@ -1096,6 +1096,36 @@ neither the modeled flux nor the reservoir reference. Do not merge distinct
 grid hashes by relabeling their voltage axes. Keep the snapshot token with
 the output so each point can be looked up in its source task.
 
+### Review a saved scan · 复用已保存的扫描网络补算势垒局部敏感性
+
+Read `snapshot_page.inspect.kinetic_sweep` first. If the requested control
+is already present, read it without another solve. If it says
+`steady_review_not_recorded`, the following **new calculation** uses the
+stored open network and its exact page. Add this change to the same
+`bridge_batch` using its latest `since_token`, a new child ID and the
+original `system_ref` if any. Replace the grid hash with the parent's
+`grid_sha256`. Match your product, independent starting populations,
+coverage tolerance and symmetric shift in eV. This example uses the
+synthetic branch network from the product-control fixture.
+
+**Fragment:** 补算会调用求解器。替换门控、任务、网格摘要及参数；不要手填新势垒。
+
+```json mcp=chem_compute_campaign_plan_followups case=stored-local-control
+{"task":{"changes":[{"task_id":"control","task_family":"microkinetics",
+  "depends_on":["branch"],"gate_status":"REPLACE_WITH_REVIEWED_GATE",
+  "barrier_from_task":{"task_id":"branch","grid_sha256":"REPLACE_WITH_PARENT_GRID_SHA256"},
+  "handoff":{"model":"open","steady_review":{"initials":[{"*":0,"X*":1}],
+   "coverage_tolerance":1e-7,"product":"B","products":["B","C"],"step_ev":1e-5}}
+}]}}
+```
+
+Use the returned token to inspect the **child** with the same `kinetic_sweep`
+selection. Check `control_source` against the original page. No other
+barrier or temperature is substituted. Each condition is resolved before
+perturbing its TS; the local response does not extrapolate across temperatures
+or establish the rate-determining mechanism. A near-zero net product rate,
+failed perturbation or unresolved steady review is not a zero derivative.
+
 ### Compare a barrier hypothesis · 对照两套已存模型的势垒变化
 
 For a second set of **already solved** pages in the same snapshot, add

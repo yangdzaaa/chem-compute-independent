@@ -122,7 +122,7 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
         if "barrier_contrast" not in report:
             fields.extend(["surface_amount", "pool_amount", "pool_residual", "pool_contributions"])
     shared.update({k: context[k] for k in (
-        "barrier_hypothesis", "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
+        "control_source", "barrier_hypothesis", "reference_state", "potential_reference_v", "potential_reference_scale", "ph_reference",
     ) if k in context})
     shared.update(
         time_s=context["time_s"], grid_sha256=report["grid_sha256"], snapshot_token=token,

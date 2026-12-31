@@ -165,20 +165,41 @@ def bind_hypothesis(child: Row, source: Row, page: Row) -> tuple[Row, Row]:
     """Keep the parent's network intact. Only a separately gated child is evaluated."""
     link = child["barrier_from_task"]
     task_id = source["task_id"]
+    review = child["handoff"].get("steady_review")
+    local = review is not None
+    keys = {"task_id", "grid_sha256"}
+    if not local:
+        keys.update({"forward_barriers_ev", "hypothesis_ref"})
+    expected = dict(model="open", steady_review=review) if local else dict(model="open")
     if (
-        set(link) != {"task_id", "grid_sha256", "forward_barriers_ev", "hypothesis_ref"}
+        set(link) != keys
         or child.get("task_family") != "microkinetics"
         or child.get("depends_on") != [task_id]
         or task_id not in child.get("_parent_digests", {})
         or child.get("system_ref") != source.get("system_ref")
-        or child["handoff"] != {"model": "open"}
+        or child["handoff"] != expected
         or source.get("task_family") != "microkinetics"
         or page.get("type") != "open_condition_sweep"
         or link["grid_sha256"] != page.get("grid_sha256")
-        or not isinstance(link["hypothesis_ref"], str) or not link["hypothesis_ref"].strip()
+        or (not local and (not isinstance(link["hypothesis_ref"], str) or not link["hypothesis_ref"].strip()))
     ):
         raise ValueError("barrier_hypothesis_requires_matching_recorded_grid_and_source")
     network = source["handoff"]
+    # Cursors are grid-specific. Use the actual returned page coordinates,
+    # not an input offset of zero on a cursor-selected continuation page.
+    selection = dict(offset=page["offset"], limit=page["attempted_conditions"],
+                     detail=network.get("page", {}).get("detail", "summary"))
+    if local:
+        # Unlike a finite hypothesis, the stationary review perturbs the
+        # resolved TS at each point, after thermal or potential transforms.
+        if ("barrier_from_task" in source or network.get("model") != "open"
+                or not network.get("condition_sweep") or not isinstance(review, dict)
+                or not review.get("product") or not review.get("step_ev")):
+            raise ValueError("local_control_requires_saved_scan_and_explicit_product_and_step_ev")
+        return dict(network, page=selection, steady_review=review), dict(
+            scope="local_paired_transition_state_shift", baseline_task_id=task_id,
+            baseline_grid_sha256=page["grid_sha256"], baseline_digest=child["_parent_digests"][task_id],
+        )
     if (
         "barrier_from_task" in source or network.get("model") != "open"
         or (network.get("condition_sweep") or {}).get("temperatures") or "potential_response" in network
@@ -202,10 +223,6 @@ def bind_hypothesis(child: Row, source: Row, page: Row) -> tuple[Row, Row]:
         step["forward_barrier_ev"] = after
     if changes.keys() != values.keys():
         raise ValueError("unknown_hypothesis_transition_state")
-    # Cursors are grid-specific. Use the actual returned page coordinates,
-    # not an input offset of zero on a cursor-selected continuation page.
-    selection = dict(offset=page["offset"], limit=page["attempted_conditions"],
-                     detail=network.get("page", {}).get("detail", "summary"))
     return dict(network, steps=steps, page=selection), dict(
         scope="finite_barrier_hypothesis", hypothesis_ref=link["hypothesis_ref"],
         baseline_task_id=task_id, baseline_grid_sha256=page["grid_sha256"],

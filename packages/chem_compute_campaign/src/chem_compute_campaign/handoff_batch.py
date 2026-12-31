@@ -520,16 +520,17 @@ def replay(task, invoke):
             if {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
                 parents = {key: fingerprints[key] for key in graph[source]}
                 original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
-            network, hypothesis = bind_hypothesis(child, original, parent)
+            network, evidence = bind_hypothesis(child, original, parent)
             attempts += 1
             response = invoke({"task": dict(child, handoff=network)})
             if response["status"] == "ok":
                 result = response["required_followups"][0]
-                result["barrier_hypothesis"] = hypothesis
-                result["condition_context"]["barrier_hypothesis"] = hypothesis
+                field = "control_source" if "steady_review" in child["handoff"] else "barrier_hypothesis"
+                result[field] = evidence
+                result["condition_context"][field] = evidence
                 for row in result["conditions"]:
                     if "rates" in row.get("prediction", {}):
-                        row["prediction"]["barrier_hypothesis"] = hypothesis
+                        row["prediction"][field] = evidence
             return response
         if "cantera_from_task" in child:
             from .bridge_cantera import bind_cantera, compare_parent

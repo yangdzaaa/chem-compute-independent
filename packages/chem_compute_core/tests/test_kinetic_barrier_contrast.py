@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 from itertools import count
 
 import pytest
@@ -196,3 +197,61 @@ def test_new_hypothesis_reuses_a_recorded_network_with_its_own_gate(project_sess
         rejection = invoke(dict(initial, changes=[change | bad], detail_ids=["trial"]))
         assert reason in str(rejection["details"]["trial"]["caveats"])
         assert rejection["solver_invocations"] == 0
+
+
+def test_control_from_unreviewed_saved_temperature_activity_scan(project_session, tmp_path):
+    from test_mcp_skill_discovery import guide
+
+    invoke, save = project_session
+    hit, = guide("--examples", "速率控制度", "--limit", "1")
+    scope = guide("--example", hit["id"])["template"]["task"]
+    base, = scope.pop("items")
+    review = base["handoff"].pop("steady_review")
+    # A failed or deliberately omitted rate review is not an implicit zero.
+    stored = invoke(dict(scope, items=[base], detail_ids=["branch"]))
+    original, = stored["details"]["branch"]["required_followups"]
+    query = dict(axis="temperature_k", metric="degree_of_rate_control", species="B",
+                 transition_state="outC", include_table=True)
+
+    def read(result, key, **options):
+        return dict(scope, since_token=result["snapshot_token"],
+                    snapshot_page=dict(inspect=dict(task_id=key, kinetic_sweep=query | options)))
+
+    missing = invoke(read(stored, "branch"))["kinetic_sweep"]
+    assert missing["omitted_reasons"] == {"steady_review_not_recorded": 4}
+    hit, = guide("--examples", "复用已保存的扫描网络补算势垒局部敏感性", "--limit", "1")
+    assert hit["template_kind"] == "fragment"
+    child, = guide("--example", hit["id"])["template"]["task"]["changes"]
+    assert child["handoff"]["steady_review"] == review
+    child["gate_status"] = "PASS"
+    link = child["barrier_from_task"]
+    link["grid_sha256"] = original["grid_sha256"]
+    prior = dict(scope, since_token=stored["snapshot_token"])
+    solved = invoke(dict(prior, changes=[child], detail_ids=["control", "branch"]))
+    assert solved["status"] == "ok", solved["details"]["control"]["caveats"]
+    assert solved["solver_invocations"] == solved["reused"] == 1
+    assert solved["details"]["branch"] == stored["details"]["branch"]
+    controls, = solved["details"]["control"]["required_followups"]
+    assert controls["control_source"]["baseline_grid_sha256"] == link["grid_sha256"]
+    assert "barrier_hypothesis" not in controls
+    response = invoke(read(solved, "control"))
+    assert response["solver_invocations"] == response["snapshot_io"]["written_bytes"] == 0
+    report = response["kinetic_sweep"]
+    assert report["omitted_reasons"] == {"net_flux_below_resolution": 2}
+    assert [row["value"] for row in report["table"][::2]] == pytest.approx([-.25, -.25], abs=1e-7)
+    assert [row["value"] for row in report["table"][1::2]] == [None, None]
+    assert report["condition_context"]["control_source"] == controls["control_source"]
+    assert len(report["table"]) == 4
+    save("control.csv", task=read(solved, "control"), format="csv")
+    with (tmp_path / "project" / "control.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert json.loads(rows[0]["control_source"]) == controls["control_source"]
+    assert rows[1]["value"] == "" and rows[1]["reason"] == "net_flux_below_resolution"
+    for patch, reason in [
+        (dict(barrier_from_task=dict(link, grid_sha256="0"*64)), "matching_recorded_grid"),
+        (dict(gate_status="BLOCK"), "passing_source_task_required"),
+        (dict(handoff=dict(child["handoff"], time_s=1)), "matching_recorded_grid"),
+    ]:
+        bad = invoke(dict(prior, changes=[child | patch], detail_ids=["control"]))
+        assert reason in str(bad["details"]["control"]["caveats"])
+        assert bad["solver_invocations"] == 0
