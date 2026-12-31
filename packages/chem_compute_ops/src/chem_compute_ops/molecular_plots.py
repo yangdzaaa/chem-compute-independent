@@ -91,6 +91,35 @@ def _level_title(label: str, conditions: dict[str, Any], cases: str = "") -> str
     return f"{label} · {conditions['temperature_k']:g} K · {conditions['target']}{suffix}"
 
 
+def _level_value(y: float) -> str:
+    return f"{y:+.3g}" if y and (abs(y) < .005 or abs(y) >= 10000) else f"{y:+.2f}"
+
+
+def _label_levels(plot: ScientificPlot) -> ScientificPlot:
+    """Label plateaus in their own columns; a six-row legend can obscure the levels."""
+    from math import floor, log10
+
+    from chem_compute_core.scientific_plot import PlotAnnotation
+
+    values = [d.points[0].y for d in plot.datasets if d.points[0].y is not None]
+    lower, upper = min(values), max(values)
+    span = max(upper - lower, .001) if upper > lower else 1.0
+    base = 10.0 ** floor(log10(span / 6))
+    plot.y_axis.major_step = next((k * base for k in (1, 2, 2.5, 5) if k * base >= span / 6), 10 * base)
+    plot.y_axis.bounds = (lower - .08 * span, upper + .12 * span)
+    plot.style.show_legend = False
+    plot.style.title_font.size_pt = 14
+    plot.style.annotation_font.size_pt = 12
+    plot.style.axis_font.size_pt = 18
+    plot.style.tick_font.size_pt = 15
+    for dataset, y in zip(plot.datasets, values, strict=True):
+        plot.annotations.append(PlotAnnotation(
+            annotation_id=dataset.dataset_id + ".value", dataset_id=dataset.dataset_id,
+            x=dataset.points[0].x, y=y + span * .02, text=_level_value(y),
+        ))
+    return plot
+
+
 def _paired_levels(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
     pair, label = selection["compare"], selection.get("label")
     if ("case_id" in selection or not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
@@ -116,11 +145,12 @@ def _paired_levels(report: dict[str, Any], selection: dict[str, Any]) -> Scienti
                 point.x = i + offset + extent
             for evidence in data.source.point_sources.values():
                 evidence["comparison"] = comparison
-    return ScientificPlot(
-        figure_id=identity([report["analysis_id"], selection, "paired-gibbs-levels-v1"]),
-        title=_level_title(label, second.datasets[0].source.point_sources["left"]["conditions"], f"{pair[0]} vs {pair[1]}"),
+    conditions = second.datasets[0].source.point_sources["left"]["conditions"]
+    return _label_levels(ScientificPlot(
+        figure_id=identity([report["analysis_id"], selection, "paired-gibbs-levels-v2"]),
+        title=_level_title(label, conditions, f"{pair[0]} (left) vs {pair[1]} (right)"),
         x_axis=first.x_axis, y_axis=first.y_axis, datasets=first.datasets + second.datasets,
-    )
+    ))
 
 
 def _level_member(member: dict[str, Any]) -> dict[str, Any]:
@@ -186,7 +216,7 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
                 name: run["ensembles"][name]["g_hartree"] for name in coefficients},
         )
         datasets.append(PlotDataset(
-            dataset_id=role, label=f"{role}: {y:+.2f}", y_unit="kJ/mol",
+            dataset_id=role, label=f"{role}: {_level_value(y)}", y_unit="kJ/mol",
             points=[PlotPoint(x=i-.28, y=y, point_id="left"), PlotPoint(x=i+.28, y=y, point_id="right")],
             source=PlotSource(
                 engine=run["engine"], parser_contract=run["reader"], analysis_id=run["analysis_id"],
@@ -195,10 +225,10 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
                 output_identity=_level_sources(members),
             ),
         ))
-    return ScientificPlot(
-        figure_id=identity([report["analysis_id"], selection, "gibbs-levels-v1"]),
+    return _label_levels(ScientificPlot(
+        figure_id=identity([report["analysis_id"], selection, "gibbs-levels-v2"]),
         title=_level_title(row["label"], run["conditions"], str(run.get("id", ""))),
         x_axis=PlotAxis(label="Stationary states", tick_labels={i: v[0] for i, v in enumerate(levels)},
                         major_step=1, bounds=(-.5, len(levels)-.5)),
         y_axis=PlotAxis(label="Relative Gibbs energy", unit="kJ/mol"), datasets=datasets,
-    )
+    ))

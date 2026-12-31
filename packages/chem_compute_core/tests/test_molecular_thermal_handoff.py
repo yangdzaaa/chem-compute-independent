@@ -1695,11 +1695,18 @@ def test_same_endpoints_with_distinct_ts_shift_only_the_barriers(analysis):
         ])
         assert levels[1]["source"]["analysis_id"] == run["analysis_id"]
         assert levels[1]["source"]["point_sources"]["left"]["case_id"] == pair[i]
-    assert "first vs second" in plot["title"]
+    assert "first (left) vs second (right)" in plot["title"]
+    assert not plot["style"]["show_legend"] and len(plot["annotations"]) == 6
+    for level, label in zip(plot["datasets"], plot["annotations"], strict=True):
+        point = level["points"][0]
+        assert label["dataset_id"] == level["dataset_id"]
+        assert label["text"] == f"{point['y']:+.2f}"
+        assert label["x"] == point["x"] and point["y"] < label["y"] < plot["y_axis"]["bounds"][1]
     assert plot["datasets"][1]["points"][1]["x"] < plot["datasets"][4]["points"][0]["x"]
     exported = call(tool=tool, operation="export", path=request["plot_path"], output_stem="route-pair", formats=["svg"])
     assert exported["figure_identity"] == call(tool=tool, operation="validate", document=plot)["figure_identity"]
-    assert (root / "route-pair.svg").stat().st_size > 500
+    svg = (root / "route-pair.svg").read_text()
+    assert all(label["text"] in svg for label in plot["annotations"])
     reversed_selection = deepcopy(request)
     reversed_selection["parameters"]["plot_reaction"]["compare"] = pair[::-1]
     reversed_selection["plot_path"] = "wrong-pair.plot.json"
