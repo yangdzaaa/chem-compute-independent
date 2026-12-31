@@ -155,13 +155,28 @@ def _potential_profile(
     profile = np.asarray(sections[field]["profile"])
     geometry = plane_geometry(structure, idx)
     height = geometry["period_normal_angstrom"]
-    fractional = np.arange(len(profile)) / len(profile)
-    shifted = (fractional - origin) % 1
+    # A fractional shift must not drop the first plane of [lo, hi) or
+    # duplicate it in the preceding window (e.g. 0.3 - 0.1 < 0.2).
+    # Work on the unwrapped grid and round only arithmetic noise at knots.
+    size = len(profile)
+
+    def grid_coordinate(fraction: float) -> float:
+        scaled = (origin + fraction) * size
+        nearest = round(scaled)
+        return float(nearest) if abs(scaled - nearest) <= 2 * math.ulp(scaled) else scaled
+
+    cut = grid_coordinate(0)
+    first = math.ceil(cut)
+    indices = np.arange(first, first + size)
+    order = indices % size
+    ordered = profile[order]
     ions = (structure.frac_coords[:, idx] - origin) % 1
-    order = np.argsort(shifted)
+    ions[ions >= 1 - 2 * math.ulp(1.)] = 0
     sides: dict[str, Any] = {}
     for side, (lo, hi) in windows.items():
-        selected = profile[(lo <= shifted) & (shifted < hi)]
+        start = max(0, math.ceil(grid_coordinate(lo)) - first)
+        stop = size if hi == 1 else min(size, math.ceil(grid_coordinate(hi)) - first)
+        selected = ordered[start:stop]
         # Check the nearest slab across the periodic cut as well.
         distances = (ions.min() - hi, 1 + lo - ions.max()) if side == "lower" else (
             lo - ions.max(), 1 + ions.min() - hi
@@ -170,7 +185,7 @@ def _potential_profile(
         vacuum = float(selected.mean()) if selected.size else None
         span = float(np.ptp(selected)) if selected.size else None
         reason = None
-        if gap < clearance - 1e-8 or (side == "upper" and ions.max() >= lo):
+        if gap < clearance - 1e-8 or (side == "upper" and ions.max() >= lo - 2 * math.ulp(1.)):
             reason = "vacuum_window_overlaps_or_too_close_to_slab"
         elif selected.size < 2 or not np.isfinite(selected).all():
             reason = "insufficient_vacuum_planes"
@@ -178,6 +193,7 @@ def _potential_profile(
             reason = "nonflat_vacuum_window"
         sides[side] = {
             "window": [lo, hi], "planes": int(selected.size), "clearance_angstrom": gap,
+            "profile_slice_0based": [start, stop],
             "range_ev": span, "vacuum_ev": vacuum, "reason": reason,
             "work_function_ev": vacuum - point["fermi"] if not reason and vacuum is not None else None,
         }
@@ -190,8 +206,8 @@ def _potential_profile(
         "outcar_lattice_checked": cell is not None, "outcar_positions_checked": bool(xyz),
         "outcar_grid_checked": all(k in tag for k in ("NGXF", "NGYF", "NGZF")),
         "potential_tags": {k: tag.get(k) for k in ("LVHAR", "LVTOT", "LDIPOL", "IDIPOL", "EFIELD")},
-        "distance_angstrom": (shifted[order] * height).tolist(),
-        "native_fraction": fractional[order].tolist(), "planar_potential_ev": profile[order].tolist(),
+        "distance_angstrom": ((indices - cut) / size * height).tolist(),
+        "native_fraction": (order / size).tolist(), "planar_potential_ev": ordered.tolist(),
     }
 
 

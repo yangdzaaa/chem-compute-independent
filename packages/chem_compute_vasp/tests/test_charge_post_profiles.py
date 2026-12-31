@@ -202,3 +202,39 @@ def test_difference_preserves_native_grid_order_across_blocks_and_gzip(tmp_path,
         assert report["delta_density_e_per_angstrom3"] == pytest.approx(expected)
         assert ("distance_along_ab_plane_normal_angstrom" in report) == (axis == "c")
         np.testing.assert_allclose(Chgcar.from_file(field).data["total"], grids/4)
+
+
+def test_shifted_vacuum_windows_keep_the_same_native_planes(tmp_path, charge):
+    # On the tilted cell the two equivalent lower windows must both contain
+    # the 9 eV plane. Missing it would turn a 4 eV excursion into a plateau.
+    (tmp_path / "OUTCAR").write_text(
+        outcar().replace("NGXF = 8", "NGXF = 10").replace("3.25 1 1", "4.75 1 1")
+    )
+    profile = np.broadcast_to(np.array([7, 6, 6, 9, 5, 5, 5, 10, 8, 7.])[:, None, None], (10, 2, 2))
+    (tmp_path / "LOCPOT").write_bytes(native_field([profile], cell=CELL, positions=".8 .25 .5"))
+
+    def observe(origin, lower, upper=None):
+        windows = {"lower": lower}
+        if upper:
+            windows["upper"] = upper
+        return charge(tmp_path, windows=windows, origin_fraction=origin, minimum_clearance_angstrom=.1)
+
+    original = observe(0, [.3, .6])
+    shifted = observe(.1, [.2, .5], [.75, 1])
+    assert original["status"] == "BLOCK" and shifted["status"] == "partial"
+    for result in (original, shifted):
+        side = result["sides"]["lower"]
+        assert side["planes"] == 3 and side["range_ev"] == 4
+        assert side["reason"] == "nonflat_vacuum_window" and side["work_function_ev"] is None
+        start, stop = side["profile_slice_0based"]
+        assert result["native_fraction"][start:stop] == pytest.approx([.3, .4, .5])
+        assert result["planar_potential_ev"][start:stop] == [9, 5, 5]
+    upper = shifted["sides"]["upper"]
+    assert upper["work_function_ev"] == pytest.approx(5.5)
+    start, stop = upper["profile_slice_0based"]
+    assert shifted["native_fraction"][start:stop] == pytest.approx([.9, 0])
+    assert shifted["distance_angstrom"] == pytest.approx(np.arange(10)*.4)
+    # The adjacent half-open window excludes that plane. A real displacement
+    # of the lower bound beyond the grid knot must not be snapped back.
+    assert observe(.1, [0, .2])["sides"]["lower"]["work_function_ev"] == pytest.approx(4.5)
+    assert observe(.1, [.200000001, .5])["sides"]["lower"]["work_function_ev"] == pytest.approx(3.5)
