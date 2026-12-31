@@ -875,7 +875,9 @@ class WorkbenchService:
         if action not in TASK_ACTIONS:
             raise ValueError("unsupported_task_action")
         supplied = dict(supplied)
-        arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id},
+        # A check uses the preparation adapter. Preview it by default: writing a
+        # new preparation would replace a plan or reject an already bound task.
+        arguments = self.arguments(project, {"execute": action != "check", **supplied, "task_id": task_id},
                                    action=action, parent_calculation_id=parent_calculation_id)
         if action == "prepare" and supplied.get("request_id") and arguments.get("engine"):
             # A changed default engine cannot claim the old preparation.

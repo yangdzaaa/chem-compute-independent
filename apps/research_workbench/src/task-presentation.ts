@@ -417,6 +417,12 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
     const state = identityPending ? "调度器记录已读取，作业归属待核对" : outcome === "unknown" ? "未取得有效状态" : blocked ? "暂未执行" : status === "cancelled" ? "已取消" : "失败";
     return { text: `${label}：${state}${reason !== MISSING_LABEL ? `。${reason}` : "。请查看查询诊断或技术详情。"}`, severity: blocked || outcome === "unknown" ? "warning" : "error", pending: false };
   }
+  if (label === "检查已保存输入" && outcome === "planned") {
+    const blocked = formatDiagnostic([result.blockers, result.configuration_blockers]);
+    const note = "只读检查完成，未更新提交版本。";
+    return blocked === MISSING_LABEL ? { text: note, severity: "success", pending: false }
+      : { text: note + "仍需处理：" + blocked, severity: "warning", pending: false };
+  }
   if (label === "回收" && outcome === "planned")
     return { text: "仅预览回收范围，未传输文件。", severity: "success", pending: false };
   if (label === "回收" && Array.isArray(result.selected_artifacts)) {

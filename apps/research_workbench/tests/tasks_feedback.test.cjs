@@ -951,3 +951,15 @@ test("optional file picker cannot expand an empty, stale or cross-task selection
   assert.match(pane.detail.textContent,/已核验 1 \/ 2.*无回执：water.chk/);
   assert.equal(presentation.operationFeedback("回收",{status:"completed",result:{...row,status:"collected"}}).severity,"warning");
 });
+
+test("saved input preview neither renews a check nor hides configuration issues", () => {
+  const feedback = result => presentation.operationFeedback("检查已保存输入", {status:"completed", result});
+  const preview = feedback({status:"planned", blockers:[], configuration_blockers:[]});
+  assert.equal(preview.severity, "success");
+  assert.match(preview.text, /只读检查.*未更新提交版本/);
+  const incomplete = feedback({status:"planned", configuration_blockers:["missing_resource"]});
+  assert.equal(incomplete.severity, "warning");
+  assert.match(incomplete.text, /missing_resource/);
+  assert.doesNotMatch(feedback({status:"prepared"}).text, /只读/);
+  assert.doesNotMatch(feedback({status:"blocked"}).text, /检查完成/);
+});

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 from chem_compute_ops.project_file_store import ProjectFileStore
 from chem_compute_ops.workbench_api import create_workbench_app
@@ -22,9 +24,8 @@ def _prepare(app, minutes):
     return result["check_id"]
 
 
-def test_queued_submission_is_bound_to_the_displayed_plan_even_when_only_resources_change(
-    application, tmp_path, monkeypatch,
-):
+@pytest.fixture
+def checked_workbench(application, tmp_path, monkeypatch):
     app, runtime, root, evidence = application
     runtime.executor = app.executor = lambda **kw: pytest.fail("scheduler contacted")
     static = tmp_path / "static"
@@ -38,7 +39,6 @@ def test_queued_submission_is_bound_to_the_displayed_plan_even_when_only_resourc
     monkeypatch.setattr(service._executor, "submit", lambda *args: queue.append(args))
     with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
         base = f"/api/projects/{project.id}/tasks/"
-        url = base + "water/submit"
 
         def finish():
             worker, *args = queue.pop(0)
@@ -46,39 +46,90 @@ def test_queued_submission_is_bound_to_the_displayed_plan_even_when_only_resourc
             operation_id = args[-3]
             return client.get(f"/api/operations/{operation_id}?project_id={project.id}").json()["result"]
 
-        first = _prepare(app, 1)
-        old = client.get(base).json()["tasks"][0]
-        assert old["checked_version"] == first and old["can_submit"]
-        for bad in ({"checked_version": None}, {"checked_version": first, "arguments": {"expected_check_id": "other"}}):
-            assert client.post(url, json=bad).status_code == 400
-        assert not queue
-        assert client.post(url, json={"checked_version": first, "arguments": {}}).status_code == 202
-        second = _prepare(app, 2)
-        new = client.get(base).json()["tasks"][0]
-        assert first != second and new["checked_version"] == second and new["can_submit"]
-        for key in ("calculation_id", "input_revision", "input_files"):
-            assert new[key] == old[key]
-        assert finish()["blockers"] == ["checked_version_changed"]
-        assert not app.task("water").get("submission_uncertain")
-        preview = {"arguments": {"execute": False, "dry_run": True}}
-        assert client.post(url, json={**preview, "checked_version": first}).status_code == 202
-        assert finish()["blockers"] == ["checked_version_changed"]
-        for request in (preview, {**preview, "checked_version": second}):
-            assert client.post(url, json=request).status_code == 202
-            result = finish()
-            assert result["status"] == "planned" and result["submit_executed"] is False
-            assert "#SBATCH --time=00:02:00" in result["slurm_script"]
+        yield app, client, base, queue, finish
 
-        dispatches = []
 
-        def simulated_dispatch(arguments):
-            dispatches.append(arguments["_project_preparation_plan"]["check_id"])
-            return {"status": "submitted", "job_id": "510_1", "submit_executed": True}
+def test_saved_input_check_defaults_to_preview_without_replacing_a_plan_or_reopening_a_run(
+    checked_workbench, monkeypatch,
+):
+    app, client, base, _, finish = checked_workbench
+    source = app.project_root / "inputs/water.gjf"
+    original = source.read_bytes()
+    _prepare(app, 1)
 
-        monkeypatch.setitem(app.actions, "submit", simulated_dispatch)
-        assert client.post(url, json={"checked_version": second, "arguments": {}}).status_code == 202
-        assert finish()["status"] == "submitted"
-        assert dispatches == [second]
+    def run(action, **arguments):
+        assert client.post(base + "water/" + action, json={"arguments": arguments}).status_code == 202
+        return finish()
+
+    def preview():
+        before = app.task("water")
+        result = run("check")
+        assert result["status"] == "planned" and result["source_mode"] == "preview"
+        assert not result["prepare_executed"] and not result["can_submit"]
+        assert result["input_identity"]["water.gjf"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        after = app.task("water")
+        assert before["event_id"] == after["event_id"]
+        assert before["preparation_plan"] == after["preparation_plan"]
+
+    preview()
+    source.write_bytes(original.replace(b"0.95", b"1.05"))
+    assert source.read_bytes() != original
+    preview()
+    source.write_bytes(original)
+    assert run("prepare")["prepare_executed"]
+    assert run("check", execute=True)["prepare_executed"]
+    monkeypatch.setitem(app.actions, "submit", lambda args: {
+        "status": "submitted", "job_id": "721", "submit_executed": True,
+    })
+    monkeypatch.setitem(app.actions, "status", lambda args: {
+        "status": "completed", "scheduler_terminal_confirmed": True,
+        "scheduler_identity_verified": True, "job_ids": ["721"],
+    })
+    opts = {"execute": True, "task_id": "water", "background_monitor": False}
+    assert app.call("submit", opts)["status"] == "submitted"
+    assert app.call("status", opts)["status"] == "completed"
+    preview()
+    assert app.task("water")["scheduler_terminal_confirmed"]
+
+
+def test_queued_submission_is_bound_to_the_displayed_plan_even_when_only_resources_change(
+    checked_workbench, monkeypatch,
+):
+    app, client, base, queue, finish = checked_workbench
+    url = base + "water/submit"
+    first = _prepare(app, 1)
+    old = client.get(base).json()["tasks"][0]
+    assert old["checked_version"] == first and old["can_submit"]
+    for bad in ({"checked_version": None}, {"checked_version": first, "arguments": {"expected_check_id": "other"}}):
+        assert client.post(url, json=bad).status_code == 400
+    assert not queue
+    assert client.post(url, json={"checked_version": first, "arguments": {}}).status_code == 202
+    second = _prepare(app, 2)
+    new = client.get(base).json()["tasks"][0]
+    assert first != second and new["checked_version"] == second and new["can_submit"]
+    for key in ("calculation_id", "input_revision", "input_files"):
+        assert new[key] == old[key]
+    assert finish()["blockers"] == ["checked_version_changed"]
+    assert not app.task("water").get("submission_uncertain")
+    preview = {"arguments": {"execute": False, "dry_run": True}}
+    assert client.post(url, json={**preview, "checked_version": first}).status_code == 202
+    assert finish()["blockers"] == ["checked_version_changed"]
+    for request in (preview, {**preview, "checked_version": second}):
+        assert client.post(url, json=request).status_code == 202
+        result = finish()
+        assert result["status"] == "planned" and result["submit_executed"] is False
+        assert "#SBATCH --time=00:02:00" in result["slurm_script"]
+
+    dispatches = []
+
+    def simulated_dispatch(arguments):
+        dispatches.append(arguments["_project_preparation_plan"]["check_id"])
+        return {"status": "submitted", "job_id": "510_1", "submit_executed": True}
+
+    monkeypatch.setitem(app.actions, "submit", simulated_dispatch)
+    assert client.post(url, json={"checked_version": second, "arguments": {}}).status_code == 202
+    assert finish()["status"] == "submitted"
+    assert dispatches == [second]
 
 
 def test_recheck_after_hydration_cannot_cross_the_submission_intent_lock(application, monkeypatch):
