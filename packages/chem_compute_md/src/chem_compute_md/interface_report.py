@@ -71,18 +71,40 @@ def _order_file(
 ) -> tuple[list[str], tuple[str, bytes], Record]:
     from ase.data import atomic_numbers
 
-    top = topology["top"]
-    elements = topology["elements"]
+    top = topology.get("top")
+    elements = topology.get("elements")
     ids = run.get("lammps_ids")
-    if ids is not None:
-        if len(ids) != top.n_atoms or (
-            elements is not None and elements != run["snapshot_elements"]
+    if top is None:
+        evidence = run["lammps_dump_order"]
+        elements = run["snapshot_elements"]
+        count = evidence["particles"]
+        if (
+            not ids
+            or len(ids) != count
+            or ids != sorted(set(ids))
+            or ids[0] <= 0
+            or hashlib.sha256(json.dumps(ids).encode()).hexdigest() != evidence["sorted_ids_sha256"]
+            or hashlib.sha256(" ".join(elements).encode()).hexdigest()
+            != evidence["ordered_symbols_sha256"]
         ):
+            raise ValueError("snapshot mapping conflicts with embedded LAMMPS order")
+        source = dict(
+            element_source="checked_lammps_dump_order",
+            sorted_ids_sha256=evidence["sorted_ids_sha256"],
+        )
+    else:
+        count = top.n_atoms
+        source = dict(
+            topology_sha256=topology["sha256"],
+            element_source="checked_lammps_order" if ids is not None else "declared_label_mapping",
+        )
+    if ids is not None and top is not None:
+        if len(ids) != count or (elements is not None and elements != run["snapshot_elements"]):
             raise ValueError("snapshot mapping conflicts with checked LAMMPS elements or IDs")
         elements = run["snapshot_elements"]
     if (
         not elements
-        or len(elements) != top.n_atoms
+        or len(elements) != count
         or any(not atomic_numbers.get(name) for name in elements)
     ):
         raise ValueError(
@@ -102,7 +124,12 @@ def _order_file(
             "element",
         ]
     )
-    for a in top.atoms:
+    for i, element in enumerate(elements):
+        if top is None:
+            assert ids is not None  # verified against dump order above
+            writer.writerow([i, None, None, None, element, ids[i], ids[i], element])
+            continue
+        a = top.atom(i)
         writer.writerow(
             [
                 a.index,
@@ -120,8 +147,7 @@ def _order_file(
         (filename, stream.getvalue().encode()),
         dict(
             atom_order_file=filename,
-            topology_sha256=topology["sha256"],
-            element_source="checked_lammps_order" if ids is not None else "declared_label_mapping",
+            **source,
             coordinate_scope="Analyzed coordinates, not molecule reconstruction or a restart. No velocities, charges, topology bonds or energies in extxyz.",
         ),
     )
@@ -161,12 +187,18 @@ def _snapshots(
             raise ValueError("at most 128 static geometries per run")
         order = static_order(names, species)
         for local, frame in enumerate(frames):
-            if (
-                (
-                    topology is None
-                    and (digest != run["ordered_symbols_sha256"] or names != frame["atom_names"])
+            if topology is None:
+                matched = digest == run["ordered_symbols_sha256"] and names == frame["atom_names"]
+            elif "dump_paths" in topology:
+                matched = (
+                    frame["topology"] == topology["dump_paths"][replica]
+                    and frame["atom_names"] == names
+                    and frame["atom_serials"] == run["lammps_ids"]
                 )
-                or (topology is not None and frame["topology"] != topology["path"])
+            else:
+                matched = frame["topology"] == topology["path"]
+            if (
+                not matched
                 or frame["atom_indices"] != list(range(len(names)))
                 or frame["nm_to_angstrom"] != 10
                 or frame.get("seed") != run.get("seed")

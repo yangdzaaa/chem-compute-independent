@@ -89,6 +89,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 **只有 LAMMPS dump 时。** 可省略 `topology` 并在 `native` 中明确给 `"order_from_dump":true`。每帧必须有稳定正整数 `id`，并有真实元素 `element` 或数值 `type` 配合按类型号从 1 起的 `type_symbols`。不依据质量猜元素。按 ID 升序使用零基下标，与文件行序无关；核对 `lammps_ids` 和 `lammps_dump_order`。多副本要求相同 ID 和元素次序。可作界面、RDF、MSD 和氢键分析，选择器只按元素或索引。快照 `atom_names` 是元素符号，`atom_serials` 是原 ID；不假设残基或连通关系。需要分子质心或长链取向仍应显式给键图及质量。
 
+用原文件和 `extract`，在 `profile_report` 指定 `export_snapshots:true`（不填 `snapshot_elements`），即可取回按 ID 排序的周期 extxyz 与逐原子 CSV，记录 `lammps_id` 与 `topology_index`，不填残基。若同时指定 `static_geometry_format:"vasp"` 并重排物种，先用 `source_to_label_atom_index` 从单点输出还原源序，再按 CSV 对应原始 ID。静态几何不含原模拟速度、电荷或力场，不能当作重启文件。
+
 同一条轨迹经过重启时，先验证重叠帧，再检查结合原子相对指定基底位点的位置。下例两段在第 30 步重叠，第二段第 1 帧对应第 40 步。核对 `duplicates_removed=1`、每帧的 `step`、`source_path`、`source_frame` 和 `site_tracking`。两个 C 按原始粒子 ID 区分。拓扑名取自实际读入的 `atom_names`，区分大小写。
 
 ```json mcp=md_analysis_interface case=restart_site

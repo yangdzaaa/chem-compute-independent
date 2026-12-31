@@ -1274,9 +1274,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         comparison["static_geometry_format"] = (report or {}).get("static_geometry_format")
         comparison["vasp_species_order"] = (report or {}).get("vasp_species_order")
         if (report or {}).get("snapshot_elements") and (
-            not comparison["export_snapshots"] or saved or "aimd" in options
+            not comparison["export_snapshots"] or saved or "aimd" in options or options.get("native",{}).get("order_from_dump")
         ):
-            raise ValueError("snapshot_elements requires fresh classical export_snapshots")
+            raise ValueError("snapshot_elements requires fresh classical export_snapshots with external topology")
         if saved:
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
                 raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
@@ -1323,7 +1323,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     if options.get("native",{}).get("order_from_dump"):
         options.setdefault("topology",None)
         if report and comparison["export_snapshots"]:
-            raise ValueError("snapshot export requires a separate topology")
+            comparison["snapshot_topology_data"] = {
+                "dump_paths": [g["paths"][0] for g in [options, *options.get("replicas", [])]]
+            }
     encoding = options.pop("resume_encoding", "json")
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
@@ -1351,7 +1353,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
     snapshot_identity = None
-    if report and comparison["export_snapshots"] and "aimd" not in options:
+    if report and comparison["export_snapshots"] and "aimd" not in options and options["topology"] is not None:
         from chem_compute_md.trajectory_stream import _identity
 
         snapshot_identity = _identity(options["topology"])

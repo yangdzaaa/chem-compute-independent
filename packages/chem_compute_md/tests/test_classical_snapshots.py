@@ -78,8 +78,8 @@ def test_indexed_trr_snapshots(tmp_path, router):
         np.testing.assert_allclose(atoms.positions, XYZ[i] * 10)
 
 
-def test_checked_lammps_ids(tmp_path, router):
-    top = _fixture(tmp_path)["topology"]
+@pytest.mark.parametrize("embedded", [False, True])
+def test_checked_lammps_ids(tmp_path, router, embedded):
     ids = [10, 20, 80, 100]
     labels = ["Na", "O", "O", "O"]
     path = tmp_path / "atoms.dump"
@@ -96,7 +96,6 @@ def test_checked_lammps_ids(tmp_path, router):
     args = dict(
         **ARGS,
         paths=[str(path)],
-        topology=top,
         extract=[1],
         native=dict(
             engine="lammps_metal",
@@ -106,11 +105,26 @@ def test_checked_lammps_ids(tmp_path, router):
             topology_symbols=labels,
         ),
     )
+    if embedded:
+        del args["native"]["topology_symbols"]
+        args["native"]["order_from_dump"] = True
+    else:
+        args["topology"] = _fixture(tmp_path)["topology"]
     router(args, "conflict", mapping=[ELEMENTS[0] | dict(element="N"), ELEMENTS[1]], error=True)
-    reply = router(args, "sorted")
+    reply = router(args, "sorted", static_geometry_format="vasp", vasp_species_order=["O", "Na"])
     rows, frames, order = _read(tmp_path / "sorted", reply)
     assert rows[0]["source_frame"] == 3 and rows[0]["step"] == 60
     assert [int(r["lammps_id"]) for r in order] == ids
+    if embedded:
+        io = pytest.importorskip("ase.io")
+        assert all(not r["residue_name"] for r in order)
+        assert rows[0]["element_source"] == "checked_lammps_dump_order"
+        handoff = rows[0]["static_geometry"]
+        geometry = io.read(tmp_path / "sorted" / handoff["filename"], format="vasp")
+        np.testing.assert_allclose(
+            geometry.positions[handoff["source_to_label_atom_index"]], POINTS[3] * 10
+        )
+        assert np.array(ids)[handoff["label_to_source_atom_index"]].tolist() == [20, 80, 100, 10]
     np.testing.assert_array_equal(frames[0].arrays["lammps_id"], ids)
     np.testing.assert_allclose(frames[0].positions, POINTS[3] * 10)
 
