@@ -1017,15 +1017,33 @@ export class TasksPane {
         const lines = events.slice(-6).reverse().map(event => {
           const when = Number(event.recorded_at_ns || event.event_recorded_at_ns) / 1e6;
           const time = new Date(when);
-          // A delta only names the jobs that changed. Never fill gaps from the current task.
-          const jobs = event.job_ids ?? (Array.isArray(event.changes) && event.changes.find((item: Task) =>
-            item?.path?.length === 1 && item.path[0] === "job_ids")?.value);
-          const action = actions.find(([name]) => name === event.action)?.[1] || event.action;
+          // Native events are deltas; older records can contain the fields directly.
+          // Never borrow a job, terminal flag or exit code from a different event.
+          const changes = Array.isArray(event.changes) ? event.changes : [];
+          const field = (key: string) => event[key] ?? changes.find((item: Task) =>
+            item?.path?.length === 1 && item.path[0] === key)?.value;
+          const jobs = field("job_ids");
+          const conflicts = field("scheduler_exit_conflicts");
+          const conflict = conflicts && typeof conflicts === "object" && !Array.isArray(conflicts)
+            ? exitEvidence({job_ids: Object.keys(conflicts).slice(0, 4), scheduler_exit_conflicts: conflicts}) : "";
+          let action = actions.find(([name]) => name === event.action)?.[1] || event.action;
+          let status = formatStatus(event.status);
+          if (conflict) {
+            if (event.action === "reconcile") action = "核对退出记录";
+            status = conflict;
+          } else if (event.status === "observed" || (event.action === "reconcile" && event.status === "completed")) {
+            // A successful query is not itself a successful allocation.
+            if (event.action === "reconcile") action = "核对作业";
+            const stage = field("lifecycle_stage");
+            status = field("scheduler_terminal_confirmed") === true &&
+              ["failed", "completed", "timeout", "cancelled"].includes(stage)
+              ? "调度终态 · " + formatStatus(stage) : "已观测 · 此条未记录终态结论";
+          }
           return [
             task.event_id && latest === task.event_id && event.event_id === latest ? "当前记录" : "历史",
             Number.isFinite(time.valueOf()) ? formatLocalTime(time.toISOString()) : "",
-            action, formatStatus(event.status),
-            Array.isArray(jobs) && jobs.length ? "作业 " + jobs.slice(0, 4).join("、") +
+            action, status,
+            !conflict && Array.isArray(jobs) && jobs.length ? "作业 " + jobs.slice(0, 4).join("、") +
               (jobs.length > 4 ? " 等 " + jobs.length + " 项" : "") : ""
           ].filter(Boolean).join(" · ");
         });

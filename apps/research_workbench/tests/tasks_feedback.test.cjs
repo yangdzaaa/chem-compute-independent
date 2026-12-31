@@ -1820,3 +1820,29 @@ test("stable task order keeps focusable rows but refreshes their content and tar
   assert.equal(pane.selectedId,null);
   assert.doesNotMatch(pane.detail.textContent,/new run/);
 });
+
+test("history distinguishes the observed action from the allocation outcome using only its own delta", async () => {
+  const task={task_id:"sample", event_id:"conflict", job_ids:["702"], scheduler_terminal_confirmed:false};
+  const change=(name,value)=>({path:[name],value});
+  const observation=(id,...changes)=>({event_id:id,task_id:"sample",action:"reconcile",status:"observed",changes});
+  const events=[
+    observation("failed",change("lifecycle_stage","failed"),change("scheduler_terminal_confirmed",true)),
+    observation("no verdict"),
+    observation("missing confirmation",change("lifecycle_stage","completed")),
+    observation("unconfirmed",change("lifecycle_stage","failed"),change("scheduler_terminal_confirmed",false)),
+    {...observation("legacy"),job_ids:["701"],scheduler_terminal_confirmed:true,lifecycle_stage:"timeout"},
+    observation("conflict",change("lifecycle_stage","submitted"),change("scheduler_terminal_confirmed",false),
+      change("scheduler_exit_conflicts",{"702":{exit_code:"1:0",reason:"completed_exit_not_zero"}})),
+  ];
+  const pane=new TasksPane(new Element("section"),{get:async(_,path)=>path?{task_id:"sample",events}:{tasks:[task]}},()=>{},()=>false,()=>{});
+  await pane.selectTask("sample");
+  const history=all(pane.detail).find(e=>e.tagName==="details" && e.textContent.startsWith("任务历史"));
+  history.open=true;await history.ontoggle();
+  const lines=all(history).find(e=>e.tagName==="pre").textContent.split("\n").slice(1);
+  assert.match(lines[0],/当前记录.*退出待核对.*702.*1:0/);
+  assert.doesNotMatch(lines[0],/已提交|701/);
+  assert.match(lines[1],/调度终态.*超时.*701/);
+  for (const line of lines.slice(2,5)) assert.doesNotMatch(line,/已完成|失败|701|702/);
+  assert.match(lines[5],/历史.*调度终态.*失败/);
+  assert.doesNotMatch(lines[5],/701|702/);
+});
