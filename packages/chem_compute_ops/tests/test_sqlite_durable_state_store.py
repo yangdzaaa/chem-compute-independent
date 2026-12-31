@@ -182,3 +182,44 @@ def test_scope_pages_use_stable_cursor_across_connections(tmp_path) -> None:
             reader.read_scope_page("submission_case", limit=limit)
     with pytest.raises(ValueError, match="normalized"):
         reader.read_scope_page("submission_case", after_entity_id="bad\n")
+
+
+def test_sqlite_decode_owns_fresh_nested_payload_without_a_second_snapshot(tmp_path, monkeypatch):
+    from chem_compute_core import durable_state
+
+    path = tmp_path / "state.sqlite3"
+    store = ops.SqliteDurableStateStore(database_path=path)
+    key = _key()
+    payload = {"result": [{"point": [0.1, "能量"]}]}
+    request = core.DurableStateWriteRequest(
+        key=key, schema_ref="mock.v1", expected_revision=0, payload=payload, recorded_at=NOW,
+    )
+    created = store.compare_and_set(request)
+    payload["result"][0]["point"][0] = 9
+    assert request.payload["result"][0]["point"][0] == 0.1
+
+    copied = []
+    snapshot = durable_state._snapshot
+
+    def track(value):
+        copied.append(True)
+        return snapshot(value)
+
+    monkeypatch.setattr(durable_state, "_snapshot", track)
+    first = store.read(key)
+    first.payload["result"][0]["point"][0] = 7
+    assert store.read(key) == created.record
+    assert store.read_scope_page(key.scope) == [created.record]
+    assert store.read_revision(key, 1) == created.record
+    assert not copied
+    # External construction and nested revalidation still own detached copies.
+    external = core.DurableStateRecord.model_validate(created.record)
+    assert copied
+    external.payload["result"][0]["point"].append(8)
+    assert store.read(key) == created.record
+    with sqlite3.connect(path) as connection, connection:
+        connection.execute(
+            "update durable_state_records set payload_json = ?", (json.dumps(first.payload),),
+        )
+    with pytest.raises(ops.DurableStateIntegrityError, match="integrity"):
+        store.read_scope_page(key.scope)

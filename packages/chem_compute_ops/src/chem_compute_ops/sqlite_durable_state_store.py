@@ -526,14 +526,11 @@ def _record_from_row(
         key = DurableStateKey(scope=str(row[0]), entity_id=str(row[1]))
         if key != expected_key:
             raise ValueError("durable state row key mismatch")
-        payload = json.loads(str(row[4]))
-        if not isinstance(payload, dict):
-            raise ValueError("durable state payload must be an object")
-        return DurableStateRecord(
+        return DurableStateRecord._from_json_payload(
             key=key,
             schema_ref=str(row[2]),
             revision=int(str(row[3])),
-            payload=payload,
+            payload_json=str(row[4]),
             payload_sha256=str(row[5]),
             recorded_at=datetime.fromisoformat(str(row[6])),
         )

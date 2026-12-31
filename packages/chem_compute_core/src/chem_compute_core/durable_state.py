@@ -18,6 +18,7 @@ from pydantic import (
 
 DURABLE_STATE_CONTRACT_VERSION = "chem_compute_core.durable_state.v1"
 _ISSUE_DIGEST = object()
+_FRESH_JSON = object()
 _PAYLOAD = TypeAdapter(dict[str, Any])
 
 
@@ -90,9 +91,20 @@ class DurableStateRecord(_FrozenModel):
             "recorded_at": recorded_at,
         })
 
+    @classmethod
+    def _from_json_payload(cls, *, payload_json: str, **fields: Any) -> Self:
+        # A new decoder tree belongs exclusively to this record. Never reuse
+        # this path for externally supplied mappings or shared decoded rows.
+        payload = json.loads(payload_json)
+        if not isinstance(payload, dict):
+            raise ValueError("durable state payload must be an object")
+        return cls.model_validate({**fields, "payload": payload}, context=_FRESH_JSON)
+
     @field_validator("payload")
     @classmethod
-    def detach_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+    def detach_payload(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        if info.context is _FRESH_JSON:
+            return value
         # Frozen models alone still alias nested dictionaries and lists.
         return _snapshot(value)
 
