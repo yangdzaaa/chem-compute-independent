@@ -25,7 +25,7 @@ from chem_compute_ml.candidate_predictions import (
     import_ml_candidate_predictions,
 )
 from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
-from chem_compute_ml.grouped_csv import CandidateCsv, GroupedCsv, expand_csv
+from chem_compute_ml.grouped_csv import CandidateCsv, CsvReference, GroupedCsv, expand_csv
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     SissoppInspection,
@@ -86,6 +86,7 @@ from servers.ml_reopen import (
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
+from servers.ml_selection_sheet import review_selection
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -347,6 +348,9 @@ def tools() -> list[ToolSpec]:
                 " max_tree_std is an inclusive population spread limit in target units."
                 " Reuse the artifact with feature_matrices and screen.rows matching each new candidate."
                 " Lower eV is better within each comparison_group. Optional screen.draw samples rejects."
+                " For a bound single-target electronic matrix use acquisition.rows=review_csv to get"
+                " a full editable selection_sheet without selecting. Reuse the settings with rows={csv_path,"
+                " expected_file_sha256} after sorting, entering prices and marking explicit picks with x."
                 " Optional acquisition selects a diverse subset under an explicit budget using tree spread. selection_mode=pareto accepts explicit minimize/maximize objectives over prediction, supported tree_std and cost and returns deterministic non-dominated fronts."
                 " For electronic models inspect domain.seen_structure and acquisition.electronic_review."
                 " Protect holdout structures; only assess observation repeats under declared label reference and settings."
@@ -569,6 +573,10 @@ def _evaluation_schema() -> JsonDict:
                 required=[k for k in body["required"] if k != "adsorption_study"],
             ))
         if model is PredictGrouped:
+            acquisition = regression["$defs"]["Acquisition"]["properties"]
+            acquisition["rows"] = {"oneOf": [
+                acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(),
+            ]}
             fields = body["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
             artifact = regression["properties"]["request"]["properties"]["artifact"]
@@ -829,7 +837,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             predictor = partial(predict, candidate_csv_sha256=restored["candidate_table"]["file_sha256"])
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
-                    receipt = predictor(raw)
+                    acquisition = raw.get("acquisition") if grouped else None
+                    rows = acquisition.get("rows") if isinstance(acquisition, dict) else None
+                    if rows == "review_csv" or isinstance(rows, dict):
+                        receipt = review_selection(project, raw, predictor)
+                    else:
+                        receipt = predictor(raw)
                     if electronic is not None:
                         receipt = dict(receipt, reopened_electronic=electronic)
                     if restored is not None:
@@ -925,24 +938,24 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 independent_validation=False,
             )
         _check_prediction_evaluation_paths(project, raw, artifact_read_root=scope)
-        receipt = evaluate_ml_prediction_artifact(
+        evaluation = evaluate_ml_prediction_artifact(
             MlPredictionEvaluationRequest.model_validate_json(json.dumps(raw, allow_nan=False))
         )
         return _preview_result(
             operation,
             mode,
-            receipt=receipt.model_dump(mode="json"),
-            metric_origin=receipt.metric_origin,
+            receipt=evaluation.model_dump(mode="json"),
+            metric_origin=evaluation.metric_origin,
             model_execution_verified=False,
             dataset_revalidated=True,
             **_artifact_scope_result(scope),
             **(
                 {
                     "interval_calibration_evidence": build_ml_interval_calibration_evidence(
-                        receipt
+                        evaluation
                     ).model_dump(mode="json")
                 }
-                if receipt.interval_coverage is not None
+                if evaluation.interval_coverage is not None
                 else {}
             ),
         )

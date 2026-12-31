@@ -1,6 +1,8 @@
 """Next-round handoff through ml_train_evaluate_predictions, without submitting work."""
 
+import csv
 import hashlib
+import io
 import json
 from collections.abc import Callable, Iterator
 from copy import deepcopy
@@ -226,6 +228,7 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
         assert "energy_contrast" in str(schema["properties"]["request"])
         assert "SavedElectronicRegression" in str(schema["properties"]["request"])
         schema = schema["$defs"]
+        assert "review_csv" in str(schema["Acquisition"]["properties"]["rows"])
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
         assert "completed_from_study" in str(schema["MatrixDescriptorBatch"]["properties"]["labels"])
@@ -413,6 +416,68 @@ def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke
     assert call(again)["receipt"]["acquisition"]["cost"] <= params["budget"]
 
 
+def _review(root: Path, ml: Invoke, fit: JsonDict, query: JsonDict, plan: JsonDict) -> JsonDict:
+    path = root / "fit-review.json"
+    path.write_text(json.dumps(fit))
+    request = deepcopy(query)
+    request["artifact"] = dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    settings = request["acquisition"]
+    prices = {r["sample_id"]: r for r in settings["rows"]}
+    ordered = settings.pop("manual_sample_ids")
+    settings["rows"] = "review_csv"
+    export = ml(request)
+    assert "receipt" in export, str(export)[:500]
+    receipt = export["receipt"]
+    assert "acquisition" not in receipt
+    rows = list(csv.DictReader(io.StringIO(receipt["selection_sheet"]["csv"])))
+    sheet = {r["sample_id"][3:]: r for r in rows}
+    assert len(sheet) == len(rows) == len(prices)
+    for sid, row in sheet.items():
+        assert not row["pick"] and row["task_id"] == "id:task" + sid
+        row.update(cost="1", prediction=format(float(row["prediction"]), ".12e"))
+        for key, value in prices[sid].items():
+            if not row[key]:
+                row[key] = "id:" + value
+    rows = [sheet[key] for key in [*ordered, "5"]]
+    for row in rows[:-1]:
+        row["pick"] = "X"
+
+    def save() -> None:
+        path = root / "review.csv"
+        with path.open("w", newline="", encoding="utf-8-sig") as output:
+            writer = csv.DictWriter(output, fieldnames=list(reversed(rows[0])))
+            writer.writeheader()
+            writer.writerows(rows)
+        settings["rows"] = dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    save()
+    result = ml(request)
+    assert "receipt" in result, str(result)[:500]
+    picked = result["receipt"]
+    assert picked["selection_sheet"]["selected"] == ordered
+    assert not picked["selection_sheet"]["submission_requested"]
+    assert picked["acquisition"] == plan
+    settings["budget"] += 1
+    assert "manual_csv_original_record_mismatch" in ml(request)["message"]
+    settings["budget"] -= 1
+    task = rows[-1]["task_id"]
+    rows[-1]["task_id"] = rows[0]["task_id"]
+    save()
+    assert "manual_csv_original_record_mismatch" in ml(request)["message"]
+    rows[-1]["task_id"] = task
+    prediction = rows[-1]["prediction"]
+    rows[-1]["prediction"] = "1e-400"
+    save()
+    assert "manual_csv_original_record_mismatch" in ml(request)["message"]
+    rows[-1]["prediction"] = prediction
+    rows.append(rows[-1])
+    save()
+    assert "manual_csv_duplicate" in ml(request)["message"]
+    rows.pop()
+    save()
+    return request
+
+
 @pytest.mark.parametrize("manual", [False, True])
 def test_backfill_completed_adsorption_only(
     workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch, manual: bool,
@@ -470,13 +535,19 @@ def test_backfill_completed_adsorption_only(
     result = ml(query)
     assert "receipt" in result, str(result)[:500]
     plan = result["receipt"]["acquisition"]
+    joint_query = query
     if manual:
         assert plan["method"] == "manual_selection_v1" and plan["cost"] == 3
         assert [r["sample_id"] for r in plan["selected"]] == ["8", "6", "7"]
         assert not any("acquisition_score" in r for r in plan["selected"])
         assert all("tree_std" in r for r in plan["selected_predictions"].values())
+        query = _review(root, ml, fit, query, plan)
+        review = ml(query)["receipt"]
+        plan = review["acquisition"]
+        rows = review["selection_sheet"]["priced_rows"]
+        assert rows == joint_query["acquisition"]["rows"]
     done, failed, running = [s["sample_id"] for s in plan["selected"]]
-    _check_previews(route, root, preview, query, plan, train)
+    _check_previews(route, root, preview, query, plan, train, joint_query)
     back.update(render(args))
     feedback.update(plan=plan, expected_plan_sha256=plan["plan_sha256"])
     for outcome, row in zip(feedback["outcomes"], plan["selected"], strict=True):
@@ -562,7 +633,7 @@ def _check_late_study(ml: Invoke, train: JsonDict, query: JsonDict, plan: JsonDi
 
 
 def _check_previews(
-    route: Invoke, project: Path, dos: JsonDict, query: JsonDict, plan: JsonDict, train: JsonDict,
+    route: Invoke, project: Path, dos: JsonDict, query: JsonDict, plan: JsonDict, train: JsonDict, joint_query: JsonDict,
 ) -> None:
     options = skill_example(
         "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="selection-structures",
@@ -607,7 +678,7 @@ def _check_previews(
         assert set(partial["items"]) == set(selected[1:])
     finally:
         source.write_bytes(before)
-    _check_joint_previews(route, project, train, query, options)
+    _check_joint_previews(route, project, train, joint_query, options)
     wrong_atoms = deepcopy(body)
     wrong_atoms["arguments"]["request"]["dataset"]["sample_metadata"][selected[0]]["atoms"] = [1]
     if "expected_pool_sha256" in query:
@@ -751,3 +822,39 @@ def test_late_result_for_unreported_choice_requires_unlabelled_attempt(rpc: Invo
     checked = call(dict(fit, feedback=feedback))["receipt"]["next_round"]
     assert late["sample_id"] in checked["retryable_failed"]
     assert "unreported" not in checked["open_by_plan"][first["plan_sha256"]]["delta_E"]
+
+
+def test_manual_review_preserves_text_ids_after_sort(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    root, ml, _, _ = workflow
+    _, query = _query(ml)
+    matrix = query["feature_matrix"]
+    export = matrix["ml_export"]
+    for index, key in enumerate(("001", "1E4")):
+        old = matrix["samples"][index]
+        matrix["samples"][index] = key
+        matrix["provenance"][index].update(id=key, task_id="job" + key)
+        export["csv"] = export["csv"].replace(old, key)
+    export["sha256"] = hashlib.sha256(export["csv"].encode()).hexdigest()
+    query["acquisition"]["rows"] = "review_csv"
+    result = ml(query)
+    assert "receipt" in result, str(result)[:500]
+    sheet = list(csv.DictReader(io.StringIO(result["receipt"]["selection_sheet"]["csv"])))
+    sheet.sort(key=lambda row: (float(row["prediction"]), row["sample_id"]), reverse=True)
+    for row in sheet:
+        key = row["sample_id"]
+        row.update(material_id=key, parent_id=key, rotation_group=key, species="O", element="Fe", cost="1")
+        if key in ("id:001", "id:1E4"):
+            row["pick"] = "x"
+    path = root / "text-ids.csv"
+    with path.open("w", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=list(sheet[0]))
+        writer.writeheader()
+        writer.writerows(sheet)
+    query["acquisition"]["rows"] = dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    result = ml(query)
+    assert "receipt" in result, str(result)[:500]
+    selected = result["receipt"]["acquisition"]["selected"]
+    assert [r["sample_id"] for r in selected] == [r["sample_id"][3:] for r in sheet if r["pick"]]
+    assert {r["parent_id"] for r in selected} == {"001", "1E4"}
+    path.write_text(path.read_text().replace("id:001", "1"))
+    assert "digest_mismatch" in ml(query)["message"]

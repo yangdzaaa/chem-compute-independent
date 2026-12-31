@@ -48,6 +48,12 @@
 
 ### 手工指定本轮子集
 
+**不想抄名单时**，单目标 `predict_grouped_v1` 可沿用已保存模型和有任务、来源身份的电子结构矩阵（完整池 1–1000 行，非普通数值 CSV）：
+
+1. 保留 `acquisition` 的预算、计费单位、数量、约束和续轮参数，设 `"rows":"review_csv"`，不带 `manual_sample_ids`、分页或精简选项。把 `receipt.selection_sheet.csv` 存成项目内 UTF-8 CSV。此时没有计划。
+2. 按预测值整表排序，保留全部行。每行填正整数 `cost`，补齐空缺的 `material_id,parent_id,rotation_group` 和必要条件。新增数字或特殊标识用 `id:001`、`id:1E4` 等文本。只给本轮所选行的 `pick` 填 x，顺序按保存后的行序。不改已有标识、单位、预测及摘要；科学记数法须保留原有效数字。
+3. 同一请求仅把 `rows` 换为 `{"csv_path":"项目内编辑后 CSV 的绝对路径","expected_file_sha256":"编辑后文件的 SHA-256"}`。工具按原模型和矩阵核对全部行，不能仅靠改表内摘要更换来源。新填条件与费用由研究者核实。检查 `receipt.acquisition` 及下节预览，不会提交。模型、候选、预算或续轮参数变更时重新导出，旧表不是新一轮授权。同一池、价格与条件未变时，可将回执 `selection_sheet.priced_rows` 整体作为下一轮 `next_round.parameters` 的 `rows`；其中不含本轮勾选，按续轮策略重新生成建议。
+
 已审阅候选预测时，在原单目标 `acquisition` 或多目标 `selection` **内**加入
 `"manual_sample_ids":["8","6","7"]`，用实际样本标识替换例值。保留完整计价
 `rows`、矩阵、模型摘要、原有 `exclude_candidates` 和预算。单目标若已分页，
