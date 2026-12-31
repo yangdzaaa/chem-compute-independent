@@ -31,6 +31,7 @@ from chem_compute_ml.regression_acquisition import (
     FeedbackOutcome,
     _check_feedback_budget,
     _pareto_ranks,
+    feedback_choices,
     multiobjective_bayesian,
     propose,
 )
@@ -188,18 +189,19 @@ def _objective_feedback(feedback, units):
         )
     ):
         raise ValueError("multiobjective_feedback_plan_mismatch")
-    selected_ids = {row["sample_id"] for row in plan["selected"]}
     projected = {}
     previous = _objective_feedback(feedback.previous, units) if feedback.previous else {}
     for key in sorted(names):
         proof = proofs[key]
         batch_count = feedback.new_batches.get(key, 0)
         target_outcomes = feedback.outcomes.get(key, [])
-        if batch_count < 0 or len(target_outcomes) > len(selected_ids):
+        choices, late = feedback_choices(feedback, key)
+        if batch_count < 0 or len(target_outcomes) > len(choices):
             raise ValueError(f"multiobjective_invalid_target_feedback:{key}")
         target_plan = dict(
             method=plan["method"], parameters={"predicted_at": plan["parameters"]["predicted_at"]},
-            selected=plan["selected"], **proof,
+            selected=list(choices.values()), **proof,
+            **({"late_from_plan": late} if late else {}),
         )
         checksum = digest(target_plan)
         projected[key] = dict(

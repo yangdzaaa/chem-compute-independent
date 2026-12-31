@@ -70,6 +70,12 @@
 
 核对 `receipt.matrix.feedback.appended`，再按上节用原候选池续选。整份研究仍须通过校验，不要裁剪 CSV、跳过阻断项或把未复核标签当完成。若原研究不完整，应单独导出可验证的有效研究，或只回填状态。选样声明了吸附物化学式时，数据集须有一致的原子标签。需要额外的时间、分区或材料类别信息时，继续显式给出带这些字段的 `labels` 列表；此接口不推断它们。
 
+### 早先轮次的结果迟到
+
+沿用上例。如果第二轮已选 7，第一轮的 6 此时才返回，**不要改第一轮回执，也不要把 6 重新选一次**。把第一轮的 `feedback` 原样放入 `previous`，将第二轮计划和单独留存的摘要作为当前计划。本轮 `outcomes` 填 6 为 `completed`、7 为核实的 `pending` 或 `running`，并追加含 6 标签的一批输入。仍同时验证原始任务、特征向量、来源、组别、时间和分区。
+
+核对 `receipt.matrix.feedback.late_from_plan["6"]` 是第一轮计划摘要。多目标按目标填写 `outcomes` 和 `new_batches`，核对 `receipt.targets.<目标名>.feedback.late_from_plan`。只有原本明确 `running` 或 `pending` 的目标才可晚交；另一目标的状态独立。早先的费用不因回填再次计入计划。每轮须由上轮的 `next_round.parameters` 续选、保留完整记录且沿用同一计价池。未报告、失败、争议、已经回填或中途换过池的结果不能走此路径，须先核对原始作业。
+
 ### 多次回填同一个描述符池
 
 首次加入某池的标签时，完整保留该 `additional_batches` 项中的 `feature_matrix` 和可选 `dataset`。开启上面的 `feedback.next_round` 后，从 `receipt.matrix.feedback.descriptor_inputs` 按原 `additional_batches` 的零基下标（如 `"0"`）取对象；多目标从 `receipt.targets.<目标名>.feedback.descriptor_inputs` 取。在同一目标的后续批次复用这份矩阵时，将**该对象和新标签**合成一条追加项：

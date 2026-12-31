@@ -22,7 +22,11 @@ from chem_compute_ml.grouped_regression import (
     _Record,
     fit_request,
 )
-from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
+from chem_compute_ml.regression_acquisition import (
+    AcquisitionFeedback,
+    bind_feedback,
+    feedback_choices,
+)
 
 
 class MatrixLabel(_Record):
@@ -663,7 +667,7 @@ def _study_request(raw, *, partial_labels=False):
 def _completed_study_labels(extra: JsonDict, feedback: AcquisitionFeedback) -> list[JsonDict]:
     """Slice the handoff, not the study: all observations must still pass _study_request."""
     done = {r.sample_id for r in feedback.outcomes if r.status == "completed"}
-    choices = {r["sample_id"]: r for r in feedback.plan["selected"]}
+    choices, _ = feedback_choices(feedback)
     labels: list[JsonDict] = []
     for source in extra["adsorption_study"]["ml_handoff"]["labels"]:
         key = source["sample_id"]

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from itertools import groupby
 from typing import TYPE_CHECKING, Literal
 
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, model_validator
 
 from chem_compute_ml.acquisition_continuation import (
@@ -763,6 +764,44 @@ class AcquisitionFeedback(_Record):
     previous: AcquisitionFeedback | None = None
 
 
+def feedback_choices(
+    feedback: AcquisitionFeedback | MultiobjectiveFeedback, target: str | None = None,
+) -> tuple[JsonDict, dict[str, str]]:
+    """Match explicit late completions only through the intact continuation chain."""
+    def outcomes(item: AcquisitionFeedback | MultiobjectiveFeedback) -> list[FeedbackOutcome]:
+        rows = item.outcomes
+        if isinstance(rows, dict):
+            if target is None:
+                raise ValueError("missing_feedback_target")
+            return rows.get(target, [])
+        return rows
+
+    selected = {verified_identifier(r["sample_id"]): r for r in feedback.plan["selected"]}
+    if len(selected) != len(feedback.plan["selected"]):
+        raise ValueError("acquisition_feedback_duplicate_selection")
+    late: dict[str, str] = {}
+    missing = {r.sample_id for r in outcomes(feedback) if r.status == "completed"} - selected.keys()
+    current = feedback
+    while missing and current.previous:
+        params = current.plan.get("parameters")
+        if not isinstance(params, dict) or not params.get("continuation"):
+            break
+        current = current.previous
+        reports = {r.sample_id: r.status for r in outcomes(current)}
+        for choice in current.plan["selected"]:
+            key = choice["sample_id"]
+            if key not in missing:
+                continue
+            if reports.get(key) in ("running", "pending"):
+                selected[key] = choice
+                late[key] = current.expected_plan_sha256
+            # Never skip a newer attempt to match an older one.
+            missing.remove(key)
+        # A completion imported in an intervening round is terminal as well.
+        missing.difference_update(reports)
+    return selected, late
+
+
 def _check_feedback_budget(
     plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = Acquisition,
     *, previous: AcquisitionFeedback | MultiobjectiveFeedback | None = None,
@@ -861,9 +900,10 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
         or (feedback.expected_artifact_sha256 is not None and feedback.expected_artifact_sha256 != artifact)
     ):
         raise ValueError("acquisition_artifact_version_mismatch")
-    selected = {verified_identifier(r["sample_id"]): r for r in plan["selected"]}
-    if len(selected) != len(plan["selected"]):
-        raise ValueError("acquisition_feedback_duplicate_selection")
+    selected, late = feedback_choices(feedback)
+    if joint_projection:
+        # Derived only from the validated joint plan, never user-supplied charges.
+        late = plan.get("late_from_plan", {})
     ids = [r["sample_id"] for r in incoming]
     if len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")
@@ -916,5 +956,6 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
             key: outcome.status for key, outcome in sorted(outcomes.items())
         },
         completed=sorted(ids),
+        **({"late_from_plan": late} if late else {}),
         holdout_reused=bool(model.coverage),
     )

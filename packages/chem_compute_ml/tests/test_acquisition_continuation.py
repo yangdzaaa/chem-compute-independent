@@ -290,6 +290,21 @@ def test_joint_failures_charge_once_and_retry_only_unobserved_failed_candidates(
     again = rpc(dict(fit, feedback=feedback))["receipt"]
     assert again["next_round"]["remaining_budget"] == 1
     reuse = updated["targets"]["charge_transfer"]["feedback"]["descriptor_inputs"]["0"]
+    # The same sample was in flight only for charge. Never discharge energy as well.
+    late = deepcopy(dict(fit, feedback=feedback))
+    report = dict(sample_id=running["sample_id"], status="completed")
+    late["feedback"]["outcomes"]["charge_transfer"].append(report)
+    late["feedback"]["new_batches"] = {"charge_transfer": 1}
+    old = dict(charge["labels"][0], **{k: running[k] for k in identity})
+    late["targets"][1]["additional_batches"].append(dict(reuse, labels=[old]))
+    returned = rpc(late)["receipt"]
+    assert returned["next_round"]["remaining_budget"] == 1
+    assert returned["targets"]["charge_transfer"]["feedback"]["late_from_plan"] == {
+        running["sample_id"]: plan["plan_sha256"],
+    }
+    late["feedback"]["outcomes"]["energy"].append(report)
+    assert "multiobjective_invalid_target_feedback:energy" in rpc(late)["message"]
+
     row = second["selected"][0]
     label = dict(charge["labels"][0], **{k: row[k] for k in identity})
     rest = deepcopy(fit)
@@ -410,6 +425,7 @@ def test_backfill_completed_adsorption_only(
                  acquisition=dict(receipt["next_round"]["parameters"], rows=rows))
     next_plan = ml(query)["receipt"]["acquisition"]
     assert {r["sample_id"] for r in next_plan["selected"]} == set("5678") - {done, failed, running}
+    _check_late_study(ml, train, query, next_plan)
     study = back["adsorption_study"]
     label = next(r for r in study["ml_handoff"]["labels"] if r["sample_id"] == done)
     back["labels"] = [dict(label, species="H")]
@@ -421,3 +437,54 @@ def test_backfill_completed_adsorption_only(
     meta["ordered_elements"] = observed
     next(r for r in study["observations"] if r["sample_id"] == running)["terms_ev"][0] += 1
     assert "adsorption_evidence_mismatch" in ml(train)["message"]
+
+
+def _check_late_study(ml: Invoke, train: JsonDict, query: JsonDict, plan: JsonDict) -> None:
+    original = train["feedback"]
+    (study,) = train["additional_batches"]
+    first_sha = original["expected_plan_sha256"]
+    done, failed, running = [r["sample_id"] for r in original["outcomes"]]
+    new = plan["selected"][0]["sample_id"]
+
+    def complete(key: str) -> JsonDict:
+        return dict(sample_id=key, status="completed")
+
+    def request(key: str) -> JsonDict:
+        outcomes = [complete(key)]
+        if key != new:
+            outcomes.append(dict(sample_id=new, status="pending"))
+        return dict(train, additional_batches=[study, study], feedback=dict(
+            plan=plan, expected_plan_sha256=plan["plan_sha256"], previous=original,
+            outcomes=outcomes, next_round=dict(
+                budget=dict(total=6, spent=3, reserved=1, cost_unit="job"), retry_failed=[failed],
+            ),
+        ))
+
+    assert "acquisition_feedback_sample_mismatch" in ml(request(failed))["message"]
+    committed = []
+    for early, late in ((running, new), (new, running)):
+        req = request(early)
+        second = ml(req)["receipt"]
+        info = second["matrix"]["feedback"]
+        assert info["appended"] == [early]
+        if early == running:
+            assert info["late_from_plan"] == {running: first_sha}
+        params = second["next_round"]["parameters"]
+        assert params["budget"] == 2 and {done, running, new} <= set(params["exclude_candidates"])
+        retry = ml(dict(query, artifact=second["artifact"], expected_sha256=second["artifact_sha256"],
+                        acquisition=dict(params, rows=query["acquisition"]["rows"])))["receipt"]["acquisition"]
+        assert [r["sample_id"] for r in retry["selected"]] == [failed]
+        req["feedback"] = dict(plan=retry, expected_plan_sha256=retry["plan_sha256"], previous=req["feedback"],
+                               outcomes=[complete(late), dict(sample_id=failed, status="failed")], next_round={})
+        req["additional_batches"].append(study)
+        third = ml(req)["receipt"]
+        assert third["next_round"]["remaining_budget"] == 1
+        assert third["matrix"]["feedback"]["late_from_plan"] == {
+            late: first_sha if late == running else plan["plan_sha256"],
+        }
+        rows = {r["sample_id"]: r for r in third["request"]["rows"]}
+        assert set(rows) == {"1", "2", "3", "4", done, running, new}
+        committed.append(rows)
+        req["feedback"]["outcomes"][0] = complete(early)
+        assert "acquisition_feedback_sample_mismatch" in ml(req)["message"]
+    assert committed[0] == committed[1]

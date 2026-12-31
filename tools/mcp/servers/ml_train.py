@@ -258,7 +258,7 @@ def tools() -> list[ToolSpec]:
                 " Use include_group_errors and group_error_offset to inspect primary-scope model and baseline error by connected group in target units."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
                 " For a feedback batch with an intact adsorption_study, labels='completed_from_study'"
-                " selects only explicitly completed outcomes from its own round, retaining all evidence checks."
+                " selects explicitly completed outcomes reported in that round, retaining all evidence checks."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
                 " independently retained expected_sha256 and matching feature_matrix or features and candidates."
@@ -299,6 +299,9 @@ def tools() -> list[ToolSpec]:
                 " For cost-aware batch acquisition set selection.bayesian with one native-unit hypervolume reference per target and a seed. "
                 " Export train-only Bayesian references for all targets. BoTorch ranks incremental noisy expected hypervolume improvement per cost. "
                 " Use selection.front_mode=summary for a front count and digest with per-candidate membership on detail pages. "
+                " For a late result on a continued pool, keep feedback.previous unchanged and append the"
+                " label with a completed outcome for its earlier running or pending sample and target."
+                " Verify late_from_plan against the original plan; no second selection cost is added."
                 " Feedback can retain disputed outcomes without admitting their labels. "
                 " compact=true omits individual predictions in screening and acquisition summaries."
             ),
