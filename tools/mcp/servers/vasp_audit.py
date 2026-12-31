@@ -1155,12 +1155,21 @@ def check_dos_band(context: JsonDict, findings: list[JsonDict]) -> None:
     if context["family"] != "dos_band":
         return
     files = context["files"]
-    if not files["CHGCAR"]["size"]:
+    incar = context["parsed"]["incar"]["settings"]
+    icharg = int_or_none(incar.get("ICHARG"))
+    line = context["parsed"]["kpoints"].get("line_mode")
+    if context["raw_family"] == "dos" and line:
+        add(findings, "kpoints", "kpoints.dos_line_mode", "BLOCK", files["KPOINTS"]["path"],
+            "line-mode", "Brillouin-zone sampling", "A path does not sample a density of states")
+    if line and icharg != 11:
+        add(findings, "dos_band", "dos_band.line_requires_icharg11", "BLOCK", files["INCAR"]["path"],
+            icharg, "ICHARG=11", "Line-mode sampling is not a self-consistent integration grid")
+    if not files["CHGCAR"]["size"] and not (icharg == 2 and not line):
         add(
             findings,
             "dos_band",
             "dos_band.chgcar_missing",
-            "REVIEW",
+            "BLOCK" if context["stage"] == "preflight" and icharg in {1, 11} else "REVIEW",
             files["CHGCAR"]["path"],
             "missing",
             "CHGCAR from accepted static present or ICHARG route documented",

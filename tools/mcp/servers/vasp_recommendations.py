@@ -179,7 +179,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     system_type = optional_string(arguments.get("system_type")) or infer_vasp_recommend_system_type(
         family
     )
-    method_profile = optional_string(arguments.get("method_profile")) or normalize_profile(family)
+    intent = family
+    if family == "dos_band":
+        intent = "dos" if requested_family.strip().lower() == "dos" else "band"
+    method_profile = optional_string(arguments.get("method_profile")) or normalize_profile(intent)
     structure_summary = vasp_recommend_structure_summary(poscar, surface_axis)
     boundary: JsonDict = {}
     flags = periodic_flags(arguments.get("periodic_boundary_flags"))
@@ -239,7 +242,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     assumptions.extend(selective["assumptions"])
     recommendation = {
         "selective_dynamics": selective["recommendation"],
-        "incar": vasp_recommend_incar_settings(family, method_profile, system_type),
+        "incar": vasp_recommend_incar_settings(intent, method_profile, system_type),
         "kpoints": vasp_recommend_kpoints_settings(
             family, system_type, dos_mesh=requested_family.strip().lower() == "dos",
         ),
@@ -302,7 +305,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     digest = hashlib.sha256(content).hexdigest() if content is not None else None
     preview = None
     if not blockers and boundary.get("periodic_boundary_flags") is not None:
-        preview = _sampling_preview(recommendation, family, digest)
+        preview = _sampling_preview(recommendation, intent, digest)
         if preview is not None:
             # Carry the selection across output directories, keeping the compiler's path checks.
             preview["poscar_path"] = str(workdir / selected)
@@ -781,8 +784,8 @@ def vasp_recommend_incar_settings(family: str, method_profile: str, system_type:
     ]
     if profile == "phonon":
         ordered_keys.extend(("NFREE", "POTIM"))
-    elif profile == "dos":
-        ordered_keys.extend(("NEDOS", "ICHARG", "LORBIT"))
+    elif profile in {"dos", "band"}:
+        ordered_keys.extend(("NEDOS", "ICHARG", "LORBIT", "LCHARG"))
     return {
         key: {
             "recommended": defaults[key],

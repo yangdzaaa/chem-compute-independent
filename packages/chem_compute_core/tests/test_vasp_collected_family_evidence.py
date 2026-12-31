@@ -440,3 +440,59 @@ def test_specialized_readbacks_require_completed_execution(route, tmp_path, fami
         assert result["details"]["mode_count"] == 3
         modes = route("vasp_parse_phonon", tmp_path, case="neb_native_modes", transition_state=False)
         assert modes["harmonic_thermochemistry"]["zero_point_energy_ev"] == pytest.approx(.0186)
+
+
+def test_preflight_distinguishes_band_and_scf_dos(route, tmp_path):
+    from pymatgen.io.vasp.inputs import Incar
+
+    write_minimal_vasp_input_set(tmp_path)
+    plan = route("vasp_recommend_task_settings", tmp_path, task_family="band")
+    assert plan["method_profile"] == "band"
+    assert "NEDOS" not in plan["recommendation"]["incar"]
+    args = dict(task_family="band", line_path=["G 0 0 0", "X 0.5 0 0"], write=False)
+    compiled = route("vasp_input_bundle_compile", tmp_path, **args)
+    assert compiled["profile"] == "band", compiled
+    for name in ("INCAR", "KPOINTS", "runbook.md"):
+        (tmp_path / name).write_text(compiled["files"][name]["content"])
+    incar = Incar.from_file(tmp_path / "INCAR")
+    assert "NEDOS" not in incar and incar["ICHARG"] == 11 and not incar["LCHARG"]
+    bad = route("vasp_input_bundle_compile", tmp_path, **args, incar_overrides={"ICHARG": 2})
+    assert "band_path_requires_icharg11" in bad["blockers"]
+
+    def check(**options):
+        return route("vasp_task_family_check", tmp_path, case="band_preflight", **options)
+
+    charge = tmp_path / "CHGCAR"
+    assert "nonempty_chgcar_required_for_icharg" in check()["blockers"]
+    charge.write_bytes(b"")
+    assert "nonempty_chgcar_required_for_icharg" in check()["blockers"]
+    charge.write_text((tmp_path / "POSCAR").read_text() + "\n1 1 2\n1 1\n")
+    valid = check()
+    assert valid["status"] == valid["profile_summary"]["status"] == "ok", valid
+    assert valid["profile"] == "band"
+    assert "vasp_dos_requires_brillouin_zone_sampling" in check(task_family="dos")["blockers"]
+    (tmp_path / "KPOINTS").write_text("Gamma\n0\nGamma\n4 4 1\n0 0 0\n")
+    assert "band_path_requires_line_mode" in check()["blockers"]
+    charge.unlink()
+    (tmp_path / "runbook.md").write_text("method_profile: dos\n")
+    incar.update(ICHARG=2, NEDOS=101)
+    incar.write_file(tmp_path / "INCAR")
+    scf = check(task_family="dos")
+    assert scf["status"] == scf["profile_summary"]["status"] == "ok", scf
+    assert "static_chgcar_prerequisite_not_seen" not in scf["warnings"]
+    audit = route("vasp_task_readiness_audit", tmp_path, task_family="dos", stage="preflight")
+    assert not any(row["check_id"] == "dos_band.chgcar_missing" for row in audit["findings"])
+
+
+def test_band_checkpoint_snapshot_uses_metadata_without_fetching_charge(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    family = load_mcp_module("servers.vasp_family_checks").vasp_family_result
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "KPOINTS").write_text("path\n20\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n")
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nNSW=0\nICHARG=11\nLCHARG=.FALSE.\n")
+    for size in (None, 0, 4096):
+        snapshot = {"CHGCAR": {"size": size, "exists": True, "fetched": False}}
+        result = family(tmp_path, "band", "preflight", remote_file_metadata=snapshot)
+        assert result["details"]["nonempty_chgcar_seen"] == bool(size)
+        assert ("nonempty_chgcar_required_for_icharg" in result["blockers"]) == (not size)

@@ -134,6 +134,11 @@ def validate_incar_profile_text(
         if key not in incar:
             warnings.append(f"missing_recommended_{key.lower()}")
     for key, allowed in rules.get("allowed_values", {}).items():
+        # A static, self-consistent DOS explicitly started from atomic densities
+        # does not consume the fixed-density parent used for line-mode bands.
+        if (profile == "dos" and key == "ICHARG" and int_or_none(incar.get("NSW")) == 0
+                and int_or_none(incar.get("ICHARG")) == 2):
+            continue
         if key in incar and normalize_incar_value(incar[key]) not in allowed:
             blockers.append(f"{key.lower()}_value_not_allowed")
     for key, forbidden in rules.get("forbidden_values", {}).items():
@@ -441,6 +446,7 @@ INCAR_PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
         "EDIFF": "1E-5",
         "NSW": "0",
         "ICHARG": "11",
+        "LCHARG": ".FALSE.",
         "LORBIT": "11",
         "NEDOS": "2001",
         "ISMEAR": "0",
@@ -451,7 +457,10 @@ INCAR_PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
         "EDIFF": "1E-5",
         "NSW": "0",
         "ICHARG": "11",
+        "LCHARG": ".FALSE.",
         "LORBIT": "11",
+        "ISMEAR": "0",
+        "SIGMA": "0.05",
         "LWAVE": ".FALSE.",
     },
     "aimd": {

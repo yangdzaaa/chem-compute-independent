@@ -867,8 +867,12 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     family = normalize_task_family(str(arguments["task_family"]))
     if family not in VASP_TASK_FAMILY_MATRIX:
         raise ValueError(f"unsupported VASP task family: {family}")
-    profile = normalize_profile(family)
     matrix = VASP_TASK_FAMILY_MATRIX[family]
+    profile = normalize_profile(family)
+    if family == "dos_band" and str(arguments["task_family"]).strip().lower() != "dos":
+        strategy = optional_string(arguments.get("kpoints_strategy")) or str(matrix["kpoints_strategy"])
+        if strategy.lower().replace("_", "-") in {"line", "line-mode", "band"}:
+            profile = "band"
     defaults = dict(INCAR_PROFILE_DEFAULTS.get(profile, {}))
     if arguments.get("periodic_boundary_flags") is not None:
         # Profile assumes a c-normal slab. Only retain explicitly reviewed corrections.
@@ -887,6 +891,8 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     if profile == "phonon" and not use_fd_profile:
         defaults.clear()
     defaults.update(overrides)
+    if profile == "band" and defaults.get("ICHARG") != "11":
+        return {"status": "BLOCK", "blockers": ["band_path_requires_icharg11"], "files_written": False}
     vasp_version = optional_string(arguments.get("vasp_version"))
     (
         kpoints_plan,

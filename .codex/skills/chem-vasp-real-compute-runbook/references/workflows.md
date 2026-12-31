@@ -328,12 +328,18 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"electronic-post","tool":"electronic_prepare_followup","arguments":{"workdir":"/path/to/project","execute":false,"analysis_batch":{"samples":[{"id":"bands","path":"scf/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","next":{"target":"bands","periodic_boundary_flags":[true,true,false],"directory":"03_计算/bands","kpath":"line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","potcar":{"id":"parent-potentials","path":"scf/POTCAR","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"charge":{"path":"scf/CHGCAR","source_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}}]}}}
 ```
 
-复核后 `execute=true` 只写本地输入。确认 `preparation.blockers` 和 `project_prepare_blockers` 为空，给 `preparation.project_prepare` 补上 `project_root` 和新 `task_id` 调 `chem_compute_project_prepare` 预览。不要删除 `source_directory`、能带的 `input_paths` 或 `scientific_spec.vasp_parent_artifacts`。核对 `prepared_task_family` 及 `parent_artifact_inputs.CHGCAR.sha256`。计划状态不等于允许提交。
+复核后 `execute=true` 只写本地输入。项目预览需要在项目目录之外配置 `CHEM_COMPUTE_EVIDENCE_ROOT`。确认 `preparation.blockers` 和 `project_prepare_blockers` 为空，给 `preparation.project_prepare` 补上 `project_root` 和新 `task_id` 调 `chem_compute_project_prepare` 预览。不要删除 `source_directory`、能带的 `input_paths` 或 `scientific_spec.vasp_parent_artifacts`。核对 `prepared_task_family` 及 `parent_artifact_inputs.CHGCAR.sha256`。计划状态不等于允许提交。
 
 回收 ICHARG=11 能带后，用 `scf` 指定生成 CHGCAR 的自洽 XML，用 `kpath` 指定实际计算路径。下例仅示意每段 2 点的核对。替换两份源文件和摘要。查看 `path_verified`、`fermi_ev`、`reference` 及每条记录的错误，采样带隙不代表全布里渊区带隙。没有匹配自洽参照时不采用路径自身的费米能判带隙。外场、固定自旋差或 +U 的电荷展开设置不一致时先恢复对应的母任务。按 [VASP ICHARG](https://vasp.at/wiki/ICHARG)，ICHARG=12 采用原子电荷叠加，不能声称使用了自洽母任务的密度。
 
 ```json mcp=sumo_band_dos_render case=scf_fermi
 {"server":"electronic-post","tool":"sumo_band_dos_render","arguments":{"workdir":"/path/to/project","parse_only":true,"analysis_batch":{"detail":true,"samples":[{"id":"bands","path":"bands/vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","kpath":"line\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n","scf":{"id":"static","path":"scf/vasprun.xml","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}]}}}
+```
+
+物化后在实际输入目录做预检。能带用 `band`，检查线模式、ICHARG=11 和非空 CHGCAR，不要求 NEDOS。态密度改用 `dos`，核对规则网格和 NEDOS。显式 NSW=0、ICHARG=2 的自洽 DOS 不要求母密度。读取母密度时不要覆盖 CHGCAR，复核 `LCHARG=.FALSE.` 和来源摘要。预检只确认文件存在且非空，不确认来源或收敛。
+
+```json mcp=vasp_task_family_check case=band_preflight
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/bands","task_family":"band","mode":"preflight"}}
 ```
 
 对回收的非自洽 DOS 任务，先核对输入、显式 NEDOS 与 DOSCAR 声明值和两份原生表的完整性。若只保留了 XML，`xml_spectral_rows` 统计最后一个计算步骤中数值可读的本征值与总 DOS 记录。空表、坏数值或截断时，恢复同一次计算的文件。即使存在数值行，也需要用相应的 DOS 或能带解析核实网格、占据和归一化。下例只适用于非自洽 DOS 方案，自洽静态单点使用下文的静态验收。

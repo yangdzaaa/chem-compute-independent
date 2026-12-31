@@ -6,6 +6,7 @@ import math
 import re
 from itertools import pairwise
 from pathlib import Path
+from stat import S_ISREG
 
 from chem_compute_vasp.calculation_analysis import (
     OUTCAR_METHOD_ARRAYS,
@@ -900,6 +901,35 @@ def vasp_family_result(
             incar_changed=review_method and incar != parse_incar(workdir / "INCAR"),
         ))
     effective_profile = normalize_profile(profile or family)
+    if family == "dos_band":
+        sampling = input_summary["input_settings"].get("kpoints") or {}
+        line = bool(sampling.get("coordinate_system"))
+        if requested == "band" or (requested != "dos" and line):
+            effective_profile = normalize_profile(profile or "band")
+            if not line:
+                result["blockers"].append("band_path_requires_line_mode")
+            if int_or_none(incar.get("ICHARG")) != 11:
+                result["blockers"].append("band_path_requires_icharg11")
+        if requested == "dos" and line:
+            result["blockers"].append("vasp_dos_requires_brillouin_zone_sampling")
+        if int_or_none(incar.get("ICHARG")) in {1, 11}:
+            # Remote snapshots intentionally carry metadata, not checkpoint bytes.
+            if isinstance(remote_file_metadata, dict):
+                meta = remote_file_metadata.get("CHGCAR") or {}
+                size = meta.get("size")
+                charge_seen = meta.get("exists") is True and type(size) is int and size > 0
+            else:
+                try:
+                    charge = (workdir / "CHGCAR").lstat()
+                    charge_seen = S_ISREG(charge.st_mode) and charge.st_size > 0
+                except OSError:
+                    charge_seen = False
+            result["details"]["nonempty_chgcar_seen"] = charge_seen
+            if not charge_seen:
+                if mode == "preflight":
+                    result["blockers"].append("nonempty_chgcar_required_for_icharg")
+                else:
+                    result["warnings"].append("static_chgcar_prerequisite_not_seen")
     require_runbook_profile = False
     profile_summary = (
         vasp_validate_incar_profile(
@@ -1448,8 +1478,6 @@ def check_dos_band(
                     warnings.append("xml_spectrum_not_verified")
         else:
             blockers.append("missing_dos_band_outputs")
-    if incar.get("ICHARG") not in {"11", "11 # non-self-consistent"} and "CHGCAR" not in files:
-        warnings.append("static_chgcar_prerequisite_not_seen")
     return {
         "blockers": blockers,
         "warnings": warnings,
