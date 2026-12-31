@@ -91,3 +91,15 @@ def test_exact_example_only_on_demand(guides, question, case):
     assert item["template"] == json.loads(
         "\n".join(source[hit["line"] : source.index("```", hit["line"])])
     )
+
+
+def test_reference_and_unnamed_examples_remain_distinct(guides):
+    root, call = guides
+    skill = root / "chem-reaction-kinetics"
+    for name, value in (("SKILL.md", 1), ("references/a.md", 2), ("references/b.md", 3)):
+        (skill / name).write_text(
+            "## Mini\n```json mcp=synthetic_local\n" + json.dumps({"value": value}) + "\n```\n"
+        )
+    items = call("--examples", "synthetic_local")
+    assert len(items) == len({row["id"] for row in items}) == 3
+    assert {call("--example", row["id"])["template"]["value"] for row in items} == {1, 2, 3}

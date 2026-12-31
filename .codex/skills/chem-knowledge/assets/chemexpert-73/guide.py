@@ -296,9 +296,9 @@ def parameter_matches(parameters, query):
 def skill_sections(examples, selected):
     """Read published skill markdown, never project files or external evidence."""
     skills = ROOT.parents[2]
-    path = "SKILL.md" if examples else "references/decisions.md"
+    paths = ("SKILL.md", "references/*.md") if examples else ("references/decisions.md",)
     cards = {}
-    for source in sorted(skills.glob("*/" + path)):
+    for source in (file for path in paths for file in sorted(skills.glob("*/" + path))):
         relative = source.relative_to(skills)
         skill = relative.parts[0]
         if selected and selected != skill:
@@ -308,13 +308,15 @@ def skill_sections(examples, selected):
             continue
         text = source.read_text(encoding="utf-8")
         if examples:
+            if "```json mcp=" not in text:
+                continue
             heading = ""
-            pattern = r"^#{1,5} (.+?)$|^```json mcp=(\S+) case=(\S+)\n([\s\S]*?)^```$"
+            pattern = r"^#{1,5} (.+?)$|^```json mcp=(\S+)(?: case=(\S+))?\n([\s\S]*?)^```$"
             for item in re.finditer(pattern, text, re.MULTILINE):
                 if item[1]:
                     heading = item[1]
                     continue
-                name, case, payload = item[2], item[3], item[4]
+                name, case, payload = item[2], item[3] or "@default", item[4]
                 try:
                     content = json.loads(payload)
                 except ValueError:
@@ -322,9 +324,16 @@ def skill_sections(examples, selected):
                 if not isinstance(content, dict):
                     continue
                 code = f"{skill}:{name}:{case}"
+                if source.name != "SKILL.md":
+                    code += f":{source.name}"
+                # A bare domain payload is not a direct compute tool. Resolve its
+                # route from this session's catalog, never from a guessed prefix.
+                server = "compute" if name.startswith("chem_compute_") else None
+                if content.get("tool") == name and "server" in content:
+                    server = content["server"]
                 cards[code] = dict(
                     skill=skill, title=heading, keywords=f"{name} {case}", field=case, refs=[],
-                    tool=name, server=content.get("server") if content.get("tool") == name else "compute", text=payload,
+                    tool=name, server=server, text=payload,
                     path=str(relative), line=text.count("\n", 0, item.start()) + 1,
                 )
         else:
@@ -345,7 +354,8 @@ def navigate(args, parser):
     if (args.limit < 1 or ((args.example or args.read or args.list) and args.query)
             or args.task or args.example == "" or (args.read and args.skill)):
         parser.error("Select a single action and a positive limit; task metadata needs evidence.json")
-    cards = skill_sections(examples, args.skill)
+    selected = args.skill or (args.example or "").partition(":")[0]
+    cards = skill_sections(examples, selected)
     if args.skill and not cards:
         parser.error("Unknown skill or no matching skill sections")
     target = args.example if examples else (args.read or "").upper()
@@ -362,6 +372,9 @@ def navigate(args, parser):
         if target:
             if examples:
                 row["template"] = json.loads(card["text"])
+                route = (dict(server=row["server"], tool=row["tool"], detail="input") if row["server"]
+                         else dict(query=row["tool"], detail="index"))
+                row["next_call"] = dict(tool="chem_compute_list_tools", arguments=route)
             else:
                 row["text"] = card["text"]
         items.append(row)

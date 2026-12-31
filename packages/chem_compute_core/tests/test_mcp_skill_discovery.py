@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import jsonschema
+import pytest
 from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
@@ -110,3 +111,24 @@ def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
         report = response["che_profile"]["potential_comparison"]
         assert report["pathways"][0]["limiting_steps"] == ["form", "release"]
         assert report["pathways"][1]["status"] == "unresolved"
+
+        # This reference contains a bare domain payload, not a compute tool.
+        (raw,) = guide(
+            "--examples", "xvg_series", "--skill", "chem-md-real-compute-runbook", "--limit", "1"
+        )
+        assert raw["server"] is None and raw["path"].endswith("references/workflows.md")
+        example = guide("--example", raw["id"])
+        query = example["next_call"]
+        listing = call_mcp_tool(process, query["tool"], query["arguments"], 10)
+        (domain,) = [item["server"] for item in listing["tools"] if item["name"] == raw["tool"]]
+        assert domain == "md-analysis"
+        args = dict(server=domain, tool=raw["tool"])
+        schema = call_mcp_tool(process, LIST, dict(args, detail="input"), 11)["tools"][0][
+            "inputSchema"
+        ]
+        jsonschema.validate(example["template"], schema)
+        fit = call_mcp_tool(
+            process, "chem_compute_call_tool", dict(args, arguments=example["template"]), 12
+        )
+        diagnostics = fit["result"]["msd_fit_diagnostics"]
+        assert diagnostics["candidate_diffusion_cm2_s"] == pytest.approx(1e-8)

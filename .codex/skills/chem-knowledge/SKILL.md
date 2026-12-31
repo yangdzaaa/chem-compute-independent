@@ -74,7 +74,7 @@ python3 -B guide.py --examples "已保存的动力学覆盖度扫描" --limit 2 
 python3 -B guide.py --example chem-reaction-kinetics:chem_compute_campaign_plan_followups:recorded-sweep --json
 ```
 
-`--examples` 只查本次安装的各技能主文档，按标题、参数或工具名返回简短定位；`--example` 用完整 `id` 取单个 `template`，不会执行。按返回的 `server` 和 `tool` 用 `chem_compute_list_tools` 查询 `detail=full`，核对当前参数。以真实项目记录替换示例标识；`server=compute` 的模板为该工具参数，其余为 `chem_compute_call_tool` 请求。不要直接运行带示例路径或写操作的模板。
+`--examples` 查本次安装的各技能主文档与 references 下的 Markdown 示例，按标题、参数或工具名返回简短定位；`--example` 用完整 `id` 取单个 `template`，不会执行。按返回的 `server` 和 `tool` 用 `chem_compute_list_tools` 查询 `detail=full`，核对当前参数。以真实项目记录替换示例标识；`server=compute` 的模板为该工具参数，明确给出其他域的模板为 `chem_compute_call_tool` 请求。若 `server=null`，该示例仅给域内参数：先按 `next_call` 检索工具，核对返回行中的全名及域名，再把模板放在对应域请求的 `arguments` 中；多域同名时不要猜选。不要直接运行带示例路径或写操作的模板。
 
 ## 项目内只读检索
 
