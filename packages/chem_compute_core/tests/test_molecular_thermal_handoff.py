@@ -995,8 +995,9 @@ Mode   freq       eps      Int      T**2         TX        TY        TZ
               for i, n in enumerate([100, 200, 300, 400], 5))
         raw = path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + table + "\n")
         path.write_text(raw.replace("400.00", "410.00") if name == "second.out" else raw)
-    receipt = call(**args, output_path="orca-thermal.json")
     request = _example("orca", "thermal_table_ir")
+    receipt = call(**args, output_path=request["parameters"]["ensemble"]["reaction_path"])
+    assert "sha256" in receipt, receipt
     request["parameters"]["ensemble"]["reaction_sha256"] = receipt["sha256"]
     report = call(**request)
     assert report["plot"]["status"] == "saved", report["plot"]
