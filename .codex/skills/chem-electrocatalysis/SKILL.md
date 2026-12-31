@@ -260,17 +260,47 @@ G°。仅在没有隐含 H⁺ 或电子交换时使用；各构型的 `counts` �
 不要把电化学 H⁺ + e⁻ 改成零来模拟真实氢气。例中只考虑指定构型与气相
 H₂ 的热力学差，不是平衡吸附等温线。
 
-**Fragment:** 合并到原有热修正和覆盖度参数；以下合成标准态为 2 bar，须改成真实证据对应的数值。
+**Fixture:** 使用 `archived-static-path` 的四份合成静态档案及测试方法
+（`method_profile=test`、`method_version=1`），但此处按中性气相吸附计量。
+将 `project_root` 改为该测试项目根目录即可独立调用，无需再合并字段。
+真实计算须从同一方法档案核实方法版本、共同能标与几何，另核实热修正、
+位点数及标准压力；不要沿用测试值或重复填 `delta_reference_ev`。
 
 ```json mcp=chem_compute_project_free_energy case=coverage-gas-pressure
-{"vasp_sources":{"references":{"H2":{"thermal_correction":{
-  "kind":"standard_gibbs_minus_electronic","formula":"H2","temperature_k":300,
-  "value":-0.02,"unit":"eV","reference_state":"CHE","standard_state":"gas 2 bar",
-  "standard_pressure_bar":2,"evidence_ref":"synthetic gas table"}}}},
- "che_profile":{"coverage_series":{"plot":"incremental_g_ev",
-  "ideal_gas_sweep":{"reference_id":"H2","partial_pressures_bar":[0.2,2,20]}}}}
+{
+  "project_root":"/path/to/project",
+  "method_profile":"test",
+  "temperature_k":300,
+  "vasp_sources":{
+    "energy_reference":"common","method_version":"1",
+    "supports":{"surface":{"source_dir":"clean","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1}]}}},
+    "references":{"H2":{
+      "source_dir":"H2","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1}]},
+      "thermal_correction":{
+        "kind":"standard_gibbs_minus_electronic","formula":"H2","temperature_k":300,
+        "value":-0.02,"unit":"eV","reference_state":"CHE","standard_state":"gas 2 bar",
+        "standard_pressure_bar":2,"evidence_ref":"synthetic gas table"}}}
+  },
+  "reference_stoichiometry":{"H*":{"H2":"-1/2"},"H2*":{"H2":-1}},
+  "states":[
+    {"state_id":"H*","system_ref":"surface","net_formula":"H","sites":{"M":1},"charge":0,"reference_state":"CHE","imaginary_modes":0,"delta_frequency_ev":0.1,"evidence":["synthetic corrections"],"vasp_static":{"source_dir":"one","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1},{"i_1based":2,"j_1based":3,"min_ang":0.6,"max_ang":1.1}]}}},
+    {"state_id":"H2*","system_ref":"surface","net_formula":"H2","sites":{"M":1},"charge":0,"reference_state":"CHE","imaginary_modes":0,"delta_frequency_ev":0.2,"evidence":["synthetic corrections"],"vasp_static":{"source_dir":"two","scientific_spec":{"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.1},{"i_1based":2,"j_1based":3,"min_ang":0.6,"max_ang":1.1},{"i_1based":3,"j_1based":4,"min_ang":0.6,"max_ang":1.1}]}}}
+  ],
+  "che_profile":{
+    "basis":"cumulative_from_common_reference","reference_ref":"CHE",
+    "reference":{"scale":"RHE","potential_v":0,"ph":0},
+    "conditions":[{"scale":"RHE","potential_v":0,"ph":0}],
+    "counts":{"H*":{"electrons":0,"protons":0},"H2*":{"electrons":0,"protons":0}},
+    "coverage_series":{"unit_formula":"H","sites_per_cell":4,"sites_per_adsorbate":1,
+      "site_basis_ref":"synthetic four sites","adsorbate_counts":{"H*":1,"H2*":2},
+      "plot":"incremental_g_ev",
+      "ideal_gas_sweep":{"reference_id":"H2","partial_pressures_bar":[0.2,2,20]}}
+  }
+}
 ```
 
+在 2 bar 下，H* 和 H₂* 的整胞自由能分别为 −0.09 和 −0.38 eV，
+第二个 H 的增量为 −0.29 eV。
 在 `coverage_energy_table.rows[].gas_conditions` 核对每个**分压**对应的修正。
 原表 `conditions` 不变；覆盖度图只画明确选择的分压。保持温度及其余参考
 不变，每晶胞只加一次 ν kBT ln(p/p°)：消耗半份 H₂ 时 ν=−0.5，生成一份
