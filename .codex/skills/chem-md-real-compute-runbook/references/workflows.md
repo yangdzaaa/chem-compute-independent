@@ -228,6 +228,20 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**体相 RDF 与配位数。** 对等间隔 XTC/TRR，直接给 `md_analysis_interface` 两个零基原子组、从零起的半径边界（nm），不用准备表面和分层。下例是 1 个示意离子和 3 个水氧位点，实际索引由拓扑确定。
+
+```json mcp=md_analysis_interface case=bulk_rdf
+{
+  "detail":"rdf","topology":"sites.gro","paths":["first.trr","second.trr"],
+  "discard_ps":0,"stride":1,
+  "rdf_sites":{"reference":[0],"neighbors":[1,2,3]},
+  "rdf_edges_nm":[0,0.25,0.5,0.75],
+  "sampling_tick_ps":0.25,"max_interval_ps":0.75
+}
+```
+
+两组应互不重叠，或完全相同（例如两组都选水氧）。相同组排除自身，其余按有向对计数，N 个原子每帧有 N(N−1) 对；异组为两原子数乘积。不排除成键对。`rdf.g_r` 是各壳实测计数除以全胞均匀参考的期望计数：可用有向对数乘球壳体积再乘逐帧逆体积之和，不用平均体积倒数。最大半径不能超过任意所选帧最小胞高的一半。累计 `coordination` 是每个参考原子的邻居数，内边界含、外边界不含，唯最后一箱含末端。液滴或界面等空间不均匀体系不宜照搬这一均匀参考。显式采样时钟和最大间隔允许非均匀存帧（stride=1）；另看 `rdf.elapsed` 用左端帧代表相邻保存时间区间的统计，区别于逐帧等权。可沿用多副本与重启回执，不把原子对数当独立重复数。
+
 **纯溶剂和体相示踪扩散。** 有等间隔 XTC/TRR 和对应拓扑，不需构造表面、C/N 或分箱，直接用 `md_analysis_interface` 的 `detail="msd"`。下例每个合成盒只有一个水分子，以零基索引 0 的氧为示踪原子；真实多分子水应按拓扑选取全部目标氧。勿把水中氢的转动、振动位移或所有原子的等权平均称作分子质心扩散。此入口不推断分子质心，不以标签自动识别物种。查看 `block_msd.mobile_atom_indices` 与 `mobile_site_summary` 再解释结果。
 
 ```json mcp=md_analysis_interface case=bulk_tracer_msd

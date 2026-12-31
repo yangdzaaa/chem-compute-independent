@@ -1,6 +1,10 @@
 """Lateral pair distributions conditioned on membership in the same surface layer."""
 
+from collections.abc import Sequence
+from typing import Any
+
 import numpy as np
+from numpy.typing import NDArray
 
 
 def layer_populations(bins, layers):
@@ -18,11 +22,11 @@ def layer_populations(bins, layers):
     return counts
 
 
-def nullable(a):
-    return np.where(np.isfinite(a), a, None).tolist()
+def nullable(a: NDArray[np.float64] | np.float64) -> Any:
+    return np.where(np.isfinite(a), a, np.asarray(None)).tolist()
 
 
-def combine(values):
+def combine(values: Sequence[Any]) -> dict[str, Any]:
     a = np.asarray(values, float)
     return dict(
         mean=nullable(a.mean(axis=0)), replica_sem=nullable(a.std(axis=0, ddof=1) / np.sqrt(len(a)))

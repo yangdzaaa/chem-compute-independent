@@ -852,7 +852,20 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
 
 
 def density(
-    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None, msd_only=False, centers=None
+    paths,
+    topology,
+    atoms,
+    discard,
+    stride,
+    seed,
+    state,
+    options,
+    project,
+    *,
+    openmm_ensemble=None,
+    msd_only=False,
+    centers=None,
+    rdf_only=False,
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -911,6 +924,7 @@ def density(
         "msd_block_max_lag_frames",
         "msd_directional",
         *({"molecules", "molecule_blocks"} if centers is not None else set()),
+        *({"rdf_sites"} if rdf_only else set()),
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -921,7 +935,7 @@ def density(
 
         if stride != 1:
             raise ValueError("surface_motion requires stride=1")
-    elapsed_rdf = options.get("elapsed_rdf", False)
+    elapsed_rdf = options.get("elapsed_rdf", False) or (rdf_only and tick is not None)
     if elapsed_rdf and (not tick or "rdf_edges_nm" not in options):
         raise ValueError("elapsed_rdf requires an explicit time grid and rdf_edges_nm")
     if window is not None and windows is not None:
@@ -1055,16 +1069,21 @@ def density(
         or stride != 1
     ):
         raise ValueError("irregular density requires a positive tick and gap bound and stride=1")
-    if not msd_only:
+    standalone = msd_only or rdf_only
+    if rdf_only:
+        from chem_compute_md.bulk_rdf import groups, summarize
+
+        rdf_sites = groups(options["rdf_sites"], atoms)
+    if not standalone:
         surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
         ids = surface + c + n
         if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
             raise ValueError("invalid density selections")
-    width = options["block_frames"]
-    edges = [] if msd_only else options["edges_nm"]
+    width = 1 if rdf_only else options["block_frames"]
+    edges = [] if standalone else options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
-    tracers = (direction or {}).get("mobile_atoms", [] if msd_only else c + n)
+    tracers = (direction or {}).get("mobile_atoms", [] if standalone else c + n)
     if centers is not None:
         tracers = centers.indices
     drift = direction.get("drift_atoms", []) if direction is not None else []
@@ -1098,7 +1117,7 @@ def density(
         raise ValueError(
             "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions or mass centers"
         )
-    if width < 1 or (not msd_only and len(edges) < 2):
+    if width < 1 or (not standalone and len(edges) < 2):
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
@@ -1262,7 +1281,7 @@ def density(
     spans = list(old_times[:done]) if step_clock else []
     if not growing and len(history) != done:
         raise ValueError("invalid state segment count")
-    shape = (2, 0 if msd_only else len(edges) - 1)
+    shape = (2, 0 if standalone else len(edges) - 1)
     mean, m2, pending = [
         np.array(state.get(k, np.zeros(shape)), float) for k in ("mean", "m2", "pending")
     ]
@@ -1504,7 +1523,26 @@ def density(
                 direction=direction,
                 verified_lags=verified_lags,
             )
-        if msd_only:
+        if options.get("orientation") or "rdf_edges_nm" in options:
+            if rdf_only and not np.isfinite(coords).all():
+                raise ValueError("invalid RDF trajectory coordinates")
+            observe(
+                stats,
+                options,
+                coords.astype(float, copy=False),
+                cell,
+                edges,
+                project,
+                vectors,
+                validate_bins,
+                times=t[take] if elapsed_rdf else None,
+                rdf_sites=rdf_sites if rdf_only else None,
+            )
+        if standalone:
+            if rdf_only and tick:
+                if elapsed["first_time"] is None:
+                    elapsed["first_time"] = float(t[take][0])
+                elapsed["last_time"] = float(t[take][-1])
             selected += len(coords)
             continue
         if charge_spec is None and not solvent:
@@ -1531,18 +1569,6 @@ def density(
             mobile = z[:, len(surface) :]
         if track_surface:
             observe_motion(motion, coords[:, anchor], z[:, anchor], normal, period[:, 0], t[take])
-        if options.get("orientation") or "rdf_edges_nm" in options:
-            observe(
-                stats,
-                options,
-                xyz[take].astype(float, copy=False),
-                cell,
-                edges,
-                project,
-                vectors,
-                validate_bins,
-                times=t[take] if elapsed_rdf else None,
-            )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
         bins[mobile == e[-1]] = len(e) - 2
@@ -1617,6 +1643,8 @@ def density(
         raise ValueError("segments changed during read")
     count = selected // width
     if not count:
+        if rdf_only:
+            raise ValueError("at least one RDF frame required")
         if msd_only:
             raise ValueError("at least one complete MSD block required")
         raise ValueError("at least one complete density block required")
@@ -1653,15 +1681,20 @@ def density(
     summary = json_state_numbers(summary)
     encoded_state = json.dumps(summary, sort_keys=True).encode()
     summary["state_sha256"] = hashlib.sha256(encoded_state).hexdigest()
+    profile = dict(blocks=count, pending_frames=selected % width)
+    if rdf_only:
+        profile = dict(detail="rdf")
+    elif msd_only:
+        profile.update(detail="msd")
+    else:
+        profile.update(edges_nm=edges)
     result = dict(
         rebuilt_corrupt_state=rebuilt,
         rebuilt_changed_segments=changed,
         frames=selected,
         sampled_geometry_sha256=fingerprint,
         new_frames=selected - initial,
-        blocks=count,
-        pending_frames=selected % width,
-        **(dict(detail="msd") if msd_only else dict(edges_nm=edges)),
+        **profile,
         seed=seed,
         duplicates_removed=sum(r[1] for r in history),
         **({"validated_step_clock": step_clock} if step_clock is not None else {}),
@@ -1701,6 +1734,20 @@ def density(
     if snapshots is not None:
         result["indexed_snapshots"] = snapshots
         result["recovery"].update(index_counters)
+    if rdf_only:
+        duration = None
+        if tick:
+            duration = elapsed["last_time"] - elapsed["first_time"]
+            result.update(
+                sampling_tick_ps=tick,
+                observed_duration_ps=duration,
+                observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
+            )
+        return dict(
+            result,
+            rdf=summarize(stats, options, selected, rdf_sites, duration),
+            limitations="Bulk atom RDF over all selected frames. Verify group definitions and homogeneous reference; frames and pairs are not independent replicas.",
+        )
     if queried is not None:
         if window is not None:
             result["elapsed_window"] = queried.pop("windows")[0] | queried

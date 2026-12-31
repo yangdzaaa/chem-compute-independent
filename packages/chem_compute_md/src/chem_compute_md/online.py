@@ -351,18 +351,24 @@ def growing_blocks(
     )
 
 
-def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors, *, per_frame=False):
+def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors, *, per_frame=False, same_group=False):
     """Group frame pairs in bounded tiles, using the same MIC for both readers."""
     bins = len(edges) - 1
     hist = np.zeros((len(xyz), bins) if per_frame else bins, dtype=np.int64)
-    pairs = len(carbon) * len(nitrogen)
+    choices = len(nitrogen) - int(same_group)
+    pairs = len(carbon) * choices
     batch = max(1, 32768 // pairs)
     c, n = np.asarray(carbon), np.asarray(nitrogen)
     for start in range(0, len(xyz), batch):
         sl = slice(start, start + batch)
         for first in range(0, pairs, 32768):
             ids = np.arange(first, min(first + 32768, pairs))
-            diffs = xyz[sl, n[ids % len(n)]] - xyz[sl, c[ids // len(n)]]
+            i, j = np.divmod(ids, choices)
+            if same_group:
+                # Same ordered atom list: skip its diagonal, not the entire
+                # first shell (distinct atoms can occupy the same site).
+                j += j >= i
+            diffs = xyz[sl, n[j]] - xyz[sl, c[i]]
             distances = np.linalg.norm(vectors(diffs, cell[sl]), axis=-1)
             if per_frame:
                 region = np.searchsorted(edges, distances, side="right") - 1
@@ -375,7 +381,9 @@ def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors, *, per_frame=False)
     return hist
 
 
-def observe(stats, options, xyz, cell, edges, project, vectors, bins, times=None):
+def observe(
+    stats, options, xyz, cell, edges, project, vectors, bins, times=None, *, rdf_sites=None
+):
     pairs = options.get("orientation")
     if pairs:
         a, b = zip(*pairs, strict=True)
@@ -393,14 +401,9 @@ def observe(stats, options, xyz, cell, edges, project, vectors, bins, times=None
         r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
+        ref, neighbors, same = rdf_sites or (options["carbon"], options["nitrogen"], False)
         samples = pair_counts(
-            xyz,
-            cell,
-            options["carbon"],
-            options["nitrogen"],
-            r,
-            vectors,
-            per_frame=times is not None,
+            xyz, cell, ref, neighbors, r, vectors, per_frame=times is not None, same_group=same
         )
         hist = samples if times is None else samples.sum(axis=0)
         inverse_volume = 1 / np.linalg.det(cell)

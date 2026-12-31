@@ -1,0 +1,161 @@
+"""Count independently enumerated minimum-image pairs in changing periodic cells."""
+
+import asyncio
+from itertools import pairwise, product
+
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_segments
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_md.tests.test_aimd_mcp import _router
+
+TOOL = "md_analysis_interface"
+EDGES = np.arange(4) * 0.25
+T = np.array([0, 0.25, 1, 1.5])
+CELLS = np.array(
+    [
+        np.diag([2.0, 2.0, 2.0]),
+        np.diag([3.0, 2.0, 2.0]),
+        [[2.0, 0, 0], [0.5, 2.0, 0], [0, 0, 2.0]],
+        np.diag([2.0, 3.0, 2.0]),
+    ]
+)
+XYZ = np.array(
+    [
+        [[0, 0, 0], [1.875, 0, 0], [0.25, 0, 0], [0.75, 0, 0]],
+        [[0, 0, 0], [2.5, 0, 0], [0.625, 0, 0], [1, 0, 0]],
+        [[0, 0, 0], [0.5, 1.875, 0], [0.25, 0.25, 0], [0.75, 0.5, 0]],
+        [[0, 0, 0], [0.375, 0, 0], [0.875, 0, 0], [0.25, 0, 0]],
+    ]
+)
+
+
+def _fixture(root):
+    md = pytest.importorskip("mdtraj")
+    (root / "sites.gro").write_text(
+        "sites\n4\n    1NA      NA    1   0.000   0.000   0.000\n"
+        "    2HOH      O    2   1.875   0.000   0.000\n"
+        "    3HOH      O    3   0.250   0.000   0.000\n"
+        "    4HOH      O    4   0.750   0.000   0.000\n 2 2 2\n"
+    )
+    for name, slots, xyz in [
+        ("first", slice(0, 3), XYZ),
+        ("second", slice(2, None), XYZ),
+        ("other", slice(None), XYZ[::-1]),
+    ]:
+        with md.open(str(root / (name + ".trr")), "w") as writer:
+            writer.write(
+                xyz[slots], time=T[slots], step=(4 * T[slots]).astype(np.int32), box=CELLS[slots]
+            )
+    args = skill_example("chem-md-real-compute-runbook", TOOL, case="bulk_rdf")
+    args.update(
+        topology=str(root / args["topology"]), paths=[str(root / name) for name in args["paths"]]
+    )
+    return args
+
+
+def _reference(xyz, ref, neighbors, weights):
+    translations = np.array(list(product((-1, 0, 1), repeat=3)))
+    counts = np.zeros(3)
+    pairs = [(a, b) for a in ref for b in neighbors if a != b]
+    for points, cell, weight in zip(xyz, CELLS, weights, strict=True):
+        for a, b in pairs:
+            nearest = min(np.linalg.norm(points[b] - points[a] + translations @ cell, axis=1))
+            for i, (lo, hi) in enumerate(pairwise(EDGES)):
+                if lo <= nearest < hi or (nearest == hi == EDGES[-1]):
+                    counts[i] += weight
+    exposure = sum(w / np.linalg.det(cell) for w, cell in zip(weights, CELLS, strict=True))
+    ideal = len(pairs) * exposure * 4 * np.pi / 3 * np.diff(EDGES**3)
+    return counts, counts / ideal, np.cumsum(counts) / (sum(weights) * len(ref))
+
+
+def test_bulk_rdf_groups_and_cutoff(tmp_path):
+    args = _fixture(tmp_path)
+    args["rdf_sites"] = dict(reference=[1, 2, 3], neighbors=[3, 1, 2])
+    result = analyze_segments(**args, chunk_frames=1)
+    assert "C" not in result and "N" not in result
+    same = result["rdf"]
+    assert same["same_group"] and same["ordered_pairs_per_frame"] == 6
+    counts, g, coord = _reference(XYZ, [1, 2, 3], [1, 2, 3], np.ones(4))
+    np.testing.assert_array_equal(same["pair_counts"], counts)
+    np.testing.assert_allclose(same["g_r"], g)
+    np.testing.assert_allclose(same["coordination"], coord)
+    assert all(n % 2 == 0 for n in same["pair_counts"])
+    for neighbors in [[0, 2], [0, 0], [6]]:
+        with pytest.raises(ValueError, match="RDF"):
+            analyze_segments(**(args | dict(rdf_sites=dict(reference=[1, 2], neighbors=neighbors))))
+    with pytest.raises(ValueError, match="two atoms"):
+        analyze_segments(**(args | dict(rdf_sites=dict(reference=[1], neighbors=[1]))))
+    # 0.99 nm is valid in orthogonal boxes, but exceeds half the skew cell height.
+    with pytest.raises(ValueError, match="half"):
+        analyze_segments(**(args | dict(rdf_edges_nm=[0, 0.99])))
+    with pytest.raises(ValueError, match="uniformly increasing"):
+        analyze_segments(
+            **{k: v for k, v in args.items() if k not in ("sampling_tick_ps", "max_interval_ps")}
+        )
+
+
+def test_bulk_rdf_stdio(tmp_path):
+    args = _fixture(tmp_path)
+    args.update(resume_encoding="gzip_base64", chunk_frames=2)
+
+    async def invoke():
+        async with _router(tmp_path) as session:
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def call(**updates):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=TOOL, arguments=args | updates),
+                )
+                payload = reply.structuredContent
+                assert payload["status"] == "ok", str(payload)[:800]
+                return payload["result"]
+
+            first = await call(paths=args["paths"][:1])
+            joined = await call(resume_state=first["resume_state"])
+            assert (
+                joined["duplicates_removed"] == 1
+                and joined["recovery"]["reused_selected_frames"] == 3
+            )
+            assert joined["frames"] == 4 and joined["detail"] == "rdf"
+            result = joined["rdf"]
+            assert result["ordered_pairs_per_frame"] == 3 and not result["same_group"]
+            assert result["site_summary"]["neighbors"][0]["element"] == "O"
+            assert result["site_summary"]["neighbors"][0]["count"] == 3
+            counts, g, coord = _reference(XYZ, [0], [1, 2, 3], np.ones(4))
+            np.testing.assert_array_equal(result["pair_counts"], counts)
+            np.testing.assert_allclose(result["g_r"], g)
+            np.testing.assert_allclose(result["coordination"], coord)
+            held = result["elapsed"]
+            weights = np.r_[np.diff(T), 0.0]
+            observed, h, weighted_coord = _reference(XYZ, [0], [1, 2, 3], weights)
+            np.testing.assert_allclose(held["pair_time_ps"], observed)
+            np.testing.assert_allclose(held["g_r"], h)
+            np.testing.assert_allclose(held["coordination"], weighted_coord)
+            assert not np.allclose(h, g)
+            replay = await call(resume_state=joined["resume_state"], resume_response="delta")
+            assert replay["new_frames"] == 0 and replay["rdf"] == result
+            combined = await call(
+                seed=5, replicas=[dict(seed=9, paths=[str(tmp_path / "other.trr")])]
+            )
+            _, alt, _ = _reference(XYZ[::-1], [0], [1, 2, 3], weights)
+            np.testing.assert_allclose(combined["rdf"]["elapsed"]["g_r"]["mean"], (h + alt) / 2)
+            np.testing.assert_allclose(
+                combined["rdf"]["elapsed"]["g_r"]["replica_sem"], abs(h - alt) / 2, atol=1e-12
+            )
+
+    asyncio.run(invoke())
+
+
+def test_tiled_pairs_exclude_only_self():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.online import pair_counts
+
+    # Multiple pairs on exactly the same coordinates. The diagonal must be
+    # excluded by atom ID across tile boundaries, not by a distance threshold.
+    ids = list(range(200))
+    xyz = np.zeros((1, 200, 3))
+    xyz[:, 100:, 0] = 0.25
+    counts = pair_counts(xyz, CELLS[:1], ids, ids, EDGES, _vectors, same_group=True)
+    np.testing.assert_array_equal(counts, [2 * 100 * 99, 2 * 100 * 100, 0])

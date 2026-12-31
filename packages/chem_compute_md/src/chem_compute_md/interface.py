@@ -710,7 +710,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     )
 
     msd_only = options.get("detail") == "msd"
-    if msd_only:
+    rdf_only = options.get("detail") == "rdf"
+    standalone = msd_only or rdf_only
+    if standalone:
         from chem_compute_md.trajectory_state import ANALYSIS_REFS
 
         allowed = {
@@ -721,11 +723,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "expected_last_step",
             "chunk_frames",
             "rebuild_changed",
-            "msd_block_max_lag_frames",
-            "msd_directional",
-            "molecules",
-            "molecule_blocks",
-            "block_frames",
             "extract",
             "isolate_failures",
             "replica_workers",
@@ -733,15 +730,32 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "resume_state",
             *ANALYSIS_REFS,
         }
+        if msd_only:
+            allowed.update(
+                {
+                    "msd_block_max_lag_frames",
+                    "msd_directional",
+                    "molecules",
+                    "molecule_blocks",
+                    "block_frames",
+                }
+            )
+        else:
+            allowed.update({"rdf_sites", "rdf_edges_nm", "sampling_tick_ps", "max_interval_ps"})
+            if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
+                raise ValueError("rdf detail requires rdf_sites and rdf_edges_nm")
         if extra_options := set(options) - allowed:
             raise ValueError(
-                f"msd detail does not use density or full options: {sorted(extra_options)}"
+                f"{options['detail']} detail does not use density or full options: {sorted(extra_options)}"
             )
+    if msd_only:
         direction = options.setdefault("msd_directional", {})
         selections = [
             spec[key]
             for spec, key in (
-                (direction, "mobile_atoms"), (options, "molecules"), (options, "molecule_blocks")
+                (direction, "mobile_atoms"),
+                (options, "molecules"),
+                (options, "molecule_blocks"),
             )
             if key in spec
         ]
@@ -790,8 +804,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("residence event paging and common horizon queries require density detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
-    if workers < 1 or workers > 4 or (workers > 1 and not msd_only and options.get("detail") != "density"):
-        raise ValueError("replica_workers must be 1-4; parallel reads require density or msd detail")
+    if workers < 1 or workers > 4 or (workers > 1 and not standalone and options.get("detail") != "density"):
+        raise ValueError("replica_workers must be 1-4; parallel reads require density, msd or rdf detail")
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources: tuple[str | Path, ...] = ()
@@ -801,7 +815,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             analyzed_sources = tuple(paths)
     else:
         analyzed_sources = (topology,)
-        if not replicas and not msd_only and options.get("detail") != "density":
+        if not replicas and not standalone and options.get("detail") != "density":
             analyzed_sources = (topology, *paths)
     expected_sources = [_identity(path) for path in analyzed_sources]
 
@@ -951,7 +965,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 scientific_qualification_passed=False,
             )
         ensemble = {}
-        for label in (() if msd_only else ("C", "N")):
+        for label in (() if standalone else ("C", "N")):
             means = np.array([r[label]["mol_L"] for r in runs])
             ensemble[label] = dict(
                 mol_L=means.mean(axis=0).tolist(),
@@ -990,6 +1004,20 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             left = max(run["observed_time_range_ps"][0] for run in runs)
             right = min(run["observed_time_range_ps"][1] for run in runs)
             extra["common_observed_time_range_ps"] = [left, right] if left < right else None
+
+        if rdf_only:
+            curves = [run["rdf"] for run in runs]
+            extra["rdf"] = dict(
+                edges_nm=curves[0]["edges_nm"],
+                **{
+                    key: combine_values([r[key] for r in curves]) for key in ("g_r", "coordination")
+                },
+            )
+            if all("g_r" in r.get("elapsed", {}) for r in curves):
+                extra["rdf"]["elapsed"] = {
+                    key: combine_values([r["elapsed"][key] for r in curves])
+                    for key in ("g_r", "coordination")
+                }
 
         if "species" in runs[0]:
             from chem_compute_md.double_layer import ensemble as combine_species
@@ -1099,7 +1127,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             **extra,
             replicas=runs,
             replica_workers=active_workers,
-            **(dict(detail="msd") if msd_only else dict(ensemble=ensemble, edges_nm=runs[0]["edges_nm"])),
+            **(dict(detail=options["detail"]) if standalone else dict(ensemble=ensemble, edges_nm=runs[0]["edges_nm"])),
             weighting="equal per replica; independent seeds declared, independence not verified",
             scientific_qualification_passed=False,
         )
@@ -1206,7 +1234,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
-    if detail in ("density", "msd"):
+    if detail in ("density", "msd", "rdf"):
         # A seed map is a valid receipt, not a corrupt single state. A
         # silent cold replay would discard its per-replica source bindings.
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
@@ -1227,28 +1255,47 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             )
             centers = MolecularCenters(_molecule_graphs(mobile_groups, top.n_atoms))
         result = density(
-            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection,
+            paths,
+            topology,
+            top.n_atoms,
+            discard_ps,
+            stride,
+            seed,
+            state,
+            options,
+            _projection,
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
-            msd_only=msd_only, centers=centers,
+            msd_only=msd_only,
+            centers=centers,
+            rdf_only=rdf_only,
         )
-        if msd_only:
+
+        def site_summary(indices: list[int]) -> list[JsonDict]:
             from collections import Counter
 
-            block = result["block_msd"]
             sites: Counter[tuple[str, str, str | None]] = Counter()
-            for index in block["mobile_atom_indices"]:
+            for index in indices:
                 atom = top.atom(index)
                 sites[
                     (atom.residue.name, atom.name, atom.element.symbol if atom.element else None)
                 ] += 1
+            return [
+                dict(residue_name=residue, atom_name=name, element=element, count=count)
+                for (residue, name, element), count in sites.items()
+            ]
+
+        if rdf_only:
+            radial = result["rdf"]
+            radial["site_summary"] = {
+                key: site_summary(radial[key]) for key in ("reference", "neighbors")
+            }
+        if msd_only:
+            block = result["block_msd"]
+            block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"])
             if "molecule_blocks" in block:
                 # Ranges and local template order identify every index without
                 # copying a long flat vector into each replica and curve.
                 block.pop("mobile_atom_indices")
-            block["mobile_site_summary"] = [
-                dict(residue_name=residue, atom_name=name, element=element, count=count)
-                for (residue, name, element), count in sites.items()
-            ]
             block["interpretation"] = (
                 "Equal weight per molecular center of mass. Bonds use nearest images at "
                 "each saved frame before sampling. Verify whole molecules and their masses."
