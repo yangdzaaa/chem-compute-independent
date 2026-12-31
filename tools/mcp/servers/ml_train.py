@@ -310,7 +310,8 @@ def tools() -> list[ToolSpec]:
                 " and explicit scope (training, out_of_fold or independent_test)."
                 " For matrix_regression_v1 and predict_grouped_v1, feature_matrix may be"
                 " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
-                " JSON result (up to 32 MiB). Do not repeat dataset or adsorption_study."
+                " JSON result (up to 32 MiB). The same reference works in matrix_regression_v1 additional_batches "
+                "(64 MiB total). Do not repeat dataset or adsorption_study."
                 " A study with known labels is replay-only at prediction, not an acquisition pool."
                 " For ordinary descriptor CSV and static XML without DOS, adsorption_table_v1 checks one "
                 "explicit isolated reference, clean slab and adsorbed run per sample. Use frozen_slab "
@@ -851,8 +852,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             try:
                 operation = raw["operation"]
                 electronic = None
-                if (operation in ("matrix_regression_v1", "predict_grouped_v1")
-                        and isinstance(raw.get("feature_matrix"), dict) and "receipt_path" in raw["feature_matrix"]):
+                if operation in ("matrix_regression_v1", "predict_grouped_v1"):
                     raw, electronic = reopen_electronic(project, raw)
                 if operation == "vasp_trajectory_labels_v1":
                     return _preview_result(operation, mode, receipt=vasp_trajectory_labels(project, raw))

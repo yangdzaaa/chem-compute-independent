@@ -383,6 +383,19 @@ request["additional_batches"].append({**source, "labels": new_labels})
 
 核对 `receipt.reopened_electronic` 的文件与矩阵摘要、`receipt.matrix.trainable_samples` 和
 `receipt.request.rows`。仍按原规则核验描述符、任务、样本、来源、单位和能量分解；不会沿文件内的路径再读计算文件。
+多批次时，只需再加
+`"additional_batches":[{"feature_matrix":{"receipt_path":"<project_root>/second.json","expected_file_sha256":"<second SHA-256>"}}]`。
+按文件顺序接入，每份最多 32 MiB，单次所读电子结果合计最多 64 MiB。带完整吸附研究时，
+沿用各自已核对的标签，不能混入另一参考或方法；没有研究时仍按原规则为各批指定 labels。
+同一材料的不同计算使用不同任务和样本标识，原材料、母体与结构关联不能因分批而重命名。
+普通留组使用 folds；有显式留出轴时遵照原研究设置，不把分批当作分组。
+
+把完整成功的模型结果保存后，用 `grouped_parity_v1`、`scope="out_of_fold"`、
+`export_format="csv"` 查看 `parent_diagnostics.worst_sample`。
+`electronic_batch_1based` 从首批为 1 起算，`electronic_receipt_sha256` 对应原结果文件摘要
+（内联批次为空），结合 sample_id、task_id 和 source_sha256 定位原计算。
+以上为模型回执中留存的来源，不重新读取电子结果文件、训练或验证来源真伪。
+
 对已保存的同一特征定义做 `predict_grouped_v1` 预测时，`feature_matrix` 也可用这种引用，另传固定的
 `artifact` 和 `expected_sha256`。带研究标签的结果只用于数值复算，不能作为盲选池；
 需要选样时应使用独立的无标签候选导出。训练行复算不能当作独立测试。

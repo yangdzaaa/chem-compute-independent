@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from hashlib import sha256
@@ -44,6 +45,31 @@ def _reference_line(values: list[float], labels: list[float]) -> JsonDict:
     )
 
 
+def _electronic_origins(receipt: JsonDict, sample_ids: list[str]) -> list[JsonDict]:
+    """Trace retained rows to batches, without opening any files named in a model."""
+    sources = receipt.get("reopened_electronic", {}).get("batch_sources")
+    if sources is None:
+        return []
+    matrix = receipt["matrix"]
+    sizes, hashes = matrix["batch_sizes"], matrix["batch_hashes"]
+    if (not isinstance(sources, list) or not len(sources) == len(sizes) == len(hashes)
+            or any(type(n) is not int or n < 0 for n in sizes) or sum(sizes) != len(sample_ids)
+            or sample_ids != matrix["trainable_samples"] or digest(hashes) != matrix["matrix_sha256"]):
+        raise ValueError("electronic_batch_trace_mismatch")
+    rows = []
+    for i, (source, size, fingerprint) in enumerate(zip(sources, sizes, hashes, strict=True), 1):
+        if source is not None and (
+            not isinstance(source, dict) or source.get("matrix_sha256") != fingerprint
+            or not re.fullmatch("[0-9a-f]{64}", source.get("file_sha256", ""))
+        ):
+            raise ValueError("electronic_batch_trace_mismatch")
+        rows.extend([dict(
+            electronic_batch_1based=i, electronic_receipt_sha256=source["file_sha256"] if source else None,
+            electronic_matrix_sha256=fingerprint,
+        )] * size)
+    return rows
+
+
 def _points(
     receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
 ) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
@@ -79,6 +105,7 @@ def _points(
         raise ValueError("saved_regression_evaluation_membership_mismatch")
     if weights.keys() - ids:
         raise ValueError("evaluation_weights_out_of_scope")
+    origins = _electronic_origins(receipt, [r.sample_id for r in batch.rows])
     names = [column.name for column in batch.features]
     cohort = [row for row in batch.rows if test or row.split in (None, "train")]
     indices = {r.sample_id: g for r, g in zip(cohort, components(cohort), strict=True)}
@@ -139,6 +166,7 @@ def _points(
             points.append(dict(
                 sample_id=sample.sample_id, material_id=sample.material_id, parent_id=sample.parent_id,
                 request_index=int(i), task_id=sample.task_id, source_sha256=sample.source_sha256,
+                **(origins[i] if origins else {}),
                 **({"structure_sha256": sample.structure_sha256} if has_structure else {}),
                 element=sample.element, species=sample.species, group=str(groups[i]), fold=plan.name,
                 label=sample.label, prediction=row["prediction"], training_median=median,

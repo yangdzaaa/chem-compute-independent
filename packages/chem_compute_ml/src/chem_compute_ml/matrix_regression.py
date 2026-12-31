@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+from itertools import pairwise
 from typing import Literal
 from urllib.parse import quote
 
@@ -851,6 +852,7 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
             info["trainable_samples"].extend(next_info["trainable_samples"])
             info["provenance"].extend(next_info["provenance"])
         if batches:
+            info["batch_sizes"] = [end - start for start, end in pairwise([0, *offsets])]
             info["matrix_sha256"] = digest(info["batch_hashes"])
             info["dataset_sha256"] = digest(datasets)
             info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(

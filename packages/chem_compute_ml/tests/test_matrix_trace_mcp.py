@@ -489,3 +489,61 @@ def test_saved_charge_and_spin_are_separate_inspection_channels(
     assert float(record[charge]) == pytest.approx(1 / 64)
     assert float(record[spin]) == pytest.approx(2 / 64)
     assert record[spin+"_unit"] == "mu_B/angstrom^3" and record["status"] == "unverified"
+
+
+def test_reopen_multiple_studies_and_trace_worst_parent_fold(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, _, route = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    batches, saved = [], []
+
+    def save(path: Path, data: JsonDict) -> JsonDict:
+        path.write_text(json.dumps(data))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    for run in ("A", "B"):
+        folder = root / ("study-" + run)
+        folder.mkdir()
+        args = synthetic.inputs(folder)
+        if run == "B":
+            files = args["dataset"]["files"]
+            for sample in args["dos_batch"]["samples"]:
+                slot = sample["id"]
+                spec = files.pop(slot)
+                material = spec["energy"]["material_id"]
+                xml = folder / sample["path"]
+                xml.write_text(synthetic.xml([material, "H"], -19 - int(slot), int(slot) + 4))
+                sample.update(id="B" + slot, task_id="second-" + slot, source_sha256=hashlib.sha256(xml.read_bytes()).hexdigest())
+                spec["energy"].update(configuration_id="second-" + slot, rotation_group="other-" + slot)
+                files[sample["id"]] = spec
+        out = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+        assert out["status"] == "ok", str(out)[:250]
+        saved.append(save(folder / "study.json", out))
+        batches.append({field: out[field] for field in ("feature_matrix", "dataset", "adsorption_study")})
+    settings = dict(operation="matrix_regression_v1", seed=7, folds=2, trees=4, export_model=True)
+    inline = dict(settings, **batches[0], additional_batches=[batches[1]])
+    ref = ml(inline)
+    assert "receipt" in ref, str(ref.get("message"))
+    query = dict(settings, feature_matrix=saved[0], additional_batches=[dict(feature_matrix=saved[1])])
+    stored = ml(query)
+    assert "receipt" in stored, str(stored.get("message"))
+    fit = stored["receipt"]
+    assert len(json.dumps(query)) * 10 < len(json.dumps(inline))
+    assert fit["artifact_sha256"] == ref["receipt"]["artifact_sha256"]
+    assert fit["predictions"] == ref["receipt"]["predictions"]
+    model = save(root / "study-model.json", stored)
+    out = ml(dict(operation="grouped_parity_v1", scope="out_of_fold", export_format="csv", **model))
+    assert not out["training_executed"]
+    report = out["receipt"]
+    rows = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+    assert len(rows) == 8 and report["transfer"]["overlapping_parent_rows"] == 0
+    assert len({(r["parent_id"], r["fold"]) for r in rows}) == 4
+    worst = report["parent_diagnostics"]["worst_sample"]
+    assert worst["absolute_error"] == max(float(r["absolute_error"]) for r in rows)
+    for row in rows:
+        i = int(row["electronic_batch_1based"]) - 1
+        assert row["electronic_receipt_sha256"] == saved[i]["expected_file_sha256"]
+        assert row["sample_id"] in batches[i]["feature_matrix"]["samples"]
+    assert worst["electronic_receipt_sha256"] == saved[worst["electronic_batch_1based"] - 1]["expected_file_sha256"]

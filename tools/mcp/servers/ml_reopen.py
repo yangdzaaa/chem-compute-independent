@@ -112,9 +112,37 @@ def _read_project_json(project: Path, source: SavedRegression) -> JsonDict:
     return data
 
 
-def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
+def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict | None]:
+    """Expand each referenced batch independently, before the normal conversion and split."""
+    remaining = 2 * _MAX_BYTES
+
+    def expand(item: JsonDict) -> tuple[JsonDict, JsonDict | None]:
+        nonlocal remaining
+        ref = item.get("feature_matrix")
+        if not isinstance(ref, dict) or "receipt_path" not in ref:
+            return item, None
+        source = SavedElectronic.model_validate(ref)
+        _check_dataset_paths(project, {source.receipt_path})
+        remaining -= Path(source.receipt_path).stat().st_size
+        if remaining < 0:
+            raise ValueError("saved_electronic_batches_exceed_64_mib")
+        return _one_electronic(project, source, item, request["operation"])
+
+    expanded, audit = expand(request)
+    batches = request.get("additional_batches")
+    if request["operation"] == "matrix_regression_v1" and isinstance(batches, list) and batches:
+        items = [expand(b) if isinstance(b, dict) else (b, None) for b in batches]
+        sources = [audit, *(s for _, s in items)]
+        if any(sources):
+            expanded = dict(expanded, additional_batches=[b for b, _ in items])
+            audit = dict(audit or {}, batch_sources=sources)
+    return expanded, audit
+
+
+def _one_electronic(
+    project: Path, source: SavedElectronic, request: JsonDict, operation: str,
+) -> tuple[JsonDict, JsonDict]:
     """Read the complete successful electronic-post result, not paths or recipes inside it."""
-    source = SavedElectronic.model_validate(request["feature_matrix"])
     data = _read_project_json(project, source)
     if "result" in data:
         if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
@@ -135,7 +163,7 @@ def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     if study is not None:
         if not isinstance(study, dict) or dataset is None:
             raise ValueError("invalid_saved_adsorption_study")
-        if request["operation"] == "matrix_regression_v1":
+        if operation == "matrix_regression_v1":
             expanded["adsorption_study"] = study
         elif request.get("acquisition") or request.get("screen"):
             raise ValueError("saved_adsorption_study_not_blind_pool")
