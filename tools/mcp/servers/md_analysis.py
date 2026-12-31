@@ -46,7 +46,7 @@ def tools() -> list[ToolSpec]:
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
-    rdf_group = {
+    atom_group: JsonDict = {
         "oneOf": [
             {**indices, "uniqueItems": True},
             object_schema({
@@ -409,8 +409,8 @@ def tools() -> list[ToolSpec]:
                         "description": "Compare directional block MSDs by seed or use full transport_fit_ps to compare a layer's lateral MSD, including irregular observations. Equal-replica means on matched lag grids only. Optional fit_handoff and profile_report plots. Also works with saved_profiles.",
                     },
                     "msd_directional": object_schema({
-                        "mobile_atoms": {**indices, "uniqueItems": True, "description": "Zero-based tracer atoms for all block MSDs; defaults to carbon plus nitrogen. Does not change the density markers. Atom self MSD, not molecular COM."},
-                        "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
+                        "mobile_atoms": {**atom_group, "description": "Tracer atoms for block MSD; default carbon plus nitrogen in density mode. Atom self MSD, not molecular COM. " + atom_group["description"]},
+                        "drift_atoms": {**atom_group, "description": "Subtract the mean displacement of disjoint reference atoms for the same lag pair. " + atom_group["description"]},
                         "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
                     }) | {"description": "With block MSD, return parallel, normal and total motion using each origin interface plane. Includes lab and nonaffine values."},
                     "observable_segment_page": object_schema(
@@ -459,8 +459,8 @@ def tools() -> list[ToolSpec]:
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
                         "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
-                        "reference":rdf_group,
-                        "neighbors":rdf_group,
+                        "reference":atom_group,
+                        "neighbors":atom_group,
                     }, required=["reference","neighbors"]) | {
                         "description":"Bulk atom RDF: use disjoint or identical groups. Directed pairs excluding self, per-reference coordination, homogeneous instantaneous inverse-volume normalization. With an explicit time grid also return left-held elapsed weighting."
                     },
@@ -1132,6 +1132,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     motion = options.pop("msd_comparison", None)
     if options.get("detail")=="msd" and not motion:
         motion = {"basis":"nonaffine","component":"total"}
+    response=options.pop("response_detail","auto")
     saved = options.pop("saved_profiles", None)
     report = options.pop("profile_report", None)
     project = options.pop("project_root", None)
@@ -1164,6 +1165,12 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             summary = compare_profiles(
                 saved_results(saved, paths.file), saved, destination, **comparison
             )
+            from chem_compute_md.trajectory_sites import describe_comparison
+
+            for row in summary["conditions"]:
+                describe_comparison(
+                    row.get("msd_comparison", {}), row["selection"].get("msd_directional", {}), response
+                )
             return md_boundary_payload(dict(
                 status="ok", readiness=readiness, profile_report=summary,
                 scientific_qualification_passed=False,
@@ -1178,7 +1185,6 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         raise ValueError("profile options require saved_profiles or profile_report")
     if "aimd" in options:
         options.setdefault("topology", options["paths"][0])
-    response=options.pop("response_detail","auto")
     encoding = options.pop("resume_encoding", "json")
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
@@ -1242,11 +1248,18 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             result["resume_state"] = updated
     if encoding != "json" and "resume_state" in result:
         result["resume_state"] = pack_state(result["resume_state"])
+    from chem_compute_md.trajectory_sites import describe_comparison, describe_groups
+
+    group_spec = options.get("msd_directional", {})
+    if group_spec:
+        describe_comparison(result.get("msd_comparison", {}), group_spec, response)
+        for row in result.get("profile_report", {}).get("conditions", []):
+            describe_comparison(row.get("msd_comparison", {}), group_spec, response)
+        for run in result.get("replicas", [result]):
+            describe_groups(run.get("block_msd", {}), group_spec, response)
     replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
     for run in result.get("replicas",[result]):
         if options.get("detail") == "rdf" and "rdf" in run:
-            from chem_compute_md.bulk_rdf import describe_groups
-
             describe_groups(run["rdf"], options["rdf_sites"], response)
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))

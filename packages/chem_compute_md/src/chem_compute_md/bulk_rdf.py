@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -136,83 +134,6 @@ def summarize(
             ),
         )
     return result
-
-
-def _site(index: int, top: Any, symbols: list[str] | None) -> tuple[str | None, str, str | None]:
-    if top is None:
-        if symbols is None:
-            raise ValueError("missing ordered atom symbols")
-        return None, symbols[index], symbols[index]
-    atom = top.atom(index)
-    symbol = symbols[index] if symbols else atom.element.symbol if atom.element else None
-    return atom.residue.name, atom.name, symbol
-
-
-def resolve_groups(options: JsonDict, top: Any, symbols: list[str] | None = None) -> None:
-    """Resolve exact topology labels once per replica, before pair work or resume hashing."""
-    selection = options["rdf_sites"].copy()
-    atoms = top.n_atoms if top is not None else len(symbols or [])
-    if symbols is not None and len(symbols) != atoms:
-        raise ValueError("topology_symbols must match atom count")
-    for key in ("reference", "neighbors"):
-        query = selection[key]
-        if not isinstance(query, dict):
-            continue
-        if (
-            not ("element" in query or "atom_name" in query)
-            or set(query) - {"element", "atom_name", "residue_name", "expected_count"}
-            or (top is None and ("atom_name" in query or "residue_name" in query))
-        ):
-            raise ValueError(
-                "RDF selection requires atom_name or element; AIMD supports element only"
-            )
-        matches = []
-        for i in range(atoms):
-            residue, name, element = _site(i, top, symbols)
-            if residue != query.get("residue_name", residue) or name != query.get(
-                "atom_name", name
-            ):
-                continue
-            if "element" in query and not element:
-                raise ValueError("unknown topology element; select RDF atoms by name or indices")
-            if element == query.get("element", element):
-                matches.append(i)
-        if not matches or query.get("expected_count", len(matches)) != len(matches):
-            raise ValueError(
-                f"RDF {key} matched {len(matches)} sites; check topology labels and expected_count"
-            )
-        selection[key] = matches
-    options["rdf_sites"] = selection
-
-
-def describe_groups(radial: JsonDict, selection: JsonDict, response: str) -> None:
-    """Only abbreviate selector results in the reply, never analysis or archive data."""
-    for key in ("reference", "neighbors"):
-        if not isinstance(selection[key], dict):
-            continue
-        sites = radial[key]
-        info = dict(
-            selector=selection[key],
-            matched_count=len(sites),
-            first_indices=sites[:8],
-            zero_based_indices_sha256=hashlib.sha256(np.asarray(sites, dtype="<i8")).hexdigest(),
-        )
-        if response == "compact" or (response == "auto" and len(sites) > 128):
-            radial.pop(key)
-            info["indices_omitted"] = True
-            if "lammps_ids" in radial:
-                ids = radial["lammps_ids"].pop(key)
-                info["first_lammps_ids"] = ids[:8]
-        radial.setdefault("resolved_groups", {})[key] = info
-
-
-def site_summary(indices: list[int], top: Any, symbols: list[str] | None = None) -> list[JsonDict]:
-    """Use the selected topology or the ordered symbols checked by a native reader."""
-    sites = Counter(_site(index, top, symbols) for index in indices)
-    return [
-        dict(residue_name=residue, atom_name=name, element=element, count=count)
-        for (residue, name, element), count in sites.items()
-    ]
 
 
 def bounded_frames(

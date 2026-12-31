@@ -156,9 +156,11 @@ def record_sites(
 
 
 def summarize_sites(block: dict[str, Any], top: Any, symbols: list[str] | None = None) -> None:
-    from .bulk_rdf import site_summary
+    from .trajectory_sites import site_summary
 
     block["mobile_site_summary"] = site_summary(block["mobile_atom_indices"], top, symbols)
+    if drift := block.get("directional", {}).get("drift_reference_atom_indices"):
+        block["drift_site_summary"] = site_summary(drift,top,symbols)
     if "molecule_blocks" in block:
         # Ranges and local template order identify every index without
         # copying a long flat vector into each replica and curve.

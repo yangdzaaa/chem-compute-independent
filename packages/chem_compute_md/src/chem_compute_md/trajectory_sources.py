@@ -708,10 +708,7 @@ def native_frames(
     if dt <= 0 or step < 1 or not np.isfinite(dt):
         raise ValueError("invalid step interval or timestep")
     top = md.load_topology(topology)
-    if "rdf_sites" in options:
-        from .bulk_rdf import resolve_groups
-
-        resolve_groups(options, top, spec.get("topology_symbols") if engine.startswith("lammps") else None)
+    symbols = None
     removed = 0
     if engine == "openmm":
         if len(paths) != 1:
@@ -737,7 +734,7 @@ def native_frames(
                 cells.append(frame.triclinic_dimensions * 0.1)
         locations = [(path, i) for i in range(len(x))]
     elif engine in ("lammps_real", "lammps_metal"):
-        x, cells, identity, locations, removed, type_evidence, image_path = _join_lammps(
+        x, cells, identity, locations, removed, type_evidence, image_path, symbols = _join_lammps(
             paths, top, spec, paired=paired, read_images=full
         )
     else:
@@ -753,6 +750,12 @@ def native_frames(
         _, lab, origins = image_path
         options["_lammps_lab_nm"] = np.asarray(lab[start:])
         options["_lammps_origins_nm"] = np.asarray(origins[start:])
+    if "rdf_sites" in options or "msd_directional" in options:
+        from .trajectory_sites import resolve_groups
+
+        # LAMMPS element order has now been checked on every frame, even
+        # when the topology carries a force-field atom name instead.
+        resolve_groups(options, top, symbols)
     result = analyze(
         times_ps=times,
         boxes_nm=cells[start:],
@@ -770,18 +773,17 @@ def native_frames(
         from .msd_sites import summarize_sites
 
         block = result["block_msd"]
-        summarize_sites(block, top, spec.get("topology_symbols"))
+        summarize_sites(block, top, symbols)
         if engine.startswith("lammps") and "mobile_atom_indices" in block:
             block["lammps_ids"] = [identity[j] for j in block["mobile_atom_indices"]]
     if result.get("detail") == "rdf":
-        from .bulk_rdf import site_summary
+        from .trajectory_sites import site_summary
 
         radial = result["rdf"]
         if engine.startswith("lammps"):
             radial["lammps_ids"] = {
                 key: [identity[j] for j in radial[key]] for key in ("reference", "neighbors")
             }
-        symbols = spec.get("topology_symbols") if engine.startswith("lammps") else None
         radial["site_summary"] = {
             key: site_summary(radial[key], top, symbols) for key in ("reference", "neighbors")
         }
@@ -980,7 +982,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
             json.dumps([identity, type_identity], separators=(",", ":")).encode()
         ).hexdigest()
     image_path = (encoding, lab, origins) if encoding else None
-    return x, cells, identity, locations, removed, evidence, image_path
+    return x, cells, identity, locations, removed, evidence, image_path, expected
 
 
 def _lammps_identities(stream, n_atoms, types, read_images):
@@ -1218,8 +1220,8 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continua
         Fraction(str(spec.get("first_time_ps", 0))),
         Fraction(str(spec["frame_interval_fs"])) / 1000,
     )
-    if "rdf_sites" in options:
-        from .bulk_rdf import resolve_groups
+    if "rdf_sites" in options or "msd_directional" in options:
+        from .trajectory_sites import resolve_groups
 
         resolve_groups(options, None, symbols)
     result = analyze(
@@ -1235,7 +1237,7 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continua
 
         summarize_sites(result["block_msd"], None, symbols)
     if result.get("detail") == "rdf":
-        from .bulk_rdf import site_summary
+        from .trajectory_sites import site_summary
 
         radial = result["rdf"]
         radial["site_summary"] = {

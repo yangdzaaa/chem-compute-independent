@@ -1338,8 +1338,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 options["molecule_blocks"], top.n_atoms
             )
             centers = MolecularCenters(_molecule_graphs(mobile_groups, top.n_atoms))
-        if rdf_only:
-            from chem_compute_md.bulk_rdf import resolve_groups
+        if rdf_only or "msd_directional" in options:
+            from chem_compute_md.trajectory_sites import resolve_groups
 
             resolve_groups(options, top)
         result = density(
@@ -1360,7 +1360,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
 
         if rdf_only:
-            from chem_compute_md.bulk_rdf import site_summary
+            from chem_compute_md.trajectory_sites import site_summary
 
             radial = result["rdf"]
             radial["site_summary"] = {
