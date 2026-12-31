@@ -11,13 +11,16 @@ from chem_mcp_shared import JsonDict
 from servers.authorization import assert_no_reparse_path
 
 
-def _candidate_rows(manifest: Path, content: bytes) -> tuple[str, list[JsonDict]]:
+def candidate_rows(manifest: Path, content: bytes) -> tuple[str, list[JsonDict], JsonDict | None]:
+    from servers.structure_adsorption_endpoints import bind_candidate
+    from servers.structure_poscar import _parse_poscar_bytes
     from servers.structure_source_artifacts import stable_json_hash
-    from servers.vasp_recommendations import _native_adsorption_candidate
 
     assert_no_reparse_path(Path(manifest.anchor), manifest)
-    identity, _ = _native_adsorption_candidate(manifest, content)
-    checksum = identity["atom_identity_map_sha256"]
+    if not manifest.is_file() or manifest.is_symlink():
+        raise ValueError("candidate_manifest_requires_regular_file")
+    identity = bind_candidate({"candidate_manifest_path": str(manifest)}, _parse_poscar_bytes(content), None)
+    checksum = identity["_candidate_map_sha256"]
     # The existing builder verifier returns a digest and groups. Bind the
     # detailed rows back to that digest even if the manifest was replaced.
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
@@ -27,7 +30,7 @@ def _candidate_rows(manifest: Path, content: bytes) -> tuple[str, list[JsonDict]
     ]
     if stable_json_hash({"poscar_sha256": digest, "atom_identity_map": rows}) != checksum:
         raise ValueError("candidate_atom_map_unverified")
-    return checksum, rows
+    return checksum, rows, identity["_directed_site"]
 
 
 def map_review_atoms(
@@ -73,7 +76,7 @@ def map_review_atoms(
     if not manifest:
         return result
     try:
-        checksum, mapping = _candidate_rows(workdir / manifest, content)
+        checksum, mapping, _ = candidate_rows(workdir / manifest, content)
         enriched = []
         for row in rows:
             atom = mapping[row["poscar_row_1based"] - 1]

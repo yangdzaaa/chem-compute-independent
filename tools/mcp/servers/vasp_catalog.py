@@ -1737,12 +1737,25 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_dos",
-            description="Read hash-bound vasprun.xml DOS/PDOS curves with explicit E-E_F, raw spin channels and states/eV/cell units; no scientific qualification.",
+            description="按吸附物与原始表面位点查看投影态密度、可编辑图和 CSV。Read hash-bound vasprun.xml DOS/PDOS curves with explicit E-E_F, raw spin channels and states/eV/cell units; no scientific qualification.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
                     "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
-                    "projection": {"type": "string", "enum": ["total", "spd", "element_spd"]},
+                    "projection": {"type": "string", "enum": ["total", "spd", "element_spd", "adsorption"]},
+                    "adsorption": object_schema({
+                        "candidate_manifest_path": {
+                            "type": "string", "minLength": 1,
+                            "description": "Native adsorption builder manifest. Resolve paths relative to XML. "
+                                           "Bind exact POSCAR, not guessed final site labels.",
+                        },
+                        "groups": {
+                            "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                            "items": {"type": "string", "enum": ["adsorbate", "binding_atom", "initial_site"]},
+                            "description": "Defaults to adsorbate. Initial site and binding atom require directed placement.",
+                        },
+                        "orbital": {"type": "string", "enum": ["ldos", "s", "p", "d", "f"]},
+                    }, required=["candidate_manifest_path"]),
                     "elements": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
                 },
                 required=["path", "source_sha256"],

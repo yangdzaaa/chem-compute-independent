@@ -340,6 +340,18 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 - [晶胞与约束建模](references/workflows.md#晶胞与约束建模)。核对 k 点、真空方向、变形矩阵约定及固定层。
 - [静态结果对账](references/workflows.md#静态结果对账)。同一次运行的输入和输出须一致。弛豫输出不能作为静态结果使用。
 
+## 从建模清单定位吸附物的投影态密度
+
+同种元素同时在基底和吸附物里时，按元素求和无法区分它们。对已有静态 vasprun.xml，用原生 `structure_build_adsorption_sites` 清单核对原子来源。XML 同目录需有清单记录的原始 POSCAR，XML 末帧晶胞、物种、坐标与顺序须匹配。路径相对 XML 所在目录，摘要换成该 XML 实际 SHA-256。
+
+```json mcp=vasp_parse_dos case=adsorption_sites
+{"server":"vasp","tool":"vasp_parse_dos","arguments":{"path":"/project/vasprun.xml","source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","projection":"adsorption","adsorption":{"candidate_manifest_path":"poses/adsorption_candidates.json","groups":["adsorbate","binding_atom","initial_site"],"orbital":"s"}}}
+```
+
+`site_mapping.rows` 给出从 1 起的 POSCAR 行号、原始文件摘要和源原子号。`adsorbate` 为整个吸附物；仅显式定位构型有 `binding_atom` 和 `initial_site`（最初指定的表面原子）。结合原子已经计入吸附物，不能二次累加；原始角色不证明松弛后仍占据同一位点。轨道可选 s/p/d/f，默认 ldos 为可用投影之和，不等于全晶胞总态密度。
+
+`csv` 按 XML 原始能量格点列出 E−E_F 和未镜像自旋通道。将 `document` 交给 `visualization_scientific_plot` 的 `operation="save"`，指定项目目录与新文件 `oh.plot.json`；用 `load` 重开调整，或 `export` 加 `formats=["svg"]` 导出。不要把费米零点当真空能级。
+
 ## 只读已有 DOSCAR
 
 本地目录显式选择 `parser=doscar` 时只读取并核验 DOSCAR。默认 XML 路径保持不变。下例按原能量网格绘出总态密度与全晶胞各角动量分量，横轴为 E−E_F，单位 eV。自旋向下保持原值。短回执核对 `output_identity.DOSCAR.sha256` 与 `analysis_result.plot_data_available`。工作台可直接查看曲线，导出可用 `visualization_scientific_plot` 的 `from_figure` 和 `export`。

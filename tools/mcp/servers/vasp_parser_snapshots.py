@@ -521,6 +521,13 @@ def vasp_parse_dos_curves(arguments: JsonDict) -> JsonDict:
     try:
         if path is None or Path(raw_path).is_symlink() or not path.is_file():
             raise ValueError("vasp_dos_xml_missing")
+        if "adsorption" in arguments or arguments.get("projection") == "adsorption":
+            from servers.vasp_site_dos import adsorption_dos
+
+            result = adsorption_dos(path, arguments)
+            return project_local_vasp_parser_result(
+                result, raw_path=raw_path, path=path, logical_name="vasprun.xml",
+            )
         artifact = ArtifactReceipt(
             artifact_id="vasp.dos.xml",
             uri=str(path),

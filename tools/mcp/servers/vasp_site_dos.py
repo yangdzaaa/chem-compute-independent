@@ -1,0 +1,117 @@
+"""Resolve native adsorption roles before selecting any vasprun.xml projectors."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+from collections.abc import Callable
+from pathlib import Path
+from xml.etree.ElementTree import ParseError
+
+from chem_mcp_shared import JsonDict
+
+
+def _site_map(path: Path, config: JsonDict) -> tuple[bytes, JsonDict]:
+    from servers.vasp_force_identity import candidate_rows
+
+    structure = path.parent / "POSCAR"
+    if structure.is_symlink() or not structure.is_file():
+        raise ValueError("vasp_site_poscar_missing")
+    raw = structure.read_bytes()
+    try:
+        digest, rows, directed = candidate_rows(path.parent / config["candidate_manifest_path"], raw)
+    except (IndexError, TypeError, ValueError, KeyError, AttributeError, ArithmeticError) as exc:
+        raise ValueError("vasp_site_candidate_unverified") from exc
+    groups = {"adsorbate": [r["poscar_index"] for r in rows if r["role"] == "adsorbate"]}
+    if directed:
+        groups.update(binding_atom=[directed["binding_index"]], initial_site=directed["substrate_indices"])
+    requested = config.get("groups", ["adsorbate"])
+    if not all(groups.get(name) for name in requested):
+        raise ValueError("vasp_site_directed_placement_required")
+    selected = sorted({i for name in requested for i in groups[name]})
+    return raw, {
+        "scope": "original_builder_roles_not_final_site_classification",
+        "atom_identity_map_sha256": digest, "poscar_sha256": hashlib.sha256(raw).hexdigest(),
+        "site_atoms": {name: [i + 1 for i in groups[name]] for name in requested},
+        "rows": [
+            {"atom_1based": i + 1, "element": rows[i]["element"], "source_name": rows[i]["source_name"],
+             "source_sha256": rows[i]["source_sha256"], "source_atom_1based": rows[i]["source_atom_index"] + 1}
+            for i in selected
+        ],
+    }
+
+
+def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDict:
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotSource,
+        ScientificPlot,
+    )
+
+    axis = info["energy_ev"]
+    channels = [r for r in rows if r["spin"] != "sum"]
+    if len(channels) * len(axis) > 50_000:
+        raise ValueError("vasp_dos_total_point_limit")
+    datasets = []
+    for row in channels:
+        site = row["site"]
+        params = {key: row[key] for key in ("site", "orbital", "spin", "atoms", "species")}
+        params.update(fermi_ev=info["fermi_ev"], energy_reference="E-E_F",
+                      atom_identity_map_sha256=mapping["atom_identity_map_sha256"])
+        label = " ".join((site, row["orbital"], row["spin"]))
+        datasets.append(PlotDataset(
+            dataset_id=label.replace(" ", "-"), label=label, x_unit="eV", y_unit="states/eV/cell",
+            source=PlotSource(engine="vasp", source_sha256=info["source_sha256"], spectrum_parameters=params,
+                              input_identity={"POSCAR": {"sha256": mapping["poscar_sha256"]}},
+                              data_note="Original atom groups. Raw spin channels, no mirroring."),
+            points=[PlotPoint(x=x, y=y) for x, y in zip(axis, row["density_states_per_ev"], strict=True)],
+        ))
+    doc = ScientificPlot(
+        figure_id="vasp-adsorption-pdos", title="PDOS of original adsorption groups",
+        x_axis=PlotAxis(label="E - E_F", unit="eV"), y_axis=PlotAxis(label="PDOS", unit="states/eV/cell"),
+        datasets=datasets,
+    )
+    stream = io.StringIO()
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(["E-E_F (eV)", *(d.label + " (states/eV/cell)" for d in datasets)])
+    writer.writerows(zip(axis, *(r["density_states_per_ev"] for r in channels), strict=True))
+    return {
+        "document": doc.model_dump(mode="json", exclude_none=True), "figure_identity": doc.identity(),
+        "csv": stream.getvalue(), "csv_sha256": hashlib.sha256(stream.getvalue().encode()).hexdigest(),
+    }
+
+
+def adsorption_dos(path: Path, arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.electronic_descriptors import site_dos_curves
+    from chem_compute_vasp.electronic_sources import structure_check
+
+    config = arguments.get("adsorption")
+    if not config or arguments.get("projection") != "adsorption" or arguments.get("elements"):
+        raise ValueError("vasp_dos_selection_invalid")
+    raw, mapping = _site_map(path, config)
+    sample = {"id": "adsorption", "path": path.name, "source_sha256": arguments["source_sha256"].lower(),
+              "site_atoms": mapping["site_atoms"]}
+    selections = [
+        {"site": name, "mapped": True, "orbital": config.get("orbital", "ldos")} for name in sample["site_atoms"]
+    ]
+    curves: Callable[[Path, JsonDict, JsonDict], tuple[JsonDict, list[JsonDict]]] = site_dos_curves
+    match: Callable[[bytes, JsonDict, list[JsonDict]], JsonDict] = structure_check
+    try:
+        info, rows = curves(path.parent, sample, {"selections": selections})
+        for row in rows:
+            if row.get("projection_error"):
+                raise ValueError(row["projection_error"])
+        check = match(raw, info, rows)
+        if check["status"] != "matched":
+            raise ValueError(check["reason"])
+    except (ImportError, IndexError, KeyError, AttributeError, ArithmeticError, RuntimeError, ParseError, AssertionError) as exc:
+        raise ValueError("vasp_site_xml_unavailable") from exc
+    return {
+        "status": "ok", "source_sha256": info["source_sha256"], "fermi_energy_ev": info["fermi_ev"],
+        "energy_reference": "E-E_F", "spin_convention": "raw_channels_no_mirroring",
+        "site_mapping": mapping, "max_position_delta_ang": check["max_displacement_angstrom"],
+        "can_promote_to_success": False, **_outputs(info, rows, mapping),
+    }

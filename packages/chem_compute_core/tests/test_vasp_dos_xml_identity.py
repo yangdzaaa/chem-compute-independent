@@ -239,3 +239,99 @@ def test_dos_and_band_comparison_use_incar_field_direction(tmp_path):
             "IDIPOL": {"scf": 3, "other-axis": 1, "other-strength": 3},
         }
         assert [row["states"] for row in report["rows"]] == [2, 2, 2]
+
+
+def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp_path, monkeypatch):
+    import csv
+    import io
+    from pathlib import Path
+
+    from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+    from _mcp_test_helpers import skill_example
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    server = load_chem_mcp_server()
+
+    def call(tool, **arguments):
+        req = {"server": tool.split("_")[0], "tool": tool}
+        [spec] = server.chem_compute_list_tools({**req, "detail": "input"})["tools"]
+        validate(arguments, spec["inputSchema"])
+        reply = server.chem_compute_call_tool({**req, "execution_mode": "assist", "arguments": arguments})
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["result"]
+
+    slab, oh = project / "POSCAR.slab", project / "OH.xyz"
+    slab.write_text(
+        "slab\n1\n12 0 0\n0 12 0\n2 0 24\nO Cu\n1 2\nSelective dynamics\nCartesian\n"
+        "3 3 4 T F F\n6 3 4 T T T\n2 2 2 F F F\n"
+    )
+    oh.write_text("2\nOH\nO 0 0 0\nH 0 0 1\n")
+    built = call(
+        "structure_build_adsorption_sites", slab_path=str(slab), adsorbate_path=str(oh),
+        output_dir=str(project / "poses"), height=1.8,
+        placement=dict(site_indices=[0], molecule_index=0, molecule_axis=[0, 0, 1], direction="surface_normal"),
+    )
+    content = Path(built["candidates"][0]["path"]).read_bytes()
+    (project / "POSCAR").write_bytes(content)
+    parsed = load_mcp_module("servers.structure_poscar")._parse_poscar_bytes(content)
+    symbols = parsed["atom_symbols"]
+    assert symbols == ["O", "O", "Cu", "Cu", "H"]
+    xml_path = project / "vasprun.xml"
+    model = ET.fromstring(spectrum(symbols, range(1, 6), 3.25))
+    for key, values in [("basis", parsed["lattice"]), ("positions", parsed["fractional"])]:
+        for block in model.findall(f".//varray[@name='{key}']"):
+            block.clear()
+            block.set("name", key)
+            for xyz in values:
+                ET.SubElement(block, "v").text = " ".join(map(str, xyz))
+    for i, ion in enumerate(model.findall(".//partial/array/set/set"), 1):
+        for spin, group in enumerate(ion, 1):
+            for r in group:
+                r.text = f"{r.text.split()[0]} {i * spin}"
+
+    config = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_dos", case="adsorption_sites")["arguments"]
+
+    def measure():
+        data = ET.tostring(model)
+        xml_path.write_bytes(data)
+        config.update(path=str(xml_path), source_sha256=hashlib.sha256(data).hexdigest())
+        return call("vasp_parse_dos", **config)
+
+    result = measure()
+    assert result["status"] == "ok", result
+    mapping = result["site_mapping"]
+    assert mapping["site_atoms"] == {"adsorbate": [2, 5], "binding_atom": [2], "initial_site": [1]}
+    assert [(r["source_name"], r["source_atom_1based"]) for r in mapping["rows"]] == [
+        ("slab", 1), ("adsorbate", 1), ("adsorbate", 2),
+    ]
+    element = call(
+        "vasp_parse_dos", path=str(xml_path), source_sha256=config["source_sha256"],
+        projection="element_spd", elements=["O"],
+    )
+    oxygen = next(series for series in element["plot_data"]["series"] if series["label"] == "O s ↑")
+    assert oxygen["points"][1][1] == 3  # Includes both the support and binding O.
+    assert result["csv_sha256"] == hashlib.sha256(result["csv"].encode()).hexdigest()
+    table = list(csv.reader(io.StringIO(result["csv"])))
+    assert [float(row[0]) for row in table[1:]] == [-1, 0, 1]
+    assert list(map(float, table[2][1:])) == [7, 14, 2, 4, 1, 2]
+    doc = result["document"]
+    assert [d["points"][1]["y"] for d in doc["datasets"]] == [7, 14, 2, 4, 1, 2]
+    verified = call("visualization_scientific_plot", operation="validate", document=doc)
+    assert verified["figure_identity"] == result["figure_identity"]
+    doc["title"] = "OH and original O site"
+    args = dict(project_root=str(project), path="oh.plot.json")
+    saved = call("visualization_scientific_plot", operation="save", document=doc, **args)
+    assert saved["status"] == "saved", saved
+    loaded = call("visualization_scientific_plot", operation="load", **args)["document"]
+    assert loaded["title"] == doc["title"]
+    assert loaded["datasets"][2]["source"]["spectrum_parameters"]["atoms"] == [2]
+    exported = call("visualization_scientific_plot", operation="export", output_stem="oh", formats=["svg"], **args)
+    assert exported["status"] == "exported", exported
+    assert b"<svg" in (project / "oh.svg").read_bytes()
+    positions = model.findall(".//structure[@name='finalpos']/varray/v")
+    positions[0].text, positions[1].text = positions[1].text, positions[0].text
+    assert measure()["reason"] == "ordered_positions_mismatch"
