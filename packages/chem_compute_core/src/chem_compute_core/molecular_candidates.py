@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -28,6 +29,26 @@ def _bonds(molecule: Mol) -> set[tuple[int, int]]:
     }
 
 
+def _declared_screening(block: bytes, source: Mol) -> dict[str, Any] | None:
+    """Report RDKit screening provenance only. Do not use it for populations or state."""
+    if not source.HasProp("cc_rdkit_screening"):
+        return None
+    if len(re.findall(rb"(?m)^>[^<]*<cc_rdkit_screening>", block)) != 1:
+        raise ValueError("ambiguous_sd_screening_record")
+    try:
+        tag = json.loads(source.GetProp("cc_rdkit_screening"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_sd_screening_record") from exc
+    if (not isinstance(tag, dict) or tag.get("force_field") not in ("MMFF94", "UFF")
+            or any(type(tag.get(k)) is not int or tag[k] < 0 for k in ("conformer_id", "reference_conformer_id"))
+            or any(type(tag.get(k)) not in (int, float) or not math.isfinite(tag[k])
+                   for k in ("energy_kcal_mol", "relative_energy_kcal_mol"))
+            or tag["relative_energy_kcal_mol"] < 0):
+        raise ValueError("invalid_sd_screening_record")
+    return {k: tag[k] for k in ("conformer_id", "reference_conformer_id", "force_field",
+                                "energy_kcal_mol", "relative_energy_kcal_mol")}
+
+
 def _check_frame(
     atoms: Atoms,
     order: list[int],
@@ -36,6 +57,7 @@ def _check_frame(
     numbers: list[int],
     charge: int,
     multiplicity: int,
+    sd_record: dict[str, Any] | None = None,
 ) -> Atoms:
     from rdkit import Chem
 
@@ -58,7 +80,10 @@ def _check_frame(
             raise ValueError("candidate_electronic_state_mismatch")
         # Same-element permutations can change bond order and isotope ownership
         # while preserving the unlabelled distance graph.
-        source = Chem.RenumberAtoms(read_sd_record(block)[0], order)
+        original = read_sd_record(block)[0]
+        if sd_record is not None and (screening := _declared_screening(block, original)) is not None:
+            sd_record["declared_rdkit_screening"] = screening
+        source = Chem.RenumberAtoms(original, order)
         expected_graph = Chem.Mol(molecule)
         for mol in (source, expected_graph):
             # Atom IDs on equivalent hydrogens can make a mapped 3D SD
@@ -130,6 +155,46 @@ def check_xyz_graph(molecule: Mol, canonical: str | None = None) -> None:
         raise ValueError("candidate_stereochemistry_changed")
 
 
+def _symmetry_alignment(
+    smiles: str, masses: list[float] | None,
+) -> Callable[[list[list[float]], list[list[float]]], tuple[float, list[int]]]:
+    """Compare validated conformers under proper rotations and graph automorphisms."""
+    from rdkit import Chem
+    from rdkit.Chem.rdMolAlign import GetBestAlignmentTransform
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    # A capped permutation search can overcount an unexamined equivalent.
+    # Never present its truncated result as a distinct conformation.
+    limit = 4096
+    matches = molecule.GetSubstructMatches(molecule, useChirality=True, uniquify=False, maxMatches=limit + 1)
+    if len(matches) > limit:
+        raise ValueError("conformer_symmetry_search_limit_exceeded")
+    maps = [
+        list(enumerate(match)) for match in matches
+        if masses is None or all(masses[i] == masses[j] for i, j in enumerate(match))
+    ]
+    if not maps:
+        raise ValueError("conformer_symmetry_maps_unavailable")
+
+    def compare(candidate: list[list[float]], previous: list[list[float]]) -> tuple[float, list[int]]:
+        molecule.RemoveAllConformers()
+        for coordinates in (candidate, previous):
+            frame = Chem.Conformer(len(coordinates))
+            frame.SetPositions(np.asarray(coordinates, dtype=float))
+            molecule.AddConformer(frame, assignId=True)
+        try:
+            rmsd, _, pairs = GetBestAlignmentTransform(
+                molecule, molecule, prbCid=0, refCid=1, map=maps, reflect=False,
+            )
+        except RuntimeError as exc:
+            raise ValueError("conformer_symmetry_alignment_failed") from exc
+        if not math.isfinite(rmsd):
+            raise ValueError("conformer_symmetry_alignment_failed")
+        return float(rmsd), [j for _, j in sorted(pairs)]
+
+    return compare
+
+
 def candidates(
     raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False, sd: bool = False,
 ) -> Iterator[dict[str, Any]]:
@@ -159,6 +224,12 @@ def candidates(
         threshold is None or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0
     ):
         raise ValueError("positive_rmsd_required")
+    symmetry = parameters.get("symmetry_aware", False)
+    if type(symmetry) is not bool:
+        raise ValueError("symmetry_aware_requires_boolean")
+    if symmetry and any(a.GetAtomMapNum() or a.GetIsotope() for a in mol.GetAtoms()):
+        raise ValueError("symmetry_review_requires_unlabelled_atoms")
+    align = None
     kept: list[tuple[str, int, list[list[float]]]] = []
     maps = parameters.get("atom_maps")
     degeneracies = parameters.get("degeneracies")
@@ -191,7 +262,12 @@ def candidates(
                     raise ValueError("candidate_deck_cannot_preserve_sd_isotopes")
             else:
                 atoms, metadata = read_xyz_record(raw[start:end], 0)
-            atoms = _check_frame(atoms, order, mol, canonical, z, q, m)
+            if symmetry and (
+                "masses" in atoms.arrays
+                or any(a["atom_map_number"] or a["isotope"] for a in metadata.get("atom_properties", []))
+            ):
+                raise ValueError("symmetry_review_requires_unlabelled_atoms")
+            atoms = _check_frame(atoms, order, mol, canonical, z, q, m, metadata if sd else None)
         except (TypeError, ValueError) as exc:
             if not skip_invalid:
                 raise
@@ -216,14 +292,22 @@ def candidates(
             row["sd_record"] = {
                 k: metadata[k] for k in (
                     "canonical_smiles", "charge", "spin_multiplicity", "coordinate_dimension", "declared_parent",
+                    "declared_rdkit_screening",
                 ) if k in metadata
             }
             row["sd_record"]["atom_map_numbers"] = [a["atom_map_number"] for a in metadata["atom_properties"]]
         if "declared_native_frame" in metadata:
             row["declared_native_frame"] = metadata["declared_native_frame"]
         for previous, previous_frame, other in kept:
-            distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
+            if symmetry:
+                if align is None:
+                    align = _symmetry_alignment(parameters["smiles"], None)
+                distance, permutation = align(coords, other)
+            else:
+                distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
             if threshold is not None and distance < threshold:
+                if symmetry:
+                    row["duplicate_atom_map"] = permutation
                 row["rmsd_angstrom"] = distance
                 row["duplicate_of"] = previous
                 row["duplicate_of_frame_index"] = previous_frame
@@ -300,7 +384,8 @@ def reviewed_candidates(
             native.add(key)
         if "duplicate_of" not in row:
             unique[row["frame_index"]] = row
-    revision = identity([digest, parameters["rmsd_angstrom"], rows])
+    mode = ["graph_symmetry_v1"] if parameters.get("symmetry_aware") else []
+    revision = identity([digest, parameters["rmsd_angstrom"], rows, *mode])
     selection = {"review_sha256": revision, "frame_indices": list(unique)}
     metadata = {"selection": selection, "frame_count": len(rows), "review_only": preview}
     if preview:

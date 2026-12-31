@@ -8,7 +8,6 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
@@ -17,6 +16,7 @@ from scipy.constants import Avogadro, Boltzmann, R, atm
 from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity, mode_identity
+from .molecular_candidates import _symmetry_alignment
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import (
     _rmsd,
@@ -465,46 +465,6 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         row["h_hartree"] = enthalpy + cp
     else:
         row["enthalpy_reason"] = record.get("enthalpy_reason", "printed_enthalpy_unavailable")
-
-
-def _symmetry_alignment(
-    smiles: str, masses: list[float] | None,
-) -> Callable[[list[list[float]], list[list[float]]], tuple[float, list[int]]]:
-    """Compare validated conformers under proper rotations and graph automorphisms."""
-    from rdkit import Chem
-    from rdkit.Chem.rdMolAlign import GetBestAlignmentTransform
-
-    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
-    # A capped permutation search can overcount an unexamined equivalent.
-    # Never present its truncated result as a distinct conformation.
-    limit = 4096
-    matches = molecule.GetSubstructMatches(molecule, useChirality=True, uniquify=False, maxMatches=limit + 1)
-    if len(matches) > limit:
-        raise ValueError("conformer_symmetry_search_limit_exceeded")
-    maps = [
-        list(enumerate(match)) for match in matches
-        if masses is None or all(masses[i] == masses[j] for i, j in enumerate(match))
-    ]
-    if not maps:
-        raise ValueError("conformer_symmetry_maps_unavailable")
-
-    def compare(candidate: list[list[float]], previous: list[list[float]]) -> tuple[float, list[int]]:
-        molecule.RemoveAllConformers()
-        for coordinates in (candidate, previous):
-            frame = Chem.Conformer(len(coordinates))
-            frame.SetPositions(np.asarray(coordinates, dtype=float))
-            molecule.AddConformer(frame, assignId=True)
-        try:
-            rmsd, _, pairs = GetBestAlignmentTransform(
-                molecule, molecule, prbCid=0, refCid=1, map=maps, reflect=False,
-            )
-        except RuntimeError as exc:
-            raise ValueError("conformer_symmetry_alignment_failed") from exc
-        if not math.isfinite(rmsd):
-            raise ValueError("conformer_symmetry_alignment_failed")
-        return float(rmsd), [j for _, j in sorted(pairs)]
-
-    return compare
 
 
 def _route_corrections(engine: str, route: str) -> dict[str, list[str]]:

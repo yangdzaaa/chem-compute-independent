@@ -184,6 +184,12 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     fmt = str(args.get("output_format") or output.suffix.lstrip(".") or "xyz").lower()
     if fmt not in {"xyz", "mol", "sdf"}:
         raise PreparationError("unsupported_molecular_output_format")
+    ensemble = args.get("write_converged_sdf", False)
+    if type(ensemble) is not bool or (ensemble and (
+        action != "conformer_search" or fmt != "sdf" or output.suffix.lower() != ".sdf"
+        or not args.get("optimize", True) or not args.get("embed_3d", True)
+    )):
+        raise PreparationError("converged_ensemble_requires_sdf_search")
     args = dict(args)
     identity: dict[str, Any] = {}
     if action == "from_pubchem":
@@ -234,6 +240,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     energy = None
     results: list[dict[str, Any]] = []
     selected = conf_ids[0]
+    converged: list[dict[str, Any]] = []
     if optimize:
         force_field, results = optimize_conformers(mol, conf_ids)
         converged = [row for row in results if row["converged"]]
@@ -259,7 +266,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     )
     identity["canonical_smiles"] = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True)
     if fmt == "sdf":
-        from chem_compute_core.project_structure_io import read_sd_record
+        from chem_compute_core.project_structure_io import read_sd_record, sd_frame_offsets
 
         # Preserve declared atom references, never carry over an old geometry's energy.
         fields = [
@@ -280,17 +287,45 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
                 fields.append(name)
         buf = io.StringIO()
+        ranked = sorted(converged, key=lambda row: (row["energy"], row["conformer_id"]))
         with Chem.SDWriter(buf) as writer:
+            if ensemble:
+                fields.append("cc_rdkit_screening")
             writer.SetProps(fields)
-            writer.write(mol, confId=selected)
+            if not ensemble:
+                writer.write(mol, confId=selected)
+            else:
+                for index, row in enumerate(ranked):
+                    conf_id = row["conformer_id"]
+                    if not mol.GetConformer(conf_id).Is3D():
+                        raise PreparationError("conformer_requires_three_dimensional_geometry")
+                    row["output_frame_index"] = index
+                    screening = dict(
+                        force_field=force_field, conformer_id=conf_id, reference_conformer_id=selected,
+                        energy_kcal_mol=row["energy"], relative_energy_kcal_mol=row["energy"] - energy,
+                    )
+                    mol.SetProp("cc_rdkit_screening", json.dumps(screening, allow_nan=False))
+                    writer.write(mol, confId=conf_id)
         text = buf.getvalue()
-        check = read_sd_record(text.encode())[0]
-        if (
-            check.GetNumAtoms() != mol.GetNumAtoms()
-            or check.GetNumBonds() != mol.GetNumBonds()
-            or not check.HasSubstructMatch(mol, useChirality=True)
-        ):
-            raise PreparationError("conformer_graph_round_trip_mismatch")
+        data = text.encode()
+        offsets = list(sd_frame_offsets(data))
+        if len(offsets) != (len(ranked) if ensemble else 1):
+            raise PreparationError("conformer_sdf_record_count_mismatch")
+        for i, (start, end) in enumerate(offsets):
+            check = read_sd_record(data[start:end])[0]
+            if (
+                check.GetNumAtoms() != mol.GetNumAtoms()
+                or check.GetNumBonds() != mol.GetNumBonds()
+                or not check.HasSubstructMatch(mol, useChirality=True)
+            ):
+                raise PreparationError("conformer_graph_round_trip_mismatch")
+            if ensemble and json.loads(check.GetProp("cc_rdkit_screening"))["conformer_id"] != ranked[i]["conformer_id"]:
+                raise PreparationError("conformer_sdf_identity_mismatch")
+        if ensemble:
+            identity.update(
+                output_sha256=hashlib.sha256(data).hexdigest(), sd_frame_count=len(offsets),
+                energy_scope="converged_force_field_screening_not_gibbs",
+            )
     # Serialize completely before attempting an exclusive creation.
     from chem_compute_core.file_output import publish_new_bytes
 

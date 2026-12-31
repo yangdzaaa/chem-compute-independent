@@ -52,6 +52,8 @@ class ProjectAnalysisService:
                 version, reader = self.readers[engine]
                 return followup_inputs(request, self._source, version, reader, save)
         raw,digest=self._source(request["source_path"])
+        if params.get("expected_sha256", digest) != digest:
+            raise ValueError("candidate_source_revision_mismatch")
         sd = Path(request["source_path"]).suffix.lower() in {".mol", ".sdf"}
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         metadata: dict[str, Any] = {}

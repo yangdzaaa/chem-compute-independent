@@ -859,6 +859,10 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "frame": _FRAME,
                     "component_index": _COMPONENT,
                     "num_conformers": {"type": "integer", "minimum": 1, "maximum": 200},
+                    "write_converged_sdf": {
+                        "type": "boolean", "default": False,
+                        "description": "Write all converged candidates to one .sdf in ascending force-field energy order. Retain original conformer IDs. Screening energies are not quantum Gibbs energies.",
+                    },
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1200},
                 },
                 required=["output_path"],

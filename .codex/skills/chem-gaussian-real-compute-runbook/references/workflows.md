@@ -502,6 +502,16 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 将已有 Multiwfn 结果作为谱线归属的附加证据时，在 `spectra_batch` 单项给 `wavefunction_path`、`wavefunction_sha256` 和 `assignment_evidence`，在 `native_assignments` 各项给 `result_path`、`result_sha256` 和谱线 `index`。文件替换导致摘要不符时，先复核波函数与报告的来源，再更新归属项。
 
+构象搜索默认只写最低的一个。若要挑选多个初猜，指定 `write_converged_sdf:true` 和新建的 `.sdf` 文件；例如：
+
+```json mcp=structure_conformer_search case=rdkit_converged_sdf
+{"server":"structure","tool":"structure_conformer_search","arguments":{"smiles":"CCCC","num_conformers":6,"output_path":"/path/to/project/search.sdf","write_converged_sdf":true}}
+```
+
+文件只收录同一力场下收敛的记录，按能量升序；回包 `conformers[].output_frame_index` 是文件中的零基序号，不等于原始 `conformer_id`。以同一 `smiles` 复查，传 `conformer_inputs.parameters.expected_sha256` 为搜索返回的 `output_sha256`，核对 `sd_record.declared_rdkit_screening` 的力场、原编号和相对最低收敛值。该能量来自 [RDKit CalcEnergy](https://rdkit.org/docs/source/rdkit.ForceField.rdForceField.html)，单位 kcal/mol，使用写盘舍入前的几何；只用于力场初筛，不是量化 Gibbs 自由能。重复嵌入不能当作简并度。
+
+默认按指定原子顺序比较 RMSD。若未标记原子的同一分子因等价氢编号不同而反复入选，可在复查与写入时同时给 `symmetry_aware:true`。用保持分子图和手性的原子置换及刚体旋转找最小 RMSD，不作镜像反射。`duplicate_atom_map` 将重复构象的输出行对应到先保留构象的输出行；不改变真正写入的坐标顺序。该选项不适用显式原子标签、同位素或自定义质量；候选置换超过 4096 时停止，不把截断搜索当成已去重。
+
 **从 RDKit 建模直接生成量化输入**：用 `structure_from_smiles` 或 `structure_mmff_optimize` 写项目内的 3D `.mol` / `.sdf`（含全部氢坐标），把文件的项目相对路径传给 `conformer_inputs.source_path`。例如乙醇先给 `parameters={"smiles":"CCO","charge":0,"multiplicity":1,"rmsd_angstrom":0.1,"review_only":true}`。检查原始零基 `frame_index`、`frame_sha256`、`sd_record` 声明和重复项；若需处理混合库可另设 `skip_invalid_frames:true`，不把同分子式的异构体当构象。保持其余参数不变，删除 `review_only`，加入回包的 `selection` 和引擎优化参数，再给新 `output_stem` 写输入。不同原子序须逐记录给 `atom_maps`（输出行 → SD 原行），`declared_parent` 仍按 SD 原行记录，不是外部文件认证。不能直接用二维结构、隐式氢或带同位素的记录；不靠 SDF 属性猜能量单位和简并度。
 
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
