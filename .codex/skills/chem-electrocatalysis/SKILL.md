@@ -190,6 +190,8 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 逐个读取 `che_profile.series[].pathways`。在 0.60 V vs RHE，pH 0 与 7 下两步均为 −0.10 eV，限制电位上界为 0.70 V，两个步骤并列。把 OOH* 的静态项分别改为 4.32、3.92 eV，保持振动项 +0.10 eV，较差步骤分别为形成、释放，均为 +0.10 eV，上界降至 0.50 V。该 0.20 eV 扰动只用于敏感性检查。
 
+复核每一步时，直接读取 `reference_delta_g_ev`（声明的基准条件，不一定是零电位）、`electron_shift_ev`、`proton_shift_ev`。三项相加就是该条件的 `delta_g_ev`，不要再对 `energies_ev` 叠加位移。以本例的第一步为例，基准为 −0.70 eV；pH 7、0.60 V vs RHE 时电子项约 +0.186 eV、质子项约 +0.414 eV。核对整条路径的 `net_electrons_consumed` 和 `net_protons_consumed`，本例均为 2；反向书写则均为 −2。若首尾采用不同的 `energy_reference`，中间态又未标注该字段，单步仍可查看，但整条路径的 `blockers` 会指出冲突，不能用它求总反应能或限制电位。按共同参考重建矛盾的能量后再计算。
+
 依据[电催化判断 EC06](references/decisions.md)，在固定 pH 下求各步 ΔG(U) + nₑ(U′−U) ≤ 0 的交集。消耗电子给上界，释放电子给下界，混合方向读 `potential_interval_v`，空端点表示该侧不受限。纯化学上坡步可能使交集为空。模型 `fixed_charge_che.v1` 采用 10⁻¹² V 判别数值并列，按最大计量系数缩放 10⁻¹² eV 作为化学步数值容差。对电子和质子分别求和，正负项抵消后的余量若不超过双精度机器精度乘以各项绝对值之和，按零处理。另行评估能量不确定性。
 
 缺振动修正或未收敛时，`partial` 的 `unavailable_states` 说明哪些行被排除。全部不可用时返回 `blocked`。即使能量表为 `ok`，也要逐路径核对 `status`。缺态或不守恒时返回 `unresolved`，根据 `state_issues` 或 `blockers` 补齐同一构型和参考态的资料。热力学上不存在可行电位时返回 `no_feasible_potential`。只使用已闭合的分支，不能用未决分支推断竞争选择性。每步自由能不提供活化能，进入动力学前按[反应动力学 Skill](../chem-reaction-kinetics/SKILL.md)另核对过渡态、方向与速率来源。

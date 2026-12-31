@@ -203,7 +203,9 @@ class CHEProfile(_ProfileInput):
     pathways: list[ReactionPath] = Field(
         default_factory=list, max_length=16,
         description="Optional ordered paths. Supply net_formula, charge, sites, reference_state, "
-        "converged and imaginary_modes for each state. Thermodynamics only, no selectivity.",
+        "converged and imaginary_modes for each state. Balanced steps report reference_delta_g_ev, "
+        "electron_shift_ev and proton_shift_ev. Only sum steps with compatible path references. "
+        "Thermodynamics only, no selectivity.",
     )
 
 
@@ -398,14 +400,29 @@ def _step_evidence(
     blockers = list(checked.gate.blockers)
     if any(abs(v) > tolerance for v in sites.values()):
         blockers.append("reaction_site_imbalance")
+    if not blockers:
+        result["reference_delta_g_ev"] = math.fsum(n * rows[k]["delta_g_ev"] for k, n in terms.items())
     return dict(result, status="unresolved" if blockers else "balanced", blockers=blockers,
                 electrons_consumed=electrons, protons_consumed=protons,
                 charge_residual_e=checked.charge_residual_e, element_residuals=checked.element_residuals,
                 site_residuals={k: float(v) for k, v in sites.items()})
 
 
+def _path_reference_issue(steps: list[dict[str, Any]], rows: dict[str, dict[str, Any]]) -> str | None:
+    # A partially documented intermediate can match either neighbour even
+    # when the endpoints explicitly disagree. Check the union once per path.
+    if len(steps) > 1 and all(step["status"] == "balanced" for step in steps):
+        participants = dict.fromkeys(name for step in steps for name in step["stoichiometry"])
+        try:
+            check_energy_context(rows[name] for name in participants)
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+
 def _path_at_condition(
-    name: str, steps: list[dict[str, Any]], levels: dict[str, float], target: Reservoir,
+    name: str, steps: list[dict[str, Any]], labels: list[str], target: Reservoir,
+    unit_shifts: tuple[float, float], reference_issue: str | None,
 ) -> dict[str, Any]:
     # Fixed pH: each step imposes dG(U) + n_e * (U' - U) <= 0.
     evaluated: list[dict[str, Any]] = []
@@ -419,8 +436,10 @@ def _path_at_condition(
             evaluated.append(step)
             continue
         terms = step["stoichiometry"]
-        delta = math.fsum(n * levels[k] for k, n in terms.items())
         electrons = step["electrons_consumed"]
+        electron_shift = electrons * unit_shifts[0]
+        proton_shift = step["protons_consumed"] * unit_shifts[1]
+        delta = math.fsum((step["reference_delta_g_ev"], electron_shift, proton_shift))
         key = step["step_id"]
         if not math.isfinite(delta):
             raise ValueError("che_nonfinite_step")
@@ -431,17 +450,22 @@ def _path_at_condition(
             (upper if electrons > 0 else lower)[key] = bound
         elif delta > 1e-12 * max(map(abs, terms.values())):
             uphill.append(key)
-        evaluated.append(dict(step, delta_g_ev=delta))
+        evaluated.append(dict(step, electron_shift_ev=electron_shift, proton_shift_ev=proton_shift,
+                              delta_g_ev=delta))
     lo = max(lower.values(), default=None)
     hi = min(upper.values(), default=None)
     impossible = bool(uphill) or (lo is not None and hi is not None and lo > hi + 1e-12)
     output: dict[str, Any] = dict(path_id=name, steps=evaluated, potential_independent_uphill=uphill,
                                   limiting_potential_v=None, limiting_steps=[])
+    if reference_issue:
+        return dict(output, status="unresolved", blockers=[reference_issue])
     if not complete:
         return dict(output, status="unresolved")
+    for carrier in ("electrons_consumed", "protons_consumed"):
+        output["net_" + carrier] = _net_consumption([Fraction(str(step[carrier])) for step in evaluated])
     output["net_delta_g_ev"] = math.fsum(step["delta_g_ev"] for step in evaluated)
     output["net_stoichiometry"] = {
-        key: value for key in levels
+        key: value for key in labels
         if (value := math.fsum(s["stoichiometry"].get(key, 0) for s in evaluated))
     }
     if impossible:
@@ -506,6 +530,7 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
         }
     except ArithmeticError as exc:
         raise ValueError("che_nonfinite_step") from exc
+    path_issues = {name: _path_reference_issue(steps, lookup) for name, steps in paths.items()}
     temperature = baseline["temperature_k"]
     reference = config.reference
     series = []
@@ -549,10 +574,16 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
             }
         series.append({"condition": target.model_dump(), "energies_ev": energies, "shifts": shifts})
         if paths:
-            levels = dict(zip(labels, energies, strict=True))
             try:
+                # Apply signed net stoichiometry, not a second shift to the plotted levels.
+                unit_shifts = electrochemical_reservoir_corrections(
+                    convention=convention, electrons_consumed=1, protons_consumed=1,
+                    potential_v=target.potential_v, potential_reference_v=reference.potential_v,
+                    ph=target.ph, ph_reference=reference.ph, temperature_k=temperature,
+                )
                 series[-1]["pathways"] = [
-                    _path_at_condition(name, steps, levels, target) for name, steps in paths.items()
+                    _path_at_condition(name, steps, labels, target, unit_shifts, path_issues[name])
+                    for name, steps in paths.items()
                 ]
             except ArithmeticError as exc:
                 raise ValueError("che_nonfinite_step") from exc

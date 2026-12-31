@@ -76,6 +76,13 @@ def test_peroxide_and_reverse(invoke, shift, limit, limiting):
             expected + 2 * abs(shift), abs=1e-10
         )
         assert reverse["bound"] == "lower"
+        for direction, path in ((1, forward), (-1, reverse)):
+            assert path["net_electrons_consumed"] == path["net_protons_consumed"] == 2 * direction
+            for step in path["steps"]:
+                proton = offset if row["condition"]["ph"] else 0
+                assert step["proton_shift_ev"] == pytest.approx(direction * proton)
+                assert step["electron_shift_ev"] == pytest.approx(direction * (0.6 - proton))
+                assert step["reference_delta_g_ev"] + direction * 0.6 == pytest.approx(step["delta_g_ev"])
         assert reverse["net_delta_g_ev"] == pytest.approx(0.2)
         assert forward["net_stoichiometry"] == direct["net_stoichiometry"] == {"O2+*": -1, "H2O2+*": 1}
         assert direct["net_delta_g_ev"] == pytest.approx(-0.2)
@@ -464,3 +471,22 @@ def test_catmap_disputed_reference_never_implies_full_selectivity(run):
     ))
     rows = run({"catmap_readback": receipt})["readback"]["non_equilibrium"]["selectivity"]
     assert rows[0]["values"] is None and rows[1]["values"] == {"B": 1.0}
+
+
+@pytest.mark.parametrize("field", ["energy_reference", "method_version", "system_ref", "support_id"])
+def test_intermediate_without_metadata_cannot_bridge_two_reference_scales(invoke, field):
+    doc = peroxide()
+    first, _, last = doc["states"]
+    first[field], last[field] = "scale-a", "scale-b"
+    result = invoke(FREE, doc)
+    pathway, incomplete, direct = result["che_profile"]["series"][0]["pathways"]
+    assert pathway["status"] == "unresolved", pathway
+    assert pathway["blockers"] == [f"reaction_reference_mismatch:{field}"]
+    assert pathway["limiting_potential_v"] is None and "net_delta_g_ev" not in pathway
+    # The individual comparisons have no explicit conflict. Keep their evidence.
+    assert [step["delta_g_ev"] for step in pathway["steps"]] == pytest.approx([-0.1, -0.1])
+    assert direct["status"] == incomplete["status"] == "unresolved"
+    last[field] = first[field]
+    recovered = invoke(FREE, doc)["che_profile"]["series"][0]["pathways"]
+    assert recovered[0]["net_delta_g_ev"] == pytest.approx(-0.2)
+    assert recovered[2]["limiting_potential_v"] == pytest.approx(0.7)
