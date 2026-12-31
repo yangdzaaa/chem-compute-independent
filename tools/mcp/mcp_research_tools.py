@@ -250,9 +250,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 reuse_screening = False
                 execution_request = request.model_copy(update={"steps": plan.steps})
                 reused_analyses: tuple[AutonomousStepResult, ...] = ()
-                if (latest and latest.get("status") in {"completed", "partial_failed", "blocked", "failed"}
-                        and request.steps and not recipe_id and execution_backend != "queue"
-                        and len(plan.steps) > 1 and all(_local_analysis(step) for step in plan.steps)):
+                if (request.steps and not recipe_id and execution_backend != "queue"
+                        and len(plan.steps) > 1 and all(_local_analysis(step) for step in plan.steps)
+                        and (not latest or latest.get("status") in {"completed", "partial_failed", "blocked", "failed"})):
                     plan_payload, saved, reused_analyses = _reopen_local_batch(
                         store, plan_payload, saved, plan.steps, objective.get("active_plan_id")
                     )
@@ -323,6 +323,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                     if latest.get("status") in {"waiting", "completed", "partial_failed"}:
                         return {
                             **latest,
+                            **({"reused_analysis_steps": [r.step_id for r in reused_analyses]}
+                               if reused_analyses else {}),
                             "plan": _research_plan_view(saved),
                             "side_effects_executed": False,
                             "plan_persistence": {"status": "saved", "recoverable": True},
@@ -409,10 +411,31 @@ def _reopen_local_batch(
         _topological_order,
     )
 
+    # A new local list can extend a prior batch, including after a saved preview.
+    # Only reuse the direct parent in this scientific scope, never a name match
+    # from a different branch or an older ancestor of a failed/cancelled run.
+    inherited = None
+    if not saved.get("latest_receipt"):
+        parent_id = plan.get("parent_plan_id")
+        try:
+            inherited = store.read(parent_id) if parent_id else None
+        except (ValueError, OSError):
+            # An unreadable optional cache must not block a fresh local analysis.
+            return plan, saved, ()
+        if (not inherited or inherited.get("recipe_id") or inherited.get("execution_backend") == "queue"
+                or (inherited.get("latest_receipt") or {}).get("status") not in {"completed", "partial_failed"}
+                or inherited.get("planning_context") != plan["planning_context"]
+                or inherited.get("resource_scope") != plan["resource_scope"]
+                or inherited.get("execution_context_redacted")):
+            return plan, saved, ()
+
     ordered = _topological_order(steps)
     identities: JsonDict = {}
     contracts = {}
+    definitions = {row["step_id"]: row for row in inherited["steps"]} if inherited else {}
     for step in ordered:
+        if inherited and definitions.get(step.step_id) != step.model_dump(mode="json"):
+            continue
         if step.arguments["engine"] == "orca":
             from chem_compute_orca.scientific_reader import VERSION
 
@@ -430,7 +453,7 @@ def _reopen_local_batch(
         for step in ordered:
             key = step.step_id
             record = records.get(key)
-            if (record and record["tool_name"] == step.tool_name and identities[key]
+            if (record and record["tool_name"] == step.tool_name and identities.get(key)
                     and all(parent in valid for parent in step.depends_on + step.after_terminal)
                     and _matches_source(record, identities[key], step.arguments["engine"])):
                 parsed = AutonomousStepResult.model_validate(record)
@@ -438,12 +461,14 @@ def _reopen_local_batch(
                     valid[key] = parsed
         return tuple(valid.values())
 
+    if inherited:
+        return plan, saved, reusable(inherited)
     prior = reusable(saved)
     receipt = saved["latest_receipt"]
     missing = {key for key in receipt.get("failed_steps", []) if identities.get(key) is None}
     if (receipt["status"] in {"completed", "partial_failed"}
             and len(prior) + len(missing) + len(receipt.get("skipped_steps", [])) == len(ordered)):
-        return plan, saved, ()
+        return plan, saved, prior
     parent = plan["plan_id"]
     digest = hashlib.sha256(json.dumps([parent, identities, contracts], sort_keys=True).encode())
     while True:
@@ -458,8 +483,9 @@ def _reopen_local_batch(
         if existing.get("status") not in {"completed", "partial_failed"}:
             return child, revision, ()
         expected = len(ordered) - len(existing["failed_steps"]) - len(existing["skipped_steps"])
-        if len(reusable(revision)) == expected:
-            return child, revision, ()
+        matched = reusable(revision)
+        if len(matched) == expected:
+            return child, revision, matched
         # A replacement between fingerprinting and parsing can leave an unrelated
         # result under this key. Keep it as history and address the next revision.
         digest.update(child["plan_id"].encode())

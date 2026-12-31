@@ -272,6 +272,7 @@ def _run_persisted_research(
 
         order = {step.step_id: i for i, step in enumerate(_topological_order(request.steps))}
         compact["completed_steps"].sort(key=lambda row: order[row["step_id"]])
+        compact["reused_analysis_steps"] = [step.step_id for step in reused_analyses]
     payload = {**compact, "plan": _research_plan_view(plan)}
     try:
         store.write_receipt(plan_id, compact)
