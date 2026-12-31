@@ -15,6 +15,29 @@ def dipole_controls(run: Any) -> dict[str, Any]:
     }
 
 
+def dos_spin_control(run: Any) -> dict[str, Any]:
+    """Collinear electron-count constraint, not a local moment or spin-axis measurement."""
+    if run.parameters.get("ISPIN") != 2:
+        return {}
+    targets = {}
+    for name, fields in (("parameters", run.parameters), ("incar", getattr(run, "incar", {}))):
+        if "NUPDOWN" not in fields:
+            continue
+        try:
+            value = float(fields["NUPDOWN"])
+        except (TypeError, ValueError, OverflowError):
+            return {"status": "invalid"}
+        if not math.isfinite(value):
+            return {"status": "invalid"}
+        targets[name] = value
+    if not targets:
+        return {}
+    if len(set(targets.values())) > 1:
+        return {"status": "conflict", "sources": targets}
+    target = next(iter(targets.values()))
+    return {"status": "unconstrained" if target == -1 else "fixed", "value": target, "sources": targets}
+
+
 def method_evidence(run):
     params = run.parameters
     incar = getattr(run, "incar", {})
@@ -152,6 +175,18 @@ def compare_methods(samples, sources, errors, rows):
                 by_field[field][key] = value
         for el, title in source["potential_titles"].items():
             by_field["potential." + el][key] = title
+    # Different fixed spin populations are different DOS settings. Do not
+    # require a gas-phase reference to share the slab's total spin.
+    targets = {s["id"]: s.get("nupdown", {}) for s in sources}
+    fixed = any(t.get("status") == "fixed" for t in targets.values())
+    for key, target in targets.items():
+        if target.get("status") in {"invalid", "conflict"}:
+            issues[key].append("parameter_" + target["status"] + ":NUPDOWN")
+        elif fixed:
+            if "value" in target:
+                by_field["NUPDOWN"][key] = target["value"]
+            else:
+                issues[key].append("missing:NUPDOWN")
     # An inactive default and an omitted tag need no new evidence. Once a
     # field or correction is active, compare its axis and center as well.
     profiles = {s["id"]: s.get("output_parameters", {}) for s in sources}

@@ -378,7 +378,20 @@ def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp
     config["adsorption"]["orbital"] = "dx2"
     assert measure()["reason"] == "orbital_or_spin_missing"
     _add_d_components(model, permute=True)
+    target = ET.SubElement(model.find("incar"), "i", type="float", name="NUPDOWN")
+    target.text = "0"
+    nonmagnetic_target = measure()
+    target.text = "2"
     resolved = measure()
+    docs = [r["document"] for r in (nonmagnetic_target, resolved)]
+    overlay = {**docs[0], "datasets": docs[0]["datasets"] + docs[1]["datasets"]}
+    assert len({d["label"] for d in overlay["datasets"]}) == 12
+    assert call("visualization_scientific_plot", operation="validate", document=overlay)["status"] == "valid"
+    for n, out in [(0, nonmagnetic_target), (2, resolved)]:
+        assert f"NUPDOWN={n}.0" in out["csv"].splitlines()[0]
+        for dataset in out["document"]["datasets"]:
+            params = dataset["source"]["spectrum_parameters"]
+            assert params["nupdown"] == {"status": "fixed", "value": n, "sources": {"incar": n}}
     assert resolved["status"] == "ok", resolved
     table = list(csv.reader(io.StringIO(resolved["csv"])))
     assert list(map(float, table[2])) == [0, 98, 196, 28, 56, 14, 28]
@@ -610,3 +623,44 @@ def test_native_dx2_xml_matches_spin_resolved_doscar_without_alias_double_count(
         assert row["xml_states"] == row["doscar_states"] == states
     options["projection"]["orbitals"] = ["dx2", "dx2_y2"]
     assert run()["reason"] == "doscar_overlapping_orbital_selections"
+
+
+def test_dos_spin_population_comparison_retains_zero_and_conflict_evidence(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    server = load_chem_mcp_server()
+    samples = {}
+    for tag, effective, requested in [
+        ("zero", 0, None), ("also_zero", None, 0), ("two", None, 2),
+        ("free", -1, None), ("missing", None, None), ("conflict", 0, 2),
+    ]:
+        root = ET.fromstring(spectrum(["Fe"], [1], 4))
+        for section, value in [("parameters", effective), ("incar", requested)]:
+            if value is not None:
+                ET.SubElement(root.find(section), "i", name="NUPDOWN", type="float").text = str(value)
+        path = tmp_path / f"{tag}.xml"
+        path.write_bytes(ET.tostring(root))
+        samples[tag] = dict(id=tag, task_id=tag, path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def compare(*ids):
+        options = dict(samples=[samples[i] for i in ids], selections=[dict(site="iron", orbital="s", atoms=[1])],
+                       window_ev=[-1, 1], near_fermi_ev=.25, persistent_cache=True)
+        reply = server.chem_compute_call_tool(dict(server="electronic-post", tool="sumo_band_dos_render",
+            arguments=dict(workdir=str(tmp_path), parse_only=True, dos_batch=options), execution_mode="assist"))
+        assert reply["call_status"] == "ok", reply.get("error")
+        report = reply["result"]
+        assert len(report["rows"]) == 3 * len(ids)
+        assert all(row["states"] == {"up": 2, "down": 6, "sum": 8}[row["spin"]] for row in report["rows"])
+        return report["compatibility"]
+
+    different = compare("zero", "two", "free")
+    assert different["status"] == "incompatible"
+    assert different["mismatches"] == {"NUPDOWN": {"zero": 0, "two": 2, "free": -1}}
+    assert compare("zero", "also_zero")["status"] == "compatible"
+    assert compare("free", "missing")["status"] == "compatible"
+    assert compare("zero", "missing")["status"] == "unknown"
+    conflict = compare("zero", "conflict")
+    assert conflict["status"] == "incompatible"
+    assert "parameter_conflict:NUPDOWN" in conflict["issues"]["conflict"]

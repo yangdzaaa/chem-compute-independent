@@ -16,6 +16,7 @@ from xml.etree.ElementTree import ParseError
 from chem_compute_vasp.electronic_compatibility import (
     compare_methods,
     dipole_controls,
+    dos_spin_control,
     method_evidence,
 )
 from chem_compute_vasp.electronic_sources import check_sources
@@ -243,6 +244,8 @@ def site_dos_curves(root, sample, options, *, verified=None):
         "energy_ev": x.tolist(),
     }
 
+    if spin_control := dos_spin_control(run):
+        info["nupdown"] = spin_control
     if options.get("energy"):
         from chem_compute_vasp.electronic_adsorption import energy_fields
 
@@ -1131,7 +1134,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v8", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v9", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1142,7 +1145,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v16", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v17", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:

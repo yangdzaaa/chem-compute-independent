@@ -92,6 +92,10 @@ def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDic
     key = hashlib.sha256(identity.encode()).hexdigest()[:20]
     origin = mapping.get("builder_site")
     prefix = f'{origin["type"]} {"+".join(map(str, origin["slab_atoms_1based"]))}' if origin else key[:8]
+    spin_control = info.get("nupdown")
+    if spin_control:
+        value = spin_control.get("value")
+        prefix += " [NUPDOWN=" + (str(value) if value is not None else spin_control["status"]) + "]"
     datasets = []
     inputs = {"POSCAR": {"sha256": mapping["poscar_sha256"]}}
     if parent := mapping.get("relaxation"):
@@ -106,6 +110,8 @@ def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDic
             atom_identity_map_sha256=mapping["atom_identity_map_sha256"],
             original_rows=[atom_rows[i] for i in row["atoms"]],
         )
+        if spin_control:
+            params["nupdown"] = spin_control
         if origin:
             params["builder_site"] = origin
         label = " ".join((site, row["orbital"], row["spin"]))
