@@ -17,8 +17,9 @@ from chem_compute_core.molecular_irc import (
     check_model,
     check_spin,
     mapped_frames,
+    molecular_bonds,
 )
-from chem_compute_core.molecular_reactions import _bind_frequency
+from chem_compute_core.molecular_reactions import _bind_frequency, _verify_thermal_source
 
 _OUTPUT_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError)
 
@@ -33,6 +34,23 @@ def prepare_irc_jobs(service, request):
         raise ValueError("irc_input_stem_must_be_a_basename")
     if phase == "next":
         return _next_jobs(service, request, settings, stem)
+    if phase == "frequency":
+        optimization = dict(settings["optimization"])
+        if request.get("source_path") != optimization.get("path") or (
+            request.get("segment_index", optimization.get("segment_index")) != optimization.get("segment_index")
+        ):
+            raise ValueError("optimization_source_selection_mismatch")
+        if "task_id" in request:
+            optimization["task_id"] = request["task_id"]
+        mapping = settings.get("parent_atom_map", list(range(len(settings["irc"]["atomnos"]))))
+        job = _frequency_job(service, engine, version, reader, service._source, settings, optimization,
+                             mapping, stem, "ts")
+        waiting = job["status"] != "freq_ready"
+        return {"status": "ok", "result": {
+            "status": job["status"] if waiting else "inputs_ready", "engine": engine, "phase": phase,
+            "jobs": [] if waiting else [job], "source": job["optimization"], "scientifically_qualified": False,
+            **({"existing": job} if waiting else {}),
+        }}
     if phase == "paths":
         role = "transition_state"
         directions = settings.get("directions", ["forward", "reverse"])
@@ -72,18 +90,21 @@ def _parent_spec(request, settings):
     return {
         "path": request["source_path"], "task_id": request.get("task_id"),
         "segment_index": request.get("segment_index"), "expected_sha256": settings.get("expected_sha256"),
+        **{key: settings[key] for key in ("candidate_id", "expected_segment_sha256") if key in settings},
         **({"expected_trajectory_sha256": settings["expected_trajectory_sha256"]}
            if "expected_trajectory_sha256" in settings else {}),
     }
 
 
-def _read_output(service, engine, version, reader, snapshot, spec, role, settings, names=None, *,
-                 optimization_identity=None):
+def _read_output(
+    service: Any, engine: str, version: str, reader: Any, snapshot: Any, spec: dict[str, Any], role: str,
+    settings: dict[str, Any], names: dict[str, str] | None = None, *, optimization_identity: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     path = spec["path"]
     source_bytes, digest = snapshot(path)
     if spec.get("expected_sha256") not in (None, digest):
         raise ValueError("irc_preparation_source_revision_mismatch")
-    source = {"path": path, "sha256": digest, "reader": version, "role": role}
+    source: dict[str, Any] = {"path": path, "sha256": digest, "reader": version, "role": role}
     if task_id := spec.get("task_id"):
         source.update(_task_source(service, engine, task_id, path, digest, len(source_bytes)))
     selected = spec.get("segment_index")
@@ -93,6 +114,8 @@ def _read_output(service, engine, version, reader, snapshot, spec, role, setting
     if optimization_identity is not None:
         origin.append(optimization_identity)
     title = "IRC-origin-" + identity(origin)
+    if role == "optimization" and settings["phase"] == "frequency":
+        title = identity(["irc-frequency.v1", origin, settings["seed_role"], settings["electronic_model"]])
     options = {"irc_prepare": {**settings, "stems": names, "title": title}} if names is not None else {}
     if engine == "orca" and role in {"forward", "reverse"}:
         options["irc_source"] = snapshot
@@ -101,6 +124,9 @@ def _read_output(service, engine, version, reader, snapshot, spec, role, setting
         **options,
     )
     source["segment"] = record["segment"]
+    if role in ("optimization", "frequency"):
+        _verify_thermal_source(spec, {**record, "sha256": digest}, role)
+        source.update({k: spec[k] for k in ("candidate_id", "expected_segment_sha256") if k in spec})
     if "expected_trajectory_sha256" in spec and (
         not record.get("trajectory") or record["trajectory"]["sha256"] != spec["expected_trajectory_sha256"]
     ):
@@ -286,6 +312,7 @@ def _next_jobs(service, request, settings, stem):
         check_isotopes(masses, parent, parent_map)
 
     rows, evidence, sources, plans = {}, {}, {}, {}
+    frequencies = []
     for direction in directions:
         spec = outputs.get(direction)
         side = assignment[direction]
@@ -334,6 +361,15 @@ def _next_jobs(service, request, settings, stem):
             continue
         try:
             minimum_map = minimum["atom_map"]
+            if "optimization" in minimum and "path" not in minimum:
+                job = _frequency_job(service, engine, version, reader, snapshot, settings, minimum["optimization"],
+                                     minimum_map, stem, side, path_frames[-1])
+                row.update(status=job["status"], task_id=job["task_id"])
+                if job["status"] == "freq_ready":
+                    frequencies.append({**job, "direction": direction, "expected_endpoint": side})
+                else:
+                    row.update(existing=job)
+                continue
             if "optimization" in minimum:
                 target, selected, _ = _frequency_pair(
                     service, engine, version, reader, snapshot, minimum, settings,
@@ -350,7 +386,7 @@ def _next_jobs(service, request, settings, stem):
             reason = str(exc)
             row["reason"] = reason
             if (
-                side in retry_minima and minimum.get("task_id") != name
+                "path" in minimum and side in retry_minima and minimum.get("task_id") != name
                 and any(tag in reason for tag in ("termination", "stationary_point_missing"))
             ):
                 plans[direction] = ("endpoint", name, record["inputs"][direction], mapping)
@@ -360,7 +396,7 @@ def _next_jobs(service, request, settings, stem):
     result = {
         "status": "blocked", "engine": engine, "phase": "next", "source": source,
         "input_origin_marker": title, "directions": rows, "irc": handoff,
-        "jobs": [], "source_reads": len(snapshots), "scientifically_qualified": False,
+        "jobs": frequencies, "source_reads": len(snapshots), "scientifically_qualified": False,
     }
     if "single_point_model" in settings or "single_points" in settings:
         result["single_points"] = {"status": "waiting_for_endpoints"}
@@ -412,6 +448,55 @@ def _next_jobs(service, request, settings, stem):
     elif any(row["status"] == "awaiting_output" for row in rows.values()):
         result["status"] = "awaiting_output"
     return {"status": "ok", "result": result}
+
+
+def _frequency_job(
+    service: Any, engine: str, version: str, reader: Any, snapshot: Any, settings: dict[str, Any],
+    optimization: dict[str, Any], mapping: list[int], stem: str, role: str, endpoint: Any = None,
+) -> dict[str, Any]:
+    """Make an independent Freq input; the result must still establish the mode inventory."""
+    irc = settings["irc"]
+    numbers = irc["atomnos"]
+    limit = optimization.get("max_rmsd_angstrom")
+    if (not optimization.get("expected_sha256") or not optimization.get("expected_segment_sha256")
+            or type(optimization.get("segment_index")) is not int or optimization["segment_index"] < 0
+            or limit is None or not finite(limit) or limit <= 0):
+        raise ValueError("reviewed_optimization_and_frequency_rmsd_required")
+    # Generated coordinates stay in optimization order; mapping is canonical-to-printed.
+    if optimization.get("atom_map", list(range(len(numbers)))) != list(range(len(numbers))):
+        raise ValueError("generated_frequency_requires_optimization_order")
+    if "isotope_masses_amu" in irc:
+        raise ValueError("irc_seed_requires_explicit_isotope_input")
+    seed = {**settings, "phase": "frequency", "seed_role": role,
+            "spin_tolerance": irc.get("spin_tolerance", settings.get("spin_tolerance"))}
+    seed.pop("single_point_model", None)
+    record, source, tag = _read_output(service, engine, version, reader, snapshot, optimization,
+                                      "optimization", seed, {})
+    if (type(irc["charge"]) is not int or type(irc["multiplicity"]) is not int
+            or record["state"] != [irc["charge"], irc["multiplicity"]]):
+        raise ValueError("optimization_electronic_state_mismatch")
+    frame = mapped_frames(record, mapping, numbers, role)[-1]
+    if endpoint is not None:
+        scale = irc["bond_scale"]
+        if not finite(scale) or scale <= 0:
+            raise ValueError("positive_irc_bond_scale_required")
+        bonds = molecular_bonds(numbers, frame, scale)
+        if (_rmsd(numbers, endpoint, frame) > irc["max_rmsd_angstrom"]
+                or bonds != molecular_bonds(numbers, endpoint, scale)
+                or bonds != sorted(sorted(b) for b in irc["expected_bonds"][role])):
+            raise ValueError("optimized_geometry_does_not_match_irc_endpoint")
+    text = record["inputs"]["frequency"]
+    name = f"{stem}-{role}-freq-{tag[:10]}"
+    job: dict[str, Any] = dict(
+        status="blocked", task_id=name, task_family="freq", role=role, atom_map=mapping, candidate_id=tag,
+        charge=irc["charge"], multiplicity=irc["multiplicity"], electronic_model=seed["electronic_model"],
+        spin_check=check_spin(record, seed["spin_tolerance"]), optimization=optimization, source=source,
+        review_source=dict(
+            engine=engine, level="SCF" if engine == "gaussian" else "FINAL", candidate_id=tag),
+    )
+    if not _existing_attempt(service, engine, name, text, job):
+        job.update(status="freq_ready", input=service._binary(_input_name(engine, name), text.encode()))
+    return job
 
 
 def _prepare_stationary_points(
@@ -529,6 +614,7 @@ def _handoff_source(source: dict[str, Any], mapping: list[int]) -> dict[str, Any
     return {"path": source["path"], "expected_sha256": source["sha256"],
             "segment_index": source["segment"]["segment_index"], "atom_map": mapping,
             **({"expected_trajectory_sha256": source["trajectory"]["sha256"]} if "trajectory" in source else {}),
+            **{key: source[key] for key in ("candidate_id", "expected_segment_sha256") if key in source},
             **({"optimization": source["optimization"]} if "optimization" in source else {})}
 
 
@@ -537,7 +623,7 @@ def _handoff_record(source, record):
             **{k: source[k] for k in ("path", "sha256", "reader")}}
 
 
-def _task_source(service, engine, task_id, path, digest, size):
+def _task_source(service: Any, engine: str, task_id: str, path: str, digest: str, size: int) -> dict[str, Any]:
     record = service.read_task(task_id) if service.read_task else None
     if not record or record.get("output_origin") not in {"collected", "local_import"}:
         raise ValueError("irc_preparation_collected_parent_task_required")

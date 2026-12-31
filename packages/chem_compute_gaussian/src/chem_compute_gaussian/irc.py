@@ -593,6 +593,10 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
             if not high or record.get("geometry_constraints"):
                 raise ValueError("unconstrained_stationary_sp_model_required")
             candidate = {"candidate_id": settings["title"]}
+        elif settings.get("phase") == "frequency":
+            if record.get("geometry_constraints"):
+                raise ValueError("constrained_optimization_requires_review")
+            candidate = {"candidate_id": settings["title"]}
         else:
             candidate = optimized_candidate(record, seed, settings)
             record["optimized_candidate"] = candidate

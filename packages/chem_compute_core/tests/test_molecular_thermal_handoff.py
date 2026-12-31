@@ -1327,3 +1327,96 @@ def test_irc_barrier_composite_roundtrip(analysis, engine):
     wrong = call(**call(**request)["comparison_request"])
     assert wrong["runs"][1]["conformers"][-1]["reason"] == "single_point_geometry_mismatch"
     assert wrong["comparisons"][0]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_independent_frequency_from_ts_and_endpoint_optimization(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, engine)
+    request = _example(engine, "irc_barrier")
+    request["output_stem"] = f"split-{engine}"
+    settings = request["parameters"]["prepare"]
+    settings["parent_atom_map"] = [1, 0, 2]
+    settings["irc"].update(atomnos=[8, 6, 1], expected_bonds={"reactant": [[1, 2]], "product": [[0, 2]]})
+    for item in (*settings["paths"].values(), *settings["minima"].values()):
+        item["atom_map"] = [1, 0, 2]
+    settings["write_stationary_xyz"] = False
+    reviews = _example(engine, "thermal_sources")
+    spec = reviews["parameters"]["sources"][0]
+    reviews["parameters"]["sources"] = []
+    expected = {}
+    for role in ("ts", "product"):
+        path = root / f"{role}.out"
+        source = path.read_text()
+        if engine == "gaussian":
+            optimized = source.split(" Frequencies")[0].replace("def2-SVP", "def2-SVP " + (
+                "Opt=(TS,CalcFC)" if role == "ts" else "Opt"))
+            optimized += " SCF Done: E(UHF) = -112.5\nNormal termination of Gaussian\n"
+            frequency = source.replace("Optimization completed.\nStationary point found.\n", "")
+        else:
+            optimized = source.split("VIBRATIONAL FREQUENCIES")[0].replace(
+                "def2-SVP", "def2-SVP " + ("OptTS" if role == "ts" else "Opt"))
+            optimized += ("FINAL ENERGY EVALUATION AT THE STATIONARY POINT\nFINAL SINGLE POINT ENERGY -112.5\n"
+                          "OPTIMIZATION RUN DONE\n****ORCA TERMINATED NORMALLY****\n")
+            frequency = source.replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+        opt = root / f"{role}-opt.out"
+        opt.write_text(optimized)
+        expected[role] = frequency
+        reviews["parameters"]["sources"].append(dict(spec, path=opt.name))
+    summaries = call(**reviews)
+    assert summaries["source_counts"]["available"] == 2, summaries["rows"]
+    saddle, product = [dict(row["thermal_source"], max_rmsd_angstrom=.001) for row in summaries["rows"]]
+    settings["minima"]["product"] = {"optimization": product, "atom_map": [1, 0, 2]}
+    missing = call(**request)
+    assert len(missing["jobs"]) == 1, missing["directions"]
+    endpoint, = missing["jobs"]
+    assert endpoint["task_family"] == "freq" and endpoint["expected_endpoint"] == "product"
+    assert "reaction_request" not in missing and "structures" not in missing
+    manual = _example(engine, "irc_opt_frequency")
+    manual["parameters"]["prepare"]["optimization"] = saddle
+    job, = call(**manual)["jobs"]
+    assert job["role"] == "ts" and job["task_family"] == "freq"
+    assert (job["charge"], job["multiplicity"]) == (0, 2)
+    assert job["spin_check"]["observed"] is None
+    changed = deepcopy(manual)
+    changed["parameters"]["prepare"]["irc"]["multiplicity"] = 4
+    assert call(**changed)["blockers"] == ["optimization_electronic_state_mismatch"]
+    wrong = deepcopy(request)
+    wrong["parameters"]["prepare"]["minima"]["product"]["optimization"] = saddle
+    assert call(**wrong)["directions"]["forward"]["reason"] == "optimized_geometry_does_not_match_irc_endpoint"
+    for item in (endpoint, job):
+        role = item["role"]
+        assert item["atom_map"] == [1, 0, 2]
+        content = (root / item["input"]["path"]).read_text()
+        assert item["candidate_id"] in content and "Freq" in content and "0 2\n" in content
+        assert "Opt" not in content and "IRC" not in content
+        assert ("1.850000" if role == "product" else "1.400000") in content
+        path = root / f"{role}-freq.out"
+        route = next(line for line in content.splitlines() if line.startswith("#" if engine == "gaussian" else "!"))
+        title = ("\n " if engine == "gaussian" else "# ") + item["candidate_id"]
+        path.write_text(route + "\n" + title + "\n" + expected[role].split("\n", 1)[1])
+        reviews["parameters"]["sources"] = [dict(item["review_source"], path=path.name)]
+        ref = call(**reviews)["rows"][0]["thermal_source"]
+        if role == "ts":
+            request["source_path"] = ref.pop("path")
+            request["segment_index"] = ref.pop("segment_index")
+            settings.update(ref, optimization=saddle)
+        else:
+            settings["minima"]["product"].update(ref)
+    matched = call(**request)
+    assert matched["status"] == "endpoints_matched" and matched["jobs"] == [], matched
+    handoff = matched["reaction_request"]
+    report = call(**handoff)
+    assert report["status"] == "complete", report["conformers"]
+    assert report["conformers"][-1]["candidate_id"] == job["candidate_id"]
+    assert report["conformers"][-1]["optimization"]["path"] == saddle["path"]
+    assert report["conformers"][1]["candidate_id"] == endpoint["candidate_id"]
+    settings["minima"]["product"]["expected_segment_sha256"] = "0" * 64
+    wrong = call(**request)
+    assert wrong["directions"]["forward"]["reason"] == "frequency_segment_revision_mismatch"
+    assert "reaction_request" not in wrong
+    product_opt = root / product["path"]
+    product_opt.write_text(product_opt.read_text() + "\n")
+    assert call(**handoff)["reactions"][0]["status"] == "blocked"

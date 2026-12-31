@@ -13,7 +13,7 @@ import numpy as np
 from ase import Atoms
 from ase.build import minimize_rotation_and_translation
 from ase.data import chemical_symbols, covalent_radii
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import pdist
@@ -226,7 +226,9 @@ def check_isotopes(expected, record, mapping):
     return masses
 
 
-def mapped_frames(record, mapping, numbers, role):
+def mapped_frames(
+    record: dict[str, Any], mapping: list[int], numbers: list[int], role: str,
+) -> NDArray[np.float64]:
     """Apply the caller's canonical-to-printed atom map to every selected frame."""
     n = len(numbers)
     if any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n)):

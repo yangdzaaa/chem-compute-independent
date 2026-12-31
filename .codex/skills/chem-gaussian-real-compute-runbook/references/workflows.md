@@ -110,6 +110,14 @@ G16 双向路径可共用起点。仅在有明确检查点结构、原子序号�
 
 `write_stationary_xyz=true` 另在项目内写入三份带电荷、多重度与来源摘要的 ExtXYZ，路径见 `structures`。两端是经核验的优化极小值，不是 IRC 的末步坐标。只需热表时可省略该选项。
 
+只有 TS 候选优化结果时，先用 `output_summaries` 的 `include_thermal_sources:true` 核实来源。把 `thermal_source` 完整填入下例 `optimization`，另指定独立频率几何匹配容差 `max_rmsd_angstrom`，同步路径与段号。输入保留原子打印顺序、电荷、多重度和支持的溶剂，不假设成键或复用轨道。此时仅生成独立频率输入，尚不能认定为 TS。
+
+```json mcp=visualization_molecular_analysis case=irc_opt_frequency
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts-opt.out","segment_index":0,"output_stem":"split-gaussian","parameters":{"prepare":{"phase":"frequency","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"irc":{"atomnos":[8,6,1],"charge":0,"multiplicity":2},"nprocshared":1,"memory":"1GB","parent_atom_map":[1,0,2],"optimization":{"path":"ts-opt.out","segment_index":0,"expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000","expected_segment_sha256":"0000000000000000000000000000000000000000000000000000000000000000","max_rmsd_angstrom":0.001}}},"engine":"gaussian"}}
+```
+
+若 IRC 端点也只有优化，在下例 `prepare.minima.product` 或 `reactant` 仅传 `optimization` 和公共顺序到打印顺序的 `atom_map`。核对端点结构后将只生成缺失的 Freq，保留已有优化。将返回的 `jobs[].review_source` 加实际输出路径，交给 `output_summaries`。把新 `thermal_source` 合并到对应端点（保留嵌套 `optimization`）；对 TS 则用其 path、segment_index 更新顶层 source_path、segment_index，其余锁定字段放 `prepare`，保留优化引用，转 `phase:"next"`。不接受改段、改标题或优化后另一个构象。
+
 ```json mcp=visualization_molecular_analysis case=irc_barrier
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB","minima":{"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"write_stationary_xyz":true,"thermal":{"label":"transfer","temperature_k":298.15,"reference":"1atm","target":"1M","degeneracies":{"reactant":1,"ts":1,"product":1}}}},"engine":"gaussian"}}
 ```
