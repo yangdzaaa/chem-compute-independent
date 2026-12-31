@@ -97,7 +97,8 @@ def test_recovery_source_rechecked_without_repeated_reads(tmp_path, monkeypatch)
 @pytest.mark.parametrize(("tail", "dynamics"), [
     (b"", False), (b"\n 0.0  0.0  0.0\n", False), (b"\n 0.1  0.2  0.3\n", True),
 ])
-def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch, tail, dynamics):
+@pytest.mark.parametrize("collected", [False, True])
+def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch, tail, dynamics, collected):
     import shutil
 
     remote = load_mcp_module("vaspkit_remote")
@@ -123,10 +124,25 @@ def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch,
         "input_identity": {n: {"sha256": digest(v)} for n, v in inputs.items()},
         "output_identity": {"CONTCAR": {"sha256": digest(geometry + tail)}},
     }
-    script = remote.recovery_script(
-        {"remote_root": str(tmp_path)}, {} if dynamics else {"incar_overrides": {"IBRION": 2, "NSW": 90}},
-        record, old=str(parent), new=str(child),
-    )
+    source = {"remote_root": str(tmp_path)}
+    if collected:
+        project = tmp_path / "project"
+        directory = project / "calculation"
+        directory.mkdir(parents=True)
+        (directory / "POSCAR").write_bytes(poscar)
+        (directory / "CONTCAR").write_bytes(geometry + tail)
+        source.update(project_root=str(project))
+        record.update(context={"workdir": str(directory)}, output_origin="collected")
+    options = {} if dynamics else {"incar_overrides": {"IBRION": 2, "NSW": 90}}
+    options["collected_geometry"] = {"blockers": [], "verification_source": "untrusted"}
+    options["execute"] = True
+    if collected:
+        preview = remote.recovery_script(
+            source, {**options, "execute": False}, record, old=str(parent), new=str(child)
+        )
+        assert json.loads(shlex.split(preview.splitlines()[1])[2]).get("collected_geometry") is None
+    script = remote.recovery_script(source, options, record, old=str(parent), new=str(child))
+    assert "untrusted" not in script
     config = json.loads(shlex.split(script.splitlines()[1])[2])
     helpers = script.split("<<'PY'\n", 1)[1].rsplit("print(json.dumps(recover_on_cluster", 1)[0]
     namespace = {}
@@ -138,6 +154,34 @@ def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch,
 
     monkeypatch.setattr(subprocess, "run", publish)
     recover = namespace["recover_on_cluster"]
+    if collected:
+        def no_remote_ase(*args):
+            raise ImportError("no remote ASE")
+
+        namespace["compare_geometry_text"] = no_remote_ase
+        assert str(directory) not in script
+        (parent / "POSCAR").write_bytes(geometry)
+        assert recover(config)["blockers"] == ["remote_recovery_parent_input_changed:POSCAR"]
+        (parent / "POSCAR").write_bytes(poscar)
+        (parent / "CONTCAR").write_bytes(poscar)
+        assert recover(config)["blockers"] == ["remote_recovery_parent_output_changed:CONTCAR"]
+        (parent / "CONTCAR").write_bytes(geometry + tail)
+        if not tail:
+            # Matching digests still require a real geometry check.
+            other = geometry.replace(b"Cu", b"Ag")
+            for folder in (parent, directory):
+                (folder / "CONTCAR").write_bytes(other)
+            changed = dict(record, output_identity={"CONTCAR": {"sha256": digest(other)}})
+            unsafe = remote.recovery_script(source, options, changed, old=str(parent), new=str(child))
+            assert recover(json.loads(shlex.split(unsafe.splitlines()[1])[2]))["blockers"] == [
+                "structure_species_or_order_changed"
+            ]
+            for folder in (parent, directory):
+                (folder / "CONTCAR").write_bytes(geometry)
+            with pytest.raises(ValueError, match="recovery_local_geometry_outside_project"):
+                remote.recovery_script(source, options, dict(record, context={"workdir": str(parent)}),
+                                       old=str(parent), new=str(child))
+        assert not child.exists()
     assert "parent_output_changed" in recover(dict(config, contcar_hash="0" * 64))["blockers"][0]
     assert not child.exists()
     # The generated remote program must agree with the original function even
@@ -147,6 +191,15 @@ def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch,
     result = recover(config)
     assert result["status"] == "prepared", result
     assert reference["status"] == "prepared", reference
+    if collected:
+        assert result["geometry"]["verification_source"] == "hash_bound_local_pair"
+        for name in ("POSCAR", "CONTCAR"):
+            path = directory / name
+            raw = path.read_bytes()
+            path.write_bytes(raw + b" ")
+            with pytest.raises(ValueError, match="recovery_local_geometry_changed:" + name):
+                remote.recovery_script(source, options, record, old=str(parent), new=str(child))
+            path.write_bytes(raw)
     assert reference["input_identity"] == result["input_identity"]
     if dynamics:
         assert (child / "INCAR").read_bytes() == inputs["INCAR"]
@@ -162,3 +215,56 @@ def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch,
         assert result["parent_sha256"][name] == digest(data)
         assert result["input_identity"][name]["sha256"] == digest((child / name).read_bytes())
     assert recover(config)["status"] == "blocked"
+
+
+def test_remote_geometry_child_requests_own_inputs_even_with_local_output_directory(tmp_path):
+    from chem_compute_ops.project_task_store import _task_next_call
+
+    source = load_mcp_module("vasp_science_source")
+    directory = tmp_path / "child"
+    directory.mkdir()
+    outputs = ["OUTCAR", "CONTCAR", "OSZICAR", "vasprun.xml"]
+    inputs = ["INCAR", "POSCAR", "KPOINTS"]
+    remote = "/isolated/calculations/child"
+    hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in [*inputs, "POTCAR"]}
+    record = dict(
+        task_id="child", project_root=str(tmp_path), scheduler_terminal_confirmed=True,
+        context=dict(engine="vasp", task_family="relax", backend="remote", workdir=str(directory),
+                     remote_workdir=remote),
+        lineage=dict(recovery_mode="final_geometry", recovery_report={"child_sha256": hashes}),
+        operation_results=dict(recover_inputs=dict(
+            status="prepared", task_id="child", remote_workdir=remote,
+            execution_location="remote_target", readback_verified=True,
+        )),
+        input_identity={name: {"sha256": digest} for name, digest in hashes.items()},
+    )
+    def proposal():
+        return _task_next_call(record, "collect", stop_after=None)
+
+    assert proposal()["arguments"]["artifact_names"] == outputs[:2] + inputs
+    record.update(output_origin="collected", calculation_id="child-calc",
+                  retained_vasp_collection=dict(task_id="child", calculation_id="child-calc",
+                                                directory_relative="child", expected=outputs,
+                                                artifacts=[{"name": name} for name in outputs]))
+    record["operation_results"]["recover_inputs"]["task_id"] = "different"
+    assert proposal() is None
+    record["operation_results"]["recover_inputs"]["task_id"] = "child"
+    values = dict(project_root=str(tmp_path), task_id="child")
+    call = source.recovery_collection_preview(values, record)
+    assert call == {"tool": "chem_compute_project_collect", "arguments": {
+        **values, "execute": False, "artifact_names": [*outputs, *inputs],
+    }}
+    assert source.recovery_collection_preview(dict(values, source_dir="elsewhere"), record) is None
+    assert source.recovery_collection_preview(values, dict(record, scheduler_terminal_confirmed=False)) is None
+    if sys.platform != "win32":
+        (directory / "INCAR").symlink_to(directory / "absent")
+        assert source.recovery_collection_preview(values, record) is None
+        (directory / "INCAR").unlink()
+    (directory / "POSCAR").write_text("changed")
+    assert source.recovery_collection_preview(values, record) is None
+    for name in inputs:
+        (directory / name).write_text(name)
+    assert source.recovery_collection_preview(values, record) is None
+    record["lineage"] = {}
+    assert proposal()["arguments"]["artifact_names"] == outputs[:2]
+    assert source.recovery_collection_preview(values, record) is None

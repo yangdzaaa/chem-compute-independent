@@ -1046,6 +1046,10 @@ Codex 将已准备输入作为 `materials` 列表交给同一入口。例如根�
 
 可仅修改一个标签。启用覆盖时，结果须显式包含 `IBRION` 1、2 或 3 和正整数 `NSW`。省略整个 `incar_overrides` 即沿用原设置。远端执行需父作业已确认终止。预览使用 `execute=false`，远端预览只规划路径和请求参数。执行后在 `recovery_report` 查看参数前后值、理由、父输入、末态和子输入的 SHA-256 及回读状态。后续可从子任务的 `lineage.recovery_report` 取回。输入已准备不代表计算已启动或收敛。
 
+远端 VASP 几何续算可以复用父任务工作目录内的 `POSCAR` 和已回收的 `CONTCAR`。两份文件均有原始摘要时，本机按原判据检查几何，远端再逐份核对原件和输入摘要，匹配后才写子目录。回执中的 `recovery_report.geometry.verification_source=hash_bound_local_pair` 表示使用了这条路径。缺少本机文件时仍需远端有 ASE 和 NumPy。遇到 `recovery_local_geometry_changed` 时保留改动，先核对文件来源和任务版本，避免直接覆盖或重复提交。
+
+续算子任务仅在远端生成输入时，任务卡建议同时回收子任务的 `INCAR`、`POSCAR`、`KPOINTS`。显式文件列表仍按原范围处理。若只取了输出，评估可能提示缺少输入。确认返回的 `next_call` 预览后，对同一任务按原授权把 `execute` 改为 `true` 补回收并重评，不复制父任务输入。要检查跨段结构演化，可另用 `scientific_spec.parent_path` 指定已核实的最初结构。以它判定变化时，`endpoint_identity.comparison_reference=parent_path`，`reference_sha256` 指明参照。`geometry.surface_contact` 仍描述子任务本段，完整轨迹中已发生的脱附或迁移不能作为原位吸附成功的依据。
+
 
 ### 已有轨迹的归一化 RDF
 

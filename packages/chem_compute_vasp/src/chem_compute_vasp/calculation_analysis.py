@@ -1128,7 +1128,6 @@ def assess_directory(
                                        allow_cell_change=allow_cell_change)
         actual["input_frozen_max_displacement_ang"] = actual.get("frozen_max_displacement_ang")
         actual["additional_reference"] = geometry
-        actual["blockers"].extend(geometry["blockers"])
         geometry = actual
     if missing_endpoint:
         geometry["blockers"].append("scientific_output_missing:CONTCAR")
@@ -1138,8 +1137,20 @@ def assess_directory(
         geometry, spec, has_site_reference=stage == "relax" or (reference != current and not bind_transfer),
     )
     if "additional_reference" in geometry:
+        # Classify each comparison before combining its blockers. A migration
+        # before a restart must not turn into an intact final segment.
         extra = classify_endpoint(geometry["additional_reference"], spec)
-        if endpoint["retain_original_label"] is True and extra["retain_original_label"] is not True:
+        lost_before_restart = (
+            not endpoint["changes"]
+            and endpoint["evidence_gaps"] == ["surface_contact_reference_unbound"]
+            and geometry["blockers"] == ["surface_contact_reference_unbound"]
+            and extra["classification"] == "desorbed" and not extra["evidence_gaps"]
+            and extra["geometry_blockers"] == ["surface_contact_desorbed"]
+        )
+        geometry["blockers"].extend(extra["geometry_blockers"])
+        if lost_before_restart or (
+            endpoint["retain_original_label"] is True and extra["retain_original_label"] is not True
+        ):
             endpoint = extra
             endpoint["comparison_reference"] = "parent_path"
     comparison_source = original_poscar if stage == "relax" and "comparison_reference" not in endpoint else reference

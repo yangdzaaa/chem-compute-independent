@@ -634,7 +634,7 @@ def align(rows, *, allow_pending_references=False):
                 electronic_checks(ml, dft),
                 dft_convergence="reported" if dft.get("converged") is True else "unverified",
             )
-            reason = frame_state_issue(ml, dft)
+            reason = frame_state_issue(ml, dft, endpoint=row.get("endpoint") is True)
             if reason:
                 if not descriptive_comparison(reason, dft):
                     raise ValueError(reason)

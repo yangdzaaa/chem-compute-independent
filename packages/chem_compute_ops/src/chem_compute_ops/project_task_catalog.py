@@ -182,6 +182,11 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "recovery_mode": {
                         "type": "string",
                         "enum": ["original", "final_geometry", "electronic"],
+                        "description": (
+                            "For remote VASP final_geometry, a collected POSCAR/CONTCAR pair can be "
+                            "checked locally against the recorded hashes. The target must match both "
+                            "files before preparing a new directory. Inspect recovery_report.geometry."
+                        ),
                     },
                     "electronic_restart_mode": {
                         "type": "string",

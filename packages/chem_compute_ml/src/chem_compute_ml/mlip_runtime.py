@@ -355,6 +355,8 @@ def tools() -> list[ToolSpec]:
                 "requires force_basis=raw on both sides for DFT ranking. In aligned_frames set "
                 "mask_basis=cartesian or direct for partial constraints. Active-only pairs are "
                 "checked against the allowed subspace and excluded from raw comparisons. "
+                "Keep optimizer_steps and optimizer_converged on ML endpoints. Without true "
+                "convergence, an optimizer record supports geometry only. "
                 "Conflicting source or SCF flags prevent a DFT "
                 "comparison. For screens they leave the label unverified. Use real family IDs for calibration."
             ),

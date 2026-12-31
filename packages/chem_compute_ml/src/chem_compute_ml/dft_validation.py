@@ -226,6 +226,7 @@ def electronic_checks(
 
 def frame_state_issue(
     ml: Mapping[str, object], dft: Mapping[str, object], *, require_metadata: bool = True,
+    endpoint: bool = False,
 ) -> str | None:
     """Check declared state even for descriptive comparisons of legacy frame pairs."""
     if issue := prediction_element_issue(ml):
@@ -249,6 +250,10 @@ def frame_state_issue(
     for field, status in checks.items():
         if status in ("invalid", "mismatched"):
             return status + "_" + field
+    # A stopped MLIP trajectory still describes a geometry and can supply
+    # same-frame forces. It cannot attest to the optimized endpoint.
+    if endpoint and ("optimizer_steps" in ml or "optimizer_converged" in ml) and ml.get("optimizer_converged") is not True:
+        return "unverified_ml_endpoint_convergence"
     if checks.get("magnetic_state") == "uncontrolled":
         return "unverified_magnetic_state"
     for field, status in checks.items():
@@ -267,6 +272,7 @@ def withhold_endpoint_scores(metrics):
 
 def descriptive_comparison(issue, dft):
     return issue in {
+        "unverified_ml_endpoint_convergence",
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
         "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",
     } or (
@@ -1475,7 +1481,9 @@ def validate_predictions(data):
             if not isinstance(row, dict):
                 raise ValueError("invalid_comparison_frame")
             metrics = compare_frame(row)
-            issue = frame_state_issue(row["ml"], row["dft"], require_metadata=False)
+            issue = frame_state_issue(
+                row["ml"], row["dft"], require_metadata=False, endpoint=row.get("endpoint") is True,
+            )
             if issue:
                 if row.get("endpoint"):
                     withhold_endpoint_scores(metrics)

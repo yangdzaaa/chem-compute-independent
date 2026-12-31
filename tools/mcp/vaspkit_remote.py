@@ -413,6 +413,37 @@ def _recovery_zip(*iterables, strict=False):
         yield row
 
 
+def _collected_geometry_check(source, record, config):
+    """Check the exact parent bytes locally when the job already has a collected endpoint."""
+    from servers.authorization import assert_no_reparse_path
+
+    directory = (record.get("context") or {}).get("workdir")
+    if not directory or not source.get("project_root") or record.get("output_origin") != "collected":
+        return None
+    expected = {"POSCAR": config["parent_hashes"].get("POSCAR"), "CONTCAR": config["contcar_hash"]}
+    if not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d) for d in expected.values()):
+        return None
+    root = Path(source["project_root"]).resolve()
+    folder = root / directory
+    if ".." in folder.parts or not folder.is_relative_to(root):
+        raise ValueError("recovery_local_geometry_outside_project")
+    texts = {}
+    for name, digest in expected.items():
+        path = folder / name
+        assert_no_reparse_path(root, path)
+        if not path.exists():
+            return None
+        data = _read_source(folder, name)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("recovery_local_geometry_changed:" + name)
+        texts[name] = data.decode("utf-8")
+    try:
+        check = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], config["spec"])
+    except ImportError:
+        return None  # Retain the remote reader on clients without the science dependencies.
+    return dict(check, verification_source="hash_bound_local_pair", source_sha256=expected)
+
+
 def recovery_script(source, arguments, record, *, old, new):
     spec = dict(source.get("scientific_spec") or {})
     if spec.get("frozen_parent_path"):
@@ -456,6 +487,9 @@ def recovery_script(source, arguments, record, *, old, new):
         .get("sha256", "").removeprefix("sha256:"),
         "incar_overrides": relaxation_overrides(arguments),
     }
+    # Never accept an asserted check from MCP arguments or a previous assessment.
+    if arguments.get("execute") is True:
+        config["collected_geometry"] = _collected_geometry_check(source, record, config)
     helpers = remote_python_functions(
         _recovery_zip,
         _read_single_vasp,
@@ -664,9 +698,12 @@ def recover_on_cluster(config):
         settings = incar_values(contents["INCAR"].decode("utf-8"))
         if settings.get("ISTART", "0") != "0" or settings.get("ICHARG", "2") != "2":
             raise ValueError("geometry_restart_requires_explicit_fresh_electronic_start")
-        reference = original.decode("utf-8")
         current = geometry.decode("utf-8")
-        check = compare_geometry_text(reference, current, config["spec"])
+        check = config.get("collected_geometry")
+        if check is None:
+            check = compare_geometry_text(original.decode("utf-8"), current, config["spec"])
+        elif check["source_sha256"] != {"POSCAR": hashes["POSCAR"], "CONTCAR": source_hash}:
+            raise ValueError("remote_recovery_geometry_binding_changed")
         if check["blockers"]:
             return {"status": "blocked", "blockers": check["blockers"], "geometry": check}
         # Keep the full parent digest, but stage geometry alone for non-MD restarts.

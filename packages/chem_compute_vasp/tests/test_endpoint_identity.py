@@ -126,6 +126,29 @@ def test_identity_does_not_imply_convergence(tmp_path, force, scf, missing):
     assert result["original_species_energy_ev"] is None
 
 
+@pytest.mark.parametrize("start_z", [2, 6])
+def test_full_relaxation_keeps_contact_loss_even_after_restart(tmp_path, start_z):
+    _prepare(tmp_path, _rows(z=7))
+    parent = tmp_path / "parent.vasp"
+    parent.write_text(_poscar(_rows()))
+    (tmp_path / "POSCAR").write_text(_poscar(_rows(z=start_z)))
+    result = assess_directory(tmp_path, dict(_profile(), parent_path=str(parent)))
+    identity = result["endpoint_identity"]
+    assert identity["classification"] == "desorbed"
+    assert identity["reference_sha256"] == hashlib.sha256(parent.read_bytes()).hexdigest()
+    assert result["numerical_convergence"] == {"electronic": True, "ionic": True}
+    assert result["endpoint_structure"]["reusable_as_new_structure"]
+    assert not result["original_species_metric_eligible"]
+    if start_z == 6:
+        assert result["geometry"]["surface_contact"]["state"] == "reference_unbound"
+        assert identity["comparison_reference"] == "parent_path"
+        assert "surface_contact_reference_unbound" in result["blockers"]
+        assert assess_directory(tmp_path, _profile())["endpoint_identity"]["classification"] == "not_evaluated"
+        parent.write_text(_poscar(_rows(z=6)))
+        unknown = assess_directory(tmp_path, dict(_profile(), parent_path=str(parent)))
+        assert unknown["endpoint_identity"]["classification"] == "not_evaluated"
+
+
 def test_different_reference_does_not_hide_migration_or_frame_mismatch(tmp_path):
     _prepare(tmp_path, _rows(4))
     other = tmp_path / "different"
@@ -133,6 +156,13 @@ def test_different_reference_does_not_hide_migration_or_frame_mismatch(tmp_path)
     result = assess_directory(tmp_path, dict(_profile(), parent_path=str(other)))
     assert result["endpoint_identity"]["classification"] == "coordination_migration"
     assert result["geometry"]["additional_reference"]["surface_contact"]["state"] == "retained"
+    (tmp_path / "POSCAR").write_text(_poscar(_rows(4)))
+    other.write_text(_poscar(_rows()))
+    earlier = assess_directory(tmp_path, dict(_profile(), parent_path=str(other)))
+    assert earlier["endpoint_identity"]["classification"] == "coordination_migration"
+    assert earlier["endpoint_identity"]["comparison_reference"] == "parent_path"
+    assert not earlier["original_species_metric_eligible"]
+    (tmp_path / "POSCAR").write_text(_poscar(_rows()))
     (tmp_path / "CONTCAR").write_text(_poscar(_rows()))
     stale = assess_directory(tmp_path, _profile())
     assert "relaxation_final_force_geometry_mismatch" in stale["blockers"]

@@ -468,7 +468,11 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
         spec = vasp_review_spec(record, {})
         if context["task_family"] == "static" or spec.get("require_vasprun_xml") is True:
             names.append("vasprun.xml")
-        if not context.get("workdir"):
+        try:
+            remote_child = remote_vasp_recovery_hashes(record)
+        except ValueError:
+            return None
+        if remote_child or not context.get("workdir"):
             names.extend(("INCAR", "POSCAR", "KPOINTS"))
         return {
             "tool": "chem_compute_project_collect",
@@ -1861,12 +1865,9 @@ def remote_geometry_context(context: JsonDict) -> JsonDict:
     return {**{k: v for k, v in context.items() if k not in inherited}, "input_file": "POSCAR"}
 
 
-def _restored_context(record: JsonDict) -> JsonDict:
-    """Restore an unsubmitted recovery without inheriting its parent's input or script."""
-    context: JsonDict = record.get("context", {})
-    key = "reviewed_slurm_script_sha256"
-    if record.get("job_ids") or record.get("submission_uncertain"):
-        return context
+def remote_vasp_recovery_hashes(record: JsonDict) -> JsonDict | None:
+    """A remote-only restart can have a local output directory without any inputs."""
+    context = record.get("context") or {}
     plan = record.get("preparation_plan") or {}
     receipt = (record.get("operation_results") or {}).get("recover_inputs") or {}
     lineage = record.get("lineage") or {}
@@ -1889,6 +1890,20 @@ def _restored_context(record: JsonDict) -> JsonDict:
                    for name, digest in hashes.items())
         ):
             raise ValueError("recovery_input_identity_mismatch")
+        return hashes
+    return None
+
+
+def _restored_context(record: JsonDict) -> JsonDict:
+    """Restore an unsubmitted recovery without inheriting its parent's input or script."""
+    context: JsonDict = record.get("context", {})
+    key = "reviewed_slurm_script_sha256"
+    if record.get("job_ids") or record.get("submission_uncertain"):
+        return context
+    plan = record.get("preparation_plan") or {}
+    hashes = remote_vasp_recovery_hashes(record)
+    if hashes:
+        remote = context["remote_workdir"]
         return {
             **remote_geometry_context(context),
             "remote_input_sources": {name: str(PurePosixPath(remote) / name) for name in hashes},

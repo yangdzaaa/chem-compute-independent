@@ -277,6 +277,11 @@ def test_paired_holdout_and_failure():
     assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "insufficient_evidence"
     for run in plan["runs"]:
         run.update(result_id=run["pair_id"])
+    pending = evaluate_pairs(plan)["comparisons"][1]
+    assert pending["decision"] == "insufficient_evidence"
+    assert "missing_hardware_receipts" in pending["decision_reasons"]
+    for run in plan["runs"]:
+        run.update(hardware="fixture-cpu")
     assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "prioritize_preoptimization_test"
     for run in plan["runs"]:
         run["result_id"] = run["pair_id"] if run["arm"] == "A" else "duplicate"

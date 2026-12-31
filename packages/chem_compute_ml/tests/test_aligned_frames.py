@@ -1619,6 +1619,43 @@ def test_independent_endpoint_metrics_require_typed_observations_in_both_routes(
         assert result["bond_length_angstrom_error"] == pytest.approx(0.1)
 
 
+def test_optimizer_state_limits_endpoint_scoring_without_losing_frame_evidence(call):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    direct = batch()["aligned_frames"][0]
+    direct["ml"].update(optimizer_steps=5, optimizer_converged=False)
+    # Force comparison is on the same input, not a claim about the final basin.
+    assert "groups" in validate_predictions({"frames": [direct]})["frames"][0]
+    assert "groups" in call(dict(result_rows=[], aligned_frames=[direct]))["aligned"]["frames"][0]
+    row = deepcopy(direct)
+    row.update(endpoint=True, stable_substrate=[0])
+    row["ml"].update(site="top", dissociated=False, dft_settings_hash="pbe", dft_single_point_ev=1.0)
+    row["dft"].update(site="top", dissociated=False, independent_label=True)
+    rows = []
+    for idx, flag in enumerate([False, None, 1, "false", True]):
+        item = deepcopy(row)
+        item.update(candidate_id=f"state-{idx}")
+        item["ml"]["optimizer_converged"] = flag
+        rows.append(item)
+    omitted = deepcopy(row)
+    omitted["candidate_id"] = "missing"
+    del omitted["ml"]["optimizer_converged"]
+    rows.insert(0, omitted)
+    matrix = validate_predictions({"frames": rows})
+    panel = call(dict(result_rows=[], aligned_frames=rows))["aligned"]
+    assert matrix["independent_endpoints"]["site_correct"] == {"n": 1, "accuracy": 1.0}
+    for report in (matrix, panel):
+        *excluded, accepted = report["frames"]
+        assert accepted["site_correct"] and accepted["dissociated_correct"]
+        assert accepted["dft_relaxation_drop_ev"] == pytest.approx(1.0)
+        assert len(excluded) == 5
+        for frame in excluded:
+            assert frame["status"] == "geometry_only"
+            assert frame["reason"] == "unverified_ml_endpoint_convergence"
+            assert frame["rmsd_angstrom"] == accepted["rmsd_angstrom"]
+            assert frame["dft_relaxation_drop_ev"] is frame["site_correct"] is frame["dissociated_correct"] is None
+
+
 def test_endpoint_translation_crossing_periodic_seam(call):
     row = batch()["aligned_frames"][0]
     row.update(endpoint=True, stable_substrate=[0, 1])

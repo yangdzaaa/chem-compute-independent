@@ -1234,7 +1234,20 @@ class _ProjectVaspActions:
 
     def assess(self, arguments):
         values, record = hydrate_task(arguments)
-        result, _, _, binding, _ = self.assess_source(values, record)
+        try:
+            result, _, _, binding, _ = self.assess_source(values, record)
+        except ValueError as exc:
+            if str(exc) not in {
+                "scientific_input_missing_or_symlink:" + name for name in ("INCAR", "POSCAR", "KPOINTS")
+            }:
+                raise
+            from vasp_science_source import recovery_collection_preview
+
+            preview = recovery_collection_preview(values, record)
+            if preview is None:
+                raise
+            return {"status": "blocked", "blockers": [str(exc)], "next_call": preview,
+                    "scientific_qualification_passed": False}
         result["scientific_qualification_passed"] = (
             binding is not None and result.get("status") == "accepted"
         )
@@ -1988,7 +2001,10 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_vasp_assess",
-            "Check convergence, fixed single-point geometry and sampling, frozen parent, bonds, hydrogen owners and local frequency corrections using a versioned project method.",
+            "Check convergence, fixed single-point geometry and sampling, frozen parent, bonds, hydrogen owners "
+            "and local frequency corrections using a versioned project method. For remote restarts missing "
+            "collected inputs, inspect next_call for a collection preview. Use scientific_spec.parent_path "
+            "for a separate comparison to a verified initial structure across restart segments.",
             object_schema(
                 {
                     **common,

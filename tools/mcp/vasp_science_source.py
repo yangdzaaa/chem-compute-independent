@@ -49,6 +49,52 @@ def original_input_digest(record, name):
     return digest
 
 
+def recovery_collection_preview(values, record):
+    """Suggest a bounded collection without changing an explicit output-only request."""
+    from chem_compute_ops.project_task_store import remote_vasp_recovery_hashes
+
+    if not record or values.get("source_dir") or record.get("scheduler_terminal_confirmed") is not True:
+        return None
+    binding = record.get("retained_vasp_collection") or {}
+    if (
+        record.get("output_origin") != "collected"
+        or binding.get("task_id") != values.get("task_id") or record.get("task_id") != values.get("task_id")
+        or binding.get("calculation_id") != record.get("calculation_id")
+    ):
+        return None
+    names = binding.get("expected") or []
+    if (
+        not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names)
+        or "POTCAR" in names or set(names) != {a.get("name") for a in binding.get("artifacts") or []}
+    ):
+        return None
+    try:
+        hashes = remote_vasp_recovery_hashes(record)
+        if not hashes:
+            return None
+        project = Path(record["project_root"])
+        folder = _project_path(project, record["context"]["workdir"])
+        if folder != _project_path(project, binding["directory_relative"]):
+            return None
+        inputs = ("INCAR", "POSCAR", "KPOINTS")
+        missing = False
+        for name in inputs:
+            path = _project_path(project, folder / name)
+            if not path.exists():
+                missing = True
+            elif _hash(project, path) != hashes[name]:
+                return None
+        if not missing:
+            return None
+    except (ValueError, OSError, KeyError):
+        return None
+    return {
+        "tool": "chem_compute_project_collect",
+        "arguments": {"project_root": str(project), "task_id": record["task_id"],
+                      "execute": False, "artifact_names": list(dict.fromkeys((*names, *inputs)))},
+    }
+
+
 def _read_stable_text(project, path):
     path = _project_path(project, path)
     if path.is_symlink() or not path.is_file():
