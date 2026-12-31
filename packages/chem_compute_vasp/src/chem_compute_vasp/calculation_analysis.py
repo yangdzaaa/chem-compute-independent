@@ -917,6 +917,41 @@ def _check_relaxation_geometry(
     return blockers
 
 
+def terminal_geometry_review(
+    outcar: JsonDict, step: JsonDict, incar: dict[str, str], original: str, final: str
+) -> JsonDict | None:
+    """Only a terminal ionic stop ties CONTCAR to the evaluated force table.
+
+    An interrupted or step-limited optimizer may have proposed a new geometry.
+    Never reject that trial merely for differing from its preceding force frame.
+    """
+    settings = outcar.get("ionic_settings") or {}
+    if (
+        not outcar.get("completed") or not outcar.get("source_unchanged")
+        or outcar.get("truncated") or outcar.get("run_header_count", 0) > 1
+        or not step.get("ionic_accuracy_reached") or not step.get("force_table_complete")
+        or not step.get("force_table_is_final")
+        or str(settings.get("IBRION", incar.get("IBRION"))) not in {"1", "2", "3"}
+        or str(settings.get("NSW", incar.get("NSW"))) == "0" or "IMAGES" in incar
+    ):
+        return None
+    frame = dict(step)
+    try:
+        variable = variable_cell(incar)
+        issues = compare_geometry_text(original, final, {}, allow_cell_change=variable)["blockers"]
+        issues.extend(_check_relaxation_geometry(frame, original, final, allow_cell_change=variable))
+    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
+        issues = ["relaxation_final_force_geometry_unavailable"]
+    return {
+        "status": "needs_review" if issues else "matched",
+        "blockers": issues,
+        **{key: frame.get(key) for key in (
+            "ionic_iteration", "force_table_line", "cell_source", "position_tolerance_ang",
+            "max_position_delta_ang", "max_position_delta_atom_1based",
+        )},
+    }
+
+
 def static_mode_blockers(settings: JsonDict, source: str) -> list[str]:
     return [
         f"static_{source}_setting_mismatch:{key}"

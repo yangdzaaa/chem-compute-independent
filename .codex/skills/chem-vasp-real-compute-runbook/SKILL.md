@@ -385,6 +385,17 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 {"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run"}}
 ```
 
+只看进展时可用短报，省去逐步电子日志和原子坐标。仍按完整文件判断。
+
+```json mcp=vasp_recovery_advice case=relax_progress
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run","compact":true}}
+```
+
+- 看 `diagnosis.iteration_limits`。旧 `nelm_limit_contacts` 是 OSZICAR 全部可解析周期，可能包含未结束的步。对照 `pending_electronic_steps` 与 OUTCAR 当前连续完整力表的 `force_frame_nelm_contacts`、`force_frame_explicit_scf_failures`、`force_frame_unknown_scf`。碰到 [NELM](https://vasp.at/wiki/index.php/NELM) 上限不代表未收敛；起步或输出未闭合时，先核实作业状态，再看下次更新。
+- 短报的 `diagnosis.trajectory_health.recent_force_frames` 最多五行。看移动原子和活动力峰值的序号（从 1 起）、位移、力与 SCF，结合 `progress` 复核震荡。不要拿冻结原子的总力替代活动力。需要完整轨迹时省略 `compact`。`restart_eligible` 仅表示有候选续算文件，不表示已停机或应重启。
+
+普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。若数值已收敛但结构不符，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。
+
 先看 `diagnosis.trajectory_health.current_segment_has_frames`，再读最后一段 `progress` 的连续活动力、位移、电子收敛和耗时。`trajectory_advice` 只供复核，不自动停算。`remaining_steps.unused_nsw_after_complete_step` 是 NSW 余量。`observed_converged` 和 `retrospective_only` 只在核实终点后回算，不能用于预测。缺少独立验证时 `prediction_interval=null`。
 
 按需估计剩余离子步数时，先为同一抽样过程的独立初态固定分组。用各历史作业 `diagnosis.outcar_summary.source_sha256` 替换示例摘要，`sibling` 仅填与当前工作目录同级的目录名。旋转、同元素原子换序、同源构型和续算沿用一个 `parent_id`，每个母体最多选一条轨迹，保留失败和未完成记录。任何一组缺少有效终点时不拿其他结果补位。没有可比历史就省略 `step_forecast`。

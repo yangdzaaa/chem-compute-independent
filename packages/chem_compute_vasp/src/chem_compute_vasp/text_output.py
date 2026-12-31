@@ -633,6 +633,9 @@ def outcar_collector(
             summary["final_ionic_step"] = relaxation.result(forces)
             if include_final_force_vectors and forces.latest_complete:
                 summary["final_ionic_step"]["forces_ev_per_angstrom"] = forces.last
+        elif relaxation is not None and (health_options or {}).get("_review_terminal_geometry"):
+            # Diagnostics need final coordinates without limiting the force history.
+            summary["_terminal_frame"] = relaxation.result(forces)
         if relaxation is not None and capture_initial_geometry:
             summary["initial_geometry"] = {
                 "cell_ang": relaxation.input_cell,

@@ -162,7 +162,7 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
     if "WAVECAR" in files:
         incar_edits.append("set ISTART = 1 when reusing wavefunction")
     if advice["failure_class"] == "electronic_nonconvergence":
-        incar_edits.extend(["increase NELM", "review ALGO/AMIX/BMIX"])
+        incar_edits.append("review final residuals against EDIFF and NELM before changing SCF settings")
     if "zbrent_fatal_error" in advice["markers"]:
         incar_edits.extend(["reduce POTIM", "review IBRION and starting geometry"])
     return {
@@ -656,6 +656,25 @@ def choose_restart_action(
     ):
         if not valid_contcar(workdir):
             return "blocked_for_manual_review", ["invalid_contcar_or_changed_constraints"]
+        if classification.get("outcar_completed") and classification.get("reached_required_accuracy"):
+            from chem_compute_vasp.calculation_analysis import (
+                incar_values,
+                terminal_geometry_review,
+            )
+            from chem_compute_vasp.text_output import stream_outcar_summary
+
+            try:
+                log = stream_outcar_summary(workdir / "OUTCAR", capture_relaxation_step=True)
+                incar = workdir / "INCAR"
+                review = terminal_geometry_review(
+                    log, log.get("final_ionic_step") or {},
+                    incar_values(incar.read_text()) if incar.is_file() else {},
+                    (workdir / "POSCAR").read_text(), (workdir / "CONTCAR").read_text(),
+                )
+            except (OSError, ValueError):
+                return "blocked_for_manual_review", ["terminal_geometry_review_unavailable"]
+            if review and review["blockers"]:
+                return "blocked_for_manual_review", review["blockers"]
         return "continue_from_contcar", []
     if (
         mode in {"clean_failed_start", "auto"}
@@ -787,10 +806,50 @@ def inspect_checkpoints(
     return results
 
 
+def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
+    """Project already computed evidence; never recompute advice on a clipped tail."""
+    health = diagnosis.get("trajectory_health") or {}
+    segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
+    rows = diagnosis["iteration_limits"]["outcar_contiguous_force_frames"]
+    recent = segment["frames"][-min(rows, 5):] if rows else []
+    outcar = diagnosis.get("outcar_summary") or {}
+    oszicar = diagnosis.get("oszicar_summary") or {}
+    return {
+        **{key: diagnosis[key] for key in (
+            "failure_class", "convergence", "suggested_next_action", "iteration_limits",
+            "structure_issues", "terminal_geometry_review",
+        )},
+        "outcar_summary": {key: outcar.get(key) for key in (
+            "completed", "source_sha256", "source_unchanged", "run_header_count", "truncated",
+        )},
+        "oszicar_summary": {
+            "source_sha256": (oszicar.get("electronic_history") or {}).get("source_sha256"),
+            "last_electronic_step": oszicar.get("last_electronic_step"),
+        },
+        "trajectory_health": {
+            **{key: health.get(key) for key in (
+                "current_segment_has_frames", "latest_frame_confirmed", "endpoint_scf_converged",
+                "remaining_steps", "complete_steps", "last_scf_converged_step", "warning_counts",
+            )},
+            "parameters": segment.get("parameters"),
+            "progress": segment.get("progress"),
+            "trailing_failed_streak": (segment.get("scf_history") or {}).get("trailing_failed_streak"),
+            "recent_force_frames": [
+                {key: row.get(key) for key in (
+                    "ionic_iteration", "scf_iterations", "scf_converged", "active_max_force_ev_per_ang",
+                    "active_max_force_atom_1based", "max_force_ev_per_ang", "max_displacement_ang",
+                    "max_displacement_atom_1based", "move_cosine", "energy_change_ev", "wall_seconds", "bond_distances_ang",
+                )}
+                for row in recent
+            ],
+        },
+    }
+
+
 def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
-    step_forecast: JsonDict | None = None,
+    step_forecast: JsonDict | None = None, compact: bool = False,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -820,17 +879,13 @@ def vasp_recovery_advice(
     markers = set((diagnosis.get("outcar_summary") or {}).get("error_markers") or [])
     markers.update((diagnosis.get("stderr_summary") or {}).get("markers") or [])
     recommendations = []
-    if failure_class == "electronic_nonconvergence" or (diagnosis.get("outcar_summary") or {}).get(
-        "nelm_reached"
-    ):
-        recommendations.extend(
-            [
-                "increase NELM and verify EDIFF is not unrealistically strict",
-                "try ALGO = Normal or All after Fast/RMM-DIIS instability",
-                "tune AMIX/BMIX or use smaller mixing for difficult metallic/slab systems",
-                "restart from CHGCAR with ICHARG = 1 when charge density is trustworthy",
-            ]
+    if failure_class == "electronic_nonconvergence":
+        recommendations.append(
+            "Check the last failed SCF against EDIFF and NELM. Compare energy and eigenvalue "
+            "changes across cycles before changing the solver or mixing."
         )
+    elif failure_class == "earlier_electronic_nonconvergence":
+        recommendations.append("Review earlier failed SCF steps separately from the recovered endpoint.")
     if "zbrent_fatal_error" in markers:
         recommendations.extend(
             [
@@ -862,7 +917,7 @@ def vasp_recovery_advice(
     ]
     stderr_markers = set((diagnosis.get("stderr_summary") or {}).get("markers") or [])
     restart_blocking_markers = stderr_markers - {"walltime_stop", "slurm_cancelled"}
-    geometry_valid = "CONTCAR" in files and valid_contcar(workdir)
+    geometry_valid = "CONTCAR" in files and not diagnosis.get("structure_issues") and valid_contcar(workdir)
     health = diagnosis.get("trajectory_health") or {}
     trajectory = recovery_assessment(diagnosis, stdout=workdir / "vasp.out")
     if bonds and adsorbate_indices_1based:
@@ -921,12 +976,26 @@ def vasp_recovery_advice(
             0,
             "do not copy invalid or unavailable CONTCAR; check the last complete SCF-converged geometry against POSCAR before reuse",
         )
-    if restart_mode == "geometry_only":
-        recommendations.insert(0, "Use verified geometry with a fresh electronic start.")
-    elif any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
+    if any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
         recommendations.insert(0, "Exclude invalid checkpoints from the restart.")
+    limits = diagnosis["iteration_limits"]
+    if failure_class in {"partial_progress", "unknown"} and not markers and not diagnosis.get("structure_issues"):
+        if limits["force_frame_explicit_scf_failures"]:
+            recommendations.insert(0, "Review failed SCF frames before interpreting force trends or changing the optimizer.")
+        elif limits["pending_electronic_steps"] or limits["outcar_contiguous_force_frames"]:
+            recommendations.insert(
+                0, "Check job activity and compare the next ionic footer and force table. "
+                "A NELM contact alone does not prove electronic failure or a stalled job.",
+            )
+    elif failure_class == "converged":
+        recommendations.insert(0, "Review final geometry and method for acceptance, not an automatic restart.")
+    if restart_mode == "geometry_only" and failure_class != "converged":
+        recommendations.append(
+            "Only after termination and geometry review, consider a fresh electronic start if continuation is needed."
+        )
     recovery_evidence = {
         "contcar_structure_and_constraints_valid": geometry_valid,
+        "terminal_geometry_review": diagnosis.get("terminal_geometry_review"),
         "observed_artifacts_only": True,
         "observed_mode_before_integrity_checks": observed_mode,
         "electronic_checkpoints": checkpoints,
@@ -953,7 +1022,7 @@ def vasp_recovery_advice(
         "missing_restart_artifacts": missing_restart_artifacts,
         "recommendations": recommendations
         or ["inspect OUTCAR/OSZICAR/vasp.err manually; no specific recovery rule matched"],
-        "diagnosis": diagnosis,
+        "diagnosis": _compact_diagnosis(diagnosis) if compact else diagnosis,
     }
 
 

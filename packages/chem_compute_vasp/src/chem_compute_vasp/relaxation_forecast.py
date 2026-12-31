@@ -105,6 +105,10 @@ def observation(
     segment = segments[0]
     progress = segment["progress"]
     step = progress.get("last_iteration")
+    if {"relaxation_outcar_input_geometry_mismatch", "relaxation_outcar_input_cell_mismatch"}.intersection(
+        diagnosis.get("structure_issues") or ()
+    ):
+        raise ValueError("trajectory_input_mismatch")
     if (not step or progress["first_iteration"] != 1 or step != progress["observed_steps"]
             or step != health.get("complete_steps") or step != out.get("last_ionic_iteration")
             or not health.get("latest_frame_confirmed") or not progress.get("scf_confirmed")

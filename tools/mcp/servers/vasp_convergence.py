@@ -10,6 +10,7 @@ from chem_compute_vasp.calculation_analysis import (
     check_executed_method,
     incar_values,
     recovered_force_endpoint,
+    terminal_geometry_review,
 )
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.execution_settings import OutcarSettings
@@ -445,7 +446,8 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
             {
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
-                "_health_options": {**arguments, "_all_imaginary_modes": True},
+                "_health_options": {**arguments, "_all_imaginary_modes": True,
+                                    "_review_terminal_geometry": contcar_path.is_file()},
                 "_capture_site_geometry": arguments.get("_capture_site_geometry"),
                 "_forecast_initial_geometry": arguments.get("_forecast_initial_geometry"),
                 "_require_observed_lattice": variable_cell(incar),
@@ -462,14 +464,19 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     stderr_summary = parse_vasp_stderr(err_path) if err_path.is_file() else None
     contcar_summary = None
     structure_issues = []
+    geometry_review = None
+    terminal_frame = (outcar or {}).pop("_terminal_frame", None) or (outcar or {}).get("final_ionic_step")
     if contcar_path.is_file():
         from chem_compute_vasp.parse import collected_structure_issues
 
         poscar = Path(arguments["poscar"]) if arguments.get("poscar") else contcar_path.with_name("POSCAR")
         text = contcar_path.read_text(encoding="utf-8", errors="replace")
-        structure_issues = collected_structure_issues(
-            text, poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
-        )
+        original = poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
+        structure_issues = collected_structure_issues(text, original)
+        if outcar and terminal_frame and original and not structure_issues:
+            geometry_review = terminal_geometry_review(outcar, terminal_frame, incar, original, text)
+            if geometry_review:
+                structure_issues.extend(geometry_review["blockers"])
         summary = parse_poscar_summary_text(text)
         if summary and not structure_issues:
             contcar_summary = {"path": str(contcar_path), **summary}
@@ -543,7 +550,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         action = "separate concatenated runs or recollect matching OUTCAR and OSZICAR before comparison"
         if check["conflicts"]:
             action = "recover the submitted INCAR and matching run outputs before method or restart qualification"
-    elif outcar and outcar["nelm_reached"]:
+    elif outcar and (outcar["nelm_reached"] or convergence.get("mode") == "failed_final_scf"):
         failure_class = "electronic_nonconvergence"
         action = "inspect NELM/ALGO/MIXING/EDIFF settings and restart policy"
     elif convergence["status"] == "converged" and outcar and outcar["completed"]:
@@ -560,7 +567,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         action = "collect the missing convergence evidence before qualification"
     elif oszicar and oszicar["ionic_step_count"] > 0:
         failure_class = "partial_progress"
-        action = "check NELM/EDIFF/geometry settings before restart"
+        action = "check the job state and compare successive force frames before considering a restart"
+    elif oszicar and oszicar.get("pending_electronic_steps") and not (outcar or {}).get("completed"):
+        action = "verify job activity and wait for the ionic footer; electronic iterations alone cannot diagnose a stall"
     elif not oszicar and not outcar:
         failure_class = "missing_outputs"
         action = "verify run directory and scheduler stdout/stderr"
@@ -593,21 +602,42 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         "stderr_summary": stderr_summary,
         "contcar_summary": contcar_summary,
         "structure_issues": structure_issues,
+        "terminal_geometry_review": geometry_review,
         "runbook_summary": runbook_summary,
         "frequency_review": frequency_review,
         "output_trends": summarize_output_trends(outcar, oszicar),
-        "iteration_limits": vasp_iteration_limits(incar, oszicar),
+        "iteration_limits": vasp_iteration_limits(incar, oszicar, health),
     }
 
 
-def vasp_iteration_limits(incar: dict[str, str], oszicar: JsonDict | None) -> JsonDict:
+def vasp_iteration_limits(
+    incar: dict[str, str], oszicar: JsonDict | None, health: JsonDict | None = None
+) -> JsonDict:
+    health = health or {}
+    segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
+    frames = segment["frames"][-segment["progress"]["observed_steps"]:] if segment else []
+    iterations = [row["scf_iterations"] for row in frames]
+    observed = int_or_none((segment.get("parameters") or {}).get("NELM"))
     oszicar = oszicar or {}
     history = oszicar.get("electronic_history") or {}
     cycles = history.get("cycles") or []
     last_iterations = [cycle["steps"][-1]["N"] for cycle in cycles if cycle["steps"]]
     last_ionic = (oszicar.get("ionic_steps") or [])[-1:]
     nelm = int_or_none(incar.get("NELM", ""))
+    limit = observed if observed is not None else nelm
+    pending = oszicar.get("pending_electronic_steps", 0) if oszicar else None
+    pending_iteration = (oszicar.get("last_electronic_step") or {}).get("iteration") if pending else None
     return {
+        "nelm_limit_contacts_scope": "all_parsed_oszicar_cycles_including_unfinished",
+        "pending_electronic_steps": pending,
+        "pending_at_configured_nelm": pending_iteration == nelm
+        if pending_iteration is not None and nelm is not None else None,
+        "outcar_contiguous_force_frames": len(frames),
+        "outcar_observed_nelm": observed,
+        "force_frame_nelm_contacts": sum(n == limit for n in iterations)
+        if limit and limit > 0 and iterations and all(n is not None for n in iterations) else None,
+        "force_frame_explicit_scf_failures": sum(row["scf_converged"] is False for row in frames),
+        "force_frame_unknown_scf": sum(row["scf_converged"] is None for row in frames),
         "configured_nelm": nelm,
         "configured_nsw": int_or_none(incar.get("NSW", "")),
         "last_electronic_iteration": (
@@ -734,12 +764,25 @@ def classify_vasp_convergence(
             issues.append("oszicar_outcar_step_mismatch")
         else:
             issues.extend(oszicar_conflicts(outcar_summary, rows[-1]))
+    elif completed and oszicar_summary.get("pending_electronic_steps"):
+        issues.append("oszicar_newer_electronic_cycle_pending")
     if issues:
         return {
             "status": "unknown",
             "mode": "output_alignment",
             "evidence": {"blockers": issues, "outcar_completed": completed},
             "reason": ", ".join(issues),
+        }
+    health = outcar_summary.get("trajectory_health") or {}
+    if (
+        completed and not is_static and not is_frequency and health.get("current_segment_has_frames")
+        and health.get("latest_frame_confirmed") and health.get("endpoint_scf_converged") is False
+        and not outcar_summary.get("nelm_reached")
+    ):
+        return {
+            "status": "not_converged", "mode": "failed_final_scf",
+            "evidence": {"endpoint_scf_converged": False, "step": outcar_summary.get("last_ionic_iteration")},
+            "reason": "OUTCAR explicitly reports a failed electronic cycle for the final force frame.",
         }
     ediffg = float_or_none(incar.get("EDIFFG", "").upper().replace("D", "E"))
     recovered = not is_frequency and recovered_force_endpoint(outcar_summary, ediffg)

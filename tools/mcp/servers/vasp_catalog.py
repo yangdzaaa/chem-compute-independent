@@ -1861,11 +1861,13 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_recovery_advice",
             description="Review restart artifacts, force windows and declared contacts. "
+            "compact=true returns five recent contiguous evaluations instead of the full logs. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
             "at the current ionic step. Advice does not modify or cancel jobs.",
             input_schema=object_schema({
                 "workdir": {"type": "string"},
                 "bonds": trajectory_bonds_schema(),
+                "compact": {"type": "boolean"},
                 "step_forecast": _step_forecast_schema(),
                 "adsorbate_indices_1based": {
                     "type": "array", "items": {"type": "integer", "minimum": 1},
@@ -1874,6 +1876,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             }, required=["workdir"]),
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
+                compact=arguments.get("compact", False),
                 step_forecast=arguments.get("step_forecast"),
                 bonds=arguments.get("bonds"),
                 adsorbate_indices_1based=arguments.get("adsorbate_indices_1based"),

@@ -457,6 +457,8 @@ class IonicHealth:
                     if self.previous and len(self.previous) == len(xyz):
                         vectors, moves = find_mic(xyz - self.previous, cell)
                         row["max_displacement_ang"] = float(max(moves))
+                        if row["max_displacement_ang"] > 0:
+                            row["max_displacement_atom_1based"] = int(np.argmax(moves)) + 1
                         if self.previous_cell is not None and np.array_equal(self.previous_cell, cell):
                             length = float(np.linalg.norm(vectors))
                             row["configuration_move_ang"] = length

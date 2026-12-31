@@ -1,0 +1,153 @@
+"""From an evaluated force frame to restart advice via the documented compute router."""
+
+from itertools import count
+
+import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
+
+from .test_ionic_health import frame
+from .test_relaxation_progress import HEADER, POSCAR
+
+SCF = "DAV:   1    -1.20 -0.30 -0.23 24 0.3\nDAV:   2    -1.50 -0.1E-08 -0.1E-08 24 0.001\n"
+STOP = "reached required accuracy\nGeneral timing and accounting informations\n"
+
+
+def run_files(folder, forces, *, stop=STOP, pending="", failures=()):
+    (folder / "INCAR").write_text("IBRION=2\nNSW=18\nEDIFFG=-0.03\nNELM=2\nEDIFF=1E-5\n")
+    (folder / "POSCAR").write_text(POSCAR)
+    (folder / "CONTCAR").write_text(POSCAR)
+    text = "vasp.6.4.3\nNELM = 2\n" + HEADER
+    osz = "       N       E                     dE             d eps       ncg    rms          rms(c)\n"
+    for i, force in enumerate(forces, 1):
+        text += frame(i, force, converged=i not in failures).replace(
+            " ----\n free energy", " ----\n FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n free energy"
+        )
+        osz += SCF + f"  {i} F= -1.5 E0= -1.5 d E =-.1E-05\n"
+    (folder / "OUTCAR").write_text(text + stop)
+    (folder / "OSZICAR").write_text(osz + pending)
+
+
+@pytest.fixture(scope="module")
+def compute():
+    with start_mcp_server("compute") as server:
+        initialize_mcp(server)
+        ids = count(2)
+
+        def call(folder, tool="vasp_recovery_advice", **opts):
+            request = {"server": "vasp", "tool": tool, "arguments": {}}
+            if tool in {"vasp_recovery_advice", "vasp_diagnose_convergence"}:
+                case = "relax_progress" if opts.get("compact") else "tilted_relax"
+                request = skill_example("chem-vasp-real-compute-runbook", tool, case=case)
+            request["arguments"].update(workdir=str(folder), **opts)
+            envelope = call_mcp_tool(server, "chem_compute_call_tool", request, next(ids))
+            assert envelope.get("result"), envelope.get("error")
+            return envelope["result"]
+
+        yield call
+
+
+def test_terminal_force_handoff_blocks_stale_mobile_atom_not_periodic_images(tmp_path, compute):
+    run_files(tmp_path, [.4, .3, .2, .15, .1, .01])
+    contcar = tmp_path / "CONTCAR"
+    contcar.write_text(POSCAR.replace("0 0 .2", "1 0 .2"))
+    matched = compute(tmp_path)
+    assert matched["diagnosis"]["terminal_geometry_review"]["status"] == "matched"
+    assert matched["diagnosis"]["trajectory_health"]["remaining_steps"]["status"] == "observed_converged"
+    assert matched["restart_eligible"]
+    contcar.write_text(POSCAR.replace("0 0 .2", ".45 0 .2"))
+    stale = compute(tmp_path)
+    d = stale["diagnosis"]
+    assert d["convergence"]["status"] == "converged"
+    assert d["failure_class"] == "converged_invalid_contcar"
+    assert d["structure_issues"] == ["relaxation_final_force_geometry_mismatch"]
+    review = d["terminal_geometry_review"]
+    assert review["max_position_delta_atom_1based"] == 2
+    assert review["max_position_delta_ang"] == pytest.approx(2.25)
+    assert d["trajectory_health"]["remaining_steps"]["status"] != "observed_converged"
+    assert "_terminal_frame" not in d["outcar_summary"]
+    assert stale["trajectory_advice"]["action"] == "review_geometry"
+    assert stale["recovery_evidence"]["geometry_for_review"] == "last_converged_geometry"
+    assert not stale["restart_eligible"]
+    plan = compute(tmp_path, "vasp_restart_plan")
+    assert plan["status"] == "blocked" and "CONTCAR" not in plan["copy_files"]
+    dry = compute(tmp_path, "prepare_vasp_restart", dry_run=True)
+    assert dry["blockers"] == d["structure_issues"] and not dry["planned_file_ops"]
+    assert (tmp_path / "POSCAR").read_text() == POSCAR
+    # Without the ionic stop this could be an unevaluated next CG trial.
+    run_files(tmp_path, [.4, .3], stop="General timing and accounting informations\n")
+    contcar.write_text(POSCAR.replace("0 0 .2", ".45 0 .2"))
+    trial = compute(tmp_path, "vasp_diagnose_convergence")
+    assert trial["terminal_geometry_review"] is None and not trial["structure_issues"]
+
+
+def test_short_review_separates_pending_contact_decline_and_oscillation(tmp_path, compute):
+    run_files(tmp_path, [], stop="", pending=SCF)
+    first = compute(tmp_path, compact=True)
+    assert first["trajectory_advice"]["action"] == "observe"
+    assert "stall" in first["recommendations"][0]
+    assert first["diagnosis"]["iteration_limits"]["pending_at_configured_nelm"]
+    assert first["diagnosis"]["trajectory_health"]["recent_force_frames"] == []
+    run_files(tmp_path, [.6, .4, .3, .2, .15], stop="", pending=SCF)
+    brief = compute(tmp_path, compact=True)
+    full = compute(tmp_path)
+    assert brief["trajectory_advice"] == full["trajectory_advice"]
+    assert brief["trajectory_advice"]["action"] == "continue_monitoring"
+    d = brief["diagnosis"]
+    limits = d["iteration_limits"]
+    assert limits["pending_electronic_steps"] == 2
+    assert limits["force_frame_nelm_contacts"] == 5 and limits["force_frame_explicit_scf_failures"] == 0
+    assert limits["nelm_limit_contacts"] in (None, 6)
+    assert "electronic_history" not in d["oszicar_summary"]
+    assert "segments" not in d["trajectory_health"]
+    assert d["outcar_summary"]["source_sha256"] == full["diagnosis"]["outcar_summary"]["source_sha256"]
+    latest = d["trajectory_health"]["recent_force_frames"][-1]
+    assert latest["max_force_ev_per_ang"] == 9 and latest["active_max_force_ev_per_ang"] == .15
+    assert latest["active_max_force_atom_1based"] == 2
+    run_files(tmp_path, [.9, .7, .4, .6, .3, .5], stop="")
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("0 0 1 0 0 0.5", "0 0 1.7 0 0 0.5"))
+    oscillation = compute(tmp_path, compact=True)
+    assert oscillation["trajectory_advice"]["action"] == "review_optimizer"
+    rows = oscillation["diagnosis"]["trajectory_health"]["recent_force_frames"]
+    assert [r["ionic_iteration"] for r in rows] == [2, 3, 4, 5, 6]
+    assert rows[-1]["max_displacement_atom_1based"] == 2
+    assert rows[-1]["max_displacement_ang"] == pytest.approx(.7)
+    out.write_text(out.read_text().replace("Iteration 6(", "Iteration 8("))
+    gap = compute(tmp_path, compact=True)
+    assert gap["diagnosis"]["iteration_limits"]["outcar_contiguous_force_frames"] == 1
+    assert gap["trajectory_advice"]["action"] == "observe"
+
+
+def test_explicit_final_scf_failure_and_recovered_history_are_different(tmp_path, compute):
+    run_files(tmp_path, [.3, .2, .01], failures=(1,))
+    assert compute(tmp_path, compact=True)["failure_class"] == "earlier_electronic_nonconvergence"
+    run_files(tmp_path, [.3, .2, .01], failures=(2, 3))
+    failed = compute(tmp_path, compact=True)
+    assert failed["failure_class"] == "electronic_nonconvergence"
+    assert failed["diagnosis"]["convergence"]["status"] == "not_converged"
+    assert failed["diagnosis"]["trajectory_health"]["trailing_failed_streak"] == 2
+    assert all("ALGO =" not in item for item in failed["recommendations"])
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("EDIFF was not reached (unconverged)", ""))
+    unknown = compute(tmp_path, compact=True)
+    assert unknown["diagnosis"]["iteration_limits"]["force_frame_unknown_scf"] == 2
+    assert unknown["diagnosis"]["convergence"]["status"] == "unknown"
+
+
+def test_unfinished_oszicar_does_not_replace_a_closed_outcar_or_absent_file(tmp_path, compute):
+    run_files(tmp_path, [.5, .3, .01])
+    osz = tmp_path / "OSZICAR"
+    osz.write_text(SCF)
+    mixed = compute(tmp_path, compact=True)
+    assert mixed["failure_class"] == "output_alignment_unverified"
+    assert "oszicar_newer_electronic_cycle_pending" in mixed["diagnosis"]["convergence"]["evidence"]["blockers"]
+    osz.unlink()
+    out_only = compute(tmp_path, compact=True)
+    assert out_only["failure_class"] == "converged"
+    limits = out_only["diagnosis"]["iteration_limits"]
+    assert limits["force_frame_nelm_contacts"] == 3 and limits["pending_electronic_steps"] is None
