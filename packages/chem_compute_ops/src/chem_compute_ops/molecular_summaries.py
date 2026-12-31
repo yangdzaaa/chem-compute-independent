@@ -189,6 +189,32 @@ def _review_optimization(
     return review
 
 
+def _prior_review(request: dict[str, Any], spec: Any, row: dict[str, Any]) -> None:
+    """Offer a separate file review, never relabel old steps as the selected task's result."""
+    latest = row.get("progress", {}).get("segment")
+    review = row["optimization"]
+    if (type(latest) is not int or latest < 1 or review["status"] == "ready" or not row.get("sha256")
+            or spec.get("segment_index", latest) != latest or "expected_segment_sha256" in spec
+            or "read_budget_bytes" in spec or spec.get("expected_sha256", row["sha256"]) != row["sha256"]):
+        return
+    engine = row["engine"]
+    options = request["parameters"]["optimization_review"].get(engine)
+    if not isinstance(options, dict) or not request.get("output_stem"):
+        return
+    base = {k: spec[k] for k in ("engine", "path", "level", "candidate_id", "atom_map", "include_evidence") if k in spec}
+    # Bound the size and work of an optional replay for a long concatenated log.
+    first = max(0, latest - 8)
+    review["earlier_segments_omitted"] = first
+    review["prior_segments_scope"] = "file_snapshot_only"
+    review["prior_segments_request"] = {
+        "operation": "output_summaries", "output_stem": request["output_stem"],
+        "parameters": {
+            "sources": [{**base, "expected_sha256": row["sha256"], "segment_index": i} for i in range(first, latest)],
+            "optimization_review": {engine: options}, "detail": "compact",
+        },
+    }
+
+
 def _optimization_comparisons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compare only complete batches, with one declared molecule/model per engine."""
     from chem_compute_core.molecular_analysis import finite
@@ -404,6 +430,7 @@ def summaries(service, request):
             row.update(status="blocked", reason=str(exc))
         if reviewing:
             row["optimization"] = _review_optimization(service, request, spec, row)
+            _prior_review(request, spec, row)
             if not handoff:
                 row.pop("thermal_source", None)
         return row

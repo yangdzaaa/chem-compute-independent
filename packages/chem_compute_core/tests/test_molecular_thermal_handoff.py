@@ -2234,3 +2234,44 @@ def test_select_saved_optimization_outputs_then_review_child_titles(analysis, en
     assert not list(root.glob(request["output_stem"] + "-*"))
     choice["expected_sha256"] = "0" * 64
     assert call(**request)["blockers"] == ["optimization_summary_revision_mismatch"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_review_prior_optimization_without_promoting_failed_last_segment(analysis, engine):
+    root, call = analysis
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    source = dict(_example(engine, "thermal_sources")["parameters"]["sources"][0], path=f"multi-{engine}.out")
+    first = _outputs(engine, "a"*64)[0][0]
+    (other, _, _), _, end = _outputs(engine, "b"*64)
+    separator = "--Link1--\n" if engine == "gaussian" else "INPUT FILE\n"
+    state = "Multiplicity = 2" if engine == "gaussian" else "Mult .... 2"
+    wrong = other.replace(state, state[:-1]+"4").replace("0.75", "3.75")
+    log = root / source["path"]
+    log.write_text(separator.join((first, wrong, other.replace(end, ""))))
+    request = dict(operation="output_summaries", output_stem="previous-" + engine, parameters=dict(
+        sources=[source], detail="compact", optimization_review={engine: options},
+    ))
+    latest, = call(**request)["rows"]
+    assert latest["status"] == "blocked" and latest["progress"]["segment"] == 2
+    assert "followup_request" not in latest["optimization"]
+    earlier = call(**dict(request, parameters={**request["parameters"], "sources":[
+        dict(source, segment_index=0), dict(source, segment_index=1),
+    ]}))
+    assert earlier["optimization_counts"] == {"ready": 1, "blocked": 1}, earlier["rows"]
+    assert earlier["rows"][0]["reviewed_segment"]["historical"]
+    history = latest["optimization"]["prior_segments_request"]
+    assert latest["optimization"]["prior_segments_scope"] == "file_snapshot_only"
+    assert latest["optimization"]["earlier_segments_omitted"] == 0
+    assert all(item["expected_sha256"] == latest["sha256"] for item in history["parameters"]["sources"])
+    stale = dict(request, parameters={**request["parameters"], "sources": [dict(source, expected_sha256="0"*64)]})
+    assert "prior_segments_request" not in call(**stale)["rows"][0]["optimization"]
+    replay = call(**history)
+    assert replay["optimization_counts"] == earlier["optimization_counts"]
+    approved, rejected = replay["rows"]
+    assert "prior_segments_request" not in rejected["optimization"]
+    assert approved["optimization"]["followup_request"]["parameters"]["optimization_source"]["candidate_id"] == "a"*64
+    assert call(**approved["optimization"]["followup_request"])["status"] == "complete"
+    log.write_text(log.read_text() + end)
+    assert call(**history)["optimization_counts"]["ready"] == 0

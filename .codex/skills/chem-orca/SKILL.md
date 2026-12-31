@@ -409,6 +409,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 先看 `source_counts`（取得能量），再看各行 `optimization.convergence`（`confirmed` 或 `unverified`）、实际电荷和多重度以及 `optimization_counts`（可续算与被阻断）。检查会复读完整文件，不与 `read_budget_bytes` 混用，不写输入或提交任务。只选 `optimization.status="ready"` 的行，将其 `followup_request` 用作本工具下一次调用的参数，再生成独立 Freq 和可选单点。不表示已证明为极小值。
 
+若最后一段不可续算，多段日志可查看 `optimization.prior_segments_request`，另行复核此前最多八段，`earlier_segments_omitted` 表示更早未列入的段数。这是同一份文件快照的独立审查，不代表末段或任务成功。先核对早期段的分子、标题和模型；日志有追加时先更新原报告。已锁定具体段摘要或限制读取预算时，不自动建议换段。
+
 导出 XLSX 的 **Optimization review** 按输出编号查任务、来源、预期和实际状态、拒绝原因及可复查的续算请求。完整清单里，同一引擎下同一声明分子与模型、通过复核的 Gaussian SCF 或 ORCA FINAL 各自在至少两条结果间比较；`reference_output` 是该组最低电子能的输出编号（从 1 开始），`relative_electronic_kj_mol` 为电子能差，不是自由能。分页和变动清单不作局部排序。`same_geometry_as_output` 仅指按当前顺序进入后续计算的几何标识相同，不判断等价位点、简并度或旋转后重合。
 
 一次选择几份时，先用 `output_summaries.output_path` 保存完整审查 JSON，并对同一份报告导出 XLSX。按表中 **output** 的 1 基编号填写 `outputs`（不要填零基段号或全局 `batch_index`），`expected_sha256` 用保存 JSON 的实际回执摘要，以下为占位值。一次只选同引擎的已通过项。任一所选源过期、重复选择相同几何或不合格，先更新选择，不开始写入。
