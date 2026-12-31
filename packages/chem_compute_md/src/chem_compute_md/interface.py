@@ -712,7 +712,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     msd_only = options.get("detail") == "msd"
     rdf_only = options.get("detail") == "rdf"
-    standalone = msd_only or rdf_only
+    hbond_only = options.get("detail") == "hydrogen"
+    standalone = msd_only or rdf_only or hbond_only
     native_rdf = rdf_only and ("native" in options or "aimd" in options)
 
     if standalone:
@@ -741,6 +742,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     "block_frames",
                 }
             )
+        elif hbond_only:
+            allowed.update(
+                {
+                    "hbonds",
+                    "sampling_tick_ps",
+                    "max_interval_ps",
+                    "residence_events",
+                    "residence_event_page",
+                    "residence_horizon_ps",
+                }
+            )
+            if not options.get("hbonds") or not options.get("sampling_tick_ps"):
+                raise ValueError("hydrogen detail requires hbonds and a saved time grid")
         else:
             allowed.update({"rdf_sites", "rdf_edges_nm"})
             if native_rdf:
@@ -808,16 +822,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         "msd_block_max_lag_frames" in options or "msd_directional" in options
     ):
         raise ValueError("block MSD requires density detail")
-    if options.get("detail", "full") != "density" and (
+    if not hbond_only and options.get("detail", "full") != "density" and (
         "residence_events" in options
         or "residence_event_page" in options
         or "residence_horizon_ps" in options
     ):
-        raise ValueError("residence event paging and common horizon queries require density detail")
+        raise ValueError("residence event paging and common horizon queries require density or hydrogen detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and not standalone and options.get("detail") != "density"):
-        raise ValueError("replica_workers must be 1-4; parallel reads require density, msd or rdf detail")
+        raise ValueError("replica_workers must be 1-4; parallel reads require density, msd, rdf or hydrogen detail")
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources: tuple[str | Path, ...] = ()
@@ -1124,7 +1138,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             }
         if "resume_state" in runs[0]:
             extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
-        if "hydrogen_dynamics" in runs[0]:
+        if hbond_only or "hydrogen_dynamics" in runs[0]:
             from chem_compute_md.hbond_dynamics import combine
 
             extra["hydrogen_dynamics"] = combine(runs)
@@ -1261,7 +1275,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
-    if detail in ("density", "msd", "rdf"):
+    if detail in ("density", "msd", "rdf", "hydrogen"):
         # A seed map is a valid receipt, not a corrupt single state. A
         # silent cold replay would discard its per-replica source bindings.
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
@@ -1295,9 +1309,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             msd_only=msd_only,
             centers=centers,
             rdf_only=rdf_only,
+            hbond_only=hbond_only,
         )
 
-        if standalone:
+        if rdf_only or msd_only:
             from chem_compute_md.bulk_rdf import site_summary
 
         if rdf_only:

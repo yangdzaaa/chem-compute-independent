@@ -143,25 +143,40 @@ def _summary(values):
 
 
 def combine(runs):
-    lag = runs[0]["hydrogen_dynamics"]["lag_ps"]
-    compatible = all(
-        len(lag) == len(other) and np.allclose(lag, other, rtol=1e-5, atol=1e-9)
-        for r in runs[1:]
-        for other in (r["hydrogen_dynamics"]["lag_ps"],)
-    )
+    streamed = runs[0].get("detail") == "hydrogen"
+    if streamed:
+        records = [r["hydrogen_residence"] for r in runs]
+        grids = [bonds[0].get("lag_correlations", {}).get("lag_ps") for bonds in records]
+        lag = grids[0]
+        compatible = all(g == lag for g in grids)
+    else:
+        records = [r["hydrogen_bonds"] for r in runs]
+        lag = runs[0]["hydrogen_dynamics"]["lag_ps"]
+        compatible = all(
+            len(lag) == len(other) and np.allclose(lag, other, rtol=1e-5, atol=1e-9)
+            for r in runs[1:]
+            for other in (r["hydrogen_dynamics"]["lag_ps"],)
+        )
     triples = []
-    for rows in zip(*(r["hydrogen_bonds"] for r in runs), strict=True):
-        stats = [row["dynamics"] for row in rows]
-        summary = {k: rows[0][k] for k in ("donor", "hydrogen", "acceptor")}
+    names = ("donor", "hydrogen", "acceptor")
+    for rows in zip(*records, strict=True):
+        if streamed:
+            stats = list(rows)
+            summary = dict(zip(names, rows[0]["triple"], strict=True))
+        else:
+            stats = [row["dynamics"] for row in rows]
+            summary = {k: rows[0][k] for k in names}
         for key in ("mean_complete_residence_ps", "time_occupancy"):
             summary[key] = _summary([s[key] for s in stats])
-        if compatible:
+        if compatible and lag is not None:
+            if streamed:
+                stats = [row["lag_correlations"] for row in rows]
             for key in ("continuous_survival", "intermittent_correlation"):
                 summary[key] = [_summary(v) for v in zip(*(s[key] for s in stats), strict=True)]
         triples.append(summary)
     return dict(
         **(
-            dict(lag_ps=lag)
+            (dict(lag_ps=lag) if lag is not None else {})
             if compatible
             else dict(status="incompatible_lag_grids", per_replica_only=True)
         ),

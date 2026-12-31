@@ -200,6 +200,22 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 定位条件位点的转变可用 `residence_events={"kind":"species","index":0,"site_index":0}`，分别索引 `species` 和该物种的 `sites`。只要层、配位数或是否有氢键发生变化，就结束旧状态的驻留。分页记录给出发生变化前的状态。
 
+**无需构造界面的氢键统计。** 只有水或溶液的 XTC/TRR，也可直接选 `detail="hydrogen"`。下例用两个三点水分子，按拓扑确认零基的供体 D、氢 H、受体 A 三元组和采样格后再替换为实际体系。网络只计所列三元组的无向供受体边；两条氢键共享同一对供受体时只计一条边。
+
+```json mcp=md_analysis_interface case=bulk_hydrogen
+{
+  "detail":"hydrogen","topology":"water.gro","paths":["first.trr","second.trr"],
+  "discard_ps":0,"stride":1,"sampling_tick_ps":0.25,"max_interval_ps":0.5,
+  "hbonds":{"triples":[[0,1,3],[0,2,3]],"max_dh_nm":0.12,
+            "max_da_nm":0.32,"min_angle_deg":150,"dynamics_max_lag_frames":3},
+  "residence_events":{"kind":"hydrogen","index":0},
+  "residence_event_page":{"offset":0,"limit":1},
+  "residence_horizon_ps":0.5
+}
+```
+
+按保存帧统计 `hydrogen_network.mean_edges`；按相邻帧之间的真实时间、左端保持统计 `hydrogen_network.elapsed` 和 `hydrogen_residence[].time_occupancy`。续接和分页保留 `resume_state`，可改变事件页和共有随访时长，不要把首帧已有或末帧未退出的事件当作完整驻留。多副本只有实际滞后格一致时才在 `hydrogen_dynamics` 汇总逐点相关；不同采样格保留各自曲线。是否统计了完整氢键网络以及不同副本是否独立须另行确认。
+
 氢键的周期像以 H 为中心，先各取最近的 D、A，再用这同一个三角形判定 D–H–A 夹角与全部距离阈值；不会把 D–A 单独再折回其他周期像。与 AIMD 接触事件一致，经典 MD 的距离用 nm。带 `max_da_nm` 的旧密度回执首次续接会核验源文件并重算（`hydrogen_images_changed`），因为网络、驻留和条件分组都可能受影响。
 
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。

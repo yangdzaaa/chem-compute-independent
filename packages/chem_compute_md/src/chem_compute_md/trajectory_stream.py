@@ -866,6 +866,7 @@ def density(
     msd_only=False,
     centers=None,
     rdf_only=False,
+    hbond_only=False,
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -1069,7 +1070,7 @@ def density(
         or stride != 1
     ):
         raise ValueError("irregular density requires a positive tick and gap bound and stride=1")
-    standalone = msd_only or rdf_only
+    standalone = msd_only or rdf_only or hbond_only
     if rdf_only:
         from chem_compute_md.bulk_rdf import groups, summarize
 
@@ -1079,7 +1080,7 @@ def density(
         ids = surface + c + n
         if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
             raise ValueError("invalid density selections")
-    width = 1 if rdf_only else options["block_frames"]
+    width = 1 if rdf_only or hbond_only else options["block_frames"]
     edges = [] if standalone else options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
@@ -1543,11 +1544,11 @@ def density(
                 times=t[take] if elapsed_rdf else None,
                 rdf_sites=rdf_sites if rdf_only else None,
             )
-        if standalone:
-            if rdf_only and tick:
-                if elapsed["first_time"] is None:
-                    elapsed["first_time"] = float(t[take][0])
-                elapsed["last_time"] = float(t[take][-1])
+        if standalone and tick:
+            if elapsed["first_time"] is None:
+                elapsed["first_time"] = float(t[take][0])
+            elapsed["last_time"] = float(t[take][-1])
+        if rdf_only or msd_only:
             selected += len(coords)
             continue
         if charge_spec is None and not solvent:
@@ -1556,15 +1557,23 @@ def density(
         if not np.isfinite(coords).all():
             raise ValueError("invalid trajectory or cell")
         if charge_spec is not None or solvent:
-            z, e, area, normal, period, _ = project(coords, cell, surface, edges)
-            anchor = surface[0]
-            if charge_spec is not None:
-                values = charge_moments(z, e, area, charges, electrode)
-                integrate_charge(charge_state, values, t[take])
+            if hbond_only:
+                # Hydrogen geometry does not use projected layer coordinates.
+                layer_data = (None, None, None)
+            else:
+                z, e, area, normal, period, _ = project(coords, cell, surface, edges)
+                layer_data = (z, e, normal)
+                anchor = surface[0]
+                if charge_spec is not None:
+                    values = charge_moments(z, e, area, charges, electrode)
+                    integrate_charge(charge_state, values, t[take])
             if solvent:
                 observe_solvent(
-                    solvent_state, options, coords, cell, z, e, normal, t[take], vectors, indices
+                    solvent_state, options, coords, cell, *layer_data, t[take], vectors, indices
                 )
+            if hbond_only:
+                selected += len(coords)
+                continue
             if shell:
                 observe_shell(solvent_state, options, coords, cell, t[take], vectors)
             mobile = z[:, c + n]
@@ -1648,6 +1657,8 @@ def density(
         raise ValueError("segments changed during read")
     count = selected // width
     if not count:
+        if hbond_only:
+            raise ValueError("at least one hydrogen-bond frame required")
         if rdf_only:
             raise ValueError("at least one RDF frame required")
         if msd_only:
@@ -1687,7 +1698,9 @@ def density(
     encoded_state = json.dumps(summary, sort_keys=True).encode()
     summary["state_sha256"] = hashlib.sha256(encoded_state).hexdigest()
     profile = dict(blocks=count, pending_frames=selected % width)
-    if rdf_only:
+    if hbond_only:
+        profile = dict(detail="hydrogen")
+    elif rdf_only:
         profile = dict(detail="rdf")
     elif msd_only:
         profile.update(detail="msd")
@@ -1770,7 +1783,9 @@ def density(
         result["residence_event_page"] = read_event_page(
             traces[kind], event_selection, **event_page
         )
-    for i, key in enumerate(() if msd_only else ("C", "N")):
+    if hbond_only:
+        result["limitations"] = "Supplied D-H-A triples only. Transitions between saved frames are unresolved. Verify chemical identities; frames are not independent replicas."
+    for i, key in enumerate(() if standalone else ("C", "N")):
         result[key] = dict(
             mol_L=mean[i].tolist(),
             number_nm3=(mean[i] * 0.602214076).tolist(),
@@ -1784,7 +1799,7 @@ def density(
             observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
             time_weighting="Left-held samples over the observed span. Equal-duration block SEM requires full analysis.",
         )
-        for i, key in enumerate(("C", "N")):
+        for i, key in enumerate(() if standalone else ("C", "N")):
             result[key]["time_mean_mol_L"] = (
                 (np.asarray(elapsed["integral"][i]) / duration).tolist() if duration else None
             )
