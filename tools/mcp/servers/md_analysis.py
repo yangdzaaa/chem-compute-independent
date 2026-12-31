@@ -149,7 +149,7 @@ def tools() -> list[ToolSpec]:
                 "report": object_schema({
                     "destination": {"type": "string", "minLength": 1},
                     "compact": {"type": "boolean", "default": False},
-                }, required=["destination"]) | {"description": "Optional 1D PMF bundle (PNG, editable ScientificPlot, CSV and analysis JSON) in a new project directory. Requires project_root, execute=true and CV units. Compact returns summary plus any requested restart state."},
+                }, required=["destination"]) | {"description": "Optional PMF profile or surface bundle (PNG, CSV and analysis JSON; editable ScientificPlot for 1D) in a new project directory. Requires project_root, execute=true and CV units. Compact returns summary plus any requested restart state."},
                 "surface": surface | {"description": "Two-axis histogram with separable harmonic MBAR windows or corrected bias per observed CV pair. Optional blocks use a common reference_cell."},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
                 "cv_unit":{"type":"string","minLength":1},
@@ -804,6 +804,18 @@ def _scope_bias_inputs(options: JsonDict, paths: ProjectPaths) -> None:
             result["continuations"] = [str(paths.file(path)) for path in row["continuations"]]
         return result
 
+    if "surface" in options:
+        surface = options["surface"].copy()
+        for key in ("windows", "reweight"):
+            if key not in surface:
+                continue
+            rows = surface[key] if key == "windows" else [surface[key]]
+            bound = [
+                {**row, "colvar": scoped(row["colvar"])} if "colvar" in row else row
+                for row in rows
+            ]
+            surface[key] = bound if key == "windows" else bound[0]
+        options["surface"] = surface
     if "topology" in options:
         options["topology"] = str(paths.file(options["topology"]))
     if "colvar" in options:
@@ -824,7 +836,7 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     if report is not None:
         if execute is not True or not project_root:
             raise ValueError("PMF report requires project_root and execute=true")
-        if "surface" in options or options.get("overlap_only"):
+        if options.get("overlap_only"):
             raise ValueError("PMF report requires a solved one-dimensional profile")
         paths = _project_paths(project_root)
         try:

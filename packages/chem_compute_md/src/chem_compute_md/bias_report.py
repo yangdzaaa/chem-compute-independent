@@ -1,4 +1,4 @@
-"""Publish a solved one-dimensional PMF without rerunning or refitting it."""
+"""Publish a solved PMF profile or surface without rerunning or refitting it."""
 
 from __future__ import annotations
 
@@ -10,12 +10,23 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from chem_compute_core.scientific_plot import ScientificPlot
-from chem_compute_core.scientific_plot_render import render_plot
+from chem_compute_core.scientific_plot_render import build_figure, render_plot
 
 from .aimd_sampling_export import _write_new_bundle
 
 Record = dict[str, Any]
+
+
+def _style() -> Record:
+    return dict(
+        show_legend=False,
+        **{
+            field: dict(family="DejaVu Sans", size_pt=size)
+            for field, size in (("tick_font", 15), ("title_font", 16), ("axis_font", 19))
+        },
+    )
 
 
 def _table(result: Record, centers: list[float]) -> bytes:
@@ -79,13 +90,7 @@ def _plot(result: Record, centers: list[float], digest: str) -> ScientificPlot:
             title=f"{method} at {result['temperature_k']:g} K",
             x_axis=dict(label=label, unit=unit, bounds=[edges[0], edges[-1]]),
             y_axis=dict(label="PMF (minimum = 0)", unit="kJ/mol"),
-            style=dict(
-                show_legend=False,
-                **{
-                    field: dict(family="DejaVu Sans", size_pt=size)
-                    for field, size in (("tick_font", 15), ("title_font", 16), ("axis_font", 19))
-                },
-            ),
+            style=_style(),
             datasets=[
                 dict(
                     dataset_id="pmf",
@@ -108,13 +113,110 @@ def _plot(result: Record, centers: list[float], digest: str) -> ScientificPlot:
     )
 
 
+def _surface_table(result: Record) -> bytes:
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    x, y = result["axes"]
+    header = ["x_bin", "y_bin"]
+    for key, axis in zip(("x", "y"), (x, y), strict=True):
+        header.extend(
+            f"{key}_{side} {axis['name']} [{axis['unit']}]" for side in ("left", "right", "center")
+        )
+    header.extend(("probability_mass", "pmf_kj_mol"))
+    stats = result.get("block_uncertainty")
+    if stats:
+        header.extend(
+            (
+                "reference_x_bin",
+                "reference_y_bin",
+                "relative_pmf_kj_mol",
+                "contributing_blocks",
+                "relative_block_ci95_low_kj_mol",
+                "relative_block_ci95_high_kj_mol",
+            )
+        )
+    writer.writerow(header)
+    for i, (xl, xr) in enumerate(pairwise(x["edges"])):
+        for j, (yl, yr) in enumerate(pairwise(y["edges"])):
+            row = [
+                i,
+                j,
+                xl,
+                xr,
+                (xl + xr) / 2,
+                yl,
+                yr,
+                (yl + yr) / 2,
+                result["probability_mass"][i][j],
+                result["pmf_kj_mol"][i][j],
+            ]
+            if stats:
+                interval = stats["relative_ci95_kj_mol"][i][j]
+                row.extend(
+                    [
+                        *result["reference_cell"],
+                        result["relative_pmf_kj_mol"][i][j],
+                        stats["contributing_blocks"][i][j],
+                        *(interval or (None, None)),
+                    ]
+                )
+            writer.writerow(row)
+    return stream.getvalue().encode()
+
+
+def _surface_png(result: Record) -> bytes:
+    def axis(spec: Record) -> Record:
+        edges = spec["edges"]
+        return dict(label=spec["name"], unit=spec["unit"], bounds=[edges[0], edges[-1]])
+
+    x, y = result["axes"]
+    method = (
+        "Unbinned MBAR"
+        if result["method"] == "unbinned_mbar_surface"
+        else "Reweighted metadynamics"
+    )
+    title = f"{method} at {result['temperature_k']:g} K  |  white: unsampled"
+    ref = result.get("reference_cell")
+    if ref is not None:
+        title += "  |  +: reference"
+    frame = ScientificPlot.model_validate(
+        dict(
+            figure_id="pmf-surface",
+            title=title,
+            x_axis=axis(x),
+            y_axis=axis(y),
+            style=_style(),
+            datasets=[],
+        )
+    )
+    figure = build_figure(frame)
+    try:
+        panel = figure.axes[0]
+        # Solver order is [x][y]; Matplotlib takes rows of y and columns of x.
+        values = np.ma.masked_invalid(np.asarray(result["pmf_kj_mol"], dtype=float).T)
+        mesh = panel.pcolormesh(
+            x["edges"], y["edges"], values, shading="flat", cmap="viridis", antialiased=False
+        )
+        if values.max() > 0:
+            figure.colorbar(mesh, ax=panel, label="PMF (kJ/mol), minimum = 0")
+        else:
+            panel.set_title(title + "\nOccupied cells: 0 kJ/mol")
+        if ref is not None:
+            point = [sum(a["edges"][i : i + 2]) / 2 for a, i in zip((x, y), ref, strict=True)]
+            for color, width in (("black", 4), ("white", 2)):
+                panel.plot(*point, marker="+", color=color, markersize=13, markeredgewidth=width)
+        stream = io.BytesIO()
+        figure.savefig(stream, format="png", dpi=160, facecolor="white", transparent=False)
+        return stream.getvalue()
+    finally:
+        figure.clear()
+
+
 def write_profile_report(
     destination: Path, options: Record, result: Record, readiness: Record, compact: bool
 ) -> Record:
-    if not (result.get("cv_unit") or "").strip():
+    if "axes" not in result and not (result.get("cv_unit") or "").strip():
         raise ValueError("PMF report requires explicit CV units")
-    edges = result["edges"]
-    centers = [(lo + hi) / 2 for lo, hi in pairwise(edges)]
     # Keep original window order and restraints even when solving a pooled replica grid.
     analysis = {
         "inputs": {k: v for k, v in options.items() if k != "colvar_segment_state"},
@@ -122,31 +224,51 @@ def write_profile_report(
         "result": {k: v for k, v in result.items() if k != "colvar_segment_state"},
     }
     data = json.dumps(analysis, allow_nan=False, sort_keys=True).encode()
-    plot = _plot(result, centers, hashlib.sha256(data).hexdigest())
-    files = [
-        ("analysis.json", data),
-        ("pmf.csv", _table(result, centers)),
-        ("pmf.plot.json", plot.model_dump_json(exclude_none=False).encode()),
-        ("pmf.png", render_plot(plot, dpi=160)),
-    ]
-    stats = result.get("replica_uncertainty", result)
+    files = [("analysis.json", data)]
+    if "axes" in result:
+        files.extend([("pmf.csv", _surface_table(result)), ("pmf.png", _surface_png(result))])
+        grid: Record = dict(
+            axes=result["axes"],
+            shape=[len(a["edges"]) - 1 for a in result["axes"]],
+            empty_cell_count=sum(row.count(None) for row in result["pmf_kj_mol"]),
+            reference_cell_for_differences=result.get("reference_cell"),
+            interval_method=result.get("block_uncertainty", {}).get("method"),
+            gaps="CSV blank, JSON null and white cells mean unobserved, not zero energy.",
+            layout="Outer index x, inner index y. Cell-area density PMF; minimum shifted to zero.",
+        )
+        if "windows" in options["surface"]:
+            grid["harmonic_k_unit"] = [f"kJ/mol/({a['unit']})^2" for a in result["axes"]]
+    else:
+        centers = [(lo + hi) / 2 for lo, hi in pairwise(result["edges"])]
+        plot = _plot(result, centers, hashlib.sha256(data).hexdigest())
+        files.extend(
+            [
+                ("pmf.csv", _table(result, centers)),
+                ("pmf.plot.json", plot.model_dump_json(exclude_none=False).encode()),
+                ("pmf.png", render_plot(plot, dpi=160)),
+            ]
+        )
+        stats = result.get("replica_uncertainty", result)
+        grid = dict(
+            cv_unit=result["cv_unit"],
+            period=result["period"],
+            bins=len(centers),
+            empty_bin_count=len(result["empty_bins"]),
+            reference_bin_for_differences=stats.get("reference_bin"),
+            interval_method=stats.get("interval_method"),
+            gaps="CSV blank and plot null PMF values mean unobserved bins, not zero energy.",
+        )
     manifest = dict(
         schema_version="chem.compute.md.pmf-report.v1",
         file_sha256={},
-        bins=len(centers),
-        empty_bin_count=len(result["empty_bins"]),
+        **grid,
         energy_unit="kJ/mol",
-        reference_bin_for_differences=stats.get("reference_bin"),
-        interval_method=stats.get("interval_method"),
-        gaps="CSV blank and plot null PMF values mean unobserved bins, not zero energy.",
         weight_ess_note="Importance weight ESS is not a time correlation correction.",
         **{
             k: result[k]
             for k in (
                 "method",
                 "temperature_k",
-                "cv_unit",
-                "period",
                 "normalization",
                 "limitations",
                 "scientific_qualification_passed",

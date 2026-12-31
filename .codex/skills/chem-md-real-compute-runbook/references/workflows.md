@@ -671,9 +671,9 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 
 同一中心和力常数的 COLVAR 窗若选中完全相同的有序 CV，重新分段、切换时间单位或按周期绕回也不能形成独立副本。出现 `reused COLVAR sample sequence` 时检查各段来源和分辨率。低分辨率下若序列碰巧相同，需补充原始精度或延长采样。直接给出的 `windows[].samples` 可用于计数算例，无法据此核实轨迹来源。
 
-### 一维 PMF 结果包
+### 一维与二维 PMF 结果包
 
-已有一维 WHAM、MBAR 或 rbias 请求可直接加上 `project_root`、`execute=true` 和 `report`，不用再抄求解结果或单位。默认不写文件。导出要求 CV 单位明确，所有输入位于项目内，目标为父目录已存在的新目录。不能与二维 `surface` 或 `overlap_only=true` 合用。下面演示两窗、首窗分段，替换成实际文件、网格、约束和共同平衡时段。k 的单位是 kJ/mol/nm²，文件时钟为 fs，筛选区间用 ps。
+已有一维 WHAM、MBAR、rbias 或二维 `surface` 请求可直接加上 `project_root`、`execute=true` 和 `report`，不用再抄求解结果或单位。默认不写文件。导出要求 CV 单位明确，所有输入位于项目内，目标为父目录已存在的新目录。不能与仅检查重叠的 `overlap_only=true` 合用。下面演示两窗、首窗分段，替换成实际文件、网格、约束和共同平衡时段。k 的单位是 kJ/mol/nm²，文件时钟为 fs，筛选区间用 ps。
 
 ```json mcp=md_analysis_bias case=pmf_report
 {
@@ -689,7 +689,9 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 }
 ```
 
-核对 `report.manifest_sha256` 与清单里的文件摘要。打开 `pmf.png`，编辑用 `pmf.plot.json`，逐箱复查用 `pmf.csv`。图示为密度 PMF，最低值为零；空箱断线，CSV 留空。参考箱只用于相对差；区间针对等长块或副本差值的均值，不能直接当作图中曲线的误差条。`analysis.json` 的 `inputs` 保留求解输入，`result` 包含完整诊断。按输入顺序核对各窗 `sources` 中的哈希、去重、时间范围及可用的有效样本估计。重要性权重 ESS 不代表时间独立。短块示例不证明收敛。`compact=true` 只缩短回复；显式请求的续算状态仍随回复返回，不写入结果包。
+核对 `report.manifest_sha256` 与清单里的文件摘要。打开 `pmf.png`，一维曲线编辑用 `pmf.plot.json`，逐箱复查用 `pmf.csv`。图示为密度 PMF，最低值为零；空箱断线，CSV 留空。参考箱只用于相对差；区间针对等长块或副本差值的均值，不能直接当作图中曲线的误差条。`analysis.json` 的 `inputs` 保留求解输入，`result` 包含完整诊断。按输入顺序核对各窗 `sources` 中的哈希、去重、时间范围及可用的有效样本估计。重要性权重 ESS 不代表时间独立。短块示例不证明收敛。`compact=true` 只缩短回复；显式请求的续算状态仍随回复返回，不写入结果包。
+
+二维示例沿用上方 `two_cv_surface` 请求，只添加相同的 `project_root`、`execute` 和 `report`。横轴为第一维，纵轴为第二维，按原始箱边界绘制，周期轴只展示声明的一周。颜色表示按面积归一的 PMF，最低值为零，白色缺格不插值。加号标记可选的差值参考格，不改变色标零点。二维没有折线编辑文件；重画时取 `analysis.json` 的 `result.axes` 和 `result.pmf_kj_mol[x][y]`，或读取 `pmf.csv` 中从零计的 x、y 箱号和各轴实际边界。缺格以 PMF 空值为准，不用四舍五入后的零概率判断。
 
 ```json mcp=md_analysis_bias case=periodic_colvar_cache
 {

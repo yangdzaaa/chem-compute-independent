@@ -1,6 +1,7 @@
 """Invoke the source router, including overlap removal and replica handoff."""
 
 import asyncio
+import csv
 import hashlib
 import importlib.util
 import json
@@ -11,6 +12,41 @@ from pathlib import Path
 import numpy as np
 import pytest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+
+def _check_surface_report(root, receipt, ratio):
+    from matplotlib.image import imread
+
+    assert receipt["shape"] == [2, 3]
+    assert receipt["empty_cell_count"] == 4
+    assert receipt["axes"][0]["period"] == 360
+    assert receipt["reference_cell_for_differences"] == [1, 2]
+    assert not (root / "pmf.plot.json").exists()
+    archive = json.loads((root / "analysis.json").read_bytes())
+    assert archive["result"]["sources"][0]["duplicates_removed"] == 1
+    with (root / "pmf.csv").open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 6
+    assert rows[0]["pmf_kj_mol"] == rows[0]["relative_block_ci95_high_kj_mol"] == ""
+    assert rows[1]["x_left phi [deg]"] == "-180"
+    assert float(rows[1]["y_center z [nm]"]) == pytest.approx(0.3)
+    assert float(rows[1]["probability_mass"]) == pytest.approx(1 / (1 + ratio))
+    delta = -300 * 0.00831446261815324 * np.log(ratio * 0.4 / 1.5)
+    assert float(rows[5]["pmf_kj_mol"]) == pytest.approx(delta)
+    assert float(rows[1]["relative_pmf_kj_mol"]) == pytest.approx(-delta)
+    assert float(rows[1]["relative_block_ci95_low_kj_mol"]) == pytest.approx(-delta)
+    assert float(rows[5]["relative_pmf_kj_mol"]) == 0
+    # Recover the colored parts of the PNG independently of margins and DPI.
+    pixels = imread(root / "pmf.png")[:, :, :3]
+    colored = np.ptp(pixels,axis=2)>0.1
+    ys, xs = np.nonzero(colored)
+    left = xs.min() + (xs.max() - xs.min()) // 5
+    right = xs.min() + 3 * (xs.max() - xs.min()) // 5
+    assert colored[:, left].sum() / colored[:, right].sum() == pytest.approx(0.4 / 1.5, abs=0.01)
+    # The color bar spans 0-2 nm, including the unsampled strip at the bottom.
+    for z, mask in [(0.05, [False, False]), (0.3, [True, False]), (1.5, [False, True])]:
+        y = round(ys.max() - z / 2 * (ys.max() - ys.min()))
+        assert colored[y, [left, right]].tolist() == mask
 
 
 def test_two_cv_surface_stdio(tmp_path):
@@ -76,7 +112,14 @@ def test_two_cv_surface_stdio(tmp_path):
             assert not first["scientific_qualification_passed"]
             assert first["sources"][0]["cv"] == ["phi", "z"]
             replay = request | dict(colvar_segment_state=first["colvar_segment_state"])
-            warm = await call(replay)
+            warm = await call(
+                replay | dict(project_root=str(tmp_path), execute=True, report={"destination": "umbrella"})
+            )
+            archive = json.loads((tmp_path / "umbrella/analysis.json").read_bytes())
+            assert warm["report"]["harmonic_k_unit"] == ["kJ/mol/(deg)^2", "kJ/mol/(nm)^2"]
+            assert archive["result"]["pmf_kj_mol"] == first["pmf_kj_mol"]
+            assert archive["result"]["state_overlap"] == warm["state_overlap"]
+            assert archive["inputs"]["surface"]["windows"] == [left, right]
             assert [row["reused_segments"] for row in warm["sources"]] == [1, 1]
             packed = await call(replay | dict(colvar_state_encoding="gzip_base64"))
             receipt = packed["colvar_segment_state"]
@@ -145,6 +188,33 @@ def test_two_cv_surface_stdio(tmp_path):
             )
             assert weights["block_uncertainty"]["relative_ci95_kj_mol"][0][1] is None
             assert weights["sources"][0]["duplicates_removed"] == 1
+
+            # Unequal widths, asymmetric shape and periodic seam. The higher PMF
+            # cell is the reference for differences, not the zero of the map.
+            regrid = reweight_surface | dict(
+                axes=[reweight_surface["axes"][0], dict(name="z", unit="nm", edges=[0, 0.1, 0.5, 2])],
+                reference_cell=[1, 2],
+            )
+            report = await call(
+                options | dict(
+                    surface=regrid,
+                    project_root=str(tmp_path),
+                    execute=True,
+                    report={"destination": "surface", "compact": True},
+                )
+            )
+            assert "pmf_kj_mol" not in report
+            _check_surface_report(tmp_path / "surface", report["report"], ratio)
+            escaped = regrid | dict(
+                reweight=dict(colvar=regrid["reweight"]["colvar"] | dict(continuations=["../other"]))
+            )
+            assert "traversal" in await call(
+                options | dict(
+                    surface=escaped, project_root=str(tmp_path), execute=True,
+                    report={"destination":"outside"},
+                ), "error"
+            )
+            assert not (tmp_path / "outside").exists()
             rest.write_text(header + "2 180 0.3 0\n3 120 1.5 0.4\n")
             assert "conflicting" in await call(options, "error")
             rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
