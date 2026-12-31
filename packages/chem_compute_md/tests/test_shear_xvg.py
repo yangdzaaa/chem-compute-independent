@@ -32,6 +32,11 @@ def _check_pressure(result, values):
     integral = np.cumsum((acf[1:] + acf[:-1]) * 0.125, axis=0)
     expected = integral * 8e-27 * 1e10 * 1e-12 * 1e3 / (300 * Boltzmann)
     assert result["units"] == "mPa*s"
+    assert result["correlation_units"] == "bar^2"
+    assert result["cumulative_integral_units"] == "bar^2 ps"
+    assert result["lag_pair_counts"] == list(range(len(y), len(y) - 7, -1))
+    np.testing.assert_allclose(result["running_estimate"][1:], expected, rtol=1e-10)
+    assert result["running_estimate"][-1] == result["estimate"]
     np.testing.assert_allclose(result["estimate"], expected[-1], rtol=1e-10)
     np.testing.assert_allclose(result["plateau"]["mean"], expected[1:4].mean(axis=0), rtol=1e-10)
 
@@ -84,7 +89,9 @@ def test_shear_file_to_transport_stdio(tmp_path):
             runs = skill_example("chem-md-real-compute-runbook", TOOL, case="gk_pressure_runs")
             runs["project_root"] = str(tmp_path)
             other = tmp_path / "other.xvg"
-            independent = np.random.default_rng(71).normal(size=(64, 3)) * [3, 1, 2]
+            # The xy estimates cross within the plateau. Its SEM therefore
+            # differs from averaging the per-lag SEMs.
+            independent = np.random.default_rng(71).normal(size=(64, 3)) * [1.5, 1, 2]
             _write(other, time, independent, [2, 0, 1], "ps")
             comparison = await call(runs)
             run_a, run_b = comparison["replicas"]
@@ -98,6 +105,17 @@ def test_shear_file_to_transport_stdio(tmp_path):
             np.testing.assert_allclose(comparison["replica_summary"]["mean"], expected.mean(axis=0))
             np.testing.assert_allclose(
                 comparison["replica_summary"]["sem"], np.abs(expected[0] - expected[1]) / 2
+            )
+            curves = np.array([r["result"]["running_estimate"] for r in comparison["replicas"]])
+            trace = comparison["replica_summary"]["running"]
+            assert trace["status"] == "matched_lags"
+            np.testing.assert_allclose(trace["mean"], curves.mean(axis=0))
+            np.testing.assert_allclose(trace["sem"], abs(curves[0] - curves[1]) / 2)
+            assert not np.allclose(
+                np.mean(trace["sem"][2:5], axis=0),
+                comparison["replica_summary"]["sem"],
+                rtol=1e-6,
+                atol=0,
             )
             a, b = runs["shear_xvg"]["runs"]
             one = await call(runs | dict(shear_xvg=dict(runs=[a])))

@@ -442,11 +442,16 @@ def green_kubo(spec):
     integral = _integral(lag_time, acf)
     # Preserve all tensor correlations for readback, but convert only the shear components.
     running = integral[:, -len(labels) :] * factor
+    raw_unit = "bar^2" if kind == "viscosity" else "(e nm/ps)^2"
     result = dict(
         method="green_kubo",
         property=kind,
         units="mPa*s" if kind == "viscosity" else "S/m",
         estimate=running[-1].tolist(),
+        correlation_units=raw_unit,
+        cumulative_integral_units=raw_unit + " ps",
+        integral_to_estimate_factor=factor,
+        running_note="running_estimate uses components in estimate units; cumulative_integral and correlation use correlation_components. Lag pairs overlap and are not independent samples.",
         components=labels,
         correlation_components=(["xx", "yy", "zz", *labels] if values.shape[1] == 6 else labels),
         volume_nm3=float(spec["volume_nm3"]),
@@ -455,7 +460,16 @@ def green_kubo(spec):
         qualification="not_evaluated",
         limitations="The integral at max_lag is descriptive. A plateau, equilibrium, volume convention, tensor symmetrization and independent block agreement must be checked before a transport claim.",
     )
-    _curve_sections(spec, result, lag_ps=lag_time, correlation=acf, cumulative_integral=integral)
+    total = state["samples"] if streaming else len(values)
+    _curve_sections(
+        spec,
+        result,
+        lag_ps=lag_time,
+        correlation=acf,
+        cumulative_integral=integral,
+        lag_pair_counts=total - np.arange(len(lag_time)),
+        running_estimate=running,
+    )
     if streaming:
         result.update(
             gk_stream_state=state,
@@ -771,7 +785,31 @@ def _replica_summary(result: Record, comparable: list[Any], repeated: list[list[
         lag_bounds_ps=[float(supports[0][0]), float(supports[0][-1])],
         lag_point_count=len(supports[0]),
     )
+    if result["method"] == "green_kubo":
+        result["replica_summary"]["running"] = _running_summary(result["replicas"])
     return result
+
+
+def _running_summary(rows: list[Record]) -> Record:
+    """Do not use matching plateau support to justify averaging unlike curve pages."""
+    curves = [row["result"] for row in rows]
+    times = curves[0]["lag_ps"]
+    if not times:
+        return dict(status="no_display_points")
+    if any(
+        len(row["lag_ps"]) != len(times)
+        or not np.allclose(row["lag_ps"], times, rtol=1e-10, atol=0)
+        for row in curves[1:]
+    ):
+        return dict(status="different_lag_pages")
+    values = np.asarray([row["running_estimate"] for row in curves], dtype=float)
+    return dict(
+        status="matched_lags",
+        lag_ps=times,
+        mean=values.mean(axis=0).tolist(),
+        sem=(values.std(axis=0, ddof=1) / np.sqrt(len(values))).tolist(),
+        uncertainty="Pointwise SEM across independent replicas; not a band or the SEM of a plateau average.",
+    )
 
 
 def _replica_observation(method, spec, result):

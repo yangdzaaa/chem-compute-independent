@@ -682,7 +682,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_transport_properties",
-            description="Analyze fixed-volume shear stress (bar) or total charge current (e nm/ps). Green-Kubo requires uniform sampling; Einstein-Helfand also accepts explicit physical lags.",
+            description="Analyze fixed-volume shear stress (bar) or total charge current (e nm/ps). Green-Kubo requires uniform sampling and returns running_estimate in mPa*s or S/m separately from the raw integrated correlation. Einstein-Helfand also accepts explicit physical lags.",
             input_schema=object_schema({
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},

@@ -129,3 +129,49 @@ def test_stream_review_keeps_partials_separate():
         result = analyze_transport("green_kubo", out | dict(gk_stream_states=[pristine, other]))
         assert result["replica_summary_status"] == status
         assert len(result["replicas"]) == 2 and "replica_summary" not in result
+
+
+@pytest.mark.parametrize("kind", ["viscosity", "conductivity"])
+def test_running_units_and_components(kind):
+    from scipy.constants import elementary_charge
+
+    viscosity = kind == "viscosity"
+    source = _source(11, 48)
+    source.pop("gk_stream_state")
+    data = np.random.default_rng(13).normal(size=(48, 6 if viscosity else 3))
+    source.update(
+        property=kind,
+        observable_unit="bar" if viscosity else "e_nm_ps",
+        observable=data,
+        curve_page=dict(offset=2, limit=3),
+    )
+    result = green_kubo(source)
+    expected_factor = (
+        8e-26 / (300 * Boltzmann)
+        if viscosity
+        else elementary_charge**2 * 1e-6 / (8e-27 * 300 * Boltzmann)
+    )
+    assert result["integral_to_estimate_factor"] == pytest.approx(expected_factor, rel=1e-12, abs=0)
+    assert result["lag_ps"] == [0.5, 0.75, 1]
+    assert result["lag_pair_counts"] == [46, 45, 44]
+    assert result["components"] == (["xy", "xz", "yz"] if viscosity else ["jx", "jy", "jz"])
+    raw = np.array(result["cumulative_integral"])
+    assert raw.shape == data[:3].shape
+    np.testing.assert_allclose(
+        result["running_estimate"], raw[:, -3:] * expected_factor, rtol=1e-12
+    )
+    assert result["estimate"] != result["running_estimate"][-1]
+
+
+def test_matching_plateau_does_not_imply_matching_display_grid():
+    options = _review()
+    options.pop("method")
+    options.pop("curve_page")
+    states = [
+        green_kubo(_source(seed, 48) | dict(max_lag=lag))["gk_stream_state"]
+        for seed, lag in ((11, 6), (19, 9))
+    ]
+    result = analyze_transport("green_kubo", options | dict(gk_stream_states=states))
+    summary = result["replica_summary"]
+    assert summary["running"] == dict(status="different_lag_pages")
+    assert summary["plateau_lag_bounds_ps"] == [0.5, 1]

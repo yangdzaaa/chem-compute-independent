@@ -550,6 +550,8 @@ OpenMM 的 lambda 窗口可把每个窗口的平衡坐标在所有 lambda 势函
 
 `md_analysis_transport_properties` 接收定体积的平衡段。Green–Kubo 的黏度输入应为 bar 剪切应力，电导输入应为 e·nm/ps 总电流，使用 `volume_nm3` 和 `temperature_k`。用 `plateau_window_ps` 核对至少三个滞后点的积分均值、斜率和端点变化。改变区间后核对结果及各块的一致性。变体积记录应选择独立的定体积平衡段分析。[GROMACS 参考手册](https://manual.gromacs.org/current/reference-manual/special/viscosity-calculation.html)
 
+Green–Kubo 结果中，按 `components` 查看每个滞后的 `running_estimate`（黏度 mPa·s，电导率 S/m）。完整曲线末行与 estimate 一致；用 curve_page 取中间页时不要把页末当作积分终点。`correlation` 和 `cumulative_integral` 是按 correlation_components 返回的原始自相关与未乘系数的时间积分，其单位分别见 correlation_units 和 cumulative_integral_units；六分量张量仅对 xy、xz、yz 乘 integral_to_estimate_factor。lag_pair_counts 是每个滞后配对总数，不是独立样本量。副本比较时 `replica_summary.running` 只对同一页同一物理滞后给出等权均值和逐点 SEM；平台均值的 SEM 由各副本平台均值估算，不能把逐点误差再平均。
+
 Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 xy/xz/yz，或按 xx/yy/zz/xy/xz/yz 排列的应力，黏度只取剪切项。电导率输入一个或三个方向的总电流 Σqᵢvᵢ，先还原任何已除体积的电流密度。每块至少 16 帧且能覆盖相同的积分区间，否则延长采样或缩短 `max_lag`。以下构造数据只核对单位。
 
 ```json mcp=md_analysis_transport_properties case=green_kubo_viscosity
