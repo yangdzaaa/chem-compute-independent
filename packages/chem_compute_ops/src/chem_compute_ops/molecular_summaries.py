@@ -164,11 +164,11 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _review_optimization(
-    service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any],
+    service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any], geometries: dict[str, bytes],
 ) -> dict[str, Any]:
     """Energy acceptance alone says nothing about convergence or the requested state."""
     from chem_compute_core.molecular_followup import validated_followup
-    from chem_compute_core.molecular_irc import verify_thermal_source
+    from chem_compute_core.molecular_irc import continuation_seed, verify_thermal_source
 
     review: dict[str, Any] = {"status": "blocked", "convergence": "unverified"}
     options = request["parameters"]["optimization_review"].get(row.get("engine"))
@@ -197,11 +197,20 @@ def _review_optimization(
         observed = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
         verify_thermal_source(pin, {**observed, "sha256": digest}, "optimization")
         review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
+        followup = {key: value for key, value in options.items() if key != "geometry_review"}
         proposal = {
             "engine": engine, "operation": "conformer_inputs", "output_stem": request.get("output_stem"),
-            "parameters": {**options, "optimization_source": pin},
+            "parameters": {**followup, "optimization_source": pin},
         }
         candidate, _ = validated_followup(proposal, lambda _: (raw, digest), reader)
+        if "geometry_review" in options:
+            # Use the same snapshot, precision and child atom order as the verified deck.
+            lines = continuation_seed(observed, "optimization", followup)["coordinates"].splitlines()
+            coordinates = [lines[i] for i in candidate["atom_map"]]
+            geometries[candidate["candidate_id"]] = "\n".join(
+                [str(len(lines)), "optimized", *coordinates, ""]
+            ).encode()
+            review["optimization_route"] = observed["route"]
         review.update(status="ready", candidate_id=candidate["candidate_id"], spin_check=candidate["spin_check"],
                       followup_request=proposal)
     except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
@@ -232,6 +241,72 @@ def _prior_review(request: dict[str, Any], spec: Any, row: dict[str, Any]) -> No
             "sources": [{**base, "expected_sha256": row["sha256"], "segment_index": i} for i in range(first, latest)],
             "optimization_review": {engine: options}, "detail": "compact",
         },
+    }
+
+
+def _geometry_review(
+    rows: list[dict[str, Any]],
+    engine: str,
+    options: dict[str, Any],
+    geometries: dict[str, bytes],
+) -> dict[str, Any]:
+    """First representative in the user's order, not a choice of energy or degeneracy."""
+    from chem_compute_core.molecular_candidates import candidates
+
+    ready = {}
+    excluded = []
+    for output, row in enumerate(rows, 1):
+        if row.get("engine") != engine:
+            continue
+        if row["optimization"]["status"] == "ready":
+            ready[output] = row["optimization"]
+        else:
+            excluded.append(output)
+    result: dict[str, Any] = {"status": "blocked", "excluded_outputs": excluded}
+    policy = options["geometry_review"]
+    if (
+        not isinstance(policy, dict)
+        or "rmsd_angstrom" not in policy
+        or policy.keys() - {"rmsd_angstrom", "symmetry_aware"}
+    ):
+        return {**result, "reason": "explicit_optimization_rmsd_policy_required"}
+    if not ready:
+        return {**result, "reason": "no_reviewed_optimizations"}
+    if len({item["optimization_route"] for item in ready.values()}) != 1:
+        return {**result, "reason": "same_optimization_route_required"}
+
+    outputs = list(ready)
+    xyz = b"".join(geometries[item["candidate_id"]] for item in ready.values())
+    parameters = {key: options[key] for key in ("smiles", "charge", "multiplicity")}
+    matches = []
+    leaders = []
+    try:
+        for number, candidate in zip(
+            outputs, candidates(xyz, {**parameters, **policy}), strict=True
+        ):
+            if candidate["candidate_id"] != ready[number]["candidate_id"]:
+                raise ValueError("optimization_summary_geometry_mismatch")
+            leader = outputs[candidate.get("duplicate_of_frame_index", candidate["frame_index"])]
+            if leader == number:
+                leaders.append(number)
+            matches.append(
+                {
+                    "output": number,
+                    "representative_output": leader,
+                    "rmsd_to_representative_angstrom": candidate.get("rmsd_angstrom", 0.0),
+                    "matching_atom_map": candidate.get("duplicate_atom_map", candidate["atom_map"]),
+                }
+            )
+    except (ValueError, TypeError, OverflowError) as exc:
+        return {**result, "reason": str(exc)}
+    return {
+        "status": "partial" if excluded else "complete",
+        "selection_rule": "first_ready_in_source_order",
+        "excluded_outputs": excluded,
+        "representative_outputs": leaders,
+        "matches": matches,
+        "rmsd_threshold_angstrom": policy["rmsd_angstrom"],
+        "symmetry_aware": policy.get("symmetry_aware", False),
     }
 
 
@@ -396,6 +471,8 @@ def summaries(service, request):
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             return {"status": "blocked", "reason": str(exc)}
 
+    geometries: dict[str, bytes] = {}
+
     def projection(spec: Any, parsed: dict[str, Any]) -> dict[str, Any]:
         row = {
             key: spec[key]
@@ -449,7 +526,7 @@ def summaries(service, request):
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
         if reviewing:
-            row["optimization"] = _review_optimization(service, request, spec, row)
+            row["optimization"] = _review_optimization(service, request, spec, row, geometries)
             _prior_review(request, spec, row)
             if not handoff:
                 row.pop("thermal_source", None)
@@ -541,6 +618,14 @@ def summaries(service, request):
         result["optimization_counts"] = counts
         if page is None and prior is None:
             result["optimization_comparisons"] = _optimization_comparisons(rows)
+            groups = {
+                engine: _geometry_review(rows, engine, options, geometries)
+                for engine, options in p["optimization_review"].items()
+                if isinstance(options, dict) and "geometry_review" in options
+            }
+            if groups:
+                result["geometry_review"] = groups
+                result["analysis_id"] = identity([science, groups])
     if page is not None:
         result["page"] = page
     return result

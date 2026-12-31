@@ -3155,3 +3155,182 @@ def test_sp_population_shift_keeps_original_reference_even_if_minimum_changes(an
     )
     assert second[heading.index("reference_right_index")] == 0
     book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_representative_outputs_after_translation_and_rotation_feed_followup(analysis, engine):
+    root, call = analysis
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    stem = "aligned-" + engine
+    spec = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    request = dict(
+        operation="output_summaries",
+        output_stem=stem,
+        parameters=dict(
+            sources=[],
+            detail="compact",
+            optimization_review={engine: options},
+        ),
+    )
+    # 1 and 2 coincide after a rigid rotation/translation and differ in input title.
+    for i, distance in enumerate((0.97, 0.97, 1.04, 1.10)):
+        (text, _, _), geometry, end = _outputs(engine, str(i) * 64)
+        filename = f"{stem}-{i}.out"
+        if i == 1:
+            if engine == "gaussian":
+                moved = geometry.replace("1 8 0 0 0 0", "1 8 0 2 1 0").replace(
+                    "2 1 0 0.97 0 0", "2 1 0 2 1.97 0"
+                )
+            else:
+                moved = geometry.replace("O 0 0 0", "O 2 1 0").replace("H 0.97 0 0", "H 2 1.97 0")
+            text = text.replace(geometry, moved)
+        if i == 3:
+            text = text.replace(end, "")
+        (root / filename).write_text(text.replace("0.97", str(distance)))
+        request["parameters"]["sources"].append(dict(spec, path=filename))
+    legacy = call(**request)
+    assert legacy["optimization_counts"] == {"ready": 3, "blocked": 1}
+    assert (
+        legacy["rows"][0]["optimization"]["candidate_id"]
+        != legacy["rows"][1]["optimization"]["candidate_id"]
+    )
+    assert "same_geometry_as_output" not in legacy["optimization_comparisons"][1]
+    options.update(geometry_review={"rmsd_angstrom": 0.001, "symmetry_aware": True})
+    saved = call(**request, output_path=stem + ".json")
+    assert saved["optimization_counts"] == legacy["optimization_counts"], saved
+    selection = saved["representative_selections"][engine]
+    assert selection == {"outputs": [1, 3], "expected_sha256": saved["sha256"]}
+    report = call(operation="load", path=stem + ".json")["document"]
+    assert report["analysis_id"] != legacy["analysis_id"]
+    group = report["geometry_review"][engine]
+    assert group["status"] == "partial"
+    assert group["representative_outputs"] == [1, 3]
+    assert group["excluded_outputs"] == [4]
+    matching = group["matches"]
+    assert [m["representative_output"] for m in matching] == [1, 1, 3]
+    assert matching[1]["rmsd_to_representative_angstrom"] < 1e-5
+    assert matching[1]["matching_atom_map"] == [0, 1]
+    book_path = stem + ".xlsx"
+    call(operation="export_data", document=report, output_path=book_path, format="xlsx")
+    book = load_workbook(root / book_path, read_only=True)
+    headers, *entries = book["Optimization review"].values
+    table = [dict(zip(headers, line, strict=True)) for line in entries]
+    book.close()
+    assert [row["representative_output"] for row in table] == [1, 1, 3, None]
+    assert table[1]["rmsd_to_representative_angstrom"] < 1e-5
+    assert table[1]["rmsd_threshold_angstrom"] == 0.001
+    assert table[3]["reason"] and not list(
+        root.glob(stem + ("-*.gjf" if engine == "gaussian" else "-*.inp"))
+    )
+    generated = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=stem + ".json",
+        output_stem=stem + "-chosen",
+        parameters={"optimization_selection": selection},
+    )
+    assert generated["status"] == "complete", generated
+    assert [item["output"] for item in generated["candidates"]] == [1, 3]
+    for row in generated["candidates"]:
+        assert set(row["artifacts"]) == {"single_point", "frequency"}
+        assert (
+            row["candidate_id"] == report["rows"][row["output"] - 1]["optimization"]["candidate_id"]
+        )
+    page = call(**{**request, "parameters": {**request["parameters"], "page": {"limit": 2}}})
+    assert "geometry_review" not in page
+    options["geometry_review"]["rmsd_angstrom"] = -1
+    invalid = call(**request)
+    assert invalid["optimization_counts"] == legacy["optimization_counts"]
+    assert invalid["geometry_review"][engine]["reason"] == "positive_rmsd_required"
+    options["geometry_review"] = {"rmsd_angstrom": 0.001}
+    first = root / request["parameters"]["sources"][0]["path"]
+    first.write_text(
+        first.read_text().replace(" Opt", " Opt TightSCF" if engine == "orca" else " Opt NoSymm")
+    )
+    mixed = call(**request)
+    assert mixed["optimization_counts"] == legacy["optimization_counts"], mixed["rows"][0]
+    assert mixed["geometry_review"][engine]["reason"] == "same_optimization_route_required"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_optimization_precision_is_not_a_high_level_sp_setting(analysis, engine):
+    root, call = analysis
+    gaussian = engine == "gaussian"
+    extra = "Opt=Tight SCF=Tight NoSymm" if gaussian else "TightOpt TightSCF"
+    setting = "SCF=Tight" if gaussian else "TightSCF"
+    key = "a" * 64
+    (opt, _, _), _, _ = _outputs(engine, key)
+    output = root / ("precision-" + engine + ".out")
+    review = _example(engine, "thermal_sources")
+    review["parameters"]["sources"] = [dict(review["parameters"]["sources"][0], path=output.name)]
+    seed = _example(engine, "optimized_inputs")
+    seed["output_stem"] = "precision-" + engine
+
+    def follow(words, stem=None):
+        output.write_text(opt.replace(" Opt\n", " " + words + "\n", 1))
+        pin = call(**review)["rows"][0]["thermal_source"]
+        seed["parameters"]["optimization_source"] = pin
+        return call(**dict(seed, output_stem=stem or seed["output_stem"]))
+
+    result = follow(extra)
+    assert result["status"] == "complete", result
+    (row,) = result["candidates"]
+    child = {}
+    for job, artifact in row["artifacts"].items():
+        content = (root / artifact["path"]).read_text()
+        assert row["candidate_id"] in content and "0 2\n" in content
+        child[job] = next(
+            line for line in content.splitlines() if line.startswith("#" if gaussian else "!")
+        )
+    freq, sp = child["frequency"], child["single_point"]
+    assert setting in freq.split() and setting not in sp.split()
+    assert "HF" in freq and "MP2" in sp and "Freq" in freq and "SP" in sp
+    assert all("opt" not in line.lower() for line in child.values())
+    assert all(("NoSymm" if gaussian else "NoAutoStart") in line for line in child.values())
+    conflict = follow(extra + (" SCF=Loose" if gaussian else " LooseSCF"), "badprec-" + engine)
+    assert conflict["status"] == "blocked"
+    assert not list(root.glob("badprec-" + engine + "-*"))
+    if not gaussian:
+        mixed = follow(extra + " Opt", "badgeom-" + engine)
+        assert (
+            mixed["status"] == "blocked"
+            and "orca_conflicting_optimization_keywords" in mixed["blockers"]
+        )
+        assert not list(root.glob("badgeom-" + engine + "-*"))
+    existing = follow("Opt")
+    assert existing["status"] == "blocked" and "path_conflict" in existing["blockers"][0]
+    assert freq in (root / row["artifacts"]["frequency"]["path"]).read_text()
+
+    solvent = "SCRF=(CPCM,Solvent=Water)" if gaussian else "CPCM(Water)"
+    for model in ("electronic_model", "single_point_model"):
+        seed["parameters"][model].update(environment="Water", solvation_model="CPCM")
+    standard = follow(f"Opt {setting} {solvent}", "standard-" + engine)
+    assert standard["status"] == "complete", standard
+    for job, deck in standard["candidates"][0]["artifacts"].items():
+        content = (root / deck["path"]).read_text()
+        assert solvent in content
+        assert (setting in content) == (job == "frequency")
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_optimization_precision_exception_does_not_extend_to_irc(engine):
+    from chem_compute_gaussian.irc import render_continuation as gaussian
+    from chem_compute_orca.irc import render_continuation as orca
+
+    args = _example(engine, "optimized_inputs")["parameters"]
+    args.update(title="test", stems={"forward": "forwards"})
+    record = dict(frames=[([8, 1], [[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]])], state=[0, 2], s2=0.75)
+    if engine == "gaussian":
+        record["route"] = "#p HF/def2-SVP IRC"
+        assert "Opt Freq" in gaussian(record, "forward", args)["forward"]
+        record["route"] += " SCF=Tight"
+        with pytest.raises(ValueError, match="gaussian_irc_seed_route_contains_additional_options"):
+            gaussian(record, "forward", args)
+    else:
+        record["route"] = "HF def2-SVP IRC TightSCF"
+        assert "TightSCF Opt Freq" in orca(record, "forward", args, "")["forward"]
+        record["route"] += " TightOpt"
+        with pytest.raises(ValueError, match="orca_irc_seed_route_contains_additional_options"):
+            orca(record, "forward", args, "")

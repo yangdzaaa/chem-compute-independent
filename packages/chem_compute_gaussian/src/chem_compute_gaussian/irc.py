@@ -568,6 +568,14 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         # The regenerated endpoint has explicit Cartesian coordinates and a
         # fresh checkpoint. No restart data is carried into its optimization.
         source_route = re.sub(r"(?i)(?<!\S)(?:geom=allcheck|guess=read)(?!\S)", "", source_route)
+    # SCF convergence belongs to this optimization level, not to the
+    # correlated model or IRC. Removing just one exact token leaves duplicate,
+    # contradictory and unsupported options for the strict comparison below.
+    precision = ""
+    if role == "optimization":
+        source_route, changed = re.subn(r"(?i)(?<!\S)scf=tight(?!\S)", "", source_route, count=1)
+        if changed:
+            precision = " SCF=Tight"
     retained = []
     for token in source_route.split():
         if re.fullmatch(r"(?i)nosymm(?:etry)?|(?:temperature|pressure)=[0-9]+(?:\.[0-9]+)?", token):
@@ -600,7 +608,7 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         else:
             candidate = optimized_candidate(record, seed, settings)
             record["optimized_candidate"] = candidate
-        routes = {"frequency": f"#p {chemistry} Freq"}
+        routes = {"frequency": f"#p {chemistry}{precision} Freq"}
         if high:
             target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]
             routes["single_point"] = f"#p {target} SP"

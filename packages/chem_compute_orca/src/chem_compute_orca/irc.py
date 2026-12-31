@@ -51,10 +51,18 @@ def render_continuation(record, role, settings, segment):
             raise ValueError("orca_irc_seed_solvation_model_unsupported")
         method_basis += f" CPCM({model['environment']})"
     task_words = {"opt", "optts", "freq", "anfreq", "numfreq", "irc", "noautostart"}
+    # Geometry convergence is not a frequency or SP option. Keep TightSCF
+    # only on the same-level follow-up, not on a different correlated model.
+    independent_model = method_basis
+    words = record["route"].casefold().split()
+    if role == "optimization" and "tightopt" in words:
+        if words.count("tightopt") != 1 or "opt" in words or "optts" in words:
+            raise ValueError("orca_conflicting_optimization_keywords")
+        task_words.add("tightopt")
     # Preserve explicit SCF accuracy while replacing only the job directives.
-    if "tightscf" in record["route"].casefold().split():
+    if "tightscf" in words:
         method_basis += " TightSCF"
-    model_words = [word for word in record["route"].casefold().split() if word not in task_words]
+    model_words = [word for word in words if word not in task_words]
     if sorted(model_words) != sorted(method_basis.casefold().split()):
         raise ValueError("orca_irc_seed_route_contains_additional_options")
     echo = re.sub(r"(?m)^[ \t]*\|[ \t]*\d+>", "", segment)
@@ -83,7 +91,8 @@ def render_continuation(record, role, settings, segment):
             record["optimized_candidate"] = candidate
         routes = {"frequency": f"{method_basis} Freq NoAutoStart"}
         if high:
-            tail = method_basis[len(f"{model['method']} {model['basis']}"):]
+            base = independent_model if role == "optimization" else method_basis
+            tail = base[len(f"{model['method']} {model['basis']}"):]
             routes["single_point"] = f"{high['method']} {high['basis']}{tail} SP NoAutoStart"
         return {
             name: conformer_input({**seed, "candidate_id": candidate["candidate_id"]}, {**settings, "keywords": route})

@@ -316,6 +316,11 @@ class ProjectAnalysisService:
                 receipt["source_counts"] = summary["source_counts"]
                 if "optimization_counts" in summary:
                     receipt["optimization_counts"] = summary["optimization_counts"]
+                if "geometry_review" in summary:
+                    receipt["representative_selections"] = {
+                        engine: {"outputs": group["representative_outputs"], "expected_sha256": receipt["sha256"]}
+                        for engine, group in summary["geometry_review"].items() if group.get("representative_outputs")
+                    }
             return receipt
         if operation == "reaction_free_energies":
             from functools import partial

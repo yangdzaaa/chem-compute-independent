@@ -557,6 +557,12 @@ def molecular_sheets(book, document):
         output_rows = []
         reviews = []
         differences = {item["output"]: item for item in document.get("optimization_comparisons", [])}
+        geometry_matches = {
+            item["output"]: {**item, "rmsd_threshold_angstrom": group["rmsd_threshold_angstrom"],
+                             "symmetry_aware": group["symmetry_aware"]}
+            for group in document.get("geometry_review", {}).values()
+            for item in group.get("matches", [])
+        }
         atoms = []
         modes = []
         scan_points = []
@@ -576,7 +582,7 @@ def molecular_sheets(book, document):
                 if proposal and len(json.dumps(proposal, ensure_ascii=False)) > 32767:
                     proposal = {"sheet": "Scientific data", "output": index}
                 reviews.append({
-                    **row, **review, **differences.get(index, {}), "output": index,
+                    **row, **review, **differences.get(index, {}), **geometry_matches.get(index, {}), "output": index,
                     "energy_status": row["status"], "input_candidate_id": row.get("echoed_candidate_id"),
                     "optimized_candidate_id": review.get("candidate_id"),
                     "segment_sha256": row.get("reviewed_segment", {}).get("sha256"),
@@ -647,6 +653,8 @@ def molecular_sheets(book, document):
                  "expected_charge", "charge", "expected_multiplicity", "multiplicity", "expected_spin_tolerance",
                  "spin_check", "expected_smiles", "expected_electronic_model", "relative_electronic_kj_mol",
                  "reference_output", "same_geometry_as_output", "input_candidate_id", "optimized_candidate_id",
+                 *(["representative_output", "rmsd_to_representative_angstrom", "matching_atom_map",
+                    "rmsd_threshold_angstrom", "symmetry_aware"] if geometry_matches else []),
                  "sha256", "segment_sha256", "reader", "calculation_id", "task_analysis_id", "analysis_id",
                  "followup_request"],
                 reviews,
