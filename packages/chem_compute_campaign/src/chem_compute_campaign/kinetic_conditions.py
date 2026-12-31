@@ -689,6 +689,20 @@ def steady_review(data, solve):
             for k in selected
         )
 
+    def target_values(out):
+        return {k: out["reservoir_production_per_site_s"][k] for k in sorted(selected)}
+
+    if cfg.product:
+        # Persist what was actually solved, including signed rates when a log
+        # derivative is undefined. Do not reconstruct samples from the DRC.
+        review["control_probe"] = dict(
+            parameter="paired_transition_state_shift_at_fixed_state_energies",
+            product=cfg.product, step_ev=cfg.step_ev, products=cfg.products,
+            baseline_net_per_site_s=target_values(results[0]),
+            baseline_resolution_per_site_s={k: results[0]["flux_resolution_per_site_s"][k] for k in sorted(selected)},
+            channels={},
+        )
+
     if status == "consistent_sampled_endpoints" and not all(map(resolved, results)):
         review["control_unavailable"] = "net_flux_below_resolution"
         return dict(results[0], steady_review=review)
@@ -710,6 +724,13 @@ def steady_review(data, solve):
         selectivity_control = {name: {} for name in cfg.products}
         gradients = []
         for i, step in enumerate(request["steps"]):
+            reference = results[0]["rates"][i]
+            probe = dict(
+                forward_barrier_ev=reference["forward_barrier_ev"],
+                reverse_barrier_ev=reference["reverse_barrier_ev"],
+                connectivity_evidence=reference["connectivity_evidence"],
+            )
+            review["control_probe"]["channels"][step["ts"]] = probe
             try:
                 _check_barrier_step(step["forward_barrier_ev"], cfg.step_ev, step["temperature_k"])
             except ValueError as exc:
@@ -733,10 +754,19 @@ def steady_review(data, solve):
                         reason=str(exc),
                     )
                     return dict(results[0], steady_review=review)
+                changed = perturbed[0]["rates"][i]
+                probe["lowered" if sign < 0 else "raised"] = dict(
+                    status=check, forward_barrier_ev=changed["forward_barrier_ev"],
+                    reverse_barrier_ev=changed["reverse_barrier_ev"],
+                    net_per_site_s=target_values(perturbed[0]),
+                )
                 rate = perturbed[0]["reservoir_production_per_site_s"][cfg.product]
                 if check != "consistent_sampled_endpoints" or not all(map(resolved, perturbed)):
                     review["control_unavailable"] = (
                         "nonpositive_product_rate_or_unresolved_perturbation"
+                    )
+                    review["perturbation_failure"] = dict(
+                        ts=step["ts"], shift_ev=sign * cfg.step_ev, status=check,
                     )
                     return dict(results[0], steady_review=review)
                 if any(

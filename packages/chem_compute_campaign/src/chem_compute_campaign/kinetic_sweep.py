@@ -148,6 +148,23 @@ class SweepPlot(Input):
             value = recorded_controls(review, self.metric).get(self.species, {}).get(self.transition_state)
             metadata = dict(review_status=review.get("status"), transition_state=self.transition_state,
                             step_ev=review.get("step_ev"))
+            probe = review.get("control_probe", {})
+            if self.species in probe.get("baseline_net_per_site_s", {}):
+                # A row contains the requested TS only, never every derivative
+                # on the network. Old snapshots retain their original scope.
+                metadata["step_ev"] = probe["step_ev"]
+                metadata["baseline_net_per_site_s"] = probe["baseline_net_per_site_s"][self.species]
+                metadata["baseline_resolution_per_site_s"] = probe["baseline_resolution_per_site_s"][self.species]
+                channel = probe["channels"].get(self.transition_state, {})
+                metadata["control_probe"] = dict(
+                    parameter=probe["parameter"], products=probe["products"],
+                    baseline_net_per_site_s=probe["baseline_net_per_site_s"], **channel,
+                )
+                for side in ("lowered", "raised"):
+                    if side in channel:
+                        metadata[f"{side}_net_per_site_s"] = channel[side]["net_per_site_s"][self.species]
+                if "perturbation_failure" in review:
+                    metadata["perturbation_failure"] = review["perturbation_failure"]
             if self.metric == SELECTIVITY_CONTROL:
                 metadata["net_molar_products"] = sorted(review.get("selectivity", {}))
             if value is None:

@@ -3,10 +3,12 @@
 import csv
 import io
 import json
+import math
 from itertools import count
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from scipy.constants import Boltzmann, electron_volt
 from test_kinetic_sweep_report import page
 
 
@@ -247,6 +249,23 @@ def test_control_from_unreviewed_saved_temperature_activity_scan(project_session
         rows = list(csv.DictReader(stream))
     assert json.loads(rows[0]["control_source"]) == controls["control_source"]
     assert rows[1]["value"] == "" and rows[1]["reason"] == "net_flux_below_resolution"
+    assert abs(float(rows[1]["baseline_net_per_site_s"])) <= float(rows[1]["baseline_resolution_per_site_s"])
+    assert rows[1]["lowered_net_per_site_s"] == rows[1]["raised_net_per_site_s"] == ""
+    for row in rows[::2]:
+        audit = json.loads(row["control_probe"])
+        assert audit["products"] == ["B", "C"]
+        assert audit["forward_barrier_ev"] == audit["reverse_barrier_ev"] == .76
+        h = float(row["step_ev"])
+        assert float(row["baseline_net_per_site_s"]) == audit["baseline_net_per_site_s"]["B"]
+        for side, direction in (("lowered", -1), ("raised", 1)):
+            sample = audit[side]
+            assert sample["status"] == "consistent_sampled_endpoints"
+            for field in ("forward_barrier_ev", "reverse_barrier_ev"):
+                assert sample[field] == pytest.approx(audit[field] + direction * h)
+            assert sample["net_per_site_s"]["B"] == float(row[f"{side}_net_per_site_s"])
+        kt = Boltzmann * float(row["temperature_k"]) / electron_volt
+        restored = kt * math.log(float(row["lowered_net_per_site_s"]) / float(row["raised_net_per_site_s"])) / (2*h)
+        assert restored == pytest.approx(float(row["value"]), abs=1e-10)
     for patch, reason in [
         (dict(barrier_from_task=dict(link, grid_sha256="0"*64)), "matching_recorded_grid"),
         (dict(gate_status="BLOCK"), "passing_source_task_required"),
@@ -255,3 +274,25 @@ def test_control_from_unreviewed_saved_temperature_activity_scan(project_session
         bad = invoke(dict(prior, changes=[child | patch], detail_ids=["control"]))
         assert reason in str(bad["details"]["control"]["caveats"])
         assert bad["solver_invocations"] == 0
+
+
+def test_reversed_target_flux_does_not_become_zero_control():
+    from chem_compute_campaign.open_kinetics import open_transient
+    from test_mcp_skill_discovery import guide
+
+    hit, = guide("--examples", "速率控制度", "--limit", "1")
+    network = guide("--example", hit["id"])["template"]["task"]["items"][0]["handoff"]
+    network.pop("condition_sweep")
+    # For equal barriers the net B rate has sign 1 - 2 a_B. Raising
+    # the incoming TS makes the sign exp(-h/kT) (1 - a_B) - a_B.
+    network["species"]["B"]["activity"] = .49995
+    out = open_transient(network)
+    review = out["steady_review"]
+    assert "degree_of_rate_control" not in review
+    assert review["control_unavailable"] == "nonpositive_product_rate_or_unresolved_perturbation"
+    assert review["perturbation_failure"]["ts"] == "in"
+    assert review["perturbation_failure"]["shift_ev"] == 1e-5
+    audit = review["control_probe"]
+    assert audit["baseline_net_per_site_s"]["B"] > 0
+    pair = audit["channels"]["in"]
+    assert pair["lowered"]["net_per_site_s"]["B"] > 0 > pair["raised"]["net_per_site_s"]["B"]

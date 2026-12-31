@@ -111,6 +111,9 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     if "transition_state" in report:
         shared.update(definition=report["definition"], target=report["target"])
         fields.extend(["transition_state", "review_status", "step_ev", "net_molar_products"])
+        if any("control_probe" in row for row in report["table"]):
+            fields.extend(["baseline_net_per_site_s", "baseline_resolution_per_site_s",
+                           "lowered_net_per_site_s", "raised_net_per_site_s", "control_probe", "perturbation_failure"])
     if "basis" in shared and "barrier_contrast" not in report:
         fields.extend([
             "leader", "lead_status", "sampled_endpoints_support", "net_per_site_s",

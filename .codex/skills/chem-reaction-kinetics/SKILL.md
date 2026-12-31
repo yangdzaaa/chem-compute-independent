@@ -1126,6 +1126,17 @@ perturbing its TS; the local response does not extrapolate across temperatures
 or establish the rate-determining mechanism. A near-zero net product rate,
 failed perturbation or unresolved steady review is not a zero derivative.
 
+For new solves, check `control_probe` in each selected row or its CSV.
+`baseline_net_per_site_s`, `lowered_net_per_site_s` and
+`raised_net_per_site_s` are signed target production rates at the first
+reviewed start. The paired shift changes both directional reference
+barriers by the same amount, keeping state energies fixed. Inspect both
+starts and `perturbation_failure` before interpreting. For a resolved DRC,
+multiply ln(lowered rate / raised rate) by kBT/(2 × `step_ev`) with kBT
+in eV. For DSC use the corresponding net molar fractions within
+`control_probe.products` instead of rates. Never reconstruct absent
+samples from older snapshots or take the logarithm of a nonpositive flow.
+
 ### Compare a barrier hypothesis · 对照两套已存模型的势垒变化
 
 For a second set of **already solved** pages in the same snapshot, add
