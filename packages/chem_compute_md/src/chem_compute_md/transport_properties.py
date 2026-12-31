@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 from chem_compute_core.contracts import ContinuationMismatch
@@ -13,6 +15,8 @@ from scipy.constants import Boltzmann, elementary_charge
 
 from chem_compute_md.time_statistics import check_cadence, within_gap_limit
 from chem_compute_md.trajectory_state import ANALYSIS_REFS, json_state_numbers
+
+Record = dict[str, Any]
 
 
 def _series(values: ArrayLike, name: str, minimum: int = 16) -> NDArray[np.float64]:
@@ -163,7 +167,7 @@ def _curve_sections(spec, result, **curves):
     )
 
 
-def _block_uncertainty(estimates):
+def _block_uncertainty(estimates: ArrayLike) -> Record:
     from scipy.stats import t
 
     estimates = np.asarray(estimates, dtype=float)
@@ -681,6 +685,10 @@ def einstein_helfand(spec):
 
 def analyze_transport(method, spec):
     """Evaluate one trajectory or summarize compatible independent replicate trajectories."""
+    if "gk_stream_states" in spec:
+        if method != "green_kubo":
+            raise ValueError("gk_stream_states requires Green-Kubo")
+        return _review_streams(spec, green_kubo)
     if ("replica_id" in spec or "trajectory_ref" in spec) and "gk_stream_state" not in spec:
         raise ValueError("replica_id and trajectory_ref require a single Green-Kubo stream")
     evaluate = green_kubo if method == "green_kubo" else einstein_helfand
@@ -737,6 +745,10 @@ def analyze_transport(method, spec):
     if len(comparable) != len(rows):
         result["status"] = "partial" if comparable else "failed"
         return result
+    return _replica_summary(result, comparable, repeated)
+
+
+def _replica_summary(result: Record, comparable: list[Any], repeated: list[list[str]]) -> Record:
     keys, estimates, supports = zip(*comparable, strict=True)
     if any(key != keys[0] for key in keys[1:]) or any(
         len(lags) != len(supports[0]) or not np.allclose(lags, supports[0], rtol=1e-10, atol=1e-12)
@@ -786,3 +798,146 @@ def _replica_observation(method, spec, result):
         if units is None:
             units = f"({spec['flux_unit']})² ps"
     return (statistic, units, tuple(result["components"])), values, lag_time
+
+
+def _same_gk_signal(left: Record, right: Record, width: int) -> bool:
+    """Compare common shear/current moments, ignoring page, chunk and clock origin."""
+    if left["samples"] != right["samples"] or min(3, left["signature"]["components"]) != width:
+        return False
+    # A longer stored lag range still contains exactly the shorter prefix
+    # of products. Sums and products can differ in the last bits after rechunking.
+    n = min(left["signature"]["max_lag"], right["signature"]["max_lag"])
+    for key, take in (
+        ("head", slice(n)),
+        ("tail", slice(-n, None)),
+        ("sum", slice(None)),
+        ("products", slice(n + 1)),
+    ):
+        a, b = (np.asarray(state[key])[take][..., -width:] for state in (left, right))
+        if not np.allclose(a, b, rtol=1e-11, atol=1e-13):
+            return False
+    return True
+
+
+def _review_streams(spec: Record, evaluate: Callable[[Record], Record]) -> Record:
+    """Re-evaluate plateau or endpoint statistics without resubmitting the raw series."""
+    allowed = {
+        "gk_stream_states",
+        "property",
+        "temperature_k",
+        "volume_nm3",
+        "observable_unit",
+        "max_lag",
+        "max_sample_gap_ps",
+        "curve_page",
+        "plateau_window_ps",
+        "plateau_tolerance",
+        *ANALYSIS_REFS,
+    }
+    states = spec["gk_stream_states"]
+    if not 2 <= len(states) <= 16 or set(spec) - allowed:
+        raise ValueError("Provide 2-16 Green-Kubo receipts without new samples or stream options")
+    rows: list[Record] = []
+    comparable = []
+    conditions = set()
+    repeated: list[list[str]] = []
+    for i, state in enumerate(states):
+        signature = state.get("signature")
+        if not isinstance(signature, dict) or not state.get("last_values"):
+            raise ContinuationMismatch("Invalid Green-Kubo receipt", "gk_stream_states")
+        # Replay the receipt's own measured end row through normal boundary,
+        # clock, identity and checksum verification. No observation is added.
+        query = {
+            key: signature[key]
+            for key in (
+                "volume_nm3",
+                "max_lag",
+                "max_sample_gap_ps",
+                "replica_id",
+                "trajectory_ref",
+                *ANALYSIS_REFS,
+            )
+            if signature.get(key) is not None
+        }
+        query.update({k: v for k, v in spec.items() if k != "gk_stream_states"})
+        query.update(
+            time_ps=[state.get("last_time_ps")],
+            observable=[state["last_values"]],
+            gk_stream_state=state,
+        )
+        observed = evaluate(query)
+        receipt = observed.pop("gk_stream_state")
+        samples = observed.pop("stream_samples")
+        if samples["appended"] or receipt["sha256"] != state["sha256"]:
+            raise ContinuationMismatch("Green-Kubo receipt changed on review", "gk_stream_states")
+        identity = signature.get("replica_id")
+        rows.append(
+            dict(
+                id=identity,
+                trajectory_ref=signature.get("trajectory_ref"),
+                status="ok",
+                state_sha256=receipt["sha256"],
+                samples=samples["total"],
+                result=observed,
+            )
+        )
+        conditions.add(
+            tuple(
+                signature.get(key)
+                for key in (
+                    "volume_nm3",
+                    "topology_ref",
+                    "force_field_ref",
+                    "method_profile_ref",
+                )
+            )
+        )
+        # The integral depends on all preceding lags, not just the plateau.
+        # Use the verified clock rather than the (possibly empty) display page.
+        lags = np.arange(signature["max_lag"] + 1) * state["dt_ps"]
+        plateau = observed.get("plateau")
+        if plateau:
+            lags = lags[lags <= plateau["lag_bounds_ps"][-1]]
+            quantity, values = "plateau_mean", plateau["mean"]
+        else:
+            quantity, values = "endpoint", observed["estimate"]
+        components = tuple(observed["components"])
+        statistic_key = (
+            quantity,
+            observed["units"],
+            components,
+            plateau["lag_point_count"] if plateau else 0,
+        )
+        comparable.append((statistic_key, values, lags))
+        if identity:
+            for previous in states[:i]:
+                earlier = previous["signature"].get("replica_id")
+                if earlier and _same_gk_signal(previous, state, len(components)):
+                    repeated.append([earlier, identity])
+                    break
+    result: Record = dict(
+        method="green_kubo",
+        property=spec["property"],
+        qualification="not_evaluated",
+        replicas=rows,
+        replica_count=len(rows),
+        evaluated_replicas=len(rows),
+        samples_appended=0,
+        limitations="Uses stored moments, not new samples. Independent parent trajectories, equilibrium and plateau choice must be verified separately.",
+    )
+    for key in ("trajectory_ref", "replica_id"):
+        names = [(state["signature"].get(key) or "").strip().casefold() for state in states]
+        if not all(names):
+            return dict(result, replica_summary_status="missing_" + key)
+        if len(set(names)) != len(names):
+            return dict(result, replica_summary_status="reused_" + key)
+    if len(conditions) > 1:
+        return dict(result, replica_summary_status="different_stream_conditions")
+    reviewed = _replica_summary(result, comparable, repeated)
+    if "replica_summary" in reviewed and "plateau" in rows[0]["result"]:
+        window = rows[0]["result"]["plateau"]
+        reviewed["replica_summary"].update(
+            plateau_lag_bounds_ps=window["lag_bounds_ps"],
+            plateau_lag_point_count=window["lag_point_count"],
+        )
+    return reviewed

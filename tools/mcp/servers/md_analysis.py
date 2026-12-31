@@ -702,6 +702,10 @@ def tools() -> list[ToolSpec]:
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "volume_nm3": {"type":"number","exclusiveMinimum":0},
                 "max_lag": {"type":"integer","minimum":1},
+                "gk_stream_states": {
+                    "type":"array", "minItems":2,"maxItems":16,"items":{"type":"object"},
+                    "description":"Review complete Green-Kubo receipts from separate replicas without new rows. Use plateau_window_ps or endpoints. Requires distinct stored trajectory_ref and replica_id for SEM; do not split one parent trajectory.",
+                },
                 "gk_stream_state": {
                     "type": "object",
                     "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the original receipt with adjacent new rows or one identical boundary row. Preserve all source references, replica identity, sampling interval, units and ensemble settings. For continuation_mismatch check error.expected_fields and restore the previous state or rebuild from the first sample.",
@@ -726,7 +730,7 @@ def tools() -> list[ToolSpec]:
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
                 {"properties":{"method":{"const":"green_kubo"}}, "required":["observable_unit"],
-                 "oneOf": [{"required": ["observable", "time_ps", "volume_nm3"]}, {"required": ["replicas"]}]},
+                 "oneOf": [{"required": ["observable", "time_ps", "volume_nm3"]}, {"required": ["replicas"]}, {"required":["gk_stream_states"]}]},
                 {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux_unit","fit_start_ps","fit_end_ps"],
                  "oneOf": [{"required": ["flux", "time_ps"]}, {"required": ["replicas"]}]},
             ]},
