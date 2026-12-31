@@ -94,7 +94,7 @@ class Workbench {
         return;
       }
       this.switchProject(project.id);
-      if (taskId && this.active?.api.project.id === project.id) { this.show("tasks"); void this.active.tasks.selectTask(taskId); }
+      if (taskId && this.active?.api.project.id === project.id) this.show("tasks", taskId);
     }, () => this.refreshHub(), async () => { await this.refreshHub(); });
     this.availability.className = "wb-project-availability"; this.availability.hidden = true;
     root.append(header, navigation, this.message, this.availability, this.hub.node, this.content, this.results);
@@ -105,7 +105,7 @@ class Workbench {
     const requestedTask = new URL(location.href).searchParams.get("task");
     if (requested && catalog.some(project => project.id === requested && project.availability !== "unavailable")) {
       this.switchProject(requested);
-      if (requestedTask && this.active) { this.show("tasks"); void this.active.tasks.selectTask(requestedTask); }
+      if (requestedTask && this.active) this.show("tasks", requestedTask);
     } else {
       this.show("hub");
       if (requested) {
@@ -204,7 +204,6 @@ class Workbench {
       const button = document.createElement("button"); button.textContent = label; button.onclick = () => { void action(); }; toolbar.append(button); return [label, button];
     }));
     this.updateFileStatusFor(workspace);
-    void workspace.tasks.refresh();
     return workspace;
   }
 
@@ -243,7 +242,7 @@ class Workbench {
     this.analysis.href = analysis.href;
   }
 
-  private show(view: View): void {
+  private show(view: View, taskId?: string): void {
     if (this.view === "tasks" && view !== "tasks") this.active?.tasks.leaveView();
     const enteringHub = view === "hub" && this.view !== "hub";
     this.view = view;
@@ -263,7 +262,11 @@ class Workbench {
       const active = this.active;
       requestAnimationFrame(() => { active.files.resize(); if (view === "structure") active.structure.resize(); });
     }
-    if (view === "tasks") void this.active.tasks.refresh();
+    if (view === "tasks") {
+      // selectTask already requires a fresh list before it can choose a row.
+      if (taskId) void this.active.tasks.selectTask(taskId);
+      else void this.active.tasks.refresh();
+    }
     if (view === "results") this.updateResults();
     this.updateFileStatus();
   }
@@ -450,6 +453,13 @@ class Workbench {
       this.hub.update(this.catalog, this.overview); this.hub.connection(failures.join(" · ") || undefined);
   }
 
+  private refreshTaskContext(workspace: Workspace): void {
+    // A selected task still controls result links outside the task pane. For
+    // file-only workspaces, defer the full index until the pane actually opens.
+    if (workspace.tasks.taskId || (this.active === workspace && this.view === "tasks"))
+      void workspace.tasks.refresh();
+  }
+
   private connectEvents(): void {
     const stream = new EventSource("/api/events"); this.eventStream = stream;
     const resync = () => {
@@ -458,7 +468,7 @@ class Workbench {
       void this.refreshHub();
       // Reconnect reads fresh snapshots; no editor buffers are reloaded.
       for (const workspace of this.workspaces.values()) {
-        void workspace.tasks.refresh(); void workspace.files.browser.model.refresh();
+        this.refreshTaskContext(workspace); void workspace.files.browser.model.refresh();
         void workspace.files.drive.refreshDocumentMetadata([workspace.structure, workspace.parameters]);
       }
     };
@@ -477,7 +487,7 @@ class Workbench {
       scheduled = false;
       if (updateHub) void this.refreshHub();
       updateHub = false;
-      for (const workspace of pending) void workspace.tasks.refresh();
+      for (const workspace of pending) this.refreshTaskContext(workspace);
       pending.clear();
     };
     const dispatch = (event: MessageEvent, type?: string) => {

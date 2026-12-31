@@ -746,6 +746,9 @@ async function run() {
 
     assert.equal(await nextInput.inputValue(), "INCAR", "a confirmed successful switch updates preparation");
 
+    const taskReads = id => requestLog.filter(request =>
+      request.method === "GET" && request.path === `/api/projects/${id}/tasks/`).length;
+    assert.equal(taskReads(projectId), 0, "file edits and reconnects do not read a hidden, unselected task index");
     await page.getByRole("button", { name: "检查 · 提交 · 跟踪", exact: true }).click();
     await page.locator(".wb-task-list button").first().click();
     const taskDetails = page.locator(".wb-workspace:not([hidden]) .wb-task-body");
@@ -843,6 +846,15 @@ async function run() {
     assert.equal(await sealedEditor.innerText(), sealedText, "the native file editor rejects edits to a sealed input");
     assert.equal(files.get("uploaded.txt"), "upload adapter bytes\n");
     assert.equal(requestLog.filter(request => request.method === "PUT").length, writesBeforeSealedRead, "read-only parameter/text interactions never send PUT");
+    const selectedUpdate = page.waitForResponse(response => response.url().endsWith(`/api/projects/${projectId}/tasks/`));
+    emit("task.updated", { task_id: "ui-fixture" });
+    await selectedUpdate; // still drives the result/analysis link while editing
+    await page.getByRole("button", { name: "全部项目 / 任务总览", exact: true }).click();
+    const readsBeforeCard = taskReads(secondProjectId);
+    await page.locator(`.wb-hub-task[data-project-id="${secondProjectId}"][data-task-id="ui-fixture"] .wb-hub-task-open`).click();
+    await page.locator('.wb-workspace:not([hidden]) .wb-task-list button[data-task-id="ui-fixture"][aria-pressed="true"]').waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("project"), secondProjectId);
+    assert.equal(taskReads(secondProjectId), readsBeforeCard + 1, "a hub task link reads one fresh project index");
     const forbidden = networks.filter(url => /\/api\/(sessions|kernels|kernelspecs|terminals)|\/api\/translations|cdn\./.test(url));
     assert.deepEqual(forbidden, []);
     assert.equal(errors.length, 0, errors.slice(0, 3).join("\n\n"));
