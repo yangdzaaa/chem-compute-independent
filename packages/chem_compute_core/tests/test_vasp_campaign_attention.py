@@ -1,0 +1,112 @@
+"""Use only observed terminal contradictions to stop campaign advancement."""
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, import_vasp_server, initialize_mcp, start_mcp_server
+from test_vasp_campaign_relax_completion import _remote_row
+
+
+def make(root, tag, forces, accuracy=True):
+    folder = root / f"{tag}_relax"
+    folder.mkdir()
+    pos = "slab\n1\n3 0 0\n0 3 0\n0 0 12\nCu H\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n0 0 .2 T T T\n"
+    (folder / "POSCAR").write_text(pos)
+    (folder / "CONTCAR").write_text(pos)
+    (folder / "INCAR").write_text("IBRION=2\nNSW=40\nNELM=6\nEDIFFG=-0.02\n")
+    rows = ["vasp.6.4\nIBRION = 2\nEDIFFG = -0.02\nNELM = 6\n"]
+    osz = []
+    for n, f in enumerate(forces, 1):
+        rows.extend(
+            [
+                f"Iteration {n}( 1)\nIteration {n}( 6)\n",
+                "aborting loop because EDIFF is reached\n",
+                f"POSITION TOTAL-FORCE (eV/Angst)\n----\n0 0 0 3 0 0\n0 0 2.4 {f} 0 0\n----\n",
+                "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1.0 eV\n",
+            ]
+        )
+        osz.append(f"DAV: 6 -0.1E+01 -0.6E-06 -0.1E-06 1 0.1E-07\n {n} F= -1.0 E0= -1.0 d E =-.1\n")
+    if accuracy:
+        rows.append(
+            "reached required accuracy - stopping structural energy minimisation\nGeneral timing and accounting informations for this job:\n"
+        )
+    (folder / "OUTCAR").write_text("".join(rows))
+    (folder / "OSZICAR").write_text("".join(osz))
+    return folder
+
+
+def test_campaign_uses_terminal_mobile_force_and_signed_stopping_rule(tmp_path):
+    ok = make(tmp_path, "ok", [0.1, 0.01])
+    conflict = make(tmp_path, "conflict", [0.1, 0.2])
+    energy = make(tmp_path, "energy", [0.1, 0.2])
+    stale = make(tmp_path, "older_force", [0.1])
+    partial = make(tmp_path, "truncated_force", [0.2, 0.01])
+    log = partial / "OUTCAR"
+    log.write_text(log.read_text().replace("0 0 2.4 0.01 0 0\n", ""))
+    for path in (energy / "INCAR", energy / "OUTCAR"):
+        path.write_text(path.read_text().replace("-0.02", "0.02"))
+    out = stale / "OUTCAR"
+    out.write_text(
+        out.read_text().replace(
+            "reached required accuracy", "Iteration 2( 1)\nreached required accuracy"
+        )
+    )
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as server:
+        initialize_mcp(server)
+        args = dict(
+            backend="local",
+            include_scheduler_state=False,
+            task_dirs=[str(d) for d in (ok, conflict, energy, stale, partial)],
+        )
+        reply = call_mcp_tool(
+            server,
+            "chem_compute_call_tool",
+            dict(server="vasp", tool="monitor_vasp_campaign_readonly", arguments=args),
+            2,
+        )
+        report = reply["result"]
+        assert report["queue"]["status"] == "not_requested"
+        records = {t["name"]: t["stages"][0] for t in report["stage_dag"]["tasks"]}
+        assert records[ok.name]["state"] == "finished"
+        assert records[ok.name]["metrics"]["max_force_ev_per_ang"] == 3
+        assert records[ok.name]["metrics"]["active_max_force_ev_per_ang"] == 0.01
+        assert records[conflict.name]["state"] == "blocked"
+        assert records[conflict.name]["next_action"] not in {
+            "advance_downstream",
+            "prepare_restart",
+        }
+        assert (
+            records[conflict.name]["metrics"]["ionic_stop_conflict"] == "active_force_not_converged"
+        )
+        assert records[energy.name]["state"] == "finished"
+        assert records[energy.name]["metrics"]["absolute_ionic_energy_change_ev"] == 0
+        for folder in (stale, partial):
+            assert records[folder.name]["state"] == "blocked"
+            assert (
+                records[folder.name]["metrics"]["ionic_stop_conflict"]
+                == "final_ionic_force_table_missing"
+            )
+
+
+@pytest.mark.parametrize("energy", [False, True])
+def test_native_summary_fixture_agrees_on_ionic_conflict(tmp_path, energy):
+    vasp = import_vasp_server()
+    path = make(tmp_path, "sample", [0.1, 0.2])
+    out = path / "OUTCAR"
+    if energy:
+        out.write_text(
+            out.read_text().replace("-0.02", "0.02").replace("TOTEN = -1.0", "TOTEN = -1.1", 1)
+        )
+    # Run the generated stdlib parser on synthetic local files, without a scheduler.
+    summary = _remote_row(path)
+    local = vasp.classify_vasp_task_dir(path, {})
+    reduced = vasp.classify_remote_campaign_summary(summary, {})
+    for record in (local, reduced):
+        assert record["state"] == "blocked"
+        assert record["metrics"]["ionic_stop_conflict"] == (
+            "adjacent_ionic_energy_change_missing_or_above_threshold"
+            if energy
+            else "active_force_not_converged"
+        )
+        if energy:
+            assert record["metrics"]["absolute_ionic_energy_change_ev"] == pytest.approx(0.1)

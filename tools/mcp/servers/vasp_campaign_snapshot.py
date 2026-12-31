@@ -161,6 +161,11 @@ def remote_campaign_summary_row_is_valid(row: JsonDict) -> bool:
         return False
     if "latest_force_block_complete" in metrics and type(metrics["latest_force_block_complete"]) is not bool:
         return False
+    if metrics.get("ionic_stop_conflict") not in (
+        None, "active_force_not_converged", "adjacent_ionic_energy_change_missing_or_above_threshold",
+        "final_ionic_force_table_missing",
+    ):
+        return False
     for key in ("max_force_atom_1based", "active_max_force_atom_1based"):
         value = metrics.get(key)
         if value is not None and (type(value) is not int or value < 1):
@@ -170,6 +175,7 @@ def remote_campaign_summary_row_is_valid(row: JsonDict) -> bool:
         "oszicar_last_free_energy_ev",
         "max_force_ev_per_ang",
         "active_max_force_ev_per_ang",
+        "executed_ediffg", "absolute_ionic_energy_change_ev",
         "ediffg",
     ):
         value = metrics.get(key)
@@ -415,6 +421,7 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
         **{key: row_metrics[key] for key in (
             "active_max_force_ev_per_ang", "max_force_atom_1based",
             "active_max_force_atom_1based", "latest_force_block_complete",
+            "executed_ediffg", "absolute_ionic_energy_change_ev", "ionic_stop_conflict",
         ) if key in row_metrics},
     }
     workdir = str(row.get("workdir") or "")
@@ -590,10 +597,13 @@ def classify_vasp_task_state_from_file_info(
     task_family: str,
     finish_policy: JsonDict,
 ) -> str:
-    from servers.vasp_campaign_classification import completed_vasp_task_is_finished
+    from servers.vasp_campaign_classification import (
+        campaign_ionic_stop_conflict,
+        completed_vasp_task_is_finished,
+    )
 
     _ = finish_policy
-    if stderr.get("markers"):
+    if stderr.get("markers") or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
         return "blocked"
     if completed_vasp_task_is_finished(outcar_summary, metrics, task_family):
         return "finished"

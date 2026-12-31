@@ -246,12 +246,41 @@ def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[st
     if forces.lattice is not None and variable_cell(values):
         # A partially free atom in a changing cell needs the actual step lattice.
         forces.lattice = []
-    forces.consume(window)
+    stop = IonicStopTracker()
+    for line in window.splitlines():
+        forces.consume_line(line)
+        stop.consume_line(line, forces)
     result = forces.result()
     complete = result["latest_force_block_complete"]
     active = complete and result["active_atom_count"] and result["active_force_available"]
     has_table = "TOTAL-FORCE" in window.upper()
+    # A completion marker alone cannot reconcile a contradictory final
+    # mobile force or a measured adjacent energy change. Do not compare a
+    # preceding iteration's table, a frozen-atom peak or a missing value.
+    stop_result = stop.result()
+    extra: dict[str, Any] = {}
+    executed = forces.segment_parameters.get("EDIFFG")
+    if executed is not None:
+        try:
+            value = float(executed.upper().replace("D", "E"))
+            if math.isfinite(value):
+                extra["executed_ediffg"] = value
+        except ValueError:
+            pass
+    threshold = extra.get("executed_ediffg", ediffg)
+    if (has_table and threshold and "reached required accuracy" in window.lower()
+            and (not complete or not stop_result["final_accuracy"])):
+        extra["ionic_stop_conflict"] = "final_ionic_force_table_missing"
+    elif complete and stop_result["final_accuracy"] and threshold:
+        delta = stop_result["absolute_energy_change_ev"]
+        if threshold > 0 and delta is not None:
+            extra["absolute_ionic_energy_change_ev"] = delta
+        if (threshold < 0 and active) or (threshold > 0 and delta is not None):
+            issues = ionic_stop_check(threshold, stop_result, result)["blockers"]
+            if issues:
+                extra["ionic_stop_conflict"] = issues[0]
     return {
+        **extra,
         "ediffg": ediffg,
         "max_force_ev_per_ang": result["max_force_ev_per_ang"] if complete or not has_table else None,
         "max_force_atom_1based": result["max_force_atom_1based"] if complete else None,
@@ -323,7 +352,10 @@ def _cluster_parser_source(*parsers: Any) -> str:
 
 
 def remote_campaign_force_source() -> str:
-    return _cluster_parser_source(*_FORCE_PARSERS, campaign_force_summary)
+    return _cluster_parser_source(
+        *_FORCE_PARSERS, ElectronicCycleTracker, IonicStopTracker, ionic_stop_check,
+        campaign_force_summary,
+    )
 
 
 def remote_convergence_program() -> str:

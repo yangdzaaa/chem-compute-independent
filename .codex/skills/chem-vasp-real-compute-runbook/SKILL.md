@@ -598,6 +598,8 @@ Replace the target and all paths with the authorized project and the completed s
 
 When a child calculation continues on the same cluster, recover `CONTCAR` in the cluster work directory and use remote VASPKIT there when constraints must be regenerated. Reuse the parent POTCAR only after its hash and element mapping match the child input; generate it remotely when that identity does not match. Local tasks with missing configuration, unsupported versions, or unverified outputs must return their concrete blocker and remain on the remote route until validated.
 
+Check `metrics.ionic_stop_conflict` before advancing a relaxation. A terminal table cut short or left behind by a later iteration is not a verified stop. A negative EDIFFG tests the active forces only; a positive one tests the adjacent ionic energy change. Prefer `executed_ediffg` when present. A campaign completion marker does not replace full endpoint review.
+
 For a collected local campaign, use explicit local paths and disable scheduler inspection. Both `classify_vasp_campaign_dag` and the following monitor call can then run offline. `not_requested` for nodes and queue leaves live state unknown. To check running jobs, use the authorized target and scheduler inspection.
 
 ```json mcp=monitor_vasp_campaign_readonly case=offline_campaign

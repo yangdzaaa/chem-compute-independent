@@ -681,7 +681,7 @@ def classify_vasp_task_state(
     finish_policy: JsonDict,
 ) -> str:
     _ = finish_policy
-    if stderr.get("markers"):
+    if stderr.get("markers") or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
         return "blocked"
     if completed_vasp_task_is_finished(outcar_summary, metrics, task_family):
         return "finished"
@@ -698,11 +698,20 @@ def classify_vasp_task_state(
     return "not_started"
 
 
+def campaign_ionic_stop_conflict(summary: JsonDict, metrics: JsonDict, family: str) -> bool:
+    return bool(
+        normalize_task_family(family) in {"relax", "slab", "adsorption", "cell_relax", "generic"}
+        and summary.get("completed") and summary.get("_ionic_completion_verified")
+        and metrics.get("ionic_stop_conflict")
+    )
+
+
 def completed_vasp_task_is_finished(
     outcar_summary: JsonDict, metrics: JsonDict, task_family: str
 ) -> bool:
     if (
         not outcar_summary.get("completed")
+        or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family)
         or outcar_summary.get("nelm_reached")
         or outcar_summary.get("error_markers")
         or outcar_summary.get("source_unchanged") is False
