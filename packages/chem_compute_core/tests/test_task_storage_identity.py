@@ -321,3 +321,45 @@ def test_workbench_reopens_worker_storage_and_respects_stop_after_two_days(datab
         finally:
             service.close()
     assert observed == [args["task_id"], args["task_id"]]
+
+
+def test_selected_task_page_resolves_shared_roots_once_but_rechecks_every_path(project, monkeypatch):
+    from chem_compute_ops import project_task_store as tasks
+
+    server, args, evidence = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    ids = [f"case-{i}" for i in range(65)]
+    for key, state in [(ids[0], "completed"), (ids[-1], "failed")]:
+        tasks.save_task_event(dict(args, task_id=key), action="status", result={"status": state})
+    resolve = tasks.configured_authorization_context
+    roots = []
+
+    def counted(*a, **kwargs):
+        result = resolve(*a, **kwargs)
+        roots.append(result["evidence_root"])
+        return result
+
+    monkeypatch.setattr(tasks, "configured_authorization_context", counted)
+    query = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    params = {"project_root": args["project_root"], "view": "results"}
+    single = query(dict(params, task_ids=ids[:1]))
+    single_roots = roots.copy()
+    roots.clear()
+    batch = query(dict(params, task_ids=ids))
+    assert roots == single_roots and roots
+    assert batch["tasks"][0] == single["tasks"][0]
+    assert batch["missing_task_ids"] == ids[1:-1]
+    assert batch["tasks"][-1]["task_id"] == ids[-1] and batch["tasks"][-1]["last_status"] == "failed"
+
+    other = evidence.parent / "second"
+    other.mkdir()
+    with monkeypatch.context() as switch:
+        switch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(other))
+        assert query(dict(params, task_ids=ids))["missing_task_ids"] == ids
+    # Even a directory with no matching database row must be checked on every read.
+    directory, _ = tasks.task_directory(args, task_id=ids[-2])
+    try:
+        directory.symlink_to(other, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    assert query(dict(params, task_ids=ids))["blockers"] == ["authorization_ticket_path_reparse_forbidden"]

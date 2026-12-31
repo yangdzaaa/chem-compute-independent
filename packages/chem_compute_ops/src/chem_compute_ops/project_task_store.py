@@ -1585,13 +1585,17 @@ def read_task_authority_page(
 
 def task_directory(arguments: JsonDict, *, task_id: str | None = None) -> tuple[Path, Path]:
     context = configured_authorization_context(arguments)
-    root = Path(context["evidence_root"]) / TASK_DIRECTORY
     task = task_id or str(arguments.get("task_id") or arguments.get("task") or "")
+    return _checked_task_directory(context, task), Path(context["project_root"])
+
+
+def _checked_task_directory(context: JsonDict, task: str) -> Path:
+    root = Path(context["evidence_root"]) / TASK_DIRECTORY
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task):
         raise ValueError("task_id_invalid")
     path = root / task
     assert_no_reparse_path(Path(context["evidence_root"]), path)
-    return path, Path(context["project_root"])
+    return path
 
 
 def submission_reserved(arguments: JsonDict) -> bool:
@@ -1608,7 +1612,11 @@ def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
     if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 100
             or any(not isinstance(task, str) or not task for task in tasks)):
         raise ValueError("task_ids_invalid")
-    locations = [task_directory(arguments, task_id=task) for task in tasks]
+    # Resolve the common roots once per selection. Recheck every full task
+    # path, including its ancestors; never retain a binding across requests.
+    context = configured_authorization_context(arguments)
+    project = Path(context["project_root"])
+    locations = [_checked_task_directory(context, task) for task in tasks]
     prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
     payloads = {}
     if _task_authority_available(arguments):
@@ -1624,7 +1632,7 @@ def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
         _latest_from_payload(
             {**arguments, "task_id": task}, directory, project, payloads.get(prefix + task)
         )
-        for task, (directory, project) in zip(tasks, locations, strict=True)
+        for task, directory in zip(tasks, locations, strict=True)
     ]
 
 
