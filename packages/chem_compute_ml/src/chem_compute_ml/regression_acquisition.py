@@ -85,6 +85,7 @@ class Acquisition(_Record):
     count: int = Field(ge=1)
     budget: int = Field(ge=1)
     cost_unit: ExactIdentifier
+    exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     constraints: AcquisitionConstraints | None = Field(
@@ -439,6 +440,9 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     domains = {row["sample_id"]: row for row in domain}
     if len(plan.rows) != len(by_id) or {row.sample_id for row in plan.rows} != by_id.keys():
         raise ValueError("acquisition_candidate_set_mismatch")
+    excluded_candidates = set(plan.exclude_candidates)
+    if not excluded_candidates <= by_id.keys():
+        raise ValueError("acquisition_unknown_exclusion")
     groups = components(plan.rows, missing_group_ids=MISSING_GROUP_LABELS)
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
@@ -480,6 +484,10 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             unavailable["seen_identity"] += 1
         elif protected:
             unavailable["holdout_category_or_missing"] += 1
+        elif key in excluded_candidates:
+            # Keep this row in the component graph for holdout protection, but
+            # do not charge it or use it to score either selection strategy.
+            unavailable["excluded_candidate"] += 1
         elif plan.outside == "exclude" and domains[key]["status"] != "inside":
             unavailable["outside_or_unverified"] += 1
         elif constraints and constraints.max_cost is not None and row.cost > constraints.max_cost:
@@ -778,6 +786,7 @@ def _check_feedback_budget(
         raise ValueError(error)
     if (
         len(selected) > selection.count or total > selection.budget
+        or not set(selection.exclude_candidates).isdisjoint(row.sample_id for row in selection.rows)
         or type(plan.get("cost")) is not int or total != plan["cost"]
         or selection.cost_unit != plan.get("cost_unit")
         or (cap is not None and any(row.cost > cap for row in selection.rows))

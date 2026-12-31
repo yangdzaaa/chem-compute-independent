@@ -462,6 +462,24 @@ def _derive_bridge(request: MlActiveLearningBridgeRequest) -> MlActiveLearningBr
         uncertainty_sources=(schema, request.benchmark_payload),
     )
     if request.round_budget:
+        if stability := request.round_budget.stability:
+            # Distinct references are necessary, not proof of independence.
+            # General source_refs may list the independent check itself.
+            ranking_evidence = (
+                request.benchmark_payload.get("benchmark_id"), preview.model_output_contract.model_artifact_ref,
+                _bridge_evidence_id(request), preview.benchmark_summary_ref, preview.metric_evidence_record.evidence_id,
+                *(record.evidence_id for record in preview.metric_evidence),
+                *criterion.evidence_refs,
+            )
+            if preview.prediction_evaluation:
+                ranking_evidence += (preview.prediction_evaluation.receipt_sha256,)
+            if request.candidate_predictions:
+                ranking_evidence += (
+                    request.candidate_predictions.request.prediction_artifact.artifact_id,
+                    request.candidate_predictions.receipt_sha256,
+                )
+            if stability.evidence_ref in ranking_evidence:
+                raise ValueError("independent ranking confirmation cannot reuse the model or ranking evidence")
         # Restored snapshots can bypass the fresh ranking endpoint. Do not
         # compare one score while advertising another on the recovered bridge.
         if baseline := request.round_budget.baseline:
@@ -670,13 +688,17 @@ def _bridge_quality_gate(
     )
 
 
+def _bridge_evidence_id(request: MlActiveLearningBridgeRequest) -> str:
+    return f"evidence.{request.request_id}.model-prediction"
+
+
 def _bridge_evidence_record(
     request: MlActiveLearningBridgeRequest,
     gate: GateResult,
     ranked_candidate_refs: list[str],
 ) -> EvidenceRecord:
     return EvidenceRecord(
-        evidence_id=f"evidence.{request.request_id}.model-prediction",
+        evidence_id=_bridge_evidence_id(request),
         level=EvidenceLevel.MODEL_PREDICTION,
         claim_eligibility=ClaimEligibility.INTERNAL_REVIEW,
         artifact_refs=[

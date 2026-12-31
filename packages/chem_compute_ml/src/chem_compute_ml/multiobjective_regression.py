@@ -92,6 +92,7 @@ class MultiobjectiveSelection(_Record):
     count: int = Field(ge=1, le=128)
     budget: int = Field(ge=1)
     cost_unit: ExactIdentifier
+    exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     predicted_at: str | None = None

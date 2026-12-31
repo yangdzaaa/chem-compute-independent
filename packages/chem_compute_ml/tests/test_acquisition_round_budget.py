@@ -133,3 +133,66 @@ def test_reentry_excludes_new_labels_and_linked_holdouts(call: Invoke) -> None:
     assert repeated["excluded"] == {
         "seen_identity": 2, "holdout_category_or_missing": 1, "linked_to_seen_or_holdout_family": 1,
     }
+
+
+def test_retry_with_reduced_budget_does_not_requeue_running_or_failed_rows(call: Invoke) -> None:
+    request, query = _query(call)
+    plan = call(query)["receipt"]["acquisition"]
+    held = [row["sample_id"] for row in plan["selected"]]
+    feedback = dict(
+        plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches=0,
+        outcomes=[dict(sample_id=held[0], status="running"), dict(sample_id=held[1], status="failed")],
+    )
+    updated = call(dict(request, feedback=feedback))["receipt"]
+    query.update(artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"])
+    assert call(query)["receipt"]["acquisition"]["selected"] == plan["selected"]
+    query["acquisition"].update(budget=1, exclude_candidates=held)
+    retry = call(query)["receipt"]["acquisition"]
+    assert retry["cost"] == len(retry["selected"]) == 1
+    assert retry["selected"][0]["sample_id"] not in held
+    assert set(retry["random_baseline"]["selected"]).isdisjoint(held)
+    assert retry["excluded"] == {"excluded_candidate": 2}
+    key = retry["selected"][0]["sample_id"]
+    next_feedback = dict(
+        plan=retry, expected_plan_sha256=retry["plan_sha256"], new_batches=0,
+        outcomes=[dict(sample_id=key, status="running")], previous=feedback,
+    )
+    assert call(dict(request, feedback=next_feedback))["receipt"]["matrix"]["feedback"]["running"] == [key]
+    retry["parameters"]["exclude_candidates"] = [key]
+    retry.pop("plan_sha256")
+    retry["plan_sha256"] = next_feedback["expected_plan_sha256"] = digest(retry)
+    assert "acquisition_feedback_budget_mismatch" in call(dict(request, feedback=next_feedback))["message"]
+    query["acquisition"]["exclude_candidates"] = ["absent"]
+    assert "acquisition_unknown_exclusion" in call(query)["message"]
+
+
+def test_same_pool_joint_reentry_honors_exclusions_and_keeps_siblings(call: Invoke) -> None:
+    from packages.chem_compute_ml.tests.test_multiobjective_support import _inputs, _selection
+
+    fit = _inputs(small=False)
+    initial = call(fit)["receipt"]
+    query = _selection(initial, offset=0)
+    selection = query["selection"]
+    for row in selection["rows"]:
+        row["parent_id"] = "common-parent"
+    plan = call(query)["receipt"]["plan"]
+    failed, = [row["sample_id"] for row in plan["selected"]]
+    previous = dict(
+        plan=plan, expected_plan_sha256=plan["plan_sha256"],
+        outcomes={target: [dict(sample_id=failed, status="failed")] for target in plan["targets"]},
+    )
+    updated = call(dict(fit, feedback=previous))["receipt"]
+    assert updated["bundle_sha256"] == initial["bundle_sha256"]
+    selection.update(exclude_candidates=[failed], budget=2, count=1)
+    retry = call(query)["receipt"]["plan"]
+    assert retry["excluded"] == {"excluded_candidate": 1}
+    assert retry["cost"] == 2
+    assert failed not in retry["pareto_front_ids"] + retry["random_baseline"]["selected"]
+    key = retry["selected"][0]["sample_id"]
+    assert key != failed
+    feedback = dict(
+        plan=retry, expected_plan_sha256=retry["plan_sha256"], previous=previous,
+        outcomes={target: [dict(sample_id=key, status="running")] for target in retry["targets"]},
+    )
+    coverage = call(dict(fit, feedback=feedback))["receipt"]["feedback_coverage"]
+    assert all(counts == {"running": 1} for counts in coverage["by_target"].values())

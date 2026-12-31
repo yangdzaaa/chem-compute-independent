@@ -83,3 +83,37 @@ def test_equal_baseline_stays_stopped_after_reopening(tmp_path: Path, budgeted: 
         assert bridge["round_decision"]["planned_cost"] == 0
         assert not bridge["campaign_task_proposals"] and not bridge["external_evaluation_request"]
         assert not response["runner_dispatch_permitted"]
+
+
+def test_stability_cannot_reuse_the_rankings_own_evidence(tmp_path: Path, budgeted: JsonDict) -> None:
+    request = budgeted["request"]
+    stability = dict(
+        previous_top=[["candidate.b"], ["candidate.b"]],
+        independent_top=["candidate.b"], evidence_ref="independent.dft",
+    )
+    request["source_refs"].append(stability["evidence_ref"])
+    request["round_budget"]["stability"] = stability
+    result = _call(tmp_path, RANK, budgeted)["result"]
+    snapshot = result["snapshot"]
+    assert snapshot["bridge"]["round_decision"]["stop_reason"] == "ranking_confirmed"
+    preview = snapshot["request"]["training_preview"]
+    for ref in (
+        snapshot["bridge"]["evidence_record"]["evidence_id"], preview["benchmark_summary_ref"],
+        preview["metric_evidence_record"]["evidence_id"],
+        *(item["evidence_id"] for item in preview["metric_evidence"]),
+        request["benchmark_payload"]["benchmark_id"], request["selection_criteria"][0]["evidence_refs"][0],
+        preview["model_output_contract"]["model_artifact_ref"],
+    ):
+        stability["evidence_ref"] = ref
+        rejected = _call(tmp_path, RANK, budgeted)["result"]
+        assert rejected["status"] == "BLOCK" and "snapshot" not in rejected
+        assert "independent" in rejected["message"]
+        # Recreate a previously self-consistent stopped snapshot, not a stale budget digest.
+        budget = snapshot["request"]["round_budget"]
+        budget["stability"]["evidence_ref"] = ref
+        snapshot["bridge"]["round_decision"]["budget_sha256"] = durable_state_payload_sha256(budget)
+        replay = _call(tmp_path, RESTORE, {
+            "snapshot": snapshot, "snapshot_sha256": durable_state_payload_sha256(snapshot),
+        })["result"]
+        assert replay["status"] == "BLOCK" and "snapshot" not in replay
+        assert any("independent" in error["msg"] for error in replay["validation_errors"])
