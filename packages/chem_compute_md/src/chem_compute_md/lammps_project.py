@@ -80,6 +80,7 @@ def inspect_deck(deck, input_names, first_step=0):
     state_outputs = {}
     trajectory = None
     dump_id = None
+    records_current = False
     stride = None
     timestep = None
     units = None
@@ -123,6 +124,7 @@ def inspect_deck(deck, input_names, first_step=0):
             trajectory = _filename(args[4])
             dump_start = first_step + steps
             columns = set(args[5:])
+            records_current = {"q", "vx", "vy", "vz"} <= columns
             if (
                 stride <= 0
                 or len(columns) != len(args[5:])
@@ -274,6 +276,7 @@ def inspect_deck(deck, input_names, first_step=0):
         "last_step": last_step,
         "initial_step": first_step,
         "trajectory": trajectory,
+        "records_current": records_current,
         "dynamics_stages": stages,
         "state_outputs": state_outputs,
         "outputs": ["log.lammps", *sorted(outputs), "stdout", "stderr"],
@@ -474,6 +477,28 @@ class LammpsProjectEngine(NativeProjectEngine):
         runs = thermo_runs(workdir / "log.lammps", column, observation["last_step"], style)
         if handoff and handoff != thermo_inputs(workdir, observation, column):
             raise ValueError("LAMMPS log changed during analysis")
+        trajectory = workdir / observation["trajectory"]
+        trace = dict(
+            trajectory=str(trajectory),
+            native=observation["native"],
+            expected_last_step=observation["last_step"],
+        )
+        # Only suggest a current read, not a conductivity result. The transport
+        # entry point checks the actual charges, IDs, box and clock before use.
+        data = observation.get("input_data", {})
+        current = {}
+        if (
+            observation.get("records_current")
+            and observation.get("native_trajectory_compatible")
+            and data.get("status") == "parsed"
+            and data.get("net_charge_e") is not None
+            and abs(data["net_charge_e"]) <= 1e-6
+            and handoff
+            and handoff["lammps_production"]["fixed_cell"]
+            and trajectory.is_file()
+            and not trajectory.is_symlink()
+        ):
+            current["lammps_current"] = dict(**trace, particles=data["atoms"])
         return {
             "status": "ok",
             "output_parsed": True,
@@ -482,9 +507,8 @@ class LammpsProjectEngine(NativeProjectEngine):
             "native_units": style,
             "runs": runs,
             **({"thermo_inputs": handoff} if handoff else {}),
-            "trajectory": str(workdir / observation["trajectory"]),
-            "native": observation["native"],
-            "expected_last_step": observation["last_step"],
+            **trace,
+            **current,
         }
 
     def progress(self, logs, arguments):

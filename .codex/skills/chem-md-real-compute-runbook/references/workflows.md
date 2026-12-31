@@ -709,6 +709,25 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 }
 ```
 
+**用 LAMMPS 的实测速度计算电导率。** 已回收含 `dump frames all custom 5 a.dump id type x y z q vx vy vz` 的等间隔全体系轨迹时，优先直接传入项目分析给出的 `lammps_current`。这是待核对的读取参数，不是电流已经验证的结论。旧记录可复制项目返回的 `trajectory`、`native` 和 `expected_last_step` 并补全 `particles`。有续段时在 `continuations` 按时间列出各段这三项。`particles` 用核对后的体系总原子数，不能只传溶质或单种离子；需恒定周期盒、固定电荷且体系电中性。不用位置差分代替速度，不把压浴或只含位置的轨迹交给该入口。
+
+```json mcp=md_analysis_transport_properties case=lammps_current
+{
+  "project_root":".","method":"green_kubo","property":"conductivity","temperature_k":300,
+  "lammps_current":{
+    "trajectory":"a.dump","particles":2,"production_start_ps":0.08,"by_atom_type":true,
+    "native":{"engine":"lammps_real","dt":2,"step_interval":5,"first_step":0},
+    "expected_last_step":155,
+    "continuations":[{"trajectory":"b.dump","expected_last_step":315,
+      "native":{"engine":"lammps_real","dt":2,"step_interval":5,"first_step":155}}]
+  },
+  "max_lag":8,"curve_page":{"limit":0},
+  "execute":true,"gk_report":{"destination":"review"}
+}
+```
+
+`dt` 是积分步长，real 用 fs、metal 用 ps；速度分别从 Å/fs 或 Å/ps 转成 nm/ps，汇总为 e nm/ps 的总电流。分析前按 ID 排序，核对每帧的电荷和类型，同一步的续段边界需逐原子速度完全一致、位置相同或仅差晶格平移（`periodic_restart`）才去重。接受标准文本 dump 的正交或受限三斜周期盒，最多 32 段、累计五百万个原子记录和 25 万个去重时间点。检查 `current_source` 中的文件哈希、时窗、盒体积及单位，`by_atom_type` 是按 2–32 种原子类型（不是分子或示踪粒子）拆分，最多一百万条类型–时间组合；交叉项包含两个方向。也可删掉 `execute` 和 `gk_report`，选择 `method="einstein_helfand"` 并指定拟合上下界。合成短序列仅示范读取和换算，不能证明平台或收敛。
+
 **用 GROMACS 速度轨迹计算电导率。** `trr_current` 逐帧读取周期 TRR 的原始速度（nm/ps），从对应 GRO 和已预处理的独立 TOP 复核原子顺序、逐粒子电荷及整体电中性。TRR 没有元素或原子名；仅当你确认它与这份拓扑同序且为全体系时传 `same_atom_order=true`。不要求坐标块，不从坐标差分猜速度；仅含坐标的 XTC、TRR 均不适用。下例是两段合成数据，每 5 步存一次速度，步长 0.002 ps，首尾有一处重合；短窗仅供单位核对。
 
 ```json mcp=md_analysis_transport_properties case=trr_current

@@ -116,6 +116,16 @@ def tools() -> list[ToolSpec]:
         "fixed_cell":{"type":"boolean"},
         "deck_sha256":digest, "log_sha256":digest, "manifest_sha256":digest,
     },required=["units","dt","stage_steps","per_atom","restart","deck_sha256","log_sha256","manifest_sha256"])
+    dump_segment = {
+        "trajectory": {"type":"string", "minLength":1},
+        "native": object_schema({
+            "engine":{"enum":["lammps_real","lammps_metal"]},
+            "dt":{"type":"number","exclusiveMinimum":0},
+            "step_interval":{"type":"integer","minimum":1},
+            "first_step":{"type":"integer","minimum":0},
+        },required=["engine","dt","step_interval","first_step"]),
+        "expected_last_step":{"type":"integer","minimum":0},
+    }
     lammps_receipt = {"path":{"type":"string"},"column":{"type":"string"},"lammps_production":lammps_production}
     lammps_restarts = {"type":"array","minItems":1,"maxItems":15,
         "description":"Additional ordered LAMMPS project thermo_inputs with the same column and clock. All logs combined up to 32 MiB. Requires a shared step and agreeing selected value; does not establish checkpoint lineage.",
@@ -774,7 +784,17 @@ def tools() -> list[ToolSpec]:
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg, lammps_shear or trr_current (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current or trr_current (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                },
+                "lammps_current":object_schema({
+                    **dump_segment,
+                    "particles":{"type":"integer","minimum":2,"maximum":250000},
+                    "production_start_ps":{"type":"number","minimum":0},
+                    "by_atom_type":{"type":"boolean"},
+                    "continuations":{"type":"array","maxItems":31,
+                        "items":object_schema(dump_segment,required=list(dump_segment))},
+                },required=[*dump_segment,"particles"]) | {
+                    "description":"Charge current from fixed-cell LAMMPS dump all custom id type x y z q vx vy vz. Copy trajectory, native and expected_last_step per project segment. Declare full system atom count. Up to 5 million particle records and 250000 unique samples; real dt in fs, metal dt in ps."
                 },
                 "trr_current":object_schema({
                     "coordinate":{"type":"string"}, "topology":{"type":"string"},
@@ -852,8 +872,9 @@ def tools() -> list[ToolSpec]:
                 **refs,
             }, required=["method","property","temperature_k"]) | {"oneOf": [
                 {"properties":{"property":{"const":"conductivity"}},
-                 "required":["project_root","trr_current","max_lag"],
-                 "oneOf":[{"properties":{"method":{"const":"green_kubo"}}},
+                 "required":["project_root","max_lag"],
+                 "oneOf":[{"required":["trr_current"]},{"required":["lammps_current"]}],
+                 "anyOf":[{"properties":{"method":{"const":"green_kubo"}}},
                           {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
                 {"properties":{"property":{"const":"viscosity"},"method":{"const":"green_kubo"}},
                  "required":["project_root","lammps_shear","max_lag"]},
@@ -1658,16 +1679,17 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     spec = options.pop("shear_xvg", None)
     lammps = options.pop("lammps_shear", None)
     trr = options.pop("trr_current", None)
-    if (lammps or trr) and (
-        spec or (lammps and trr) or (lammps and method != "green_kubo")
+    dump = options.pop("lammps_current", None)
+    if (lammps or trr or dump) and (
+        spec or sum(map(bool, (lammps, trr, dump))) != 1 or (lammps and method != "green_kubo")
         or options.get("property") != ("viscosity" if lammps else "conductivity")
         or not 1 <= options.get("max_lag",0) <= 1024
         or options.get("variable_volume")
         or {"volume_nm3","observable","time_ps","flux","replicas","gk_stream_state","gk_stream_states",
             "current_contributors","observable_unit","flux_unit"}.intersection(options)
     ):
-        raise ValueError("use one fixed-volume source, LAMMPS shear (Green-Kubo) or TRR current, max_lag <= 1024")
-    supplied = bool(spec or lammps or trr)
+        raise ValueError("use one fixed-volume source, LAMMPS shear (Green-Kubo) or TRR/LAMMPS current, max_lag <= 1024")
+    supplied = bool(spec or lammps or trr or dump)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
     if bool(project) != bool(report or supplied):
@@ -1691,10 +1713,13 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
     else:
         source = None
-        if trr and paths is not None:
-            from chem_compute_md.trr_current import current_inputs
+        if (trr or dump) and paths is not None:
+            if dump:
+                from chem_compute_md.lammps_current import current_inputs
+            else:
+                from chem_compute_md.trr_current import current_inputs
 
-            series, source = current_inputs(paths.file, trr)
+            series, source = current_inputs(paths.file, dump or trr)
             if method == "einstein_helfand":
                 series["flux"] = series.pop("observable")
                 series["flux_unit"] = series.pop("observable_unit")
@@ -1714,7 +1739,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             options, source = load_shear(paths.file(spec["path"]), spec, method, options)
         result = analyze_transport(method, options)
         if source:
-            result["current_source" if trr else "shear_source"] = source
+            result["current_source" if trr or dump else "shear_source"] = source
     if destination is not None:
         from chem_compute_md.gk_report import write_gk_report
 
