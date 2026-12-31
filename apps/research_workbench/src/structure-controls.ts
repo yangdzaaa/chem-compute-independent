@@ -168,7 +168,7 @@ export class StructureControls {
     nativeGui.parentElement.style.position = "static";
     viewer.guiManager.gui.closed = false;
     viewer.tjs.scene.add(this.measurements); this.measurements.userData.chemMeasurement = true;
-    const changed = () => { this.refreshSelection(); this.refreshLegend(); onChange(); };
+    const changed = () => { this.refreshAtomMarkers(); this.refreshSelection(); this.refreshLegend(); onChange(); };
     const selected = () => this.refreshSelection();
     this.stage.addEventListener("viewerUpdated", selected); this.cleanup.push(() => this.stage.removeEventListener("viewerUpdated", selected));
     this.stage.addEventListener("atomsUpdated", changed); this.cleanup.push(() => this.stage.removeEventListener("atomsUpdated", changed));
@@ -262,6 +262,18 @@ export class StructureControls {
     this.stage.style.background = this.background.value;
     this.stage.classList.toggle("wb-dark-stage", this.background.value === "#202734");
     restoreCamera(this.viewer, view); this.viewer.tjs.render();
+  }
+
+  // A transform can move atoms without changing the selection. WEAS then
+  // leaves both the labels and the selection mesh at the previous positions.
+  refreshAtomMarkers(): void {
+    if (!this.viewer) return;
+    const { ALManager, highlightManager } = this.viewer.avr;
+    const selection = highlightManager.settings.selection;
+    if (!selection?.indices.length && !ALManager.labels.length) return;
+    ALManager.updateLabelPositions();
+    if (selection?.indices.length) highlightManager.updateHighlightAtomsMesh(selection);
+    this.viewer.tjs.render();
   }
 
   refreshSelection(): void {

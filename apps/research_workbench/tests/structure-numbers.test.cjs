@@ -11,6 +11,24 @@ const js = ts.transpileModule(source, {
 const api = {};
 require("node:vm").runInNewContext(js, {exports: api, require: () => ({})});
 
+function attach(avr, render = () => {}) {
+  const events = new Map();
+  const viewer = {
+    guiManager: { gui: { domElement: { parentElement: { style: {} } } } },
+    tjs: { scene: { add() {} }, render }, selectionManager: { pickSelection() {} }, avr,
+  };
+  const controls = Object.assign(Object.create(api.StructureControls.prototype), {
+    nativeDetails: { append() {} }, measurements: { userData: {} }, cleanup: [],
+    stage: {
+      addEventListener(event, handler) { events.set(event, handler); },
+      removeEventListener(event) { events.delete(event); },
+    },
+    refreshLegend() {}, refreshSelection() {},
+  });
+  controls.attach(viewer, () => {});
+  return {controls, events};
+}
+
 test("displayed site numbers match the sidebar without renumbering stored or custom labels", () => {
   let count = 3;
   const all = { origins: "positions", texts: "index" };
@@ -20,16 +38,7 @@ test("displayed site numbers match the sidebar without renumbering stored or cus
   const settings = [all, selected, custom, symbols];
   const draw = function () { return this.settings.concat(this.overlaySettings); };
   const manager = { settings, overlaySettings: [all], drawAtomLabels: draw };
-  const viewer = {
-    guiManager: { gui: { domElement: { parentElement: { style: {} } } } },
-    tjs: { scene: { add() {} } }, selectionManager: { pickSelection() {} },
-    avr: { ALManager: manager, atoms: { getAtomsCount: () => count } },
-  };
-  const controls = Object.assign(Object.create(api.StructureControls.prototype), {
-    nativeDetails: { append() {} }, measurements: { userData: {} }, cleanup: [],
-    stage: { addEventListener() {}, removeEventListener() {} },
-  });
-  controls.attach(viewer, () => {});
+  const {controls} = attach({ ALManager: manager, atoms: { getAtomsCount: () => count } });
   const layers = manager.drawAtomLabels();
   assert.deepEqual([...layers[0].texts], ["1", "2", "3"]);
   assert.deepEqual([...layers[1].texts], ["3", "1"]);
@@ -91,4 +100,24 @@ test("measurements follow coordinate edits, not a new selection or a reused atom
   geometry.pbc[0] = false;
   controls.refreshMeasurements(geometry);
   assert.equal(controls.periodicMeasurements.length, 0);
+});
+
+test("edit and undo events re-anchor labels and the existing highlight without reselecting", () => {
+  const positions = [[0, 0, 0], [1, 0, 0]];
+  const selection = { indices: [1], color: "yellow", scale: 1.1 };
+  const draws = [];
+  let labelX, highlightX;
+  const {events} = attach({
+    ALManager: { drawAtomLabels() {}, labels: [{}], updateLabelPositions() { labelX = positions[1][0]; } },
+    highlightManager: { settings: {selection}, updateHighlightAtomsMesh(layer) {
+      assert.equal(layer, selection);
+      highlightX = positions[layer.indices[0]][0];
+    } },
+  }, () => draws.push([labelX, highlightX]));
+  for (const x of [0.4, 1, 0.4]) {
+    positions[1][0] = x;
+    events.get("atomsUpdated")();
+  }
+  assert.deepEqual(draws, [[0.4, 0.4], [1, 1], [0.4, 0.4]]);
+  assert.deepEqual(selection.indices, [1]);
 });

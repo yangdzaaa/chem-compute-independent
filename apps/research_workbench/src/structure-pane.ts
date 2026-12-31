@@ -190,6 +190,7 @@ export class StructurePane {
         viewer.ops.onOperationAdjusted = (operation: unknown) => {
           if (viewer.ops.undoStack.at(-1) !== operation) return;
           viewer.ops.redoStack = [];
+          this.controls.refreshAtomMarkers();
           pendingAdjust = true; this.renderStatus();
           requestAnimationFrame(() => {
             if (pendingAdjust && !viewer.ops.guiContainer.contains(document.activeElement)) {
