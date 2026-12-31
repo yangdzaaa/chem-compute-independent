@@ -504,6 +504,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
+同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `EmpiricalDispersion=GD3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。
+
 也可直接用同项目 `chem_compute_project_tasks(view="results")` 中已分析的任务。仅在 `ensemble_only:true` 下，构象、独立的 `optimization` 和 `single_point` 来源各自可用 `task_id` 和该行的 `analysis_id` 替代 `path`，保留简并度、模型与几何匹配要求。仅支持唯一登记的日志与已分析段；若同时给路径或摘要，必须一致。任务失效时检查该行 `reason` 和 `requested_tasks`，不要把其余构象的条件权重当作全体分布。
 
 如需可编辑的构象柱状图，在下例与 `output_path` 同层给 `plot_path:"butane.plot.json"`，并在 `parameters` 中给 `"plot_ensemble":{"species":"butane","quantity":"weight"}`；多温度表在该选择中另给明确 `case_id`。图上是百分比，点来源保留表中的 0–1 权重。把 `quantity` 换成 `"relative_g_kj_mol"` 可画相对最低 G 的自由能（不把简并度乘入能差）。横轴为原表零基构象编号。选中物种有未通过的构象时不画，先看该行原因。用 `visualization_scientific_plot` 的 `load` 和 `export` 重开及导出。

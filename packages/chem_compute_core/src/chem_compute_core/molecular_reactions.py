@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
@@ -504,6 +505,30 @@ def _symmetry_alignment(
         return float(rmsd), [j for _, j in sorted(pairs)]
 
     return compare
+
+
+def _route_corrections(engine: str, route: str) -> dict[str, list[str]]:
+    """Literal evidence only: an absent dispersion keyword is not a claim about defaults."""
+    text = route.upper()
+    if engine == "gaussian":
+        dispersion = re.findall(r"\bEMPIRICALDISPERSION\s*=\s*\(?\s*([A-Z0-9_-]+)", text)
+    else:
+        dispersion = re.findall(r"(?<!\S)(?:D2|D3(?:BJ|ZERO|\(BJ\))?|D4|NODISP)(?!\S)", text)
+    solvent = re.findall(r"\b(?:SMD|CPCM|COSMO|IEFPCM|PCM)\b", text)
+    return {"dispersion_keywords": sorted(set(dispersion)), "solvation_keywords": sorted(set(solvent))}
+
+
+def _population_routes(engine: str, row: dict[str, Any]) -> None:
+    """Check each stage before accepting geometry or treating it as a duplicate reference."""
+    reference = row["route_corrections"] = _route_corrections(engine, row["route"])
+    if parent := row.get("optimization"):
+        parent["route_corrections"] = _route_corrections(engine, parent["route"])
+        if parent["route_corrections"] != reference:
+            raise ValueError("optimization_frequency_route_corrections_mismatch")
+    if point := row.get("single_point"):
+        high = point["route_corrections"] = _route_corrections(engine, point["route"])
+        if high["solvation_keywords"] != reference["solvation_keywords"]:
+            raise ValueError("single_point_solvation_keywords_mismatch")
 
 
 def _ensemble(rows, rt, temperature):
@@ -1303,6 +1328,8 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                             raise ValueError("ts_irc_origin_mismatch")
                     if overlap_limit is not None:
                         project_irc_mode(engine, row, record, conf, overlap_limit, reader, snapshot)
+                if only:
+                    _population_routes(engine, row)
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append((i, ordered))
@@ -1315,6 +1342,14 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
             for r in rows:
                 if r["status"] == "used":
                     r.update(status="blocked", reason="mixed_cp_and_uncorrected_conformers")
+        # Compare independently at each level. A correlated SP may legitimately
+        # use a different dispersion treatment from the thermal calculation.
+        if only:
+            used = [r for r in rows if r["status"] == "used"]
+            if len({identity([r["route_corrections"], r.get("single_point", {}).get("route_corrections")])
+                    for r in used}) > 1:
+                for r in used:
+                    r.update(status="blocked", reason="mixed_conformer_route_corrections")
         ensembles[name] = _ensemble(rows, rt, temperature)
         conformers.extend(rows)
     reactions = []

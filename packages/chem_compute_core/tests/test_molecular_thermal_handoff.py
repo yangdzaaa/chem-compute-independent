@@ -2852,3 +2852,62 @@ def test_population_plot_reopens_only_requested_case_with_member_evidence(analys
     hotter["species"]["OH"]["conformers"][0]["path"] = "missing.out"
     partial = call(**request, plot_path="partial-bars.plot.json")
     assert partial["plot"]["status"] == "blocked" and not (root / "partial-bars.plot.json").exists()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_population_rejects_mixed_explicit_route_corrections_without_choosing_first(
+    analysis, engine
+):
+    root, call = analysis
+    cases = []
+    gaussian = engine == "gaussian"
+    d3 = "EmpiricalDispersion=GD3BJ" if gaussian else "D3BJ"
+    water = "SCRF=(CPCM,Solvent=Water)" if gaussian else "CPCM(Water)"
+    smd = "SCRF=(SMD,Solvent=Water)" if gaussian else "SMD(Water)"
+
+    def add(name, variants, *, solvent=False, high=None):
+        model = _only_ensemble(root, engine)
+        model.update(method="B3LYP", environment="Water" if solvent else "gas")
+        if high:
+            model["single_point_model"] = _example(engine, "thermal_correction")["parameters"][
+                "single_point_model"
+            ]
+        for i, member in enumerate(model["species"]["OH"]["conformers"]):
+            for source, keyword in zip((member["optimization"], member), variants[i], strict=True):
+                text = (root / source["path"]).read_text().replace("HF", "B3LYP")
+                text = text.replace("def2-SVP", f"def2-SVP {keyword}")
+                source["path"] = f"{name}-{source['path']}"
+                (root / source["path"]).write_text(text)
+            if high:
+                sp = _outputs(engine, member["candidate_id"])[0][2].replace(
+                    "0.97", "1.00" if i else "0.97"
+                )
+                member["single_point"] = {"path": f"{name}-{engine}-{i}-sp.out"}
+                (root / member["single_point"]["path"]).write_text(
+                    sp.replace("def2-TZVP", f"def2-TZVP {high[i]}")
+                )
+        cases.append(dict(id=name, engine=engine, parameters=model))
+
+    paired = (d3, d3.lower())
+    plain = ("", "")
+    add("paired", [paired, paired])
+    add("mixed", [paired, plain])
+    add("reversed", [plain, paired])
+    add("dropped", [(d3, ""), plain])
+    add("water", [(water, water), (smd, smd)], solvent=True)
+    add("composite", [paired, paired], high=["", ""])
+    add("unlike_sp", [paired, paired], high=[d3, ""])
+    result = call(operation="reaction_free_energies", parameters=dict(cases=cases))
+    runs = {r["id"]: r for r in result["runs"]}
+    for name in ("paired", "composite"):
+        assert runs[name]["status"] == "complete", runs[name]
+    for name in ("mixed", "reversed", "water", "unlike_sp"):
+        assert runs[name]["status"] == "blocked", name
+        for row in runs[name]["conformers"]:
+            assert row["reason"] == "mixed_conformer_route_corrections"
+            assert "weight" not in row and "printed_g_hartree" in row
+    assert runs["dropped"]["status"] == "partial"
+    assert (
+        runs["dropped"]["conformers"][0]["reason"]
+        == "optimization_frequency_route_corrections_mismatch"
+    )
