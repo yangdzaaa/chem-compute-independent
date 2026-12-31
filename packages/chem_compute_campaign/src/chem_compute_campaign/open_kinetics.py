@@ -144,7 +144,9 @@ class OpenNetwork(OpenNetworkContext):
     sample_times_s: list[Amount] = Field(default_factory=list, max_length=1000)
 
 
-def resolved_open_network(prediction):
+def resolved_open_network(
+    prediction: dict[str, Any], *, preserve_pressures: bool = False,
+) -> dict[str, Any]:
     """Recover the exact state energies, barriers and fixed activities used by the solver."""
     if prediction.get("type") != "open_mass_action":
         raise ValueError("resolved_open_network_requires_single_condition_prediction")
@@ -152,6 +154,13 @@ def resolved_open_network(prediction):
         raise ValueError("dynamic_interactions_or_film_require_explicit_downstream_rate_model")
     species = dict(prediction["species"])
     for name, activity in prediction["reservoir_activities"].items():
+        if preserve_pressures:
+            gas = species[name]
+            if gas.get("pressure_bar") is None or gas.get("standard_pressure_bar") is None:
+                raise ValueError("cantera_mapping_requires_explicit_ideal_gas_pressure_and_standard")
+            if gas["pressure_bar"] / gas["standard_pressure_bar"] != activity:
+                raise ValueError("cantera_pressure_activity_mismatch")
+            continue
         if species[name].get("ideal_solution") is None:
             species[name] = dict(
                 species[name],

@@ -1705,6 +1705,43 @@ For an executable comparison, use the synthetic two-step pathway below. Both res
       ]}}}}}
 ```
 
+### Reuse one completed open prediction for a Cantera check
+
+In a `bridge_batch`, name the open-network item `internal`. Use this child
+in the same `items` array, or append it through `changes` to the saved batch.
+Set `detail_ids:["native"]`. The child does not need a second network.
+For the `cantera-pathway` example, put its `network` alone in the parent's
+`handoff` and keep the same site-density evidence and product list here:
+
+```json
+{"task_id":"native","task_family":"microkinetics","gate_status":"PASS",
+ "depends_on":["internal"],"cantera_from_task":{"task_id":"internal"},
+ "handoff":{"cantera_mapped":{"site_density_mol_cm2":2e-9,
+   "site_density_ref":"synthetic","source":"two-step analytic","selectivity_products":["B"]}}}
+```
+
+Use the same `system_ref` on both items when supplied. A successful
+`details.native.required_followups[0]` reports `parent_comparison` against
+the **original** trajectory, in addition to the adapter's own SciPy rerun.
+Differences are Cantera minus parent. Compare the history maxima, signed
+endpoint differences and resolved net molar fractions. A missing selectivity
+difference means no common resolved split, not perfect agreement. If the
+parent's steady review already reports the desired selectivity, omit
+`selectivity_products` to reuse that list.
+
+The model must have one resolved neutral condition, explicit partial **and**
+standard gas pressures and the mapping assumptions above. Activity alone
+does not identify a pressure. Do not convert a CHE network by dropping
+charge, potential or pH. A dependent check is a numerical cross-check,
+not evidence of a different physical mechanism or independent energy inputs.
+
+For two competing exits, add gas C like B but with a 1.25 bar standard
+pressure and a second X → C + * release with a 0.81 eV barrier and its own
+transition-state label and evidence. Request products B and C. With both
+product pressures zero at 300 K, X approaches 0.507116 per reference site
+and the B fraction is 0.684307. A's pressure is 0.75 bar, its activity 1.5,
+and the native gas pressure 75,000 Pa.
+
 For a scale check, omit sensitivity and set both `pools.M` and `initial.*` to 1e-14.
 Run the network directly and through `cantera_mapped`. At 0.5 s expect `coverage.X / pools.M`
 near 0.414457624 with the two normalized coverages summing to one. The internal
