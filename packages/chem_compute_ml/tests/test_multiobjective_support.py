@@ -210,3 +210,60 @@ def test_shared_feature_conflict_identifies_target_sample_and_column():
     fit["targets"][1]["feature_matrix"] = matrix(0, 9, offset=-1)
     with pytest.raises(ValueError, match="multiobjective_shared_input_mismatch:charge_transfer:s0:metal/s/combined/states"):
         fit_multiobjective(fit)
+
+
+def test_conservative_selection_uses_actual_candidate_not_another_elements_context(tmp_path):
+    from packages.chem_compute_ml.tests.test_portable_reopen_mcp import _server
+
+    train = _inputs(small=False)
+    for target in train["targets"]:
+        target.update(leave_out_by=None, folds=2)
+        for row in target["labels"]:
+            if row["split"] == "calibration":
+                row["element"] = "Fe"
+    with _server(tmp_path) as ml:
+        fit = ml(train)["receipt"]
+        query = _selection(fit)
+        query["cache_policy"] = "use"
+        plan = query["selection"]
+        plan["rows"].reverse()
+        plan.update(count=1, objectives=dict(
+            energy=dict(direction="minimize", score="conservative"),
+            charge_transfer=dict(direction="maximize"),
+        ))
+        context = dict(element="Fe", species="O", reference="clean+O", settings_hash="pbe-450")
+        query["interval_contexts"] = dict(energy=dict(s10=context))
+        matched = ml(query)["receipt"]
+        assert matched["plan"]["selected"][0]["sample_id"] == "s10"
+        energy = matched["candidates"][0]["predictions"]["energy"]
+        assert energy["lower"] < energy["prediction"] < energy["upper"]
+        plan["rows"][-1]["element"] = "Au"
+        conflict = ml(query)["receipt"]
+        assert not conflict["plan"]["selected"] and conflict["plan"]["cost"] == 0
+        row = conflict["candidates"][0]["predictions"]["energy"]
+        assert row["prediction"] == energy["prediction"] and not row.keys() & {"lower", "upper"}
+        evidence = row["interval_evidence"]
+        assert evidence["conflicting_fields"] == ["element"] and "selection_context_conflict" in evidence["reasons"]
+        assert "energy:interval_unavailable" in conflict["candidates"][0]["diagnostics"]
+        plan["objectives"]["energy"]["score"] = "point"
+        point = ml(query)["receipt"]["plan"]
+        assert point["selected"][0]["sample_id"] == "s10" and point["cost"] == 2
+        assert point["selected_predictions"]["s10"]["energy"] == row
+        plan["objectives"]["energy"]["score"] = "conservative"
+        query["interval_contexts"]["energy"]["s11"] = context
+        query["interval_contexts"]["charge_transfer"] = dict(s11=dict(context, reference="fixture", settings_hash="charge"))
+        other = ml(query)["receipt"]["plan"]
+        assert other["selected"][0]["sample_id"] == "s11"
+        assert all("lower" in v for v in other["selected_predictions"]["s11"].values())
+        # The one-target path receives acquisition directly, not joint selection.
+        model = fit["bundle"]["models"]["energy"]
+        plan["rows"][-1].update(element="Fe", species="CO")
+        single = ml(dict(
+            operation="predict_grouped_v1", artifact=model["artifact"], expected_sha256=model["sha256"],
+            feature_matrix=query["feature_matrix"], interval_policy="supported_only",
+            interval_contexts=query["interval_contexts"]["energy"],
+            acquisition={k: plan[k] for k in ("count", "budget", "rows", "cost_unit", "outside", "diversity_weight")},
+        ))["receipt"]
+        first, second = single["predictions"][:2]
+        assert first["interval_evidence"]["conflicting_fields"] == ["species"] and "upper" not in first
+        assert second["interval_evidence"]["status"] == "empirical_radius"

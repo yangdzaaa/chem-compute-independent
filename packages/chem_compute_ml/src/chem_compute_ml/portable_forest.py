@@ -549,7 +549,9 @@ def predict(raw, *, cache=None, candidate_csv_sha256=None, csv_records=None, csv
     return _page_prediction(analysis, view, status, checksum, csv_export=csv_export)
 
 
-def _qualify_intervals(request, predictions, domains, metadata, provenance, calibration, *, csv_records=None):
+def _qualify_intervals(
+    request, predictions, domains, metadata, provenance, calibration, *, csv_records=None, selection=None,
+):
     """Filter numeric bounds to candidates with matching declared evidence."""
     pool = {row["sample_id"] for row in predictions}
     if request.interval_contexts.keys() - pool:
@@ -570,13 +572,26 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         source["id"] for source in provenance
         if source["source_sha256"].lower() in seen_sources or source.get("task_id") in seen_tasks
     }
+    # Joint prediction calls one model per target. The candidate row still
+    # describes the same sample, even when target methods and references differ.
+    fields = ("element", "species", "reference", "settings_hash")
+    mismatches = {}
+    for plan in (selection, request.acquisition, request.screen):
+        if plan is None or not request.interval_contexts:
+            continue
+        for row in plan.rows:
+            context = request.interval_contexts.get(row.sample_id)
+            if context is not None:
+                for field in fields:
+                    value = getattr(row, field, None)
+                    if value and value != getattr(context, field):
+                        mismatches.setdefault(row.sample_id, {})[field] = value
     for prediction in predictions:
         key = prediction["sample_id"]
         domain = by_id.get(key, {})
         context = request.interval_contexts.get(key)
         reasons = []
         recorded = (csv_records or {}).get(key, {})
-        fields = ("element", "species", "reference", "settings_hash")
         conflicts = []
         if recorded and context is not None:
             conflicts = [k for k in fields if recorded.get(k) and getattr(context, k) != recorded[k]]
@@ -584,6 +599,8 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
                 reasons.append("candidate_csv_context_conflict")
         if not request.interval_contexts and all(is_identifier(recorded.get(k)) for k in fields):
             context = IntervalContext.model_validate({k: recorded[k] for k in fields})
+        if key in mismatches:
+            reasons.append("selection_context_conflict")
         if calibration.get("status") != "empirical":
             reasons.append("calibration_unavailable")
         if domain.get("status") != "inside":
@@ -598,9 +615,12 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
             reasons.append("missing_candidate_context")
         else:
             declared = context.model_dump()
-            # The pinned table takes precedence for support diagnostics.
+            # Assess the recorded sample, not a conflicting interval claim.
             # Contradictory input never receives a numeric interval.
             declared.update({k: recorded[k] for k in conflicts})
+            if key in mismatches:
+                declared.update(mismatches[key])
+                conflicts = [k for k in fields if k in mismatches[key] or k in conflicts]
             if not candidate_metadata_matches(declared, metadata.get(key, {})):
                 raise ValueError(f"interval_candidate_metadata_mismatch:{key}")
             reference = {k: declared[k] for k in ("reference", "settings_hash")}
@@ -624,7 +644,7 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         }
 
 
-def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None, csv_records=None):
+def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None, csv_records=None, selection=None):
     import numpy as np
 
     artifact = request.artifact
@@ -902,7 +922,8 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."
         )
     _qualify_intervals(
-        request, predictions, result.get("domain", []), candidate_context, provenance, calibration, csv_records=csv_records,
+        request, predictions, result.get("domain", []), candidate_context, provenance, calibration,
+        csv_records=csv_records, selection=selection,
     )
     if local_rows:
         if forest:
