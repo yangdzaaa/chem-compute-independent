@@ -36,6 +36,7 @@ def project_split(
         split["control_unavailable"] = review["control_unavailable"]
     weights = equivalents or dict.fromkeys(products, 1.0)
     production = {name: net[name] * weights[name] for name in products}
+    resolution: dict[str, float] | None = None
     if set(products) <= floor.keys():
         resolution = {name: floor[name] * weights[name] for name in products}
         stats = net_product_selectivity(production, products, resolution)
@@ -58,10 +59,19 @@ def project_split(
     split["fractions"] = fractions
     best = max(fractions.values())
     winners = [name for name in products if fractions[name] == best]
-    if len(winners) == 1:
-        split["leader"] = winners[0]
+    if len(winners) > 1:
+        split.update(lead_status="tie", tied_products=winners)
+    elif resolution is None:
+        split["lead_status"] = "flux_resolution_not_recorded"
     else:
-        split["tied_products"] = winners
+        # Fractions have the same positive denominator. Compare weighted
+        # numerators at the solver's numerical floors, not a statistical CI.
+        lower = max(production[name] - resolution[name] for name in products)
+        possible = [name for name in products if production[name] + resolution[name] >= lower]
+        if len(possible) == 1:
+            split.update(lead_status="numerically_separated", leader=possible[0])
+        else:
+            split.update(lead_status="within_flux_resolution", unresolved_products=possible)
     if sampled and not equivalents and review.get("selectivity_sigma"):
         split.update(
             selectivity_sigma=review["selectivity_sigma"],

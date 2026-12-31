@@ -182,3 +182,32 @@ def test_weighted_split_is_not_molar_selectivity_or_a_steady_state_claim():
     assert molar.project(row)["reason"] == "unresolved_denominator"
     del pred["flux_resolution_per_site_s"]
     assert weighted.project(row)["reason"] == "flux_resolution_not_recorded"
+
+
+def test_resolution_limited_leaders_preserve_point_estimates_and_weight_the_floors():
+    from chem_compute_campaign.kinetic_sweep import SweepPlot
+
+    rates = {"CO": 1.0, "CH4": 1.0001}
+    pred = dict(
+        reservoir_production_per_site_s=rates,
+        flux_resolution_per_site_s={"CO": 0.00005, "CH4": 0.00006}, steady_window="within_tolerance",
+    )
+    opts = dict(metric="net_product_selectivity", axis="potential_v", species="CO", products=["CO", "CH4"])
+    molar = SweepPlot(**opts).resolved({})
+    split = molar.project(dict(prediction=pred))["split"]
+    assert split["fractions"]["CH4"] > 0.5 and split["leader"] is None
+    assert split["lead_status"] == "within_flux_resolution"
+    assert split["unresolved_products"] == ["CO", "CH4"]
+    rates["CH4"] = 1.0002
+    assert molar.project(dict(prediction=pred))["split"]["leader"] == "CH4"
+    weighted = SweepPlot(**opts, electron_equivalents={"CO": 2, "CH4": 8}).resolved({})
+    rates["CH4"] = 0.25006
+    split = weighted.project(dict(prediction=pred))["split"]
+    assert split["leader"] is None and split["lead_status"] == "within_flux_resolution"
+    del pred["flux_resolution_per_site_s"]
+    pred.update(residual_within_tolerance=True, steady_review=dict(
+        status="consistent_sampled_endpoints", selectivity={key: v / sum(rates.values()) for key, v in rates.items()},
+    ))
+    old = molar.project(dict(prediction=pred))["split"]
+    assert old["leader"] is None and old["lead_status"] == "flux_resolution_not_recorded"
+    assert old["fractions"] == pred["steady_review"]["selectivity"]

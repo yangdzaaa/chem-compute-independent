@@ -166,7 +166,8 @@ def recorded_sweep(
             splits = [rows[i]["split"] for _, i in points]
             series[-1].update(
                 leading_product_counts=dict(Counter(s["leader"] for s in splits if s["leader"])),
-                ties=sum(s["leader"] is None for s in splits),
+                ties=sum(s["lead_status"] == "tie" for s in splits),
+                unresolved_leads=sum(s["leader"] is None and s["lead_status"] != "tie" for s in splits),
                 sampled_endpoints_support_count=sum(s["sampled_endpoints_support"] for s in splits),
             )
     count = sum(len(points) for points in groups.values())

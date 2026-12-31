@@ -1034,6 +1034,10 @@ shows the named product, not the winner alone. For a new sweep, the same
   `steady_review.products` unless you name a different `products` list.
   Negative net products or an unresolved denominator leave a gap, not zero.
   Read `omitted_reasons` and `individually_unresolved` before interpreting a trend.
+  A unique `leader` requires its rate minus its numerical floor to exceed
+  every other rate plus its floor. An exact tie, missing floors or unresolved
+  ordering keeps the numerical fractions without assigning a unique leader.
+  This checks numerical separation, not statistical significance.
 - For an explicit electron-equivalent comparison supply, for example,
   `electron_equivalents:{"H2":2,"C2H6":2}` for the stated ethylene feed.
   Each net rate and its numerical resolution are weighted before normalization.
