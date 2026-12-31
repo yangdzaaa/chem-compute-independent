@@ -86,6 +86,8 @@ def _mean_fit(curve: Record, dimensions: int, fit_ps: list[float]) -> Record:
         log_log_exponent=None,
         status="unavailable",
     )
+    if not times:
+        return dict(info, reason="no_shared_lags")
     if fit_ps[1] > inclusive_lag_bounds(0, times[-1])[1]:
         return dict(info, reason="fit_window_exceeds_measured_lags")
     if len(points) < 3:
@@ -129,6 +131,7 @@ def compare_msd(
     layer_nm: list[float] | None = None,
     cohort: str | None = None,
     fit_ps: list[float] | None = None,
+    shared_lags_only: bool = False,
 ) -> Record:
     """Estimate between-replica errors only for like-for-like curves and fits."""
     region: Record = {}
@@ -168,6 +171,25 @@ def compare_msd(
         "No diffusion or equilibrium qualification.",
         diffusion_status="unassessed",
     )
+    first = members[0]
+    lags = first["lag_ps"]
+    same_grid = all(m["lag_ps"] == lags for m in members)
+    measured = members
+    if shared_lags_only:
+        if region:
+            raise ValueError("shared_lags_only requires directional MSD")
+        # Never snap close points, interpolate, or use a changing set of
+        # replicas. Keep every native curve in result["replicas"].
+        lags = sorted(set.intersection(*(set(m["lag_ps"]) for m in members)))
+        result.update(shared_lags_only=True, shared_lag_ps=lags)
+        result["scope"] += (
+            " Aggregate uses exact observed lag intersection in ps only. "
+            "Shared lags do not establish independence or a diffusive time regime."
+        )
+        measured = []
+        for member in members:
+            lookup = dict(zip(member["lag_ps"], member["msd_nm2"], strict=True))
+            measured.append(dict(lag_ps=lags, msd_nm2=[lookup[t] for t in lags]))
     if fit_ps is not None:
         if (
             region
@@ -182,12 +204,11 @@ def compare_msd(
             "ballistic motion; a value near 1 alone does not establish diffusion. No automatic "
             "coefficient, window selection, or block slope errors reconstructed from lag SEM."
         )
-        for member in members:
+        for member, sample in zip(members, measured, strict=True):
             member["original_fit_lag_ps"] = member["fit_lag_ps"]
-            info = _mean_fit(member, dimensions, fit_ps)
+            info = _mean_fit(sample, dimensions, fit_ps)
             member["fit"] = info
             member["fit_lag_ps"] = info["measured_lag_ps"] if "slope_nm2_ps" in info else None
-    first = members[0]
     if not region:
         if any(m[k] != first[k] for m in members for k in ("molecules", "molecule_blocks")):
             return dict(result, status="different_molecular_selection")
@@ -212,10 +233,12 @@ def compare_msd(
         for m in members
     ):
         return dict(result, status="different_drift_reference")
-    if any(m["lag_ps"] != first["lag_ps"] for m in members):
+    if not lags:
+        return dict(result, status="no_shared_lags")
+    if not same_grid and not shared_lags_only:
         return dict(result, status="different_lag_grid")
     if len(members) > 1:
-        curves = np.asarray([m["msd_nm2"] for m in members], dtype=float)
+        curves = np.asarray([m["msd_nm2"] for m in measured], dtype=float)
         # A lag with missing origins in even one replica is not a common
         # point. Keep a true gap, never an average over a changing subset.
         common = np.isfinite(curves).all(axis=0)
@@ -233,7 +256,9 @@ def compare_msd(
             sem_nm2=first.get("block_sem_nm2"),
             sem_kind="unavailable" if region else "block",
         )
-    result.update(lag_ps=first["lag_ps"], status="common_grid")
+    result.update(lag_ps=lags, status="common_grid")
+    if shared_lags_only and fit_ps is None:
+        return dict(result, fit_status="shared_refit_not_requested")
     if fit_ps is not None:
         summary = _mean_fit(result, dimensions, fit_ps) if len(members) > 1 else first["fit"]
         result["mean_fit"] = summary
@@ -264,7 +289,7 @@ def compare_msd(
     if region and any(v < 0 for v in slopes):
         return dict(result, fit_status="negative_member_slope", candidate_diffusion_cm2_s=None)
     if slope > 0:
-        measured = [
+        observed = [
             (t, y)
             for t, y in zip(result["lag_ps"], result["msd_nm2"], strict=True)
             if y is not None
@@ -272,8 +297,8 @@ def compare_msd(
         result["fit_handoff"] = dict(
             tool="md_analysis_diffusion_from_msd",
             arguments=dict(
-                time=[t for t, _ in measured],
-                msd=[y for _, y in measured],
+                time=[t for t, _ in observed],
+                msd=[y for _, y in observed],
                 dimensions=dimensions,
                 time_unit="ps",
                 msd_unit="nm^2",

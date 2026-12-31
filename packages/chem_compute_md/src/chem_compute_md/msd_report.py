@@ -45,6 +45,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "log_log_exponent",
             "log_log_unavailable",
             "log_log_point",
+            "shared_lag",
         ]
     )
     for i, condition in enumerate(conditions):
@@ -106,6 +107,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         t in review["positive_log_lag_ps"]
                         if review.get("log_log_exponent") is not None
                         else None,
+                        t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.
@@ -167,6 +169,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 )
         support = motion.get("fit_lag_ps")
         title = f"{motion['basis']} {motion['component']} MSD"
+        if motion.get("shared_lags_only"):
+            title += " (shared lags only for mean)"
         if motion.get("mobile_selection") == "explicit":
             title += f" ({len(motion['mobile_atom_indices'])} tracer atoms)"
         if motion.get("molecules"):

@@ -12,9 +12,9 @@ from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_md.tests.test_aimd_mcp import _router
 
 
-def _walk(path, step, spacing=0.25, *, copies=1, periodic=False):
+def _walk(path, step, spacing=0.25, *, copies=1, periodic=False, steps=4, save_every=1):
     md = pytest.importorskip("mdtraj")
-    increments = np.tile(np.asarray(list(product((-step, step), repeat=4))), (copies, 1))
+    increments = np.tile(np.asarray(list(product((-step, step), repeat=steps))), (copies, 1))
     if periodic:
         increments[:] = [step, 0, -step, step]
     x = np.column_stack([np.zeros(len(increments)), increments.cumsum(axis=1)]).ravel()
@@ -24,7 +24,10 @@ def _walk(path, step, spacing=0.25, *, copies=1, periodic=False):
     xyz[:, :, 0] += ids[:, None] / 16  # periodic common drift
     with md.open(str(path), "w") as writer:
         writer.write(
-            xyz % 2, time=ids * spacing, step=ids, box=np.tile(2 * np.eye(3), (len(ids), 1, 1))
+            xyz % 2,
+            time=ids * spacing,
+            step=ids * save_every,
+            box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
         )
 
 
@@ -160,6 +163,13 @@ def test_keep_nonpositive_slopes_and_native_support(tmp_path):
     assert inspected["status"] == "different_lag_grid" and "mean_fit" not in inspected
     assert inspected["replicas"][0]["fit"]["reason"] == "fit_window_exceeds_measured_lags"
     assert inspected["replicas"][1]["fit_lag_ps"] == [0.5, 1.0, 1.5]
+    common = compare_msd(native, **selection, shared_lags_only=True, fit_ps=[0, 0.5])
+    assert common["shared_lag_ps"] == [0.5]
+    assert common["fit_status"] == "fewer_than_three_measured_lags"
+    assert "slope_nm2_ps" not in common
+    _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.50001)
+    empty = compare_msd(runs(), **selection, shared_lags_only=True, fit_ps=[0, 0.5])
+    assert empty["status"] == "no_shared_lags" and "sem_nm2" not in empty
     assert mismatch["status"] == "different_lag_grid"
     assert "msd_nm2" not in mismatch and "fit_handoff" not in mismatch
     assert [r["lag_ps"][0] for r in mismatch["replicas"]] == [0.25, 0.5]
@@ -277,3 +287,68 @@ def test_mobile_group_binds_checkpoint(tmp_path):
     for atoms in ([], [1, 1], [-1]):
         with pytest.raises(ValueError, match="mobile_atoms"):
             analyze_segments(**opts, msd_directional=dict(mobile_atoms=atoms))
+
+
+def test_shared_physical_lags_stdio(tmp_path):
+    args = _inputs(tmp_path)
+    _walk(tmp_path / "walk-a.trr", 0.125, steps=6)
+    _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5, steps=6, save_every=2)
+    args.update(
+        block_frames=7,
+        msd_block_max_lag_frames=6,
+        msd_directional=dict(drift_atoms=[0]),
+        step_clock=dict(dt_ps=0.25, origin_ps=0, first_step=0, max_step_gap=2),
+    )
+
+    async def invoke():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def call(payload):
+                reply = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_interface", arguments=payload),
+                )
+                result = reply.structuredContent
+                assert result["status"] == "ok", str(result)[:700]
+                return result["result"]["profile_report"]["conditions"][0]
+
+            original = await call(args)
+            curves = original["msd_comparison"]
+            assert curves["status"] == "different_lag_grid"
+            for name in ("walk-a.trr", "walk-b.trr", "top.gro"):
+                (tmp_path / name).unlink()
+            replay = dict(
+                project_root=str(tmp_path),
+                saved_profiles=[
+                    dict(
+                        label="Walk", path="walk/profile-0.json", sha256=original["profile_sha256"]
+                    )
+                ],
+                msd_comparison=args["msd_comparison"]
+                | dict(shared_lags_only=True, fit_ps=[0.25, 1.5]),
+                execute=True,
+                profile_report=dict(destination="aligned"),
+            )
+            motion = (await call(replay))["msd_comparison"]
+            lag = np.array([0.5, 1, 1.5])
+            assert motion["shared_lag_ps"] == motion["fit_lag_ps"] == lag.tolist()
+            assert motion["candidate_diffusion_cm2_s"] is None
+            slopes = [0.125**2 / 0.25, 0.25**2 / 0.5]
+            np.testing.assert_allclose(motion["msd_nm2"], lag * np.mean(slopes))
+            np.testing.assert_allclose(motion["sem_nm2"], lag * (slopes[1] - slopes[0]) / 2)
+            assert motion["slope_replica_sem_nm2_ps"] == pytest.approx((slopes[1] - slopes[0]) / 2)
+            for i, row in enumerate(motion["replicas"]):
+                assert row["lag_ps"] == curves["replicas"][i]["lag_ps"]
+                assert row["msd_nm2"] == curves["replicas"][i]["msd_nm2"]
+                assert row["fit"]["measured_lag_ps"] == lag.tolist()
+                assert row["fit"]["slope_nm2_ps"] == pytest.approx(slopes[i])
+            with (tmp_path / "aligned/msd.csv").open() as file:
+                data = list(csv.DictReader(file))
+            assert len(data) == 6 + 6 + 3
+            assert sum(r["shared_lag"] == "True" for r in data) == 9
+            plot = json.loads((tmp_path / "aligned/msd-0.plot.json").read_text())
+            assert [p["x"] for p in plot["datasets"][-1]["points"]] == lag.tolist()
+            assert [g["value"] for g in plot["guides"]] == [0.5, 1.5]
+
+    asyncio.run(invoke())

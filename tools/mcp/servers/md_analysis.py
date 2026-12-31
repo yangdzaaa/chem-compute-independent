@@ -361,6 +361,7 @@ def tools() -> list[ToolSpec]:
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames. Integrate minimum-image motion at all saved frames before stride. Lag spacing uses the verified step clock or the mean selected interval. Supply step_clock if rounding changes fit support.",
                     },
                     "msd_comparison": object_schema({
+                        "shared_lags_only": {"type":"boolean","default":False,"description":"With basis and component, retain native curves and compare replica means only at exact common measured lags in ps. No interpolation. Provide fit_ps to refit slopes on at least three shared lags."},
                         "fit_ps": {**edges,"maxItems":2,"description":"With basis and component, inspect a new lag window on measured mean MSDs, including saved_profiles. Signed slopes and log-log diagnostics only, no reconstructed block slope uncertainty or automatic diffusion coefficient."},
                         "basis": {"enum": ["lab", "nonaffine"]},
                         "component": {"enum": ["parallel", "normal", "total"]},
