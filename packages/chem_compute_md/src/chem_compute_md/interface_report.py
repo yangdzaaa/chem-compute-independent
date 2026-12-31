@@ -507,6 +507,7 @@ def compare_profiles(
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
     profile_hydrogen_triple: list[int] | None = None,
+    profile_hydrogen_pair: list[int] | None = None,
     single_run_sem: str = "block",
     save_resume_state: bool = False,
     rdf_progress: list[Record] | None = None,
@@ -532,6 +533,9 @@ def compare_profiles(
         hydrogen and (msd_comparison or export_snapshots)
     ):
         raise ValueError("compare hydrogen separately from MSD, RDF, density or snapshots")
+    pair_runs: list[list[Record]] = []
+    if profile_hydrogen_pair is not None and (not hydrogen or profile_hydrogen_triple is not None):
+        raise ValueError("profile_hydrogen_pair requires hydrogen detail without profile_hydrogen_triple")
     if not hydrogen and profile_hydrogen_triple is not None:
         raise ValueError("profile_hydrogen_triple requires hydrogen detail")
     radial = raw[0].get("detail") == "rdf"
@@ -555,7 +559,10 @@ def compare_profiles(
                 profile_edges_nm,
                 single_run_sem,
                 profile_hydrogen_triple,
+                profile_hydrogen_pair,
             )
+            if profile_hydrogen_pair is not None and destination is not None:
+                pair_runs.append(profile["replicas"])
             if profile_alignment:
                 from .alignment_report import describe
                 from .alignment_stream import SCOPE
@@ -632,7 +639,7 @@ def compare_profiles(
         "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
     )
     if hydrogen:
-        if any(row["triple"] != rows[0]["triple"] for row in rows):
+        if profile_hydrogen_pair is None and any(row["triple"] != rows[0]["triple"] for row in rows):
             raise ValueError("hydrogen reports require the same D-H-A triple")
         summary.update(
             detail="hydrogen",
@@ -642,6 +649,12 @@ def compare_profiles(
             "Lag curves show runs separately; absent origins are not zero probabilities. "
             "Replica SEM assumes independence; lag origins are not independent samples.",
         )
+        if profile_hydrogen_pair is not None:
+            summary["interpretation"] += (
+                " Pooled occupied D-H-A origins within each run and observed lag only. "
+                "Multiple acceptors at one time count separately. Same acceptor required; "
+                "not an any-acceptor union or exchange rate. Check the measured acceptor sets."
+            )
     if radial:
         summary.update(
             detail="rdf",
@@ -682,7 +695,7 @@ def compare_profiles(
         if hydrogen:
             from .hydrogen_profile import hydrogen_files
 
-            files.extend(hydrogen_files(rows))
+            files.extend(hydrogen_files(rows, pair_runs))
         elif not (motion_only or alignment_only):
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
         if radial:

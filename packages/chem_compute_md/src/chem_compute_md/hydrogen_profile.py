@@ -1,4 +1,4 @@
-"""Select one measured D-H-A triple without pooling origins or filling missing lags."""
+"""Select a D-H-A triple or combine same-pair counts within a run on its native lag grid."""
 
 from __future__ import annotations
 
@@ -50,6 +50,45 @@ def _validate(run: Record, bond: Record) -> None:
             raise ValueError("invalid hydrogen survival or rebinding probability")
 
 
+def select_pair(summary: Record, runs: list[Record], pair: list[int]) -> Record:
+    """Pool occupied D-H-A origins, never logical-OR masks or replica histories."""
+    if len(pair) != 2 or len(set(pair)) != 2 or any(type(i) is not int or i < 0 for i in pair):
+        raise ValueError("require distinct zero-based D,H")
+    for row, run in zip(summary["runs"], runs, strict=True):
+        if row["hydrogen_network"]["geometry"] != runs[0]["hydrogen_network"]["geometry"]:
+            raise ValueError("different hydrogen geometry criteria within a replica group")
+        bonds = [b for b in run["hydrogen_residence"] if b["triple"][:2] == pair]
+        acceptors = [b["triple"][2] for b in bonds]
+        if (
+            not bonds
+            or len(set(acceptors)) != len(bonds)
+            or any(type(a) is not int or a < 0 or a in pair for a in acceptors)
+            or any(len(b["triple"]) != 3 for b in bonds)
+        ):
+            raise ValueError("require distinct measured acceptors for the selected D-H pair")
+        if any("lag_correlations" not in b for b in bonds):
+            raise ValueError("D-H original-pair analysis requires archived lag correlations")
+        grid = bonds[0]["lag_correlations"]["lag_ps"]
+        origins = [0] * len(grid)
+        counts = {name: [0] * len(grid) for name in _CURVES}
+        for bond in bonds:
+            _validate(run, bond)
+            lags = bond["lag_correlations"]
+            if lags["lag_ps"] != grid:
+                raise ValueError("different acceptor lag grids within run")
+            for i, n in enumerate(lags["occupied_origins"]):
+                origins[i] += n
+                if n:
+                    for name in _CURVES:
+                        counts[name][i] += round(n * lags[name][i])
+        pooled = dict(lag_ps=grid, occupied_origins=origins, numerator=counts)
+        for name, values in counts.items():
+            pooled[name] = [v / n if n else None for v, n in zip(values, origins, strict=True)]
+        row["same_acceptor"] = pooled
+        row["measured_acceptors"] = sorted(acceptors)
+    return dict(summary, donor_hydrogen=pair, detail="hydrogen")
+
+
 def select_bond(summary: Record, runs: list[Record], triple: list[int] | None) -> Record:
     selected = []
     for row, run in zip(summary["runs"], runs, strict=True):
@@ -77,7 +116,7 @@ def select_bond(summary: Record, runs: list[Record], triple: list[int] | None) -
     return dict(summary, detail="hydrogen", triple=triple, hydrogen_dynamics=combine(selected))
 
 
-def hydrogen_files(rows: list[Record]) -> list[tuple[str, bytes]]:
+def hydrogen_files(rows: list[Record], pair_runs: list[list[Record]]) -> list[tuple[str, bytes]]:
     table = io.StringIO(newline="")
     lags = io.StringIO(newline="")
     summary = csv.writer(table)
@@ -91,28 +130,58 @@ def hydrogen_files(rows: list[Record]) -> list[tuple[str, bytes]]:
         "mean_complete_residence_ps",
     ]
     summary.writerow([*keys, "observed_duration_ps", *fields, "lower_ps", "upper_ps"])
-    curves.writerow([*keys, "lag_ps", "occupied_origins", *_CURVES])
+    if pair_runs:
+        curves.writerow(
+            [
+                *keys[:4],
+                "lag_ps",
+                "occupied_origins",
+                "continuous_count",
+                "intermittent_count",
+                *_CURVES,
+            ]
+        )
+    else:
+        curves.writerow([*keys, "lag_ps", "occupied_origins", *_CURVES])
     datasets: dict[str, list[Record]] = {k: [] for k in _CURVES}
     has_lags = False
     for i, row in enumerate(rows):
         for j, run in enumerate(row["runs"]):
-            bond = run["hydrogen_residence"]
             seed = run.get("seed")
-            identity = [row["label"], seed, *bond["triple"]]
-            bounds = bond["mean_complete_residence_bounds_ps"] or [None, None]
-            summary.writerow(
-                [*identity, run["observed_duration_ps"], *(bond[k] for k in fields), *bounds]
-            )
-            if "lag_correlations" not in bond:
+            identity = [row["label"], seed]
+            if pair_runs:
+                bonds = [
+                    b
+                    for b in pair_runs[i][j]["hydrogen_residence"]
+                    if b["triple"][:2] == row["donor_hydrogen"]
+                ]
+                series = run["same_acceptor"]
+                curve_id = [*identity, *row["donor_hydrogen"]]
+            else:
+                bonds = [run["hydrogen_residence"]]
+                series = bonds[0].get("lag_correlations")
+                curve_id = [*identity, *row["triple"]]
+            for bond in bonds:
+                bounds = bond["mean_complete_residence_bounds_ps"] or [None, None]
+                summary.writerow(
+                    [
+                        *identity,
+                        *bond["triple"],
+                        run["observed_duration_ps"],
+                        *(bond[k] for k in fields),
+                        *bounds,
+                    ]
+                )
+            if not series:
                 continue
             has_lags = True
-            series = bond["lag_correlations"]
             for k, t in enumerate(series["lag_ps"]):
                 curves.writerow(
                     [
-                        *identity,
+                        *curve_id,
                         t,
                         series["occupied_origins"][k],
+                        *(series["numerator"][name][k] for name in _CURVES if pair_runs),
                         *(series[name][k] for name in _CURVES),
                     ]
                 )
@@ -135,23 +204,35 @@ def hydrogen_files(rows: list[Record]) -> list[tuple[str, bytes]]:
                                 engine="md_analysis_interface",
                                 source_sha256=row["profile_sha256"],
                                 source_ref=dict(file=row["profile_file"], replica=str(j)),
-                                data_note="Conditional on occupied origins with observed endpoints; no interpolation.",
+                                data_note="Pooled occupied D-H-A origins retaining the original acceptor, not a union or exchange rate."
+                                if pair_runs
+                                else "Conditional on occupied origins with observed endpoints; no interpolation.",
                             ),
                         )
                     )
     files = [("hydrogen.csv", table.getvalue().encode())]
     if has_lags:
-        files.append(("hydrogen-lags.csv", lags.getvalue().encode()))
-    triple = "-".join(map(str, rows[0]["triple"]))
+        files.append(
+            (
+                "hydrogen-same-acceptor-lags.csv" if pair_runs else "hydrogen-lags.csv",
+                lags.getvalue().encode(),
+            )
+        )
+    selection = "-".join(map(str, rows[0]["donor_hydrogen" if pair_runs else "triple"]))
     for name, label in _CURVES.items():
         if datasets[name]:
-            plot = lag_plot(
-                name, f"D-H-A {triple}: {label}", datasets[name], None, y_label=label, y_unit="1"
+            title = (
+                f"D-H {selection}: same acceptor, pooled D-H-A origins"
+                if pair_runs
+                else f"D-H-A {selection}: {label}"
             )
+            axis = f"{label} (same A, pooled D-H-A origins)" if pair_runs else label
+            name_out = "same_acceptor_" + name if pair_runs else name
+            plot = lag_plot(name_out, title, datasets[name], None, y_label=axis, y_unit="1")
             files.extend(
                 [
-                    (f"{name}.plot.json", plot.model_dump_json().encode()),
-                    (f"{name}.png", render_plot(plot, dpi=160)),
+                    (f"{name_out}.plot.json", plot.model_dump_json().encode()),
+                    (f"{name_out}.png", render_plot(plot, dpi=160)),
                 ]
             )
     return files

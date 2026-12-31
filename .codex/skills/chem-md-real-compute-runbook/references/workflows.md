@@ -244,9 +244,13 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **DCD、LAMMPS 和 AIMD/MLMD。** 也可在上例删除 `sampling_tick_ps`、`max_interval_ps`，更换输入为 `paths=["clock.dcd"]` 与 `native={"engine":"openmm","dt":0.0125,"first_step":0,"step_interval":20,"check_header":true}`，保留匹配的拓扑。此例 20 步 × 0.0125 ps，滞后每格 0.25 ps。LAMMPS real 的 `dt` 是 fs，metal 是 ps；三元组按排序后的拓扑零基索引填写，输出同步给出对应的 `lammps_ids`。XDATCAR 或带标签的 MLMD extxyz 用 `aimd` 代替 `native`，按 `frame_interval_fs` 声明保存帧间隔。不把未标记的时钟视为实测。以上均按声明的等距保存帧计算，`stride=1`，截取前最多 500 万原子位置，截取后至少两帧，三元组数 × 帧数 × 最大滞后格数（未要求时为 1）不超过一亿。不支持续算回执，重复比较改用存档。
 
-**存档和对照。** 在上例增加 `project_root`、`execute=true`、`profile_report={"destination":"water-a","label":"A"}`，以及零基的 `profile_hydrogen_triple=[0,1,3]`（测了多组三元组时必填）。`hydrogen.csv` 按副本列出占据时间、首尾截尾和完整驻留均值及其采样分辨率边界。请求了滞后统计时，`hydrogen-lags.csv` 保留每个物理滞后的占据原点数，图中只画分母非零的观测。连续存活要求沿途所有已存观测都成键，间歇相关允许断开后再次成键。
+**存档和对照。** 在上例增加 `project_root`、`execute=true`、`profile_report={"destination":"water-a","label":"A"}`，以及零基的 `profile_hydrogen_triple=[0,1,3]`（测了多组三元组时选一组，或使用下方 D–H 汇总）。`hydrogen.csv` 按副本列出占据时间、首尾截尾和完整驻留均值及其采样分辨率边界。请求了滞后统计时，`hydrogen-lags.csv` 保留每个物理滞后的占据原点数，图中只画分母非零的观测。连续存活要求沿途所有已存观测都成键，间歇相关允许断开后再次成键。
 
 `profile-0.json` 保留所有三元组的统计，不含轨迹和续算状态。用 `saved_profiles` 及相应 `profile_sha256` 重新选三元组或叠加条件，无须再读轨迹。重画时用新目录，不再传轨迹参数或报告标签。自行核对跨条件的原子编号、几何阈值及采样分辨率，不能把重叠的滞后原点当独立重复。
+
+**同一 D–H 的原配对保留率。** 若同时测了 `[[0,1,3],[0,1,6]]` 等多组受体且有滞后统计，可用 `profile_hydrogen_pair=[0,1]` 替换 `profile_hydrogen_triple`，也可直接重开上述存档。对每条轨迹和每个实际滞后，先合计有实测终点的 D–H–A 占据起点数，再分别计算原受体连续保持或在终点仍成键（可中途断开）的比例。一次观测同时有两个受体，按两组原配对计数。即使始终有氢键，换了受体也不算保留。结果不是任一受体成键的概率或交换速率，不推测缺帧中的过程。
+
+核对 `conditions[].runs[].measured_acceptors` 和 `same_acceptor`。`hydrogen.csv` 保留逐受体驻留，`hydrogen-same-acceptor-lags.csv` 列出占据起点分母、两个分子与比值。分母为零时比值留空、图中省略。不同条件或副本不合并。
 
 氢键的周期像以 H 为中心，先各取最近的 D、A，再用这同一个三角形判定 D–H–A 夹角与全部距离阈值；不会把 D–A 单独再折回其他周期像。与 AIMD 接触事件一致，经典 MD 的距离用 nm。带 `max_da_nm` 的旧密度回执首次续接会核验源文件并重算（`hydrogen_images_changed`），因为网络、驻留和条件分组都可能受影响。
 

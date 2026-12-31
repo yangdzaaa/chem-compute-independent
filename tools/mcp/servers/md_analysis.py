@@ -321,7 +321,8 @@ def tools() -> list[ToolSpec]:
                     "profile_weighting":{"enum":["frame","elapsed"],"default":"frame"},
                     "profile_alignment":{"type":"boolean","description":"With full alignment and profile_report, retain RMSD by physical time and RMSF by fit atom. Also set on saved_profiles to review pinned runs or replot without trajectories. Each run uses its own first frame; check topology identity."},
                     "profile_rdf_progress_nm":{**edges,"minItems":2,"maxItems":2,"description":"Two existing shell edges. With saved_profiles pointing to bulk RDF report manifest.json receipts (save_resume_state=true), compare cumulative and per-segment shell g(r) and coordination up to the outer edge. Uses frame or elapsed weighting; never reads trajectories."},
-                    "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. Required for multiple triples. All measured triples retained for replay."},
+                    "profile_hydrogen_pair":{**indices,"minItems":2,"maxItems":2,"uniqueItems":True,"description":"Zero-based D,H. Pool occupied D-H-A origins over all measured acceptors within each run. Same-acceptor survival and intermittent correlation only. Requires saved lag counts. Alternative to profile_hydrogen_triple."},
+                    "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. For multiple triples select one or request profile_hydrogen_pair. All measured triples retained for replay."},
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
                     "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -1224,7 +1225,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
     comparison: JsonDict = {
-        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple", "profile_alignment")
+        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple", "profile_hydrogen_pair", "profile_alignment")
         if k in options
     }
     if options.get("detail") == "alignment" and motion:

@@ -125,6 +125,12 @@ def test_archived_hydrogen_seeds(tmp_path):
         review()
     with pytest.raises(ValueError, match="D-H-A"):
         review(profile_hydrogen_triple=[3, 1, 0])
+    paired = review(profile_hydrogen_pair=[0, 1])
+    for i, run in enumerate(paired["runs"]):
+        original = result["replicas"][i]["hydrogen_residence"][0]["lag_correlations"]
+        assert run["same_acceptor"]["occupied_origins"] == original["occupied_origins"]
+    with pytest.raises(ValueError, match="without profile_hydrogen_triple"):
+        review(profile_hydrogen_pair=[0, 1], profile_hydrogen_triple=[0, 1, 3])
     summary = review(profile_hydrogen_triple=[0, 1, 3])
     assert summary["hydrogen_dynamics"]["triples"][0] == result["hydrogen_dynamics"]["triples"][0]
     result["replicas"][1]["hydrogen_residence"][1]["lag_correlations"]["continuous_survival"][0] = 0
@@ -142,6 +148,99 @@ def test_single_bond_without_lag_request(tmp_path):
     assert result["conditions"][0]["triple"] == [0, 1, 3]
     assert (dst / "hydrogen.csv").is_file()
     assert not list(dst.glob("*.png")) and not (dst / "hydrogen-lags.csv").exists()
+    with pytest.raises(ValueError, match="archived lag"):
+        compare_profiles([source], [dict(label="Water")], None, profile_hydrogen_pair=[0, 1])
     source["hydrogen_residence"][0]["site_time_ps"] = 0
     with pytest.raises(ValueError, match="occupancy"):
         compare_profiles([source], [dict(label="Water")], None)
+
+
+def test_original_acceptor_from_saved_triples(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    md = pytest.importorskip("mdtraj")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(**args):
+        reply = chem_compute_call_tool(
+            dict(
+                server="md-analysis", tool=TOOL, arguments=dict(project_root=str(tmp_path), **args)
+            )
+        )
+        assert reply["status"] == "ok", str(reply)[:700]
+        return reply["result"]["profile_report"]
+
+    # D-H always has an acceptor, but its identity alternates on an irregular clock.
+    args = _water(tmp_path)
+    gro = tmp_path / "water.gro"
+    lines = gro.read_text().splitlines()
+    lines[1] = "9"
+    lines[-1:-1] = [f"    3{line[5:15]}{i:5d}" + line[20:] for i, line in enumerate(lines[5:8], 7)]
+    gro.write_text("\n".join(lines) + "\n")
+    xyz = np.tile(md.load(str(gro)).xyz, (len(TICKS), 1, 1))
+    xyz[~OCCUPIED, 3:6, 0] += 0.5
+    xyz[OCCUPIED, 6:, 0] += 0.9
+    path = tmp_path / "switch.trr"
+    with md.open(str(path), "w") as writer:
+        writer.write(
+            xyz,
+            time=TICKS * 0.25,
+            step=TICKS.astype("i"),
+            box=np.tile(np.eye(3) * 2, (len(xyz), 1, 1)),
+        )
+    args["paths"] = [str(path)]
+    args["hbonds"].update(triples=[[0, 1, 6], [0, 2, 3], [0, 1, 3]], dynamics_max_lag_frames=10)
+    first = call(
+        **args,
+        profile_hydrogen_triple=[0, 1, 3],
+        execute=True,
+        profile_report=dict(destination="switch", label="one"),
+    )
+    path.unlink()
+    gro.unlink()
+    saved = dict(
+        label="one", path="switch/profile-0.json", sha256=first["conditions"][0]["profile_sha256"]
+    )
+    merged = call(
+        saved_profiles=[saved],
+        profile_hydrogen_pair=[0, 1],
+        execute=True,
+        profile_report=dict(destination="pairs"),
+    )
+    run = merged["conditions"][0]["runs"][0]
+    assert run["measured_acceptors"] == [3, 6]
+    lag = run["same_acceptor"]
+    folder = tmp_path / "pairs"
+    with (folder / "hydrogen.csv").open() as stream:
+        assert sorted(int(row["acceptor"]) for row in csv.DictReader(stream)) == [3, 6]
+    with (folder / "hydrogen-same-acceptor-lags.csv").open() as stream:
+        table = list(csv.DictReader(stream))
+    assert len(table) == 11
+    for key, count in [
+        ("continuous_survival", "continuous_count"),
+        ("intermittent_correlation", "intermittent_count"),
+    ]:
+        expected = []
+        for k, row in enumerate(table):
+            ends = [(i, j) for i, t in enumerate(TICKS) for j, u in enumerate(TICKS) if u - t == k]
+            matched = sum(
+                int(
+                    OCCUPIED[i] == OCCUPIED[j]
+                    if count == "intermittent_count"
+                    else np.all(OCCUPIED[i : j + 1] == OCCUPIED[i])
+                )
+                for i, j in ends
+            )
+            assert int(row["occupied_origins"]) == lag["occupied_origins"][k] == len(ends)
+            assert int(row[count]) == lag["numerator"][key][k] == matched
+            if ends:
+                expected.append((k * 0.25, matched / len(ends)))
+                assert float(row[key]) == lag[key][k] == expected[-1][1]
+            else:
+                assert row[key] == "" and lag[key][k] is None
+        plot = json.loads((folder / f"same_acceptor_{key}.plot.json").read_text())
+        assert "pooled D-H-A origins" in plot["y_axis"]["label"]
+        assert [(pt["x"], pt["y"]) for pt in plot["datasets"][0]["points"]] == expected
+    assert lag["continuous_survival"][1] < 1

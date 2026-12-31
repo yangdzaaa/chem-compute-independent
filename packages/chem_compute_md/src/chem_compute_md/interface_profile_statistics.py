@@ -369,6 +369,7 @@ def summarize(
     target_edges: list[float] | None,
     sem: str,
     hydrogen_triple: list[int] | None = None,
+    hydrogen_pair: list[int] | None = None,
 ) -> Record:
     runs = profile["replicas"]
     summary: Record = dict(
@@ -395,10 +396,12 @@ def summarize(
         ],
     )
     if profile.get("detail") == "hydrogen":
-        from .hydrogen_profile import select_bond
+        from .hydrogen_profile import select_bond, select_pair
 
         if target_edges is not None or weighting != "frame" or sem != "block":
             raise ValueError("hydrogen reports use elapsed occupancy and observed lag pairs only")
+        if hydrogen_pair is not None:
+            return select_pair(summary, runs, hydrogen_pair)
         return select_bond(summary, runs, hydrogen_triple)
     if profile.get("detail") == "rdf":
         if sem != "block":
