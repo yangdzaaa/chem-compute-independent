@@ -1,0 +1,118 @@
+"""Budget and replay checks using isolated synthetic training and pool rows."""
+
+from collections.abc import Callable
+from copy import deepcopy
+
+import pytest
+from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.matrix_regression import digest
+from packages.chem_compute_ml.tests import test_regression_chain as fixtures
+from packages.chem_compute_ml.tests.test_regression_chain import call as call
+
+Invoke = Callable[[JsonDict], JsonDict]
+training: Callable[[], JsonDict] = fixtures.training
+matrix: Callable[[int, int, int], JsonDict] = fixtures.matrix
+
+
+def _query(call: Invoke) -> tuple[JsonDict, JsonDict]:
+    request = training()
+    request["labels"][0]["label"] = 15.0
+    request["labels"][2]["label"] = 0.1
+    fitted = call(request)["receipt"]
+    pool = matrix(10, 5, 10)
+    rows = [
+        dict(
+            sample_id=key, parent_id=key, material_id=key, rotation_group=key,
+            element="Fe", species="O", cost=3 if i == 0 else 1,
+        )
+        for i, key in enumerate(pool["samples"])
+    ]
+    query = dict(
+        operation="predict_grouped_v1", artifact=fitted["artifact"],
+        expected_sha256=fitted["artifact_sha256"], feature_matrix=pool,
+        acquisition=dict(
+            rows=rows, count=2, budget=2, cost_unit="job", outside="explore",
+            diversity_weight=0.65,
+        ),
+    )
+    return request, query
+
+
+def test_unaffordable_outlier_cannot_rescale_disagreement_against_diversity(call: Invoke) -> None:
+    _, query = _query(call)
+    implicit = call(query)["receipt"]["acquisition"]
+    query["acquisition"]["constraints"] = {"max_cost": 2}
+    explicit = call(query)["receipt"]["acquisition"]
+    assert explicit["excluded"] == {"constraint_max_cost": 1}
+    assert implicit["selected"] == explicit["selected"]
+    assert len(implicit["selected"]) == implicit["cost"] == 2
+    assert implicit["selected"][0]["acquisition_score"] == pytest.approx(0.35)
+    assert "s10" not in implicit["random_baseline"]["selected"]
+
+
+def test_outcome_only_feedback_revalidates_selected_charges_and_groups(call: Invoke) -> None:
+    request, query = _query(call)
+    query["acquisition"]["constraints"] = {"max_cost": 2}
+    original = call(query)["receipt"]["acquisition"]
+    key = original["selected"][0]["sample_id"]
+
+    def replay(plan: JsonDict) -> JsonDict:
+        plan.pop("plan_sha256")
+        plan["plan_sha256"] = digest(plan)
+        return call(dict(request, feedback=dict(
+            plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches=0,
+            outcomes=[dict(sample_id=key, status="running")],
+        )))
+
+    accepted = replay(deepcopy(original))["receipt"]
+    assert accepted["matrix"]["feedback"]["running"] == [key]
+    assert accepted["matrix"]["feedback"]["appended"] == []
+    assert accepted["artifact_sha256"] == query["expected_sha256"]
+    for patch in (
+        {"budget": 1}, {"count": 1}, {"cost_unit": "minute"}, {"count": True},
+    ):
+        plan = deepcopy(original)
+        plan["parameters"].update(patch)
+        assert "acquisition_feedback_budget_mismatch" in replay(plan)["message"]
+    for cost, total in ((1, 1), (True, 2), (0, 1), (-1, 0), (3, 4), (1, 2.0)):
+        plan = deepcopy(original)
+        plan["parameters"]["budget"] = 4
+        plan["selected"][0]["cost"] = cost
+        plan["cost"] = total
+        assert "acquisition_feedback_budget_mismatch" in replay(plan)["message"]
+    plan = deepcopy(original)
+    plan["selected"][1]["parent_id"] = plan["selected"][0]["parent_id"]
+    assert "acquisition_feedback_duplicate_selection" in replay(plan)["message"]
+    plan["selected"][1]["parent_id"] = "?"
+    assert "acquisition_feedback_missing_identity" in replay(plan)["message"]
+
+
+def test_reentry_excludes_new_labels_and_linked_holdouts(call: Invoke) -> None:
+    request, query = _query(call)
+    rows = query["acquisition"]["rows"]
+    rows[1].update(element="Cu", rotation_group="linked")
+    rows[2].update(rotation_group="linked")
+    plan = call(query)["receipt"]["acquisition"]
+    assert {row["sample_id"] for row in plan["selected"]} == {"s13", "s14"}
+    labels = []
+    for row in plan["selected"]:
+        identity = {key: row[key] for key in (
+            "sample_id", "source_sha256", "task_id", "material_id", "parent_id",
+            "rotation_group", "element", "species",
+        )}
+        labels.append(dict(
+            identity, label=2.0, split="train", reference="clean+O", settings_hash="pbe-450",
+        ))
+    updated = call(dict(
+        request, additional_batches=[dict(feature_matrix=query["feature_matrix"], labels=labels)],
+        feedback=dict(plan=plan, expected_plan_sha256=plan["plan_sha256"]),
+    ))["receipt"]
+    assert not updated["matrix"]["feedback"]["pending"]
+    repeated = call(dict(
+        query, artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"],
+    ))["receipt"]["acquisition"]
+    assert repeated["cost"] == 0 and not repeated["selected"]
+    assert not repeated["random_baseline"]["selected"]
+    assert repeated["excluded"] == {
+        "seen_identity": 2, "holdout_category_or_missing": 1, "linked_to_seen_or_holdout_family": 1,
+    }
