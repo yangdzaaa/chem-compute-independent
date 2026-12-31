@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+from copy import deepcopy
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -100,11 +101,31 @@ def coverage_plot(table: Row, lookup: dict[str, Row], config: "CHEProfile", meth
     return dict(status="ok", document=document.model_dump(mode="json"), figure_identity=document.identity())
 
 
-def coverage_csv(document: ScientificPlot) -> str:
-    """Recheck the recorded inputs and ordinates, not cosmetic edits or live files."""
+def _render(replay: Row) -> ScientificPlot:
     from .free_energy_profile import che_profile
-    from .kinetic_sweep_artifact import _cell
 
+    profile = che_profile(replay["baseline"], replay["profile"])
+    plot = profile["coverage_energy_table"].get("plot", {})
+    if plot.get("status") != "ok":
+        raise ValueError("no_resolved_coverage_points")
+    expected = ScientificPlot.model_validate(plot["document"])
+    if "parent" in replay:
+        parent = replay["parent"]
+        if not isinstance(parent, dict) or set(parent) != {"source_revision", "source_figure_identity"}:
+            raise ValueError("coverage_plot_source_mismatch")
+        canonical = expected.datasets[0].source.input_identity["coverage"]
+        canonical["parent"] = parent
+        digest = sha256(json.dumps(canonical, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        for dataset in expected.datasets:
+            source = dataset.source
+            source.source_ref.update(**parent, derived_from="stored_coverage_ledger")
+            source.source_sha256 = digest
+            source.data_note = "Recomputed from a stored coverage ledger, not a fresh calculation or isotherm."
+    return expected
+
+
+def _checked_source(document: ScientificPlot) -> Row:
+    """Validate the source and numbers before reusing a plot, allowing presentation edits."""
     if not document.datasets or document.kind != "scatter":
         raise ValueError("expected_che_coverage_scatter")
     replay = document.datasets[0].source.input_identity.get("coverage")
@@ -112,16 +133,41 @@ def coverage_csv(document: ScientificPlot) -> str:
             or not isinstance(replay.get("profile"), dict)
             or not isinstance(replay["profile"].get("coverage_series"), dict)):
         raise ValueError("expected_che_coverage_scatter")
-    profile = che_profile(replay["baseline"], replay["profile"])
-    expected = ScientificPlot.model_validate(profile["coverage_energy_table"]["plot"]["document"])
+    expected = _render(replay)
     if document.figure_id != expected.figure_id or len(expected.datasets) != len(document.datasets):
         raise ValueError("coverage_plot_source_mismatch")
-    rows = []
-    identity = document.identity()
     for actual, original in zip(document.datasets, expected.datasets, strict=True):
         if (actual.points != original.points or actual.source != original.source
                 or actual.dataset_id != original.dataset_id or actual.y_unit != "eV" or actual.x_unit is not None):
             raise ValueError("coverage_plot_source_mismatch")
+    return replay
+
+
+def recondition_coverage(document: ScientificPlot, revision: str, task: Row) -> ScientificPlot:
+    """Change only the selected controls or plotted metric. Keep the entire original energy basis."""
+    replay = deepcopy(_checked_source(document))
+    profile = replay["profile"]
+    series = profile["coverage_series"]
+    gas = series.get("ideal_gas_sweep")
+    key = "partial_pressures_bar" if gas else "conditions"
+    if task.keys() - {"source_plot", key, "plot"} or not ({key, "plot"} & task.keys()):
+        raise ValueError(f"coverage_replay_expects_{key}_or_plot")
+    if key in task:
+        (gas if gas else profile)[key] = task[key]
+    if "plot" in task:
+        series["plot"] = task["plot"]
+    replay["parent"] = dict(source_revision=revision, source_figure_identity=document.identity())
+    return _render(replay)
+
+
+def coverage_csv(document: ScientificPlot) -> str:
+    """Recheck the recorded inputs and ordinates, not cosmetic edits or live files."""
+    from .kinetic_sweep_artifact import _cell
+
+    _checked_source(document)
+    rows = []
+    identity = document.identity()
+    for original in document.datasets:
         for point in original.points:
             assert point.point_id is not None
             rows.append({

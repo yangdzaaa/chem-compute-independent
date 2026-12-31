@@ -29,8 +29,8 @@ def tools() -> list[ToolSpec]:
         "operation": {"type": "string", "enum": ["validate", "from_result", "from_figure", "from_kinetic_sweep", "load", "save", "process", "preview", "export"]},
         "project_root": {"type": "string"}, "path": {"type": "string"},
         "task_id": {"type": "string"}, "figure_id": {"type": "string"},
-        "task": {"type": "object", "description": "Read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep or, for save, kinetic_channel.pathways."},
-        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep or save with kinetic_channel task: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
+        "task": {"type": "object", "description": "Read-only bridge_batch task with since_token and snapshot_page.inspect.kinetic_sweep or, for save, kinetic_channel.pathways. For coverage save instead use {source_plot, conditions or partial_pressures_bar, optional plot} to recompute from a project coverage ledger at a new path."},
+        "format": {"type": "string", "enum": ["json", "csv"], "description": "from_kinetic_sweep or save with kinetic_channel or source_plot task: editable plot or CSV table at path. export: csv for saved CHE coverage scatter source points only (output_stem.csv)."},
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
@@ -241,6 +241,27 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 return {"status": "exported", "path": output, "sha256": result["hash"],
                         "figure_identity": document.identity(), "source_revision": revision}
             return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview", formats=arguments.get("formats"))}
+        elif operation == "save" and isinstance(arguments.get("task"), dict) and "source_plot" in arguments["task"]:
+            from chem_compute_campaign.free_energy_coverage_plot import (
+                coverage_csv,
+                recondition_coverage,
+            )
+
+            task = arguments["task"]
+            source = task["source_plot"]
+            table = arguments.get("format") == "csv"
+            if ("document" in arguments or not isinstance(source, str) or not path
+                    or Path(source) == Path(path) or table != (Path(path).suffix.lower() == ".csv")):
+                raise ValueError("expected_coverage_source_and_distinct_output_path")
+            prior, revision = plots.load(source)
+            document = recondition_coverage(prior, revision, task)
+            evidence.update(source_revision=revision, source_figure_identity=prior.identity(),
+                            derived_from="stored_coverage_ledger")
+            if table:
+                result = files.save(path, {"type": "file", "format": "text",
+                    "content": coverage_csv(document), "base_sha256": arguments.get("base_sha256")})
+                return {"status": "saved", "path": path, "sha256": result["hash"],
+                        "figure_identity": document.identity(), **evidence}
         elif operation == "save" and "task" in arguments:
             from chem_compute_campaign.kinetic_pathways import path_artifact, path_csv
 

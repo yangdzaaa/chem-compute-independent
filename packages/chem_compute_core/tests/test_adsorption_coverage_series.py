@@ -193,3 +193,73 @@ def test_coverage_scatter_from_archive_and_reopen(tmp_path):
         blocked = invoke(12, "export", output_stem="changed", format="csv")
         assert "coverage_plot_source_mismatch" in str(blocked)
         assert not (tmp_path / "changed.csv").exists()
+
+
+@pytest.mark.parametrize("gas", [False, True])
+def test_recondition_archived_coverage_without_reopening_static_outputs(tmp_path, monkeypatch, gas):
+    import csv
+    import math
+
+    from _mcp_router_helpers import load_mcp_module
+    from scipy.constants import Boltzmann, elementary_charge
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "data"))
+    compute = load_mcp_module("project_vasp")._ProjectVaspActions(None).free_energy
+    plot = load_mcp_module("servers.visualization").visualization_scientific_plot
+    data = configurations(root)
+    profile = data["che_profile"]
+    config = profile["coverage_series"]
+    config.update(plot="average_g_ev", predecessors={"H2*": "alt"})
+    if gas:
+        for state in data["states"]:
+            profile["counts"][state["state_id"]] = dict(electrons=0, protons=0)
+            del state["delta_reference_ev"]
+        data["vasp_sources"]["references"]["H2"]["thermal_correction"] = dict(
+            kind="standard_gibbs_minus_electronic", unit="eV", value=-.02, reference_state="CHE",
+            temperature_k=300, standard_state="gas", formula="H2", evidence_ref="fixture", standard_pressure_bar=2.,
+        )
+        config["ideal_gas_sweep"] = dict(reference_id="H2", partial_pressures_bar=[2.])
+    document = compute(data)["che_profile"]["coverage_energy_table"]["plot"]["document"]
+
+    def call(path, operation="save", **args):
+        return plot(dict(operation=operation, path=path, project_root=str(root), **args))
+
+    old = "coverage.plot.json"
+    original = call(old, document=document)
+    assert original["status"] == "saved"
+    for archive in root.glob("*/OUTCAR"):
+        archive.unlink()
+    if gas:
+        controls = dict(partial_pressures_bar=[.2, 2., 20.])
+        expected = -.34 - .5 * Boltzmann * 300 / elementary_charge * math.log(10)
+    else:
+        controls = dict(conditions=[dict(potential_v=v, ph=0, scale="RHE") for v in (-.2, 0., .1)])
+        expected = -.34 + .1
+    task = dict(source_plot=old, plot="incremental_g_ev", **controls)
+    changed = call("new.plot.json", task=task)
+    assert changed["status"] == "saved", changed
+    assert changed["source_revision"] == original["sha256"]
+    assert call(old, "load")["sha256"] == original["sha256"]
+    curves = call("new.plot.json", "load")["document"]["datasets"]
+    assert len(curves) == 3
+    assert curves[-1]["points"][2]["y"] == pytest.approx(expected)
+    assert curves[-1]["points"][3]["y"] is None
+    exported = call("new.csv", task=task, format="csv")
+    assert exported["figure_identity"] == changed["figure_identity"]
+    with (root / "new.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 12
+    assert rows[0]["source_revision"] == original["sha256"]
+    assert rows[0]["derived_from"] == "stored_coverage_ledger"
+    assert rows[-2]["source.from_state"] == "alt" and float(rows[-2]["y"]) == pytest.approx(expected)
+    reopened = call("new.plot.json", "export", output_stem="replay", format="csv")
+    assert reopened["sha256"] == exported["sha256"]
+    assert call(old, task=task, base_sha256=original["sha256"])["status"] == "blocked"
+    assert call("bad.json", task=dict(task, temperature_k=600))["status"] == "blocked"
+    document["datasets"][0]["points"][0]["y"] += 1
+    call(old, document=document, base_sha256=original["sha256"])
+    assert call("bad.json", task=task)["status"] == "blocked"
+    assert not (root / "bad.json").exists()

@@ -278,6 +278,28 @@ H₂ 的热力学差，不是平衡吸附等温线。
 `metric_shift_ev` 才是所选纵轴位移。不得重复加入已含分压的 μ，非理想
 气体与溶液不适用；未给出标准压力时不从标签推断。
 
+### 用已存覆盖度图更换气体分压或电位并导出 CSV
+
+已有本项目的覆盖度散点图 `coverage.plot.json` 时，无须重传能量表和计算目录。
+通过 `chem_compute_call_tool` 指定源图和**新**输出路径。只复算已保存账本
+对应的构型，保留温度、参考、位点规则及选定的相邻构型。不是重新运行 DFT。
+
+**Recorded:** 源图须已绑定理想气体参考和标准压；替换项目及两个项目相对路径。
+
+```json mcp=visualization_scientific_plot case=coverage-replot-pressure
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{
+ "operation":"save","project_root":"/path/to/project","path":"pressure.csv","format":"csv",
+ "task":{"source_plot":"coverage.plot.json","partial_pressures_bar":[0.2,2,20],"plot":"average_g_ev"}
+}}
+```
+
+若保存的是 CHE 条件图，不传 `partial_pressures_bar`，改为
+`"conditions":[{"potential_v":0,"scale":"RHE","ph":0},{"potential_v":0.15,"scale":"RHE","ph":0}]`。
+可省略 `plot` 保留原指标。将 `path` 换成新的 `pressure.plot.json`、去掉
+`format` 即生成可编辑图，之后可按原方法 `export`。核对返回的
+`source_revision`、`source_figure_identity` 和 `derived_from:stored_coverage_ledger`。
+源图若只有曲线、缺少账本或点值与账本不符，不能作为计算证据。
+
 ### 用冻结基底的局域频率取代手录振动项
 
 在上例中，若 one-freq 以同一 Pt₂H 结构固定前两个 Pt，仅 H 的三个方向可动，可从 H* 行删除 `delta_frequency_ev` 和 `imaginary_modes`，加入以下字段。H₂* 行同理，改用 two-freq、索引 [3,4]。保留 `vasp_static`、`delta_reference_ev` 及其独立证据。
