@@ -343,6 +343,7 @@ def tools() -> list[ToolSpec]:
                 " With acquisition or joint selection, top-level selection_structures takes the original DOS"
                 " workdir and samples plus explicit preview settings. Its receipt binds each selected POSCAR"
                 " to canonical and read-only VASP preview calls, never execution."
+                " Include additional_sources for other DOS workdirs; multiple batches rehash only selected XML."
                 " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
                 " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
                 " and updated model only when ready. Supply budget={cost_unit,total,spent,reserved}"
@@ -540,7 +541,9 @@ def _evaluation_schema() -> JsonDict:
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     props["request"] = {"oneOf": variants}
-    props["selection_structures"] = SelectionStructures.model_json_schema()
+    handoff = _dataset_schema("selection_structures", SelectionStructures)
+    schema["$defs"].update(handoff["$defs"])
+    props["selection_structures"] = handoff["properties"]["selection_structures"]
     return schema
 
 

@@ -220,6 +220,8 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
             "server": "ml-train", "tool": tool, "detail": "full",
         }, next(seq))["tools"][0]["inputSchema"]
         assert "selection_structures" in schema["properties"]
+        assert "additional_sources" in schema["properties"]["selection_structures"]["properties"]
+        assert "SelectionSource" in schema["$defs"]
         schema = schema["$defs"]
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
@@ -572,6 +574,7 @@ def _check_previews(
     assert receipt["acquisition"] == plan
     batch = receipt["selection_structures"]
     assert not batch["blocked"] and batch["plan_sha256"] == plan["plan_sha256"]
+    assert not batch["source_xml_reread"]
     assert not batch["submission_requested"] and batch["preview_only"]
     selected = [r["sample_id"] for r in plan["selected"]]
     assert set(batch["items"]) == set(selected)

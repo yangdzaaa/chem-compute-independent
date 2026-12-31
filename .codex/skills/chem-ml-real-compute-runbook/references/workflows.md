@@ -80,6 +80,15 @@
 }
 ```
 
+多目录时，保留第一组 `workdir` 和 `samples`，在 `selection_structures` 内加
+`"additional_sources":[{"workdir":"<另一原目录>","samples":[...]}]`。
+每组照抄原始样本和相对路径，用唯一 ID 连接，不按批次或列表位置猜测。
+所有目录必须同属本项目；不拼接或改写证据路径。若传入多个矩阵或额外目录，
+还会对入选项的原始 XML 或 XML.GZ 文件按字节核对 SHA-256（单文件最多
+128,000,000 字节），避免同名同内容 POSCAR 错连到另一批的电子态。
+核对 `items[id].descriptor_origin` 中的目录、原路径和摘要；未核实的条目见
+`blocked`，不能替换为同名文件。单目录单矩阵仍不重复读取 XML。
+
 检查 `receipt.selection_structures`：`blocked` 逐样本说明无法交接的项，不会换选其他候选。保留 `handoff_sha256`，核对 `plan_sha256`、`items` 中的入选依据、费用、原任务和原子标签。按以下顺序把每个样本的调用对象交给 `chem_compute_call_tool`：
 
 1. `canonical_call` → `structure_prepare_canonical_package`，确认结构门禁通过、`canonical_object.structure_hash` 等于 `sha256:` 加该项 `structure_sha256`。

@@ -166,3 +166,74 @@ def test_reopen_and_distinguish_observation_replay_from_geometry_overlap(
     withheld = ml(dict(query, **altered, acquisition=acquire))["receipt"]["acquisition"]
     assert withheld["electronic_review"]["known_structures"] == {"new1": "held_structure"}
     assert withheld["excluded"]["held_structure"] == 1 and withheld["cost"] == 3
+
+
+def test_two_descriptor_directories_with_identically_named_structures(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, render, route = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+
+    def source(folder: Path) -> JsonDict:
+        raw: JsonDict = synthetic.inputs(folder)
+        del raw["dataset"]["study"]
+        for spec in raw["dataset"]["files"].values():
+            del spec["energy"]
+        return raw
+
+    fit = ml(_training(render(source(root))))["receipt"]
+    candidates, batches, origins = [], [], []
+    for index, prefix in enumerate(("A", "B"), start=1):
+        folder = root / prefix
+        folder.mkdir()
+        args = source(folder)
+        samples = args["dos_batch"]["samples"]
+        files = args["dataset"]["files"]
+        for sample in samples:
+            slot = sample["id"]
+            key = prefix + slot
+            spec = files.pop(slot)
+            xml = folder / sample["path"]
+            metal = spec["adsorption"]["parent_id"]
+            xml.write_text(synthetic.xml([metal, "H"], -30 - index, int(slot) + index * 4))
+            sample.update(id=key, task_id="job-" + key, source_sha256=hashlib.sha256(xml.read_bytes()).hexdigest())
+            spec["adsorption"].update(parent_id=key, substrate_id=key)
+            files[key] = spec
+            candidates.append(dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key, cost=1))
+        batches.append(render(args))
+        origins.append(dict(workdir=str(folder), samples=samples))
+
+    query = dict(operation="predict_grouped_v1", artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
+                 feature_matrices=[b["feature_matrix"] for b in batches], datasets=[b["dataset"] for b in batches],
+                 acquisition=dict(rows=candidates, count=2, manual_sample_ids=["B2", "A1"], budget=2,
+                                  cost_unit="job", diversity_weight=0.2, outside="explore"))
+    plan = ml(query)["receipt"]["acquisition"]
+
+    def preview(**sources: object) -> JsonDict:
+        options = dict(**sources, expected_plan_sha256=plan["plan_sha256"], task_family="static",
+                       kpoints=[2, 2, 1], periodic_boundary_flags=[True, True, False])
+        result = route(dict(server="ml-train", tool="ml_train_evaluate_predictions",
+                            arguments=dict(project_root=str(root), request=query, selection_structures=options)))
+        binding: JsonDict = result["receipt"]["selection_structures"]
+        return binding
+
+    assert (root / "A/2.pos").read_bytes() == (root / "B/2.pos").read_bytes()
+    assert (root / "A/2.xml").read_bytes() != (root / "B/2.xml").read_bytes()
+    wrong = preview(workdir=origins[0]["workdir"], samples=origins[0]["samples"] + origins[1]["samples"])
+    assert wrong["blocked"] == {"B2": "descriptor_xml_digest_mismatch"}
+    assert set(wrong["items"]) == {"A1"}
+    passed = preview(**origins[1], additional_sources=[origins[0]])
+    assert passed["source_xml_reread"] and not passed["blocked"] and not passed["submission_requested"]
+    assert set(passed["items"]) == {"A1", "B2"}
+    for key, item in passed["items"].items():
+        base = root / key[0]
+        binding = item["descriptor_origin"]
+        assert binding["workdir"] == str(base)
+        assert binding["structure_path"] == key[1] + ".pos" and binding["xml_path"] == key[1] + ".xml"
+        assert binding["xml_sha256"] == item["selection"]["source_sha256"]
+        assert item["preview_call"]["arguments"]["poscar_path"] == str(base / binding["structure_path"])
+        assert not item["preview_call"]["arguments"]["write"]
+    blocked = preview(**origins[0], additional_sources=[dict(origins[1], workdir=str(root.parent))])
+    assert blocked["blocked"] == {"B2": "invalid_descriptor_workdir"}
+    assert set(blocked["items"]) == {"A1"}

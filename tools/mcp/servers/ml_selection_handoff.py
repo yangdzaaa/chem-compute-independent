@@ -9,17 +9,26 @@ from chem_compute_ml.matrix_regression import digest
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
-from servers.ml_data import _check_dataset_paths
+from servers.ml_data import _check_dataset_paths, sha256_file
 
 
-class SelectionStructures(BaseModel):
-    """Reuse the original DOS samples and give explicit settings for a preview only."""
+class SelectionSource(BaseModel):
+    """Preserve one original DOS directory with its unmodified sample evidence."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, str_min_length=1)
     workdir: str
     samples: list[JsonDict] = Field(
         min_length=1,
         description="Copy dos_batch.samples, including id, task_id, source_sha256, path and evidence.structure.path.",
+    )
+
+
+class SelectionStructures(SelectionSource):
+    """Reuse the original DOS samples and give explicit settings for a preview only."""
+
+    additional_sources: list[SelectionSource] = Field(
+        default_factory=list,
+        description="Further project-local DOS workdirs with samples. Multibatch previews rehash selected XML.",
     )
     task_family: Literal["static", "relax"]
     periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
@@ -31,6 +40,35 @@ class SelectionStructures(BaseModel):
 
 class _SelectionIssue(ValueError):
     """A failed binding with a stable, path-free message."""
+
+
+def _workdir(project: Path, value: str) -> Path:
+    root = Path(value)
+    if not root.is_relative_to(project) or ".." in root.parts:
+        raise _SelectionIssue("invalid_descriptor_workdir")
+    return worker_local_directory(root, project_root=project)
+
+
+def _xml_digest(project: Path, root: Path, source: JsonDict) -> str:
+    # A matching POSCAR does not establish which batch's electronic state was
+    # used. Compare the original bytes, without parsing or decompressing XML.
+    path = root / source["path"]
+    if (
+        not path.is_relative_to(root) or path.name.upper().startswith("POTCAR")
+        or not path.name.lower().endswith((".xml", ".xml.gz"))
+    ):
+        raise _SelectionIssue("invalid_descriptor_xml_path")
+    _check_dataset_paths(project, {str(path)})
+    stamp = path.stat()
+    if not 0 < stamp.st_size <= 128_000_000:
+        raise _SelectionIssue("invalid_descriptor_xml_size")
+    observed = sha256_file(path)
+    after = path.stat()
+    if (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+    ):
+        raise _SelectionIssue("descriptor_xml_changed")
+    return observed
 
 
 def _symbols(symbols: list[str], indices: list[int]) -> list[str]:
@@ -118,11 +156,9 @@ def selected_structures(
     plan_sha = plan["plan_sha256"]
     if options.expected_plan_sha256 and options.expected_plan_sha256 != plan_sha:
         raise ValueError("selected_structure_plan_mismatch")
-    root = Path(options.workdir)
-    if not root.is_relative_to(project) or ".." in root.parts:
-        raise ValueError("invalid_descriptor_workdir")
-    root = worker_local_directory(root, project_root=project)
-    settings = options.model_dump(exclude={"workdir", "samples", "expected_plan_sha256"}, exclude_unset=True)
+    settings = options.model_dump(
+        exclude={"workdir", "samples", "expected_plan_sha256", "additional_sources"}, exclude_unset=True,
+    )
     matrices = raw.get("feature_matrices") or [raw.get("feature_matrix")]
     datasets = raw.get("datasets") or [raw.get("dataset")] * len(matrices)
     sources = {
@@ -130,11 +166,15 @@ def selected_structures(
         for matrix, data in zip(matrices, datasets, strict=True) if data
         for src in matrix["provenance"]
     }
-    by_id: dict[str, list[JsonDict]] = {}
-    for sample in options.samples:
-        if isinstance(sample.get("id"), str):
-            by_id.setdefault(sample["id"], []).append(sample)
+    verify_xml = len(matrices) > 1 or bool(options.additional_sources)
+    roots = {} if verify_xml else {options.workdir: _workdir(project, options.workdir)}
+    by_id: dict[str, list[tuple[str, JsonDict]]] = {}
+    for batch in [options, *options.additional_sources]:
+        for sample in batch.samples:
+            if isinstance(sample.get("id"), str):
+                by_id.setdefault(sample["id"], []).append((batch.workdir, sample))
     items, blocked = {}, {}
+    reread = False
     for choice in plan["selected"]:
         key = choice["sample_id"]
         if len(by_id.get(key, [])) != 1 or key not in sources:
@@ -142,7 +182,21 @@ def selected_structures(
             continue
         source, dataset = sources[key]
         try:
-            items[key] = _prepare(project, root, by_id[key][0], source, dataset, choice, plan_sha, settings)
+            directory, sample = by_id[key][0]
+            if directory not in roots:
+                roots[directory] = _workdir(project, directory)
+            root = roots[directory]
+            item = _prepare(project, root, sample, source, dataset, choice, plan_sha, settings)
+            if verify_xml:
+                observed = _xml_digest(project, root, source)
+                reread = True
+                if observed != choice["source_sha256"].lower():
+                    raise _SelectionIssue("descriptor_xml_digest_mismatch")
+                item["descriptor_origin"] = dict(
+                    workdir=directory, xml_path=source["path"], xml_sha256=observed,
+                    structure_path=sample["evidence"]["structure"]["path"],
+                )
+            items[key] = item
         except _SelectionIssue as exc:
             blocked[key] = str(exc)
         except (AuthorizationTicketRootPolicyError, OSError):
@@ -151,6 +205,6 @@ def selected_structures(
             blocked[key] = "verify_descriptor_task_structure_hash_and_atom_order"
     result = dict(
         plan_sha256=plan_sha, pool_sha256=plan["pool_sha256"], cost_unit=plan["cost_unit"],
-        items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=False,
+        items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=reread,
     )
     return dict(result, handoff_sha256=digest(result))
