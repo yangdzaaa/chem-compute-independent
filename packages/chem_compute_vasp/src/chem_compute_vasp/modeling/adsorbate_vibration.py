@@ -9,6 +9,8 @@ from typing import Any, cast
 def adsorbate_vibration_policy(
     bare: dict[str, Any], system: dict[str, Any], *, max_match_distance_angstrom: float,
     periodic_boundary_flags: list[bool] | None = None,
+    adsorbate_indices: list[int] | None = None, slab_indices: list[int] | None = None,
+    atom_indices_index_base: int = 1,
 ) -> dict[str, Any]:
     import numpy as np
     from ase.geometry import get_distances
@@ -32,9 +34,22 @@ def adsorbate_vibration_policy(
     compatible = np.equal.outer(system_elements, bare_elements) & (
         distances <= max_match_distance_angstrom
     )
+    ads = {i - atom_indices_index_base for i in adsorbate_indices or []}
+    support = {i - atom_indices_index_base for i in slab_indices or []}
+    atoms = set(range(len(system_elements)))
+    if (atom_indices_index_base not in {0, 1} or ads & support
+            or not (ads | support) <= atoms or len(support) > len(bare_elements)
+            or len(ads) > len(atoms) - len(bare_elements)):
+        raise ValueError("adsorbate_vibration_invalid_atom_roles")
+    if len(support) == len(bare_elements):
+        ads = atoms - support
+    if ads:
+        compatible[sorted(ads)] = False
     try:
         rows, cols = linear_sum_assignment(np.where(compatible, distances, np.inf))
     except ValueError as exc:
+        if ads:
+            raise ValueError("adsorbate_vibration_atom_roles_inconsistent_with_match") from exc
         raise ValueError("adsorbate_vibration_slab_match_incomplete") from exc
     matches = {
         int(i): (int(j), float(distances[i, j])) for i, j in zip(rows, cols, strict=True)
@@ -44,6 +59,8 @@ def adsorbate_vibration_policy(
     # assigned partner. The mobile set then depends on the chosen matching.
     if compatible[mobile].any():
         raise ValueError("adsorbate_vibration_mobile_set_ambiguous")
+    if not support <= matches.keys():
+        raise ValueError("adsorbate_vibration_atom_roles_inconsistent_with_match")
     if system["selective_dynamics"] and any(
         not all(system["selective_flags"][i]) for i in mobile
     ):

@@ -385,6 +385,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             max_distance=float(arguments.get("slab_match_distance_angstrom") or 0.5),
             periodic_boundary_flags=arguments.get("periodic_boundary_flags"),
             structure_content=content,
+            adsorbate_indices=arguments.get("adsorbate_indices"),
+            slab_indices=arguments.get("slab_indices"),
+            atom_indices_index_base=1 if atom_indices_index_base is None else int(atom_indices_index_base),
         )
     status = "BLOCK" if blockers else "REVIEW"
     preview = None
@@ -526,6 +529,8 @@ def _recommend_magnetic_order(structure_path: Path, settings: JsonDict, poscar: 
 def _recommend_adsorbate_vibration(
     structure_path: Path, bare_path: Path, *, max_distance: float,
     periodic_boundary_flags: list[bool] | None = None, structure_content: bytes | None = None,
+    adsorbate_indices: list[int] | None = None, slab_indices: list[int] | None = None,
+    atom_indices_index_base: int = 1,
 ) -> JsonDict:
     from servers.structure_poscar import _parse_poscar_bytes
 
@@ -537,6 +542,8 @@ def _recommend_adsorbate_vibration(
             _parse_poscar_bytes(system, allow_velocity_block=structure_path.name.upper() == "CONTCAR"),
             max_match_distance_angstrom=max_distance,
             periodic_boundary_flags=periodic_boundary_flags,
+            adsorbate_indices=adsorbate_indices, slab_indices=slab_indices,
+            atom_indices_index_base=atom_indices_index_base,
         )
         return {
             **policy, "bare_sha256": hashlib.sha256(bare).hexdigest(),

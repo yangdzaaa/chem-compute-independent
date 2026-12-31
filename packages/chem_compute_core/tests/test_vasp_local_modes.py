@@ -51,11 +51,27 @@ def test_adsorbate_mode_selection_uses_declared_boundaries_and_unique_groups(tmp
         assert choice["system_sha256"] == hashlib.sha256(system.read_bytes()).hexdigest()
         assert choice["bare_sha256"] == hashlib.sha256(initial.read_bytes()).hexdigest()
 
+        conflict = recommend(8, slab, adsorbate_indices=[2], slab_indices=[1])
+        assert conflict["reason"] == "adsorbate_vibration_atom_roles_inconsistent_with_match"
+        assert "preview_parameters" not in conflict
+        assert recommend(9, slab, adsorbate_indices=[1], slab_indices=[1])["reason"] == (
+            "adsorbate_vibration_invalid_atom_roles"
+        )
         system.write_text(header + "O\n2\nDirect\n.20 0 .01\n-.2 0 .01\n")
         assert (
             recommend(6, slab, slab_match_distance_angstrom=1)["reason"]
             == "adsorbate_vibration_mobile_set_ambiguous"
         )
+        resolved = recommend(
+            10,
+            slab,
+            slab_match_distance_angstrom=1,
+            adsorbate_indices=[0],
+            atom_indices_index_base=0,
+        )
+        assert resolved["selective_dynamics_policy"]["groups"][1]["indices"] == [0]
+        resolved = recommend(11, slab, slab_match_distance_angstrom=1, slab_indices=[1])
+        assert resolved["selective_dynamics_policy"]["groups"][1]["indices"] == [1]
         # Nearest-first matching assigns the middle O atom to the wrong parent.
         initial.write_text(header + "O\n2\nDirect\n0 0 .01\n.4 0 .01\n")
         system.write_text(header + "O H\n2 1\nDirect\n.18 0 .01\n-.2 0 .01\n0 0 .15\n")
