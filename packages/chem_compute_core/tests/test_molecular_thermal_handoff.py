@@ -6802,3 +6802,84 @@ def test_archived_minima_feed_same_irc_composite_profile(analysis, engine):
     assert (
         stale["plot"]["status"] == "blocked" and not (root / (stem + "-stale.plot.json")).exists()
     )
+
+
+@pytest.mark.parametrize("engine",["gaussian","orca"])
+def test_edited_archive_frame_keeps_printed_state_and_requires_new_review(analysis, engine):
+    from ase.io import read
+
+    root, call = analysis
+    stem = engine + "-trial"
+    source = root / (stem + ".log")
+    opt = _outputs(engine, "e" * 64)[0][0]
+    if engine == "gaussian":
+        opt = opt.replace("Charge = 0 Multiplicity = 2", "Charge = 1 Multiplicity = 3")
+    else:
+        opt = opt.replace("Charge .... 0", "Charge .... 1").replace("Mult .... 2", "Mult .... 3")
+    source.write_text(opt)
+    receipt = call(
+        operation="import",
+        engine=engine,
+        source_path=source.name,
+        output_path=stem + "-analysis.json",
+    )
+    view = call(operation="scene", path=receipt["path"])
+    args = dict(
+        operation="export_data",
+        format="xyz",
+        parameters=dict(
+            frame_index=0, optimization_candidate=dict(smiles="[OH+]", rmsd_angstrom=0.001)
+        ),
+    )
+    unedited = call(**args, path=receipt["path"], output_path=stem + "-original.extxyz")
+    assert unedited["frame_origins"][0]["matches_imported_frame"] is True
+    view["frames"][0][1][0] = 1.0123456789
+    scene = call(operation="save", document=view, path=stem + "-edited.json")
+    output = call(**args, path=scene["path"], output_path=stem + ".extxyz")
+    (origin,) = output["frame_origins"]
+    assert not origin["matches_imported_frame"] and not origin["matches_printed_final"]
+    assert origin["state_source"] == "printed_optimization_segment"
+    assert (
+        origin["optimization_source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    atoms = read(root / output["path"])
+    assert atoms.positions[1, 0] == 1.0123456789
+    assert atoms.info["charge"] == 1 and atoms.info["multiplicity"] == 3
+    assert atoms.info["cc_parent_segment_index"] == 0
+    assert atoms.info["cc_state_source"] == "printed_optimization_segment"
+    target = "gaussian" if engine == "orca" else "orca"
+    plan = dict(output["candidate_preview_template"], engine=target, output_stem=stem)
+    preview = call(**plan)
+    params = plan["parameters"]
+    params.update(review_only=False, selection=preview["selection"])
+    if target == "gaussian":
+        params.update(route="# HF/def2-SVP Opt", nprocshared=1, memory="512MB")
+    else:
+        params.update(keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
+    (job,) = call(**plan)["candidates"]
+    text = (root / job["artifact"]["path"]).read_text()
+    assert "1 3\n" in text and "1.0123456789" in text
+    blocked = stem + "-blocked.extxyz"
+    wrong = deepcopy(args)
+    wrong["parameters"]["optimization_candidate"]["multiplicity"] = 1
+    assert call(**wrong, path=scene["path"], output_path=blocked)["blockers"] == [
+        "optimization_electronic_state_mismatch"
+    ]
+    assert call(**args, path=scene["path"], output_path=stem + ".xyz")["status"] == "blocked"
+    assert not (root / (stem + ".xyz")).exists()
+    source.write_text(opt + "\n")
+    assert call(**args, path=scene["path"], output_path=blocked)["blockers"] == [
+        "optimization_source_revision_mismatch"
+    ]
+    assert not (root / blocked).exists()
+    # The graph is not permission to guess the charge or multiplicity.
+    unknown = root / (stem + "-unknown.out")
+    unknown.write_text("".join(line for line in opt.splitlines(True) if "Multiplicity" not in line))
+    data = call(operation="import", engine=engine, source_path=unknown.name)["document"]
+    plain = call(operation="export_data", document=data, output_path=stem + "-ordinary.xyz", format="xyz")
+    assert "candidate_preview_template" not in plain
+    refusal = call(**args, document=data, output_path=blocked)
+    assert refusal["blockers"] == [
+        "optimization_ambiguous_state_or_layer" if engine == "gaussian" else "optimization_state_missing_or_mixed"
+    ]
+    assert not (root / blocked).exists()

@@ -571,6 +571,7 @@ def _preview_scene(
 
 def conformer_scene_xyz(
     document: dict[str, Any], indices: list[int], *, extended: bool, mode_extrema: bool = False,
+    candidate_origin: dict[str, Any] | None = None,
 ) -> tuple[bytes, list[dict[str, Any]], dict[str, Any]]:
     """Keep displayed coordinates, state, and parent order; never apply an atom map twice."""
     from ase.data import chemical_symbols
@@ -579,7 +580,7 @@ def conformer_scene_xyz(
     from .project_structure_io import read_xyz_record
 
     scene = MolecularScene.model_validate(document)
-    origin = scene.source
+    origin = candidate_origin or scene.source
     if mode_extrema:
         binding = origin["mode_binding"]
         charge, multiplicity = binding["state"]
@@ -627,6 +628,9 @@ def conformer_scene_xyz(
             f'cc_scene_sha256=sha256:{scene_digest} cc_scene_index={index} '
             f'cc_parent_sha256=sha256:{digest} cc_parent_frame_index={frame}'
         )
+        if candidate_origin is not None:
+            header += (f' cc_parent_segment_index={origin["segment_index"]}'
+                       ' cc_state_source=printed_optimization_segment cc_geometry=trial')
         displacement = {}
         if mode_extrema:
             signed = origin["amplitude_angstrom"] * (1 if index == indices[0] else -1)

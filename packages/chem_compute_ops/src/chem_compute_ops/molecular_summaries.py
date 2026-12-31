@@ -1338,3 +1338,134 @@ def summaries(service, request):
     if page is not None:
         result["page"] = page
     return result
+
+
+def optimization_frame(
+    service: Any,
+    request: dict[str, Any],
+    document: dict[str, Any],
+) -> tuple[bytes, list[dict[str, Any]], dict[str, Any]]:
+    """Bind an editable result frame to the original printed state, not to the energy of that geometry."""
+    from chem_compute_core.molecular_analysis import VERSION
+    from chem_compute_core.molecular_candidates import candidates, conformer_scene_xyz
+    from chem_compute_core.molecular_scene import MolecularScene
+
+    params = request["parameters"]
+    options = params["optimization_candidate"]
+    if (
+        set(params) != {"optimization_candidate", "frame_index"}
+        or not isinstance(options, dict)
+        or set(options) - {"smiles", "rmsd_angstrom", "atom_map", "charge", "multiplicity"}
+        or not isinstance(options.get("smiles"), str)
+        or not options["smiles"].strip()
+    ):
+        raise ValueError("select_one_optimization_frame_and_candidate_graph")
+    index = params["frame_index"]
+    if document.get("schema_version") == VERSION:
+        scene = MolecularScene(
+            scene_id=document["analysis_id"],
+            atomnos=document["data"]["atomnos"],
+            frames=document["data"]["atomcoords"],
+            source=document["source"],
+        )
+    else:
+        scene = MolecularScene.model_validate(document)
+    if type(index) is not int or not 0 <= index < len(scene.frames):
+        raise ValueError("xyz_frame_index_out_of_range")
+    source = scene.source
+    engine = request.get("engine", document.get("engine"))
+    if not engine and source.get("parser_version"):
+        known = [k for k, (v, _) in service.readers.items() if v == source["parser_version"]]
+        if len(known) == 1:
+            engine = known[0]
+    if engine not in ("gaussian", "orca") or document.get("engine", engine) != engine:
+        raise ValueError("explicit_optimization_engine_required")
+    pin = {
+        k: source[k]
+        for k in ("path", "task_id", "task_analysis_id", "calculation_id", "segment_index")
+        if source.get(k) is not None
+    }
+    if not source.get("sha256") or type(pin.get("segment_index")) is not int:
+        raise ValueError("pinned_optimization_segment_required")
+    if "task_id" in pin:
+        pin = _summary_task_source(
+            service, dict(pin, engine=engine, expected_sha256=source["sha256"])
+        )
+    path = pin["path"]
+    raw, digest = service._source(path)
+    if digest != source["sha256"]:
+        raise ValueError("optimization_source_revision_mismatch")
+    version, reader = service.readers[engine]
+    segment = pin["segment_index"]
+    # Reopen via the original cache key. Scene coordinates may be edited,
+    # but a different segment must not supply the electronic state.
+    replay = dict(operation="import", engine=engine, source_path=path)
+    if source.get("selection") != "last_job_only":
+        replay["segment_index"] = segment
+    if "task_id" in pin:
+        replay["task_id"] = pin["task_id"]
+        if not source.get("path"):
+            replay = dict(operation="from_task", engine=engine, task_id=pin["task_id"])
+    archived = service.execute(replay)
+    current = archived.get("document", archived.get("result", {}))
+    if (
+        current.get("analysis_id") != document.get("analysis_id", source.get("analysis_id"))
+        or current["source"].get("sha256") != digest
+        or current["source"].get("segment_index") != segment
+    ):
+        raise ValueError("optimization_scene_source_mismatch")
+    arrays = current["data"]
+    if (
+        arrays["atomnos"] != scene.atomnos
+        or len(arrays["atomcoords"]) != len(scene.frames)
+        or arrays.get("energy_scope", "molecular") != "molecular"
+    ):
+        raise ValueError("optimization_scene_inventory_mismatch")
+    record = reader(path, raw, segment_index=segment, irc_role="optimization")
+    numbers, final = record["frames"][-1]
+    if numbers != scene.atomnos or record.get("energy_scope", "molecular") != "molecular":
+        raise ValueError("optimization_scene_inventory_mismatch")
+    charge, mult = record["state"]
+    for key, actual in (("charge", charge), ("multiplicity", mult)):
+        for obj, field in ((options, key), (arrays, "mult" if key == "multiplicity" else key)):
+            if field in obj and (type(obj[field]) is not int or obj[field] != actual):
+                raise ValueError("optimization_electronic_state_mismatch")
+    frame = dict(frame_index=index, atom_map=list(range(len(numbers))))
+    masses = record.get("isotope_masses_amu", arrays.get("atommasses"))
+    if masses is not None:
+        frame["mass_record"] = {"source_masses_dalton": masses}
+    origin = dict(
+        source_sha256=digest,
+        segment_index=segment,
+        frame_sources=[frame] * len(scene.frames),
+        charge=charge,
+        multiplicity=mult,
+        smiles=options["smiles"],
+        rmsd_angstrom=options["rmsd_angstrom"],
+    )
+    content, origins, settings = conformer_scene_xyz(
+        scene.model_dump(mode="json"),
+        [index],
+        extended=True,
+        candidate_origin=origin,
+    )
+    if "atom_map" in options:
+        settings["atom_maps"] = [options["atom_map"]]
+    # Confirm the graph and atom order on exactly the bytes to be written.
+    list(candidates(content, settings))
+    origins[0].update(
+        optimization_source={
+            **pin,
+            "path": path,
+            "sha256": digest,
+            "engine": engine,
+            "reader": version,
+        },
+        charge=charge,
+        multiplicity=mult,
+        state_source="printed_optimization_segment",
+        matches_imported_frame=scene.frames[index] == arrays["atomcoords"][index],
+        matches_printed_final=scene.frames[index] == final,
+        interpretation="trial_geometry_not_stationary_evidence",
+    )
+    return content, origins, settings

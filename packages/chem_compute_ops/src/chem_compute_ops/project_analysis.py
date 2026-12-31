@@ -1069,6 +1069,18 @@ class ProjectAnalysisService:
 
     def _export_data(self, request, document):
         format = request.get("format", "json")
+        if "optimization_candidate" in (request.get("parameters") or {}):
+            from .molecular_summaries import optimization_frame
+
+            target = request["output_path"]
+            if format != "xyz" or Path(target).suffix.lower() != ".extxyz":
+                raise ValueError("optimization_candidate_requires_extxyz")
+            content, origins, settings = optimization_frame(self, request, document)
+            receipt = self._binary(target, content)
+            return {**receipt, "frame_origins": origins, "candidate_preview_template": {
+                "operation": "conformer_inputs", "source_path": target,
+                "parameters": {**settings, "review_only": True, "expected_sha256": receipt["sha256"]},
+            }}
         if format == "json":
             return self._save(request["output_path"], document, request.get("base_sha256"))
         if format == "xyz":

@@ -632,3 +632,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 **反应物和产物已有归档。** 在 `reaction_free_energies` 的反应算例里，将各自 `ensemble_templates.thermal` 或 `.corrected` 下的 `parameters.species.molecule` 整项放到实际物种名下，补 `rmsd_angstrom`；不要同时传该物种的 `conformers`，也不要传 `ensemble_only:true`。保留相同的模型、温度与标准态约定，明确填写反应计量，TS 仍需独立虚频与 IRC 端点证据。比较单点校正前后时使用同一份归档，分别选原始和校正模板。图中保留归档及原始日志摘要。
 
 `compare_single_point` 可以比较同一组配平反应（含只求净反应自由能的行）。`plot_reaction:{"label":"反应名","compare":["thermal","corrected"]}` 按具体标签显示：没有声明 TS 时只画两端；有 TS 时才列正反向势垒。差值为右减左，单位 kJ/mol，反应式系数按填写值计算。声明了 TS 但证据不足时不要当成无势垒反应。
+
+**从优化结果或其编辑场景重建输入。** 对保存的 `import` 结果或由它创建并编辑的 `scene`，用 `export_data`，指定原引擎、`format:"xyz"`、新 `.extxyz` 路径和例如 `parameters:{"frame_index":0,"optimization_candidate":{"smiles":"[OH+]","rmsd_angstrom":0.001}}`。帧从 0 计，图和阈值换成自己的；顺序不同时在 `optimization_candidate` 中给从分子图到场景的 `atom_map`。会重查原日志和段，沿用印出的电荷、多重度；查看 `frame_origins` 标注的坐标是否与原帧、末构型一致。即使一致也只作为待审试构型。将 `candidate_preview_template` 补上目标引擎，按常规先预览再选取和写入。普通查看和几何导出不用这些参数。
