@@ -16,6 +16,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
 )
 from chem_compute_core.file_output import write_new_text
+from chem_compute_ml.acquisition_continuation import next_round
 from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
 from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
@@ -52,6 +53,7 @@ from chem_compute_ml.prediction_evaluation import (
     evaluate_ml_prediction_artifact,
 )
 from chem_compute_ml.ranking_archive import MlRankingSnapshot, build_ml_ranking_snapshot
+from chem_compute_ml.regression_acquisition import AcquisitionFeedback
 from chem_compute_ml.sparse_multiobjective import SparseMultiobjective, fit_sparse_multiobjective
 from chem_compute_ml.training_preview import (
     MlTrainingEvaluationPreviewRequest,
@@ -275,6 +277,10 @@ def tools() -> list[ToolSpec]:
                 " to current pool sample IDs still pending, disputed or awaiting failure review."
                 " For a subsequent fit supply feedback with the selected plan, its trusted digest,"
                 " and new labelled additional_batches. Preserve the original split and request."
+                " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
+                " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
+                " and updated model only when ready. Supply budget={cost_unit,total,spent,reserved}"
+                " for refreshed charges; retry_failed releases explicit failures only across all targets."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
                 "Do not supply placeholder group, method or observation IDs. "
@@ -682,6 +688,11 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     receipt = dict(
                         grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix
                     )
+                    if (raw.get("feedback") or {}).get("next_round") is not None:
+                        receipt["next_round"] = next_round(
+                            AcquisitionFeedback.model_validate(raw["feedback"]), receipt.get("artifact_sha256"),
+                            [receipt["dataset_version"]["training_and_calibration_latest"]],
+                        )
                 else:
                     receipt = grouped_regression(raw)
             except TuningInterrupted as exc:

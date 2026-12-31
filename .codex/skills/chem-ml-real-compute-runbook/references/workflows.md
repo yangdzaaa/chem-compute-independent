@@ -20,6 +20,32 @@
 - 对 [静态标签](methods.md) 的 `single_point_feedback`，按方法、能量参考和电子态分别核对原帧、原子顺序、SCF 及单位。同一方法收到余下标签后续接该组的 `previous_import`。另一引擎或另一方法单独建组，留出母体不可转入训练。
 - 对分组回归的 `predict_grouped_v1`，贪心选样只用首轮预算可支付的候选归一化树间分歧。回填时固定原始计划摘要，即使只更新在途状态，也要核对所选组、数量、逐项费用、单位和总预算。遇到 `acquisition_feedback_budget_mismatch`，取回原计划和原摘要，切勿改写费用后重算摘要。
 
+## 同一描述符池续选
+
+在 `ml-train/ml_train_evaluate_predictions` 中，沿用原始训练请求、已回填的批次和单独保存的计划摘要。给 `matrix_regression_v1` 或 `multiobjective_matrix_v1` 的本轮 `feedback` 加 `next_round={}`。单目标要沿用 `export_model=true`，多目标只在联合回填上指定。不要为失败或在途任务填零标签。以下模板替换项目路径、初始训练矩阵、标签、计划、摘要和两条真实状态；如果原训练配置不同，保留原配置。
+
+```json mcp=ml_train_evaluate_predictions case=matrix-next-round
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "matrix_regression_v1",
+    "feature_matrix": {}, "labels": [],
+    "target": {"name":"delta_E","unit":"eV","source":"dft"},
+    "coverage":0.75, "leave_out_by":"element", "seed":7, "trees":8, "export_model":true,
+    "feedback": {
+      "plan": {}, "expected_plan_sha256":"<retained plan SHA-256>", "new_batches":0,
+      "outcomes":[{"sample_id":"s11","status":"running"},{"sample_id":"s12","status":"failed"}],
+      "next_round":{"budget":{"cost_unit":"job","total":7,"spent":3,"reserved":2},"count":1}
+    }
+  }
+}
+```
+
+- 例中当前余额为 2，含在途任务的预留已在账内，不再扣上轮费用。只写 `next_round={}` 时，余额仅为上轮预算减去上轮计划费用（`unallocated_previous_plan`），每个入选主体只扣一次，不推定失败免费。这不是实耗或预留证明。成本未知时先对账，不凭建议提交。单位须与原计划一致。若上一轮有 `predicted_at`，续选要传新的含时区时间，不得早于更新后的训练和校准标签。
+- 仅在 `receipt.next_round.status=ready` 时继续。预算用尽或信息不符时 `parameters` 为空，保留回填训练结果，查 `status` 和 `reason`。修正账目后重放同一回填，不额外追加批次。已完成、在途、未报告、争议、失败和既有排除项默认不重选。只有每次尝试在所有目标上都明确失败时，才可在核实失败原因后传 `next_round.retry_failed=["s12"]` 解除该条限制，不豁免保留集、关联分组和成本检查。
+- 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。
+- 这里按已验证身份排除样本，不将未完成值当标签，也不为在途任务虚构预测值。可对照 [BoTorch 的异步目标掩码](https://botorch.readthedocs.io/en/stable/acquisition.html) 理解按目标区分在途结果的必要性。此交接不模拟在途后验，不提交、扣费或证明标签独立。
+
 ## 恢复 DFT 帧的独立计数
 
 在 [终态对照](../../chem-real-compute-orchestration/references/workflows.md#independent-endpoint-checks) 中，先核对每个指标的 `endpoint_observations`。`unkeyed_correct` 是缺少帧标识的行中预测正确的行数，`unkeyed` 是这类可比较行的总数。重复回填也会增加行数，不能据此估计独立准确率。只有匿名行时独立样本数为 0，准确率未知。

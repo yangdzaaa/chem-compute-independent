@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, model_validator
 
+from chem_compute_ml.acquisition_continuation import (
+    AcquisitionContinuation,
+    NextRound,
+    check_history,
+)
 from chem_compute_ml.candidate_eligibility import (
     ExactIdentifier,
     GroupKey,
@@ -27,7 +32,10 @@ from chem_compute_ml.grouped_regression import (
 from chem_compute_ml.split_calibration import components
 
 if TYPE_CHECKING:
-    from chem_compute_ml.multiobjective_regression import MultiobjectiveSelection
+    from chem_compute_ml.multiobjective_regression import (
+        MultiobjectiveFeedback,
+        MultiobjectiveSelection,
+    )
 
 MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_qlognehvi_v1")
 
@@ -85,6 +93,7 @@ class Acquisition(_Record):
     count: int = Field(ge=1)
     budget: int = Field(ge=1)
     cost_unit: ExactIdentifier
+    continuation: AcquisitionContinuation | None = Field(default=None, exclude_if=lambda value: value is None)
     exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
@@ -443,6 +452,12 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     excluded_candidates = set(plan.exclude_candidates)
     if not excluded_candidates <= by_id.keys():
         raise ValueError("acquisition_unknown_exclusion")
+    bound_pool = [row.model_dump() | links[row.sample_id] for row in plan.rows]
+    pool_digest = digest(bound_pool)
+    if plan.continuation:
+        plan.continuation.check(
+            plan.model_dump(exclude={"rows", "continuation"}), request.expected_sha256, pool_digest,
+        )
     groups = components(plan.rows, missing_group_ids=MISSING_GROUP_LABELS)
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
@@ -656,8 +671,6 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     random_groups = set()
     random_selected = []
     random_descriptors = set()
-    bound_pool = [row.model_dump() | links[row.sample_id] for row in plan.rows]
-    pool_digest = digest(bound_pool)
     random_seed = digest(sorted(bound_pool, key=lambda row: row["sample_id"]))
     for key in sorted(eligible, key=lambda item: digest([random_seed, item])):
         group, identity = eligible[key]
@@ -741,6 +754,7 @@ class FeedbackOutcome(_Record):
 
 
 class AcquisitionFeedback(_Record):
+    next_round: NextRound | None = Field(default=None, exclude_if=lambda value: value is None)
     plan: dict
     expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
     expected_artifact_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
@@ -751,6 +765,7 @@ class AcquisitionFeedback(_Record):
 
 def _check_feedback_budget(
     plan: dict[str, object], selection_type: type[Acquisition] | type[MultiobjectiveSelection] = Acquisition,
+    *, previous: AcquisitionFeedback | MultiobjectiveFeedback | None = None,
 ) -> None:
     """Verify the selected charges against the plan, even on outcome-only replays."""
     parameters = plan.get("parameters")
@@ -777,6 +792,12 @@ def _check_feedback_budget(
         selection = selection_type.model_validate({**parameters, "rows": rows})
     except ValueError as exc:
         raise ValueError(error) from exc
+    if selection.continuation:
+        model, pool = plan.get("artifact_sha256"), plan.get("pool_sha256")
+        if not isinstance(model, str) or not isinstance(pool, str):
+            raise ValueError(error)
+        selection.continuation.check(selection.model_dump(exclude={"rows", "continuation"}), model, pool)
+        check_history(selection.continuation, previous, pool)
     cap = selection.constraints.max_cost if selection.constraints else None
     total = sum(row.cost for row in selection.rows)
     if selection_type is not Acquisition and (
@@ -828,7 +849,7 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
     else:
         if plan.get("method") in MULTIOBJECTIVE_METHODS:
             raise ValueError("acquisition_feedback_budget_mismatch")
-        _check_feedback_budget(plan)
+        _check_feedback_budget(plan, previous=feedback.previous)
     model = GroupedRegression.model_validate(previous)
     if digest(model.model_dump()) != plan.get("parent_request_sha256"):
         raise ValueError("acquisition_parent_request_mismatch")

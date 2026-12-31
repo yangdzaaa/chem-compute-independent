@@ -6,6 +6,7 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
+from chem_compute_ml.acquisition_continuation import AcquisitionContinuation, NextRound, next_round
 from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
@@ -45,6 +46,7 @@ _CACHE = RegressionCache()
 
 
 class MultiobjectiveFeedback(_Record):
+    next_round: NextRound | None = Field(default=None, exclude_if=lambda value: value is None)
     plan: dict
     expected_plan_sha256: str = Field(pattern=_HASH)
     outcomes: dict[str, list[FeedbackOutcome]] = Field(default_factory=dict)
@@ -92,6 +94,7 @@ class MultiobjectiveSelection(_Record):
     count: int = Field(ge=1, le=128)
     budget: int = Field(ge=1)
     cost_unit: ExactIdentifier
+    continuation: AcquisitionContinuation | None = Field(default=None, exclude_if=lambda value: value is None)
     exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
@@ -169,7 +172,7 @@ def _objective_feedback(feedback, units):
         or set(feedback.new_batches) - names
     ):
         raise ValueError("multiobjective_feedback_plan_mismatch")
-    _check_feedback_budget(plan, MultiobjectiveSelection)
+    _check_feedback_budget(plan, MultiobjectiveSelection, previous=feedback.previous)
     parameters = plan["parameters"]
     proofs = plan["targets"]
     if (
@@ -222,6 +225,8 @@ def fit_multiobjective(raw):
     configuration = None
     for item, original in zip(request.targets, raw["targets"], strict=True):
         key = item.target.name
+        if item.feedback and item.feedback.next_round:
+            raise ValueError("multiobjective_use_joint_next_round")
         if item.feedback and request.feedback:
             raise ValueError("multiobjective_conflicting_feedback")
         # Matrix fingerprints bind exact upstream JSON, including explicit nulls.
@@ -291,8 +296,14 @@ def fit_multiobjective(raw):
         schema="chem.ml.multiobjective.v1", models=models,
         membership_sha256=digest(membership), holdout_sha256=digest(protected),
     )
-    result = dict(bundle=bundle, bundle_sha256=digest(bundle), targets=summary)
+    bundle_sha256 = digest(bundle)
+    result = dict(bundle=bundle, bundle_sha256=bundle_sha256, targets=summary)
     if request.feedback:
+        if request.feedback.next_round:
+            result["next_round"] = next_round(
+                request.feedback, bundle_sha256,
+                (item["artifact"]["dataset_version"]["training_and_calibration_latest"] for item in models.values()),
+            )
         selected = request.feedback.plan["selected"]
         counts = {key: Counter() for key in summary}
         joint = Counter()
