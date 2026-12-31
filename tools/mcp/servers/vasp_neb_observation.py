@@ -1370,7 +1370,7 @@ def prepare_neb_ts_frequency(
     result: JsonDict,
     settings: JsonDict,
 ) -> JsonDict:
-    from chem_compute_vasp.force_metrics import displacement_review
+    from chem_compute_vasp.force_metrics import displacement_review, poscar_mask_text
     from pymatgen.io.vasp.inputs import Incar
 
     from servers.structure_poscar import strip_poscar_velocity_block
@@ -1416,13 +1416,7 @@ def prepare_neb_ts_frequency(
     if not math.isfinite(potim) or potim <= 0:
         raise ValueError("positive_finite_displacement_required")
     incar.update(IBRION=5, ISIF=2, NFREE=2, NSW=1, POTIM=potim, ISTART=0, ICHARG=2)
-    if policy := settings.get("selective_dynamics_policy"):
-        poscar, _ = apply_selective_dynamics_policy_to_poscar(poscar, policy)
-    review = displacement_review(poscar.decode(), "5")
-    if review["blockers"]:
-        raise ValueError(review["blockers"][0])
-    modes = review["requested_components"]
-    files = {"POSCAR": poscar, "INCAR": str(incar).encode()}
+    files = {"INCAR": str(incar).encode()}
     for name in ("KPOINTS", "POTCAR"):
         path = (root / name).resolve()
         if not path.is_relative_to(root):
@@ -1439,6 +1433,31 @@ def prepare_neb_ts_frequency(
     destination = path.parent.resolve() / path.name
     if destination == root or not destination.is_relative_to(root):
         raise ValueError("ts_frequency_destination_required_under_neb_workdir")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("ts_frequency_destination_exists")
+    selection: JsonDict = {}
+    if "selective_dynamics_policy" in settings:
+        policy = settings["selective_dynamics_policy"]
+        # Preview returns *unchanged* source bytes. Resolve the intersection
+        # with inherited flags before asking 402 to write any new constraints.
+        _, plan = apply_selective_dynamics_policy_to_poscar(poscar, policy)
+        fixed = plan["planned_fixed_indices_0based"]
+        preview = displacement_review(poscar.decode(), "5", planned_fixed_indices=fixed)
+        if preview["blockers"]:
+            raise ValueError(preview["blockers"][0])
+        inherited = poscar_mask_text(poscar.decode(), project_lattice=True)
+        if any(any(inherited[index]) for index in fixed):
+            poscar, applied = apply_selective_dynamics_policy_to_poscar(poscar, policy, execute_vaspkit=True)
+            selection["generation_source"] = applied["generation_source"]
+            selection["vaspkit_runs"] = applied["vaspkit_runs"]
+        else:
+            selection["generation_source"] = "inherited_constraints"
+        selection["fixed_indices_0based"] = fixed
+    review = displacement_review(poscar.decode(), "5")
+    if review["blockers"]:
+        raise ValueError(review["blockers"][0])
+    modes = review["requested_components"]
+    files["POSCAR"] = poscar
     publish_new_vasp_bundle(destination, {".": files})
     hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
     spec: JsonDict = {"expected_frequency_modes": modes}
@@ -1449,6 +1468,7 @@ def prepare_neb_ts_frequency(
         "task_family": "ts_frequency",
         "method_profile": "vasp.neb_transition_finite_difference.v1",
         "displacement_review": review,
+        **({"selective_dynamics_policy": selection} if selection else {}),
         "saddle_verified": False,
         "workdir": str(destination),
         "transition_image_id": image_id,

@@ -9,7 +9,7 @@ from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 from .test_neb_barrier_qualification import _input_evidence, _observation, _request
 
 
-def _request_for_band(band, flags):
+def _request_for_band(band, flags, *, support="F F F"):
     (band / "01").mkdir(parents=True, exist_ok=True)
     (band / "KPOINTS").write_text("mesh\n0\nGamma\n1 1 1\n0 0 0\n")
     (band / "POTCAR").write_text("TITEL = PAW_PBE H 2005\nVRHFIN = H: s1\nEnd of Dataset\n")
@@ -20,7 +20,7 @@ def _request_for_band(band, flags):
     obs = _observation()
     images = []
     for row, x in zip(obs.images, [0, 0.2, 0.4], strict=True):
-        text = f"H2\n1\n10 1 0\n0 10 0\n0 0 10\nH\n2\nSelective dynamics\nCartesian\n{x} 0 0 {flags}\n5 5 5 F F F\n"
+        text = f"H2\n1\n10 1 0\n0 10 0\n0 0 10\nH\n2\nSelective dynamics\nCartesian\n{x} 0 0 {flags}\n5 5 5 {support}\n"
         if row.role == "internal":
             (band / "01/CONTCAR").write_text(text)
         fp = parse_neb_structure_fingerprint(text, source_file=row.structure.source_file)
@@ -151,3 +151,74 @@ def test_selective_hessian_mode_count_and_parent_subspace(tmp_path):
     assert check(compatible)["expected_frequency_modes"] == 2
     assert "selective_displacements_require_ibrion5" in check(compatible, 6)["blockers"]
     assert "no_active_displacements" in check(poscar.replace(b"T F F", b"F F F"))["blockers"]
+
+
+def test_policy_materialized_before_counting_selected_transition_modes(tmp_path, monkeypatch):
+    from importlib import import_module
+
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from .test_neb_endpoint_binding import _call
+
+    load_chem_mcp_server()
+    compiler = import_module("servers.vasp_input_compiler")
+    band = tmp_path / "band"
+    source = band / "01/CONTCAR"
+    support = dict(name="support", role="support", indices=[1], constraint="fixed")
+    active = dict(name="mobile", role="active_site", indices=[0], constraint="mobile")
+    settings = dict(neb_workdir=str(band), potim_angstrom=.015)
+
+    def stage(name, request, *groups):
+        options = dict(settings, output_directory=name, selective_dynamics_policy={"groups": list(groups)})
+        return _call(dict(request=request, prepare_ts_frequency=options), "vasp_neb_qualify_barrier")["ts_frequency_input"]
+
+    def unexpected(**kwargs):
+        raise AssertionError("unchanged or fully frozen masks do not need an external tool")
+
+    monkeypatch.setattr(compiler, "run_local_vaspkit", unexpected)
+    req = _request_for_band(band, "T T F")
+    inherited = stage("keep", req, support, active)
+    assert inherited["selective_dynamics_policy"]["generation_source"] == "inherited_constraints"
+    assert (band / "keep/POSCAR").read_bytes() == source.read_bytes()
+    assert inherited["displacement_review"]["requested_components"] == 2
+    frozen = stage("frozen", req, support, dict(active, constraint="fixed"))
+    assert frozen["reason"] == "no_active_displacements" and not (band / "frozen").exists()
+
+    req = _request_for_band(band, "T T F", support="T T T")
+    original = source.read_text()
+    behavior = "missing"
+
+    def task402(*, workdir, stdin_text, expected_outputs, **kwargs):
+        folder = Path(workdir)
+        assert folder != source.parent and (folder / "POSCAR").read_text() == original
+        assert stdin_text.splitlines() == ["04", "402", "1", "1", "2", "all"]
+        if behavior == "missing":
+            return dict(status="blocked", blockers=["vaspkit_missing"])
+        content = original if behavior == "ignored" else original.replace("5 5 5 T T T", "5 5 5 F F F")
+        (folder / expected_outputs[0]).write_text(content)
+        return dict(status="completed", version="1.5.0")
+
+    monkeypatch.setattr(compiler, "run_local_vaspkit", task402)
+    assert stage("fd", req, support, active)["reason"] == "vaspkit_missing"
+    behavior = "ignored"
+    assert stage("fd", req, support, active)["reason"] == "vaspkit_constraint_mask_mismatch"
+    assert not (band / "fd").exists()
+    behavior = "apply"
+    child = stage("fd", req, support, active)
+    assert source.read_text() == original
+    assert child["selective_dynamics_policy"]["fixed_indices_0based"] == [1]
+    assert child["selective_dynamics_policy"]["generation_source"] == "vaspkit_402_verified"
+    assert child["project_prepare_arguments"]["scientific_spec"]["expected_frequency_modes"] == 2
+    poscar = Poscar.from_file(band / "fd/POSCAR", check_for_potcar=False)
+    assert [list(row) for row in poscar.selective_dynamics] == [[True, True, False], [False] * 3]
+    query = child["frequency_readback"]
+    text = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "1 f/i = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+            "General timing and accounting informations\n")
+    (band / "fd/OUTCAR").write_text(text)
+    state = _call(query["arguments"], query["tool"])["state_mode_review"]
+    assert state["status"] == "counts_match" and state["imaginary_modes_cm1"] == [-66.7]
+    (band / "fd/OUTCAR").write_text(text.replace("2 f = 3 THz 100 cm-1 12.4 meV\n", ""))
+    state = _call(query["arguments"], query["tool"])["state_mode_review"]
+    assert "frequency_expected_modes_do_not_match_active_dof" in state["blockers"]

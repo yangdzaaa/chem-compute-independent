@@ -97,6 +97,8 @@ Use the receipt’s `output_sha256` as `expected_structure_sha256` in `vasp_reco
 {"server":"vasp","tool":"vasp_neb_qualify_barrier","arguments":{"request":{},"prepare_ts_frequency":{"neb_workdir":"/path/to/project/03_计算/band","output_directory":"transition-fd","potim_angstrom":0.015}}}
 ```
 
+若只位移选定原子，在 `prepare_ts_frequency` 中加 `selective_dynamics_policy`。例如仅两个原子的峰像可用 `{"groups":[{"name":"active","role":"active_site","indices":[0],"constraint":"mobile"},{"name":"support","role":"support","indices":[1],"constraint":"fixed"}]}`。索引按峰像 CONTCAR 从 0 起，分组须完整且互斥。移动组不解除已有方向约束，原掩码已满足时直接沿用。新增整原子冻结会在临时目录用本地 VASPKIT 402 生成，校验几何和全部布尔标记；不可用、写错或全冻结时不生成子任务。核对 `ts_frequency_input.selective_dynamics_policy.fixed_indices_0based` 与实际 POSCAR。
+
 `ts_frequency_input.project_prepare_arguments` 加上 `project_root`、独立的 `task_id` 后传给 `chem_compute_project_prepare` 做本地预览。确认 `ts_frequency`、活动笛卡尔分量数和结构摘要；截去速度或另定选择性约束时分别核对原始和新结构摘要。全固定或沿用的松弛允许方向与[有限差分](https://vasp.at/wiki/Phonons_from_finite_differences)不等价时，先复核约束，不强行指定模数。
 
 回收后把 `frequency_readback.arguments.workdir` 指到对应的频率运算目录，核对输入摘要并将 `frequency_readback` 传给 `chem_compute_call_tool`。无需温度即可查看 `state_mode_review` 对指定 OUTCAR 的模数与虚频检查。即使另有声子谱也只读此项核查候选。缺模、虚频数错误或未正常终止须复核。`counts_match` 不验证虚频方向或下坡连通性。热校正另给 `temperature_k`。

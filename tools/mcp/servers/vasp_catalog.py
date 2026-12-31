@@ -1155,7 +1155,12 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                 "description": "New local directory under neb_workdir.",
                             },
                             "potim_angstrom": {"type": "number", "exclusiveMinimum": 0},
-                            "selective_dynamics_policy": {"type": "object"},
+                            "selective_dynamics_policy": {
+                                "type": "object",
+                                "description": "Zero-based atom groups covering the selected image. Preserves existing "
+                                               "fixed components; new whole-atom freezes use local VASPKIT 402 "
+                                               "with geometry and mask readback.",
+                            },
                         },
                         "required": ["neb_workdir", "output_directory", "potim_angstrom"],
                         "additionalProperties": False,
