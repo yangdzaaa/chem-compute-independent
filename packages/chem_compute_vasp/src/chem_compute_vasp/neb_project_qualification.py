@@ -242,6 +242,14 @@ class VaspNebFullArtifactAnalysis(_FrozenModel):
         return self
 
 
+class VaspNebSourceIssue(_FrozenModel):
+    """First conflicting signed file. Never include raw content or resolved host paths."""
+
+    expected_file: VaspNebExpectedProjectFile
+    observed_size_bytes: int | None = Field(default=None, ge=0)
+    observed_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+
+
 class _VaspNebProjectQualificationResultPayload(_FrozenModel):
     contract_version: str = VASP_NEB_PROJECT_QUALIFICATION_RESULT_VERSION
     task_ref: DomainRef
@@ -250,6 +258,7 @@ class _VaspNebProjectQualificationResultPayload(_FrozenModel):
     status: Literal["internal_review_candidate", "blocked"]
     evaluated_at: datetime
     source_snapshot_id: str | None = None
+    source_issue: VaspNebSourceIssue | None = Field(default=None, exclude_if=lambda value: value is None)
     artifact_manifest_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     artifact_refs: tuple[DomainRef, ...] = ()
     evidence_refs: tuple[DomainRef, ...] = ()
@@ -267,7 +276,8 @@ class _VaspNebProjectQualificationResultPayload(_FrozenModel):
         _utc(self.evaluated_at)
         if self.status == "internal_review_candidate":
             if (
-                self.qualification is None
+                self.source_issue is not None
+                or self.qualification is None
                 or self.request_ref is None
                 or self.qualification_ref is None
                 or not self.full_artifact_readback_verified
@@ -370,9 +380,15 @@ class VaspNebAnalysisBackend(Protocol):
 
 
 class VaspNebProjectQualificationError(RuntimeError):
-    def __init__(self, blocker: str) -> None:
+    def __init__(
+        self, blocker: str, binding: VaspNebExpectedProjectFile | None = None, *,
+        size: int | None = None, digest: str | None = None,
+    ) -> None:
         super().__init__(blocker)
         self.blocker = blocker
+        self.source_issue = VaspNebSourceIssue(
+            expected_file=binding, observed_size_bytes=size, observed_sha256=digest,
+        ) if binding is not None else None
 
 
 class PymatgenNebAnalysisAdapter:
@@ -699,10 +715,12 @@ class VaspNebProjectQualificationService:
             raise ValueError("resolved NEB qualification task context mismatch")
         if context_ref.ref_type != "vasp_neb_qualification_task_context":
             raise ValueError("resolved NEB qualification context ref type mismatch")
+        source_issue = None
         try:
             return self._qualify(task_ref, context_ref, context)
         except VaspNebProjectQualificationError as exc:
             blocker = exc.blocker
+            source_issue = exc.source_issue
         except Exception as exc:
             blocker = f"neb_project_qualification_failed:{type(exc).__name__}"
         return self._persist_result(
@@ -713,6 +731,7 @@ class VaspNebProjectQualificationService:
                 status="blocked",
                 evaluated_at=context.evaluated_at,
                 blockers=(blocker,),
+                source_issue=source_issue,
             ),
             task_ref=task_ref,
             context_ref=context_ref,
@@ -906,17 +925,30 @@ class VaspNebProjectQualificationService:
         total_bytes = 0
         for binding in context.expected_files:
             path = neb_root.joinpath(*PurePosixPath(binding.relative_path).parts)
-            self._require_confined(path, require_directory=False)
+            try:
+                self._require_confined(path, require_directory=False)
+            except VaspNebProjectQualificationError as exc:
+                raise VaspNebProjectQualificationError(exc.blocker, binding) from exc
             before = path.stat()
-            content = path.read_bytes()
+            # Reject an accidentally replaced large OUTCAR before allocating it.
+            # The read stays bounded even if the file grows after stat().
+            if before.st_size != binding.size_bytes:
+                raise VaspNebProjectQualificationError(
+                    "neb_file_size_mismatch", binding, size=before.st_size,
+                )
+            with path.open("rb") as stream:
+                content = stream.read(binding.size_bytes + 1)
             after = path.stat()
             before_signature = _stat_signature(before)
             if before_signature != _stat_signature(after):
-                raise VaspNebProjectQualificationError("neb_file_changed_during_read")
+                raise VaspNebProjectQualificationError("neb_file_changed_during_read", binding)
             if len(content) != binding.size_bytes:
-                raise VaspNebProjectQualificationError("neb_file_size_mismatch")
-            if sha256(content).hexdigest() != binding.content_sha256:
-                raise VaspNebProjectQualificationError("neb_file_hash_mismatch")
+                raise VaspNebProjectQualificationError("neb_file_size_mismatch", binding, size=len(content))
+            digest = sha256(content).hexdigest()
+            if digest != binding.content_sha256:
+                raise VaspNebProjectQualificationError(
+                    "neb_file_hash_mismatch", binding, size=len(content), digest=digest,
+                )
             total_bytes += len(content)
             if total_bytes > context.maximum_total_bytes:
                 raise VaspNebProjectQualificationError("neb_project_byte_limit_exceeded")
@@ -955,9 +987,16 @@ class VaspNebProjectQualificationService:
     def _verify_stable(captured: tuple[_CapturedFile, ...]) -> None:
         for item in captured:
             if _stat_signature(item.path.stat()) != item.stat_signature:
-                raise VaspNebProjectQualificationError("neb_file_changed_during_analysis")
-            if sha256(item.path.read_bytes()).hexdigest() != item.binding.content_sha256:
-                raise VaspNebProjectQualificationError("neb_file_hash_changed_during_analysis")
+                raise VaspNebProjectQualificationError("neb_file_changed_during_analysis", item.binding)
+            with item.path.open("rb") as stream:
+                content = stream.read(item.binding.size_bytes + 1)
+            if len(content) != item.binding.size_bytes:
+                raise VaspNebProjectQualificationError("neb_file_changed_during_analysis", item.binding)
+            digest = sha256(content).hexdigest()
+            if digest != item.binding.content_sha256:
+                raise VaspNebProjectQualificationError(
+                    "neb_file_hash_changed_during_analysis", item.binding, size=len(content), digest=digest,
+                )
 
     def _build_observation(
         self,

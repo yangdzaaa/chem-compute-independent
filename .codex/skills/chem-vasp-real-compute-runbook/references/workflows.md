@@ -516,6 +516,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_qualify_project","arguments":{"project_root":"/path/to/project","task_ref":{"ref_id":"task.vasp.neb","ref_type":"calculation_task"}}}
 ```
 
+项目资格检查遇到文件缺失或版本不符时，用 `source_issue.expected_file.relative_path` 定位路径根下的首个冲突（例如 `01/OUTCAR`）。按绑定的字节数与摘要找回同一次计算的原文件。大小不符时不读取大文件，故没有 `observed_sha256`；实际读完但内容不符时另列此摘要。不要把不同重算版本拼在同一路径上。
+
 对已登记的远端路径，优先用一次 `vasp_neb_band_diagnostics`，把下例的 `source_dir` 换为 `parent_task_id`。本地回收目录用下例。只读核对连续的 1–32 张中间图像。远端复核登记的 INCAR 和图像 POSCAR 哈希。每图只取最近 8 MiB OUTCAR、1 MiB OSZICAR，按 Iteration、F 与 TOTEN 对齐，避免把下一步的力或切线拼入上一步。缺表、不同步或超出读取范围时检查每图 error 和步号，必要时回收对应文件，避免反复查询相同尾部。
 
 日常查力用项目状态。多条路径将 task_id 换成 task_ids 数组。检查身份匹配后的 job_summary.neb_progress 或 jobs 各行的 neb_progress。仅全部图像步号和能量对齐才使用 common_step、max_optimizer_force_ev_per_ang、peak_images 与 force_ratio。短回执在 row_previews.jobs.rows 里保留 image_forces_ev_per_ang。未对齐时查看逐图步号和缺失证据，不以部分最大力判断达标。

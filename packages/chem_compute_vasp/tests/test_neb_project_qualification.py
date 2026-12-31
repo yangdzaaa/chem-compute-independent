@@ -715,6 +715,10 @@ def test_project_service_persists_project_snapshot_blocks(
 
     assert result.status == "blocked"
     assert result.blockers == (expected_blocker,)
+    if mutation == "missing_file":
+        assert result.source_issue is not None
+        assert result.source_issue.expected_file.relative_path == "01/OUTCAR"
+        assert result.source_issue.observed_sha256 is result.source_issue.observed_size_bytes is None
     assert authority.latest_result_ref is not None
     assert (
         authority.resolve_neb_evidence(
@@ -740,6 +744,8 @@ def test_project_service_persists_analysis_time_file_drift(tmp_path: Path) -> No
 
     assert result.status == "blocked"
     assert result.blockers == ("neb_file_changed_during_analysis",)
+    assert result.source_issue is not None
+    assert result.source_issue.expected_file.relative_path == "01/OUTCAR"
     assert authority.latest_result_ref is not None
 
 
@@ -917,6 +923,30 @@ def test_neb_project_qualification_mcp_projection_uses_task_ref_only(
         }
     )
 
+    assert "source_issue" not in result
+
+    def qualify() -> dict[str, object]:
+        return mcp_vasp.vasp_neb_qualify_project(
+            {"project_root": str(project_root), "task_ref": _TASK_REF.model_dump(mode="json")}
+        )
+
+    failed_ids = []
+    for image, suffix in (("01", b"1"), ("02", b"1"), ("01", b"2"), ("01", b"2")):
+        path = neb_root / image / "OUTCAR"
+        original = path.read_bytes()
+        modified = original[:-1] + suffix
+        path.write_bytes(modified)
+        failed = VaspNebProjectQualificationResult.model_validate(qualify())
+        assert failed.status == "blocked" and failed.blockers == ("neb_file_hash_mismatch",)
+        issue = failed.source_issue
+        assert issue is not None and issue.expected_file.relative_path == f"{image}/OUTCAR"
+        assert issue.expected_file.content_sha256 == sha256(original).hexdigest()
+        assert issue.observed_sha256 == sha256(modified).hexdigest()
+        assert issue.observed_size_bytes == len(original)
+        failed_ids.append(failed.result_id)
+        path.write_bytes(original)
+    assert len(set(failed_ids[:3])) == 3 and failed_ids[2] == failed_ids[3]
+    assert qualify() == result
     assert result["status"] == "internal_review_candidate"
     assert result["scientific_success"] is False
     spec = next(item for item in mcp_vasp.tools() if item.name == "vasp_neb_qualify_project")
@@ -963,3 +993,30 @@ def test_installed_acceptance_materializes_complete_neb_context(
     assert len(context.expected_files) == 11
     assert context.neb_root == "tasks/installed-automatic-lifecycle"
     assert analysis.energies_ev == pytest.approx((-255.97992669, -255.65472488, -255.98097765))
+
+
+
+def test_wrong_size_is_identified_without_reading_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    project = tmp_path / "project"
+    band = _write_project(project)
+    context = _context(band)
+    analyzer = _Analyzer()
+    service = VaspNebProjectQualificationService(
+        project_root=project, authority=_Authority(context, _path_evidence()), analyzer=analyzer,
+    )
+    path = band / "01/OUTCAR"
+    path.write_bytes(b"replacement")
+    path_open = Path.open
+
+    def guard(file: Path, *args, **kwargs):
+        if file == path:
+            pytest.fail("wrong-size replacement should not be opened")
+        return path_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard)
+    result = service.qualify(_TASK_REF)
+    assert result.blockers == ("neb_file_size_mismatch",) and not analyzer.calls
+    assert result.source_issue is not None
+    assert result.source_issue.expected_file.relative_path == "01/OUTCAR"
+    assert result.source_issue.observed_size_bytes == len(b"replacement")
+    assert result.source_issue.observed_sha256 is None
