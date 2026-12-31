@@ -115,6 +115,12 @@ def _nmr_sources(row: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
         yield "reference", row["nmr_reference"]
 
 
+def is_relaxed_scan(document: dict[str, Any]) -> bool:
+    return "scan_source" in document or (
+        isinstance(document.get("data"), dict) and "relaxed_scan_points" in document["data"]
+    )
+
+
 def molecular_sheets(book, document):
     def table(name: str, columns: list[str], rows: Iterable[dict[str, Any]]) -> None:
         sheet = book.create_sheet(name)
@@ -142,6 +148,31 @@ def molecular_sheets(book, document):
                     )
                     sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
+
+    if is_relaxed_scan(document):
+        from chem_compute_core.molecular_analysis import trajectory
+
+        view = document if "scan_source" in document else trajectory(document)
+        frames = view["frames"]
+        table("Scan source",
+              ["analysis_id", "engine", "path", "sha256", "segment_index", "segment_sha256", "normal_termination",
+               "charge", "multiplicity", "route", "energy_label", "geometry", "reference_origin", "reference_energy_ev",
+               "coordinate_atoms", "coordinate_unit", "parser_version", "task_id", "task_analysis_id"],
+              [{**view, **view["scan_source"]}])
+        table("Scan points",
+              ["scan_point", "frame_index", "lowest_sampled", "energy_hartree", "energy_ev",
+               "relative_energy_ev", "coordinate"], frames)
+        table("Scan constraints",
+              ["scan_point", "frame_index", "kind", "printed_atom_indices", "unit", "target", "measured"],
+              (dict(scan_point=row["scan_point"], frame_index=row["frame_index"], target=item["value"], **item)
+               for row in frames for item in row["constraints"]))
+        table("Scan structures",
+              ["scan_point", "frame_index", "atom_index", "atomic_number", "x_angstrom", "y_angstrom", "z_angstrom"],
+              (dict(scan_point=row["scan_point"], frame_index=row["frame_index"], atom_index=i,
+                    atomic_number=view["atomnos"][i], x_angstrom=xyz[0], y_angstrom=xyz[1], z_angstrom=xyz[2])
+               for row in frames for i, xyz in enumerate(row["coordinates"])))
+        book.active = book["Scan points"]
+        return
 
     def native_components(states: list[dict[str, Any]]) -> None:
         # cclib may rescale restricted coefficients. Keep its native channel

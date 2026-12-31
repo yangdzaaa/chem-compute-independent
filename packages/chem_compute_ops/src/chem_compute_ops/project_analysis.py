@@ -1220,6 +1220,7 @@ class ProjectAnalysisService:
 
             from chem_compute_ops.molecular_export import (
                 is_molecular_rate_prediction,
+                is_relaxed_scan,
                 molecular_sheets,
             )
 
@@ -1234,6 +1235,7 @@ class ProjectAnalysisService:
                 or document.get("schema_version") == "chem.compute.molecular-scene.v1"
                 or "channels" in document or "excited_states" in document
                 or ("points" in document and "processing_id" in document)
+                or is_relaxed_scan(document)
                 or is_molecular_rate_prediction(document)
             ):
                 molecular_sheets(book,document)

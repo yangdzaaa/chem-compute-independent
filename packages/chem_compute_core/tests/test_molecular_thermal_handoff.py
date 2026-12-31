@@ -7286,6 +7286,34 @@ def test_orca_relaxed_scan_reuses_evaluated_interior_point_not_optimizer_cycles(
     target = mid["constraints"][0]
     assert target["value"] == 0.74 and target["measured"] == pytest.approx(0.7401)
     assert target["unit"] == "angstrom" and target["printed_atom_indices"] == [0, 1]
+    rebased = call(
+        operation="trajectory",
+        path=saved["path"],
+        parameters=dict(reference_energy_ev=mid["energy_ev"], coordinate=[0, 1]),
+    )
+    for label, source, offset in (
+        ("first_sample", dict(path=saved["path"]), mid["relative_energy_ev"]),
+        ("user_ev", dict(document=rebased), 0),
+    ):
+        output = label + ".xlsx"
+        call(operation="export_data", format="xlsx", output_path=output, **source)
+        book = load_workbook(root / output, read_only=True)
+        header, origin_row = book["Scan source"].values
+        assert origin_row[header.index("sha256")] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert origin_row[header.index("reference_origin")] == label
+        header, _, point, _ = book["Scan points"].values
+        assert (
+            point[header.index("frame_index")] == 1
+            and point[header.index("energy_hartree")] == -1.1
+        )
+        assert point[header.index("relative_energy_ev")] == pytest.approx(offset)
+        header, _, measured, _ = book["Scan constraints"].values
+        assert measured[header.index("target")] == 0.74 and measured[
+            header.index("measured")
+        ] == pytest.approx(0.7401)
+        header, *xyz = book["Scan structures"].values
+        assert xyz[3][:4] == (2, 1, 1, 1) and xyz[3][-1] == pytest.approx(0.7401)
+        book.close()
     follow = dict(
         operation="export_data",
         format="xyz",

@@ -606,6 +606,10 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
         "reference_energy_ev": reference, "coordinate_atoms": coordinate,
         "coordinate_unit": "angstrom" if coordinate and len(coordinate) == 2 else "degree" if coordinate else None,
+        **({"scan_source": {**document["source"], "engine": document["engine"],
+                            "charge": data["charge"], "multiplicity": data["mult"],
+                            "reference_origin": "first_sample" if reference_energy_ev is None else "user_ev"}}
+           if scan else {}),
         "native_path": {key: data[key] for key in ("optstatus", "scanparm", "scanenergies", "scancoords") if key in data}}
 
 
