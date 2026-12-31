@@ -8,8 +8,10 @@ import stat
 import tempfile
 import zlib
 from collections import defaultdict
+from collections.abc import Iterable
 from errno import ELOOP, ENOENT, ENOTDIR
 from pathlib import Path
+from typing import Any
 
 
 def _encode(value, *, sort_keys=False):
@@ -84,6 +86,7 @@ class Snapshot:
                 self.manifest = None
                 return
             self.previous = self._load_records(self.manifest["rows"], recover=True)
+            assert self.previous is not None  # Recovery with a manifest returns even a partial record map.
             self.unavailable_ids = self.manifest["rows"].keys() - self.previous.keys()
 
     @property
@@ -147,6 +150,7 @@ class Snapshot:
         self._record_cache = {}
         index = self._read_indices(manifest, sorted({self._shard_id(key) for key in selected}))
         records = self._load_records(selected, recover=True)
+        assert records is not None  # gates_checked requires a manifest.
         missing_shards = self._missing_shards(self.shards, manifest["shards"])
         missing_index = self._read_indices(manifest, sorted(missing_shards))
         unavailable = missing_index.keys() if missing_index is not None else set()
@@ -269,12 +273,14 @@ class Snapshot:
         self.bytes_read += len(raw)
         return raw
 
-    def _load_records(self, keys, manifest=None, *, recover=False):
+    def _load_records(
+        self, keys: Iterable[str], manifest: dict[str, Any] | None = None, *, recover: bool = False,
+    ) -> dict[str, dict[str, Any]] | None:
         manifest = self.manifest if manifest is None else manifest
         if manifest is None:
             return None
         keys = set(keys)
-        records = {}
+        records: dict[str, dict[str, Any]] = {}
         for shard in sorted({self._shard_id(key) for key in keys}):
             digest = manifest["shards"].get(shard)
             chunk = self._record_cache.get(digest) if self._record_cache is not None else None
