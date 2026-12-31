@@ -943,7 +943,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         if "candidate_table" in restored:
                             table = restored["candidate_table"]
                             predictor = partial(
-                                predict, candidate_csv_sha256=table["file_sha256"],
+                                predict, candidate_csv_sha256=table.get("joined_input_sha256", table["file_sha256"]),
                                 csv_records={r["sample_id"]: r for r in table["records"]},
                                 csv_export=table.get("export_format") == "csv",
                             )

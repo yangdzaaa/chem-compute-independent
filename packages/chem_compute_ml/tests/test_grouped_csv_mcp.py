@@ -453,7 +453,8 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         for key, src in (("gap_v", "VASP:fermi"), ("gap_cp", "CP2K:vacuum"))
     ]
     for i, row in enumerate(data):
-        row.update(sample_id=f"{i:03d}", element="Zn", species="O", blockers="[\n]")
+        row.update(sample_id=f"{i:03d}", element="Zn", species="O", blockers="[\n]",
+                   settings_hash="same", reference="ZnO", structure_sha256=digest(["cell", i]))
         row["split"] = "test" if i >= 28 else "calibration" if i >= 16 else "train"
         for field in ("width", "strain", "width_unit", "strain_unit"):
             del row[field]
@@ -511,12 +512,16 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         pool = dict(csv_path=str(tmp_path / "pool.csv"), target=query["target"], descriptor_tables=[
             dict(src, csv_path=str(tmp_path / f"new{i}.csv")) for i, src in enumerate(tables)
         ])
-        _write(dict(rows=pool), [dict(sample_id=k, parent_id="new") for k in ("100", "0012")])
+        _write(dict(rows=pool), [
+            dict(sample_id=k, parent_id="new", element="Zn", species="O", settings_hash="same", reference="ZnO")
+            for k in ("100", "0012")
+        ])
         a, b = pool["descriptor_tables"]
         _write(dict(rows=a), descriptors(["0012", "100"], "eV", .1))
         _write(dict(rows=b), descriptors(["100", "0012"], "eV", .005))
         replay = dict(operation="predict_grouped_v1", artifact=saved, expected_sha256=fit["artifact_sha256"],
-                      features=query["features"], candidates=pool)
+                      features=query["features"], candidates=pool, cache_policy="use", page_size=2,
+                      interval_policy="supported_only")
         assert "unit_mismatch:gap_unit" in ml(replay)["message"]
         _write(dict(rows=b), descriptors(["100", "0012"], "Ha", .004))
         swapped = dict(replay, features=list(reversed(query["features"])))
@@ -528,3 +533,28 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         assert report["domain"][0]["outside_features"] == ["gap_cp", "gap_v"]
         assert report["domain"][1]["status"] == "inside"
         assert report["candidate_table"]["descriptor_tables"][0]["record_numbers_in_primary_order"] == [3, 2]
+
+        # Only the side table now discloses an old geometry. No descriptor
+        # value, primary file or fitted parameter has changed.
+        assert "lower" in report["predictions"][1]
+        pool["export_format"] = "csv"
+        updated = descriptors(["100", "0012"], "Ha", .004)
+        for row, key in zip(updated, (90, 2), strict=True):
+            row["structure_sha256"] = digest(["cell", key])
+        _write(dict(rows=b), updated)
+        cursor = report["page"]["pool_sha256"]
+        assert "prediction_pool_digest_mismatch" in ml(dict(replay, expected_pool_sha256=cursor))["message"]
+        current = ml(replay)["receipt"]
+        assert current["page"]["pool_sha256"] != cursor
+        alias = current["predictions"][1]
+        assert alias["prediction"] == report["predictions"][1]["prediction"]
+        assert "lower" not in alias and "known_structure" in alias["interval_evidence"]["reasons"]
+        assert ml(replay)["receipt"]["cache_status"] == "hit"
+        audit = current["candidate_table"]
+        assert audit["file_sha256"] == report["candidate_table"]["file_sha256"]
+        assert audit["joined_input_sha256"] != report["candidate_table"]["joined_input_sha256"]
+        exported = list(csv.DictReader(io.StringIO(audit["export"]["content"])))
+        assert exported[1]["joined_input_sha256"] == "sha256:" + audit["joined_input_sha256"]
+        cold = ml(dict(replay, cache_policy="bypass"))["receipt"]
+        for field in ("domain", "predictions", "candidate_table"):
+            assert cold[field] == current[field]

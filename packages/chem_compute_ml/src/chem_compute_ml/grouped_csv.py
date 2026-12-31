@@ -371,6 +371,10 @@ def expand_pool(
                     structures[origin.sample_id] = structure
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
         records = _family_records(batch, list(origins), geometry=links)
+    if sources := audit.get("descriptor_tables"):
+        # Equal numeric vectors do not make resolved structures or source
+        # bindings interchangeable between cached predictions or pages.
+        audit["joined_input_sha256"] = digest([audit["file_sha256"], sources])
     # Project after validating the archived mixed-table audit: don't change
     # its stored rows, or mistake a declared key for verified POSCAR bytes.
     _project_support(records, batch)
@@ -547,6 +551,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
     data = io.StringIO(newline="")
     writer = csv.writer(data)
     keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
+    joined = audit.get("joined_input_sha256")
     structural = ["poscar_sha256", "structure_fingerprint"] if audit.get("checked_poscars") else []
     if any(row.get("structure_sha256") for row in audit["records"]):
         structural.append("structure_sha256")
@@ -555,7 +560,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
         "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
-        *structural,
+        *(["joined_input_sha256"] if joined else []), *structural,
         *(["element", "species", "training_element_status", "interval_status", "interval_reasons"] if context else []),
     ])
     for index, (row, prediction, domain) in enumerate(zip(
@@ -573,6 +578,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
             row["parent_scope"], "unknown" if overlap is None else str(overlap).lower(),
             json.dumps(row["linked_partitions"]), domain["status"], json.dumps(domain["outside_features"]),
             domain["nearest_distance"], "sha256:" + audit["file_sha256"], "sha256:" + receipt["artifact_sha256"],
+            *(["sha256:" + joined] if joined else []),
             *("sha256:" + row[k] if row.get(k) else "" for k in structural),
             *([
                 *("id:" + row[k] if row.get(k) else "" for k in ("element", "species")),
