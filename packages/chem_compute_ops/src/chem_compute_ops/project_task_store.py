@@ -1805,6 +1805,11 @@ def _read_task_revision(values: JsonDict, project: Path, event_id: str | None) -
 
 def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonDict | None:
     """Use the same verified delta chain for explicit refs and compact authority recovery."""
+    return next(_task_history_records(values, {event_id}, project), None)
+
+
+def _task_history_records(values: JsonDict, event_ids: set[str], project: Path) -> Iterator[JsonDict]:
+    """Resolve requested revisions in one forward replay of the native history."""
     key = _task_authority_key(values)
     project_digest, _, task_id = key.entity_id.partition(":")
     reconstructed: JsonDict = {}
@@ -1845,9 +1850,8 @@ def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonD
                 raise ValueError("task_authority_event_identity_invalid")
         elif isinstance(payload.get("record"), dict):
             reconstructed = deepcopy(_checked_task_payload(key, payload)["record"])
-        if reconstructed.get("event_id") == event_id:
-            return _task_record_for_project(reconstructed, project)
-    return None
+        if reconstructed.get("event_id") in event_ids:
+            yield _task_record_for_project(reconstructed, project)
 
 
 def _read_task_record(

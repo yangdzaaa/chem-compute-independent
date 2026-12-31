@@ -233,3 +233,49 @@ def test_record_paths_follow_project_not_process_directory_after_move(project, m
     for name in (old, new, str(root / old), str(root / new), ref):
         assert _tasks(project, view="full", record_ref=name)["record"] == expected
         assert read_imported_document(args, name) == raw
+
+
+def test_dated_import_cannot_shadow_issued_native_history(project):
+    import json
+
+    from chem_compute_ops.project_task_store import read_task_record
+    from chem_compute_ops.task_record_migration import read_imported_document
+
+    _, args, _ = project
+    root = Path(args["project_root"])
+    directory = root / "01_资料"
+    directory.mkdir(exist_ok=True)
+    refs = []
+    for status, filename in (("pending", "z"), ("running", "y"), ("completed", "x")):
+        ref = save_task_event(args, action="status", result=dict(status=status, job_id="777"))
+        if status != "completed":
+            refs.append(ref)
+            (directory / f"{filename}.json").write_text(json.dumps(latest_task(args)))
+    current = latest_task(args)
+    events = {ref: read_task_record(ref, args) for ref in refs}
+    assert len(events) == 2
+    untouched = directory / "a.json"
+    untouched.write_text(json.dumps(_legacy_task(directory, "other", 1)))
+    path = directory / "z.json"
+    original = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(original, job_ids=["111"])))
+    query = dict(view="organize", legacy_record_paths=["01_资料"])
+    for execute in (False, True):
+        result = _tasks(project, **query, execute=execute)
+        assert "legacy_import_revision_conflict" in result["blockers"]
+        assert _tasks(project)["total"] == 1
+        with pytest.raises(ValueError, match="legacy_document_missing"):
+            read_imported_document(args, str(untouched))
+        assert all(read_task_record(ref, args) == record for ref, record in events.items())
+    path.write_text(json.dumps(original))
+    done = _tasks(project, **query, execute=True)
+    assert done["status"] == "organized", done
+    assert _tasks(project)["total"] == 2
+    # Reverse chronological export order cannot change the latest event.
+    assert latest_task(args) == current
+    assert all(read_task_record(ref, args) == record for ref, record in events.items())
+    docs = _tasks(project, view="full", task_id=args["task_id"])["related_records"]
+    assert len(docs) == 2
+    for doc in docs:
+        record = _tasks(project, record_ref=doc["record_ref"])["record"]
+        assert record == json.loads(Path(doc["path"]).read_text())

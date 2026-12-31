@@ -8,7 +8,7 @@ import json
 import zlib
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
 
@@ -160,15 +160,23 @@ def related_documents(arguments: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+class LegacySelection(NamedTuple):
+    path: Path
+    task_id: str | None
+    sha256: str
+    document_only: bool = False
+
+
 def preflight_legacy_documents(
     arguments: dict[str, Any], paths: list[Path],
-) -> list[tuple[Path, str | None, str]]:
+) -> list[LegacySelection]:
     """Validate the entire selection before publishing any event under a task key."""
     from chem_compute_ops.project_task_store import (
         _read_task_record,
         _task_authority_available,
         _task_authority_key,
         _task_authority_store,
+        _task_history_records,
         task_directory,
     )
 
@@ -176,7 +184,8 @@ def preflight_legacy_documents(
     root_digest = hashlib.sha256(str(project).encode()).hexdigest()
     backend = _task_authority_store(arguments, read_only=True) if _task_authority_available(arguments) else None
     events: dict[tuple[str, str], str] = {}
-    planned: list[tuple[Path, str | None, str]] = []
+    planned: list[LegacySelection] = []
+    history_checks: dict[str, dict[str, list[int]]] = {}
     for path in dict.fromkeys(paths):
         if path.is_symlink() or not path.is_file():
             raise ValueError("legacy_document_not_regular")
@@ -194,7 +203,7 @@ def preflight_legacy_documents(
         else:
             document = json.loads(text)
         if not isinstance(document, dict) or document.get("version") != "chem.compute.task.v1":
-            planned.append((path, None, digest))
+            planned.append(LegacySelection(path, None, digest, True))
             continue
         record = _read_task_record(path, project, expected_sha256=digest)
         task = record.get("task_id")
@@ -221,7 +230,22 @@ def preflight_legacy_documents(
                 expected = current.payload.get("event_sha256")
                 if (expected and expected != digest) or (not expected and current.payload.get("record") != record):
                     raise ValueError("legacy_import_revision_conflict")
-        planned.append((path, task, digest))
+            if current and not prior:
+                history_checks.setdefault(task, {}).setdefault(event, []).append(len(planned))
+        planned.append(LegacySelection(path, task, digest))
+
+    # Legacy event pointers are consulted before native deltas. A stale export
+    # must never take over an already-issued chem-task:// revision.
+    for task, checks in history_checks.items():
+        for native in _task_history_records({**arguments, "task_id": task}, set(checks), project):
+            indices = checks[native["event_id"]]
+            item = planned[indices[0]]
+            exported = _read_task_record(item.path, project, expected_sha256=item.sha256)
+            # Compare the fields native history retains, excluding poll counters.
+            if task_event(exported, native)["changes"]:
+                raise ValueError("legacy_import_revision_conflict")
+            for index in indices:
+                planned[index] = planned[index]._replace(document_only=True)
     return planned
 
 

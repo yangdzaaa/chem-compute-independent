@@ -833,8 +833,8 @@ def organize_project(arguments, executor=None):
         scope = arguments.get("layout_moves") or []
         if not scope and arguments.get("legacy_record_paths"):
             selection = _legacy_selection(arguments, root)
-            scope = {"documents": [(path.relative_to(root).as_posix(), digest)
-                                   for path, _, digest in selection]}
+            scope = {"documents": [(item.path.relative_to(root).as_posix(), item.sha256)
+                                   for item in selection]}
         digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
         backend, key, current = layout_state(arguments, "migration:" + digest)
         state = deepcopy(current.payload) if current else {"moves": _plan(arguments), "links": []}
@@ -855,11 +855,13 @@ def organize_project(arguments, executor=None):
             imported = []
             if selection is None:
                 selection = _legacy_selection(arguments, root)
-            for document, task_id, digest in selection:
-                if task_id is None:
-                    imported.append(import_document(arguments, document, expected_sha256=digest))
+            for item in selection:
+                if item.document_only:
+                    imported.append(import_document(arguments, item.path, expected_sha256=item.sha256,
+                                                    task_ids=[item.task_id] if item.task_id else []))
                 else:
-                    receipt = import_task_events({**arguments, "task_id": task_id}, [document], expected_sha256=digest)
+                    receipt = import_task_events({**arguments, "task_id": item.task_id}, [item.path],
+                                                 expected_sha256=item.sha256)
                     imported.extend(receipt["documents"])
             state["imported_records"] = imported
 
