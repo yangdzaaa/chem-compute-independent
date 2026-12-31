@@ -427,13 +427,27 @@ def pair_counts(
 
 
 def observe(
-    stats, options, xyz, cell, edges, project, vectors, bins, times=None, *, rdf_sites=None, orientation_times=None
+    stats,
+    options,
+    xyz,
+    cell,
+    edges,
+    project,
+    vectors,
+    bins,
+    times=None,
+    *,
+    rdf_sites=None,
+    orientation_times=None,
+    bonded_pairs=None,
 ):
     pairs = options.get("orientation")
     if pairs:
         a, b = zip(*pairs, strict=True)
         z, _, _, normal, _, _ = project(xyz, cell, options["surface"], edges)
         v = vectors(xyz[:, b] - xyz[:, a], cell)
+        if bonded_pairs is not None:
+            bonded_pairs.apply(v, xyz, cell, vectors)
         lengths = np.linalg.norm(v, axis=2)
         if np.any(lengths == 0):
             raise ValueError("zero orientation vector")

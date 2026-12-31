@@ -387,3 +387,54 @@ def test_alignment_skill_stdio(tmp_path, trr):
             assert fit["max_rmsf_nm"] < 1e-6
 
     asyncio.run(run())
+
+
+def test_streamed_shell_retains_bonded_orientation(trr):
+    md = pytest.importorskip("mdtraj")
+    args, invoke = trr
+    args.pop("alignment")
+    args.pop("extract")
+    args.update(
+        orientation=[[1, 9]],
+        shell=dict(center=0, radius_nm=0.35),
+        sampling_tick_ps=1,
+        max_interval_ps=1,
+    )
+    times = np.arange(4)
+    x = np.zeros((4, 10, 3))
+    x[:, 0, 2] = 1.9
+    x[:, 1:, 2] = 0.1 + 0.14 * np.arange(9)
+    box = np.tile(2 * np.eye(3), (4, 1, 1))
+    box[:, 1, 0] = 0.35
+    for path, sl in zip(args["paths"], [slice(None, 3), slice(2, None)], strict=True):
+        with md.open(path, "w") as f:
+            f.write(x[sl], time=times[sl], step=times[sl], box=box[sl])
+    full = invoke()
+    assert full["orientation_cos_normal"] == [1, None]
+    streamed = invoke(dict(args, detail="density", chunk_frames=1))
+    assert streamed["orientation_cos_normal"] == full["orientation_cos_normal"]
+    assert streamed["orientation_time_cos_normal"] == [1, None]
+    assert streamed["orientation_vectors"] == dict(bond_graph_pairs=1, minimum_image_pairs=0)
+    assert (
+        invoke(dict(args, detail="density", resume_state=streamed["resume_state"]))["new_frames"]
+        == 0
+    )
+    args.pop("shell")
+    plain = dict(args, detail="density")
+    graph = plain.pop("molecules")
+    aliased = invoke(plain)
+    assert aliased["orientation_cos_normal"] == [-1, None]
+    # The previous stream had no image graph. It cannot seed bonded sums.
+    replay = invoke(dict(plain, molecules=graph, resume_state=aliased["resume_state"]))
+    assert replay["recovery"]["reason"] == "orientation_images_changed"
+    assert replay["orientation_cos_normal"] == [1, None]
+    # Two separate graphs must still use their relative nearest image.
+    fragments = [
+        dict(bonds=[[i, i + 1] for i in range(a, b)], masses_da=[12.0] * (b - a + 1))
+        for a, b in ((1, 4), (5, 9))
+    ]
+    split = invoke(dict(plain, molecules=fragments))
+    assert split["orientation_cos_normal"] == [-1, None]
+    mixed = invoke(dict(plain, molecules=graph, orientation=[[1, 9], [1, 0]]))
+    assert mixed["orientation_vectors"] == dict(bond_graph_pairs=1, minimum_image_pairs=1)
+    assert mixed["orientation_cos_normal"] == [0, None]

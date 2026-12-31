@@ -500,7 +500,7 @@ def tools() -> list[ToolSpec]:
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
-                        "description": "Directed pairs. Full analysis uses the reconstructed vector for endpoints in the same declared molecule; otherwise use the minimum image.",
+                        "description": "Directed pairs binned at the first atom. Full and density analyses use the reconstructed vector for endpoints in the same declared molecule; otherwise use the minimum image.",
                         "items": {**indices, "minItems": 2, "maxItems": 2},
                     },
                     "edges_nm": edges,

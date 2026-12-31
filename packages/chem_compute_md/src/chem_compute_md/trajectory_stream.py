@@ -868,6 +868,7 @@ def density(
     rdf_only=False,
     hbond_only=False,
     fit=None,
+    bonded_pairs=None,
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -1091,6 +1092,8 @@ def density(
     if elapsed_rdf:
         chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     strided_msd = lag is not None and stride > 1
+    if bonded_pairs is not None:
+        chunk = min(chunk, max(1, 100_000 // max(1, len(bonded_pairs.centers.indices))))
     if strided_msd or centers is not None:
         chunk = min(chunk, max(1, 100_000 // len(msd_ids)))
     settings = [_identity(topology), discard, stride, seed, options]
@@ -1128,6 +1131,9 @@ def density(
     if hbonds and "max_da_nm" in hbonds:
         config = hashlib.sha256(b"hydrogen_centered_v7:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
+    unbonded_config = config
+    if bonded_pairs is not None and bonded_pairs.locations:
+        config = hashlib.sha256(b"orientation_graph_v8:" + config.encode() + bonded_pairs.digest).hexdigest()
     state = dict(state or {})
     rebuilt = False
     if state:
@@ -1140,7 +1146,9 @@ def density(
     replay_reason = None
     if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] == separate_da_config:
+        if state["config"] == unbonded_config:
+            replay_reason = "orientation_images_changed"
+        elif state["config"] == separate_da_config:
             replay_reason = "hydrogen_images_changed"
         elif state["config"] == selected_image_config:
             replay_reason = "msd_images_before_stride"
@@ -1514,6 +1522,7 @@ def density(
                 validate_bins,
                 times=t[take] if elapsed_rdf else None,
                 orientation_times=t[take] if tick else None,
+                bonded_pairs=bonded_pairs,
                 rdf_sites=rdf_sites if rdf_only else None,
             )
         if standalone and tick:
@@ -1861,6 +1870,8 @@ def density(
     if options.get("orientation"):
         from .orientation_profile import publish
 
+        if bonded_pairs is not None:
+            result["orientation_vectors"] = bonded_pairs.policy
         publish(stats, result, options["orientation"])
     if observable_page is not None:
 

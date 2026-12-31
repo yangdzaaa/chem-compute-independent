@@ -36,9 +36,9 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 长分子跨周期边界时，`detail="full"` 同时给 `molecules`（连通的 `bonds` 和按原子下标升序的 `masses_da`）与 `alignment`。例如九原子链给完整的 1–2、2–3、…、8–9 键，拟合可只选 `[9,4,1,6]`。检查 `aligned.image_policy="bond_graph"`，与快照的 `whole_xyz_nm` 一致。按首个保留帧等权刚体拟合，RMSD 逐帧、RMSF 按所选原子顺序，均为 nm。同一分子内的 `orientation` 端点也沿键图还原，前提是每根键的最近镜像都正确。未声明或跨多个分子的拟合仍取相对首选原子的最近像，长分子可能折叠；跨分子的取向仍按每对最近像计算。
 
-界面取向例：在常规界面参数里加 `orientation=[[1,2]]`，以原子 1 所在的有符号层分箱，统计从 1 指向 2 的向量与 a×b 法向的夹角余弦。反转端点会同时改变方向和分箱锚点。流式 `detail="density"` 使用每对最近像，长链两端改用上文的全量键图；核对每份条件的 `orientation.pairs`、`vectors` 和表面选取。不把平均余弦当作平均角度。
+界面取向例：在常规界面参数里加 `orientation=[[1,2]]`，以原子 1 所在的有符号层分箱，统计从 1 指向 2 的向量与 a×b 法向的夹角余弦。反转端点会同时改变方向和分箱锚点。流式 `detail="density"` 和全量模式均可传上文的 `molecules` 键图还原长链的两端，未声明连通或跨分子时仍使用每对最近像；核对每份条件的 `orientation.pairs`、`vectors` 和表面选取。不把平均余弦当作平均角度。
 
-`profile_report` 自动保留各副本 `orientation.csv` 和取向散点（空箱无点），不混合副本。分母按向量帧数，包含未满块的帧；如给定有效时间格，可用 `profile_weighting="elapsed"` 按前一帧保持至下一帧的向量·ps 加权，末帧不外推。用 `saved_profiles` 及 `profile_edges_nm` 合并相邻整箱时，从余弦和与分母重算而非平均各箱余弦。旧版归档缺少分母，不能据此复原取向；有时间格的旧流式回执首次恢复可能从源文件重算（`orientation_time_missing`）。
+`profile_report` 自动保留各副本 `orientation.csv` 和取向散点（空箱无点），不混合副本。分母按向量帧数，包含未满块的帧；如给定有效时间格，可用 `profile_weighting="elapsed"` 按前一帧保持至下一帧的向量·ps 加权，末帧不外推。用 `saved_profiles` 及 `profile_edges_nm` 合并相邻整箱时，从余弦和与分母重算而非平均各箱余弦。旧版归档缺少分母，不能据此复原取向；有时间格的旧流式回执首次恢复可能从源文件重算（缺少时长为 `orientation_time_missing`，从最近像切换到键图为 `orientation_images_changed`）。
 
 只看构象而不分析表面时，XTC/TRR 用 `detail="alignment"`，给 `paths`、`topology`、`discard_ps`、`stride`、`alignment`，长链仍需 `molecules`。不填 `surface`、C/N、层边界或分块尺寸。建议明确 `step_interval`（原始帧之间积分步数），保留各副本自己的首个采样帧；重叠段须逐帧匹配，缺步应拆开分析。拟合按 `chunk_frames` 分批，检查点保留首帧、每原子的在线矩与完整时间/RMSD 列，不留整段坐标；和其他流式分析一样可用下文 `save_resume_state`、`resume_file` 续算。用报告中的 `max_rmsd_frame` 作为 `extract` 的零基采样序号，可按原种子和检查点回取该构型。报告自动带上述两项拟合曲线，至少保留两帧。
 

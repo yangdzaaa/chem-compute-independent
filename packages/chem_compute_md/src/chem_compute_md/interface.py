@@ -1391,7 +1391,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
             raise ValueError("single trajectory requires the resume_state for its own seed")
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
-        if "shell" in options:
+        bonded_pairs = None
+        if detail == "density" and options.get("orientation") and options.get("molecules"):
+            from .orientation_profile import BondedPairs
+
+            bonded_pairs = BondedPairs(
+                options["orientation"], options.pop("molecules"), top.n_atoms
+            )
+            if "shell" in options:
+                options["_shell_groups"] = bonded_pairs.groups
+        elif "shell" in options:
             options["_shell_groups"] = [
                 ids for ids, _, _ in _molecule_graphs(options.pop("molecules", []), top.n_atoms)
             ]
@@ -1440,6 +1449,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             rdf_only=rdf_only,
             hbond_only=hbond_only,
             fit=fit,
+            bonded_pairs=bonded_pairs,
         )
 
         if rdf_only:

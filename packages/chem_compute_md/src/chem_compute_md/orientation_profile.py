@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -13,6 +16,49 @@ from .double_layer import _bins
 from .interface_profile_statistics import Record, _merge_indices
 
 Array = NDArray[np.float64]
+
+
+class BondedPairs:
+    """Compile only the declared molecules joining an orientation's two endpoints."""
+
+    def __init__(self, pairs: list[list[int]], molecules: list[Record], atoms: int):
+        from .interface import _molecule_graphs
+        from .msd_sites import MolecularCenters
+
+        self.groups: list[list[int]] = []
+        self.locations: list[tuple[int, int, int]] = []
+        candidates: dict[int, list[tuple[int, int]]] = {}
+        for k, (a, b) in enumerate(pairs):
+            candidates.setdefault(a, []).append((k, b))
+
+        def selected() -> Iterator[tuple[list[int], Array, Any]]:
+            offset = 0
+            for ids, masses, graph in _molecule_graphs(molecules, atoms):
+                self.groups.append(ids)
+                hits = [(k, a, b) for a in ids for k, b in candidates.get(a, []) if b in graph]
+                if hits:
+                    lookup = {atom: offset + i for i, atom in enumerate(ids)}
+                    self.locations.extend((k, lookup[a], lookup[b]) for k, a, b in hits)
+                    yield ids, masses, graph
+                    offset += len(ids)
+
+        self.centers = MolecularCenters(selected())
+        self.digest = hashlib.sha256(
+            json.dumps(
+                [m["bonds"] if "bonds" in m else m["atom_index"] for m in molecules]
+            ).encode()
+        ).digest()
+        self.policy = dict(
+            bond_graph_pairs=len(self.locations),
+            minimum_image_pairs=len(pairs) - len(self.locations),
+        )
+
+    def apply(self, displacement: Array, xyz: Array, cell: Array, vectors: Any) -> None:
+        if not self.locations:
+            return
+        whole = self.centers.whole(xyz[:, self.centers.indices], cell, vectors)
+        pairs, left, right = zip(*self.locations, strict=True)
+        displacement[:, pairs] = whole[:, right] - whole[:, left]
 
 
 def accumulate(
