@@ -1,5 +1,6 @@
 """Collect production-bound alchemical windows, not just filenames from replayed plans."""
 
+import hashlib
 import shlex
 import subprocess
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from chem_compute_md.gromacs_request_plan import _gromacs_run_plan
 from packages.chem_compute_md.tests.test_gromacs_dhdl import _write
 from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import _project_collect
 
 from chem_compute_md import gromacs_runtime
 
@@ -31,8 +33,8 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
     states = [[1.0], [0.5], [0.0]]
     windows = []
     for i in [2, 0, 1]:
-        work = tmp_path / f"state-{i}"
-        work.mkdir()
+        work = tmp_path / "project" / f"state-{i}"
+        work.mkdir(parents=True)
         args = request(tmp_path, work)
         args["pipeline"]["seeds"] = [7]
         args.update(operation="collect", execute=True, execution_mode="assist", deffnm="fixed")
@@ -62,12 +64,28 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         xvg.write_text("\n".join(lines) + "\n")
         # Execute only the two real hash stamps, never gmx, submit, or remote transport.
         lines = replica["bash"].splitlines()
+        args["expected_input_identity"]["input.gro"]["sha256"] = hashlib.sha256(
+            (work / "input.gro").read_bytes()
+        ).hexdigest()
+        for stage in ("em", "nvt"):
+            prefix = f"r7_{stage}"
+            for ext in ("tpr", "gro", "processed.top"):
+                (work / f"{prefix}.{ext}").write_text(prefix)
+            text = mdp[stage].rstrip() + "\n"
+            if stage == "nvt":
+                text += "gen-seed = 7\n"
+            (work / f"{prefix}.mdp").write_text(text)
+            command = next(s for s in lines if s.endswith(f" > {prefix}.sha256"))
+            subprocess.run(["bash", "-ec", command], cwd=work, check=True)
         stamp = next(s for s in lines if s.endswith(f" > {base}.sha256"))
         for command in [stamp, lines[-1]]:
             subprocess.run(["bash", "-ec", command], cwd=work, check=True)
         collected = gromacs_runtime.md_engine_gromacs_run(args)
         assert collected["collection_performed"], collected.get("blockers")
-        fragment = collected["dhdl_inputs"]
+        project = _project_collect(args, work)
+        assert project["status"] == "collected"
+        fragment = project["dhdl_inputs"]
+        assert fragment == collected["dhdl_inputs"]
         assert fragment["gromacs_lambda_states"] == states
         (window,) = fragment["gromacs_dhdl_windows"]
         assert window["production"]["seed"] == 7 and window["state_index"] == i
@@ -78,8 +96,14 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         original = mdp["production"]
         mdp["production"] = original.replace("1 0.5 0", "1 0.4 0")
         assert "dhdl_inputs" not in gromacs_runtime.md_engine_gromacs_run(args)
+        assert "dhdl_inputs" not in _project_collect(args, work)
         mdp["production"] = original
+        original_xvg = xvg.read_bytes()
+        xvg.write_bytes(original_xvg + b"\n")
+        assert "dhdl_inputs" not in _project_collect(args, work)
+        xvg.write_bytes(original_xvg)
         (work / f"{base}.tpr").write_text("changed")
+        assert "dhdl_inputs" not in _project_collect(args, work)
         assert "dhdl_inputs" not in gromacs_runtime.md_engine_gromacs_run(args)
 
     def call(method, **changes):

@@ -38,6 +38,15 @@ def binding(window: JsonDict, states: Sequence[Sequence[float]], components: Seq
 
 
 def handoff(pipeline: JsonDict, collected: dict[str, str], stdout: str) -> JsonDict:
+    observed = re.findall(
+        r"^DHDL_INPUT ([0-9]+) ([0-9a-f]{64}) ([0-9a-f]{64})$", stdout, re.MULTILINE
+    )
+    return from_receipts(pipeline, collected, observed)
+
+
+def from_receipts(
+    pipeline: JsonDict, collected: dict[str, str], observed: Sequence[tuple[str, str, str]]
+) -> JsonDict:
     source = pipeline["alchemical_output"]
     unavailable = dict(
         dhdl_handoff_note="No verified fixed-state DHDL handoff. Check production MDP, TPR, outputs and input receipts separately."
@@ -49,9 +58,6 @@ def handoff(pipeline: JsonDict, collected: dict[str, str], stdout: str) -> JsonD
     states = [list(row) for row in zip(*schedule.values(), strict=True)]
     if not 2 <= len(states) <= 128 or len({tuple(s) for s in states}) != len(states):
         return unavailable
-    observed = re.findall(
-        r"^DHDL_INPUT ([0-9]+) ([0-9a-f]{64}) ([0-9a-f]{64})$", stdout, re.MULTILINE
-    )
     rows = []
     empty = hashlib.sha256(b"").hexdigest()
     for replica in pipeline["replicas"]:

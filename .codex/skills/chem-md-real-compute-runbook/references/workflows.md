@@ -606,7 +606,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 从集群回收原始 XVG 后，给出 `gromacs_lambda_states` 和各文件的 `state_index`。状态索引按 GROMACS 运行输入顺序，向量数值和分量顺序与 XVG 显示的标签一致。工具核对温度、采样态和外态列，并保留文件 SHA-256 和实际时间范围。可用原生标记的单分量导数或完整的多分量导数接 TI。BAR 需要每对相邻窗两个方向的外态能量列，返回逐对估计和区间，跨窗总误差需另评共享样本的协方差。MBAR 需要每个采样窗都能回评所有状态，通常使用 `calc-lambda-neighbors=-1`。同温、同系综和相同压强设定下，每帧共同的能量基线在态间相消。核对集群各窗的拓扑、热力学条件和重启来源。 [GROMACS 2022 MDP 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
 
-**由固定态流水线回收。** 每个 λ 状态在独立工作目录用原生产参数调用 `md_engine_gromacs_run` 的 `collect`。如果输出有 `dhdl_inputs`，它是**单个状态**的一组窗口。输入清单中的 MDP 摘要须匹配本次生产参数，TPR 须匹配回收摘要，XVG 须匹配该副本的输出清单。缺清单、启用 PLUMED、退火等情形不自动交接。回收摘要不等于本地已下载或已核对拓扑与哈密顿量。
+**由固定态流水线回收。** 每个 λ 状态在独立工作目录用原生产参数调用 `md_engine_gromacs_run` 的 `collect`。普通项目的 `chem_compute_project_collect` 也可直接使用已验的输入与生产回执，XVG 相对本次返回的 `workdir`，无需再下载。如果输出有 `dhdl_inputs`，它是**单个状态**的一组窗口。输入清单中的 MDP 摘要须匹配本次生产参数，TPR 须匹配回收摘要，XVG 须匹配该副本的输出清单。缺清单、启用 PLUMED、退火等情形不自动交接。回收摘要不等于本地已下载或已核对拓扑与哈密顿量。
 
 把各目录原始 XVG 转到同一项目不同子目录后，用一份相同的 `gromacs_lambda_states`，合并各状态的 `gromacs_dhdl_windows` 列表，只在各 `path` 前加本地子目录，保留 `expected_sha256`、`production` 和 `production_binding_sha256`。给 `md_analysis_free_energy` 加 `project_root`、`method` 和实测文件声明的 `temperature_k`。工具逐份核对 XVG、状态编号、分量名及完整路径顺序；不拼接带此绑定的文件。TI/BAR 每态选一条，MBAR 只有在确认同态窗口确为独立重复后才分别补 `replica_id`，种子号本身不能证明独立性。
 

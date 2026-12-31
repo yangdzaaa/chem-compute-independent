@@ -170,6 +170,7 @@ def project_handoff(
             seed, code = map(int, line.split())
             exits[seed] = code if seed not in exits else None
     coordinate = pipeline["coordinate"]
+    stamps: list[tuple[str, str, str]] = []
     for seed in pipeline["seeds"]:
         base = f"r{seed}_"
         for stage, expected in (
@@ -184,10 +185,20 @@ def project_handoff(
                 },
             ),
         ):
-            for n, line in enumerate(lines(f"{base}{stage}.sha256"), 1):
+            records = lines(f"{base}{stage}.sha256")
+            for n, line in enumerate(records, 1):
                 match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
                 if match and expected.get(n) == match[2]:
                     observed[(seed, stage, n)] = [match[1]]
+            if (
+                stage == "production"
+                and len(records) == 5
+                and all(re.fullmatch(r"([0-9a-f]{64})  (\S+)", text) for text in records)
+            ):
+                tpr = observed.get((seed, stage, 1))
+                mdp = observed.get((seed, stage, 2))
+                if tpr and mdp:
+                    stamps.append((str(seed), tpr[0], mdp[0]))
         for line in lines(f"{base}production.trajectory.sha256"):
             if match := re.fullmatch(r"([0-9a-f]{64})  (\S+)", line):
                 bound.setdefault((seed, match[2]), []).append(match[1])
@@ -195,6 +206,23 @@ def project_handoff(
     result = handoff(
         workflow["interface_inputs"], pipeline, observed, collected, exits, bound, expected_gro
     )
+    if workflow.get("alchemical_output"):
+        from .gromacs_dhdl_handoff import from_receipts
+
+        if result["interface_exclusions"] or any(
+            collected.get(replica["dhdl_path"]) is None
+            or bound.get((replica["seed"], replica["dhdl_path"]))
+            != [collected[replica["dhdl_path"]]]
+            for replica in workflow["replicas"]
+        ):
+            stamps = []
+        result.update(from_receipts(workflow, collected, stamps))
+        if "dhdl_inputs" in result:
+            result["dhdl_handoff_note"] = (
+                "One sampled state only. XVG paths are relative to this collected workdir. "
+                "When combining compatible schedules, keep each digest and use paths under "
+                "the common project root. A seed alone does not establish independence."
+            )
     if pipeline.get("collect_current"):
         current_rows: list[JsonDict] = []
         skipped = []
