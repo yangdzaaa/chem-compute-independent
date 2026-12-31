@@ -390,6 +390,30 @@ def test_workflow_completion_targets_original_thread_and_waits_for_ack(
     assert final["outcome"] == pending["outcome"]
 
 
+def test_detached_workflow_bootstraps_release_before_checking_checkpoint(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from _mcp_test_helpers import portable_test_binding
+
+    binding = portable_test_binding()
+    root = binding[1] if binding else Path(__file__).resolve().parents[3]
+    worker = root / "tools" / "mcp" / "project_worker.py"
+    # An installed launcher has no checkout on PYTHONPATH. A mismatch must
+    # still reach the version guard, without executing a calculation.
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(json.dumps({"status": "ready", "source_sha256": "unrelated"}))
+    completed = subprocess.run(
+        [sys.executable, "-IB", str(worker), str(tmp_path)], cwd=tmp_path,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(checkpoint.read_text())
+    assert result["status"] == "blocked" and result["error"] == "worker_source_changed"
+
+
 def test_stdio_workflow_acknowledges_only_its_own_local_screening(project, screening_arguments):
     import shutil
     import time

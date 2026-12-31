@@ -17,6 +17,12 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":
+    # A managed launcher's sys.path isn't inherited by the detached Python
+    # process. Resolve its own release before importing any project package.
+    _entry = Path(__file__).resolve()
+    sys.path[:0] = [str(_entry.parent), *map(str, sorted(_entry.parents[2].glob("packages/*/src")))]
+
 from chem_compute_ops.task_record_storage import TASK_DIRECTORY
 
 
@@ -1105,9 +1111,6 @@ def run(directory):
 
 
 def _run_locked(directory):
-    repo = Path(__file__).resolve().parents[2]
-    for source in repo.glob("packages/*/src"):
-        sys.path.insert(0, str(source))
     from mcp_execution_ports import run_process, run_remote_process
     from project_host import project_task_tools, shared_project_action
 
