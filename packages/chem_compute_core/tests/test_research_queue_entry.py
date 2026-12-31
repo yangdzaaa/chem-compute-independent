@@ -327,6 +327,124 @@ def test_workflow_completion_reuses_existing_codex_delivery_receipt(project, mon
     assert "workflow_id=notify" in deliveries[0][5]
 
 
+@pytest.mark.parametrize(("mode", "transport"), [(None, "steered"), ("direct", "steered"), ("queue", "queued")])
+def test_workflow_completion_targets_original_thread_and_waits_for_ack(
+    project, screening_arguments, monkeypatch, mode, transport,
+):
+    import json
+
+    server = _fresh_server(monkeypatch)
+    from project_monitor_values import sdk_monitor_thread_binding
+    from project_worker import (
+        _record_workflow_completion,
+        atomic_json,
+        workflow_control,
+        workflow_directory,
+    )
+
+    calls = []
+
+    def deliver(thread, message, status):
+        calls.append((thread, message))
+        return {"status": status}
+
+    monkeypatch.setattr("project_monitor_config._codex_cli_path", lambda: "not-executed")
+    monkeypatch.setattr("project_monitor_delivery.send_direct", lambda t, m, _i: deliver(t, m, "steered"))
+    monkeypatch.setattr("project_monitor_delivery._queue", lambda b, m, _d: deliver(b["thread_id"], m, "queued"))
+    key = {"project_root": str(project), "workflow_id": "notify"}
+    create = dict(key, action="create", execute=True, max_seconds=60, recipe_batch={
+        "recipe_id": screening_arguments["recipe_id"], "shared_inputs": screening_arguments["recipe_inputs"],
+        "items": [{}],
+    })
+    if mode:
+        create["monitor_options"] = {"delivery_mode": mode}
+    with sdk_monitor_thread_binding("original"):
+        receipt = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_workflow", server.build_tools("compute"), create,
+            execution_mode="assist",
+        )
+    assert receipt["payload"]["status"] == "created", receipt
+    directory = workflow_directory(key)
+    state = json.loads((directory / "state.json").read_text())
+    state.update(status="completed")
+    atomic_json(directory / "state.json", state)
+    _record_workflow_completion(directory, state)
+    pending = workflow_control(key)["completion"]
+    assert pending["delivery_status"] == transport
+    assert pending["awaiting_acknowledgement"] and pending["wake_count"] == 0
+    assert len(calls) == 1 and calls[0][0] == "original" and pending["event_id"] in calls[0][1]
+    args = dict(key, action="acknowledge", event_ids=[pending["event_id"]])
+    for thread in (None, "unrelated"):
+        with sdk_monitor_thread_binding(thread), pytest.raises(ValueError, match="thread_mismatch"):
+            workflow_control(args)
+    with sdk_monitor_thread_binding("original"):
+        with pytest.raises(ValueError, match="event_id"):
+            workflow_control(dict(args, event_ids=["other"]))
+        for _ in range(2):
+            assert workflow_control(args)["status"] == "acknowledged"
+    (directory / "completion.json").unlink()
+    _record_workflow_completion(directory, state)
+    final = workflow_control(key)["completion"]
+    assert final["delivery_status"] == "acknowledged" and final["transport_status"] == transport
+    assert final["wake_count"] == len(calls) == 1 and not final["awaiting_acknowledgement"]
+    assert final["outcome"] == pending["outcome"]
+
+
+def test_stdio_workflow_acknowledges_only_its_own_local_screening(project, screening_arguments):
+    import shutil
+    import time
+
+    from _mcp_test_helpers import initialize_mcp, mcp_request, skill_example, start_mcp_server
+    from jsonschema import validate
+    from test_project_local_native import _discover
+
+    stub = shutil.which("true")
+    if not stub:
+        pytest.skip("needs the local no-op queue executable")
+    name = "chem_compute_project_workflow"
+    key = {"project_root": str(project), "workflow_id": "screen"}
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(project.parent / "evidence"),
+        "CODEX_APP_RUNTIME_CLI_PATH": stub, "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "", "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA": "",
+    }
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        schema = _discover(server, [name])[name]
+
+        def call(arguments, thread="thread.screen"):
+            validate(arguments, schema)
+            response = mcp_request(server, {
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments, "_meta": {"threadId": thread}},
+            })
+            return response["result"]["structuredContent"]
+
+        request = dict(key, action="create", execute=True, max_seconds=60, poll_seconds=1,
+                       start_on_create=True, monitor_options={"delivery_mode": "queue"},
+                       recipe_batch={"recipe_id": screening_arguments["recipe_id"],
+                                     "shared_inputs": screening_arguments["recipe_inputs"], "items": [{}]})
+        launched = call(request)
+        assert launched["status"] == "started", launched
+        until = time.monotonic() + 30
+        while True:
+            result = call(dict(key, action="status"))
+            if (result.get("completion") or {}).get("delivery_status") == "queued":
+                break
+            assert time.monotonic() < until, result
+            time.sleep(0.25)
+        assert result["workflow"]["branches"][0]["result"]["status"] == "completed"
+        completion = result["completion"]
+        assert completion["wake_count"] == 0 and completion["awaiting_acknowledgement"]
+        ack = skill_example("chem-real-compute-orchestration", name, case="acknowledge_workflow_completion")
+        ack.update(key, event_ids=[completion["event_id"]])
+        assert call(ack, "thread.other")["status"] != "acknowledged"
+        assert call(ack)["status"] == "acknowledged"
+        after = call(dict(key, action="status"))["completion"]
+        assert after["event_id"] == completion["event_id"] and after["wake_count"] == 1
+        assert after["delivery_status"] == "acknowledged" and after["transport_status"] == "queued"
+
+
 def test_workflow_create_starts_once_through_public_mcp(project, screening_arguments, monkeypatch):
     import time
 

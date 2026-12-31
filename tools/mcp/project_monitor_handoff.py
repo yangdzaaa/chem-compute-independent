@@ -16,7 +16,9 @@ from pathlib import Path
 
 from chem_mcp_shared import JsonDict
 
-OFFER_SECONDS = 8
+# A desktop tool result can arrive after model and tool latency, even for
+# short local tasks. Keep the wait bounded and below the CLI send timeout.
+OFFER_SECONDS = 25
 _MAX_BYTES = 65536
 
 

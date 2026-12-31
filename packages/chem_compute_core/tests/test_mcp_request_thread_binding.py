@@ -429,6 +429,13 @@ def test_sdk_handler_propagates_metadata_through_compute_router(monkeypatch):
     )
 
     assert captured["arguments"]["arguments"]["codex_thread_id"] == "thread.host"
+    update = {"action": "update", "monitor_id": "one", "delivery_mode": "direct"}
+    anyio.run(
+        load_mcp_module("mcp_sdk_requests")._handle_sdk_call_tool, app, "compute",
+        {"chem_compute_call_tool": SimpleNamespace(input_schema={})}, "chem_compute_call_tool",
+        {"server": "compute", "tool": "chem_compute_background_monitor", "arguments": dict(update)},
+    )
+    assert captured["arguments"]["arguments"] == update
 
 
 @pytest.mark.anyio

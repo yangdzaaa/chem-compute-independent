@@ -446,10 +446,14 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 ```
 
 直发需要持有原会话的 [Codex App Server](https://developers.openai.com/codex/app-server/) 支持本机连接。
-没有可用控制套接字时，worker 短暂等待该会话的下一条 Chem Compute MCP 回执，可在附加文字块内带回提醒。
+没有可用控制套接字时，worker 最多等待 25 秒，可在该会话的下一条 Chem Compute MCP 回执内用附加文字块带回提醒。
 若没有对应回执，或直发在写入前明确失败，才降级排队。长任务既没有可用控制连接也没有 MCP 往返时，提醒仍可能延迟。见[安装说明](MCP_PORTABLE_INSTALL.md#监控与原会话连接)。
 
-在 `status` 里核对 `monitor.last_wakeup` 和 `recent_wakeups` 的 `route`、`transport`、`fallback_reason` 和事件 ID。
+创建独立后台工作流时，`chem_compute_project_workflow` 也按 `monitor_options.delivery_mode` 投递整条流程的结束提醒。
+用同一工具的 `action=status` 核对 `completion` 和各分支结果，再在原会话用 `action=acknowledge`、原 `project_root`、`workflow_id` 和 `event_ids=[completion.event_id]` 确认。
+流程确认不代替各作业的监控确认，也不会启动或重提计算。
+
+在监控的 `status` 里核对 `monitor.last_wakeup` 和 `recent_wakeups` 的 `route`、`transport`、`fallback_reason` 和事件 ID。
 投递记录的 `queued`、`steered`、`started` 分别表示已入队、已追加到活动轮次、已在原会话启动新轮次。
 `failed` 表示明确失败，可按原重试上限处理。请求发出后丢失应答、worker 在记录中途退出或通过 MCP 回执带回但尚未确认时，按 `uncertain` 处理，禁止盲目重发。
 `monitor.awaiting_acknowledgement` 标记待处理事件。按消息中的 `event_ids` 调用 `action="events"`，核实并处理后，使用相同项目和监控 ID 调用 `action="acknowledge"`，仅列出实际处理的 ID。

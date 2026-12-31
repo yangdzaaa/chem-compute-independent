@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 import time
 import uuid
@@ -9,6 +10,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+import monitor_storage
 from chem_mcp_shared import JsonDict
 from monitor_notifications import (
     DIRECT_EVENTS,
@@ -33,6 +35,7 @@ from project_monitor_values import (
     WAKEUP_TIMEOUT_SECONDS,
     _parse_utc_timestamp,
     _utc_now,
+    current_sdk_monitor_thread,
 )
 
 
@@ -53,7 +56,9 @@ def _codex_wakeup_message(
     return readable_wakeup({**state, "monitor_id": monitor_id, "project_root": project_root}, events)
 
 
-def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | None:
+def _dispatch_pending_wakeups(
+    directory: Path, state: JsonDict, *, event_id: str | None = None,
+) -> JsonDict | None:
     binding = state.get("codex_wakeup")
     if not isinstance(binding, dict) or not binding.get("enabled"):
         return None
@@ -74,6 +79,7 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
             event
             for event in history
             if not event.get("handled")
+            and (event_id is None or event.get("event_id") == event_id)
             and event.get("event_type") in wake_on
             and event.get("event_id")
             and (event.get("notification") or {}).get("eligible", True)
@@ -300,11 +306,43 @@ def _finish_delivery_if_settled(
     return outcome
 
 
+def acknowledge_events(
+    directory: Path, state: JsonDict, event_ids: list[str], *, workflow: bool = False,
+) -> None:
+    """Acknowledge only existing events on the original binding, without triggering a send."""
+    thread = current_sdk_monitor_thread()
+    bound = (state.get("codex_wakeup") or {}).get("thread_id")
+    original = (state.get("sdk_resume_binding") or {}).get("thread_id")
+    if ((original and (thread != original or bound != original)) or (thread and bound and thread != bound)
+            or (workflow and (not bound or thread != bound))):
+        raise ValueError("monitor_acknowledge_thread_mismatch")
+    legacy_worker = not workflow and monitor_storage.legacy_worker_storage(directory)
+    with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "handled.lock"):
+        known = {str(item.get("event_id")): item for item in _load_events(directory, event_ids=event_ids)}
+        if set(event_ids) - known.keys():
+            raise ValueError("monitor_event_id_unknown")
+        for event_id in event_ids:
+            event = known[event_id]
+            if not event.get("handled"):
+                event.update(handled=True, handled_at=_utc_now(), delivery_status="acknowledged")
+                if thread:
+                    event["acknowledged_by_thread_id"] = thread
+                monitor_storage.write(directory, "event:" + event["event_id"], event)
+                if legacy_worker:
+                    with (directory / "handled.jsonl").open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps({
+                            "event_id": event["event_id"], "handled_at": event["handled_at"],
+                        }) + "\n")
+
+
 def _refresh_notification_delivery(
     directory: Path, state: JsonDict, *, history: list[JsonDict] | None = None,
+    event_id: str | None = None,
 ) -> list[JsonDict]:
     """Project explicit acknowledgements without replacing the transport evidence."""
     attempts = _latest_attempts(directory)
+    if event_id is not None:
+        attempts = [row for row in attempts if event_id in (row.get("event_ids") or [])]
     if history is None:
         selected = {eid for row in attempts if row.get("status") != "failed" for eid in row.get("event_ids", [])}
         history = _load_events(directory, limit=None, event_ids=sorted(selected)) if selected else []

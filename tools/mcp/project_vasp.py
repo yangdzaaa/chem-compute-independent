@@ -1945,7 +1945,9 @@ def _project_vasp_action_tools(actions):
                 {
                     **common,
                     "workflow_id": {"type": "string"},
-                    "action": {"type": "string", "enum": ["create", "start", "status", "pause_submissions", "pause_local", "stop_local", "resume", "stop"]},
+                    "action": {"type": "string", "enum": ["create", "start", "status", "acknowledge", "pause_submissions", "pause_local", "stop_local", "resume", "stop"]},
+                    "event_ids": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string", "minLength": 1},
+                                  "description": "For acknowledge, the single completion.event_id handled on the original workflow thread. No stage is started."},
                     "start_on_create": {"type": "boolean", "description": "Start the saved workflow in the same call as create with execute=true. Identical retries reuse the checkpoint and deadline."},
                     "branches": {"type": "array", "items": {"type": "object"}},
                     "plan_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": {"type": "string"}, "description": "Exact existing queue-backed research plans, initialized with execute=true and dispatch_limit=0. Reuses saved stages and submission receipts."},

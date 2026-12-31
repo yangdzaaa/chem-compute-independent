@@ -862,11 +862,19 @@ Pass the mode at the top level on start or update. An update never restarts a jo
 ```
 
 Direct targets the original active turn (`steered`) or starts a turn in the same idle thread (`started`).
-Without a control socket, a matching MCP response can carry an extra alert text block. Check the original
+Without a control socket, a matching MCP response within 25 seconds can carry an extra alert text block. Check the original
 event IDs before acting. If no message was sent, the worker can fall back to `queued`. Check
 `monitor.last_wakeup` for transport, fallback reason and resume warning. For `uncertain`, reconcile on
 the bound thread and never resend blindly. Only a fully acknowledged batch increases `wake_count`.
 Use `action=acknowledge` with the same project, monitor and only the IDs actually handled.
+For a detached workflow's own completion, set `monitor_options.delivery_mode` when creating the workflow.
+Check `completion` and the branch results with `chem_compute_project_workflow(action=status)`.
+In the original thread, acknowledge the single `completion.event_id` on the same workflow, separately from job events.
+
+```json mcp=chem_compute_project_workflow case=acknowledge_workflow_completion
+{"action":"acknowledge","project_root":"/project","workflow_id":"screen","event_ids":["completion-event-id"]}
+```
+
 Wake messages start with readable Chinese facts and a next step; retain tool hints and exact references below.
 `status` exposes `sampled_count`, `suppressed_event_count`, `wake_count`, `last_sampled_at`, `last_notified_at`,
 `effective_notification_profile`, and `latest_snapshot_ref`. Suppression counts cover the most recent retained 10,000

@@ -13,7 +13,7 @@ import monitor_storage
 from chem_mcp_shared import JsonDict
 from monitor_notifications import NOTIFICATION_FIELDS, validate_delivery_mode
 from project_monitor_config import _monitor_directory, _validated_start
-from project_monitor_delivery import _refresh_notification_delivery
+from project_monitor_delivery import _refresh_notification_delivery, acknowledge_events
 from project_monitor_process import (
     _finalize_requested_stop,
     _refresh_worker_state,
@@ -436,29 +436,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             "can_promote_to_success": False,
         }
     if action == "acknowledge":
-        thread = current_sdk_monitor_thread()
-        bound = (state.get("codex_wakeup") or {}).get("thread_id")
-        original = (state.get("sdk_resume_binding") or {}).get("thread_id")
-        if (original and (thread != original or bound != original)) or (thread and bound and thread != bound):
-            raise ValueError("monitor_acknowledge_thread_mismatch")
-        legacy_worker = monitor_storage.legacy_worker_storage(directory)
         event_ids = _event_ids(arguments)
-        with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "handled.lock"):
-            known = {str(item.get("event_id")): item for item in _load_events(directory, event_ids=event_ids)}
-            if set(event_ids) - known.keys():
-                raise ValueError("monitor_event_id_unknown")
-            for event_id in event_ids:
-                event = known[event_id]
-                if not event.get("handled"):
-                    event.update(handled=True, handled_at=_utc_now(), delivery_status="acknowledged")
-                    if thread:
-                        event["acknowledged_by_thread_id"] = thread
-                    monitor_storage.write(directory, "event:" + event["event_id"], event)
-                    if legacy_worker:
-                        with (directory / "handled.jsonl").open("a", encoding="utf-8") as handle:
-                            handle.write(json.dumps({
-                                "event_id": event["event_id"], "handled_at": event["handled_at"],
-                            }) + "\n")
+        acknowledge_events(directory, state, event_ids)
         return {"status": "acknowledged", "monitor_id": monitor_id, "event_ids": event_ids}
     if action == "stop":
         with _file_lock(directory / "recovery.lock"):

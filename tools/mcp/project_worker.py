@@ -131,6 +131,9 @@ def workflow_control(arguments):
 
         mode = require_project_execution_mode(arguments)
     if action == "create":
+        from monitor_notifications import validate_delivery_mode
+
+        delivery_mode = validate_delivery_mode(arguments.get("monitor_options", {}).get("delivery_mode", "auto"))
         branches = arguments.get("branches") or []
         plan_ids = arguments.get("plan_ids")
         recipe_batch = arguments.get("recipe_batch")
@@ -206,7 +209,7 @@ def workflow_control(arguments):
         if arguments.get("execute") is not True:
             return {
                 "status": "planned", "branches": rows, "max_seconds": seconds,
-                "start_on_create": start_on_create,
+                "start_on_create": start_on_create, "delivery_mode": delivery_mode,
             }
         plan = {
             "version": 1,
@@ -224,11 +227,16 @@ def workflow_control(arguments):
             } if research_batch else {}),
         }
         from project_background import current_sdk_monitor_thread
+        from project_monitor_codex import control_socket
         from project_monitor_config import _codex_cli_path
 
         thread = current_sdk_monitor_thread()
-        if thread and (cli := _codex_cli_path()):
-            plan["codex_wakeup"] = {"enabled": True, "thread_id": thread, "cli_path": cli}
+        cli = _codex_cli_path() if thread else None
+        if thread and (cli or (delivery_mode == "direct" and control_socket() is not None)):
+            plan["codex_wakeup"] = {
+                "enabled": True, "thread_id": thread, "cli_path": cli, "delivery_mode": delivery_mode,
+            }
+            plan["sdk_resume_binding"] = {"thread_id": thread}
         if not start_on_create:
             directory.mkdir(parents=True, exist_ok=False)
             atomic_json(directory / "state.json", plan)
@@ -257,6 +265,16 @@ def workflow_control(arguments):
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("workflow_not_found")
     state = json.loads((directory / "state.json").read_text())
+    if action == "acknowledge":
+        from project_monitor_delivery import acknowledge_events
+
+        completion = workflow_completion(directory, state)
+        if (not completion or arguments.get("event_ids") != [completion["event_id"]]
+                or completion["resume"]["arguments"]["project_root"] != str(project_root)):
+            raise ValueError("workflow_completion_event_id_mismatch")
+        acknowledge_events(directory, state, arguments["event_ids"], workflow=True)
+        return {"status": "acknowledged", "workflow_id": arguments["workflow_id"],
+                "event_ids": arguments["event_ids"]}
     if action == "status":
         heartbeat_path = directory / "heartbeat.json"
         heartbeat = json.loads(heartbeat_path.read_text()) if heartbeat_path.exists() else None
@@ -268,10 +286,27 @@ def workflow_control(arguments):
         recovery_path = directory / "recovery.json"
         recovery = json.loads(recovery_path.read_text()) if recovery_path.is_file() else None
         completion_path = directory / "completion.json"
-        completion = (
-            json.loads(completion_path.read_text()) if completion_path.is_file()
-            else workflow_completion(directory, state)
-        ) if state["status"] not in {"running", "ready"} else None
+        completion = workflow_completion(directory, state)
+        if completion and state.get("codex_wakeup"):
+            from project_monitor_delivery import _refresh_notification_delivery
+
+            view: dict[str, Any] = {}
+            attempts = _refresh_notification_delivery(directory, view, event_id=completion["event_id"])
+            for key in ("delivery_status", "awaiting_acknowledgement", "wake_count", "last_acknowledged_at"):
+                completion[key] = view[key]
+            if attempts:
+                last = attempts[-1]
+                completion["transport_status"] = last.get("transport_status", last["status"])
+                for key in ("delivery_mode", "transport", "fallback_reason", "resume_warning", "turn_id"):
+                    if key in last:
+                        completion[key] = last[key]
+            elif completion_path.is_file():
+                saved = json.loads(completion_path.read_text())
+                if saved.get("event_id") == completion["event_id"] and saved.get("delivery_status"):
+                    completion["delivery_status"] = saved["delivery_status"]
+                    completion["awaiting_acknowledgement"] = saved["delivery_status"] in {
+                        "queued", "steered", "started", "attempting", "uncertain",
+                    }
         return {
             "status": "ok", "workflow": state,
             "stop_requested": (directory / "stop").exists(),
@@ -377,7 +412,7 @@ def _start_workflow(directory, *, repeat_create=False):
             "side_effects_executed": True}
 
 
-def workflow_completion(directory, state):
+def workflow_completion(directory: Path, state: dict[str, Any]) -> dict[str, Any] | None:
     if state["status"] not in {"completed", "finished_with_blocks", "blocked", "stopped", "expired"}:
         return None
     workflow_id = directory.parent.name
@@ -412,7 +447,9 @@ def workflow_completion(directory, state):
     }
 
 
-def _record_workflow_completion(directory, state):
+def _record_workflow_completion(directory: Path, state: dict[str, Any]) -> None:
+    from monitor_notifications import SUBMITTED
+
     completion = workflow_completion(directory, state)
     if completion is None:
         return
@@ -422,7 +459,7 @@ def _record_workflow_completion(directory, state):
         if saved.get("event_id") == completion["event_id"]:
             completion = saved
     atomic_json(path, completion)
-    if not state.get("codex_wakeup") or completion.get("delivery_status") in {"queued", "uncertain"}:
+    if not state.get("codex_wakeup") or completion.get("delivery_status") in SUBMITTED | {"uncertain", "acknowledged"}:
         return
     from project_monitor_delivery import _dispatch_pending_wakeups
     from project_monitor_store import _append_event, _load_wakeup_receipts
@@ -440,8 +477,10 @@ def _record_workflow_completion(directory, state):
         "monitor_id": "workflow." + directory.parent.name,
         "project_root": completion["resume"]["arguments"]["project_root"],
         "codex_wakeup": state["codex_wakeup"],
-        "settings": {"wake_on": ["workflow_finished"]},
-    })
+        "sdk_resume_binding": state.get("sdk_resume_binding"),
+        "settings": {"wake_on": ["workflow_finished"],
+                     "delivery_mode": state["codex_wakeup"].get("delivery_mode", "queue")},
+    }, event_id=completion["event_id"])
     if result is None:
         result = next(
             (entry for entry in reversed(_load_wakeup_receipts(directory))

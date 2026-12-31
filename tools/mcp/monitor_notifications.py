@@ -311,7 +311,9 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
             f"工作流 {reference['workflow_id']} {outcome}。\n"
             f"使用 {details['resume']['tool']} 查询阶段回执和后续操作。\n"
             f"project_root={reference['project_root']}\nworkflow_id={reference['workflow_id']}\n"
-            f"event_id={events[0]['event_id']}"
+            f"event_id={events[0]['event_id']}\n"
+            "处理后在原会话用 chem_compute_project_workflow(action=acknowledge) 确认。"
+            "沿用 project_root、workflow_id，将该 event_id 放入 event_ids 数组。"
         )
     settings = state.get("settings") or {}
     name = settings.get("display_name") or Path(state.get("project_root") or "计算项目").name

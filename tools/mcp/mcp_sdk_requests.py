@@ -187,7 +187,7 @@ def _sdk_request_thread_binding(
 ) -> tuple[str | None, JsonDict | None]:
     """Resolve a wakeup target from this request, never from shared process state."""
     if canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS and not (
-        canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
+        canonical_tool == "chem_compute_project_workflow" and arguments.get("action") in ("create", "acknowledge")
     ):
         return None, None
     host_thread_id, error = _host_thread(app)
@@ -415,7 +415,10 @@ async def _handle_sdk_call_tool(
         and call_arguments.get("action") != "start"
     ):
         call_arguments["codex_thread_id"] = thread_id
-    elif nested_arguments is not None and binding_tool in _REQUEST_CONTEXT_BINDING_TOOLS:
+    elif nested_arguments is not None and binding_tool in _REQUEST_CONTEXT_BINDING_TOOLS and not (
+        binding_tool == "chem_compute_background_monitor"
+        and nested_arguments.get("action", "start") != "start"
+    ):
         nested_arguments["codex_thread_id"] = thread_id
         call_arguments["arguments"] = nested_arguments
 
