@@ -66,14 +66,30 @@ def conformer_input(candidate: dict[str, Any], settings: dict[str, Any]) -> str:
         raise ValueError("invalid_orca_charge_or_multiplicity")
     if "spin_multiplicity" in candidate and state_value(candidate["spin_multiplicity"]) != mult:
         raise ValueError("conflicting_spin_multiplicity")
+    frozen = candidate.get("frozen_coordinates")
+    geometry = ""
+    if frozen:
+        if re.search(r"(?i)%geom\b", settings["keywords"]):
+            raise ValueError("candidate_conflicting_orca_geom")
+        directives = [
+            "    { " + item["kind"] + " " + " ".join(map(str, item["deck_atom_indices"])) + " C }"
+            for item in frozen
+        ]
+        geometry = "\n".join(["%geom", "  Constraints", *directives, "  end", "end", ""])
     text = (
-        f"! {settings['keywords']}\n%pal nprocs {cores} end\n%maxcore {memory}\n"
+        f"! {settings['keywords']}\n%pal nprocs {cores} end\n%maxcore {memory}\n{geometry}"
         f"# {candidate['candidate_id']}\n* xyz {charge} {mult}\n"
         f"{candidate['coordinates']}\n*\n"
     )
     audit = audit_input(text)
     if audit["blockers"]:
         raise ValueError(",".join(audit["blockers"]))
+    if frozen and (
+        not audit["optimization_requested"] or not audit["constraints_requested"]
+        or audit["frequency_requested"] or audit["irc_requested"]
+        or set(audit["keywords"].lower().split()) & {"sp", "copt"}
+    ):
+        raise ValueError("candidate_orca_internal_coordinate_opt_required")
     if audit["input_length_unit"] == "bohr":
         # Candidate and IRC geometries are supplied in angstrom irrespective of route.
         parsed = inspect_input(text)

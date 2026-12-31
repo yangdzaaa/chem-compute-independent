@@ -516,6 +516,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **先看构象再选输入**：在 `conformer_inputs` 的 `parameters` 加 `"review_only":true,"preview_scene":{"frame_indices":[3,0],"coordinate":[0,1,2,3]}`（如丁烷）。`frame_indices` 是原文件零基编号，须为不同的有效代表帧；省略则展示全部代表帧。可省略 `coordinate`，或按**将生成的输入行号**（原子从 0 起）指定距离 Å、角度或二面角（度，二面角 0 至不足 360）。`scene.source.frame_sources` 按显示顺序列原帧号、原子映射和读数，`scene_index` 不是原帧号；这是离散候选，不是动力学轨迹。把 `scene` 原样作为 `save` 的 `document`，可 `load`、`render` 或 `sequence`。写输入时移除 `review_only` 和 `preview_scene`，传回 `selection`（默认仅所展示的帧）及引擎参数。
 
+**固定已量出的内坐标做优化**：写入时可把 `scene.measurements` 传给 `parameters.freeze_coordinates`，如 `[[0,1,2,3]]`。每帧冻结其自身起始几何，**不是指定同一目标值或扫描**。按输入原子零基行号给距离、角或二面角；`frozen_coordinates` 回显 `deck_atom_indices`、`source_atom_indices` 和起始读数（Å 或度）。Gaussian 明确写 `Opt=ModRedundant`，转换成一基 `D 1 2 3 4 F`；也可改用一基 `parameters.modredundant` 逐行给 B/A/D 冻结指令，不能两者并用。ORCA 明确写 `Opt`，自动生成零基 `%geom Constraints`，不另加 `%geom`。确认内坐标适用于实际体系，约束优化不能当无约束驻点。更换约束时另设 `output_stem`，有不同内容的同名输入会在写入前拦截。
+
 **只比较构象，不定义反应**：在 `reaction_free_energies` 用 `ensemble_only:true`，给每种分子的 SMILES、原子顺序、去重 RMSD（Å）、电荷及多重度。仅审查极小值。例中假定两份 Opt/Freq 输出按分子加氢后的顺序排列，并已由用户确认第二行代表两个等价构象；简并度必须逐行明确，不可据重复文件数推断，也不要把两个都列入后再乘二。多个温度分别列入 `cases`，各自用该温度实际输出的热化学值。
 
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `EmpiricalDispersion=GD3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。

@@ -361,6 +361,68 @@ def _representative_indices(indices: Any, unique: dict[int, dict[str, Any]]) -> 
     return indices
 
 
+def _deck_positions(row: dict[str, Any]) -> list[list[float]]:
+    return [list(map(float, line.split()[1:])) for line in row["coordinates"].splitlines()]
+
+
+def _native_freezes(raw: Any) -> list[list[int]]:
+    """Accept only one-based, freeze-at-current-value Gaussian directives."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("candidate_modredundant_freezes_only")
+    result = []
+    for line in raw.strip().splitlines():
+        fields = line.upper().split()
+        if (
+            not fields
+            or fields[-1] != "F"
+            or len(fields) != {"B": 4, "A": 5, "D": 6}.get(fields[0])
+            or not all(re.fullmatch("[0-9]+", field) for field in fields[1:-1])
+        ):
+            raise ValueError("candidate_modredundant_freezes_only")
+        result.append([int(field) - 1 for field in fields[1:-1]])
+    return result
+
+
+def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Map deck atom indices to the original source for each individual candidate."""
+    from .molecular_analysis import trajectory
+
+    requested = (
+        _native_freezes(parameters["modredundant"])
+        if "modredundant" in parameters
+        else parameters["freeze_coordinates"]
+    )
+    if not isinstance(requested, list) or not requested:
+        raise ValueError("candidate_freeze_coordinates_required")
+    doc = {
+        "analysis_id": row["candidate_id"],
+        "data": {"atomnos": row["atomnos"], "atomcoords": [_deck_positions(row)]},
+    }
+    seen: set[tuple[int, ...]] = set()
+    records = []
+    for atoms in requested:
+        if not isinstance(atoms, list) or any(type(i) is not int for i in atoms):
+            raise ValueError("candidate_freeze_requires_atom_indices")
+        measured = trajectory(doc, coordinate=atoms)
+        value = measured["frames"][0]["coordinate"]
+        if value is None or not math.isfinite(value) or (len(atoms) == 3 and value in (0, 180)):
+            raise ValueError("undefined_candidate_freeze")
+        key = min(tuple(atoms), tuple(reversed(atoms)))
+        if key in seen:
+            raise ValueError("duplicate_candidate_freeze")
+        seen.add(key)
+        records.append(
+            dict(
+                kind={2: "B", 3: "A", 4: "D"}[len(atoms)],
+                deck_atom_indices=atoms,
+                source_atom_indices=[row["atom_map"][i] for i in atoms],
+                value=value,
+                unit=measured["coordinate_unit"],
+            )
+        )
+    return records
+
+
 def _preview_scene(
     rows: list[dict[str, Any]],
     options: dict[str, Any],
@@ -381,10 +443,7 @@ def _preview_scene(
     ):
         raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
     first = rows[0]
-    frames = [
-        [list(map(float, line.split()[1:])) for line in row["coordinates"].splitlines()]
-        for row in rows
-    ]
+    frames = [_deck_positions(row) for row in rows]
     measured = trajectory(
         {"analysis_id": revision, "data": {"atomnos": first["atomnos"], "atomcoords": frames}},
         coordinate=coordinate,

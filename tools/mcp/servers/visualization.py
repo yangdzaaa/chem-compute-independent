@@ -148,11 +148,12 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                 field_registry=build_project_field_registry(), read_task=application.task)
             _ANALYSIS_SERVICES[key] = service
         if arguments.get("operation")=="conformer_inputs":
-            from chem_compute_gaussian.toolkit import render_gaussian_input
+            from chem_compute_gaussian.toolkit import candidate_freeze_block, render_gaussian_input
             from chem_compute_orca.inputs import conformer_input
 
             def gaussian(candidate,settings):
-                return render_gaussian_input("opt",{**candidate,"title":candidate["candidate_id"],
+                freeze = candidate_freeze_block(settings["route"], candidate.get("frozen_coordinates"))
+                return render_gaussian_input("opt",{**candidate,"title":candidate["candidate_id"],"modredundant":freeze,
                     "route":settings["route"],"nprocshared":settings["nprocshared"],"memory":settings["memory"]}).text
 
             return service.conformer_inputs(arguments,{"orca":conformer_input,"gaussian":gaussian})

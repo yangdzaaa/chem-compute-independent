@@ -364,6 +364,27 @@ def _opt_options(match: re.Match[str]) -> list[str]:
     return [part.strip() for part in raw.split(",")] if raw else []
 
 
+def candidate_freeze_block(route: str, freezes: list[dict[str, Any]] | None) -> str:
+    """Translate reviewed deck rows to Gaussian's one-based internal coordinates."""
+    if not isinstance(route, str):
+        raise ValueError("conformer_single_cartesian_route_required")
+    visible = re.sub(r"^#[pnt]?\s*", "", route_keywords(route).strip(), flags=re.I)
+    if not freezes:
+        if re.search(r"(?i)\bmodredundant\b", visible):
+            raise ValueError("candidate_modredundant_freezes_required")
+        return ""
+    opts = list(_OPT.finditer(visible))
+    options = [item.casefold() for item in _opt_options(opts[0])] if len(opts) == 1 else []
+    if options.count("modredundant") != 1 or re.search(
+        r"(?i)\b(?:qst[23]|restart|cartesian|readfreeze|readoptimize|gic|freq|sp|irc)\b", visible
+    ):
+        raise ValueError("candidate_opt_modredundant_required")
+    return "\n".join(
+        " ".join([item["kind"], *(str(i + 1) for i in item["deck_atom_indices"]), "F"])
+        for item in freezes
+    )
+
+
 def optimization_restart_route(parent_route: str) -> str:
     """G16 Opt / Restart requires the original Opt options and no other keywords."""
     text = route_keywords(parent_route)

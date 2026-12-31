@@ -37,12 +37,17 @@ class ProjectAnalysisService:
         return {"status": "cancellation_requested"}
 
     def conformer_inputs(self,request,writers):
-        from chem_compute_core.molecular_candidates import candidates
+        from chem_compute_core.molecular_candidates import candidates, frozen_coordinates
 
         from .molecular_summaries import staged_followup_outputs
 
         params=request["parameters"]
         engine=request["engine"]
+        freeze = "freeze_coordinates" in params or "modredundant" in params
+        if "constraints" in params or (freeze and (
+                params.get("review_only") or "optimization_selection" in params or "optimization_source" in params
+                or ("modredundant" in params and (engine != "gaussian" or "freeze_coordinates" in params)))):
+            raise ValueError("candidate_use_freeze_coordinates_on_input_only")
         if "preview_scene" in params and (params.get("review_only") is not True
                 or "optimization_selection" in params or "optimization_source" in params):
             raise ValueError("candidate_scene_requires_review_only")
@@ -74,6 +79,8 @@ class ProjectAnalysisService:
                 if row.get("status") == "blocked":
                     rejected += 1
                 elif not metadata.get("review_only") and "duplicate_of" not in row:
+                    if freeze:
+                        row["frozen_coordinates"] = frozen_coordinates(row, params)
                     text=writers[engine](row,params)
                     stem=request["output_stem"]+"-"+row["candidate_id"][:16]
                     row["artifact"]=reserve(stem+"."+suffix,text.encode())

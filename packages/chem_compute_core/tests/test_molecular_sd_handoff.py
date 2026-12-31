@@ -384,7 +384,7 @@ def test_preview_conformer_scene_aligns_physical_indices_torsion_and_written_inp
         operation="render", path="staggered.json", output_stem="staggered", formats=["svg"]
     )
     assert result["status"] == "exported" and (root / "staggered.svg").stat().st_size > 500
-    assert f'{rows[0]["coordinate"]:.3f} °' in (root / "staggered.svg").read_text()
+    assert f"{rows[0]['coordinate']:.3f} °" in (root / "staggered.svg").read_text()
     options["preview_scene"]["frame_indices"] = [1]
     assert call(**request)["status"] == "blocked"
     options.update(review_only=False, keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
@@ -446,3 +446,117 @@ def test_selection_conflict_on_later_deck_does_not_leave_partial_batch(modeling)
     assert retry["status"] == "complete"
     assert retry["candidates"][1]["artifact"]["reused"]
     assert len(list(root.glob("batch-*.gjf"))) == 2
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_freeze_selected_measurement_on_reordered_candidate(modeling, engine):
+    from chem_compute_gaussian.toolkit import audit_modredundant_scan_lines
+    from chem_compute_orca.inputs import audit_input
+
+    root, invoke = modeling
+    mol = read_sd_record(_sd("CCCO"))[0]
+    moved = Chem.RenumberAtoms(mol, [1, 2, 0, *range(3, 12)])
+    source = root / ("propanol-" + engine + ".sdf")
+    source.write_bytes(Chem.MolToMolBlock(moved).encode() + b"$$$$\n")
+    settings = dict(
+        smiles="CCCO",
+        charge=0,
+        multiplicity=1,
+        rmsd_angstrom=0.01,
+        atom_maps=[[2, 0, 1, *range(3, 12)]],
+    )
+
+    def prepare(stem, **options):
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path=source.name,
+            engine=engine,
+            output_stem=stem + "-" + engine,
+            parameters={**settings, **options},
+        )
+
+    reviewed = prepare("checked", review_only=True, preview_scene={"coordinate": [0, 1, 2, 3]})
+    scene = reviewed["scene"]
+    settings["selection"] = reviewed["selection"]
+    gauss = engine == "gaussian"
+    if gauss:
+        settings.update(
+            route="# HF/def2-SVP Opt=(Tight,ModRedundant) SCRF=(PCM,Solvent=Water)",
+            nprocshared=1,
+            memory="512MB",
+        )
+    else:
+        settings.update(keywords="HF def2-SVP TightOpt CPCM(Water)", nprocs=1, maxcore_mb=512)
+    selected = prepare("held", freeze_coordinates=scene["measurements"])
+    assert selected["status"] == "complete", selected
+    row = selected["candidates"][0]
+    deck = (root / row["artifact"]["path"]).read_text()
+    if gauss:
+        assert deck.endswith("\n\nD 1 2 3 4 F\n\n")
+        assert not audit_modredundant_scan_lines(deck)
+    else:
+        assert "{ D 0 1 2 3 C }" in deck
+        audit = audit_input(deck)
+        assert (
+            not audit["blockers"]
+            and audit["optimization_requested"]
+            and audit["constraints_requested"]
+        )
+    assert "Water" in deck
+    (constraint,) = row["frozen_coordinates"]
+    assert constraint["deck_atom_indices"] == [0, 1, 2, 3]
+    assert constraint["source_atom_indices"] == [2, 0, 1, 3]
+    assert constraint["value"] == pytest.approx(scene["source"]["frame_sources"][0]["coordinate"])
+    assert constraint["unit"] == "degree"
+    bad_route = {"route": "# HF/def2-SVP Opt"} if gauss else {"keywords": "HF def2-SVP SP"}
+    conflict = prepare("held", freeze_coordinates=[[1, 2]])
+    assert conflict["blockers"] == ["conformer_input_path_conflict:" + row["artifact"]["path"]]
+    assert (root / row["artifact"]["path"]).read_text() == deck
+    for options in [
+        {"freeze_coordinates": [[0, 0]]},
+        {"freeze_coordinates": [[0, 12]]},
+        {"freeze_coordinates": [[0, 1], [1, 0]]},
+        {"freeze_coordinates": [[0, 1]], **bad_route},
+        {"freeze_coordinates": [[0, 1]], "modredundant": "B 1 2 F"},
+    ]:
+        blocked = prepare("badhold", **options)
+        assert blocked["status"] == "blocked", blocked
+    assert not list(root.glob("badhold-" + engine + "-*"))
+
+
+def test_gaussian_native_modredundant_freeze_not_discarded(modeling):
+    root, invoke = modeling
+    (root / "water.sdf").write_bytes(_sd("O"))
+
+    def make(stem, **options):
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            project_root=str(root),
+            operation="conformer_inputs",
+            source_path="water.sdf",
+            engine="gaussian",
+            output_stem=stem,
+            parameters=dict(
+                smiles="O",
+                charge=0,
+                multiplicity=1,
+                rmsd_angstrom=0.01,
+                route="#p HF/def2-SVP Opt=ModRedundant",
+                nprocshared=1,
+                memory="512MB",
+                **options,
+            ),
+        )
+
+    result = make("waterbend", modredundant="A 2 1 3 F")
+    assert result["status"] == "complete", result
+    row = result["candidates"][0]
+    assert (root / row["artifact"]["path"]).read_text().endswith("\n\nA 2 1 3 F\n\n")
+    assert row["frozen_coordinates"][0]["deck_atom_indices"] == [1, 0, 2]
+    for bad in ({}, {"modredundant": "A 2 1 4 F"}, {"modredundant": "B 1 2 S 4 0.1"}):
+        assert make("invalid-freeze", **bad)["status"] == "blocked"
+    assert not list(root.glob("invalid-freeze-*.gjf"))
