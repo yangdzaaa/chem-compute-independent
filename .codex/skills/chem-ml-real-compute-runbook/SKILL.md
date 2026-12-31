@@ -1062,6 +1062,10 @@ To [inspect saved electronic descriptors and missing cells](references/workflows
 use `electronic_table_v1` with a pinned detailed result and optional ordered
 `samples` and `features`. Partial tables remain for inspection only.
 
+For archived VASP trajectories, [review selected ionic labels](references/workflows.md#回收-vasp-多步力标签)
+via `vasp_trajectory_labels_v1`. Inspect each SCF outcome before passing the
+returned revision to `ml_train_mlp`. Use one partition per parent trajectory.
+
 For a partially measured table set `rows.include_candidates=true`. Keep every
 `<column>_unit`, descriptor, group and status complete. Use `split=candidate`
 **only** with an empty active response. Leave split empty on labelled rows for

@@ -107,6 +107,7 @@ from servers.ml_state_recovery import tools as state_recovery_tools
 from servers.ml_state_submission import tools as state_submission_tools
 from servers.ml_training_manifest import tools as training_manifest_tools
 from servers.ml_training_publication import tools as training_publication_tools
+from servers.ml_vasp_labels import VaspTrajectoryLabels, vasp_trajectory_labels
 from servers.ml_vasp_preparation import tools as vasp_preparation_tools
 from servers.parser_checkpoint_inspection import parser_checkpoint_inspection_tool
 
@@ -314,6 +315,8 @@ def tools() -> list[ToolSpec]:
                 " formula; evaluate_withheld=true compares a fixed formula on omitted rows, never refits."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
+                " vasp_trajectory_labels_v1 reads hash-pinned project XML and OUTCAR for selected one-based"
+                " ionic steps. Review steps and revision_request before ml_train_mlp; no training or submission."
                 " electronic_table_v1 reads a pinned electronic-post detailed JSON (receipt_path, "
                 "expected_file_sha256); optional ordered samples and features select up to 8192 cells. "
                 "Inspect export.content, source_status, issues and missing reasons. Partial data remain review only."
@@ -568,7 +571,7 @@ def _evaluation_schema() -> JsonDict:
     props = schema["properties"]
     variants = [props["request"]]
     for model in (
-        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable,
+        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
@@ -819,6 +822,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "feature_explanation_v1",
             "grouped_parity_v1",
             "electronic_table_v1",
+            "vasp_trajectory_labels_v1",
             "multiobjective_matrix_v1",
             "sparse_multiobjective_v1",
             "predict_multiobjective_v1",
@@ -831,6 +835,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if (operation in ("matrix_regression_v1", "predict_grouped_v1")
                         and isinstance(raw.get("feature_matrix"), dict) and "receipt_path" in raw["feature_matrix"]):
                     raw, electronic = reopen_electronic(project, raw)
+                if operation == "vasp_trajectory_labels_v1":
+                    return _preview_result(operation, mode, receipt=vasp_trajectory_labels(project, raw))
                 if operation == "electronic_table_v1":
                     return _preview_result(operation, mode, receipt=saved_table(project, raw))
                 if operation == "grouped_parity_v1":

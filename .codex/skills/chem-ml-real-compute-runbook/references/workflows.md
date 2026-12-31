@@ -310,3 +310,32 @@ request["additional_batches"].append({**source, "labels": new_labels})
 对已保存的同一特征定义做 `predict_grouped_v1` 预测时，`feature_matrix` 也可用这种引用，另传固定的
 `artifact` 和 `expected_sha256`。带研究标签的结果只用于数值复算，不能作为盲选池；
 需要选样时应使用独立的无标签候选导出。训练行复算不能当作独立测试。
+
+### 回收 VASP 多步力标签
+
+用同一次运行的项目内 XML 与 OUTCAR 及独立留存的字节摘要。以下为合成示例，
+离子步从 1 起算，严格递增，每次最多 128 步、每帧最多 128 个原子。
+仅限三维周期，真实输出将 `evidence_kind` 设为 `native`。任务、方法、能量参考与母轨迹
+都须来自原计算；跨重启分段沿用相同母轨迹与分区。
+
+```json mcp=ml_train_evaluate_predictions case=vasp-trajectory-labels
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"vasp_trajectory_labels_v1",
+    "xml_path":"<absolute project path>/vasprun.xml","xml_sha256":"<retained XML SHA-256>",
+    "outcar_path":"<absolute project path>/OUTCAR","outcar_sha256":"<retained OUTCAR SHA-256>",
+    "steps":[1,2,3,4,5,6],"task_ref":"synthetic-relax-a","method_ref":"synthetic-pbe",
+    "evidence_kind":"synthetic","parent_id":"salt-a","trajectory_id":"mother-a",
+    "split":"train","energy_reference":"synthetic-free"
+  }
+}
+```
+
+检查 `receipt.steps`：只有已对齐且有电子收敛证据的帧进入 `revision_request`。
+使用既有原生读取器的电子自由能（已扣除外压 PV 项，非零展宽外推能量或含离子动能的总能），
+原始笛卡尔力 eV/Å 和可用的拉伸为正应力 eV/Å³。未确认收敛不等同明确失败。
+保留截断前缀须显式 `accept_complete_prefix=true`，仍在写入或缺少最终日志记录的帧不能据此补齐。
+核查来源和分区后，若有可用帧，可将整个 `revision_request` 作为 `ml_train_mlp` 的 `request`，
+提供项目根和已有的证据输出目录；续加时另带 `previous` 指向数据集回执。
+这不会运行训练，不证明离子优化完成，也不等同静态单点重标。

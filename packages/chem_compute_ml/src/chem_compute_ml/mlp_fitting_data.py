@@ -99,6 +99,7 @@ class MlpLabelSource(MlpInput):
         default=None, exclude_if=lambda value: value is None
     )
     origin_trajectory_ref: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
+    upstream_log_sha256: SHA256 | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_force_source: Name | None = Field(
         default=None, exclude_if=lambda value: value is None,
