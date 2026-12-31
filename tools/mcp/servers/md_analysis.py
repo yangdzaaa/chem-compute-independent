@@ -394,14 +394,23 @@ def tools() -> list[ToolSpec]:
                     },
                     "charge_profile": object_schema(
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1},
+                         "processed_top":object_schema({
+                             "path":{"type":"string","minLength":1},
+                             "coordinate_sha256":digest,"topology_sha256":digest,
+                             "same_atom_order":{"const":True},
+                         }, required=["path","coordinate_sha256","topology_sha256","same_atom_order"]) | {
+                             "description":"Use project_root, the matching GRO as topology and this preprocessed TOP for neutral static force-field charges. Confirm complete XTC/TRR atom order. No virtual sites or time-dependent or alchemical charges."
+                         },
                          "time_dependent": object_schema({
                              "atom_indices": indices,
                              "time_ps": samples,
                              "charges_e": {"type": "array", "minItems": 2, "items": samples},
                          }, required=["atom_indices", "time_ps", "charges_e"]),
                          "electrode_atoms": indices | {"description": "The electrode atom indices for slab charge compensation. Use the same topology order as charges_e."}},
-                        required=["charges_e", "source_ref"],
-                    ),
+                    ) | {"oneOf":[
+                        {"required":["charges_e","source_ref"],"not":{"required":["processed_top"]}},
+                        {"required":["processed_top"],"not":{"anyOf":[{"required":[k]} for k in ("charges_e","source_ref","time_dependent")]}},
+                    ]},
                     "charge_segment_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},
@@ -1236,9 +1245,11 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         raise ValueError("bulk RDF does not use MSD options")
     if bool(report) != execute:
         raise ValueError("profile_report requires execute=true; no other writes supported")
-    if checkpoint and not report and comparison:
+    processed = options.get("charge_profile", {}).get("processed_top")
+    verify_charges = None
+    if (checkpoint or processed) and not report and comparison:
         raise ValueError("profile options require saved_profiles or profile_report")
-    if report or saved or checkpoint:
+    if report or saved or checkpoint or processed:
         from chem_compute_md.interface_report import compare_profiles, saved_results
 
         if not project:
@@ -1291,6 +1302,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             group["paths"] = [str(paths.file(p)) for p in group["paths"]]
         if "topology" in options:
             options["topology"] = str(paths.file(options["topology"]))
+        if processed:
+            from chem_compute_md.charge_profile import processed_topology
+
+            verify_charges = processed_topology(options, paths.file(processed["path"]))
     elif project or comparison:
         raise ValueError("profile options require saved_profiles or profile_report")
     if "aimd" in options:
@@ -1327,6 +1342,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
 
         snapshot_identity = _identity(options["topology"])
     result = analyze_segments(**options)
+    if verify_charges:
+        verify_charges()
     if motion and not report and result.get("status", "ok") == "ok":
         from chem_compute_md.msd_comparison import compare_msd
 

@@ -1,10 +1,65 @@
 """Planar charge moments from explicitly mapped force-field charges."""
 
+import hashlib
 import math
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
+from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_md.time_statistics import aligned_times, elapsed_blocks
+
+
+def processed_topology(options: JsonDict, top: Path) -> Callable[[], None]:
+    """Load only an explicitly bound static GRO/TOP pair, not XDR metadata."""
+    from .trajectory_stream import _identity
+    from .trr_current import _charges
+
+    spec = options["charge_profile"]
+    ref = spec["processed_top"]
+    if set(spec) - {"processed_top", "electrode_atoms"} or ref.get("same_atom_order") is not True:
+        raise ValueError(
+            "confirm XTC/TRR atom order and use processed_top without other charge inputs"
+        )
+    if (
+        options.get("detail", "full") not in ("density", "full")
+        or "aimd" in options
+        or "native" in options
+        or "topology" not in options
+        or any(
+            Path(name).suffix.lower() not in (".xtc", ".trr")
+            for group in [options, *options.get("replicas", [])]
+            for name in group["paths"]
+        )
+    ):
+        raise ValueError(
+            "processed_top requires GRO and complete XTC/TRR atom order for interface analysis"
+        )
+    gro = Path(options["topology"])
+    stamps = _identity(gro), _identity(top)
+    q, info = _charges(gro, top)
+    if any(info[k] != ref[k] for k in ("coordinate_sha256", "topology_sha256")):
+        raise ValueError("processed_top GRO or TOP SHA-256 mismatch")
+    evidence = {
+        k: info[k] for k in ("coordinate_sha256", "topology_sha256", "particles", "system_sha256")
+    }
+    evidence.update(
+        ordered_charges_sha256=hashlib.sha256(np.asarray(q, dtype="<f8")).hexdigest(),
+        scope="Static force-field charges in GRO/TOP order. XTC/TRR order confirmed by caller, not verified by atom labels. No frame-dependent charge response.",
+    )
+    options["charge_profile"] = dict(
+        charges_e=q.tolist(),
+        source_ref="processed_top:" + info["topology_sha256"],
+        fixed_charge_source=evidence,
+        **({"electrode_atoms": spec["electrode_atoms"]} if "electrode_atoms" in spec else {}),
+    )
+
+    def verify() -> None:
+        if stamps != (_identity(gro), _identity(top)):
+            raise ValueError("processed_top inputs changed during analysis")
+
+    return verify
 
 
 def charge_vector(spec, atoms):
@@ -100,6 +155,7 @@ def describe_charge(spec, charges, edges, mean, *, net_charge=None):
     density, cumulative, charge = mean[:3]
     return dict(
         source_ref=spec["source_ref"],
+        **({"fixed_charge_source":spec["fixed_charge_source"]} if "fixed_charge_source" in spec else {}),
         net_cell_charge_e=total,
         cell_neutral=abs(total) <= 1e-6,
         neutrality_tolerance_e=1e-6,

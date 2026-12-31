@@ -1638,3 +1638,96 @@ def test_signed_orientation_reopen_after_gapped_restart(series, tmp_path, monkey
     assert frame["runs"][0]["orientation"]["cos_normal"] == pytest.approx(
         [(5 * up + 3 * down) / 8], abs=1e-6
     )
+
+
+def test_fixed_top_interface_charge(series, tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    pytest.importorskip("openmm")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    base, write = series
+    gro = Path(base["topology"])
+    top = tmp_path / "processed.top"
+    top.write_text("""[ defaults ]
+1 2 yes 0.5 0.5
+[ atomtypes ]
+AU 79 197 0.0 A 0.3 0.1
+C 6 12 0.0 A 0.3 0.1
+N 7 14 0.0 A 0.3 0.1
+O 8 16 0.0 A 0.3 0.1
+[ moleculetype ]
+ALL 1
+[ atoms ]
+1 AU 1 ELE AU 1 -0.5 197
+2 C 2 MOL C 2 0.8 12
+3 N 2 MOL N 3 -0.3 14
+4 O 3 SOL O 4 0 16
+[ system ]
+Layer
+[ molecules ]
+ALL 1
+""")
+
+    def digest(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    paths = [write("first.trr", range(5)), write("second.xtc", range(4, 8))]
+    ref = dict(
+        path=top.name,
+        same_atom_order=True,
+        topology_sha256=digest(top),
+        coordinate_sha256=digest(gro),
+    )
+    params = base | dict(
+        project_root=str(tmp_path),
+        topology=gro.name,
+        paths=paths,
+        edges_nm=[-0.1, 0.1, 0.3, 0.6],
+        charge_profile=dict(processed_top=ref, electrode_atoms=[0]),
+    )
+
+    def call(error=None, **updates):
+        result = chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_interface", arguments=params | updates)
+        )
+        if error:
+            assert result["status"] == "error" and error in str(result), str(result.get("error"))[
+                :700
+            ]
+            return
+        assert result["status"] == "ok", str(result.get("error"))[:700]
+        return result["result"]
+
+    full = call()
+    first = call(detail="density", paths=paths[:1])
+    resumed = call(detail="density", resume_state=first["resume_state"])
+    assert resumed["duplicates_removed"] == 1 and resumed["new_frames"] == 3
+    # Three quarters of the C observations lie in the middle layer.
+    for result in [full, resumed]:
+        profile = result["charge_profile"]
+        assert profile["density_e_nm3"] == pytest.approx(
+            np.array([-0.5, 0.6, -0.1]) / 4 / [0.2, 0.2, 0.3]
+        )
+        assert profile["cumulative_e_nm2"] == pytest.approx([0, -0.125, 0.025, 0])
+        evidence = profile["fixed_charge_source"]
+        assert evidence["topology_sha256"] == digest(top)
+        assert (
+            evidence["ordered_charges_sha256"]
+            == hashlib.sha256(np.array([-0.5, 0.8, -0.3, 0], dtype="<f8")).hexdigest()
+        )
+        assert "charges_e" not in profile
+    call("SHA-256", charge_profile=dict(processed_top=ref | dict(topology_sha256="0" * 64)))
+    call("SHA-256", charge_profile=dict(processed_top=ref | dict(coordinate_sha256="1" * 64)))
+    call("same_atom_order", charge_profile=dict(processed_top=ref | dict(same_atom_order=False)))
+    call(
+        "charge_profile",
+        charge_profile=dict(processed_top=ref, charges_e=[1, 0, 0, -1], source_ref="other"),
+    )
+    top.write_text(
+        top.read_text().replace("2 C 2 MOL C", "2 N 2 MOL N").replace("3 N 2 MOL N", "3 C 2 MOL C")
+    )
+    call("names differ", charge_profile=dict(processed_top=ref | dict(topology_sha256=digest(top))))
