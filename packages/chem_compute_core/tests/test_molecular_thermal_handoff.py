@@ -1507,16 +1507,50 @@ def test_irc_barrier_composite_roundtrip(analysis, engine):
     assert "SP MP2/def2-TZVP" in overlay["title"]
     assert [overlay["datasets"][i]["points"][0]["y"] for i in (1, 4)] == pytest.approx([.02 * kj, .03 * kj])
     assert overlay["datasets"][4]["source"]["output_identity"]["ts-sp.out"]["sha256"] == refs["ts"]["expected_sha256"]
+    witness = overlay["datasets"][4]["source"]
+    member, = witness["point_sources"]["left"]["members"]
+    assert member["state"] == [0, 2] and member["atom_map"] == [1, 0, 2]
+    paths = {row["role"]: row for row in member["irc_witnesses"]}
+    assert set(paths) == {"reactant", "product", "forward", "reverse"}
+    assert paths["forward"]["match"] == "product" and paths["reverse"]["match"] == "reactant"
+    assert paths["forward"]["rmsd_angstrom"]["product"] <= paths["forward"]["max_rmsd_angstrom"]
+    assert "first_angstrom" not in paths["forward"]
+    for row in paths.values():
+        expected = hashlib.sha256((root / row["path"]).read_bytes()).hexdigest()
+        assert row["sha256"] == expected == witness["output_identity"][row["path"]]["sha256"]
     workbook = f"{engine}-difference.xlsx"
     call(operation="export_data", document=result, format="xlsx", output_path=workbook)
     book = load_workbook(root / workbook, read_only=True)
     keys, values = book["Comparisons"].values
     summary = dict(zip(keys, values, strict=True))
     assert json.loads(summary["reverse_barrier_shift_kj_mol"]) == difference["reverse_barrier_shift_kj_mol"]
+    columns, *records = book["IRC"].values
+    assert len(records) == 8
+    for record in records:
+        proof = dict(zip(columns, record, strict=True))
+        expected = paths[proof["role"]]
+        assert proof["id"] in ("thermal", "corrected")
+        assert proof["status"] == "matched" and proof["temperature_k"] == 298.15
+        assert proof["segment_sha256"] == expected["segment_sha256"]
+        assert json.loads(proof["atom_map"]) == [1, 0, 2]
+        assert proof["match"] == expected.get("match")
+        assert proof["ts_path"] == "ts.out"
     book.close()
     altered = deepcopy(comparison)
     altered["parameters"]["cases"][1]["parameters"]["target"] = "1atm"
     assert call(**altered)["comparisons"][0]["reason"] == "single_point_thermal_sources_or_conditions_differ"
+    rejected = deepcopy(comparison)
+    edited = rejected["parameters"]["cases"][1]["parameters"]["species"]["ts"]["conformers"][0]
+    edited["irc"]["sources"]["forward"]["expected_sha256"] = "0" * 64
+    incomplete = call(**rejected)
+    partial = f"{engine}-rejected.xlsx"
+    call(operation="export_data", document=incomplete, format="xlsx", output_path=partial)
+    book = load_workbook(root / partial, read_only=True)
+    columns, *records = book["IRC"].values
+    last = dict(zip(columns, records[-1], strict=True))
+    assert last["status"] == "blocked" and last["id"] == "corrected" and last["role"] == "forward"
+    assert last["match"] is None and json.loads(last["blockers"]) == ["forward_source_revision_mismatch"]
+    book.close()
     ts = root / "ts-sp.out"
     original = ts.read_text()
     ts.write_text(original + "\n")

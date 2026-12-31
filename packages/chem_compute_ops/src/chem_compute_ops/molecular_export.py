@@ -88,6 +88,24 @@ def molecular_sheets(book, document):
                     sheet.cell(row_index, column_index).number_format = "0.00000000E+00" if tiny else "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    def path_table(runs: Iterable[dict[str, Any]]) -> None:
+        from chem_compute_core.molecular_irc import irc_witnesses
+
+        records = [
+            {**witness, "id": run.get("id"), "analysis_id": run.get("analysis_id"),
+             "temperature_k": run.get("conditions", {}).get("temperature_k")}
+            for run in runs for member in run.get("conformers", []) for witness in irc_witnesses(member)
+        ]
+        if records:
+            table(
+                "IRC",
+                ["species", "index", "role", "status", "match", "blockers", "path", "sha256", "atom_map",
+                 "rmsd_angstrom", "id", "temperature_k", "analysis_id", "ts_path", "ts_sha256", "ts_segment_index",
+                 "segment_index", "segment_sha256", "echoed_candidate_id", "state", "spin_check", "frame_count",
+                 "max_rmsd_angstrom", "origin_rmsd_angstrom", "bond_scale", "trajectory", "optimization"],
+                records,
+            )
+
     if is_molecular_rate_prediction(document):
         cycle = document.get("cycle", {})
         table(
@@ -194,6 +212,7 @@ def molecular_sheets(book, document):
              "barrier_comparison_reason", "skipped_barriers"],
             document["comparisons"],
         )
+        path_table(runs)
         book.active = book["Cycles"] if book["Cycles"].max_row > 1 else book["Conditions"]
         return
     if document.get("schema_version") == "molecular.crosscheck.v1":
@@ -814,22 +833,10 @@ def molecular_sheets(book, document):
             }.items()
         ),
     )
-    paths = []
+    path_table([document])
     fragments = []
     for row in rows:
         key = {"species": row["species"], "index": row["index"]}
-        irc = row.get("irc", {})
-        for role, rec in irc.get("records", {}).items():
-            paths.append(
-                {
-                    **key,
-                    "role": role,
-                    "match": irc.get("assignment", {}).get(role),
-                    "status": irc["status"],
-                    "blockers": irc["blockers"],
-                    **rec,
-                }
-            )
         report = row.get("fragments", {})
         for quantity in (
             "interaction_raw",
@@ -841,23 +848,6 @@ def molecular_sheets(book, document):
         ):
             if quantity in report:
                 fragments.append({**key, "quantity": quantity, **report[quantity]})
-    if paths:
-        table(
-            "IRC",
-            [
-                "species",
-                "index",
-                "role",
-                "status",
-                "match",
-                "blockers",
-                "path",
-                "sha256",
-                "atom_map",
-                "rmsd_angstrom",
-            ],
-            paths,
-        )
     if fragments:
         table(
             "Fragments",

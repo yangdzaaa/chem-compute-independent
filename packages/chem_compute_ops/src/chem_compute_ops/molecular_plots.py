@@ -123,6 +123,29 @@ def _paired_levels(report: dict[str, Any], selection: dict[str, Any]) -> Scienti
     )
 
 
+def _level_member(member: dict[str, Any]) -> dict[str, Any]:
+    from chem_compute_core.molecular_irc import irc_witnesses
+
+    evidence = {k: member[k] for k in (
+        "species", "path", "sha256", "segment_index", "g_hartree", "weight", "state", "atom_map", "spin_check",
+        "candidate_id", "degeneracy", "optimization", "single_point", "irc_mode_source", "irc_mode_alignment",
+    ) if k in member}
+    if paths := irc_witnesses(member):
+        evidence["irc_witnesses"] = paths
+    return evidence
+
+
+def _level_sources(members: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    sources = {}
+    for member in members:
+        for record in (member, *member.get("irc_witnesses", [])):
+            for source in (record, record.get("trajectory"), record.get("optimization"),
+                           record.get("single_point"), record.get("irc_mode_source")):
+                if source and "path" in source and "sha256" in source:
+                    sources[source["path"]] = {"sha256": source["sha256"]}
+    return sources
+
+
 def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> ScientificPlot:
     """Draw stationary Gibbs levels only. Neither an electronic IRC trace nor an interpolation."""
     from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
@@ -154,8 +177,7 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
     datasets = []
     for i, (role, coefficients, y) in enumerate(levels):
         members = [
-            {k: m[k] for k in ("species", "path", "sha256", "segment_index", "g_hartree", "weight",
-                               "candidate_id", "degeneracy", "optimization", "single_point") if k in m}
+            _level_member(m)
             for m in run["conformers"] if m["status"] == "used" and m["species"] in coefficients
         ]
         evidence = dict(
@@ -170,10 +192,7 @@ def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> S
                 engine=run["engine"], parser_contract=run["reader"], analysis_id=run["analysis_id"],
                 point_sources={"left": evidence, "right": evidence}, data_status="complete",
                 data_note="Relative ensemble Gibbs energy; stationary levels, not an IRC trajectory.",
-                output_identity={
-                    source["path"]: {"sha256": source["sha256"]} for m in members
-                    for source in (m, m.get("optimization"), m.get("single_point")) if source
-                },
+                output_identity=_level_sources(members),
             ),
         ))
     return ScientificPlot(

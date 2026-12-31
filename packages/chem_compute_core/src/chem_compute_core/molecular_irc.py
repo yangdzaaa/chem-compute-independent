@@ -313,6 +313,33 @@ def assess_paths(parameters, read):
     return result
 
 
+def irc_witnesses(member: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compact per-role evidence for revisiting a barrier without copying trajectories."""
+    irc = member.get("irc")
+    if not irc:
+        return []
+    records = dict(irc.get("records", {}))
+    if failed := irc.get("failed_source"):
+        records.setdefault(failed["role"], failed)
+    rows = []
+    for role, record in records.items():
+        segment = record.get("segment", {})
+        rows.append({
+            "species": member["species"], "index": member["index"], "ts_path": member.get("path"),
+            "ts_sha256": member.get("sha256"), "ts_segment_index": member.get("segment_index"),
+            "role": role, "match": irc.get("assignment", {}).get(role),
+            "status": irc["status"], "blockers": irc["blockers"],
+            "segment_index": segment.get("segment_index", record.get("segment_index")),
+            "segment_sha256": segment.get("segment_sha256"),
+            **{k: irc[k] for k in ("max_rmsd_angstrom", "origin_rmsd_angstrom", "bond_scale") if k in irc},
+            **{k: record[k] for k in (
+                "path", "sha256", "atom_map", "rmsd_angstrom", "state", "spin_check", "frame_count",
+                "echoed_candidate_id", "trajectory", "optimization",
+            ) if k in record},
+        })
+    return rows
+
+
 def verify_thermal_source(spec: dict[str, Any], record: dict[str, Any], role: str) -> None:
     """Validate caller pins on every use, including cached or shared parses."""
     if "expected_sha256" in spec and spec["expected_sha256"] != record["sha256"]:
