@@ -29,6 +29,35 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _missing_kinetic_evidence(result: dict[str, Any]) -> bool:
+    """Check old open predictions only. Parent digests cover dependent simulations."""
+    for output in result["required_followups"]:
+        if not isinstance(output, dict):
+            continue
+        if output.get("type") == "open_mass_action":
+            predictions = [output]
+        elif output.get("type") == "open_condition_sweep":
+            if not output.get("condition_context"):
+                return True
+            predictions = [row["prediction"] for row in output["conditions"] if "prediction" in row]
+        else:
+            continue
+        for prediction in predictions:
+            if (
+                "reservoir_formation_per_site_s" not in prediction
+                or "flux_resolution_per_site_s" not in prediction
+                or any(
+                    key in prediction and "unshifted" not in prediction[key]
+                    for key in ("che", "potential_response")
+                )
+            ):
+                return True
+            review = prediction.get("steady_review", {})
+            if "selectivity_sigma" in review and "selectivity_gradient_per_ev" not in review:
+                return True
+    return False
+
+
 def _recorded_md_paths(record):
     handoff = record["item"].get("handoff")
     md = handoff.get("md_analysis") if isinstance(handoff, dict) else None
@@ -95,10 +124,17 @@ class Snapshot:
         # source receipts. A fast path may not skip that one-time review.
         return self.manifest is not None and self.manifest.get("source_gate_policy") == "v1"
 
+    @property
+    def kinetic_evidence_checked(self) -> bool:
+        # Keep the bridge scope stable. Older tokens need one record pass, not a
+        # blanket solver refresh or a write to the original immutable manifest.
+        return bool(self.manifest and self.manifest.get("kinetic_evidence_policy") == "v1")
+
     def try_scoped_delta(self, task):
         manifest = self.manifest
         if (
             not self.gates_checked
+            or not self.kinetic_evidence_checked
             or task.keys() & {"items", "timeout_s"}
             or task.get("refresh", False) is not False
         ):
@@ -172,7 +208,11 @@ class Snapshot:
         return True
 
     def validate_unchanged(self):
-        if not self.gates_checked or self.manifest.get("requires_replay") is not False:
+        if (
+            not self.gates_checked
+            or not self.kinetic_evidence_checked
+            or self.manifest.get("requires_replay") is not False
+        ):
             return None
         if self._missing_shards(self.shards, self.manifest["shards"]) or self._missing_shards(
             self.indices, self.manifest["indices"]
@@ -348,7 +388,10 @@ class Snapshot:
         if isinstance(page, dict) and "inspect" in page:
             if set(page) != {"inspect"} or detail_ids:
                 raise ValueError("snapshot_inspection_requires_one_projection")
-            return self._inspect(token, page["inspect"])
+            inspected = self._inspect(token, page["inspect"])
+            if not self.kinetic_evidence_checked:
+                inspected["kinetic_evidence"] = "legacy_recording_resend_empty_changes"
+            return inspected
         keys_order = self.manifest["task_ids"]
         if not isinstance(page, dict) or page.keys() - {
             "limit",
@@ -467,6 +510,9 @@ class Snapshot:
         return dict(
             status="ok",
             view="recorded_snapshot",
+            **({} if self.kinetic_evidence_checked else {
+                "kinetic_evidence": "legacy_recording_resend_empty_changes",
+            }),
             snapshot_token=token,
             total=self.manifest["total"],
             **delta,
@@ -616,6 +662,7 @@ class Snapshot:
             and old["result"]["status"] == "ok"
             and bound.get("_parent_digests", {}) == old["parents"]
             and same_input(item, old["item"])
+            and (self.kinetic_evidence_checked or not _missing_kinetic_evidence(old["result"]))
         ):
             return old["result"], True
         return invoke({"task": bound}), False
@@ -667,6 +714,7 @@ class Snapshot:
     def finish(self, rows, since, *, replay_ids):
         if (
             self.gates_checked
+            and self.kinetic_evidence_checked
             and self.previous is not None
             and not self.unavailable_ids
             and self.records.keys() == self.previous.keys()
@@ -784,6 +832,7 @@ class Snapshot:
             dict(
                 scope=self.scope,
                 source_gate_policy="v1",
+                kinetic_evidence_policy="v1",
                 shards=dict(sorted(shards.items())),
                 indices=dict(sorted(indices.items())),
                 total=len(self.records) + len(self.untouched),

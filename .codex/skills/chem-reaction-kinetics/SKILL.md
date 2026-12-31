@@ -978,6 +978,15 @@ the dataset source identifies the grid. A picture alone does not establish a ste
 
 ### Report a saved sweep without running the solver again
 
+A read-only page marked `kinetic_evidence:legacy_recording_resend_empty_changes`
+is historical evidence, not a fresh check. Before using it for a new analysis,
+send the same batch identifiers and `since_token` with `changes_only:true` and
+`changes:[]` **instead of** `snapshot_page`. This one-time review may rerun
+open predictions or sweep pages missing reference, flux or sensitivity evidence
+and dependent jobs whose parent digests change. Independent successful solves
+remain reusable. Check any blocked rows and use the **returned token** for the
+report; the original snapshot stays readable. No blanket `refresh:true` needed.
+
 Store the pages as separate `microkinetics` items of one persistent
 `bridge_batch`. For example, give the same complete network and grid to
 `part-a`, `part-b` and `part-c` with page offsets 0, 2, 4 and limit 2.
