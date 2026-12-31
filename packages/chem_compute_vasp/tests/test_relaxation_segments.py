@@ -268,3 +268,27 @@ def test_latest_review_uses_same_variable_cell_force_and_footer_not_the_pending_
     path.write_text(text.replace("Iteration 7", "Iteration 9").split("Iteration 8")[0])
     gap = _call(**args)
     assert gap["geometry_candidate"]["reason"] == "no_confirmed_scf_iteration"
+
+
+@pytest.mark.parametrize("source_setting", ["INCAR", "OUTCAR"])
+def test_missing_second_lattice_does_not_report_zero_projected_force(tmp_path, source_setting):
+    from .test_relaxation_progress import CELL
+
+    source = tmp_path / "run"
+    _run(source, [0., .1, .2], [.9, .2, .1], stop="")
+    poscar = source / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("T T T", "T F F"))
+    path = source / "OUTCAR"
+    text = path.read_text().replace("ISIF = 2", "ISIF = 3" if source_setting == "OUTCAR" else "")
+    if source_setting == "INCAR":
+        with (source / "INCAR").open("a") as incar:
+            incar.write("ISIF=3\n")
+    first, middle, last, end = text.split(" POSITION")
+    tilted = CELL.replace("5 0 0", "5 0 5")
+    path.write_text(first + CELL + " POSITION" + middle + " POSITION" + last + tilted + " POSITION" + end)
+    report = _call(workdir=str(source), compact=True, ionic_iterations=[1, 2, 3])
+    a, b, c = report["step_review"]["frames"]
+    assert a["active_max_force_ev_per_ang"] == 0
+    assert b["active_max_force_ev_per_ang"] is None and b["active_max_force_atom_1based"] is None
+    assert b["max_force_ev_per_ang"] == 9
+    assert c["active_max_force_ev_per_ang"] == pytest.approx(.1 / 2**.5)

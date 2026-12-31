@@ -474,6 +474,7 @@ def outcar_collector(
                 require_observed_lattice if require_observed_lattice is not None else _requires_frame_cell(structure)
             ):
                 # A bounded variable-cell suffix may have lost the frame's basis.
+                forces.require_frame_lattice = True
                 forces.lattice = []
         elif structure.is_file():
             forces = ForceMetrics(poscar_free_mask(structure), capture_final_step=capture_relaxation_step)
@@ -563,7 +564,9 @@ def outcar_collector(
                 if health is not None:
                     record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
                     cell = relaxation.cell
-                    if health.params.get("ISIF") in {"3", "4", "5", "6", "7", "8"} and not relaxation.step.get(
+                    if (forces.require_frame_lattice or health.params.get("ISIF") in {
+                        "3", "4", "5", "6", "7", "8",
+                    }) and not relaxation.step.get(
                         "cell_from_force_iteration"
                     ):
                         # Do not pair a fresh variable-cell force table with

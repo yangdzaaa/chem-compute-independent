@@ -41,6 +41,7 @@ class ForceMetrics:
         self.first: dict[str, float | int | None] | None = None
         self.capture_final_step = capture_final_step
         self.lattice = lattice
+        self.require_frame_lattice = False
         self.observed_lattice = False
         self.cell_rows: list[list[float]] | None = None
         self.last_lattice = None
@@ -109,6 +110,11 @@ class ForceMetrics:
             self.segment_pending = False
             if self.first is None:
                 self.first = self.history[-1]
+        if self.require_frame_lattice and self.lattice is not None:
+            # A partially free atom's allowed subspace can rotate. Keep
+            # last_lattice bound to the last complete force table, but do
+            # not project the next table with the previous table's basis.
+            self.lattice = []
 
     def consume(self, text: str) -> None:
         start = 0
@@ -142,11 +148,13 @@ class ForceMetrics:
                 if self.mask and self.atom_count != len(self.mask):
                     self.mask_warning = "poscar_nions_mismatch"
         if self.lattice is not None:
-            if not self.observed_lattice and "ISIF" in line and re.search(
+            if "ISIF" in line and re.search(
                 r"\bISIF\s*=\s*[3-8]\b", line
             ):
-                # The POSCAR basis is insufficient for a variable-cell output.
-                self.lattice = []
+                self.require_frame_lattice = True
+                if not self.observed_lattice:
+                    # The POSCAR basis is insufficient for a variable-cell output.
+                    self.lattice = []
             if "direct lattice vectors" in line and "reciprocal lattice vectors" in line:
                 self.observed_lattice = True
                 self.cell_rows = []

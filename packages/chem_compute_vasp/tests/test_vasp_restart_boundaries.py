@@ -350,3 +350,20 @@ def test_no_same_spin_edge_pair_is_not_a_same_spin_gap(tmp_path):
     assert result["spin_band_gaps"] == {}
     assert result["fundamental_band_gap"] == 3
     assert result["band_gap"] is None
+
+
+def test_variable_cell_projection_cannot_reuse_basis_from_cached_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    (tmp_path / "POSCAR").write_text(POSCAR.replace("T T T", "T F F"))
+    (tmp_path / "INCAR").write_text("ISIF=3\n")
+    path = tmp_path / "OUTCAR"
+    basis = "direct lattice vectors  reciprocal lattice vectors\n0 10 0\n-10 0 0\n0 0 10\n"
+    path.write_text(basis + OUTCAR.partition("reached required accuracy")[0])
+    assert observe_log(path, "OUTCAR", persistent_cursor=True)["active_max_force_ev_per_ang"] == 0
+    _cursor.cache_clear()
+    with path.open("a") as out:
+        out.write(OUTCAR.replace("Iteration 1", "Iteration 2"))
+    result = observe_log(path, "OUTCAR", persistent_cursor=True)
+    assert result["cursor_restored"]
+    assert result["active_max_force_ev_per_ang"] is None
+    assert result["max_force_ev_per_ang"] == stream_outcar_summary(path)["max_force_ev_per_ang"] == 3

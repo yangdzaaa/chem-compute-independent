@@ -147,6 +147,7 @@ def _read_convergence(
         forces = ForceMetrics.from_poscar(texts["POSCAR"])
         values = incar_values(texts["INCAR"])
         if forces.lattice is not None and variable_cell(values):
+            forces.require_frame_lattice = True
             forces.lattice = []
         if live:
             # Bound the reply as well as the read. A running poll is never
@@ -245,6 +246,7 @@ def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[st
         forces = ForceMetrics()
     if forces.lattice is not None and variable_cell(values):
         # A partially free atom in a changing cell needs the actual step lattice.
+        forces.require_frame_lattice = True
         forces.lattice = []
     stop = IonicStopTracker()
     cycles = ElectronicCycleTracker()
