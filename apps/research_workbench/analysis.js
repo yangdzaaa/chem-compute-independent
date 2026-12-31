@@ -87,8 +87,13 @@ function showEnergies(data, snapshot){
   notes.textContent = Array.isArray(data.warnings) ? data.warnings.filter(w=>typeof w === "string").join(" · ") : "";
   target.replaceChildren(info,table,notes);
 }
+function pathValue(id){
+  // A non-blank filename is an identity, not prose to be trimmed.
+  const value = $(id).value;
+  return value.trim() ? value : "";
+}
 function updateControls(){
-  const path = $("path").value.trim();
+  const path = pathValue("path");
   $("project").disabled = pending;
   for (const id of fields) $(id).disabled = pending || !active;
   $("run").disabled = pending || !active;
@@ -157,7 +162,7 @@ window.addEventListener("beforeunload",event=>{
   }
 });
 function saveRequest(){
-  const path = $("path").value.trim();
+  const path = pathValue("path");
   if (!path) throw new Error("请先填写文档路径。");
   selectDataWriter({operation:"save",output_path:path});
   const document = JSON.parse($("document").value);
@@ -189,7 +194,7 @@ function requestBody(){
   const body = {...JSON.parse($("options").value || "{}"),operation:$("operation").value,
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
-    if ($(id).value.trim()) body[key] = $(id).value.trim();
+    if (pathValue(id)) body[key] = pathValue(id);
   selectDataWriter(body);
   // The user is saving the result on screen. Importing the same path again
   // could silently save a different calculation after the file was replaced.
@@ -430,6 +435,8 @@ void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
     }
     submit(requestBody);
   } else if (file) {
+    // Single-line inputs strip newlines, potentially selecting a different file.
+    if (/[\r\n]/.test(file)) { $("status").textContent = "文件名含换行，无法在此安全读取。"; return; }
     const engine = entry.get("engine");
     const explicit = engine === "gaussian" || engine === "orca";
     if (/\.json$/i.test(file)) {

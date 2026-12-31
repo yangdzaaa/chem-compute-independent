@@ -303,3 +303,26 @@ test("absolute and parent-relative paths never become bookmarks even on a malfor
     assert.equal(context.location.search,"?project=A");
   }
 });
+
+test("file selectors and conditional saves keep a real leading space distinct from the neighbouring file", async () => {
+  for (const name of [" orca.out"," saved.json"," sample.cube"]) {
+    const {calls,context,get}=await open("file="+encodeURIComponent(name));
+    assert.equal(calls[0].body.source_path || calls[0].body.path,name);
+    assert.equal(context.location.searchParams.get("file"),name);
+    if (name.endsWith(".json")) {
+      const request=context.saveRequest();
+      assert.equal(request.path,name);
+      assert.equal(request.base_sha256,"version1");
+      get("path").value=name.trim();
+      assert.equal(context.saveRequest().base_sha256,null);
+    } else if (name.endsWith(".out")) {
+      get("operation").value="tables";
+      get("output").value="  ";
+      assert.equal(context.requestBody().output_path,undefined);
+      assert.equal(context.requestBody().analysis_binding.source_path,name);
+      get("source").value=name.trim();
+      assert.throws(()=>context.requestBody(),/来源/);
+    }
+  }
+  assert.equal((await open("file=neigh%0Abour.out")).calls.length,0);
+});
