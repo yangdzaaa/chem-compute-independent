@@ -215,6 +215,9 @@ class OperationStore:
             "created_at": now.isoformat(), "updated_at": now.isoformat(), "request_id": request_id,
             "request_digest": identity,
         }
+        if action == "recover" and supplied.get("_parent_calculation_id"):
+            payload["parent_calculation_id"] = supplied["_parent_calculation_id"]
+            payload["new_task_id"] = supplied.get("new_task_id", "workbench-" + operation_id[:16])
         request = DurableStateWriteRequest(
             key=self._key(operation_id), schema_ref=OPERATION_SCHEMA, expected_revision=0,
             payload=payload, recorded_at=now,
@@ -296,7 +299,7 @@ class OperationStore:
             records.update((row.key.entity_id[len(prefix):], row) for row in rows)
         return records
 
-    def _unfinished(self) -> Iterator[Any]:
+    def _operation_rows(self, *states: str, action: str | None = None) -> Iterator[Any]:
         prefix = self.project_id + ":"
         page = getattr(self.store, "read_scope_recent_page", None)
         if page is None:
@@ -304,15 +307,21 @@ class OperationStore:
             if reader is not None:
                 yield from reader(OPERATION_SCOPE, entity_prefix=prefix, limit=1000)
             return
-        for status in ("accepted", "running"):
+        for status in states:
+            filters = {"status": status}
+            if action:
+                filters["action"] = action
             before = None
             while True:
-                rows, _ = page(OPERATION_SCOPE, entity_prefix=prefix, payload_equals={"status": status},
+                rows, _ = page(OPERATION_SCOPE, entity_prefix=prefix, payload_equals=filters,
                                before=before, limit=100, include_total=False)
                 yield from rows
                 if len(rows) < 100:
                     break
                 before = (rows[-1].recorded_at.isoformat(), rows[-1].key.entity_id)
+
+    def _unfinished(self) -> Iterator[Any]:
+        return self._operation_rows("accepted", "running")
 
     def _pending_records(self) -> Iterator[tuple[DurableStateRecord, dict[str, Any]]]:
         for record in self._unfinished():
@@ -324,6 +333,27 @@ class OperationStore:
                 continue
             if payload.get("status") in {"accepted", "running"}:
                 yield record, payload
+
+    def uncertain_recoveries(self, parents: dict[str, str]) -> dict[str, list[dict[str, str]]]:
+        """Expose only the expected child and handle for this exact parent calculation."""
+        result: dict[str, list[dict[str, str]]] = {}
+        if not parents:
+            return result
+        for record in self._operation_rows("uncertain", action="recover"):
+            try:
+                payload = self._payload(record, record.key.entity_id.rsplit(":", 1)[-1])
+            except ValueError:
+                continue
+            task, child = payload.get("task_id"), payload.get("new_task_id")
+            if (payload.get("action") != "recover" or payload.get("status") != "uncertain"
+                    or not isinstance(task, str) or not parents.get(task)
+                    or parents[task] != payload.get("parent_calculation_id")
+                    or not isinstance(child, str) or not child):
+                continue
+            result.setdefault(task, []).append({
+                "operation_id": payload["operation_id"], "status": "uncertain", "new_task_id": child,
+            })
+        return result
 
     def pending_actions(self, task_ids: set[str]) -> dict[str, dict[str, dict[str, str]]]:
         """Project only live receipt handles, never request arguments, PID or results."""
@@ -687,7 +717,8 @@ class WorkbenchService:
             "model_calls": False,
         }
 
-    def arguments(self, project: WorkbenchProject, supplied: dict[str, Any], *, action: str = "") -> dict[str, Any]:
+    def arguments(self, project: WorkbenchProject, supplied: dict[str, Any], *, action: str = "",
+                  parent_calculation_id: str | None = None) -> dict[str, Any]:
         # Local paths come only from the configured project, never the server filesystem.
         forbidden = {
             "project_root",
@@ -712,8 +743,15 @@ class WorkbenchService:
         supplied = dict(supplied)
         defaults = dict(project.defaults)
         task_reader = getattr(project.application, "task", None)
+        if parent_calculation_id is not None and (
+            action != "recover" or not isinstance(parent_calculation_id, str)
+            or not parent_calculation_id or not supplied.get("task_id") or not callable(task_reader)
+        ):
+            raise ValueError("recovery_parent_identity_required")
         if supplied.get("task_id") and callable(task_reader):
             record = task_reader(str(supplied["task_id"]))
+            if parent_calculation_id is not None and (record or {}).get("calculation_id") != parent_calculation_id:
+                raise ValueError("recovery_parent_changed")
             if record:
                 from .project_task_store import CONTEXT_FIELDS
 
@@ -798,12 +836,17 @@ class WorkbenchService:
         return result
 
     def enqueue(
-        self, project: WorkbenchProject, task_id: str, action: str, supplied: dict[str, Any]
+        self, project: WorkbenchProject, task_id: str, action: str, supplied: dict[str, Any],
+        *, parent_calculation_id: str | None = None,
     ) -> dict[str, Any]:
         if action not in TASK_ACTIONS:
             raise ValueError("unsupported_task_action")
         supplied = dict(supplied)
-        arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id}, action=action)
+        arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id},
+                                   action=action, parent_calculation_id=parent_calculation_id)
+        if parent_calculation_id:
+            # Receipt digest only; never leak a UI identity assertion into engine parameters.
+            supplied["_parent_calculation_id"] = parent_calculation_id
         # A single task URL is not a confirmation for the project batch action.
         if action == "cancel" and "tasks" in arguments:
             raise ValueError("single_task_cancel_required")
@@ -816,6 +859,8 @@ class WorkbenchService:
             if not accepted:
                 self._pending.release()
                 return receipt
+            if parent_calculation_id:
+                arguments["_parent_calculation_id"] = parent_calculation_id
             if action == "recover" and "new_task_id" not in supplied:
                 # Keep generated child IDs out of the caller's replay digest.
                 arguments["new_task_id"] = "workbench-" + receipt["operation_id"][:16]
@@ -844,7 +889,14 @@ class WorkbenchService:
             if not store.transition_accepted(operation_id, status="running", started_at=utc_now()):
                 return
             self.emit("operation.updated", {"project_id": project.id, "operation_id": operation_id})
-            result = project.application.call(action, arguments)
+            # Another run may have replaced the parent while this request waited.
+            parent = arguments.pop("_parent_calculation_id", None)
+            read_task = getattr(project.application, "task", None)
+            if parent and (not callable(read_task) or
+                           (read_task(arguments["task_id"]) or {}).get("calculation_id") != parent):
+                result: dict[str, Any] = {"status": "blocked", "blockers": ["recovery_parent_changed"]}
+            else:
+                result = project.application.call(action, arguments)
             uncertain = (
                 result.get("status") in {"uncertain", "submission_unknown", "cancel_unconfirmed"}
                 or result.get("submission_uncertain") is True

@@ -422,7 +422,17 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         except Exception as exc:
             result["operation_read_error"] = type(exc).__name__
             pending = {}
+        parents = {row["task_id"]: row["calculation_id"] for row in rows
+                   if row.get("calculation_id") and not history}
+        try:
+            uncertain = await run_in_threadpool(service.operations[project.id].uncertain_recoveries, parents)
+        except Exception as exc:
+            uncertain = {}
+            result["recovery_read_error"] = type(exc).__name__
         for task in rows:
+            if (parents.get(task["task_id"]) == task.get("calculation_id")
+                    and (recovery := uncertain.get(task["task_id"]))):
+                task["uncertain_recoveries"] = recovery
             if active := pending.get(task["task_id"]):
                 task["pending_operations"] = active
                 task["action_reasons"] = {
@@ -471,7 +481,9 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         arguments = payload.get("arguments", payload)
         if not isinstance(arguments, dict):
             raise ValueError("arguments_must_be_object")
-        result = service.enqueue(project, task_id, action, arguments)
+        parent = payload.get("parent_calculation_id") if "arguments" in payload else None
+        result = await run_in_threadpool(service.enqueue, project, task_id, action, arguments,
+                                         parent_calculation_id=parent)
         return JSONResponse(result, status_code=202)
 
     async def operations(request: Request) -> Response:

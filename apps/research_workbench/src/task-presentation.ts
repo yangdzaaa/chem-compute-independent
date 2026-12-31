@@ -316,6 +316,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const DIAGNOSTIC_LABELS: Record<string, string> = {
+  recovery_parent_changed: "父计算已变化，请刷新并重新选择恢复来源",
   scheduler_time_limit: "作业达到时限",
   scheduler_node_failure: "节点故障",
   scheduler_boot_failure: "节点启动失败",

@@ -31,7 +31,8 @@ function interruption(task: Task): string {
     task.phase, task.stage, task.status].map(value => String(value || "").toLowerCase().split(/[+ ]/)[0])
     .find(value => interrupted.has(value));
   const codes = task.task_card?.failure_codes;
-  if (!state && !codes?.length && !task.submission_uncertain && !task.pending_operations?.recover) return "";
+  if (!state && !codes?.length && !task.submission_uncertain && !task.pending_operations?.recover)
+    return task.uncertain_recoveries?.length ? "恢复结果待核对" : "";
   if (task.submission_uncertain) return "提交结果待核对";
   if (task.scheduler?.identity_verified === false && task.backend !== "local") return "作业归属待核对";
   return [state && formatStatus(state), codes?.length && formatDiagnostic(codes)].filter(Boolean).join(" · ") || "恢复记录";
@@ -74,6 +75,7 @@ export class TasksPane {
   private listConfirmed = false;
   private listError?: string;
   private receiptsUnavailable = false;
+  private recoveryReadError = false;
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
@@ -200,7 +202,7 @@ export class TasksPane {
     const requested = this.selectedId;
     this.listConfirmed = false;
     try {
-      const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean, operation_read_error?: string } | Task[]>("tasks");
+      const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean, operation_read_error?: string, recovery_read_error?: string } | Task[]>("tasks");
       if (this.closed) return;
       const rows = Array.isArray(result) ? result : result.tasks;
       if (!Array.isArray(rows)) throw new Error("未取得任务列表");
@@ -220,6 +222,7 @@ export class TasksPane {
         this.clearNotice?.(this.listError);
         this.listError = undefined;
       }
+      this.recoveryReadError = !Array.isArray(result) && !!result.recovery_read_error;
       this.receiptsUnavailable = !Array.isArray(result) && !!result.operation_read_error;
       this.tasks = rows;
       this.listConfirmed = !partial;
@@ -278,6 +281,15 @@ export class TasksPane {
     this.render();
   }
 
+  private recoveryWarning(task: Task): string {
+    const expected = (task.uncertain_recoveries || []).map((row: Task) => row.new_task_id).filter(Boolean);
+    if (expected.length) return "恢复结果待核对。上次计划创建：" + expected.join("、") + "。请先查找下一轮，不要重复创建。";
+    if (this.recoveryReadError) return "未能读取历史恢复回执，请先刷新核对。";
+    const operation = this.operations.get(this.id(task));
+    return operation?.label === "恢复 / 下一轮" && operation.envelope.status === "uncertain"
+      ? "恢复结果待核对，请先刷新查找下一轮。" : "";
+  }
+
   private recoveryAdvice(task: Task, children: string[]): string {
     if (!this.listConfirmed || this.api.project?.availability === "unavailable") return "记录未核实，请刷新任务";
     if (children.length) return "已有下一轮：" + children.join("、") + "。请先打开核对";
@@ -285,6 +297,8 @@ export class TasksPane {
     const operation = this.operations.get(this.id(task));
     if (task.pending_operations?.recover || (operation?.pending && operation.label === "恢复 / 下一轮"))
       return "恢复已受理，请勿重复创建";
+    const warning = this.recoveryWarning(task);
+    if (warning) return warning;
     if (operation?.envelope.status === "uncertain" || task.submission_uncertain) return "先核对原操作回执，勿重复提交";
     if (task.backend !== "local" && task.scheduler?.identity_verified === false) return "先核对作业归属";
     if (task.backend !== "local" && task.scheduler?.query_status === "failed") return "上次查询未成功，先核实状态";
@@ -636,6 +650,11 @@ export class TasksPane {
       note.textContent = "已记录的故障：" + formatDiagnostic(task.task_card.failure_codes);
       this.detail.append(note);
     }
+    const recovery = this.recoveryWarning(task);
+    if (recovery) {
+      const note = document.createElement("p");
+      note.setAttribute("role", "status"); note.textContent = recovery; this.detail.append(note);
+    }
     this.addRelatives(task);
     this.addOutputs(task);
     this.detail.append(scheduler, stageDetails, provenance, logs, history);
@@ -791,6 +810,7 @@ export class TasksPane {
       if (["check", "prepare", "submit", "recover"].includes(action) && this.dirty()) throw new Error("存在未保存输入草稿。先保存或明确重新读取磁盘版本，再执行此动作。");
       const revision = this.selectionRevision;
       const run = this.runKey(task);
+      const priorRecovery = action === "recover" ? this.recoveryWarning(task) : "";
       const argumentsText = this.argumentsEditor.value;
       const actionArguments = this.arguments();
       if (action === "cancel") {
@@ -829,6 +849,10 @@ export class TasksPane {
             !current || this.runKey(current) !== run || current.pending_operations?.[action] ||
             taskActionReason(current, action) || this.argumentsEditor.value !== argumentsText)
           throw new Error("任务来源、运行或操作条件已变化。未执行，请刷新后核对。");
+        if (action === "recover") {
+          if (this.recoveryWarning(current) !== priorRecovery) throw new Error("恢复回执已变化，未执行。请先刷新核对。");
+          if (priorRecovery && !window.confirm(`${priorRecovery}\n确认从 ${key} 继续创建：${actionArguments.new_task_id || "另一项独立运行"}？`)) return;
+        }
         if (action !== "cancel" && this.dirty()) throw new Error("新增未保存输入草稿，未执行。");
       }
       operation = this.beginOperation(key, label);
@@ -840,7 +864,8 @@ export class TasksPane {
       const url = this.api.url("tasks", `${this.id(task)}/${action}`);
       let id: string;
       try {
-        const result = await this.api.request<{ operation_id: string }>(url, "POST", { arguments: actionArguments });
+        const parent = action === "recover" && task.calculation_id ? { parent_calculation_id: task.calculation_id } : {};
+        const result = await this.api.request<{ operation_id: string }>(url, "POST", { ...parent, arguments: actionArguments });
         id = result.operation_id;
       } catch (error) {
         const status = (error as {status?: number})?.status;

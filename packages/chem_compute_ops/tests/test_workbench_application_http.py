@@ -594,3 +594,48 @@ def test_analysis_views_rebind_current_project_and_orca_without_array_upload(set
         path.write_bytes(b"B")
         drift = client.post(url, json={**body, "output_path": "new.json"})
         assert drift.status_code == 400 and not (project.root / "new.json").exists()
+
+
+def test_interrupted_recovery_remains_visible_for_exact_parent_and_child(setup, monkeypatch):
+    service, project, application = setup
+    record = {"task_id": "one", "calculation_id": "calc.first", "project_root": str(project.root),
+              "available_actions": ["recover"], "engine": "orca", "context": {"engine": "orca"}}
+    rows = [record, {**record, "task_id": "peer"}]
+    application.task = lambda key: record if key == "one" else None
+    application.call = lambda action, args: {"tasks": [dict(row) for row in rows]}
+    queued = []
+    monkeypatch.setattr(service, "start", lambda: None)
+    monkeypatch.setattr(service._executor, "submit", lambda *args: queued.append(args))
+    store = service.operations[project.id]
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        base = f"/api/projects/{project.id}/tasks/"
+        url = base + "one/recover"
+        request = {"parent_calculation_id": "calc.first",
+                   "arguments": {"recovery_mode": "original", "request_id": "one-recovery"}}
+        receipt = client.post(url, json=request).json()
+        handle = receipt["operation_id"]
+        child = "workbench-" + handle[:16]
+        assert queued[0][-1]["new_task_id"] == child
+        store.update(handle, status="running", owner_pid=None)
+        store.recover()
+        assert store.get(handle)["status"] == "uncertain"
+        refreshed, peer = client.get(base).json()["tasks"]
+        assert "pending_operations" not in refreshed
+        assert "uncertain_recoveries" not in peer
+        assert refreshed.get("uncertain_recoveries") == [
+            {"operation_id": handle, "status": "uncertain", "new_task_id": child}]
+        assert client.post(url, json=request).json()["operation_id"] == handle
+        assert len(queued) == 1
+        record["calculation_id"] = "calc.changed"
+        assert "uncertain_recoveries" not in client.get(base).json()["tasks"][0]
+        assert client.post(url, json={**request, "arguments": {"request_id": "later"}}).status_code == 400
+        record["calculation_id"] = "calc.first"
+        separate = {"request_id": "explicit", "new_task_id": "manual-child", "recovery_mode": "original"}
+        explicit = client.post(url, json={**request, "arguments": separate})
+        assert explicit.status_code == 202 and len(queued) == 2
+        assert explicit.json()["new_task_id"] == "manual-child"
+        record["calculation_id"] = "changed-in-queue"
+        worker, *args = queued[1]
+        application.call = lambda *a: pytest.fail("queued work retargeted to a different parent")
+        worker(*args)
+        assert store.get(explicit.json()["operation_id"])["result"]["blockers"] == ["recovery_parent_changed"]

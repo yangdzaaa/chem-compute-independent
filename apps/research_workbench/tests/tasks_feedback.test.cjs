@@ -742,3 +742,28 @@ test("interruption review compares recorded failures and recovery prerequisites 
   assert.match(table(),/刷新/);
   assert.equal(requests,2);
 });
+
+test("unresolved recovery after reopening is a warning, not success or permission to silently repeat", async () => {
+  const task = {task_id:"parent",calculation_id:"run-one",engine:"orca",available_actions:["recover"],
+    uncertain_recoveries:[{status:"uncertain",operation_id:"a".repeat(32),new_task_id:"maybe"}]};
+  const sent = [];
+  const api = {project:{id:"P"},get:async()=>({tasks:[task]}),url:(_,key)=>key,
+    request:async (url,method,body) => {
+      if (method === "POST") {sent.push(body);return {operation_id:"new"};}
+      return {status:"completed",result:{status:"blocked"}};
+    }};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("parent");
+  pane.argumentsEditor.value = '{"recovery_mode":"original","new_task_id":"deliberate"}';
+  await pane.act(task,"recover");
+  assert.equal(sent.length,0);
+  assert.match(pane.detail.textContent,/恢复结果待核对.*maybe/);
+  assert.doesNotMatch(pane.detail.textContent,/已恢复输入|打开下一轮/);
+  try {
+    confirmAction = message => /maybe/.test(message) && /deliberate/.test(message);
+    await pane.act(task,"recover");
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].parent_calculation_id,"run-one");
+    assert.equal(sent[0].arguments.new_task_id,"deliberate");
+  } finally { confirmAction = () => false; }
+});
