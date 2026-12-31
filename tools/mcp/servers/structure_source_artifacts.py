@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from chem_compute_core.file_output import publish_new_bytes, write_new_text
-from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER, restore_cif_candidate_order
 from chem_mcp_shared import JsonDict
 
 from servers.structure_sources import SOURCE_METADATA_EVIDENCE_CEILING
@@ -270,8 +270,12 @@ def canonicalize_cif_source_artifact(cif_path: Path) -> JsonDict:
     if not structures[0].is_ordered:
         raise ValueError(CIF_ORDER_BLOCKER)
     # A newer timestamp cannot tie an existing candidate to this CIF.
-    poscar = Poscar(structures[0], sort_structure=False).get_str(direct=True)
+    structure, order_warning = restore_cif_candidate_order(structures[0])
+    poscar = Poscar(structure, sort_structure=False).get_str(direct=True)
     reused = write_text_lf_or_reuse(output_path, poscar)
+    warnings = [order_warning] if order_warning else []
+    if reused:
+        warnings.append("reused_existing_canonical_poscar_handoff")
     return {
         "canonical_structure_path": str(output_path.resolve()),
         "source_content_format": "cif",
@@ -279,7 +283,7 @@ def canonicalize_cif_source_artifact(cif_path: Path) -> JsonDict:
         "conversion_rule": "cif_to_canonical_structure",
         "operation": "canonicalize_cif_for_task_family",
         "tool_backend": "pymatgen",
-        "warnings": ["reused_existing_canonical_poscar_handoff"] if reused else [],
+        "warnings": warnings,
         "blockers": [],
     }
 

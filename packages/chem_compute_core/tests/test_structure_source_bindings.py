@@ -132,3 +132,66 @@ def test_interrupted_snapshot_publishing_retries_without_truncated_sidecar(tmp_p
     package = _package(server, record)
     assert package["canonical_object"]["elements"] == ["Si"]
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_cif_candidate_sites_survive_canonical_and_vasp_handoffs(tmp_path):
+    import numpy as np
+    from ase.io import read
+    from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER, read_cif_structure
+    from chem_compute_core.project_scientific import structure_dto
+    from chem_compute_core.project_structure_candidates import (
+        geometry_from_source,
+        serialize_structure_candidate,
+    )
+    from test_vasp_defect_handoff import call
+
+    dto = structure_dto(
+        engine="vasp", path="input.extxyz", content=b"local model", format="extxyz",
+        symbols=["O", "Cu", "O"], positions=[[1, 1, 1], [3, 3, 3], [4, 1, 1]],
+        cell=[[6, 0, 0], [1, 6, 0], [0, 0, 6]], pbc=[True] * 3,
+    )
+    data = serialize_structure_candidate(
+        dto, geometry_from_source(dto), "cif", require_ack=False
+    )["content"]
+    cif = tmp_path / "ordered.cif"
+    cif.write_bytes(data)
+    model = read_cif_structure("vasp", cif.name, data)
+    package = call("structure_prepare_canonical_package", source_record={},
+                   structure_path=str(cif), task_family="bulk")["structure_package"]
+    native = Path(package["canonical_object"]["canonical_structure_path"])
+    assert package["canonical_object"]["elements"] == dto["symbols"]
+    assert native.read_text().splitlines()[5].split() == dto["symbols"]
+    atoms = read(native, format="vasp")
+    assert atoms.get_chemical_symbols() == model["symbols"] == dto["symbols"]
+    np.testing.assert_allclose(atoms.positions, model["positions"], atol=1e-8)
+    plan = call("vasp_recommend_task_settings", workdir=str(tmp_path), structure_path=str(native),
+                task_family="relax", periodic_boundary_flags=[True] * 3)
+    args = plan["application_plan"]["preview_parameters"]
+    dest = tmp_path / "relax"
+    args.update(workdir=str(dest), project_root=str(tmp_path))
+    preview = call("vasp_input_bundle_compile", **args)
+    assert preview["status"] == "preview" and not dest.exists()
+    digest = sha256(native.read_bytes()).hexdigest()
+    assert preview["structure_identity"]["planned_sha256"] == digest
+    assert package["conversion_receipt"]["output_content_hash"] == "sha256:" + digest
+    reasons = {k: f"合成晶体检查 {k} 的预览设置" for k in preview["missing_incar_parameter_reasons"]}
+    args.update(write=True, parameter_reasons=reasons)
+    saved = call("vasp_input_bundle_compile", **args)
+    assert saved["status"] == "partial" and saved["deferred_inputs"] == ["POTCAR"]
+    assert (dest / "POSCAR").read_bytes() == native.read_bytes()
+    assert cif.read_bytes() == data
+
+    # Unrecoverable labels do not authorize inventing a permutation.
+    other = tmp_path / "missing.cif"
+    other.write_bytes(data.replace(b"ccsite2", b"O3"))
+    server = import_structure_server()
+    receipt = _package(server, {}, structure_path=str(other))["conversion_receipt"]
+    assert "cif_ccsite_labels_incomplete_or_duplicated_parser_order_used" in receipt["warnings"]
+    partial = tmp_path / "partial.cif"
+    lines = data.decode().splitlines()
+    partial.write_text("\n".join(
+        line.rsplit(None, 1)[0] + " 0.5" if "ccsite1" in line else line for line in lines
+    ) + "\n")
+    with pytest.raises(ValueError, match=CIF_ORDER_BLOCKER):
+        _package(server, {}, structure_path=str(partial))
+    assert not partial.with_suffix(".canonical.vasp").exists()

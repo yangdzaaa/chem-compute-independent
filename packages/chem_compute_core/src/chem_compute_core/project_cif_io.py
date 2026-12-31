@@ -40,6 +40,20 @@ def require_ordered_ase_sites(atoms: Any) -> None:
             raise ScientificEditError(CIF_ORDER_BLOCKER)
 
 
+def restore_cif_candidate_order(structure: Any) -> tuple[Any, str | None]:
+    """Undo parser grouping only for a complete set of explicit P1 writer labels."""
+    labels = [site.label for site in structure]
+    indices = [int(label[6:]) for label in labels if re.fullmatch(r"ccsite\d+", label)]
+    if not indices:
+        return structure, None
+    if len(indices) != len(labels) or set(indices) != set(range(len(labels))):
+        return structure, "cif_ccsite_labels_incomplete_or_duplicated_parser_order_used"
+    from pymatgen.core.structure import Structure
+
+    order = sorted(range(len(labels)), key=indices.__getitem__)
+    return Structure.from_sites([structure[index] for index in order]), None
+
+
 def read_cif_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
     from monty.json import MontyEncoder
     from pymatgen.io.cif import CifParser
@@ -56,26 +70,7 @@ def read_cif_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
             )
         if not structures:
             raise ValueError("no structure")
-        structure = structures[0]
-        labels = [site.label for site in structure]
-        generated_indices = [
-            int(label[6:]) for label in labels if re.fullmatch(r"ccsite\d+", label)
-        ]
-        if len(generated_indices) == len(labels) and set(generated_indices) == set(
-            range(len(labels))
-        ):
-            # CifParser groups species. Our explicit P1 writer carries exact
-            # site labels so a later independent read recovers atom order.
-            from pymatgen.core.structure import Structure
-
-            structure = Structure.from_sites(
-                [
-                    structure[index]
-                    for index in sorted(
-                        range(len(labels)), key=lambda index: int(labels[index][6:])
-                    )
-                ]
-            )
+        structure, order_warning = restore_cif_candidate_order(structures[0])
         occupancy = [
             {str(species): float(amount) for species, amount in site.species.items()}
             for site in structure
@@ -94,7 +89,8 @@ def read_cif_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
             "expanded_site_labels": [site.label for site in structure],
             "structure_model": structure.as_dict(),
             "cif_blocks": raw_blocks,
-            "parser_warnings": [str(item.message) for item in captured],
+            "parser_warnings": [str(item.message) for item in captured]
+            + ([order_warning] if order_warning else []),
             "symmetry_policy": "source_asymmetric_unit_expanded_without_primitive_reduction",
             "source_container_sha256": sha256(content).hexdigest(),
         }

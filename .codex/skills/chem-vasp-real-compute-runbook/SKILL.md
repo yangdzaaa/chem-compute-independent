@@ -712,6 +712,13 @@ Rows named `server.tool` identify a domain catalog entry and are invoked through
 | 14 | Qualify | Discover `vasp` task-family gates and inspect the actual result | Scientific gate does not pass |
 | 15 | Record | Use the applicable router execution record and task response | Job ID, commands, artifacts, or outcome are not recorded |
 
+For P1 CIF candidates exported by the project, the canonical POSCAR follows
+the complete `ccsite0…` labels, even when an element appears in multiple
+groups. Check the same group order in POTCAR. If the receipt warns of
+incomplete or duplicate labels, verify the parser order before reusing
+atom indices. Recover selective dynamics from the original constrained
+source, not from CIF labels.
+
 ## Parameter Reason Gate
 
 For controlled submission, require parameter-reason coverage. For ordinary work, make the proposed parameters explicit and retain technical input validation; do not require a separate research decision object for each parameter. An unqualified exploratory result must remain labeled as such.
