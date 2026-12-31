@@ -29,8 +29,9 @@ class PredictionPair(Input):
     """Two recorded open or two closed models from a common signed table. Select endpoint amounts and/or TS rates."""
 
     compare_task_id: Name
-    time_s: float | None = Field(default=None, ge=0, description="Recorded closed sample time in both models.")
+    time_s: float | None = Field(default=None, ge=0, description="Exact recorded time in both models.")
     surface: list[Name] = Field(default_factory=list)
+    reservoirs: list[Name] = Field(default_factory=list, description="Open models: signed net production and yield.")
     channels: list[Name] = Field(default_factory=list)
 
 
@@ -81,7 +82,9 @@ def recorded_channel(
         if selection.model_dump(exclude_defaults=True, exclude={"prediction"}):
             raise ValueError("choose_prediction_or_neb_mapping")
         pair = selection.prediction
-        return recorded_pair(anchor, pair.compare_task_id, records, pair.surface, pair.channels, pair.time_s)
+        return recorded_pair(
+            anchor, pair.compare_task_id, records, pair.surface, pair.channels, pair.time_s, pair.reservoirs,
+        )
     record = records[anchor]
     data = _receipt(record)
     if selection.pathways and data.get("rows"):

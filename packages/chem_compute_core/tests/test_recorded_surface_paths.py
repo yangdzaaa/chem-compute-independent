@@ -221,6 +221,7 @@ def compare_rates(call, scope, routes):
         assert all("forward_barrier_ev" not in step and "report" not in step["neb"] for step in link["steps"])
         # Explicit site inventory, initial state, adsorption and CHE conditions.
         model = two_position_network({})
+        model["sample_times_s"] = [0, .001, .5]
         model["initial"] = {"*": 1, "H*": 0, "H_hollow*": 0}
         if route["path_id"] != "direct":
             model["initial"]["H_bridge*"] = 0
@@ -234,6 +235,7 @@ def compare_rates(call, scope, routes):
     def rate(barrier):
         return Boltzmann * 300 / Planck * np.exp(-barrier / kt)
 
+    analytical = {}
     for job in jobs:
         name = job["task_id"]
         prediction, = result["details"][name]["required_followups"]
@@ -247,6 +249,10 @@ def compare_rates(call, scope, routes):
         for i, (fwd, rev) in enumerate(barriers):
             matrix[i:i+2, i:i+2] += [[-rate(fwd), rate(rev)], [rate(fwd), -rate(rev)]]
         expected = expm(matrix)[:, 0]
+        early = expm(.001 * matrix)[:, 0]
+        # Only adsorption exchanges with H+ and e. Net production equals
+        # the vacancy derivative; cumulative production is vacancy change.
+        analytical[name] = early[-1], (matrix @ early)[0], early[0] - 1
         names = ["*", "H*"] + ([] if direct else ["H_bridge*"]) + ["H_hollow*"]
         assert prediction["coverage"] == pytest.approx(dict(zip(names, expected, strict=True)), abs=1e-8)
         for step in prediction["rates"]:
@@ -279,6 +285,25 @@ def compare_rates(call, scope, routes):
     assert direct["forward_s_inv"] == pytest.approx(rate(.63))
     assert direct["forward_flux_per_site_s"] == pytest.approx(rate(.63) * .39720631)
     assert "free_energy" not in repr(review)
+    requested.update(time_s=.001, reservoirs=["H+", "e"])
+    earlier = read(result)
+    assert earlier["status"] == "ok", earlier.get("caveats")
+    assert earlier["solver_invocations"] == 0
+    sampled = earlier["kinetic_channel"]
+    assert sampled["conditions"]["time_s"] == .001
+    for team, job_id in (("baseline", "predict-via"), ("candidate", "predict-direct")):
+        amount, production, cumulative = analytical[job_id]
+        assert sampled["surface"]["H_hollow*"][team] == pytest.approx(amount, abs=1e-9)
+        for reservoir in ["H+", "e"]:
+            exchange = sampled["reservoirs"][reservoir]
+            assert exchange["net_production_per_site_s"][team] == pytest.approx(production, rel=1e-7)
+            assert exchange["net_yield_per_site"][team] == pytest.approx(cumulative, abs=1e-9)
+            assert exchange["net_yield_per_site"][team] < 0
+    assert sampled["channels"]["skip"]["candidate"]["flux_status"] == "not_recorded_at_sample"
+    assert "net_flux_per_site_s" not in sampled["channels"]["skip"]["candidate"]
+    requested.pop("time_s")
+    terminal = read(result)["kinetic_channel"]["reservoirs"]["H+"]
+    assert terminal["net_yield_per_site"]["candidate"] == pytest.approx(.58480186 - 1, abs=1e-8)
     alternate = deepcopy(jobs[1])
     alternate["task_id"] = "different-condition"
     alternate["handoff"]["che"]["potential_v"] = .12
@@ -287,6 +312,7 @@ def compare_rates(call, scope, routes):
     changed = read(replacement)["kinetic_channel"]
     assert "potential_v" in changed["mismatches"]
     assert changed["surface"]["H_hollow*"]["candidate_minus_baseline"] is None
+    assert changed["reservoirs"]["H+"]["net_yield_per_site"]["candidate_minus_baseline"] is None
     # Selecting a subset cannot hide a hand-entered replacement or another basis.
     errors = {
         "omitted": "unselected_periodic_species_in_network",

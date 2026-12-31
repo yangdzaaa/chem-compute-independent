@@ -246,12 +246,25 @@ def _signed_prediction(record: Row) -> tuple[Row, Row]:
     return output, conditions
 
 
-def _closed_sample(output: Row, task_id: str, time_s: float) -> Row:
+def _recorded_sample(output: Row, task_id: str, time_s: float) -> Row:
     if time_s == output["time_s"]:
         return output
     row = next((p for p in output.get("history", []) if p["time_s"] == time_s), None)
     if row is None:
         raise ValueError(f"time_not_recorded:{task_id}")
+    if output["type"] == "open_mass_action":
+        # Open histories store reservoir production, not the instantaneous
+        # rate table (which can itself be coverage-dependent).
+        return dict(
+            time_s=time_s, coverage=row["coverage"], species=output["species"],
+            residual_s_inv=row.get("residual_s_inv"), residual_within_tolerance=row.get("residual_within_tolerance"),
+            reservoir_production_per_site_s=row.get("production_per_site_s", {}),
+            yield_per_site=row.get("yield_per_site", {}),
+            rates=[dict(
+                ts=r["ts"], reactants=r["reactants"], products=r["products"],
+                connectivity_evidence=r.get("connectivity_evidence"), flux_status="not_recorded_at_sample",
+            ) for r in output["rates"]],
+        )
     # A fixed barrier's Eyring constants are unchanged. Its flux is not:
     # never reuse a terminal flux or residual at an earlier sampled time.
     rates = []
@@ -266,21 +279,21 @@ def _closed_sample(output: Row, task_id: str, time_s: float) -> Row:
 
 def recorded_pair(
     anchor: str, other: str, records: dict[str, Row], surface: list[str], channels: list[str],
-    time_s: float | None = None,
+    time_s: float | None = None, reservoirs: list[str] | None = None,
 ) -> Row:
     """Matched endpoint amounts only. Never subtract fluxes of differently bound steps."""
-    if anchor == other or not (surface or channels):
+    if anchor == other or not (surface or channels or reservoirs):
         raise ValueError("select_two_predictions_and_surface_or_channels")
     first, base = _signed_prediction(records[anchor])
     second, candidate = _signed_prediction(records[other])
     if first["type"] != second["type"]:
         raise ValueError("cannot_compare_closed_populations_to_open_amounts")
     closed = first["type"] == "closed_single_site_transient"
+    if closed and reservoirs:
+        raise ValueError("closed_models_have_no_reservoir_exchange")
     if time_s is not None:
-        if not closed:
-            raise ValueError("sample_comparison_requires_closed_models")
-        first = _closed_sample(first, anchor, time_s)
-        second = _closed_sample(second, other, time_s)
+        first = _recorded_sample(first, anchor, time_s)
+        second = _recorded_sample(second, other, time_s)
         base["time_s"] = candidate["time_s"] = time_s
     mismatches = [k for k in base if not same_input(base[k], candidate[k])]
     shared = first.get("species", {}).keys() & second.get("species", {}).keys()
@@ -289,15 +302,24 @@ def recorded_pair(
     if not same_input(records[anchor]["item"]["handoff"].get("film_boundary"),
                       records[other]["item"]["handoff"].get("film_boundary")):
         mismatches.append("film_boundary")
-    amounts = {}
-    for name in surface:
-        a, b = first["coverage"].get(name), second["coverage"].get(name)
-        amounts[name] = dict(
+
+    def compare(field: str, name: str) -> Row:
+        a, b = first.get(field, {}).get(name), second.get(field, {}).get(name)
+        return dict(
             baseline=a, candidate=b,
             candidate_minus_baseline=b-a if not mismatches and a is not None and b is not None else None,
         )
+
+    amounts = {name: compare("coverage", name) for name in surface}
+    exchange = {
+        name: dict(
+            net_production_per_site_s=compare("reservoir_production_per_site_s", name),
+            net_yield_per_site=compare("yield_per_site", name),
+        )
+        for name in reservoirs or []
+    }
     fields = (
-        "reactants", "products", "reactant", "product", "connectivity_evidence", "forward_s_inv", "reverse_s_inv",
+        "flux_status", "reactants", "products", "reactant", "product", "connectivity_evidence", "forward_s_inv", "reverse_s_inv",
         "forward_barrier_ev", "reverse_barrier_ev", "reaction_ev", "instantaneous_forward_s_inv",
         "instantaneous_reverse_s_inv", "instantaneous_forward_barrier_ev", "instantaneous_reverse_barrier_ev",
         "instantaneous_reaction_ev", "forward_flux_per_site_s", "reverse_flux_per_site_s", "net_flux_per_site_s",
@@ -320,8 +342,10 @@ def recorded_pair(
                                        candidate=second.get("residual_within_tolerance")),
         residual_s_inv=dict(baseline=first.get("residual_s_inv"), candidate=second.get("residual_s_inv")),
         surface=amounts, surface_basis=(
-            "fraction_of_closed_single_site_population" if closed else "endpoint_amount_per_reference_site"
+            "fraction_of_closed_single_site_population" if closed else
+            "sample_amount_per_reference_site" if time_s is not None else "endpoint_amount_per_reference_site"
         ),
+        **(dict(reservoirs=exchange, exchange_basis="signed_net_release_positive_consumption_negative") if exchange else {}),
         channels={name: dict(baseline=left.get(name), candidate=right.get(name)) for name in channels},
         scope=("recorded_model_samples_not_steady_state_rankings" if time_s is not None
                else "recorded_model_endpoints_not_steady_state_rankings"),

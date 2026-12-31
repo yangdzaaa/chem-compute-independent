@@ -2020,7 +2020,7 @@ The final result remains at `time_s` even if it is not requested in history.
  }}}}}}
 ```
 
-Use the **post-solve** token. For two linked closed routes, set
+Use the **post-solve** token. For two linked routes of the same model type, set
 `prediction.time_s` to a common recorded time (e.g. `0.0001`) for a
 sample-to-sample comparison. No interpolation or nearest-neighbor matching.
 Omit it to inspect the two endpoints. Review `kinetic_channel.conditions`, the candidate
@@ -2033,6 +2033,14 @@ Check reactants and products for each rate; step names alone do not establish
 direction or identity. Keep rate constants separate from directional and net
 fluxes. If present, instantaneous constants include the terminal coverage effect.
 An endpoint residual is not a steady window or evidence for a mechanism.
+
+For open models, request e.g. `"reservoirs":["H+","e"]` inside `prediction`.
+The result separates net production per reference site per second from the
+signed amount accumulated per site since the initial time. Positive denotes
+release; negative denotes consumption, not a negative selectivity. These
+are not gross formation rates or Faradaic efficiencies. At an intermediate
+open sample, terminal channel fluxes and rate constants are withheld: the
+history records net exchange but not each elementary rate at that instant.
 
 ### Isothermal NEB sweep · 复用正逆势垒比较不同活度
 
