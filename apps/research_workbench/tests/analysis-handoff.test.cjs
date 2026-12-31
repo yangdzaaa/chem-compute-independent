@@ -118,3 +118,33 @@ test("local result exports select the actual writer and keep their original sour
     assert.throws(() => context.requestBody(), /导出科学数据/);
   }
 });
+
+test("field and surface saves require a JSON intermediate, linked to the exact project", async () => {
+  const {get,context,calls} = await open("file=a.cube");
+  for (const [op,ext] of [["field","cub"],["field","cube"],["combine","cube"],["isosurface","obj"],["isosurface","ply"]]) {
+    get("operation").value = op;
+    context.chooseOperation();
+    get("output").value = "direct." + ext;
+    assert.throws(() => context.requestBody(), /只保存 JSON/);
+  }
+  const path = "surfaces/one + two & #3.json";
+  get("output").value = path;
+  const links = [];
+  get("artifacts").append = link => links.push(link);
+  context.document.createElement = tag => ({tag});
+  context.fetch = async () => ({ok:true, json:async () => ({status:"saved",path})});
+  await context.execute(context.requestBody());
+  assert.equal(calls.length, 1);
+  assert.equal(links.length, 1);
+  const url = new URL(links[0].href,context.location);
+  assert.equal(url.searchParams.get("file"),path);
+  assert.equal(url.searchParams.get("project"),"A");
+  assert.equal(links[0].target,"_blank");
+  const reopened = await open(url.searchParams.toString());
+  assert.equal(reopened.calls[0].body.operation,"load");
+  assert.equal(reopened.calls[0].body.path,path);
+  reopened.get("operation").value = "export_data";
+  reopened.get("output").value = "mesh.obj";
+  assert.equal(reopened.context.requestBody().path,path);
+  assert.equal(reopened.context.requestBody().format,"obj");
+});

@@ -90,6 +90,8 @@ Plotly 与 3Dmol 均为随包本地资源。`/results/index.html?project=<id>&ta
 留空“保存到”查看“科学量与张量表”，再选“导出科学数据”，填写项目内新路径
 （如 `results.xlsx`、`frames.xyz` 或 `full.json`）。扩展名决定格式，无需填写附加选项；
 点击生成的文件链接下载。不重新提交计算。
+“读取 CUBE 场”和“等值面”保存的是 JSON；要导出 CUBE 或网格 OBJ/PLY，
+先保存为 `.json`，点“打开已保存文件”，在新标签页选择“导出科学数据”。
 场数据剖面全部落在网格外时，核对坐标单位、原点和晶胞后重新采样。
 
 开发在本目录运行 `npm ci --no-audit --no-fund`、`npm run build`、`npm test`。

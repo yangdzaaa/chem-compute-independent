@@ -30,6 +30,12 @@ function chooseOperation(){
   showHint();
 }
 function showHint(){
+  if (["field","combine","isosurface"].includes($("operation").value)) {
+    const mesh = $("operation").value === "isosurface";
+    $("hint").textContent = "留空“保存到”可查看结果。要导出 " + (mesh ? "OBJ / PLY" : "CUBE") +
+      "，请先保存为项目内 .json 文件，点击结果中的“打开已保存文件”，再选择“导出科学数据”。";
+    return;
+  }
   if ($("operation").value === "export_data") {
     $("hint").textContent = "在“保存到”填写项目内新文件名：.xlsx 科学量表、.xyz 结构帧、.json 完整数据。标量场可用 .cube，网格可用 .obj 或 .ply。";
     return;
@@ -133,6 +139,7 @@ window.addEventListener("beforeunload",event=>{
 function saveRequest(){
   const path = $("path").value.trim();
   if (!path) throw new Error("请先填写文档路径。");
+  selectDataWriter({operation:"save",output_path:path});
   const document = JSON.parse($("document").value);
   if (!document || typeof document !== "object" || Array.isArray(document)) throw new Error("文档应为 JSON 对象。");
   return {operation:"save", path, document, base_sha256:revision?.path === path ? revision.hash : null};
@@ -150,8 +157,11 @@ function selectDataWriter(body){
     } else if (suffix && body.format === undefined) {
       throw new Error("无法识别导出格式，请核对文件扩展名。");
     }
-  } else if (known && format !== "json" && ["import","from_task","tables"].includes(body.operation)) {
-    throw new Error("此操作只保存 JSON。请先留空“保存到”读取结果，再选择“导出科学数据”。");
+  } else if (known && format !== "json" && [
+      "import","from_task","tables","save","field","combine","isosurface","slice","profile","integrate",
+      "scene","vibration","trajectory","orbitals","ir","uv_vis","raman","fragment_energies"
+    ].includes(body.operation)) {
+    throw new Error("此操作只保存 JSON。请先保存为 .json 文件，需要其他格式时再打开该文件并选择“导出科学数据”。");
   }
 }
 function requestBody(){
@@ -265,6 +275,15 @@ async function execute(body){
       const url=`/api/projects/${encodeURIComponent(project)}/contents/${artifact.path.split("/").map(encodeURIComponent).join("/")}?download=1`;
       const link=document.createElement("a");link.href=url;link.textContent=artifact.path;link.download="";$("artifacts").append(link);
       if(/\.(png|gif)$/i.test(artifact.path)){const img=document.createElement("img");img.src=url;img.alt=artifact.path;$("artifacts").append(img);}
+    }
+    if (result.status === "saved" && result.path && /\.json$/i.test(result.path) &&
+        ["field","combine","isosurface"].includes(body.operation)) {
+      const link = document.createElement("a");
+      link.href = "?" + new URLSearchParams({project, file:result.path});
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "打开已保存文件：" + result.path;
+      $("artifacts").append(link);
     }
     const plot = result.plot || result.result?.plot;
     const snapshot = body.operation === "load";
