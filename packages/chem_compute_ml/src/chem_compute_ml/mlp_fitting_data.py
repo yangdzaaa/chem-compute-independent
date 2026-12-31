@@ -6,8 +6,8 @@ import hashlib
 import io
 import json
 from collections import Counter
-from collections.abc import Iterator, Mapping
-from typing import Annotated, Literal
+from collections.abc import Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from chem_compute_core.candidate_eligibility import candidate_exclusion
 from pydantic import (
@@ -23,6 +23,11 @@ from pydantic import (
 
 from chem_compute_ml.candidate_eligibility import verified_identifier
 from chem_compute_ml.force_conventions import compatible_force_units, valid_force_vectors
+
+if TYPE_CHECKING:
+    import numpy as np
+    from ase import Atoms
+    from numpy.typing import NDArray
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 GroupName = Annotated[Name, AfterValidator(verified_identifier)]
@@ -52,7 +57,7 @@ class MlpGeometry(MlpInput):
     cell_angstrom: Matrix
     pbc: tuple[StrictBool, StrictBool, StrictBool]
 
-    def to_ase(self):
+    def to_ase(self) -> Atoms:
         import numpy as np
         from ase import Atoms
         from ase.data import atomic_numbers
@@ -182,13 +187,13 @@ class FrameBinding(MlpInput):
     sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = 1.0
 
 
-def json_bytes(value):
+def json_bytes(value: object) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode()
 
 
-def digest(value):
+def digest(value: object) -> str:
     return hashlib.sha256(json_bytes(value)).hexdigest()
 
 
@@ -202,9 +207,14 @@ def composition(atoms):
     return dict(sorted(Counter(atoms.get_chemical_symbols()).items()))
 
 
-def geometry_key(atoms):
+def _fractional(atoms: Atoms) -> NDArray[np.float64]:
+    positions: Callable[[bool], NDArray[np.float64]] = atoms.get_scaled_positions
+    return positions(False)
+
+
+def geometry_key(atoms: Atoms) -> str:
     """Screen same cells/positions up to atom permutation, rounding and PBC images."""
-    scaled = atoms.get_scaled_positions(wrap=False)
+    scaled = _fractional(atoms)
     # Rounding can place a wrapped coordinate on the unit boundary.
     wrapped = ((scaled % 1).round(7) % 1).tolist()
     return digest(
@@ -215,16 +225,34 @@ def geometry_key(atoms):
     )
 
 
-def split_geometry_key(atoms):
+def split_geometry_key(atoms: Atoms) -> str:
     """Match rigidly rotated or translated periodic geometries in the same lattice basis."""
+    return _basis_key(atoms, _fractional(atoms), atoms.cell.array)
+
+
+def cyclic_geometry_keys(atoms: Atoms) -> Iterator[str]:
+    """Query the two other right-handed axis orders without changing stored keys.
+
+    If A' = P A, then fractional row vectors transform as s' = s P.T.
+    Rotate cell rows and fractional columns together; never rotate just the motif.
+    """
+    scaled = _fractional(atoms)
+    for axes in ([1, 2, 0], [2, 0, 1]):
+        yield _basis_key(atoms, scaled[:, axes], atoms.cell.array[axes])
+
+
+def overlaps_geometry(atoms: Atoms, keys: set[str]) -> bool:
+    return split_geometry_key(atoms) in keys or not keys.isdisjoint(cyclic_geometry_keys(atoms))
+
+
+def _basis_key(atoms: Atoms, scaled: NDArray[np.float64], cell: NDArray[np.float64]) -> str:
     import numpy as np
 
-    scaled = atoms.get_scaled_positions(wrap=False)
     numbers = atoms.numbers.tolist()
     counts = Counter(numbers)
     anchor_species = min(counts, key=lambda number: (counts[number], number))
 
-    def representative(origin):
+    def representative(origin: NDArray[np.float64]) -> list[tuple[int, list[float]]]:
         wrapped = (((scaled - origin) % 1).round(7) % 1).tolist()
         return sorted(zip(numbers, wrapped, strict=True))
 
@@ -247,9 +275,10 @@ def split_geometry_key(atoms):
             tied = delta == delta.min()
             if np.count_nonzero(tied) == 1:
                 break
-        origins = np.asarray(origins)[tied.any(axis=1)]
+        assert tied is not None
+        origins = np.asarray(origins)[tied.any(axis=1)].tolist()
     canonical = min(representative(scaled[i]) for i in origins)
-    gram = np.round(atoms.cell.array @ atoms.cell.array.T, 7)
+    gram = np.round(cell @ cell.T, 7)
     gram[gram == 0] = 0.0
     return digest(["rigid_motion_invariant", gram.tolist(), canonical])
 
@@ -587,6 +616,9 @@ def check_dataset(frames, *, require_train=True, geometries_in_order=None):
         if geometries_in_order is None
         else geometries_in_order
     )
+    # Probing all but the largest partition covers every pair of splits.
+    majority = Counter(frame.split for frame in frames).most_common(1)[0][0]
+    probes = []
     for frame, atoms in zip(frames, structures, strict=True):
         if frame.frame_id in frame_ids:
             raise MlpError("duplicate_frame_id", frame.frame_id)
@@ -601,6 +633,11 @@ def check_dataset(frames, *, require_train=True, geometries_in_order=None):
         for key in (geometry_key(atoms), split_geometry_key(atoms)):
             if geometries.setdefault(key, frame.split) != frame.split:
                 raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
+        if frame.split != majority:
+            probes.append((frame, atoms))
+    for frame, atoms in probes:
+        if any(geometries.get(key, frame.split) != frame.split for key in cyclic_geometry_keys(atoms)):
+            raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
     return next(iter(lineage)), set(groups), set(geometries)
 
 

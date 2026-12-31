@@ -27,6 +27,7 @@ from chem_compute_ml.mlp_fitting_data import (
     canonical_labels,
     check_dataset,
     composition,
+    cyclic_geometry_keys,
     digest,
     frame_from_force_reference,
     frame_from_vasp_ionic_health,
@@ -34,6 +35,7 @@ from chem_compute_ml.mlp_fitting_data import (
     geometry_key,
     label_lineage,
     labeled_frames_from_extxyz,
+    overlaps_geometry,
     split_geometry_key,
 )
 
@@ -638,7 +640,7 @@ def fit_mlp(
             reserved_groups, reserved_keys = dataset_holdout
             for frame, labels in train:
                 if any(group in reserved_groups for group in frame_groups(frame)) or (
-                    split_geometry_key(labels[0]) in reserved_keys
+                    overlaps_geometry(labels[0], reserved_keys)
                 ):
                     raise MlpError("mlp_training_overlaps_dataset_holdout", frame.frame_id)
             holdout_groups.update(reserved_groups)
@@ -679,7 +681,7 @@ def fit_mlp(
                 prior_holdout_keys.update(protected["geometry_sha256"])
             for frame, labels in canonical:
                 if any(group in prior_holdout_groups for group in frame_groups(frame)) or (
-                    split_geometry_key(labels[0]) in prior_holdout_keys
+                    overlaps_geometry(labels[0], prior_holdout_keys)
                 ):
                     code = (
                         "fine_tune_overlaps_prior_holdout"
@@ -844,14 +846,14 @@ def _lineage(payload):
     return label_lineage(payload)
 
 
-def _check_independence(payload, labeled):
+def _check_independence(payload, labeled, *, primary_disjoint=False):
     seen, geometries = set(payload.seen_groups), set(payload.seen_geometry_sha256)
     for frame, (atoms, *_) in labeled:
-        if (
+        if (not primary_disjoint and (
             any(group in seen for group in frame_groups(frame))
             or geometry_key(atoms) in geometries
             or split_geometry_key(atoms) in geometries
-        ):
+        )) or not geometries.isdisjoint(cyclic_geometry_keys(atoms)):
             raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)
 
 
@@ -886,18 +888,20 @@ def validate_mlp(
         protected_keys = set(payload.held_out_geometry_sha256)
         protected_groups = set(payload.held_out_groups)
         # A pinned ancestor evaluation can be repeated on explicitly protected holdouts.
-        # The dataset already computed both geometry keys. Only localize
-        # individual overlaps when the sets actually intersect.
-        if not groups.isdisjoint(payload.seen_groups) or not geometries.isdisjoint(payload.seen_geometry_sha256):
-            _check_independence(
-                payload,
-                (
-                    (row, values) for row, values in labeled
-                    if previous is None
-                    or not set(frame_groups(row)) <= protected_groups
-                    or split_geometry_key(values[0]) not in protected_keys
-                ),
-            )
+        # A historical artifact holds only the original basis; an empty
+        # intersection of literal hashes does not rule out a cyclic reindexing.
+        _check_independence(
+            payload,
+            (
+                (row, values) for row, values in labeled
+                if previous is None
+                or not set(frame_groups(row)) <= protected_groups
+                or split_geometry_key(values[0]) not in protected_keys
+            ),
+            primary_disjoint=groups.isdisjoint(payload.seen_groups) and geometries.isdisjoint(
+                payload.seen_geometry_sha256
+            ),
+        )
         calculator = load_mlp_calculator(artifact, expected_sha256)
         result = _evaluate(calculator, labeled)
         if calibration is not None:

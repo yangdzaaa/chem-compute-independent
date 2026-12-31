@@ -7,7 +7,13 @@ from typing import Annotated
 from pydantic import Field, FiniteFloat, model_validator
 
 from chem_compute_ml.force_conventions import raw_prediction
-from chem_compute_ml.mlp_fitting_data import MlpError, MlpInput, frame_groups, split_geometry_key
+from chem_compute_ml.mlp_fitting_data import (
+    MlpError,
+    MlpInput,
+    cyclic_geometry_keys,
+    frame_groups,
+    split_geometry_key,
+)
 
 
 class ForceCalibration(MlpInput):
@@ -29,7 +35,9 @@ def _independent_blocks(rows):
     components = DisjointSet(range(len(rows)))
     owners = {}
     for index, (row, (atoms, *_)) in enumerate(rows):
-        for group in (*frame_groups(row), ("geometry", split_geometry_key(atoms))):
+        # Same-split copies are one calibration block, not extra evidence.
+        geometry = min(split_geometry_key(atoms), *cyclic_geometry_keys(atoms))
+        for group in (*frame_groups(row), ("geometry", geometry)):
             components.merge(index, owners.setdefault(group, index))
     groups = {}
     for component in components.subsets():

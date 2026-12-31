@@ -1,16 +1,20 @@
 """Immutable revisions of AIMD-derived labels, before bounded local fitting."""
 
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
 
 from chem_compute_core.file_output import publish_new_bytes
+from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ml.mlp_fitting_data import (
     MlpError,
+    MlpGeometry,
     MlpLabeledFrame,
     canonical_labels,
+    cyclic_geometry_keys,
     digest,
     frame_groups,
     geometry_key,
@@ -173,7 +177,42 @@ def _prepare_dataset_shards(revision, previous, changed_ids):
     return refs, pending
 
 
+def _axis_probes(
+    entries: JsonDict, candidates: Iterable[str], *, skip_split: str | None = None,
+) -> Iterator[tuple[str, str, str]]:
+    """Read-only probes against the original geometry index, including retired labels."""
+    for frame_id in candidates:
+        entry = entries.get(frame_id)
+        if entry is None or entry["frame"]["split"] == skip_split:
+            continue
+        row = entry["frame"]
+        atoms = MlpGeometry.model_validate(row["geometry"]).to_ase()
+        for key in cyclic_geometry_keys(atoms):
+            yield key, row["split"], frame_id
+
+
+def _check_axes(entries: JsonDict, retired: JsonDict) -> None:
+    if not entries:
+        return
+    # Probe the smaller partitions unless a withdrawn entry (hash only)
+    # makes a reverse lookup impossible.
+    counts = Counter(row["frame"]["split"] for row in entries.values())
+    dominant = counts.most_common(1)[0][0]
+    if any(row["frame"]["split"] != dominant for row in retired.values()):
+        dominant = None
+    elif len(counts) == 1:
+        return
+    splits = {
+        row["geometry_sha256"]: row["frame"]["split"]
+        for row in chain(entries.values(), retired.values())
+    }
+    for key, split, frame_id in _axis_probes(entries, entries, skip_split=dominant):
+        if splits.get(key, split) != split:
+            raise MlpError("cross_split_duplicate_geometry", frame_id)
+
+
 def _build_identity_refs(entries):
+    _check_axes(entries, {})
     buckets = defaultdict(dict)
     for entry in entries.values():
         for identity, split in _identities(entry, True):
@@ -368,6 +407,7 @@ def _check_entries(entries, retired):
             if source in sources:
                 raise MlpError("duplicate_source_frame", frame_id)
             sources.add(source)
+    _check_axes(entries, retired)
 
 
 def _identities(entry, active):
@@ -394,15 +434,20 @@ def _identity_changes(before, entries, retired, frame_ids):
     return changes, owners
 
 
-def _prepare_identities(directory, decode, previous, changes, owners):
+def _prepare_identities(directory, decode, previous, changes, owners, probes):
     buckets = defaultdict(list)
+    checks = defaultdict(list)
+    for key, split, frame_id in probes:
+        hashed = digest(("geometry", key))
+        checks[hashed[:2]].append((hashed, split, frame_id))
     for (key, split), amount in changes.items():
         if amount:
             hashed = digest(key)
             buckets[hashed[:2]].append((hashed, split, amount, key))
     refs = dict(previous.get("identities", {})) if previous else {}
     pending, bytes_read = {}, 0
-    for bucket, deltas in sorted(buckets.items()):
+    for bucket in sorted(buckets.keys() | checks.keys()):
+        deltas = buckets[bucket]
         ref = refs.get(bucket)
         values = {}
         if ref is not None:
@@ -429,6 +474,11 @@ def _prepare_identities(directory, decode, previous, changes, owners):
                 values[hashed] = [split, count]
             else:
                 del values[hashed]
+        for hashed, split, frame_id in checks[bucket]:
+            if hashed in values and values[hashed][0] != split:
+                raise MlpError("cross_split_duplicate_geometry", frame_id)
+        if not deltas:
+            continue
         if not values:
             del refs[bucket]
             continue
@@ -474,8 +524,12 @@ def revise_published_dataset(rows, previous, expected, removals, directory, deco
         changes, owners = _identity_changes(
             None if upgrading else selected, entries, retired, indexed_ids
         )
+        # Train-only history cannot conflict with a new train row. New
+        # holdouts still probe all incoming keys after applying the deltas.
+        train_only = not any(ref["holdouts"] for ref in previous["shards"].values())
+        probes = _axis_probes(entries, indexed_ids, skip_split="train" if train_only else None)
         identity_refs, pending_index, index_bytes = _prepare_identities(
-            directory, decode, previous, changes, owners
+            directory, decode, previous, changes, owners, probes
         )
     indexed_ids = entries.keys() | retired.keys() if upgrading else changed_ids
     refs, pending_labels = _prepare_dataset_shards(
