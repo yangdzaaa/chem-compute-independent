@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -400,3 +401,35 @@ def test_monitor_outage_does_not_hide_authoritative_tasks(setup, monkeypatch):
         assert detail["task_id"] == "one"
         assert detail["stage"] == "running"
         assert detail["monitor"]["stale"] and detail["monitor"]["status"] == "unknown"
+
+
+def test_task_cancel_never_expands_into_batch_and_retains_uncertain_receipt(setup):
+    service, project, application = setup
+    calls = []
+
+    def call(action, arguments):
+        if action == "tasks":
+            return {"tasks": []}
+        calls.append((action, arguments["task_id"], arguments["job_id"]))
+        return {"status": "cancel_unconfirmed", "scheduler_accepted": None}
+
+    application.call = call
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/chosen/cancel"
+        body = {"job_id": "123_4", "request_id": "cancel-member"}
+        expanded = {**body, "tasks": [{"task_id": "unrelated", "job_id": "123_7"}]}
+        rejected = client.post(url, json={"arguments": expanded})
+        assert rejected.status_code == 400
+        assert not calls
+        receipt = client.post(url, json={"arguments": body}).json()
+        # The browser can reconstruct the read-only receipt URL if POST's response is lost.
+        handle = hashlib.sha256(f"{project.id}:{body['request_id']}".encode()).hexdigest()[:32]
+        lookup = client.get(f"/api/operations/{handle}?project_id={project.id}").json()
+        assert lookup["operation_id"] == receipt["operation_id"]
+        retry = client.post(url, json={"arguments": body}).json()
+        assert retry["operation_id"] == receipt["operation_id"]
+    assert calls == [("cancel", "chosen", "123_4")]
+    reopened = OperationStore(service.operations[project.id].store, project.id)
+    final = reopened.get(receipt["operation_id"])
+    assert final["status"] == "uncertain"
+    assert final["result"]["status"] == "cancel_unconfirmed"

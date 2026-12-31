@@ -148,3 +148,12 @@ test("disabled actions explain the current task's admission condition", () => {
   assert.match(taskActionReason(task, "prepare"), /已绑定作业/);
   assert.match(taskActionReason(task, "submit"), /有效检查/);
 });
+
+test("cancellation receipts distinguish pending scheduler effects, missing acknowledgements and skips", () => {
+  for (const [status, wording] of [["cancel_unconfirmed", /待核对/], ["cancel_requested", /已受理.*查询状态/], ["skipped", /未发送/], ["planned", /未发送/]]) {
+    const receipt = operationFeedback("取消作业", {status:"completed", result:{status}});
+    assert.match(receipt.text, wording);
+    assert.doesNotMatch(receipt.text, /已完成|已取消/);
+    assert.equal(receipt.pending, false);
+  }
+});

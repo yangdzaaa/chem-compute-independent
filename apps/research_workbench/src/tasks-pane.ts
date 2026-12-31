@@ -576,8 +576,26 @@ export class TasksPane {
     let operation: OperationView | undefined;
     try {
       if (["check", "prepare", "submit", "recover"].includes(action) && this.dirty()) throw new Error("存在未保存输入草稿。先保存或明确重新读取磁盘版本，再执行此动作。");
-      if (action === "cancel" && !window.confirm(`取消本任务已登记的集群作业 ${task.job_id || task.scheduler?.job_id || "Not provided"}？`)) return;
       const actionArguments = this.arguments();
+      if (action === "cancel") {
+        // The JSON editor survives task switches. Bind the POST to the precise
+        // member confirmed here, never to a batch or a server-side default.
+        if ("tasks" in actionArguments) throw new Error("任务卡只能取消当前任务的一项作业，请移除 tasks 参数。");
+        const jobs: string[] = task.job_ids?.length ? task.job_ids.map(String) :
+          [task.job_id || task.scheduler?.job_id].filter(Boolean).map(String);
+        let job = "job_id" in actionArguments ? String(actionArguments.job_id) : jobs[0];
+        if (!("job_id" in actionArguments) && jobs.length > 1) {
+          const revision = this.selectionRevision;
+          const choice = await InputDialog.getItem({ title: "选择要取消的作业", label: key,
+            items: jobs, current: 0, okLabel: "下一步", cancelLabel: "返回" });
+          if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||
+              this.operations.get(key)?.pending) return;
+          job = choice.value;
+        }
+        if (!job || !jobs.includes(job)) throw new Error("作业号未绑定到当前任务，请核对 job_id。");
+        if (!window.confirm(`取消任务 ${key} 已登记的集群作业 ${job}？`)) return;
+        actionArguments.job_id = job;
+      }
       if (action === "recover" && !Object.prototype.hasOwnProperty.call(actionArguments, "recovery_mode")) {
         const sources = ["本次原始输入", "已回收的最终结构"];
         const choice = await InputDialog.getItem({
@@ -589,8 +607,24 @@ export class TasksPane {
         actionArguments.recovery_mode = choice.value === sources[1] ? "final_geometry" : "original";
       }
       operation = this.beginOperation(key, label);
-      const result = await this.api.request<{ operation_id: string }>(this.api.url("tasks", `${this.id(task)}/${action}`), "POST", { arguments: actionArguments });
-      this.followOperation(result.operation_id, key, operation);
+      const project = this.api.project?.id;
+      const delivery = (action === "submit" || action === "cancel") && project &&
+        !("request_id" in actionArguments) && globalThis.crypto?.randomUUID?.();
+      if (delivery) actionArguments.request_id = delivery;
+      const url = this.api.url("tasks", `${this.id(task)}/${action}`);
+      let id: string;
+      try {
+        const result = await this.api.request<{ operation_id: string }>(url, "POST", { arguments: actionArguments });
+        id = result.operation_id;
+      } catch (error) {
+        const status = (error as {status?: number})?.status;
+        if (!delivery || (status && status < 500)) throw error;
+        // OperationStore.accept binds this freshly generated delivery ID to
+        // one project. Recover a lost response by GET; never replay the POST.
+        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(project + ":" + delivery));
+        id = Array.from(new Uint8Array(hash, 0, 16), byte => byte.toString(16).padStart(2, "0")).join("");
+      }
+      this.followOperation(id, key, operation);
     } catch (error) { this.failOperation(key, operation, label, error); }
   }
 

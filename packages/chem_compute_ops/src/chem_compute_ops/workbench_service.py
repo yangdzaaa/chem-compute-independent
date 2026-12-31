@@ -778,6 +778,9 @@ class WorkbenchService:
         if action == "recover":
             supplied.setdefault("new_task_id", "workbench-" + uuid.uuid4().hex[:16])
         arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id})
+        # A single task URL is not a confirmation for the project batch action.
+        if action == "cancel" and "tasks" in arguments:
+            raise ValueError("single_task_cancel_required")
         store = self.operations[project.id]
         if not self._pending.acquire(blocking=False):
             # Looking up an existing request does not consume executor space.
@@ -814,7 +817,7 @@ class WorkbenchService:
             self.emit("operation.updated", {"project_id": project.id, "operation_id": operation_id})
             result = project.application.call(action, arguments)
             uncertain = (
-                result.get("status") in {"uncertain", "submission_unknown"}
+                result.get("status") in {"uncertain", "submission_unknown", "cancel_unconfirmed"}
                 or result.get("submission_uncertain") is True
                 or (action in {"submit", "cancel"} and result.get("persistence_status") == "failed")
             )

@@ -5,11 +5,12 @@ const path = require("node:path");
 const vm = require("node:vm");
 const ts = require("typescript");
 
+let confirmAction = () => false;
 function compile(name, require_) {
   const source = fs.readFileSync(path.join(__dirname, `../src/${name}.ts`), "utf8");
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const exports = {};
-  vm.runInNewContext(js, { exports, require: require_, Intl, Date, document: { createElement: tag => new Element(tag) }, window: { addEventListener() {}, confirm: () => false }, setTimeout, clearTimeout });
+  vm.runInNewContext(js, { exports, require: require_, Intl, Date, TextEncoder, crypto: require("node:crypto").webcrypto, document: { createElement: tag => new Element(tag) }, window: { addEventListener() {}, confirm: text => confirmAction(text) }, setTimeout, clearTimeout });
   return exports;
 }
 
@@ -468,4 +469,62 @@ test("empty logs show this task's last read failure without leaking it to anothe
   await pane.selectTask("two");
   assert.equal(logSection().children[1].textContent, "未提供");
   assert.equal(pane.operationPanel.hidden, true);
+});
+
+test("cancel confirms only the posted member and cannot expand to other tasks", async () => {
+  const task = { task_id: "one", status: "running", job_id: "123_3", job_ids: ["123_3", "123_4"], available_actions: ["cancel"] };
+  const sent = [], prompts = [];
+  const api = { get: async () => ({ tasks: [task] }), url: (_resource, suffix) => suffix,
+    request: async (url, method, body) => {
+      if (method === "POST") { sent.push([url, body.arguments.job_id]); return { operation_id: "one-cancel" }; }
+      return { status: "completed", result: { status: "cancel_unconfirmed" } };
+    } };
+  const pane = new TasksPane(new Element("section"), api, () => {}, () => false, () => {});
+  await pane.selectTask("one");
+  confirmAction = prompt => { prompts.push(prompt); return true; };
+  try {
+    for (const args of [{ job_id: "123_7" }, { tasks: [{task_id:"other", job_id:"123_6"}] }]) {
+      pane.argumentsEditor.value = JSON.stringify(args);
+      await pane.act(task, "cancel");
+      assert.equal(sent.length, 0);
+      assert.equal(prompts.length, 0);
+    }
+    pane.argumentsEditor.value = '{"job_id":"123_4"}';
+    await pane.act(task, "cancel");
+    await settle();
+    assert.match(prompts[0], /123_4/);
+    assert.doesNotMatch(prompts[0], /123_3/);
+    assert.deepEqual(sent, [["one/cancel", "123_4"]]);
+    assert.equal(pane.operationPanel.dataset.state, "warning");
+    assert.match(pane.operationSummary.textContent, /取消.*待核对/);
+    pane.argumentsEditor.value = "{}";
+    task.job_ids = ["123_3"];
+    await pane.act(task, "cancel");
+    assert.deepEqual(sent[1], ["one/cancel", "123_3"]);
+  } finally { confirmAction = () => false; }
+});
+
+test("lost submit or cancel POST responses use only a project-bound receipt GET, never another POST", async () => {
+  const task = {task_id:"one", job_id:"123_4", can_submit:true, available_actions:["submit","cancel"]};
+  for (const action of ["submit", "cancel"]) {
+    const calls = [];
+    const api = {project:{id:"project.one"}, get: async () => ({tasks:[task]}), url: (_, suffix) => suffix,
+      request: async (url, method, body) => {
+        calls.push([url, method, body]);
+        if (method === "POST") throw new Error("connection lost after acceptance");
+        return {status:"completed", result:{status:action === "submit" ? "submitted" : "cancel_requested"}};
+      }};
+    const pane = new TasksPane(new Element("section"), api, () => {}, () => false, () => {});
+    await pane.selectTask("one");
+    confirmAction = () => true;
+    try { await pane.act(task, action); } finally { confirmAction = () => false; }
+    await settle();
+    assert.equal(calls.length, 2);
+    const id = calls[0][2].arguments.request_id;
+    assert.ok(id);
+    const digest = require("node:crypto").createHash("sha256").update("project.one:" + id).digest("hex").slice(0,32);
+    assert.equal(calls[1][0], "/api/operations/" + digest + "?project_id=project.one");
+    assert.equal(calls[1][1], undefined);
+    assert.equal(pane.operations.get("one").envelope.status, "completed");
+  }
 });

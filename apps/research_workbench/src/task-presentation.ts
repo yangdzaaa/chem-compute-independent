@@ -375,6 +375,16 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
   if (["accepted", "queued", "pending", "running"].includes(status)) return { text: envelope.observation_error ? `${label}：进度读取暂时中断，正在重试。${formatDiagnostic(envelope.observation_error)}。服务端操作仍可能继续，请勿重复发起。` : `${label}：${status === "accepted" ? "服务已接收，正在处理…" : "正在处理…"}`, severity: "pending", pending: true };
   const outcome = String(result.status || status).toLowerCase();
   const reason = formatDiagnostic([envelope.error, result.blockers, result.error, result.diagnostics, result.scheduler?.errors]);
+  if (outcome === "cancel_unconfirmed" || (label === "取消作业" &&
+      (status === "uncertain" || result.persistence_status === "failed"))) {
+    return { text: "取消作业：结果待核对。请先查询状态，勿重复取消。", severity: "warning", pending: false };
+  }
+  if (status === "completed" && outcome === "cancel_requested") {
+    return { text: "取消申请已受理，尚未确认作业结束。请查询状态。", severity: "warning", pending: false };
+  }
+  if (label === "取消作业" && ["skipped", "planned"].includes(outcome)) {
+    return { text: "未发送取消请求。" + (reason === MISSING_LABEL ? "" : reason), severity: "warning", pending: false };
+  }
   if (result.submission_uncertain || result.persistence_status === "failed" || result.next_action === "reconcile" ||
       ["uncertain", "submission_unknown"].some(value => status === value || outcome === value)) {
     return { text: `${label}：结果待核对。请先核对作业记录，避免重复提交。`, severity: "warning", pending: false };
