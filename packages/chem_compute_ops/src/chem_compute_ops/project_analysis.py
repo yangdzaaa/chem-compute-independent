@@ -255,23 +255,31 @@ class ProjectAnalysisService:
                 receipt["source_counts"] = summary["source_counts"]
             return receipt
         if operation == "reaction_free_energies":
-            if "cases" in request["parameters"]:
+            from chem_compute_ops.molecular_plots import reaction_plot
+
+            parameters = dict(request["parameters"])
+            selection = parameters.pop("plot_reaction", None)
+            if "cases" in parameters:
                 from chem_compute_core.molecular_cycles import evaluate
 
-                result = evaluate(
-                    request["parameters"], self._source, self.readers,
-                    cached_parse=self._thermal_projection,
-                )
-                if request.get("output_path"):
-                    # Persist the scientific document independently of cache diagnostics.
-                    reused = result.pop("reused_sources")
-                    return {**self._finish(request, result), "reused_sources": reused}
-                return self._finish(request, result)
-            from chem_compute_core.molecular_reactions import reaction_batch
+                result = evaluate(parameters, self._source, self.readers, cached_parse=self._thermal_projection)
+            else:
+                from chem_compute_core.molecular_reactions import reaction_batch
 
-            engine = request["engine"]
-            version, reader = self.readers[engine]
-            return self._finish(request, reaction_batch(engine,version,request["parameters"],self._source,reader))
+                engine = request["engine"]
+                version, reader = self.readers[engine]
+                result = reaction_batch(engine, version, parameters, self._source, reader)
+            if request.get("plot_path"):
+                try:
+                    plot = reaction_plot(result, selection)
+                except ValueError as exc:
+                    result["plot"] = {"status": "blocked", "reason": str(exc)}
+                else:
+                    result["plot"] = self._save_plot(request, plot)
+            if "cases" in parameters and request.get("output_path"):
+                reused = result.pop("reused_sources")
+                return {**self._finish(request, result), "reused_sources": reused}
+            return self._finish(request, result)
         if operation == "fragment_energies":
             from chem_compute_core.molecular_fragments import analyze_fragments
 
@@ -455,9 +463,11 @@ class ProjectAnalysisService:
             raise ValueError("unknown_scientific_analysis_operation")
         return self._finish(request, result)
 
-    def _save_plot(self, request, plot):
+    def _save_plot(self, request: dict[str, Any], plot: ScientificPlot) -> dict[str, Any]:
         # A stale optional plot or a file over the project limit does not
         # invalidate the numerical analysis. Never replace a newer document.
+        if request.get("output_path") and Path(request["plot_path"]) == Path(request["output_path"]):
+            return {"status": "blocked", "reason": "plot_and_analysis_require_distinct_paths"}
         try:
             saved = ProjectPlotService(self.files).save(
                 request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))

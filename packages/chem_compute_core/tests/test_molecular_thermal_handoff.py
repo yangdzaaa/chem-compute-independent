@@ -449,6 +449,17 @@ def test_saved_multiple_temperature_ensembles_round_trip_as_reviewable_tables(an
     assert hashlib.sha256(raw).hexdigest() == saved["sha256"]
     panel = json.loads(raw)
     assert [run["status"] for run in panel["runs"]] == ["complete", "partial", "blocked"]
+    selection = dict(label="A_to_B", case_id="gaussian")
+    graph = dict(request["parameters"], plot_reaction=selection)
+    drawn = call(operation="reaction_free_energies", parameters=graph, plot_path="two.plot.json")
+    assert drawn["plot"]["status"] == "saved"
+    chart = call(tool="visualization_scientific_plot", operation="load", path="two.plot.json")["document"]
+    assert len(chart["datasets"]) == 2 and chart["datasets"][1]["points"][0]["y"] == (
+        panel["runs"][0]["reactions"][0]["delta_g_kj_mol"])
+    for case in ("orca", "unknown", None):
+        selection["case_id"] = case
+        bad = call(operation="reaction_free_energies", parameters=graph, plot_path="bad-case.plot.json")
+        assert bad["plot"]["status"] == "blocked" and not (root / "bad-case.plot.json").exists()
     exported = call(**_example("gaussian", "thermal_export"))
     assert hashlib.sha256((root / "multiple.xlsx").read_bytes()).hexdigest() == exported["sha256"]
     book = load_workbook(root / "multiple.xlsx", read_only=True)
@@ -648,6 +659,22 @@ def test_matched_irc_to_openable_structures_and_pinned_barrier(analysis, engine)
     assert delta["forward_barrier_kj_mol"] == pytest.approx(0.02 * kj)
     assert delta["reverse_barrier_kj_mol"] == pytest.approx(0.03 * kj)
     assert report["conformers"][-1]["imaginary_cm1"] == [-100]
+    tool = "visualization_scientific_plot"
+    path = f"{engine}-levels.plot.json"
+    reaction["parameters"]["plot_reaction"] = {"label": "transfer"}
+    plotted = call(**reaction, plot_path=path, output_path=f"{engine}-energy.json")
+    assert plotted["plot"]["status"] == "saved"
+    doc = call(tool=tool, operation="load", path=path)["document"]
+    assert "298.15 K" in doc["title"] and "1M" in doc["title"]
+    assert doc["y_axis"]["unit"] == "kJ/mol" and len(doc["datasets"]) == 3
+    for level, expected in zip(doc["datasets"], [0, .02 * kj, -.01 * kj], strict=True):
+        assert [p["y"] for p in level["points"]] == pytest.approx([expected, expected])
+        assert level["source"]["analysis_id"] == report["analysis_id"]
+        member, = level["source"]["point_sources"]["left"]["members"]
+        assert member["sha256"] == hashlib.sha256((root / member["path"]).read_bytes()).hexdigest()
+    exported = call(tool=tool, operation="export", path=path, output_stem=engine + "-levels", formats=["svg"])
+    assert exported["figure_identity"] == call(tool=tool, operation="validate", document=doc)["figure_identity"]
+    assert (root / (engine + "-levels.svg")).stat().st_size > 500
     assert call(**request)["structures"]["ts"]["reused"]
     missing = deepcopy(request)
     del missing["parameters"]["prepare"]["thermal"]["degeneracies"]["ts"]
@@ -658,7 +685,8 @@ def test_matched_irc_to_openable_structures_and_pinned_barrier(analysis, engine)
     assert call(**strict)["reactions"][0]["status"] == "blocked"  # No displacement vectors in these logs.
     changed = root / "product.out"
     changed.write_text(changed.read_text() + "\n")
-    stale = call(**reaction)
+    stale = call(**reaction, plot_path="stale-level.plot.json")
+    assert stale["plot"]["status"] == "blocked" and not (root / "stale-level.plot.json").exists()
     assert stale["reactions"][0]["status"] == "blocked"
     assert "forward_barrier_kj_mol" not in stale["reactions"][0]
     settings["minima"]["product"]["expected_sha256"] = "0" * 64

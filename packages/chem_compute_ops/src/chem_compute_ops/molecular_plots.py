@@ -71,3 +71,61 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
                           intensity_km_mol=s["weight"]) for s in row["sticks"]
             ]
     return plot
+
+
+def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> ScientificPlot:
+    """Draw stationary Gibbs levels only. Neither an electronic IRC trace nor an interpolation."""
+    from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
+
+    if selection is None:
+        selection = {}
+    if not isinstance(selection, dict) or selection.keys() - {"case_id", "label"}:
+        raise ValueError("plot_reaction_requires_label_and_optional_case_id")
+    run = report
+    if "runs" in report:
+        runs = [r for r in report["runs"] if r["id"] == selection.get("case_id")]
+        if len(runs) != 1 or runs[0]["status"] == "blocked":
+            raise ValueError("plot_reaction_requires_available_case_id")
+        run = runs[0]
+    elif "case_id" in selection:
+        raise ValueError("plot_case_id_requires_cases")
+    rows = [r for r in run["reactions"] if "label" not in selection or r["label"] == selection["label"]]
+    if len(rows) != 1:
+        raise ValueError("plot_reaction_requires_unique_label")
+    row = rows[0]
+    if row["status"] != "complete" or "delta_g_kj_mol" not in row or "exchange" in row or "kind" in row:
+        raise ValueError("plot_requires_complete_stoichiometric_reaction")
+    levels = [("Reactants", row["reactants"], 0.0)]
+    if "ts" in row:
+        levels.append(("TS", {row["ts"]: 1}, row["forward_barrier_kj_mol"]))
+    levels.append(("Products", row["products"], row["delta_g_kj_mol"]))
+    datasets = []
+    for i, (role, coefficients, y) in enumerate(levels):
+        members = [
+            {k: m[k] for k in ("species", "path", "sha256", "segment_index", "g_hartree", "weight",
+                               "candidate_id", "degeneracy", "optimization", "single_point") if k in m}
+            for m in run["conformers"] if m["status"] == "used" and m["species"] in coefficients
+        ]
+        evidence = dict(
+            case_id=run.get("id"), conditions=run["conditions"], reaction=row, members=members,
+            coefficients=coefficients, level=role, ensemble_g_hartree={
+                name: run["ensembles"][name]["g_hartree"] for name in coefficients},
+        )
+        datasets.append(PlotDataset(
+            dataset_id=role, label=f"{role}: {y:+.2f}", y_unit="kJ/mol",
+            points=[PlotPoint(x=i-.28, y=y, point_id="left"), PlotPoint(x=i+.28, y=y, point_id="right")],
+            source=PlotSource(
+                engine=run["engine"], parser_contract=run["reader"], analysis_id=run["analysis_id"],
+                point_sources={"left": evidence, "right": evidence}, data_status="complete",
+                data_note="Relative ensemble Gibbs energy; stationary levels, not an IRC trajectory.",
+                output_identity={m["path"]: {"sha256": m["sha256"]} for m in members},
+            ),
+        ))
+    conditions = run["conditions"]
+    return ScientificPlot(
+        figure_id=identity([report["analysis_id"], selection, "gibbs-levels-v1"]),
+        title=f"{row['label']} · {conditions['temperature_k']:g} K · {conditions['target']}",
+        x_axis=PlotAxis(label="Stationary states", tick_labels={i: v[0] for i, v in enumerate(levels)},
+                        major_step=1, bounds=(-.5, len(levels)-.5)),
+        y_axis=PlotAxis(label="Relative Gibbs energy", unit="kJ/mol"), datasets=datasets,
+    )
