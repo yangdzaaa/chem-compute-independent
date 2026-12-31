@@ -922,7 +922,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
         initial_count = len(x)
         with source.open() as metadata, source.open() as stream:
             audited = _lammps_identities(
-                metadata, count, types, read_images, spec if recorded_q is not None else None
+                metadata, count, types, read_images, spec, read_q=recorded_q is not None
             )
             decoded = iread_lammps_dump_text(
                 stream,
@@ -1050,7 +1050,7 @@ def _join_lammps(paths, top, spec, *, paired=False, read_images=True, recorded_q
     return x, cells, identity, locations, removed, evidence, image_path, expected
 
 
-def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
+def _lammps_identities(stream, n_atoms, types, read_images, spec, *, read_q):
     timestep = None
     native_time = None
     number = None
@@ -1061,10 +1061,10 @@ def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
                 raise ValueError("truncated LAMMPS frame header")
             timestep = int(stream.readline())
             number = None
-        elif q_spec and line.strip() == "ITEM: UNITS":
-            if stream.readline().strip() != q_spec["engine"].split("_")[1]:
-                raise ValueError("LAMMPS q unit style differs from declared native units")
-        elif q_spec and line.strip() == "ITEM: TIME":
+        elif line.strip() == "ITEM: UNITS":
+            if stream.readline().strip() != spec["engine"].split("_")[1]:
+                raise ValueError("LAMMPS unit style differs from declared native units")
+        elif line.strip() == "ITEM: TIME":
             native_time = float(stream.readline())
         elif line.startswith("ITEM: NUMBER OF ATOMS"):
             number = int(stream.readline())
@@ -1085,14 +1085,14 @@ def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
                 or ("element" not in cols and not ("type" in cols and types))
             ):
                 raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
-            if q_spec:
+            if native_time is not None and not math.isclose(
+                native_time, timestep * spec["dt"], rel_tol=5e-6, abs_tol=1e-12
+            ):
+                raise ValueError("recorded LAMMPS time disagrees with declared native clock")
+            native_time = None
+            if read_q:
                 if "q" not in cols:
                     raise ValueError("require q column on every LAMMPS dump frame")
-                if native_time is not None and not math.isclose(
-                    native_time, timestep * q_spec["dt"], rel_tol=5e-6, abs_tol=1e-12
-                ):
-                    raise ValueError("recorded LAMMPS time disagrees with declared native clock")
-                native_time = None
                 q_col = cols.index("q")
             q_by_id = {}
             id_col = cols.index("id")
@@ -1120,7 +1120,7 @@ def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
                     raise ValueError(f"LAMMPS element conflicts with type_symbols at ID {key}")
                 if columns:
                     raw_images[key] = columns.values(row)
-                if q_spec:
+                if read_q:
                     q_by_id[key] = float(row[q_col])
                     if not math.isfinite(q_by_id[key]):
                         raise ValueError("nonfinite LAMMPS q")
@@ -1131,7 +1131,7 @@ def _lammps_identities(stream, n_atoms, types, read_images, q_spec=None):
             )
             ordered_types = [mapping[key] for key in ids] if type_col is not None else None
             values = np.asarray([raw_images[i] for i in ids], dtype=float) if columns else None
-            charges = np.asarray([q_by_id[i] for i in ids]) if q_spec else None
+            charges = np.asarray([q_by_id[i] for i in ids]) if read_q else None
             yield timestep, ids, ordered_types, wrapped, columns, values, charges
             timestep = None
     if timestep is not None:

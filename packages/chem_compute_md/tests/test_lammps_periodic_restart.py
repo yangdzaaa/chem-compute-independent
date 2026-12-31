@@ -248,3 +248,46 @@ def test_dump_q_shared_steps_and_order(tmp_path, monkeypatch, join, style, dt):
     call("q column")
     head.write_text("ITEM: UNITS\nlj\n" + "".join(frame(i) for i in range(4)))
     call("unit style")
+
+
+@pytest.mark.parametrize(("style", "dt"), [("real", 1), ("metal", 0.001)])
+def test_non_charge_dump_clock(tmp_path, style, dt):
+
+    paths = [tmp_path / "a.dump", tmp_path / "b.dump"]
+
+    def segment(unit, start, offset=0):
+        return f"ITEM: UNITS\n{unit}\n" + "".join(
+            f"ITEM: TIME\n{i * 10 * dt + offset}\n" + dump(i * 10, 2 + i * 0.3)
+            for i in range(start, start + 3)
+        )
+
+    paths[0].write_text(segment(style, 0))
+    paths[1].write_text(segment(style, 2))
+    args = dict(
+        paths=[str(p) for p in paths],
+        topology=None,
+        discard_ps=0,
+        stride=1,
+        native=dict(
+            order_from_dump=True,
+            engine=f"lammps_{style}",
+            first_step=0,
+            step_interval=10,
+            dt=dt,
+            type_symbols=["Au", "C", "N"],
+        ),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.5],
+        block_frames=1,
+    )
+    result = analyze_segments(**args)
+    assert result["time_ps"] == pytest.approx([0, 0.01, 0.02, 0.03, 0.04])
+    assert result["duplicates_removed"] == 1
+    paths[1].write_text(segment("metal" if style == "real" else "real", 2))
+    with pytest.raises(ValueError, match="unit style"):
+        analyze_segments(**args)
+    paths[1].write_text(segment(style, 2, offset=0.5))
+    with pytest.raises(ValueError, match="native clock"):
+        analyze_segments(**args)

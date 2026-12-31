@@ -87,7 +87,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-**只有 LAMMPS dump 时。** 可省略 `topology` 并在 `native` 中明确给 `"order_from_dump":true`。每帧必须有稳定正整数 `id`，并有真实元素 `element` 或数值 `type` 配合按类型号从 1 起的 `type_symbols`。不依据质量猜元素。按 ID 升序使用零基下标，与文件行序无关；核对 `lammps_ids` 和 `lammps_dump_order`。多副本要求相同 ID 和元素次序。可作界面、RDF、MSD 和氢键分析，选择器只按元素或索引。快照 `atom_names` 是元素符号，`atom_serials` 是原 ID；不假设残基或连通关系。需要分子质心或长链取向仍应显式给键图及质量。
+**只有 LAMMPS dump 时。** 可省略 `topology` 并在 `native` 中明确给 `"order_from_dump":true`。每帧必须有稳定正整数 `id`，并有真实元素 `element` 或数值 `type` 配合按类型号从 1 起的 `type_symbols`。不依据质量猜元素。所有 LAMMPS 结构分析均核对已有的 `ITEM: UNITS`（real 的 dt 用 fs，metal 用 ps）与 `ITEM: TIME`（须匹配步号 × dt）；无标记时使用显式声明，不从文件名推断。按 ID 升序使用零基下标，与文件行序无关；核对 `lammps_ids` 和 `lammps_dump_order`。多副本要求相同 ID 和元素次序。可作界面、RDF、MSD 和氢键分析，选择器只按元素或索引。快照 `atom_names` 是元素符号，`atom_serials` 是原 ID；不假设残基或连通关系。需要分子质心或长链取向仍应显式给键图及质量。
 
 用原文件和 `extract`，在 `profile_report` 指定 `export_snapshots:true`（不填 `snapshot_elements`），即可取回按 ID 排序的周期 extxyz 与逐原子 CSV，记录 `lammps_id` 与 `topology_index`，不填残基。若同时指定 `static_geometry_format:"vasp"` 并重排物种，先用 `source_to_label_atom_index` 从单点输出还原源序，再按 CSV 对应原始 ID。静态几何不含原模拟速度、电荷或力场，不能当作重启文件。
 
