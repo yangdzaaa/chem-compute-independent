@@ -472,3 +472,44 @@ def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path
         opts["local_activation_indices"] = indices
         invalid = run(dict(task=read))["kinetic_sweep"]["local_activation_ev"]
         assert "value" not in invalid and invalid["reason"] == reason
+
+
+def test_fixed_temperature_and_fixed_rhe_probe_different_series_on_one_grid():
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, recorded_sweep
+
+    rows = []
+    metric = "reservoir_production_per_site_s"
+    for temperature in (300, 310, 330):
+        for i, a in enumerate((.9, 1., 1.2)):
+            # Analytic fixture: inverse order, negative apparent activation.
+            rate = math.exp(.09 * electron_volt / (temperature * Boltzmann)) / a
+            rows.append(dict(
+                index=len(rows), temperature_k=temperature, temperature_evidence="synthetic",
+                potential_scale="RHE", potential_v=-.1, ph=7., status="evaluated",
+                reservoir=dict(id=f"r{i}", activities={"A": a}),
+                prediction=dict(steady_window="within_tolerance", flux_resolution_per_site_s={"B": 1e-8},
+                                reservoir_production_per_site_s={"B": rate}),
+            ))
+    grid = dict(type="open_condition_sweep", offset=0, attempted_conditions=9, total_conditions=9,
+                grid_sha256="a"*64, normalization="per_reference_site", conditions=rows,
+                condition_context=dict(potential_scale="RHE", time_s=20))
+    page = dict(item=dict(handoff={}), result=dict(status="ok", required_followups=[grid]), parents={})
+
+    def inspect(axis="temperature_k", **opts):
+        selected = RecordedSweep(axis=axis, metric=metric, species="B", include_table=True, **opts)
+        return recorded_sweep(selected, "scan", selected.select("scan", ["scan"]), {"scan": page})
+
+    thermal = dict(local_activation_indices=[1, 4, 7])
+    assert inspect(**thermal)["local_activation_ev"]["value"] == pytest.approx(-.09)
+    converted = inspect(potential_scale="SHE", **thermal)["local_activation_ev"]
+    assert converted["reason"] == "other_conditions_differ"
+    assert {point["native_potential_v"] for point in converted["points"]} == {-.1}
+    assert len({point["potential_v"] for point in converted["points"]}) == 3
+    isolated = inspect(axis="activity", potential_scale="SHE", activity_species="A",
+                       local_order_indices=[3, 4, 5])
+    table = list(csv.DictReader(io.StringIO(sweep_csv(isolated, "synthetic"))))
+    assert float(table[4]["local_order"]) == pytest.approx(-1)
+    assert [r["index"] for r in table if r["local_order"]] == ["4"]
+    rows[4].pop("temperature_evidence")
+    assert inspect(**thermal)["local_activation_ev"]["reason"] == "temperature_evidence_unavailable"
