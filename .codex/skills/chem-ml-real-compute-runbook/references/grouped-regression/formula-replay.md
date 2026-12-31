@@ -9,6 +9,8 @@
 - 本入口用受限算术表达式树；不执行任意函数，不解释外部缩放管线。SISSO++ 报告支持加减乘除、括号和数值系数，拟合截距要求目标无量纲，不支持任意多项原生模型或直接导入 Fortran SISSO 输出。训练时已导出的 PySR/SISSO++ 公式也可按同样的项目引用重开。
 - 数值在训练范围内不代表联合状态在适用域内；复用留出记录与外部验证分开报告。以下历史实例说明解读方式，不是此接口的原生训练结果。
 
+如要复核原留出样本，把同一工具的请求改为 `operation:"grouped_parity_v1"`、`scope:"independent_test"`，将 `receipt_path`、`expected_file_sha256` 与 `expected_formula_sha256`（原 `receipt.artifact_sha256`）直接放在请求内，指定 `export_format:"csv"` 或 `"svg"`。此操作用最终公式复算测试点，不重拟合；若已保存逐点预测还会核对其一致性。残差为预测减观测，图表标明公式复算。最终公式不能代替折外模型；仅一个留出组时误差只作该组描述。
+
 在项目的 [Matbench 实验带隙](https://github.com/materialsproject/matbench/blob/main/matbench/matbench_v0.1_dataset_metadata.json) 划分中，按元素组合分组。SISSO 使用 12 个组成描述符生成 90 个一次和二次候选，每次筛选 6 列，五折选中两项。近似式为 E_g / eV = −0.527195 + 0.0445599 n ΔI + 0.00621461 G²。n 为元素种数，ΔI 为各元素第一电离能极差的 eV 数值，G 为原子分数加权族号。留出的 740 个元素组合共 921 个样本，MAE 为 0.90460 eV。此式没有带隙非负约束。遇到负值要报告原预测并核对适用域。
 
 [ESOL 水溶解度](https://github.com/deepchem/deepchem/blob/master/datasets/delaney-processed.csv) 按 Murcko 骨架分组。317 条留出记录共用一个空骨架组。三项公式的 MAE 为 0.75502 log10(mol/L)，涉及 MolLogP、MolLogP 与 TPSA 乘积和 Bertz 复杂度。即使这 317 条都能重放，也只能确认数值一致，无法估计跨多个新骨架的误差分布。

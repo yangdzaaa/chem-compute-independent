@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from xml.etree import ElementTree
 
 from chem_compute_core.runtime_support import JsonDict
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
@@ -77,7 +78,7 @@ def test_preview_bound_to_grouped_fit_not_holdout(
 def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     workflow: tuple[Path, Invoke, Invoke, Invoke],
 ) -> None:
-    root, _, _, route = workflow
+    root, ml, _, route = workflow
     request = _request(root, offset=5)
     preview = _inspect(root, route, request, include_inputs=True)["receipt"]
     path = root / "train_dim_1_model_0.dat"
@@ -108,6 +109,38 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     assert [r["sample_id"] for r in test["predictions"]] == ["r10", "r11"]
     assert [r["request_index"] for r in test["predictions"]] == [10, 11]
     assert all(r["residual"] == -5 for r in test["predictions"])
+
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    stored = _inspect(root, route, request, report=dict(report, evaluate_withheld=True, include_predictions=True,
+                                                        export_formula=True))
+    query = dict(
+        operation="grouped_parity_v1", scope="independent_test", export_format="csv",
+        expected_formula_sha256=stored["receipt"]["artifact_sha256"], source_table=request["rows"],
+        **_save(root / "withheld.json", stored),
+    )
+    replay = ml(query)
+    assert "receipt" in replay, str(replay)[:350]
+    assert replay["prediction_executed"] and not replay["training_executed"]
+    parity = replay["receipt"]
+    assert parity["overall"]["status"] == "single_group_descriptive_only"
+    assert parity["overall"]["model"]["row_mae"] == 5
+    assert parity["inference_executed"] and not parity["refitted"]
+    points = list(csv.DictReader(io.StringIO(parity["export"]["content"])))
+    assert [r["sample_id"] for r in points] == ["r10", "r11"]
+    for i, point in enumerate(points, 10):
+        assert float(point["prediction"]) == 2.75 * (i + 1)**3
+        assert float(point["prediction_minus_label"]) == -5 and point["unit"] == "eV"
+        assert int(point["csv_record_number"]) == i+2 and point["prediction_origin"] == "formula_replay"
+    figure = ml(dict(query, export_format="svg"))["receipt"]
+    doc = ElementTree.fromstring(figure["export"]["content"])
+    assert "Final formula replay" in "".join(doc.itertext())
+    assert doc.findtext("{*}metadata") == parity["points_sha256"]
+    assert "formula_parity_requires" in ml(dict(query, scope="out_of_fold"))["message"]
+    assert "artifact_digest_mismatch" in ml(dict(query, expected_formula_sha256="f"*64))["message"]
+    stored["receipt"]["withheld"]["predictions"][1]["prediction"] += 1
+    changed = ml(dict(query, **_save(root / "drift.json", stored)))
+    assert "saved_formula_test_prediction_mismatch:r11" in changed["message"]
     assert "sissopp_input_digest_mismatch" in _inspect(root, route, request, partition=0, report=report)["message"]
     path.write_text(text + "\n")
     assert "sissopp_report_digest_mismatch" in _inspect(root, route, request, report=report)["message"]
@@ -215,12 +248,18 @@ def test_checked_final_formula_reopens_against_reordered_csv(
         assert result["reopened_training"]["training_rows_checked"] == 8
         assert result["symbolic"]["native_report_sha256"] == report["expected_file_sha256"]
         assert result["symbolic"]["input_sha256"] == preview["input_sha256"]
-        return dict(query=query, result=result)
+        # The compact archive never scored its test rows. Compute them
+        # explicitly without the original table, executable or report.
+        parity = ml(dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv",
+                         **query["artifact"], expected_formula_sha256=receipt["artifact_sha256"]))
+        assert "receipt" in parity, str(parity)[:350]
+        return dict(query=query, result=result, test=parity["receipt"])
 
     product = reopen(request, "(x0*x1)", "2.75",
                      "distance_unit,force,sample_id,distance,force_unit,constant,constant_unit\nÅ,1.25,p1,3,eV/Å,20,1\nÅ,10,p2,5,eV/Å,20,1\n")
     assert [r["prediction"] for r in product["result"]["predictions"]] == [2.75*1.25*3, 2.75*10*5]
     assert product["result"]["domain"][1]["outside_features"] == ["force"]
+    assert product["test"]["overall"]["model"]["row_mae"] == 9
     exported = list(csv.DictReader(io.StringIO(product["result"]["candidate_table"]["export"]["content"])))
     assert [float(r["prediction"]) for r in exported] == [10.3125, 137.5]
     assert {r["unit"] for r in exported} == {"unit:eV"}
@@ -242,6 +281,7 @@ def test_checked_final_formula_reopens_against_reordered_csv(
     out = reopen(linear, "x0", "-1.25, 0.625", "u,sample_id,u_unit\n3.5,a,1\n-2,b,1\n")
     assert [r["prediction"] for r in out["result"]["predictions"]] == [.625 - 1.25 * 3.5, .625 + 2.5]
 
+    assert out["test"]["overall"]["model"]["row_mae"] == 0
     query = out["query"]
     archive = Path(query["artifact"]["receipt_path"])
     changed = json.loads(archive.read_text())

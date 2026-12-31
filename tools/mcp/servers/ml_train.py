@@ -367,6 +367,8 @@ def tools() -> list[ToolSpec]:
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
+                " With expected_formula_sha256=original artifact_sha256 and independent_test, explicitly"
+                " recompute a saved final SISSO++ or PySR formula only, not a fold fit or external run."
                 " With one original grouped CSV model and checked source_table use export_format=aligned_csv"
                 " to retain primary order, separate evaluated and candidate predictions, and leave missing labels blank."
                 " For a saved sparse_multiobjective_v1 panel specify layer by exact key with scope and optional export/plot;"
@@ -943,6 +945,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if operation == "grouped_parity_v1":
                     return _preview_result(
                         operation, mode, receipt=parity_report(project, raw),
+                        **({"prediction_executed": True} if raw.get("expected_formula_sha256") else {}),
                         evaluation_executed=True, independent_validation=False,
                         metric_origin=raw["scope"], training_executed=raw.get("linear_feature") is not None,
                         training_backend_available=raw.get("linear_feature") is not None,

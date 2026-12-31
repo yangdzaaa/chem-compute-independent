@@ -82,6 +82,7 @@ class GroupedParity(SavedRegression):
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
     layer: str | None = Field(default=None, min_length=1)
+    expected_formula_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     source_table: JoinedCsv | None = None
     review: ResidualReview | None = None
     compare_to: SavedRegression | None = None
@@ -103,6 +104,8 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     receipt = _receipt(
         _read_project_json(project, options), operation="sparse_multiobjective_v1" if options.layer else None,
     )
+    if options.expected_formula_sha256:
+        _validated_training(receipt, options.expected_formula_sha256)
     comparison = (
         (_read(project, options.compare_to), options.compare_to.expected_file_sha256)
         if options.compare_to else None
@@ -116,6 +119,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         receipt, options.expected_file_sha256, options.scope,
         options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
         review=options.review.model_dump() if options.review else None, layer=options.layer,
+        formula=options.expected_formula_sha256 is not None,
     )
 
 
@@ -358,7 +362,10 @@ def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
 
 def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
     """Retain only the verified model and training inputs, not plots or evaluation rows."""
-    receipt = _receipt(_parse(content, kind))
+    return _validated_training(_receipt(_parse(content, kind)), expected)
+
+
+def _validated_training(receipt: JsonDict, expected: str) -> JsonDict:
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict) or artifact.get("format") not in _SAVED_MODELS:
         raise ValueError("saved_regression_requires_exported_forest_or_formula")
@@ -381,6 +388,15 @@ def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
             ))
         ):
             raise ValueError("saved_regression_formula_mismatch")
+        if "partition" in receipt:
+            features = {f.name: dict(request_index=j, **f.model_dump()) for j, f in enumerate(batch.features)}
+            if (
+                batch.model_family != "sissopp" or receipt["partition"] != "final"
+                or receipt["target"] != batch.target.model_dump()
+                or receipt["native_settings"] != formula["native_settings"]
+                or receipt["columns"] != {f"x{i}": features[name] for i, name in enumerate(artifact["selected_features"])}
+            ):
+                raise ValueError("saved_regression_formula_input_mismatch")
     version_of: Callable[[GroupedRegression], JsonDict] = _dataset_version
     provenance_of: Callable[[GroupedRegression], JsonDict | None] = label_provenance
     version, labels = version_of(batch), provenance_of(batch)

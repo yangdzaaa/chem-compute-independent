@@ -106,7 +106,7 @@ class CandidateExplanation(_Record):
         return [sample_id for matrix in self.feature_matrices for sample_id in matrix.samples]
 
 
-def read_batch(raw, reference):
+def read_batch(raw, reference, *, formula_parity=False):
     """Use the existing matrix identity join and restore a supplied receipt's input order."""
     import numpy as np
 
@@ -114,7 +114,9 @@ def read_batch(raw, reference):
     if raw.get("operation") == "matrix_regression_v1":
         raw, matrix = convert(raw)
     batch = GroupedRegression.model_validate(raw)
-    if batch.model_family != "random_forest" and batch.model_family not in FORMATS:
+    if batch.model_family != "random_forest" and batch.model_family not in FORMATS and not (
+        formula_parity and batch.model_family in ("sissopp", "pysr")
+    ):
         raise ValueError(f"feature_explanation_requires_tree_regressor:{batch.model_family}")
     if reference is not None and reference.get("matrix") is not None:
         supplied_matrix = reference["matrix"]

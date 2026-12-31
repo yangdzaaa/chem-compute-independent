@@ -126,8 +126,71 @@ def _interval_summary(points: list[JsonDict], prefix: str = "") -> JsonDict:
     return summary
 
 
+def _replay_formula(receipt: JsonDict, batch: Any, plan: Any, x: Any, y: Any, stored: Any) -> list[JsonDict]:
+    """Recompute the frozen final equation, never a fit or an out-of-fold estimate."""
+    import numpy as np
+
+    from chem_compute_ml.symbolic_regression import check_displayed_formula, evaluate_formula
+
+    artifact = receipt["artifact"]
+    family = batch.model_family
+    if (
+        family not in ("pysr", "sissopp") or artifact["format"] != f"grouped_{family}_formula_v1"
+        or artifact["preprocessing"] != "ordered_numeric" or receipt.get("partition", "final") != "final"
+    ):
+        raise ValueError("parity_requires_final_symbolic_formula")
+    selected = artifact["selected_features"]
+    report = artifact["symbolic"]
+    check_displayed_formula(family, report, selected, batch.target.unit)
+    names = [c.name for c in batch.features]
+    indices = [names.index(name) for name in selected]
+    train = x[plan.train]
+    low, high = train.min(axis=0), train.max(axis=0)
+    median = float(np.median(y[plan.train]))
+    if artifact["training_bounds"] != [low.tolist(), high.tolist()] or artifact["training_median"] != median:
+        raise ValueError("saved_formula_training_evidence_mismatch")
+    evaluate: Callable[..., Any] = evaluate_formula
+    estimates = evaluate(report["formula"], x[plan.held][:, indices], [batch.features[j] for j in indices], batch.target)
+    inspection = "partition" in receipt
+    previous = receipt.get("withheld")
+    if inspection:
+        if previous is not None and previous["partition"] != "test":
+            raise ValueError("saved_formula_wrong_partition")
+        stored = previous.get("predictions") if previous else None
+    if stored is None and not inspection:
+        raise ValueError("saved_formula_missing_test_rows")
+    lookup = {r["sample_id"]: r for r in stored or []}
+    if stored is not None and (len(lookup) != len(stored) or lookup.keys() != {batch.rows[i].sample_id for i in plan.held}):
+        raise ValueError("saved_formula_test_membership_mismatch")
+    rows = []
+    groups = components(batch.rows)
+    for i, value in zip(plan.held, estimates, strict=True):
+        sample = batch.rows[i]
+        key = sample.sample_id
+        original = lookup.get(key)
+        if original is not None and (
+            original["prediction"] != value or original["label"] != sample.label
+            or original["baseline_prediction"] != median
+            or (inspection and (
+                original["request_index"] != i or original["parent_id"] != sample.parent_id
+                or original["residual"] != value - sample.label
+            ))
+        ):
+            raise ValueError("saved_formula_test_prediction_mismatch:" + key)
+        if inspection:
+            rows.append(dict(
+                sample_id=key, split="test", group=groups[i], label=sample.label, prediction=float(value),
+                baseline_prediction=median, element=sample.element, species=sample.species,
+                outside_features=[names[j] for j in np.flatnonzero((x[i] < low) | (x[i] > high))],
+            ))
+        else:
+            rows.append(dict(lookup[key], prediction=float(value)))
+    return rows
+
+
 def _points(
     receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
+    *, formula: bool = False,
 ) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
     import numpy as np
 
@@ -143,7 +206,7 @@ def _points(
     version: Callable[..., JsonDict] = _dataset_version
     plans_for: Callable[..., Any] = evaluations
     select: Callable[..., list[int]] = select_training_columns
-    batch, _, x, y, groups, provenance = read(raw, None)
+    batch, _, x, y, groups, provenance = read(raw, None, formula_parity=formula)
     if version(batch) != receipt.get("dataset_version") or provenance != receipt.get("label_provenance"):
         raise ValueError("saved_regression_dataset_version_mismatch")
     plans = plans_for(batch, groups, scope, descriptive=True)
@@ -154,6 +217,8 @@ def _points(
     records = (
         calibration.get("tests", receipt.get("test_predictions")) if test else receipt.get("predictions")
     )
+    if formula:
+        records = _replay_formula(receipt, batch, plans[0], x, y, records)
     if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
         raise ValueError("saved_regression_missing_evaluation_rows")
     lookup = {item["sample_id"]: item for item in records}
@@ -501,10 +566,12 @@ def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
     comparison: tuple[JsonDict, str] | None = None, plot: str = "parity", feedback_round: bool = False,
-    *, review: JsonDict | None = None, layer: str | None = None,
+    *, review: JsonDict | None = None, layer: str | None = None, formula: bool = False,
 ) -> JsonDict:
     import numpy as np
 
+    if formula and (scope != "independent_test" or linear_feature or comparison or layer or export_format == "aligned_csv"):
+        raise ValueError("formula_parity_requires_single_final_model_independent_test")
     if export_format == "aligned_csv" and (not table_sha or layer or comparison or linear_feature):
         raise ValueError("aligned_csv_requires_single_model_and_checked_source_table")
     if layer is not None:
@@ -513,7 +580,10 @@ def grouped_parity(
         target, points, panel_info = _sparse_points(receipt, layer, scope)
         linear = None
     else:
-        target, points, linear = _points(receipt, scope, weights, linear_feature)
+        target, points, linear = _points(receipt, scope, weights, linear_feature, formula=formula)
+        if formula:
+            for point in points:
+                point.update(prediction_origin="formula_replay", formula_sha256=receipt["artifact_sha256"])
     if feedback_round and (comparison is None or scope != "independent_test"):
         raise ValueError("feedback_comparison_requires_independent_test_and_parent")
     link = _pair(receipt, comparison[0], points, scope, weights, feedback_round) if comparison else None
@@ -574,7 +644,11 @@ def grouped_parity(
                 ]
         return _export(points, by_group, report, export_format, plot)
     metric_key = "test_metrics" if scope == "independent_test" else "metrics"
-    _check_metrics(receipt.get(metric_key), overall["model"])
+    if formula and "partition" in receipt:
+        if "withheld" in receipt:
+            _check_metrics(receipt["withheld"]["metrics"], overall["model"])
+    else:
+        _check_metrics(receipt.get(metric_key), overall["model"])
     if comparison is not None:
         _check_metrics(comparison[0].get(metric_key), overall["comparison"])
     # Each point enters exactly one bin, using only that point's training fold.
@@ -609,6 +683,13 @@ def grouped_parity(
         limitation="Stored predictions only. Equal groups, weights within groups; row scores unweighted. "
                    "Inside selected ranges is not joint support. No model or source authenticity check.",
     )
+    if formula:
+        report.update(
+            inference_executed=True, formula_sha256=receipt["artifact_sha256"], model_family=receipt["model_family"],
+            expression=receipt["symbolic"]["expression"], selected_features=receipt["selected_features"],
+            limitation="Final data-only formula replay on declared test rows. Not cross-validation, "
+                       "verification of an external run or evidence the formula was selected independently.",
+        )
     if linear is not None:
         linear["model_minus_linear_group_mae"] = overall["model"]["group_mae"] - overall["linear"]["group_mae"]
         report.update(
@@ -922,6 +1003,8 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         f'<text x="390" y="708">{horizontal} {label}</text>',
         f'<text transform="translate(23 392) rotate(-90)">{vertical} {label}</text>',
     ]
+    if report.get("formula_sha256"):
+        svg.append(f'<text x="50" y="107">Final formula replay · {report["formula_sha256"][:12]}</text>')
     if comparison:
         marker = "" if error_plot else "◇ "
         outside_mark = "" if error_plot else "◆ "
