@@ -567,3 +567,70 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
                            candidates=dict(pool, review_sample_ids=["0012"])))["receipt"]["candidate_table"]
         assert off_page["descriptor_tables"][0]["record_numbers_by_primary_record"] == {"2": 3, "3": 2}
         assert list(csv.DictReader(io.StringIO(short["export"]["content"]))) == exported[1:]
+
+
+def test_aligned_mixed_export_preserves_primary_records_without_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_ml.grouped_csv import CsvReference
+    from servers.ml_reopen import read_table
+    from servers.ml_selection_sheet import _identifier
+
+    query, rows = _table(tmp_path / "labels.csv")
+    query["coverage"] = .75
+    tables = [
+        dict(csv_path=str(tmp_path / (f["name"] + ".csv")), source=f["source"], columns={f["name"]: f["name"]})
+        for f in query["features"]
+    ]
+    query["rows"].update(include_candidates=True, descriptor_tables=tables)
+    rows[0].update(sample_id="1", activity=0)
+    for i, r in enumerate(rows):
+        r.update(split="train" if i < 16 else "calibration" if i < 28 else "test", element="Cu", species="H",
+                 settings_hash="same", reference="gas")
+    for n, sid in zip((1, 9, 34), ("0001", "9223372036854775807123", "1E04"), strict=True):
+        rows.insert(n, dict(rows[n-1], sample_id=sid, source_sha256=digest(sid), activity="", split="candidate"))
+    for i, src in enumerate(tables):
+        col = next(iter(src["columns"]))
+        values = [dict(sample_id=r["sample_id"], **{k: r.pop(k) for k in (col, col + "_unit")}) for r in rows]
+        _write(dict(rows=src), values[::-1] if i else values[3:] + values[:3])
+    _write(query, rows)
+    table = {k: v for k, v in query["rows"].items() if k not in ("include_candidates", "other_targets")}
+    with _server(tmp_path) as ml:
+        fit = ml(query)
+        receipt = fit["receipt"]
+        assert not receipt.get("artifact")
+        receipt["candidates"].reverse()  # stored order must not stand in for a join
+        expected = {r["sample_id"]: r["prediction"] for r in receipt["candidates"]}
+        parity = dict(operation="grouped_parity_v1", scope="independent_test", source_table=table,
+                      export_format="aligned_csv", **_save(tmp_path / "fit.json", fit))
+        result = ml(parity)
+        assert "receipt" in result, str(result)[:400]
+        assert not result["training_executed"] and not result["receipt"]["inference_executed"]
+        output = result["receipt"]["export"]
+        assert (output["rows"], output["evaluated_rows"], output["candidate_rows"]) == (35, 4, 3)
+        path = tmp_path / "aligned.csv"
+        path.write_bytes(output["content"].encode())
+        ref = CsvReference(csv_path=str(path), expected_file_sha256=output["sha256"])
+        content = read_table(tmp_path, ref)
+        assert sha256(content).hexdigest() == output["sha256"]
+        parsed = list(csv.DictReader(io.StringIO(content.decode(), newline=""), strict=True))
+        attached = [list(csv.DictReader(io.StringIO(Path(s["csv_path"]).read_text(encoding="utf-8-sig"))))
+                    for s in tables]
+        for n, (r, raw) in enumerate(zip(parsed, rows, strict=True), 2):
+            sid = _identifier(r["sample_id"])
+            assert int(r["csv_record_number"]) == n and sid == raw["sample_id"]
+            assert r["target"] == "target:activity" and r["unit"] == "unit:eV"
+            for i, descriptor in enumerate(attached, 1):
+                assert descriptor[int(r[f"descriptor_{i}_record"]) - 2]["sample_id"] == sid
+            if sid in expected:
+                assert not r["label"] and float(r["candidate_prediction"]) == expected[sid]
+            else:
+                assert float(r["label"]) == raw["activity"] and not r["candidate_prediction"]
+            if raw["split"] == "test":
+                assert float(r["prediction_minus_label"]) == pytest.approx(float(r["evaluation_prediction"]) - raw["activity"])
+            else:
+                assert not r["prediction_minus_label"] and not r["evaluation_prediction"]
+        assert ml(dict(parity, scope="out_of_fold"))["receipt"]["export"]["evaluated_rows"] == 16
+        receipt["candidates"].pop()
+        assert "aligned_csv_candidate_mismatch" in ml(dict(parity, **_save(tmp_path / "lost.json", fit)))["message"]

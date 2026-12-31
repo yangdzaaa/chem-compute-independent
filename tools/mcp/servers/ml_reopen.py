@@ -88,7 +88,7 @@ class GroupedParity(SavedRegression):
     feedback_round: bool = False
     linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
-    export_format: Literal["csv", "svg"] | None = None
+    export_format: Literal["csv", "svg", "aligned_csv"] | None = None
     plot: Literal["parity", "absolute_error"] = "parity"
 
 

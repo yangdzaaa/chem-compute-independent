@@ -505,6 +505,8 @@ def grouped_parity(
 ) -> JsonDict:
     import numpy as np
 
+    if export_format == "aligned_csv" and (not table_sha or layer or comparison or linear_feature):
+        raise ValueError("aligned_csv_requires_single_model_and_checked_source_table")
     if layer is not None:
         if comparison or feedback_round or linear_feature or weights or table_sha or review:
             raise ValueError("saved_sparse_use_layer_scope_and_export_only")
@@ -646,14 +648,75 @@ def grouped_parity(
         report["limitation"] += " Some folds trained on one group only. Descriptive errors, not transfer evidence."
     if review:
         report["review"] = _residual_review(points, receipt["request"]["rows"], by_group, report, **review)
-    return _export(points, by_group, report, export_format, plot)
+    return _export(points, by_group, report, export_format, plot, receipt)
+
+
+def _aligned_csv(points: list[JsonDict], report: JsonDict, receipt: JsonDict) -> str:
+    """Project onto checked primary records. Never combine evaluation and candidate predictions."""
+    audit = receipt["table_audit"]
+    labels = receipt["request"]["rows"]
+    numbers = audit.get("labelled_record_numbers", range(2, 2 + len(labels)))
+    rows = dict(zip(numbers, labels, strict=True))
+    candidates = audit.get("candidate_records", [])
+    rows.update({r["csv_record_number"]: r for r in candidates})
+    if set(rows) != set(range(2, audit["rows"] + 2)):
+        raise ValueError("aligned_csv_source_membership_mismatch")
+    evaluated = {r["sample_id"]: r for r in points}
+    # Never append manually supplied predictions that did not come from the table.
+    saved = receipt.get("candidates", []) if candidates else []
+    pool = {r["sample_id"]: r for r in saved}
+    if len(pool) != len(saved) or pool.keys() != {r["sample_id"] for r in candidates} or any(
+        not finite_number(r.get("prediction")) or "label" in r for r in saved
+    ):
+        raise ValueError("aligned_csv_candidate_mismatch")
+
+    data = io.StringIO(newline="")
+    writer = csv.writer(data)
+    identifiers = ("sample_id", "material_id", "parent_id", "rotation_group")
+    sources = audit.get("descriptor_tables", [])
+    writer.writerow([
+        "csv_record_number", *identifiers, "split", "target", "unit", "label", "evaluation_scope", "fold",
+        "evaluation_prediction", "prediction_minus_label", "absolute_error", "candidate_prediction",
+        "source_table_sha256", "receipt_file_sha256", *[f"descriptor_{i+1}_record" for i in range(len(sources))],
+    ])
+    for number, row in sorted(rows.items()):
+        key = row["sample_id"]
+        scored = evaluated.get(key, {})
+        if scored and scored["csv_record_number"] != number:
+            raise ValueError("aligned_csv_evaluation_identity_mismatch")
+        writer.writerow([
+            number, *("id:" + row[name] if row.get(name) else "" for name in identifiers),
+            "candidate" if key in pool else row.get("split") or "train",
+            "target:" + report["target"]["name"], "unit:" + report["target"]["unit"], row.get("label"),
+            report["scope"] if scored else "", scored.get("fold"), scored.get("prediction"),
+            scored.get("prediction_minus_label"), scored.get("absolute_error"), pool.get(key, {}).get("prediction"),
+            "sha256:" + audit["file_sha256"], "sha256:" + report["file_sha256"],
+            *(src["record_numbers_in_primary_order"][number - 2] for src in sources),
+        ])
+        if data.tell() > 4_000_000:
+            raise ValueError("parity_export_too_large_use_summary")
+    return data.getvalue()
 
 
 def _export(
     points: list[JsonDict], by_group: list[JsonDict], report: JsonDict, export_format: str | None, plot: str,
+    receipt: JsonDict | None = None,
 ) -> JsonDict:
     if export_format:
-        if export_format == "csv":
+        extra: JsonDict = {}
+        if export_format == "aligned_csv":
+            if receipt is None:
+                raise ValueError("aligned_csv_requires_single_model_and_checked_source_table")
+            content = _aligned_csv(points, report, receipt)
+            audit = receipt["table_audit"]
+            export_format, media = "csv", "text/csv"
+            extra = dict(
+                layout="aligned_csv", rows=audit["rows"], evaluated_rows=len(points),
+                candidate_rows=len(audit.get("candidate_records", [])),
+                descriptor_file_sha256=[r["file_sha256"] for r in audit.get("descriptor_tables", [])],
+                scope="All primary records. Errors only for the requested scope. Candidate predictions are not labels.",
+            )
+        elif export_format == "csv":
             content = _csv(points, by_group, report)
             media = "text/csv"
         else:
@@ -664,7 +727,7 @@ def _export(
         if len(encoded) > 4_000_000:
             raise ValueError("parity_export_too_large_use_summary")
         report["export"] = dict(
-            format=export_format, media_type=media, sha256=sha256(encoded).hexdigest(), content=content,
+            format=export_format, media_type=media, sha256=sha256(encoded).hexdigest(), content=content, **extra,
         )
     return report
 

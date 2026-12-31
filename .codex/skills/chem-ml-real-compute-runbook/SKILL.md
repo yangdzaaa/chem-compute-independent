@@ -1293,6 +1293,15 @@ A gain over the training median in these folds alone does not justify screening.
   Where label evidence was declared, use `observation_id` and
   `label_artifact_sha256`, not the descriptor digest, to trace the observation.
   This does not verify upstream calculations.
+- To return predictions in the original primary CSV order, use the same
+  `source_table` with `"export_format":"aligned_csv"` on a single stored grouped
+  regression. No model export or new inference is required. This returns a new
+  table, not a change to the input. `label` holds only observations;
+  `evaluation_prediction` and errors apply only to the requested scope.
+  `candidate_prediction` uses retained forecasts for the original candidate
+  rows, never as validation data. Keep the `id:` text prefix in spreadsheets;
+  strip exactly one prefix for literal joins. `descriptor_1_record` etc. follow
+  `source_table.descriptor_tables` order; check `export.descriptor_file_sha256`.
 - To compare a **prespecified** physical baseline, add `"linear_feature": "width"`
   to the parity request for the CSV example above. Choose the descriptor before
   viewing results, not by trying many on the test set. Only the reference line is

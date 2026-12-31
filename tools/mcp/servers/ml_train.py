@@ -367,6 +367,8 @@ def tools() -> list[ToolSpec]:
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
+                " With one original grouped CSV model and checked source_table use export_format=aligned_csv"
+                " to retain primary order, separate evaluated and candidate predictions, and leave missing labels blank."
                 " For a saved sparse_multiobjective_v1 panel specify layer by exact key with scope and optional export/plot;"
                 " inspect missing_labels and worst_samples without refitting or inferring missing targets."
                 " For independent_test only, intervals reports retained diagnostic bounds and unweighted"
