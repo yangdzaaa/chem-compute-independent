@@ -380,6 +380,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             structure_path,
             Path(bare_workdir).resolve() / "POSCAR",
             max_distance=float(arguments.get("slab_match_distance_angstrom") or 0.5),
+            periodic_boundary_flags=arguments.get("periodic_boundary_flags"),
+            structure_content=content,
         )
     status = "BLOCK" if blockers else "REVIEW"
     preview = None
@@ -513,16 +515,24 @@ def _recommend_magnetic_order(structure_path: Path, settings: JsonDict, poscar: 
 
 
 def _recommend_adsorbate_vibration(
-    structure_path: Path, bare_path: Path, *, max_distance: float
+    structure_path: Path, bare_path: Path, *, max_distance: float,
+    periodic_boundary_flags: list[bool] | None = None, structure_content: bytes | None = None,
 ) -> JsonDict:
-    from servers.structure import parse_poscar
+    from servers.structure_poscar import _parse_poscar_bytes
 
     try:
-        return adsorbate_vibration_policy(
-            parse_poscar(bare_path),
-            parse_poscar(structure_path),
+        bare = bare_path.read_bytes()
+        system = structure_path.read_bytes() if structure_content is None else structure_content
+        policy = adsorbate_vibration_policy(
+            _parse_poscar_bytes(bare),
+            _parse_poscar_bytes(system, allow_velocity_block=structure_path.name.upper() == "CONTCAR"),
             max_match_distance_angstrom=max_distance,
+            periodic_boundary_flags=periodic_boundary_flags,
         )
+        return {
+            **policy, "bare_sha256": hashlib.sha256(bare).hexdigest(),
+            "system_sha256": hashlib.sha256(system).hexdigest(),
+        }
     except ImportError:
         return {"status": "unavailable", "reason": "ase_distance_backend_unavailable"}
     except (OSError, ValueError, IndexError) as exc:

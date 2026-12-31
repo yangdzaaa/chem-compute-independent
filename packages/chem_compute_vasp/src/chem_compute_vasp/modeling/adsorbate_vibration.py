@@ -1,4 +1,4 @@
-"""Adsorbate-only constraints from the greedy matching in zwyang's vibrate_auto."""
+"""Adsorbate-only constraints from an unambiguous set of support atoms."""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ from typing import Any, cast
 
 
 def adsorbate_vibration_policy(
-    bare: dict[str, Any], system: dict[str, Any], *, max_match_distance_angstrom: float
+    bare: dict[str, Any], system: dict[str, Any], *, max_match_distance_angstrom: float,
+    periodic_boundary_flags: list[bool] | None = None,
 ) -> dict[str, Any]:
     import numpy as np
     from ase.geometry import get_distances
+    from scipy.optimize import linear_sum_assignment
+
+    from chem_compute_vasp.periodic_sampling import periodic_flags
 
     if not math.isfinite(max_match_distance_angstrom) or max_match_distance_angstrom <= 0:
         raise ValueError("adsorbate_vibration_match_distance_invalid")
@@ -21,35 +25,36 @@ def adsorbate_vibration_policy(
     if not np.allclose(bare["lattice"], system["lattice"], rtol=0, atol=1e-6):
         raise ValueError("adsorbate_vibration_lattice_mismatch")
 
+    pbc = periodic_flags(periodic_boundary_flags) or [True, True, True]
     _, distances = cast(Any, get_distances)(
-        system["cartesian"], bare["cartesian"], cell=system["lattice"], pbc=True
+        system["cartesian"], bare["cartesian"], cell=system["lattice"], pbc=pbc,
     )
-    pairs = sorted(
-        (float(distances[i, j]), i, j)
-        for i, element in enumerate(system_elements)
-        for j, bare_element in enumerate(bare_elements)
-        if element == bare_element and distances[i, j] <= max_match_distance_angstrom
+    compatible = np.equal.outer(system_elements, bare_elements) & (
+        distances <= max_match_distance_angstrom
     )
-    matches: dict[int, tuple[int, float]] = {}
-    bare_used: set[int] = set()
-    for distance, i, j in pairs:
-        if i in matches or j in bare_used:
-            continue
-        matches[i] = (j, distance)
-        bare_used.add(j)
-        if len(matches) == len(bare_elements):
-            break
-    if len(matches) != len(bare_elements):
-        raise ValueError("adsorbate_vibration_slab_match_incomplete")
-
+    try:
+        rows, cols = linear_sum_assignment(np.where(compatible, distances, np.inf))
+    except ValueError as exc:
+        raise ValueError("adsorbate_vibration_slab_match_incomplete") from exc
+    matches = {
+        int(i): (int(j), float(distances[i, j])) for i, j in zip(rows, cols, strict=True)
+    }
     mobile = sorted(set(range(len(system_elements))) - matches.keys())
+    # An unmatched atom with even one edge could replace that bare atom's
+    # assigned partner. The mobile set then depends on the chosen matching.
+    if compatible[mobile].any():
+        raise ValueError("adsorbate_vibration_mobile_set_ambiguous")
     if system["selective_dynamics"] and any(
         not all(system["selective_flags"][i]) for i in mobile
     ):
         raise ValueError("adsorbate_vibration_mobile_atoms_already_constrained")
     return {
         "status": "candidate",
-        "algorithm": "vibrate_auto.element_matched_periodic_greedy.v1",
+        "algorithm": "element_matched_unique_mobile_set.v2",
+        "periodic_boundary_flags": pbc,
+        "periodicity_declared": periodic_boundary_flags is not None,
+        "expected_mode_count": 3 * len(mobile),
+        "index_base": 0,
         "max_match_distance_angstrom": max_match_distance_angstrom,
         "slab_matches": [
             {"system_index": i, "bare_index": j, "distance_angstrom": distance}
