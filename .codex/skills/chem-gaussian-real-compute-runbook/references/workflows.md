@@ -418,7 +418,7 @@ Gaussian 16 在 Opt Freq 后自动生成的 Link1 频率段直接作为构象来
 
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。
 
-多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
+多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。跨条件按唯一驻点匹配，不按列表次序。手动绑定时，`conformer` 是布居案编号，`case` 是谱源列表编号；结果中的 `source_conformer` 是供谱案原编号。只在可沿用同一驻点谐振谱时选择另一温度作谱源；`spectral_case_temperature_k` 标记供谱案温度，不表示实测峰位、线宽或强度不随温度变化。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
 
 多案热化学可设 `workers=2` 并行核对。同批共享同路径快照与同引擎解析结果，串并行保持案件顺序与分析标识。分子循环闭合可核对 `residual_kj_mol`、`residual_h_kj_mol` 和 `residual_s_j_mol_k`。物种缺打印焓时 H 和 S 残差留空。相对 pKa、电位或 PCET 的 `reference_conditions` 可明确给出参考的 `temperature_k`、`solvent` 和 `standard_state`，有冲突时按失败字段复核参照。
 

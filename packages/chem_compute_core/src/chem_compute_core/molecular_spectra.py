@@ -918,6 +918,19 @@ def _fast_nmr(
     )
 
 
+def _spectral_alignment(
+    thermal: list[dict[str, Any]], donor: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Index donor records by the target's own index; labels and row order are not identities."""
+    stations = {row.get("stationary_identity"): row for row in donor}
+    indices = {row["index"] for row in thermal}
+    if (not all(stations) or len(stations) != len(donor) or len(thermal) != len(donor)
+            or len(indices) != len(thermal) or indices != {row["index"] for row in donor}
+            or {row.get("stationary_identity") for row in thermal} != stations.keys()):
+        raise ValueError("spectral_temperature_conformer_inventory_mismatch")
+    return {row["index"]: stations[row["stationary_identity"]] for row in thermal}
+
+
 def weighted_spectrum(request, rows, read, *, readers=None):
     result = {"request": request, "status": "blocked"}
     try:
@@ -938,20 +951,19 @@ def weighted_spectrum(request, rows, read, *, readers=None):
         ensemble = report["ensembles"][name]
         if report["schema_version"] != "molecular.reaction.v1" or ensemble["status"] != "complete":
             raise ValueError("complete_thermochemical_ensemble_required")
-        conformers = {row["index"]: row for row in report["conformers"] if row["species"] == name}
-        anchor_rows = {row["index"]: row for row in anchor["conformers"] if row["species"] == name}
+        thermal = [row for row in report["conformers"] if row["species"] == name]
+        conformers = {row["index"]: row for row in thermal}
+        anchor_rows = conformers
         if anchor is not report:
+            anchor_rows = _spectral_alignment(
+                thermal, [row for row in anchor["conformers"] if row["species"] == name],
+            )
             model_fields = ("method", "basis", "environment", "solvation_model", "energy_scope", "layer_model")
             if (
                 anchor["engine"] != report["engine"]
                 or anchor["ensembles"][name]["status"] != "complete"
                 or any(anchor["conditions"].get(k) != report["conditions"].get(k) for k in model_fields)
-                or anchor_rows.keys() != conformers.keys()
-                or any(
-                    not conf.get("stationary_identity")
-                    or any(conf.get(k) != anchor_rows[i].get(k) for k in ("stationary_identity", "degeneracy"))
-                    for i, conf in conformers.items()
-                )
+                or any(conf["degeneracy"] != anchor_rows[i]["degeneracy"] for i, conf in conformers.items())
             ):
                 raise ValueError("spectral_temperature_conformer_inventory_mismatch")
         t = report["conditions"].get("temperature_k")
@@ -1017,6 +1029,8 @@ def weighted_spectrum(request, rows, read, *, readers=None):
                 segment_index=row["segment"], thermal_sha256=conf["sha256"],
                 thermal_segment_index=conf["segment_index"], thermal_path=conf.get("path"),
                 thermal_candidate_id=conf.get("candidate_id"), source_candidate_id=donor.get("candidate_id"),
+                **({"source_conformer": donor["index"], "stationary_identity": conf["stationary_identity"]}
+                   if anchor is not report else {}),
                 degeneracy=conf["degeneracy"], g_hartree=conf["g_hartree"],
             ))
         if not math.isclose(math.fsum(m["weight"] for m in contributions), 1, abs_tol=1e-9):
@@ -1027,6 +1041,8 @@ def weighted_spectrum(request, rows, read, *, readers=None):
             )}
             for i, point in enumerate(first["points"])
         ]
+        if anchor is not report:
+            result["spectral_case_temperature_k"] = anchor["conditions"]["temperature_k"]
         result.update(status="available", species=name, reaction_sha256=digest,
                       ensemble_analysis_id=report["analysis_id"], kind=first["kind"],
                       spectral_ensemble_analysis_id=anchor["analysis_id"],
@@ -1096,7 +1112,7 @@ def _thermal_sources(
     groups: dict[str, list[dict[str, int]]] = {}
     for key in targets:
         target = cases[key]
-        complete(target)
+        thermal = complete(target)
         options = dict(settings)
         if spec["kind"] == "raman":
             temperature = target["conditions"]["temperature_k"]
@@ -1115,8 +1131,15 @@ def _thermal_sources(
                     kind=spec["kind"], fwhm=spec["fwhm"], options=options,
                 ))
             groups[projection] = members
+        # Shared projections retain donor order. Rebind each population separately;
+        # never mutate another temperature's bindings or repair a manual selection.
+        selected = groups[projection]
+        if donor is not target:
+            aligned = _spectral_alignment(thermal, inventory)
+            indices = {row["index"]: index for index, row in aligned.items()}
+            selected = [dict(item, conformer=indices[item["conformer"]]) for item in selected]
         request = dict(species=name, reaction_path=spec["reaction_path"], reaction_sha256=digest,
-                       members=groups[projection])
+                       members=selected)
         if "spectral_case_id" in spec:
             request.update(case_id=key, spectral_case_id=spec["spectral_case_id"])
         weighted.append(request)

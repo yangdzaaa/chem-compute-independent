@@ -5900,3 +5900,94 @@ def test_reaction_balance_distinguishes_declarations_and_reservoir_terms(analysi
         ("missing", "final"),
     ]
     book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_ir_donor_alignment_after_reopening_reversed_populations(analysis, engine):
+    root, call = analysis
+    stem = engine + "-reordered-spectra"
+    cold, hot = (_only_ensemble(root, engine, t) for t in (298.15, 400.0))
+    hot["species"]["OH"]["conformers"].reverse()
+    for i, member in enumerate(cold["species"]["OH"]["conformers"]):
+        p = root / member["path"]
+        f = p.read_text()
+        if engine == "gaussian":
+            f = f.replace(
+                " Frequencies -- 3500.00\n",
+                f" Frequencies -- 3500.00\n IR Inten -- {5 + 2 * i}.0\n",
+            )
+        else:
+            table = (
+                "IR SPECTRUM\n-----------\n\n"
+                "Mode   freq       eps      Int      T**2         TX        TY        TZ\n"
+                "      cm**-1   L/(mol*cm) km/mol    a.u.\n"
+                "---------------------------------------------------------------------\n"
+                f"5: 3500.00 0.0001 {5 + 2 * i}.0 0.1 ( 0.0 0.0 0.0 )\n\n"
+            )
+            f = f.replace("NORMAL MODES\n", "NORMAL MODES\n" + table)
+
+        p.write_text(f)
+
+    cases = [dict(id=k, engine=engine, parameters=m) for k, m in (("cold", cold), ("hot", hot))]
+    receipt = call(
+        operation="reaction_free_energies",
+        parameters=dict(cases=cases, compare=[["cold", "hot"]]),
+        output_path=stem + ".json",
+    )
+    result = call(operation="load", path=receipt["path"])
+    doc = result["document"]
+    assert doc["comparisons"][0]["status"] == "compared"
+    req = next(i for i in result["ensemble_actions"] if i["case_id"] == "hot")["spectra_template"]
+    spec = req["parameters"]["ensemble"]
+    spec.update(
+        kind="ir",
+        fwhm=14,
+        options={"samples": 101},
+        case_ids=["hot", "cold"],
+        spectral_case_id="cold",
+    )
+    chart = stem + ".plot.json"
+    report = call(**req, plot_path=chart)
+    warm, original = report["weighted"]
+    assert warm["status"] == original["status"] == "available"
+    assert [row["conformer"] for row in original["members"]] == [0, 1]
+    assert [row["conformer"] for row in warm["members"]] == [1, 0]
+    assert warm["spectral_case_temperature_k"] == 298.15 and warm["temperature_k"] == 400
+    thermal = doc["runs"][1]["conformers"]
+    for i, m in enumerate(warm["members"]):
+        assert m["source_conformer"] == i
+        assert m["weight"] == thermal[1 - i]["weight"]
+        assert m["stationary_identity"] == thermal[1 - i]["stationary_identity"]
+        assert m["source_candidate_id"] == m["thermal_candidate_id"]
+    plotted = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"][
+        "datasets"
+    ][0]
+    assert plotted["source"]["spectrum_parameters"]["spectral_case_temperature_k"] == 298.15
+    expected = sum(
+        r["points"][50]["y"] * thermal[1 - i]["weight"] for i, r in enumerate(report["rows"])
+    )
+    assert expected > 0 and plotted["points"][50]["y"] == pytest.approx(expected)
+    call(operation="export_data", document=report, format="xlsx", output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    head, first, *_ = book["Weighted members"].values
+    assert first[head.index("conformer")] == 1 and first[head.index("source_conformer")] == 0
+    book.close()
+
+    # Manual selections are target indices, not donor row numbers.
+    manual = dict(sources=[r["request"] for r in report["rows"]], weighted=[warm["request"]])
+    assert (
+        call(operation="spectra_batch", parameters=manual)["weighted"][0]["points"]
+        == warm["points"]
+    )
+    for i, m in enumerate(manual["weighted"][0]["members"]):
+        m["conformer"] = i
+    rejected = call(operation="spectra_batch", parameters=manual)["weighted"][0]
+    assert rejected["reason"] == "spectral_case_does_not_match_conformer_output"
+    # No guess from order or title when archived identities are ambiguous.
+    thermal[1]["stationary_identity"] = thermal[0]["stationary_identity"]
+    path = root / (stem + "-ambiguous.json")
+    path.write_text(json.dumps(doc))
+    spec.update(
+        reaction_path=path.name, reaction_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert call(**req)["blockers"] == ["spectral_temperature_conformer_inventory_mismatch"]

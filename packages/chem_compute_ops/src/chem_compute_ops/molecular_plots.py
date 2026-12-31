@@ -56,6 +56,8 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
             **settings, "temperature_k": group["temperature_k"], "species": group["species"],
             "case_id": binding.get("case_id"), "spectral_case_id": binding.get("spectral_case_id"),
             "spectral_ensemble_analysis_id": group["spectral_ensemble_analysis_id"],
+            **({"spectral_case_temperature_k": group["spectral_case_temperature_k"]}
+               if "spectral_case_temperature_k" in group else {}),
             "reaction_path": binding["reaction_path"], "members": members,
         },
     }

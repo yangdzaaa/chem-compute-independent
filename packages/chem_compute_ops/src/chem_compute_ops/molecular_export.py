@@ -597,7 +597,8 @@ def molecular_sheets(book, document):
                 "Weighted spectra",
                 ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
                  "spectral_ensemble_analysis_id",
-                 "temperature_k", "kind", "x_unit", "y_unit", "members", "request", "case_id", "spectral_case_id"],
+                 "temperature_k", "kind", "x_unit", "y_unit", "members", "request", "case_id", "spectral_case_id",
+                 "spectral_case_temperature_k"],
                 summaries,
             )
             table(
@@ -607,7 +608,8 @@ def molecular_sheets(book, document):
                  "thermal_path", "thermal_sha256",
                  "thermal_segment_index", "case", "source_path", "source_sha256", "segment_index", "processing_id",
                  *(["mapping_source", "graph_to_nmr", "frequency_atom_map", "optimization", "nmr_followup",
-                    "rmsd_angstrom", "max_rmsd_angstrom", "stationary_identity"] if exchange else [])],
+                    "rmsd_angstrom", "max_rmsd_angstrom"] if exchange else []),
+                 "source_conformer", "stationary_identity"],
                 members,
             )
             table(
