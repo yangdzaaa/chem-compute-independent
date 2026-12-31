@@ -1,4 +1,4 @@
-"""Portable OpenMM or LAMMPS production tables and a selected thermodynamic trace."""
+"""Portable OpenMM, GROMACS or LAMMPS production tables and a selected thermodynamic trace."""
 
 from __future__ import annotations
 
@@ -45,9 +45,11 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
     datasets = []
     sampled = False
     lammps = "lammps_runs" in result
-    irregular = lammps and not result["uniform_steps"]
-    for row, series in zip([result] if lammps else result["replicas"], traces, strict=True):
-        key = "dynamics" if lammps else f"seed-{row['seed']}"
+    gromacs = "gromacs_energy" in result
+    single = lammps or gromacs
+    irregular = (lammps and not result["uniform_steps"]) or (gromacs and not result["uniform_time"])
+    for row, series in zip([result] if single else result["replicas"], traces, strict=True):
+        key = "dynamics" if single else f"seed-{row['seed']}"
         filename = f"{key}.csv"
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
@@ -63,12 +65,12 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
         datasets.append(
             dict(
                 dataset_id=key,
-                label="Observed" if lammps else f"Seed {row['seed']}",
+                label="Observed" if single else f"Seed {row['seed']}",
                 x_unit="ps",
                 y_unit=unit,
                 points=[
                     dict(
-                        point_id=f"step-{series['step'][i]}",
+                        point_id=f"row-{i}" if gromacs else f"step-{series['step'][i]}",
                         x=float(series["time_ps"][i]),
                         y=float(series[column][i]),
                     )
@@ -104,12 +106,19 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
         dict(
             figure_id="thermo",
             kind="scatter" if irregular else "line",
-            title=("LAMMPS" if lammps else "OpenMM")
-            + " production"
+            title=(
+                "GROMACS energy"
+                if gromacs
+                else "LAMMPS production"
+                if lammps
+                else "OpenMM production"
+            )
             + (" (sampled extrema)" if sampled else ""),
             x_axis=dict(label="Simulation time", unit="ps"),
             y_axis=dict(
-                label=(column + (" per atom" if result["energy_per_atom"] else ""))
+                label=column
+                if gromacs
+                else (column + (" per atom" if result["energy_per_atom"] else ""))
                 if lammps
                 else LABELS[column],
                 unit=unit,
@@ -126,7 +135,9 @@ def _artifacts(result: JsonDict, traces: list[JsonDict]) -> Iterator[tuple[str, 
 
 def publish(destination: Path, result: JsonDict, traces: list[JsonDict]) -> JsonDict:
     manifest: JsonDict = dict(
-        schema_version="chem.compute.md.lammps-thermo.v1"
+        schema_version="chem.compute.md.gromacs-thermo.v1"
+        if "gromacs_energy" in result
+        else "chem.compute.md.lammps-thermo.v1"
         if "lammps_runs" in result
         else "chem.compute.md.openmm-thermo.v1",
         file_sha256={},

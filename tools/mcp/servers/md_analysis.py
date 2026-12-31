@@ -545,7 +545,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a table column or pass thermo_inputs from a complete unbiased OpenMM run or a checked LAMMPS project to check production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
+            description="Summarize a table column, ordered GROMACS energy XVGs or pass thermo_inputs from a complete unbiased OpenMM run or a checked LAMMPS project to check production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
@@ -555,7 +555,7 @@ def tools() -> list[ToolSpec]:
                     "thermo_report":object_schema({
                         "destination":{"type":"string","minLength":1},
                     }, required=["destination"]) | {
-                        "description":"OpenMM or LAMMPS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
+                        "description":"OpenMM, LAMMPS or GROMACS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
                     "openmm_production": object_schema({
                         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
@@ -567,9 +567,12 @@ def tools() -> list[ToolSpec]:
                     },required=["seeds","temperature","manifest_sha256"]) | {
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
                     },
+                    "gromacs_energy":{"type":"array","minItems":1,"maxItems":32,"items":object_schema({
+                        "path":{"type":"string","minLength":1},"expected_sha256":digest,
+                    },required=["path"]),"description":"One trajectory of ordered gmx energy Grace XVGs relative to path (project root). Exact column legend: Temperature, Pressure, Volume, Density, Potential, Kinetic-En., Total-Energy, Conserved-En. or Enthalpy. Use a single physical unit per file. One identical boundary observation allowed."},
                     "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press or a supported energy column."},
                     "lammps_restarts":lammps_restarts,
-                    "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM or LAMMPS project only. Inclusive absolute simulation time, not elapsed production time."},
+                    "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM, LAMMPS or GROMACS project only. Inclusive absolute simulation time, not elapsed production time."},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
                     "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
                     "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
@@ -1439,7 +1442,10 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
     report = arguments.get("thermo_report")
-    production = "openmm_production" in arguments or "lammps_production" in arguments
+    engines = {"openmm_production", "lammps_production", "gromacs_energy"}.intersection(arguments)
+    if len(engines) > 1:
+        raise ValueError("choose one thermo engine")
+    production = bool(engines)
     if bool(report) != arguments.get("execute", False) or (report and not production):
         raise ValueError("thermo_report requires project thermo_inputs and execute=true")
     if "lammps_restarts" in arguments and "lammps_production" not in arguments:
@@ -1454,11 +1460,15 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             raise ValueError("thermo destination_already_exists") from exc
         if destination and (destination.parent != paths.root or destination.name.startswith("seed-")):
             raise ValueError("thermo_report requires a new non-seed directory under the run root")
-        if "lammps_production" in arguments:
+        if "gromacs_energy" in arguments:
+            from chem_compute_md.gromacs_thermo import summarize as summarize_gromacs
+
+            result = summarize_gromacs(
+                paths.file, arguments["gromacs_energy"], column, arguments.get("production_start_ps", 0), destination
+            )
+        elif "lammps_production" in arguments:
             from chem_compute_md.lammps_thermo import summarize as summarize_lammps
 
-            if "openmm_production" in arguments:
-                raise ValueError("choose one thermo engine")
             logs = _lammps_logs(arguments)
             result = summarize_lammps(logs, column, arguments.get("production_start_ps", 0), destination)
         else:

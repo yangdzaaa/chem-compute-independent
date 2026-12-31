@@ -1023,6 +1023,12 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
+#### 复核 GROMACS 生产段的能量和温压
+
+同一条轨迹先后回收的 `gmx energy -xvg xmgrace` 文件，在 `md_analysis_energy_table` 用 `path` 指定项目根、`column` 给准确图例，例如 `"column":"Potential","gromacs_energy":[{"path":"part1.xvg"},{"path":"part2.xvg"}],"production_start_ps":1.0`。可为每段加 `expected_sha256`。纵轴单位取自文件标注，时间轴 fs/ps/ns 统一为 ps。支持单一物理单位的文件：Potential、Kinetic-En.、Total-Energy、Conserved-En.、Enthalpy（kJ/mol），Temperature（K），Pressure（bar），Volume（nm³），Density（kg/m³）。混合单位建议按量分别导出；不猜测无图例的 `-xvg none` 表。
+
+最多 32 段共 25 万个去重记录。按原时钟顺序，一条相同时间且所选列相同的边界记录仅计一次，不能拼接重置时钟、重复区间或独立重复。`production_start_ps` 是含端点绝对时刻。显式加 `"execute":true,"thermo_report":{"destination":"review"}` 写入新目录。读 `dynamics.csv` 中的段号、原始数据行号（均零基）、原时间、ps 和选择标记；`analysis.json` 保留来源哈希与时间单位。不等间隔只按实测行等权汇总并用散点展示，不填缺口或给自相关误差。采样统计取全部选中记录，长图保留分组极值；均匀存帧不证明已平衡或检查点连续。
+
 #### 从 LAMMPS 项目回收生产时序
 
 已准备并回收日志的线性 LAMMPS 项目，可把分析结果里的 `thermo_inputs` 整体传给 `md_analysis_energy_table`。只读各运行目录的 `log.lammps`，核对文件摘要与准备时记录的时间步、单位、阶段范围；不重读 dump 或重启二进制。旧版没有分阶段归一方式记录的准备计划不会生成交接参数。没有交接记录时仍可用 `lammps_final_step`、`lammps_units` 单独检查日志分段均值；不能由 dump 输出间隔反推积分步长。另核对 stdout 和 stderr 中有无引擎错误。
