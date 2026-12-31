@@ -962,6 +962,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError(
             "Time-dependent charge requires separate full classical analysis for each replica"
         )
+    if options.get("detail") == "density" and "max_lag_frames" in options:
+        raise ValueError("max_lag_frames requires full analysis; use residence_lag_frames for streamed survival only")
+    if options.get("detail") != "density" and "residence_lag_frames" in options:
+        raise ValueError("residence_lag_frames requires density; full analysis uses max_lag_frames")
     if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:

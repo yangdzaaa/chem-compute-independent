@@ -918,6 +918,7 @@ def density(
         "joint_blocks",
         "joint_contact_nm",
         "stream_joint_residence",
+        "residence_lag_frames",
         "charge_profile",
         "species",
         "hbonds",
@@ -1076,6 +1077,13 @@ def density(
         ids = surface + c + n
         if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
             raise ValueError("invalid density selections")
+    residence_limit = options.get("residence_lag_frames")
+    if residence_limit is not None:
+        if standalone or (tick is not None and tick != max_interval):
+            raise ValueError(
+                "residence_lag_frames requires density and a uniform recorded time grid"
+            )
+        chunk = min(chunk, max(1, 250_000 // len(ids)))
     width = 1 if rdf_only or hbond_only or fit is not None else options["block_frames"]
     edges = [] if standalone else options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
@@ -1303,6 +1311,15 @@ def density(
     joint_state = dict(state.get("joint", {}))
     contact_state = dict(state.get("contact", {}))
     motion = dict(state.get("surface_motion", {}))
+    residence = None
+    if residence_limit is not None:
+        from chem_compute_md.stream_residence import LayerResidence
+
+        residence = LayerResidence(
+            state.get("layer_residence", {}), residence_limit, len(c), len(c) + len(n), stride
+        )
+        if residence.raw != raw:
+            raise ValueError("layer residence state differs from density prefix")
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
         joint_spell_state["record_index"] = index
@@ -1362,6 +1379,8 @@ def density(
             summary["contact"] = contact_state
         if track_surface:
             summary["surface_motion"] = motion
+        if residence is not None:
+            summary["layer_residence"] = residence.snapshot()
         if joint_residence:
             summary["joint_residence"] = joint_spell_state
         if solvent:
@@ -1480,6 +1499,20 @@ def density(
                 msd_state, path_coords, path_cell,
                 raw, stride, vectors,
             )
+        if residence is not None and stride > 1 and skip < len(t):
+            raw_cell = box[skip:].astype(float)
+            raw_xyz = xyz[skip:, ids].astype(float)
+            if not (
+                np.isfinite(raw_xyz).all()
+                and np.isfinite(raw_cell).all()
+                and (np.linalg.det(raw_cell) > 0).all()
+            ):
+                raise ValueError("invalid trajectory or cell in layer residence")
+            z_all = project(raw_xyz, raw_cell, list(range(len(surface))), edges)[0][
+                :, len(surface) :
+            ]
+            residence.observe((z_all >= edges[0]) & (z_all <= edges[-1]), t[skip:], s[skip:])
+            del raw_cell, raw_xyz, z_all
         raw += len(t) - skip
         if not len(t[take]):
             continue
@@ -1569,6 +1602,8 @@ def density(
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
         bins[mobile == e[-1]] = len(e) - 2
+        if residence is not None and stride == 1:
+            residence.observe((bins >= 0) & (bins < len(e) - 1), t[take], s[take])
         if tick:
             widths = np.diff(e) * 0.602214076
             _integrate_density(bins, area, widths, len(c), t[take], elapsed)
@@ -1833,6 +1868,8 @@ def density(
                 nominal_spacing_frames=cursor.get("anchor_spacing_frames"),
                 unindexed_tail_frames=local_last - anchors[-1][0],
             )
+    if residence is not None:
+        result["residence_lags"] = residence.report(step_clock)
     if track_surface:
         result["surface_motion"] = report_motion(motion)
     if solvent:

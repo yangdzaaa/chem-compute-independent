@@ -626,3 +626,138 @@ def report_rdf_exchange(trace: JsonDict) -> JsonDict:
         complete_spells=stats["residence_survival"]["exits_observed"],
         scope="Observed atom entries and exits, not continuous pathways. Turnover intervals have both. First/last spells can be censored. Left-held exposure; atoms and spells may be correlated.",
     )
+
+
+class LayerResidence:
+    """Fixed-grid retained origins with exits checked at the original cadence."""
+
+    def __init__(self, state: JsonDict, limit: int, split: int, sites: int, stride: int) -> None:
+        if type(limit) is not int or not 1 <= limit <= 1024 or limit * sites > 500_000:
+            raise ValueError(
+                "residence_lag_frames requires 1-1024 lags and at most 500000 lag-site pairs"
+            )
+        self.limit = limit
+        self.split = split
+        self.stride = stride
+        self.raw = state.get("raw", 0)
+        self.last_out = np.asarray(state.get("last_out", np.full(sites, -1)), dtype=np.int64)
+        self.counts = np.asarray(state.get("counts", np.zeros((2, 3, limit + 1))), dtype=np.int64)
+        self.keep = np.asarray(state.get("keep", np.zeros((2, limit + 1))), dtype=np.int64)
+        size = min(limit, (self.raw + stride - 1) // stride)
+        self.tail = (
+            np.unpackbits(
+                np.frombuffer(bytes.fromhex(state.get("tail", "")), dtype=np.uint8),
+                count=size * sites,
+            )
+            .reshape(size, sites)
+            .astype(bool)
+        )
+        self.times: list[float] = list(state.get("times", []))
+        self.steps: list[int] = list(state.get("steps", []))
+        self.last_time = state.get("last_time")
+        self.end_ps = state.get("end_ps")
+        self.max_gap = state.get("max_gap", 0.0)
+        self.endpoint_gap = state.get("endpoint_gap", 0.0)
+        self.work = 0
+
+    def observe(
+        self, inside: NDArray[np.bool_], time: NDArray[np.float64], steps: NDArray[np.int64]
+    ) -> None:
+        indices = np.arange((-self.raw) % self.stride, len(time), self.stride)
+        self.work += (len(time) + len(indices) * (1 + self.limit) + len(self.tail)) * len(
+            self.last_out
+        )
+        if self.work > 100_000_000:
+            raise ValueError(
+                "residence_lag_frames exceeds 100 million site and lag operations per read; reduce the lag or selected sites, or resume shorter segments"
+            )
+        rows = np.arange(self.raw, self.raw + len(time))
+        absent = np.where(inside, -1, rows[:, None])
+        absent[0] = np.maximum(absent[0], self.last_out)
+        np.maximum.accumulate(absent, axis=0, out=absent)
+        self.last_out = absent[-1].copy()
+        gap = np.diff(time, prepend=self.last_time if self.last_time is not None else time[0])
+        if len(indices):
+            self.endpoint_gap = max(self.max_gap, float(gap[: indices[-1] + 1].max()))
+        self.max_gap = max(self.max_gap, float(gap.max()))
+        self.last_time = float(time[-1])
+        self.raw += len(time)
+        if not len(indices):
+            return
+        self.end_ps = float(time[indices[-1]])
+        kept = inside[indices]
+        prior = len(self.tail)
+        joined = np.concatenate([self.tail, kept])
+        last = absent[indices]
+        endpoints = rows[indices]
+        take = min(self.limit + 1 - len(self.times), len(indices))
+        dest = slice(len(self.times), len(self.times) + take)
+        self.times.extend(time[indices[:take]].tolist())
+        self.steps.extend(steps[indices[:take]].tolist())
+        for i, group in enumerate((slice(None, self.split), slice(self.split, None))):
+            self.keep[i, dest] = (last[:take, group] < 0).sum(axis=1)
+            for lag in range(min(self.limit + 1, len(joined))):
+                # Admit only newly read endpoints. For continuous occupancy
+                # the most recent absence must precede the retained origin.
+                skip = max(0, lag - prior)
+                origins = joined[prior + skip - lag : len(joined) - lag, group]
+                self.counts[i, :, lag] += [
+                    np.count_nonzero(origins),
+                    np.count_nonzero(
+                        last[skip:, group] < (endpoints[skip:, None] - lag * self.stride)
+                    ),
+                    np.count_nonzero(origins & kept[skip:, group]),
+                ]
+        self.tail = joined[-self.limit :].copy()
+
+    def snapshot(self) -> JsonDict:
+        return dict(
+            raw=self.raw,
+            last_out=self.last_out.tolist(),
+            counts=self.counts.tolist(),
+            keep=self.keep.tolist(),
+            tail=np.packbits(self.tail).tobytes().hex(),
+            times=self.times,
+            steps=self.steps,
+            last_time=self.last_time,
+            end_ps=self.end_ps,
+            max_gap=self.max_gap,
+            endpoint_gap=self.endpoint_gap,
+        )
+
+    def report(self, clock: JsonDict | None) -> JsonDict:
+        from .online import analysis_times
+
+        lags = (
+            analysis_times(
+                np.asarray(self.steps, dtype=np.int64) - self.steps[0], clock, relative=True
+            )
+            if clock
+            else np.asarray(self.times) - self.times[0]
+        )
+        result: JsonDict = dict(
+            origin_lags_ps=lags.tolist(),
+            requested_lag_frames=self.limit,
+            retained_stride=self.stride,
+            consumed_after_discard=self.raw,
+            observed_frames=(self.raw - 1) // self.stride * self.stride + 1,
+            time_range_ps=[self.times[0], self.end_ps],
+            maximum_observed_gap_ps=self.endpoint_gap,
+            definition="All retained observations including pending blocks. Origins inside outer edges, observed endpoints only. Continuous checks every intervening recorded frame; intermittent allows observed exits and returns. First-origin series capped at reported lags. Not an MSD or independent samples.",
+        )
+        for i, key in enumerate(("C", "N")):
+            n, a, b = self.counts[i, :, : len(lags)].tolist()
+            first = self.keep[i, : len(lags)]
+            result[key] = dict(
+                occupied_origins=n,
+                continuous_pairs=a,
+                intermittent_pairs=b,
+                continuous_survival=(first / first[0]).tolist() if first[0] else None,
+                survival_all_origins=[
+                    k / count if count else None for k, count in zip(a, n, strict=True)
+                ],
+                intermittent_all_origins=[
+                    k / count if count else None for k, count in zip(b, n, strict=True)
+                ],
+            )
+        return result

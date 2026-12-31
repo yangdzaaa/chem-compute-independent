@@ -178,3 +178,82 @@ def test_retained_origins_still_check_intermediate_frames(tmp_path, monkeypatch)
         assert result["C"]["occupied_origins"] == list(range(10, 0, -1))
         assert result["C"]["survival_all_origins"] == pytest.approx(expected)
         assert result["C"]["intermittent_all_origins"] == [1] * 10
+
+
+@pytest.mark.parametrize("stride, discard,block", [(1, 0, 5), (3, 0, 5), (2, 0.5, 2)])
+def test_residence_lag_replay(tmp_path, stride, discard, block):
+    from chem_compute_md.interface import analyze_segments
+
+    paths, _, _ = _segments(tmp_path, varying=True, excursions=True)
+    args = dict(
+        topology=str(tmp_path / "top.gro"),
+        stride=stride,
+        discard_ps=discard,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.5],
+        block_frames=block,
+    )
+    reference = analyze_segments(paths, **args, max_lag_frames=9)
+    stream = args | dict(detail="density", residence_lag_frames=9)
+    prefix = analyze_segments(paths[:1], **stream, chunk_frames=1)
+    resumed = analyze_segments(paths, **stream, chunk_frames=2, resume_state=prefix["resume_state"])
+    assert resumed["duplicates_removed"] == 1
+    assert resumed["recovery"]["reused_closed_segments"] == 1
+    lag = resumed["residence_lags"]
+    assert lag == analyze_segments(paths, **stream, chunk_frames=22)["residence_lags"]
+    again = analyze_segments(paths, **stream, resume_state=resumed["resume_state"])
+    assert again["new_frames"] == 0 and again["residence_lags"] == lag
+    assert lag["origin_lags_ps"] == reference["origin_lags_ps"]
+    assert lag["observed_frames"] == reference["survival_sampling"]["observed_frames"]
+    assert (
+        lag["maximum_observed_gap_ps"] == reference["survival_sampling"]["maximum_observed_gap_ps"]
+    )
+    assert lag["time_range_ps"] == [reference["time_ps"][0], reference["time_ps"][-1]]
+    for key in ("C", "N"):
+        for field in ("occupied_origins", "survival_all_origins", "intermittent_all_origins"):
+            assert lag[key][field] == reference[key][field]
+        assert lag[key]["continuous_survival"] == reference[key]["continuous_survival"][:10]
+    with pytest.raises(ValueError, match="use residence_lag_frames"):
+        analyze_segments(paths, **args, detail="density", max_lag_frames=4)
+
+
+def test_streamed_survival_stdio(tmp_path):
+    paths, _, _ = _segments(tmp_path, excursions=True)
+    tool = "md_analysis_interface"
+    args = skill_example("chem-md-real-compute-runbook", tool, case="streamed_survival")
+    args.update(
+        topology=str(tmp_path / "top.gro"),
+        paths=paths,
+        chunk_frames=1,
+        resume_encoding="gzip_base64",
+    )
+
+    async def invoke():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def call(**updates):
+                reply = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=tool, arguments=args | updates),
+                )
+                result = reply.structuredContent
+                assert result["status"] == "ok", str(result)[:450]
+                return result["result"]
+
+            first = await call(paths=paths[:1])
+            resumed = await call(resume_state=first["resume_state"])
+            assert resumed["recovery"]["reused_selected_frames"] == 6
+            assert resumed["duplicates_removed"] == 1
+            lag = resumed["residence_lags"]
+            assert lag["C"]["continuous_pairs"][1] == 8
+            assert lag["C"]["intermittent_pairs"][1] == 9
+            assert lag["C"]["occupied_origins"][1] == 9
+            assert lag["origin_lags_ps"] == [i * 0.75 for i in range(10)]
+            assert (await call(edges_nm=[0, 0.125]))["residence_lags"]["N"][
+                "survival_all_origins"
+            ] == [None] * 10
+
+    asyncio.run(invoke())
