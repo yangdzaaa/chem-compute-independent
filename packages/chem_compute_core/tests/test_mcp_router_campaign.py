@@ -388,6 +388,83 @@ def test_matrix_energy_conflicts_report_partial_and_retain_independent_labels():
     assert partial["validation"]["independent_endpoints"] == valid["validation"]["independent_endpoints"]
 
 
+def test_matrix_unkeyed_replays_retain_rows_but_not_independent_votes(tmp_path):
+    from copy import deepcopy
+
+    tool = "chem_compute_campaign_evidence_matrix"
+    request = skill_example("chem-real-compute-orchestration", tool, case="independent-endpoint")
+    rows = request["validation"]["frames"]
+    first = rows[0]
+    first["dft"]["artifact_sha256"] = "a" * 64
+    second = deepcopy(first)
+    second["dft"]["observation_id"] = "another-frame"
+    second["ml"]["site"] = "bridge"
+    rows.append(second)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(server="compute", tool=tool, detail="full"), 2
+        )
+        validation = schema["tools"][0]["inputSchema"]["properties"]["validation"]
+        assert "dft.observation_id" in validation["description"]
+        baseline = call_mcp_tool(process, tool, request, 3)
+        assert baseline["status"] == "ok"
+        scores = baseline["validation"]["independent_endpoints"]
+        assert scores["site_correct"] == {"n": 2, "accuracy": 0.5}
+
+        replay = deepcopy(first)
+        del replay["dft"]["observation_id"]
+        rows.insert(0, replay)
+        mixed = call_mcp_tool(process, tool, request, 4)
+        assert mixed["validation"]["independent_endpoints"] == scores
+        assert mixed["status"] == "partial"
+        assert mixed["validation"]["endpoint_observations"]["site_correct"]["unkeyed"] == 1
+
+        rows[:] = [replay, replay]
+        legacy = call_mcp_tool(process, tool, request, 5)
+        assert legacy["status"] == "partial"
+        report = legacy["validation"]
+        assert report["independent_endpoints"]["site_correct"] == {"n": 0, "accuracy": None}
+        counts = report["endpoint_observations"]["site_correct"]
+        assert counts["unkeyed"] == counts["unkeyed_correct"] == 2
+        assert [row["site_correct"] for row in report["frames"]] == [True, True]
+        assert all(row["status"] == "compared" for row in report["frames"])
+
+        replay["dft"]["observation_id"] = first["dft"]["observation_id"]
+        rows[:] = [first, second, replay]
+        recovered = call_mcp_tool(process, tool, request, 6)
+        assert recovered["status"] == "ok"
+        assert recovered["validation"]["independent_endpoints"] == scores
+
+        force = skill_example("chem-ml-real-compute-runbook", tool, case="force-observation",
+                              reference="workflows.md")
+        raw, = force["validation"]["frames"]
+        copy = deepcopy(raw)
+        copy["parent_id"] = "alias"
+        del copy["dft"]["observation_id"]
+        force["validation"]["frames"].append(copy)
+        partial = call_mcp_tool(process, tool, force, 7)
+        assert partial["status"] == "partial"
+        for frame in partial["validation"]["frames"]:
+            assert frame["groups"]["all"]["component_rmse"] == pytest.approx(.1)
+        calibration = partial["validation"]["calibration"]
+        assert calibration["unkeyed_observations"] == 1
+        record, = calibration["records"]
+        assert record["parents"] == 1 and record["advice"] is None
+        copy["dft"]["observation_id"] = raw["dft"]["observation_id"]
+        restored = call_mcp_tool(process, tool, force, 8)
+        assert restored["status"] == "ok"
+        assert restored["validation"]["calibration"]["repeated_observations"] == 1
+    finally:
+        process.kill()
+
+
 def test_matrix_replay_conflicts_exclude_only_the_affected_endpoint_metric():
     from copy import deepcopy
 

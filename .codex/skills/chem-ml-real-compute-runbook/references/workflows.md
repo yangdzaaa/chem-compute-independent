@@ -19,3 +19,24 @@
 
 - 对 [静态标签](methods.md) 的 `single_point_feedback`，按方法、能量参考和电子态分别核对原帧、原子顺序、SCF 及单位。同一方法收到余下标签后续接该组的 `previous_import`。另一引擎或另一方法单独建组，留出母体不可转入训练。
 - 对分组回归的 `predict_grouped_v1`，贪心选样只用首轮预算可支付的候选归一化树间分歧。回填时固定原始计划摘要，即使只更新在途状态，也要核对所选组、数量、逐项费用、单位和总预算。遇到 `acquisition_feedback_budget_mismatch`，取回原计划和原摘要，切勿改写费用后重算摘要。
+
+## 恢复 DFT 帧的独立计数
+
+在 [终态对照](../../chem-real-compute-orchestration/references/workflows.md#independent-endpoint-checks) 中，先核对每个指标的 `endpoint_observations`。`unkeyed_correct` 是缺少帧标识的行中预测正确的行数，`unkeyed` 是这类可比较行的总数。重复回填也会增加行数，不能据此估计独立准确率。只有匿名行时独立样本数为 0，准确率未知。
+
+下面用一帧合成的原始力演示校准。单位为 eV/Å，分量 RMSE 为 0.1。复制该帧，改母体名并删掉副本的 `dft.observation_id`，应得到 `partial`，两行都有力误差，但 `calibration.unkeyed_observations=1`，仍只有一个母体，不建议调权。用原始回执补回同一帧标识，重复观测只计一次。不能用文件摘要、候选名或行号替代帧标识。同一文件的不同帧应各用稳定的标识。即使缺帧标识，也要保留已知的母体和来源关系以检查划分泄漏。
+
+```json mcp=chem_compute_campaign_evidence_matrix case=force-observation
+{
+  "tasks": [],
+  "validation": {
+    "calibration": {"edges":[0.1],"holdout_metals":["Cu"],"group":"all","min_parents":2,"max_component_rmse":0.05,"rule_id":"example"},
+    "frames": [{
+      "candidate_id":"example","parent_id":"p1","metal":"Cu","adsorbate":"O","model_version":"v1","force_spread":0.2,
+      "atom_map":[0,1],"normal":[0,0,1],"geometry_tolerance_angstrom":0.000001,"near_zero_ev_per_angstrom":0.00001,
+      "ml":{"geometry":{"species":["Cu","O"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2]]},"force_basis":"raw","active_mask":[[0,0,0],[1,1,1]],"forces_ev_per_angstrom":[[0.1,0.1,0.1],[-0.1,-0.1,-0.1]],"charge":0,"magnetic_state":"ISPIN=1","weight_ref":"example"},
+      "dft":{"observation_id":"example:initial","independent_label":true,"geometry":{"species":["Cu","O"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2]]},"force_basis":"raw","active_mask":[[0,0,0],[1,1,1]],"forces_ev_per_angstrom":[[0,0,0],[0,0,0]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe"}
+    }]
+  }
+}
+```

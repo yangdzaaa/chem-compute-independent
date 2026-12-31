@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.constraints import FixCartesian
 from ase.io import write
 from chem_compute_ml.adsorption import equivalence, fit_recheck, force_metrics
 from test_modeling_offline_handoffs import Snapshot, _cu_surface, _example, _router
@@ -207,6 +208,47 @@ def test_mass_weighted_force_partition_is_origin_independent(offset):
     a.set_masses([63, 0, 16])
     with pytest.raises(ValueError, match="positive_finite_adsorbate_masses_required"):
         force_metrics(a, p, np.ones((3, 3)))
+
+
+@pytest.mark.parametrize("bend", [0.0, 2e-7, 1e-5, 0.35])
+def test_nearly_linear_rotation_does_not_trigger_internal_force_advice(bend):
+    a = Atoms(
+        "CuOCO",
+        positions=[[0, 0, 0], [1, 1, 3], [2, 2, 4 + bend], [3, 3, 5]],
+        cell=[10, 10, 20],
+        pbc=True,
+    )
+    policy = dict(adsorbate_indices=[1, 2, 3], limits=dict(internal=1e-4))
+    masses = a.get_masses()[1:]
+    center = np.average(a.positions[1:], axis=0, weights=masses)
+    # Rotate about y with a translation along y. Blocking y leaves only the
+    # rotation. Coefficients give forces in eV/Å with masses in u.
+    rigid = masses[:, None] * np.cross([0, .02, 0], a.positions[1:] - center)
+    drift = masses[:, None] * np.array([0, -.02, 0])
+    a.set_constraint(FixCartesian([1, 2, 3], mask=[False, True, False]))
+    result = force_metrics(a, policy, [[0, 0, 0], *(rigid + drift)])
+    assert result["advice"] == []
+    for key in ("raw", "active"):
+        split = result[key]
+        np.testing.assert_allclose(split["rotation"], rigid, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(split["translation"], drift if key == "raw" else 0,
+                                   atol=1e-12, rtol=0)
+        assert max(split["internal_max"], split["residual_torque"], split["residual_force"]) < 1e-12
+
+
+def test_roundoff_scale_bend_cannot_turn_internal_force_into_axial_rotation():
+    a = Atoms(
+        "CuOCO",
+        positions=[[0, 0, 0], [1, 1, 3], [2, 1, 3 + 1e-9], [3, 1, 3]],
+        cell=[10, 10, 20],
+        pbc=True,
+    )
+    # The tiny lever arm is below the inertia cutoff. Resolving it would
+    # spuriously attribute the bending force to rotation about the O-O axis.
+    bending = [[0, .1, 0], [0, -.2, 0], [0, .1, 0]]
+    result = force_metrics(a, dict(adsorbate_indices=[1, 2, 3]), [[0, 0, 0], *bending])
+    np.testing.assert_allclose(result["raw"]["rotation"], 0, atol=1e-12)
+    np.testing.assert_allclose(result["raw"]["internal"], bending, atol=1e-12)
 
 
 def test_visited_directions_do_not_count_as_distinct_poses_or_budget_omissions(tmp_path):

@@ -280,3 +280,118 @@ def test_facet_ranking_and_survival_use_ties_and_explicit_independent_labels():
     a, _ = screens()
     assert a["survival_withheld_reason"] == "incompatible_survival_rules"
     assert a["survival_fraction"] is None
+
+
+@pytest.mark.parametrize("field,value,caps,app", [
+    ("charge", 1, {"element_coverage": "supported"}, {}),
+    ("charge", -1, {"nonzero_charge": "supported"}, {"nonzero_charge": "unverified"}),
+    ("multiplicity", 3, {"element_coverage": "supported"}, {}),
+    ("multiplicity", 2, {"open_shell_multiplicity": "supported"}, {"open_shell_multiplicity": "unsupported"}),
+    ("external_field", [0, 0, .1], {"external_field": "unsupported"}, {"external_field": "supported"}),
+    ("external_field", [0, .2, 0], {"element_coverage": "supported"}, {}),
+    ("magnetic_state", "non-collinear", {"element_coverage": "supported"}, {}),
+    ("magnetic_state", "AFM", {"magnetic_state_control": "supported"}, {"explicit_spin_control": "unverified"}),
+    ("magnetic_state", {"moments": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}, {"magnetic_state_control": "supported"}, {}),
+])
+def test_same_state_label_cannot_override_missing_or_conflicting_support(field, value, caps, app):
+    args = batch()
+    pair = args["aligned_frames"][0]
+    pair["ml"].update(state_capabilities=caps, applicability=app)
+    pair["ml"][field] = pair["dft"][field] = value
+    result = compare(args)
+    first, second = result["aligned"]["frames"][:2]
+    assert first["status"] == "geometry_only" and first["reason"] == "unverified_" + field
+    assert first["electronic_checks"][field] != "matched"
+    assert first["groups"]["all"]["component_rmse"] > 0
+    assert not result["comparisons"] and second["status"] == "aligned"
+    direct = inputs()
+    for row in direct["result_rows"]:
+        row.update(state_capabilities=caps, applicability=app)
+    for row in direct["result_rows"] + direct["dft_rows"]:
+        row[field] = value
+    assert compare(direct)["comparisons"][0]["dft_check"] == {
+        "status": "not_evaluated", "reason": "unverified_" + field,
+    }
+
+
+@pytest.mark.parametrize("field,value,capability", [
+    ("special_electronic_state", "excited", "special_electronic_state"),
+    ("external_field", [.05, 0, 0], "external_field"),
+    ("charge", -1, "nonzero_charge"),
+    ("magnetic_state", "AFM", "magnetic_state_control"),
+])
+def test_condition_support_survives_mapped_ranking(field, value, capability):
+    args = batch()
+    for pair in args["aligned_frames"]:
+        pair["ml"][field] = pair["dft"][field] = value
+        pair["ml"]["state_capabilities"] = {capability: "supported"}
+    result = compare(args)
+    assert all(row["electronic_checks"][field] == "matched" for row in result["aligned"]["frames"])
+    assert result["comparisons"][0]["dft_check"]["decision_state_verified"]
+
+
+def test_explicit_zero_field_and_legacy_labels_do_not_require_new_receipts():
+    args = batch()
+    for pair in args["aligned_frames"]:
+        pair["ml"]["magnetic_state"] = pair["dft"]["magnetic_state"] = "AFM"
+    assert compare(args)["comparisons"][0]["dft_check"]["decision_state_verified"]
+    for pair in args["aligned_frames"]:
+        pair["ml"]["magnetic_state"] = pair["dft"]["magnetic_state"] = "nonmagnetic"
+        pair["ml"]["external_field"] = pair["dft"]["external_field"] = [0, 0, 0]
+        pair["ml"]["state_capabilities"] = {"external_field": "unsupported"}
+    assert compare(args)["comparisons"][0]["dft_check"]["decision_state_verified"]
+
+
+def test_local_field_capability_follows_registered_adapter(local_models, monkeypatch):
+    from chem_compute_ml import local_catalog
+
+    catalog = local_catalog.read_catalog()
+    catalog["models"]["test-polar"] = dict(
+        catalog["models"]["mace/matpes-pbe"], weight_ref="test-polar", variant="polar",
+    )
+    monkeypatch.setattr(local_catalog, "read_catalog", lambda: catalog)
+    query = dict(execution_site="local", system_kind="molecule", charge=0, multiplicity=1,
+                 elements=["O", "H"], external_field=[0, 0, .1])
+    assert select(dict(query, weight_ref="test-polar"))["state_capabilities"]["external_field"] == "supported"
+    assert select(dict(query, weight_ref="aimnet2-0"))["status"] == "blocked"
+    assert select(dict(query, external_field=[0, 0, 0]))["state_capabilities"]["external_field"] == "unsupported"
+
+
+@pytest.mark.parametrize("app,caps,state,reason", [
+    ({"charged_periodic_cell": "unsupported"}, {"nonzero_charge": "supported"},
+     {"charge": 1}, "unverified_charge"),
+    ({"boundary": "material"}, {"boundary": "molecule", "external_field": "supported"},
+     {"external_field": [.1, 0, 0]}, "unverified_boundary"),
+    ({"boundary": "molecule"}, {"boundary": "molecule", "open_shell_multiplicity": "supported"},
+     {"multiplicity": 3}, "unverified_boundary"),
+    ({}, {"open_shell_multiplicity": "supported"}, {"multiplicity": 3}, "unverified_multiplicity"),
+])
+def test_scope_cannot_override_the_frame_boundary(app, caps, state, reason):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["ml"].update(applicability=app, state_capabilities=caps, **state)
+        row["dft"].update(state)
+    result = compare(args)
+    assert not result["comparisons"]
+    for frame in result["aligned"]["frames"]:
+        assert frame["status"] == "geometry_only" and frame["reason"] == reason
+        assert frame["groups"]["all"]["component_rmse"] > 0
+        assert frame["electronic_checks"][next(iter(state))] != "matched"
+
+
+def test_molecular_box_uses_explicit_pbc_and_keeps_periodic_charge_limit_separate():
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["ml"].update(
+            applicability={"boundary": "molecule", "charged_periodic_cell": "unsupported"},
+            state_capabilities={"boundary": "molecule", "nonzero_charge": "supported"},
+        )
+        row["ml"]["geometry"]["positions_angstrom"][0] = [2, 0, 2]
+        for frame in (row["ml"], row["dft"]):
+            frame["charge"] = 1
+            frame["geometry"].update(pbc=[False] * 3, cell_angstrom=[[50, 0, 0], [0, 50, 0], [0, 0, 50]])
+    assert compare(args)["comparisons"][0]["dft_check"]["decision_state_verified"]
+    for row in args["aligned_frames"]:
+        for frame in (row["ml"], row["dft"]):
+            frame["geometry"]["pbc"][1] = True
+    assert compare(args)["aligned"]["frames"][0]["reason"] == "unverified_boundary"

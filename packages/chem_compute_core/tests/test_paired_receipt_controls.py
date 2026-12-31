@@ -79,6 +79,16 @@ def test_three_arm_recovery_and_retry_stdio(tmp_path: Path) -> None:
         assert replay(5)["reason"] == "unmatched_pair"
         tasks[2]["initial_hash"] = plan["origins"][0]["initial_hash"]
         assert replay(6)["paired"]["comparisons"][:2] == [b, c]
+        tasks[0]["allocated_cpus"] = 8
+        tasks[1]["allocated_cpus"] = 4
+        mixed, control = replay(7)["paired"]["comparisons"][:2]
+        assert mixed["decision_reasons"] == ["mixed_dft_cost_basis"]
+        assert control["decision"] == "prioritize_preoptimization_test"
+        tasks[1]["allocated_cpus"] = 8
+        tasks[1]["execution_performed"] = False
+        assert replay(8)["reason"] == "unexecuted_pair_outcome"
+        tasks[1]["execution_performed"] = True
+        assert replay(9)["paired"]["comparisons"][:2] == [b, c]
     finally:
         server.terminate()
         server.wait(timeout=10)
@@ -307,3 +317,73 @@ def test_missing_or_invisible_group_ids_cannot_create_extra_independent_parents(
         evaluate_pairs(plan)
     plan["origins"][1]["parent_id"] = "Na"
     assert evaluate_pairs(plan)["design"][1]["parent_id"] == "Na"
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("execution_skipped", True), ("execution_performed", False), ("state", "NOT_RUN"),
+])
+def test_nonexecution_cannot_supply_a_valid_endpoint(flag: str, value: bool | str) -> None:
+    plan = _trial()
+    row = plan["runs"][1]
+    del row["execution_started_s"], row["execution_stopped_s"]
+    row[flag] = value
+    with pytest.raises(ValueError, match="unexecuted_pair_outcome"):
+        evaluate_pairs(plan)
+    del row[flag]
+    row["cost_only"] = True
+    with pytest.raises(ValueError, match="cost_only_attempt"):
+        evaluate_pairs(plan)
+
+
+def test_nested_preview_withdrawal_and_intervention_receipts() -> None:
+    plan = _trial()
+    row = plan["runs"][1]
+    del row["human_interventions"]
+    record: JsonDict = dict(task_id="job", preview=True)
+    row["task_record"] = record
+    assert evaluate_pairs(plan)["missing"] == [["0", "B"]]
+    record.update(preview=False, acceptance_withdrawn=True, withdrawal_source_ref="check",
+                  intervention_events=[dict(task_id="job", event_id="1", source_ref="log", human_s=28)])
+    b = evaluate_pairs(plan)["comparisons"][0]
+    assert b["decision"] == "insufficient_evidence"
+    assert b["arm_summary"]["B"]["human_seconds_bounds"] == [28, None]
+    assert b["arm_summary"]["B"]["observations"]["human_interventions"]["sum"] == 1
+    record.update(acceptance_withdrawn=False, scheduler_state="FAILED")
+    assert evaluate_pairs(plan)["comparisons"][0]["decision"] == "retain_direct_control"
+
+
+def test_retry_cannot_hide_a_different_resource_basis() -> None:
+    plan = _trial()
+    tasks = [dict(r, system_id=r["result_id"], attempt=1, allocated_gpus=0) for r in plan.pop("runs")]
+    plan.update(from_tasks=True, closed=True)
+    tasks.append(dict(tasks[1], attempt=2))
+    tasks[1].update(state="FAILED", accepted=False, allocated_gpus=1, dft_core_hours=0.1)
+    b, c = evaluate_pairs(plan, tasks)["comparisons"][:2]
+    assert b["arm_summary"]["B"]["dft_core_hours_bounds"] == pytest.approx([12.1, 12.1])
+    assert b["decision_reasons"] == ["mixed_dft_cost_basis"]
+    assert c["decision"] == "prioritize_preoptimization_test"
+    tasks[1]["allocated_gpus"] = 0
+    assert evaluate_pairs(plan, tasks)["comparisons"][0]["decision"] == "prioritize_height_test"
+
+
+def test_matched_placeholders_and_missing_pinned_source_do_not_qualify() -> None:
+    plan = _trial()
+    for row in plan["origins"] + plan["runs"]:
+        row["dft_settings_hash"] = "unknown"
+    assert evaluate_pairs(plan)["comparisons"][0]["decision"] == "insufficient_evidence"
+    for row in (plan["origins"][0], plan["runs"][0], plan["runs"][2]):
+        row["source_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="unmatched_pair"):
+        evaluate_pairs(plan)
+
+
+def test_linked_mothers_do_not_create_independent_support() -> None:
+    plan = _trial()
+    for row in plan["origins"] + plan["runs"]:
+        if row["pair_id"] in {"0", "1"}:
+            row["rotation_group"] = "same"
+        if row["pair_id"] == "2":
+            row["initial_hash"] = plan["origins"][1]["initial_hash"].upper()
+    for comparison in evaluate_pairs(plan)["comparisons"]:
+        assert comparison["metrics"]["dft_core_hours"]["parents"] == 1
+        assert comparison["decision"] == "insufficient_evidence"

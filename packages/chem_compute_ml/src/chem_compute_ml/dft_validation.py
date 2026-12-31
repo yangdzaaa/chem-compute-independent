@@ -174,12 +174,29 @@ def electronic_checks(
     limits = app.get("limitations", ())
     if not isinstance(limits, (tuple, list)) or any(not isinstance(x, str) for x in limits):
         raise ValueError("invalid_prediction_applicability")
-    unsupported_spin = (
-        "magnetic_state_uncontrolled" in limits
-        or ("explicit_spin_control" in app and app["explicit_spin_control"] != "supported")
-        or ("magnetic_state_control" in caps and caps["magnetic_state_control"] != "supported")
-    )
-    checks = {}
+
+    def supported(*keys: str, legacy: bool = False) -> bool:
+        # Element coverage, or a positive flag in only one of two conflicting
+        # receipts, is not evidence of conditioning on the requested state.
+        claims = [scope[k] for scope in (app, caps) for k in keys if k in scope]
+        return all(value == "supported" for value in claims) if claims else legacy
+
+    spin_keys = ("explicit_spin_control", "magnetic_state_control")
+    unsupported_spin = "magnetic_state_uncontrolled" in limits or not supported(*spin_keys, legacy=True)
+    # Match local_catalog.select_local_model: any periodic axis means a
+    # material. Cell dimensions alone say nothing about molecular boundaries.
+    declared = {scope["boundary"] for scope in (app, caps) if scope.get("boundary") in ("molecule", "material")}
+    observed = set()
+    for frame in (ml, dft):
+        geometry = frame.get("geometry")
+        pbc = geometry.get("pbc") if isinstance(geometry, dict) else None
+        if isinstance(pbc, (list, tuple)) and len(pbc) == 3 and all(type(v) is bool for v in pbc):
+            observed.add("material" if any(pbc) else "molecule")
+    conflicting_boundary = bool(declared) and len(declared | observed) > 1
+    periodic = "material" in declared or "material" in observed
+    charge_keys = ("nonzero_charge", "charged_periodic_cell") if periodic else ("nonzero_charge",)
+    legacy = "applicability" not in ml and "state_capabilities" not in ml
+    checks = {"boundary": "unverified"} if conflicting_boundary else {}
     for field in STATE_FIELDS:
         if field not in ml and field not in dft and not (
             require_metadata and field in ("charge", "magnetic_state")
@@ -200,24 +217,34 @@ def electronic_checks(
             checks[field] = "invalid"
         elif not all(_state_label(v) for v in values):
             checks[field] = "unverified"
+        elif field == "magnetic_state" and any(isinstance(v, (dict, list)) for v in values):
+            # Atom order and the spin basis of local moments are not established
+            # by matching JSON. Keep the force observations, not a spin claim.
+            checks[field] = "unverified"
         elif values[0] != values[1]:
             checks[field] = "mismatched"
+        elif conflicting_boundary:
+            checks[field] = "unverified"
+        elif field == "magnetic_state":
+            label = str(values[0]).casefold().replace("-", "").replace("_", "").replace(" ", "")
+            nonmagnetic = label in {"nonmagnetic", "unpolarized", "ispin=1", "nm", "0"}
+            # Legacy collinear labels predate capability receipts. An explicit
+            # vector-spin request cannot be inferred from a scalar label.
+            old_label = legacy and "noncollinear" not in label
+            if unsupported_spin or (not nonmagnetic and not supported(*spin_keys, legacy=old_label)):
+                checks[field] = "uncontrolled"
+            else:
+                checks[field] = "matched"
         elif (
-            (field == "magnetic_state" and unsupported_spin)
-            or (field == "multiplicity" and (
-                "material" in (app.get("boundary"), caps.get("boundary"))
-                or (values[0] != 1 and "open_shell_multiplicity" in caps
-                    and caps["open_shell_multiplicity"] != "supported")
+            (field == "multiplicity" and (
+                "material" in declared or (values[0] != 1 and (periodic or not supported("open_shell_multiplicity")))
             ))
             or (field == "charge" and values[0] != 0 and (
-                (app.get("charged_periodic_cell") == "unsupported" and app.get("boundary") == "material")
-                or "periodic_charge_not_conditioned" in limits
-                or ("nonzero_charge" in caps and caps["nonzero_charge"] != "supported")
+                "periodic_charge_not_conditioned" in limits or not supported(*charge_keys, legacy=legacy)
             ))
-            or (field == "special_electronic_state" and (
-                app.get("special_electronic_state", caps.get(field)) != "supported"
-                or (field in caps and caps[field] != "supported")
-            ))
+            or (field == "external_field" and isinstance(values[0], list)
+                and any(values[0]) and not supported("external_field"))
+            or (field == "special_electronic_state" and not supported(field))
         ):
             checks[field] = "uncontrolled"
         else:
@@ -273,7 +300,7 @@ def withhold_endpoint_scores(metrics):
 
 def descriptive_comparison(issue, dft):
     return issue in {
-        "unverified_ml_endpoint_convergence",
+        "unverified_ml_endpoint_convergence", "unverified_boundary",
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
         "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",
     } or (
@@ -1503,7 +1530,7 @@ def _calibration(rows, frames, plan):
     mixed_conditions = set()
     other_metals = set()
     observed: dict[tuple[str, str], tuple[tuple[object, ...], float, float]] = {}
-    repeated = 0
+    repeated = unkeyed = 0
     for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
         if unit.split != "test":
             other_metals.add(unit.metal)
@@ -1514,6 +1541,11 @@ def _calibration(rows, frames, plan):
             or result.get("force_basis", "raw") != "raw"
             or row["dft"].get("independent_label") is not True
         ):
+            continue
+        # Keep all family links in the split audit above. An artifact or parent
+        # may contain multiple frames; neither is a substitute for a frame id.
+        if unit.dft_observation_key is None:
+            unkeyed += 1
             continue
         spread = row["force_spread"]
         if not _finite_scalar(spread) or spread < 0:
@@ -1541,17 +1573,16 @@ def _calibration(rows, frames, plan):
         state = tuple(dft.get(field) for field in STATE_FIELDS)
         if conditions.setdefault(key, state) != state:
             mixed_conditions.add(key)
-        if unit.dft_observation_key is not None:
-            # A relabelled replay must not move an observation to a different bin
-            # or alter the mean error of its parent. Check state before deduplication.
-            identity = (key[0], unit.dft_observation_key)
-            value = (key, spread, rmse)
-            if identity in observed:
-                if observed[identity] != value:
-                    raise ValueError("calibration_observation_conflict")
-                repeated += 1
-                continue
-            observed[identity] = value
+        # A relabelled replay must not move an observation to a different bin
+        # or alter the mean error of its parent. Check state before deduplication.
+        identity = (key[0], unit.dft_observation_key)
+        value = (key, spread, rmse)
+        if identity in observed:
+            if observed[identity] != value:
+                raise ValueError("calibration_observation_conflict")
+            repeated += 1
+            continue
+        observed[identity] = value
         bins[key][parent].append(rmse)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
@@ -1603,6 +1634,7 @@ def _calibration(rows, frames, plan):
         "holdout_metals": sorted(set(plan["holdout_metals"])),
         "other_metals_in_batch": sorted(other_metals),
         "repeated_observations": repeated,
+        "unkeyed_observations": unkeyed,
         "training_exclusion_verified": False,
         "scope": "Conditional on caller-declared holdout metals and independent labels. No automatic reweighting.",
         "reliability_probability": None,
@@ -1616,7 +1648,7 @@ def _endpoint_accuracy(
     truth: dict[str, object] = {}
     votes: dict[str, dict[str, bool]] = defaultdict(dict)
     conflicts: set[str] = set()
-    unkeyed: list[bool] = []
+    unkeyed = unkeyed_correct = 0
     repeated = 0
     for row, frame in zip(rows, frames, strict=True):
         answer = frame.get(metric)
@@ -1628,7 +1660,8 @@ def _endpoint_accuracy(
             raise ValueError("invalid_comparison_frame")
         observation = _observation_key(dft)
         if observation is None:
-            unkeyed.append(answer)
+            unkeyed += 1
+            unkeyed_correct += answer
             continue
         label = dft[metric.removesuffix("_correct")]
         if truth.setdefault(observation, label) != label:
@@ -1652,10 +1685,10 @@ def _endpoint_accuracy(
                 repeated += 1
         predictions[model] = answer
     scores = [sum(v.values()) / len(v) for k, v in votes.items() if k not in conflicts]
-    n = len(scores) + len(unkeyed)
+    n = len(scores)
     return (
-        {"n": n, "accuracy": (fsum(scores) + sum(unkeyed)) / n if n else None},
-        {"observations": len(scores), "unkeyed": len(unkeyed),
+        {"n": n, "accuracy": fsum(scores) / n if n else None},
+        {"observations": n, "unkeyed": unkeyed, "unkeyed_correct": unkeyed_correct,
          "repeated": repeated, "conflicting": len(conflicts)},
     )
 

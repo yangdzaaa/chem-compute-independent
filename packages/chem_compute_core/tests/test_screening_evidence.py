@@ -56,7 +56,7 @@ def test_same_frame_map_and_near_zero():
     aligned = dict(row, endpoint=True, stable_substrate=[0],
                    ml=dict(pred, site="top", dissociated=True, charge=0, magnetic_state="AFM",
                            dft_single_point_ev=-5, dft_settings_hash="a"),
-                   dft=dict(ref, independent_label=True, site="top", dissociated=True,
+                   dft=dict(ref, independent_label=True, site="top", dissociated=True, observation_id="final",
                             valid=False, converged=True, energy_ev=-7, settings_hash="a",
                             charge=0, magnetic_state="AFM"))
     invalid = [
@@ -126,7 +126,7 @@ def test_held_out_error_and_queue_history():
         adsorbate="O",
         parent_id="1",
         force_spread=0.2,
-        dft={"independent_label": True},
+        dft={"independent_label": True, "observation_id": "frame-1"},
     )
     frame = {"groups": {"adsorbate": {"component_rmse": 0.125}}}
     config = dict(edges=[0.1, 0.2], holdout_metals=["Ag"], group="adsorbate")
@@ -139,7 +139,7 @@ def test_held_out_error_and_queue_history():
         validation._calibration([r, dict(parent_id="1", metal="Au")], [frame, frame], config)
     rule = dict(config, max_component_rmse=0.1, min_parents=2, rule_id="Ag-O-test")
     assert validation._calibration([r, r], [frame, frame], rule)["records"][0]["advice"] is None
-    other = dict(r, parent_id="2")
+    other = dict(r, parent_id="2", dft=dict(r["dft"], observation_id="frame-2"))
     grouped = validation._calibration([r, other], [frame, frame], rule)["records"][0]
     assert grouped["advice"]["action"] == "reduce_group_weight_and_retain_alternatives"
     assert grouped["advice"]["rule_id"] == "Ag-O-test"

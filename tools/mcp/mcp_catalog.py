@@ -1718,6 +1718,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "max_component_rmse and min_parents. Linked parent_id, material_id, "
                         "rotation_group, sample source_sha256 and DFT observations link samples. "
                         "Supply dft.observation_id globally or within dft.artifact_sha256. "
+                        "Without it, retain row diagnostics only, not independent endpoint scores "
+                        "or force calibration. See calibration.unkeyed_observations. "
                         "A repeated model and observation count once. Endpoint accuracy averages "
                         "models per observation. See endpoint_observations for conflicts and unkeyed rows. "
                         "Screens require composition, model_version, dft_settings_hash, k, "
@@ -1728,7 +1730,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 "paired": {
                     "type": "object",
                     "description": (
-                        "Match A/B/C by source geometry, parent, method and hardware. Keep "
+                        "Match A/B/C by source geometry, parent, method and hardware. "
+                        "Include actual CPU/GPU allocations for retries. Preview or cost-only "
+                        "records cannot establish an accepted DFT endpoint. Keep "
                         "optional origin rotation_group within one holdout split. With per_stratum "
                         "and seed, finite_roster compares sampled strata using their population "
                         "sizes. stratify_by optionally adds site, generator, model_version, "

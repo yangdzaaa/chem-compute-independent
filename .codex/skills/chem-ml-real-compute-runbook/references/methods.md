@@ -32,7 +32,31 @@ adapter does not establish checkpoint accuracy for that state. An unknown
 training scope remains unverified even if the forces change with charge.
 
 For `mlip_compare_model_agreement`, preserve the original applicability and
-state fields on both frames. Supply the same ordered geometry and constraints
+state fields on both frames. Carry each weight’s `state_capabilities` from the
+selection or score receipt into the corresponding ML input, without rewriting
+the original record. Check the weight, digest and head. A nonzero field or
+multiplicity above one needs `external_field` or `open_shell_multiplicity`
+marked `supported`, respectively. The local field adapter is molecular
+PolarMACE only. A zero field does not require field support.
+
+Check `geometry.pbc` on both frames against the `boundary` in applicability
+and capability records. Any periodic axis activates periodic charge restrictions;
+a box with all three flags false is nonperiodic regardless of size. On
+`unverified_boundary`, verify the original boundary conditions and weight
+selection before comparing. Molecular multiplicity support cannot establish
+control over a periodic spin state.
+
+For scoped predictions, check `nonzero_charge` for charged systems and
+`magnetic_state_control` for magnetic labels. Conflicting or unverified
+capabilities preclude a state match even when both labels agree. Legacy
+collinear labels without scope metadata retain their previous comparison
+semantics; that does not establish model capabilities. Do not infer a
+noncollinear match from element coverage. Arrays of local moments require
+separate atom mapping and spin-basis checks; equal arrays alone are not
+verified. Use `aligned.frames[].electronic_checks` to identify which state
+needs evidence. Keep `geometry_only` diagnostics out of DFT rankings.
+
+Supply the same ordered geometry and constraints
 for direct comparisons. Use `aligned_frames` with a DFT-to-ML atom map for
 reordered structures. Use the same outward normal and adsorbate group. Declare
 `force_floor_eV_A` for model comparisons and `near_zero_ev_per_angstrom` on

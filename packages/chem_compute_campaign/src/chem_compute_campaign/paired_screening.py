@@ -22,6 +22,7 @@ from .result_cost import (
     _cost_lower_bound,
     _decision,
     _is_preview,
+    _labels,
     _number,
     _outcomes,
     _state_label,
@@ -84,6 +85,7 @@ _TIMING_FIELDS = frozenset(
 _TASK_EVIDENCE = (
     "state", "scheduler_state", "accepted", "result_id", "job_id", "scheduler_receipt",
     "identity_retained", "first_force", "incar_changes", "lineage", "recovery_report",
+    "execution_performed", "cost_only", "allocated_cpus", "allocated_gpus",
     *_TIMING_FIELDS, *_TASK_COST_FIELDS,
 )
 _RELIABILITY_LIMITS = (
@@ -125,20 +127,41 @@ def _group_id(value: object) -> bool:
     }
 
 
-def _paired_attempt(raw: dict[str, object], row: dict[str, object]) -> dict[str, object]:
+def _paired_preview(raw: JsonDict) -> bool:
+    record = raw.get("task_record")
+    return _is_preview(raw) or (isinstance(record, dict) and _is_preview(record))
+
+
+def _paired_attempt(raw: JsonDict) -> JsonDict:
     """A screen may add screening evidence, never supply a missing DFT identity."""
+    bound = dict(raw)
     if "task_record" in raw:
         task = raw["task_record"]
         if not isinstance(task, dict):
             raise ValueError("invalid_task_record")
         for field in (
             *MATCH, *_OPTIONAL_MATCH, "hardware", "rotation_group", "pair_id", "arm",
-            "lineage", "recovery_report", "incar_changes",
+            "lineage", "recovery_report", "incar_changes", "cost_only",
+            "execution_skipped", "execution_performed", "scheduler_state",
+            "acceptance_withdrawn", "withdrawal_source_ref", "intervention_events",
+            "human_interventions", "human_s", "allocated_cpus", "allocated_gpus",
         ):
             if field in task:
-                if field in row and not same_evidence_value(task[field], row[field]):
+                if field in bound and not same_evidence_value(task[field], bound[field]):
                     raise ValueError("unmatched_pair")
-                row[field] = task[field]
+                bound[field] = task[field]
+    # Bind nested evidence before the common parser validates costs and events.
+    row: JsonDict = observed_attempt(bound)
+    if row.get("pair_id") is not None:
+        _labels(row, ("execution_skipped", "execution_performed"))
+        if row.get("cost_only"):
+            raise ValueError("cost_only_attempt_cannot_supply_paired_outcome")
+        if row.get("accepted") is True and (
+            row.get("execution_skipped") is True
+            or row.get("execution_performed") is False
+            or _state_label(row.get("state")) in {"NOT_RUN", "SKIPPED"}
+        ):
+            raise ValueError("unexecuted_pair_outcome")
     for field in _OBSERVATIONS:
         value = row.get(field)
         if value is not None and (
@@ -567,9 +590,9 @@ def _join_tasks(plan, tasks):
         metadata[key] = run
     attempts = _unique(
         (
-            _paired_attempt(r, observed_attempt(r))
+            _paired_attempt(r)
             for r in tasks
-            if not _is_preview(r) and (r.get("pair_id") is not None or r.get("system_id") in overhead_index)
+            if not _paired_preview(r) and (r.get("pair_id") is not None or r.get("system_id") in overhead_index)
         ),
         ("system_id", "attempt"),
     )
@@ -583,8 +606,6 @@ def _join_tasks(plan, tasks):
                 raise ValueError("paired_overhead_cannot_include_arm_attempt")
             overhead_rows[row["system_id"]].append(row)
         else:
-            if row.get("cost_only"):
-                raise ValueError("cost_only_attempt_cannot_supply_paired_outcome")
             groups[row["pair_id"], row["arm"]].append(row)
     merged = []
     for key, group in groups.items():
@@ -668,6 +689,7 @@ def _screened_out_attempt(row):
     if (
         row.get("arm") not in {"B", "C"}
         or row.get("execution_skipped") is not True
+        or row.get("execution_performed") is True
         or not isinstance(source, str)
         or not source.strip()
         or type(row.get("dft_core_hours")) not in (int, float)
@@ -935,7 +957,7 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
         }
     if any(type(plan.get(key, False)) is not bool for key in ("closed", "from_tasks")):
         raise ValueError("invalid_paired_window")
-    plan = dict(plan, runs=[row for row in plan.get("runs", []) if not _is_preview(row)])
+    plan = dict(plan, runs=[row for row in plan.get("runs", []) if not _paired_preview(row)])
     screening, screen_members = _screen_receipts(plan["runs"])
     overhead = {}
     overhead_sensitivity = {}
@@ -1037,7 +1059,7 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
     for raw in plan.get("runs", []):
         pid, arm = raw["pair_id"], raw["arm"]
         joined_attempt = (pid, arm) in joined
-        run = raw if joined_attempt else _paired_attempt(raw, observed_attempt(raw))
+        run = raw if joined_attempt else _paired_attempt(raw)
         if arm not in ("A", "B", "C") or pid not in selected or (pid, arm) in runs:
             raise ValueError("unknown_or_duplicate_pair_arm")
         origin = selected[pid]
@@ -1051,7 +1073,9 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
             "rotation_group", origin.get("rotation_group")
         ) != origin.get("rotation_group"):
             raise ValueError("unmatched_pair")
-        if "source_sha256" in run and run["source_sha256"] != origin.get("source_sha256"):
+        if ("source_sha256" in run or run.get("state") or run.get("dft_core_hours") is not None) and (
+            run.get("source_sha256") != origin.get("source_sha256")
+        ):
             raise ValueError("unmatched_pair")
         if not joined_attempt:
             _screened_out_attempt(run)
@@ -1126,14 +1150,29 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
         )
         population = sum(total for total, _ in group_sample.values()) if sample else len(ids)
         full_cost_scope = population == len(ids) == len(selected)
+        attempts_by_arm = {
+            arm: [joined[i, arm] for i in ids if (i, arm) in joined]
+            if plan.get("from_tasks")
+            else [[runs[i, arm]] for i in ids if (i, arm) in runs]
+            for arm in "ABC"
+        }
+        # A common hardware label cannot hide a different CPU/GPU allocation on a retry.
+        resources = {
+            arm: {
+                field: {
+                    row[field] for group in attempts for row in group
+                    if row.get(field) is not None and row.get("execution_skipped") is not True
+                }
+                for field in ("allocated_cpus", "allocated_gpus")
+            }
+            for arm, attempts in attempts_by_arm.items()
+        }
         summaries = {
             arm: _arm_summary(
                 [runs.get((i, arm), {}) for i in ids],
                 plan.get("closed", True),
                 population,
-                [joined[i, arm] for i in ids if (i, arm) in joined]
-                if plan.get("from_tasks")
-                else [[runs[i, arm]] for i in ids if (i, arm) in runs],
+                attempts_by_arm[arm],
             )
             for arm in "ABC"
         }
@@ -1176,7 +1215,11 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
                     ),
                     (
                         "mixed_dft_cost_basis",
-                        len(
+                        any(
+                            len(values | resources[arm][field]) > 1
+                            for field, values in resources["A"].items()
+                        )
+                        or len(
                             {
                                 (
                                     a["dft_settings_hash"],
@@ -1189,6 +1232,13 @@ def evaluate_pairs(plan: JsonDict, tasks: Sequence[JsonDict] = ()) -> JsonDict:
                             }
                         )
                         > 1,
+                    ),
+                    (
+                        "incomplete_matching_fields",
+                        any(
+                            not _group_id(a[field]) for a, _ in pairs
+                            for field in ("dft_settings_hash", "acceptance_rule", "environment")
+                        ),
                     ),
                     (
                         "missing_hardware_receipts",

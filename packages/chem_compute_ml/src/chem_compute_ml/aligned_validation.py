@@ -602,6 +602,11 @@ def align(rows, *, allow_pending_references=False):
             identity = (sha, ml.get("head"), ml.get("model_modal"), ml.get("config_sha256"))
             if fingerprints.setdefault((name, model), identity) != identity:
                 raise ValueError("weight_fingerprint_drift")
+            # Keep the same weight and state receipts for pending and completed
+            # references. The ordered panel checks both again before DFT ranking.
+            scope = {k: ml[k] for k in (
+                "applicability", "state_capabilities", "weights_sha256", "head", "model_modal", "config_sha256",
+            ) if k in ml}
             if dft is None and row.get("reference_pending") is True:
                 if not allow_pending_references or row.get("endpoint"):
                     raise ValueError("pending_reference_requires_paired_plan")
@@ -634,6 +639,7 @@ def align(rows, *, allow_pending_references=False):
                     )
                 seen.add((name, key, model))
                 grouped[name].append(dict(
+                    **scope,
                     **{field: ml[field] for field in STATE_FIELDS if field in ml},
                     comparison_group=name, candidate_id=key, status="ok", model=model,
                     weight_ref=model, energy_ev=ml["energy_ev"], geometry=ml["geometry"],
@@ -706,6 +712,7 @@ def align(rows, *, allow_pending_references=False):
             grouped[name].append(
                 dict(
                     **common,
+                    **scope,
                     model=model,
                     weight_ref=model,
                     energy_ev=ml["energy_ev"],

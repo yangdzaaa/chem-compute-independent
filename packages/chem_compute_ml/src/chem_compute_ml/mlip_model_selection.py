@@ -235,7 +235,11 @@ def selection_capabilities(recipe: JsonDict) -> JsonDict:
         if "aimnet2-nse" in recipe["weight_ref"]:
             family = recipe["metadata"].get("family_name")
             mult = "supported" if family == "aimnet2-nse" else "unverified"
+    # Mirror select_local_model: only the molecular PolarMACE adapter
+    # consumes the external field, even though ASE can store it for others.
+    field = scope["boundary"] == "molecule" and (recipe["model_id"], recipe["variant"]) == ("mace", "polar")
     return dict(
+        external_field="supported" if field else "unsupported",
         model_id=recipe["model_id"], weight_ref=recipe["weight_ref"], weights_sha256=recipe.get("weights_sha256"),
         head=recipe.get("head"), boundary=scope["boundary"], element_coverage=scope["element_coverage"],
         training_scope=scope.get("training_scope"), surface_adsorption=scope["surface_adsorption"],

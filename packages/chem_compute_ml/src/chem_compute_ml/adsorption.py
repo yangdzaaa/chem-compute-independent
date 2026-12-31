@@ -13,6 +13,7 @@ from ase.data import covalent_radii
 from ase.geometry import find_mic, get_distances
 from ase.neighborlist import neighbor_list
 from numpy.typing import NDArray
+from scipy.linalg import orth
 from scipy.sparse.csgraph import breadth_first_order, connected_components, minimum_spanning_tree
 
 from chem_compute_ml.local_worker import optimizer_constraints
@@ -498,16 +499,25 @@ def rigid_splitter(
     # translating the molecule by many cells can induce an artificial torque.
     xyz -= xyz[0].copy()
     rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
-    inertia = (m * rho).T @ rho
-    inverse_inertia = np.linalg.pinv(np.eye(3) * np.trace(inertia) - inertia, hermitian=True)
+    # The Gram matrix of these mass-weighted rotation modes is the inertia
+    # tensor. Project directly using SVD: forming that tensor squares the
+    # condition number for nearly linear adsorbates. Linear molecules have
+    # just two rotation modes; single atoms have none.
+    root_mass = np.sqrt(m)
+    modes = root_mass * np.cross(np.eye(3)[:, None, :], rho)
+    # Inertia eigenvalues are squared singular values. Preserve the relative
+    # cutoff of np.linalg.pinv(inertia) rather than resolving weaker modes.
+    basis = orth(modes.reshape(3, -1).T, rcond=np.sqrt(1e-15))
 
     def split(forces: NDArray[np.float64]) -> RigidForces:
         vectors = forces[ids]
         net = vectors.sum(axis=0)
         torque = np.cross(rho, vectors).sum(axis=0)
-        alpha = inverse_inertia @ torque
         translation = m * net / m.sum()
-        rotation = m * np.cross(alpha, rho)
+        centered = ((vectors - translation) / root_mass).ravel()
+        rotation = root_mass * (basis @ (basis.T @ centered)).reshape(-1, 3)
+        # Remove roundoff in the net force of a weakly resolved rotation.
+        rotation -= m * rotation.sum(axis=0) / m.sum()
         internal = vectors - translation - rotation
         tangent = net - (net @ n) * n
         return {

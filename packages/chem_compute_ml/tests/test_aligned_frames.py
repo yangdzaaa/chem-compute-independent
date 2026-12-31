@@ -46,7 +46,7 @@ def batch():
                     candidate_id=str(i),
                     comparison_group="CuNO",
                     ml=ml,
-                    dft=deepcopy(dft),
+                    dft=dict(deepcopy(dft), observation_id=f"frame-{i}"),
                     atom_map=[1, 2, 0],
                     groups=dict(first=[1], second=[2], coadsorbates=[1, 2]),
                     normal=[0, 0, 1],
@@ -1732,6 +1732,38 @@ def test_force_calibration_replay_cannot_create_independent_evidence():
         audit(row, conflict)
 
 
+def test_force_calibration_unkeyed_rows_keep_diagnostics_and_split_links_only():
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    original = batch()["aligned_frames"][0]
+    original.update(force_spread=.2, model_version="v1")
+    original["dft"].update(independent_label=True, observation_id="frame", artifact_sha256="a" * 64)
+    replay = deepcopy(original)
+    replay.update(candidate_id="renamed", parent_id="alias")
+    del replay["dft"]["observation_id"]
+    plan = dict(edges=[.1], holdout_metals=["Cu"], group="all", rule_id="test",
+                min_parents=2, max_component_rmse=.1)
+
+    def audit(*frames):
+        return validate_predictions(dict(frames=list(frames), calibration=plan))
+
+    once = audit(original)["calibration"]
+    mixed = audit(original, replay)["calibration"]
+    assert mixed["records"] == once["records"]
+    assert mixed["unkeyed_observations"] == 1
+    replay["dft"].pop("artifact_sha256")
+    legacy = audit(replay, replay)
+    assert legacy["calibration"]["status"] == "insufficient_evidence"
+    assert legacy["calibration"]["unkeyed_observations"] == 2
+    assert all("groups" in row for row in legacy["frames"])
+
+    # A missing observation id cannot erase known split links.
+    original["source_sha256"] = "b" * 64
+    replay.update(metal="Ag", source_sha256="B" * 64)
+    with pytest.raises(ValueError, match="leakage"):
+        audit(original, replay)
+
+
 def test_endpoint_evidence_counts_once_per_observation_across_aliases_and_models():
     from chem_compute_ml.dft_validation import validate_predictions
 
@@ -1814,7 +1846,8 @@ def test_unknown_state_does_not_weight():
             parent_id=str(i),
             force_spread=0.2,
             ml=dict(charge=0, magnetic_state="uncontrolled"),
-            dft=dict(charge=0, magnetic_state="ISPIN=1", independent_label=True),
+            dft=dict(charge=0, magnetic_state="ISPIN=1", independent_label=True,
+                     observation_id=f"frame-{i}"),
         )
         for i in range(2)
     ]
