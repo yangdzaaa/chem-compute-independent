@@ -46,6 +46,30 @@
 - 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。
 - 这里按已验证身份排除样本，不将未完成值当标签，也不为在途任务虚构预测值。可对照 [BoTorch 的异步目标掩码](https://botorch.readthedocs.io/en/stable/acquisition.html) 理解按目标区分在途结果的必要性。此交接不模拟在途后验，不提交、扣费或证明标签独立。
 
+### 从所选样本预览计算输入
+
+适用于原始 DOS 样本附带项目内 POSCAR 结构证据、且电子回执返回完整 `dataset` 的情况。将原预测请求放入 `request`，不要删除候选或改变顺序。首次照常选样；批量预览时，在和 `request` 同级的 `selection_structures` 中复用电子分析时的 `workdir`、`dos_batch.samples` 整个列表和单独保存的计划摘要。单目标和联选都走同一工具。每一项需要原来的 `id`、`task_id`、`source_sha256`、`path` 和 `evidence.structure.path`，不按列表位置配对。例中的网格、物理周期轴、截断能和任务类型只演示传参；实际须按体系明确设置。
+
+```json mcp=ml_train_evaluate_predictions case=selection-structures
+{
+  "project_root":"<project_root>",
+  "request":{},
+  "selection_structures":{
+    "workdir":"<original DOS workdir>", "samples":[], "expected_plan_sha256":"<retained plan SHA-256>",
+    "task_family":"static", "kpoints":[2,2,1], "periodic_boundary_flags":[true,true,false],
+    "incar_overrides":{"ENCUT":475},
+    "parameter_reasons":{"ENCUT":"用合成算例核对 475 eV 是否从选样传至预览，不用于生产。"}
+  }
+}
+```
+
+检查 `receipt.selection_structures`：`blocked` 逐样本说明无法交接的项，不会换选其他候选。保留 `handoff_sha256`，核对 `plan_sha256`、`items` 中的入选依据、费用、原任务和原子标签。按以下顺序把每个样本的调用对象交给 `chem_compute_call_tool`：
+
+1. `canonical_call` → `structure_prepare_canonical_package`，确认结构门禁通过、`canonical_object.structure_hash` 等于 `sha256:` 加该项 `structure_sha256`。
+2. `preview_call` → `vasp_input_bundle_compile`，复核 `structure_identity.source_sha256`、INCAR、KPOINTS、选择性约束和原子顺序。两步均绑定原文件摘要，不改原结构。预览不写文件、不读 POTCAR、不提交；缺少可用赝势时不是可运行的输入。
+
+[POSCAR 规范](https://vasp.at/wiki/index.php/POSCAR)要求结合原子计数与 POTCAR 顺序判定物种。原子序号和文件摘要用于回查，不能替代赝势与方法审核。结构包中的周期晶胞表示不等于取样使用的物理周期轴。若 `descriptor_task_verified=false`，仅能确认提交的标识相符，未核实项目作业身份；此处不重新解析原始 XML。描述符方法是历史记录，不会被自动用作新计算条件。只能预览该样本已核对的几何；不要用吸附态结构替代缺失的洁净基底或孤立参考，避免重复计算已有结果。
+
 ### 按完成名单回填吸附能
 
 1. 用 `electronic-post/sumo_band_dos_render` 读取带结构证据的 DOS、洁净基底和孤立参考，取同一回执的 `feature_matrix`、`dataset`、`adsorption_study` 作为下例训练输入。首次训练时先省略 `additional_batches` 和 `feedback`。

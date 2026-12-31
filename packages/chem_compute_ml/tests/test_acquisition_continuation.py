@@ -172,7 +172,7 @@ def test_refresh_is_inclusive_and_invalid_retry_does_not_discard_labels(call: In
 
 
 @pytest.fixture(scope="module")
-def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, Invoke, Invoke]]:
+def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, Invoke, Invoke, Invoke]]:
     project = str(tmp_path_factory.mktemp("same-pool"))
     server = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": project, "CHEM_COMPUTE_EVIDENCE_ROOT": project,
@@ -180,49 +180,61 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
     seq = count(2)
     tool = "ml_train_evaluate_predictions"
 
+    def route(body: JsonDict) -> JsonDict:
+        response = call_mcp_tool(server, "chem_compute_call_tool", dict(body, execution_mode="assist"), next(seq))
+        assert isinstance(response.get("result"), dict), str(response)[:500]
+        result: JsonDict = response["result"]
+        return result
+
     def invoke(request: JsonDict) -> JsonDict:
-        result = call_mcp_tool(server, "chem_compute_call_tool", {
+        result = route({
             "server": "ml-train", "tool": tool, "execution_mode": "assist",
             "arguments": {"project_root": project, "request": request},
-        }, next(seq))["result"]
-        assert isinstance(result, dict)
+        })
         assert not result["runner_dispatch_permitted"] and not result["side_effects_executed"]
         return result
 
     def descriptors(request: JsonDict) -> JsonDict:
-        output = call_mcp_tool(server, "chem_compute_call_tool", {
+        output = route({
             "server": "electronic-post", "tool": "sumo_band_dos_render", "execution_mode": "assist",
             "arguments": request,
-        }, next(seq))["result"]
+        })
         assert "feature_matrix" in output, str(output)[:300]
         return {k: output[k] for k in ("feature_matrix", "dataset", "adsorption_study") if k in output}
 
     try:
         initialize_mcp(server)
-        assert {"ml-train", "electronic-post"} <= set(call_mcp_tool(
+        assert {"ml-train", "electronic-post", "structure", "vasp"} <= set(call_mcp_tool(
             server, "chem_compute_list_servers", {"compact": True}, next(seq),
         )["servers"])
         post = call_mcp_tool(server, "chem_compute_list_tools", {
             "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
         }, next(seq))
         assert "dos_batch" in str(post["tools"])
+        previews = call_mcp_tool(server, "chem_compute_list_tools", {
+            "selections": {"structure": ["structure_prepare_canonical_package"],
+                           "vasp": ["vasp_input_bundle_compile"]}, "detail": "full",
+        }, next(seq))
+        assert "expected_structure_sha256" in str(previews["tools"])
         schema = call_mcp_tool(server, "chem_compute_list_tools", {
             "server": "ml-train", "tool": tool, "detail": "full",
-        }, next(seq))["tools"][0]["inputSchema"]["$defs"]
+        }, next(seq))["tools"][0]["inputSchema"]
+        assert "selection_structures" in schema["properties"]
+        schema = schema["$defs"]
         for name in ("AcquisitionFeedback", "MultiobjectiveFeedback"):
             assert "next_round" in schema[name]["properties"]
         assert "completed_from_study" in str(schema["MatrixDescriptorBatch"]["properties"]["labels"])
         assert "reuse_descriptors_sha256" in schema["ReusedMatrixBatch"]["properties"]
         for name in ("Acquisition", "MultiobjectiveSelection"):
             assert "continuation" in schema[name]["properties"]
-        yield Path(project), invoke, descriptors
+        yield Path(project), invoke, descriptors, route
     finally:
         server.terminate()
         server.wait(timeout=10)
 
 
 @pytest.fixture
-def rpc(workflow: tuple[Path, Invoke, Invoke]) -> Invoke:
+def rpc(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> Invoke:
     return workflow[1]
 
 
@@ -396,9 +408,9 @@ def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke
 
 
 def test_backfill_completed_adsorption_only(
-    workflow: tuple[Path, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root, ml, render = workflow
+    root, ml, render, route = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     synthetic = import_module("test_electronic_adsorption")
     train = skill_example(
@@ -423,8 +435,11 @@ def test_backfill_completed_adsorption_only(
         key = str(i)
         spec = args["dataset"]["files"].pop(sample["id"])
         pos = pool / sample["evidence"]["structure"]["path"]
-        pos.write_text(pos.read_text().replace(spec["energy"]["material_id"], metal))
-        sample.update(source(key, [metal, "H"], -12 - i, i), task_id="task" + key)
+        text = pos.read_text().replace(spec["energy"]["material_id"], metal)
+        pos.write_text(text.replace(
+            "Direct\n0 0 0\n.5 .5 .5", "Selective dynamics\nDirect\n0 0 0 F F F\n.5 .5 .5 T T T",
+        ))
+        sample.update(source(key, [metal, "H"], -12 - i, i), task_id="task" + key, site_atoms={"unused": [1]})
         spec["adsorption"].update(parent_id=metal, substrate_id=metal)
         spec["energy"].update(clean=source(metal, [metal], -10), material_id=metal,
                               configuration_id="top" + key, rotation_group="rot" + key)
@@ -444,6 +459,7 @@ def test_backfill_completed_adsorption_only(
     assert "receipt" in result, str(result)[:500]
     plan = result["receipt"]["acquisition"]
     done, failed, running = [s["sample_id"] for s in plan["selected"]]
+    _check_previews(route, root, preview, query, plan, train)
     back.update(render(args))
     feedback.update(plan=plan, expected_plan_sha256=plan["plan_sha256"])
     for outcome, row in zip(feedback["outcomes"], plan["selected"], strict=True):
@@ -524,3 +540,95 @@ def _check_late_study(ml: Invoke, train: JsonDict, query: JsonDict, plan: JsonDi
         req["feedback"]["outcomes"][0] = complete(early)
         assert "acquisition_feedback_sample_mismatch" in ml(req)["message"]
     assert committed[0] == committed[1]
+
+
+def _check_previews(
+    route: Invoke, project: Path, dos: JsonDict, query: JsonDict, plan: JsonDict, train: JsonDict,
+) -> None:
+    options = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="selection-structures",
+    )["selection_structures"]
+    options.update(workdir=dos["workdir"], samples=list(reversed(deepcopy(dos["dos_batch"]["samples"]))),
+                   expected_plan_sha256=plan["plan_sha256"])
+    body: JsonDict = dict(server="ml-train", tool="ml_train_evaluate_predictions",
+                arguments=dict(project_root=str(project), request=query, selection_structures=options))
+    response = route(body)
+    assert "receipt" in response, str(response)[:500]
+    receipt = response["receipt"]
+    assert receipt["acquisition"] == plan
+    batch = receipt["selection_structures"]
+    assert not batch["blocked"] and batch["plan_sha256"] == plan["plan_sha256"]
+    assert not batch["submission_requested"] and batch["preview_only"]
+    selected = [r["sample_id"] for r in plan["selected"]]
+    assert set(batch["items"]) == set(selected)
+    item = batch["items"][selected[0]]
+    assert item["selection"] == plan["selected"][0] and item["metadata"]["atoms"] == [2]
+    assert item["selective_dynamics"] and not item["descriptor_task_verified"]
+    assert item["site_atoms"] == {}  # Unused sample maps are not verified site selections.
+    assert item["atom_order_sha256"] == digest([item["selection"]["material_id"], "H"])
+    source = Path(item["canonical_call"]["arguments"]["structure_path"])
+    before = source.read_bytes()
+    package = route(item["canonical_call"])["structure_package"]
+    assert package["task_family_structure_gate"]["status"] == "PASS"
+    assert package["canonical_object"]["structure_hash"] == "sha256:" + item["structure_sha256"]
+    compiled = route(item["preview_call"])
+    assert compiled["status"] == "preview" and not compiled["submit_handoff"], str(compiled)[:400]
+    assert compiled["structure_identity"]["source_sha256"] == item["structure_sha256"]
+    assert compiled["structure_identity"]["planned_sha256"] == item["structure_sha256"]
+    assert "475" in compiled["files"]["INCAR"]["content"]
+    assert "2 2 1" in compiled["files"]["KPOINTS"]["content"]
+    assert not Path(compiled["workdir"]).exists() and source.read_bytes() == before
+
+    try:
+        source.write_bytes(before + b"\n")
+        assert "structure_identity_changed" in route(item["preview_call"])["blockers"]
+        partial = route(body)["receipt"]["selection_structures"]
+        assert partial["blocked"] == {selected[0]: "structure_digest_mismatch"}
+        assert set(partial["items"]) == set(selected[1:])
+    finally:
+        source.write_bytes(before)
+    _check_joint_previews(route, project, train, query, options)
+    wrong_atoms = deepcopy(body)
+    wrong_atoms["arguments"]["request"]["dataset"]["sample_metadata"][selected[0]]["atoms"] = [1]
+    assert route(wrong_atoms)["receipt"]["selection_structures"]["blocked"] == {
+        selected[0]: "adsorbate_atom_mismatch",
+    }
+    samples = {sample["id"]: sample for sample in options["samples"]}
+    samples[selected[0]]["task_id"] = "different"
+    samples[selected[1]]["evidence"]["structure"]["path"] = "../1.pos"
+    partial = route(body)["receipt"]["selection_structures"]
+    assert set(partial["items"]) == {selected[2]}
+    assert partial["blocked"] == {
+        selected[0]: "descriptor_identity_mismatch", selected[1]: "structure_path_unavailable",
+    }
+    options["expected_plan_sha256"] = "0" * 64
+    assert "selected_structure_plan_mismatch" in route(body)["message"]
+
+
+def _check_joint_previews(
+    route: Invoke, project: Path, train: JsonDict, query: JsonDict, options: JsonDict,
+) -> None:
+    # An independent synthetic second objective, not a second reference energy.
+    energy = dict(train)
+    handoff = energy.pop("adsorption_study")["ml_handoff"]
+    energy.update(labels=handoff["labels"], target=handoff["target"])
+    score = dict(energy, target=dict(name="score", unit="1", source="synthetic"),
+                 labels=[dict(row, label=i / 10) for i, row in enumerate(energy["labels"])])
+    fit = dict(operation="multiobjective_matrix_v1", targets=[energy, score])
+    body: JsonDict = dict(server="ml-train", tool="ml_train_evaluate_predictions")
+    joined = route(dict(body, arguments=dict(project_root=str(project), request=fit)))["receipt"]
+    selection = dict(query["acquisition"], objectives={
+        "score": dict(direction="maximize"), energy["target"]["name"]: dict(direction="minimize"),
+    })
+    request = dict(operation="predict_multiobjective_v1", selection=selection,
+                   bundle=joined["bundle"], expected_bundle_sha256=joined["bundle_sha256"],
+                   feature_matrix=query["feature_matrix"], dataset=query["dataset"])
+    config = {k: v for k, v in options.items() if k != "expected_plan_sha256"}
+    response = route(dict(body, arguments=dict(project_root=str(project), request=request,
+                                               selection_structures=config)))
+    assert "receipt" in response, str(response)[:500]
+    result = response["receipt"]
+    batch = result["selection_structures"]
+    assert batch["items"] and not batch["blocked"]
+    assert batch["plan_sha256"] == result["plan"]["plan_sha256"]
+    assert set(batch["items"]) == {r["sample_id"] for r in result["plan"]["selected"]}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
@@ -71,6 +72,7 @@ from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
+from servers.ml_selection_handoff import SelectionStructures, selected_structures
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -282,6 +284,9 @@ def tools() -> list[ToolSpec]:
                 " For a later additional batch, combine the target feedback.descriptor_inputs entry"
                 " with new labels instead of repeating the same inline descriptor matrix and dataset."
                 " Keep the full earlier source batch in that target. Not for adsorption_study."
+                " With acquisition or joint selection, top-level selection_structures takes the original DOS"
+                " workdir and samples plus explicit preview settings. Its receipt binds each selected POSCAR"
+                " to canonical and read-only VASP preview calls, never execution."
                 " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
                 " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
                 " and updated model only when ready. Supply budget={cost_unit,total,spent,reserved}"
@@ -468,6 +473,7 @@ def _evaluation_schema() -> JsonDict:
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     props["request"] = {"oneOf": variants}
+    props["selection_structures"] = SelectionStructures.model_json_schema()
     return schema
 
 
@@ -650,6 +656,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
         project = resolve_project_root(arguments["project_root"])
         scope = _artifact_read_scope(arguments)
         raw = arguments["request"]
+        if "selection_structures" in arguments and (
+            not isinstance(raw, dict) or raw.get("operation") not in ("predict_grouped_v1", "predict_multiobjective_v1")
+        ):
+            raise ValueError("selected_structures_require_prediction")
         if isinstance(raw, dict) and raw.get("operation") in (
             "grouped_regression_v1",
             "matrix_regression_v1",
@@ -669,17 +679,18 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         evaluation_executed=True, independent_validation=False,
                         metric_origin=raw["scope"],
                     )
-                if operation == "predict_grouped_v1":
+                if operation in ("predict_grouped_v1", "predict_multiobjective_v1"):
+                    grouped = operation == "predict_grouped_v1"
+                    predictor: Callable[[JsonDict], JsonDict] = predict if grouped else predict_multiobjective
+                    receipt = predictor(raw)
+                    if "selection_structures" in arguments:
+                        plan = receipt.get("acquisition" if grouped else "plan")
+                        if not plan:
+                            raise ValueError("selected_structures_require_acquisition")
+                        options = SelectionStructures.model_validate(arguments["selection_structures"])
+                        receipt = dict(receipt, selection_structures=selected_structures(project, raw, plan, options))
                     return _preview_result(
-                        operation,
-                        mode,
-                        receipt=predict(raw),
-                        prediction_executed=True,
-                        independent_validation=False,
-                    )
-                if operation == "predict_multiobjective_v1":
-                    return _preview_result(
-                        operation, mode, receipt=predict_multiobjective(raw),
+                        operation, mode, receipt=receipt,
                         prediction_executed=True, independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":
