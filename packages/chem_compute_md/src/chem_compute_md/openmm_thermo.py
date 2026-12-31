@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from .openmm_run import OpenMMProtocol
 
 FIELDS = ["step", "time_ps", "potential_kj_mol", "kinetic_kj_mol", "pressure_bar", "volume_nm3"]
+CURRENT_FIELDS = ["velocity_time_ps", "jx_e_nm_ps", "jy_e_nm_ps", "jz_e_nm_ps"]
 UNITS = dict(
     potential_kj_mol="kJ/mol",
     kinetic_kj_mol="kJ/mol",
@@ -57,7 +58,7 @@ def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
 def _read_series(
     file: Callable[[str], Path],
     seed: int,
-) -> tuple[str, OpenMMProtocol, list[list[float]], list[str]]:
+) -> tuple[str, OpenMMProtocol, list[list[float]], list[str], JsonDict]:
     from .openmm_run import OpenMMProtocol, _check_time
 
     base = f"seed-{seed}"
@@ -66,6 +67,7 @@ def _read_series(
     if identity["seed"] != seed or "distance_umbrella" in identity:
         raise ValueError("expected unbiased OpenMM production seed")
     protocol = OpenMMProtocol.model_validate(identity["protocol"])
+    fields = FIELDS + (CURRENT_FIELDS if protocol.record_current else [])
     start = protocol.nvt_steps + protocol.npt_steps
     if warmup["end_step"] != start or warmup["start_step"] is not None:
         raise ValueError("unexpected OpenMM equilibration interval")
@@ -92,22 +94,24 @@ def _read_series(
         hashes.append(digest)
         header, *lines = data.decode("ascii").splitlines()
         steps = range(begin + protocol.output_stride, end + 1, protocol.output_stride)
-        if header.split("\t") != FIELDS or len(lines) != len(steps):
+        if header.split("\t") != fields or len(lines) != len(steps):
             raise ValueError(f"OpenMM thermo.tsv columns or row count mismatch at {segment}")
         for step, line in zip(steps, lines, strict=True):
             number, *raw = line.split("\t")
             values = list(map(float, raw))
             if (
                 int(number) != step
-                or len(values) != 5
+                or len(values) != len(fields) - 1
                 or not all(map(math.isfinite, values))
                 or values[2] < 0
                 or values[4] <= 0
             ):
                 raise ValueError(f"invalid OpenMM thermo.tsv observation at step {step}")
             _check_time(values[0], step, protocol.dt_ps)
+            if protocol.record_current and values[5] != (step - 0.5) * protocol.dt_ps:
+                raise ValueError(f"invalid OpenMM velocity time at step {step}")
             rows.append(values)
-    return _manifest(identity, initial, segments), protocol, rows, hashes
+    return _manifest(identity, initial, segments), protocol, rows, hashes, identity
 
 
 def summarize(
@@ -135,7 +139,7 @@ def summarize(
     traces: list[JsonDict] = []
     used: set[str] = set()
     for seed in seeds:
-        manifest, protocol, rows, hashes = _read_series(file, seed)
+        manifest, protocol, rows, hashes, _ = _read_series(file, seed)
         if used.intersection(hashes):
             raise ValueError("OpenMM thermo segment reused between seeds")
         used.update(hashes)

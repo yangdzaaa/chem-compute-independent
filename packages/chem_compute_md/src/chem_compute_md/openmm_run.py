@@ -182,6 +182,10 @@ class OpenMMProtocol(BaseModel):
         default="npt",
         description="For unbiased NVT production, freeze each seed's cell at the NPT endpoint.",
     )
+    record_current: bool = Field(
+        default=False,
+        description="NVT only. Append total fixed-charge current from native half-step velocities to thermo.tsv.",
+    )
     production_steps: int = Field(ge=2, le=200000)
     segment_steps: int = Field(ge=1, le=20000)
     output_stride: int = Field(ge=1)
@@ -197,6 +201,8 @@ class OpenMMProtocol(BaseModel):
             raise ValueError("production requires two or more saved frames")
         if self.production_steps // self.segment_steps > 256:
             raise ValueError("production exceeds 256 segments")
+        if self.record_current and self.production_ensemble != "nvt":
+            raise ValueError("record_current requires NVT production")
         if self.npt_steps < self.barostat_interval:
             raise ValueError("NPT must include a barostat attempt")
         return self
@@ -339,10 +345,12 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
     }
 
 
-def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None):
+def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None, charges=None):
     import mdtraj as md
     import numpy as np
     from openmm import unit
+
+    from .openmm_thermo import CURRENT_FIELDS, FIELDS
 
     # MDTraj accepts consecutive frames in one call. Bound buffering by
     # both frames and positions, including a shorter final batch.
@@ -359,10 +367,10 @@ def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None):
         md.open(str(directory / "trajectory.trr"), "w") as trajectory,
         (directory / "thermo.tsv").open("w") as thermo,
     ):
-        thermo.write("step\ttime_ps\tpotential_kj_mol\tkinetic_kj_mol\tpressure_bar\tvolume_nm3\n")
+        thermo.write("\t".join(FIELDS + (CURRENT_FIELDS if charges is not None else [])) + "\n")
         while sim.currentStep < stop:
             sim.step(protocol.output_stride)
-            state = sim.context.getState(positions=True, energy=True)
+            state = sim.context.getState(positions=True, energy=True, velocities=charges is not None)
             step = sim.currentStep
             time = state.getTime().value_in_unit(unit.picosecond)
             _check_time(time, step, protocol.dt_ps)
@@ -393,8 +401,19 @@ def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None):
                     box=cells[:saved],
                 )
                 saved = 0
+            extra = ""
+            if charges is not None:
+                velocity = state.getVelocities(asNumpy=True).value_in_unit(
+                    unit.nanometer / unit.picosecond
+                )
+                current = charges @ velocity
+                if not np.isfinite(current).all():
+                    raise ValueError(f"nonfinite OpenMM current at step {step}")
+                # Staggered leapfrog velocities are not synchronous with positions.
+                velocity_ps = (step - 0.5) * protocol.dt_ps
+                extra = f"\t{velocity_ps:.17g}" + "".join(f"\t{value:.17g}" for value in current)
             thermo.write(
-                f"{step}\t{time:.12g}\t{potential:.12g}\t{kinetic:.12g}\t{pressure:.12g}\t{volume:.12g}\n"
+                f"{step}\t{time:.12g}\t{potential:.12g}\t{kinetic:.12g}\t{pressure:.12g}\t{volume:.12g}{extra}\n"
             )
 
 
@@ -664,6 +683,7 @@ def _advance(
     export_gro,
     umbrella,
     activity,
+    charges,
 ):
     import openmm as mm
     from openmm import unit
@@ -672,6 +692,12 @@ def _advance(
     if not warmup.exists() and any(seed_dir.glob("production-*")):
         raise ValueError("missing equilibration checkpoint for existing OpenMM production")
     sim, barostat, positions, system_hash = _build(prepared, protocol, seed)
+    recorded = protocol.model_dump(mode="json")
+    if not protocol.record_current:
+        recorded.pop("record_current")
+    if protocol.production_ensemble == "npt":
+        # Preserve the exact checkpoint identity for original NPT runs.
+        recorded.pop("production_ensemble")
     identity = {
         "version": 1,
         "openmm": mm.__version__,
@@ -680,12 +706,11 @@ def _advance(
         "coordinate_sha256": topology_info["coordinate_sha256"],
         "topology_sha256": topology_info["topology_sha256"],
         "system_sha256": system_hash,
-        # Preserve the exact checkpoint identity for original NPT runs.
-        "protocol": protocol.model_dump(
-            mode="json",
-            exclude={"production_ensemble"} if protocol.production_ensemble == "npt" else None,
-        ),
+        "protocol": recorded,
     }
+    if charges is not None:
+        identity["ordered_charges_sha256"] = hashlib.sha256(charges.astype("<f8")).hexdigest()
+        identity["base_system_sha256"] = topology_info["system_sha256"]
     if umbrella is not None:
         identity["distance_umbrella"] = umbrella.model_dump()
     warmup_step = protocol.nvt_steps + protocol.npt_steps
@@ -763,7 +788,7 @@ def _advance(
                 context_restarted=restarted and created == 0,
             ),
             lambda parent, end=stop: _write_segment(
-                parent, sim, protocol, barostat, end, fixed_cell
+                parent, sim, protocol, barostat, end, fixed_cell, charges
             ),
         )
         activity["files_written"] = True
@@ -877,6 +902,11 @@ def run_openmm(arguments):
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
+    charges = None
+    if protocol.record_current:
+        from .openmm_current import fixed_charges
+
+        charges = fixed_charges(prepared[2], None if amber else prepared[1])
     export = arguments.get("export_final_frame", False)
     if type(export) is not bool:
         raise ValueError("export_final_frame must be boolean")
@@ -995,6 +1025,7 @@ def run_openmm(arguments):
                     export_gro,
                     umbrella,
                     activity,
+                    charges,
                 )
             )
         except (ValueError, OSError, RuntimeError, OpenMMException) as exc:
@@ -1033,6 +1064,13 @@ def run_openmm(arguments):
         from chem_compute_md.openmm_thermo import thermo_inputs
 
         result["thermo_inputs"] = thermo_inputs(output, runs)
+        if protocol.record_current:
+            result["transport_inputs"] = dict(
+                project_root=str(output),
+                method="green_kubo",
+                property="conductivity",
+                openmm_current=result["thermo_inputs"]["openmm_production"],
+            )
     if msd_plan and complete:
         from chem_compute_md.openmm_msd import analysis_inputs
 

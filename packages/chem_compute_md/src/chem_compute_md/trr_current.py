@@ -18,8 +18,7 @@ from .trajectory_stream import _identity
 
 
 def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
-    from openmm import NonbondedForce, XmlSerializer, unit  # type: ignore[import-untyped]
-
+    from .openmm_current import fixed_charges
     from .solution import _inspect_topology
 
     if gro.suffix.lower() != ".gro" or top.suffix.lower() != ".top":
@@ -30,26 +29,7 @@ def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
             raise ValueError("supply a preprocessed TOP without include or conditional directives")
     inspect: Callable[..., tuple[JsonDict, tuple[Any, Any, str]]] = _inspect_topology
     info, (_, parsed, xml) = inspect(str(gro), str(top))
-    system = XmlSerializer.deserialize(xml)
-    (force,) = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
-    if (
-        force.getNumParticleParameterOffsets()
-        or any(system.isVirtualSite(i) for i in range(info["particles"]))
-        or any(
-            len(row) > 8
-            for name, _ in parsed._molecules
-            for row in parsed._moleculeTypes[name].atoms
-        )
-    ):
-        raise ValueError("current requires fixed unperturbed charges without virtual sites")
-    q = np.array(
-        [
-            force.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
-            for i in range(info["particles"])
-        ]
-    )
-    if not np.any(q) or abs(math.fsum(q)) > 1e-6:
-        raise ValueError("require a neutral system with nonzero charges")
+    q = fixed_charges(xml, parsed)
     evidence = {
         k: info[k]
         for k in (
@@ -226,24 +206,35 @@ def review_collection(
         "plateau_tolerance",
         *ANALYSIS_REFS,
     }:
-        raise ValueError("trr_collection requires fixed-volume Green-Kubo inputs only")
-    members = collection["replica_results"]
+        raise ValueError("current collection requires fixed-volume Green-Kubo inputs only")
+    openmm = "seeds" in collection
     parents = collection.get("trajectory_refs", {})
-    seeds = {str(m["seed"]) for m in members}
-    if len(seeds) != len(members) or (parents and set(parents) != seeds):
+    members = collection.get("replica_results", [])
+    identities = collection["seeds"] if openmm else [member["seed"] for member in members]
+    seeds = {str(seed) for seed in identities}
+    if len(seeds) != len(identities) or (parents and set(parents) != seeds):
         raise ValueError(
             "require distinct collected seeds and one parent reference per declared seed"
         )
     rows = []
-    for member in members:
-        seed = member["seed"]
-        spec = member["trr_current"]
-        if not {"expected_sha256", "expected_last_step", "step_interval"} <= spec.keys():
-            raise ValueError(
-                "use complete collected trr_current entries including expected file digests and step coverage"
-            )
-        signals, source = current_inputs(file, spec)
-        source.update(seed=seed, production_mdp_sha256=member["production_mdp_sha256"])
+    if openmm and "temperature_k" in options:
+        raise ValueError("OpenMM uses recorded target temperature")
+    manifests = []
+    for index, seed in enumerate(identities):
+        if openmm:
+            from .openmm_current import current_inputs as from_openmm
+
+            signals, source = from_openmm(file, seed, collection.get("production_start_ps", 0))
+            manifests.append(source["source_sha256"])
+        else:
+            member = members[index]
+            spec = member["trr_current"]
+            if not {"expected_sha256", "expected_last_step", "step_interval"} <= spec.keys():
+                raise ValueError(
+                    "use complete collected trr_current entries including expected file digests and step coverage"
+                )
+            signals, source = current_inputs(file, spec)
+            source.update(seed=seed, production_mdp_sha256=member["production_mdp_sha256"])
         request = dict(options, **signals)
         request["curve_page"] = {"limit": 1025}
         curve = evaluate("green_kubo", request)
@@ -260,6 +251,11 @@ def review_collection(
             )
         )
         del request, signals
+    if openmm:
+        from .openmm_thermo import _digest
+
+        if _digest([collection["temperature"], manifests]) != collection["manifest_sha256"]:
+            raise ValueError("OpenMM production manifest mismatch")
     return summarize_runs(
         "conductivity", rows, collection.get("independent_replicas", False), archived=False
     )

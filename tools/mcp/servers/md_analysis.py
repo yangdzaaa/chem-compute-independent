@@ -108,6 +108,14 @@ def tools() -> list[ToolSpec]:
     }, required=["binding_index", "expected_atom_names", "sites"])
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
+    openmm_receipt = object_schema({
+        "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
+        "temperature":object_schema({
+            "degrees_of_freedom":{"type":"integer"},
+            "kelvin_per_kinetic_kj_mol":{"type":["number","null"],"exclusiveMinimum":0},
+        },required=["degrees_of_freedom","kelvin_per_kinetic_kj_mol"]),
+        "manifest_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+    },required=["seeds","temperature","manifest_sha256"])
     transport_signal = {"type": "array", "items": samples}
     current_contributors = {
         "type": "object", "minProperties": 2, "maxProperties": 32,
@@ -582,14 +590,7 @@ def tools() -> list[ToolSpec]:
                             "path":{"type":"string","minLength":1},"sha256":digest,
                         },required=["label","path","sha256"]),
                         "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. Optional thermo_report saves summary CSV and editable scatter."},
-                    "openmm_production": object_schema({
-                        "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
-                        "temperature":object_schema({
-                            "degrees_of_freedom":{"type":"integer"},
-                            "kelvin_per_kinetic_kj_mol":{"type":["number","null"],"exclusiveMinimum":0},
-                        },required=["degrees_of_freedom","kelvin_per_kinetic_kj_mol"]),
-                        "manifest_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
-                    },required=["seeds","temperature","manifest_sha256"]) | {
+                    "openmm_production": openmm_receipt | {
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
                     },
                     "gromacs_energy":{"type":"array","minItems":1,"maxItems":32,"items":object_schema({
@@ -851,7 +852,7 @@ def tools() -> list[ToolSpec]:
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current, trr_collection or trr_current (explicit max_lag <=1024) or gk_stream_states or gk_saved to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current, openmm_current, trr_collection or trr_current (explicit max_lag <=1024) or gk_stream_states or gk_saved to a new project directory. Requires execute=true. curve_page limits the reply only."
                 },
                 "lammps_current":object_schema({
                     **dump_segment,
@@ -862,6 +863,12 @@ def tools() -> list[ToolSpec]:
                         "items":object_schema(dump_segment,required=list(dump_segment))},
                 },required=[*dump_segment,"particles"]) | {
                     "description":"Charge current from fixed-cell LAMMPS dump all custom id type x y z q vx vy vz. Copy trajectory, native and expected_last_step per project segment. Declare full system atom count. Up to 5 million particle records and 250000 unique samples; real dt in fs, metal dt in ps."
+                },
+                "openmm_current": object_schema({
+                    **openmm_receipt["properties"],
+                    "production_start_ps":{"type":"number","minimum":0},
+                },required=openmm_receipt["required"]) | {
+                    "description":"Use transport_inputs from NVT with record_current=true and choose max_lag. Reads verified OpenMM production TSVs, target temperature and per-seed fixed volume. Optional inclusive absolute start in ps on the half-step velocity clock."
                 },
                 "trr_current":trr_current,
                 "trr_collection":object_schema({
@@ -946,6 +953,8 @@ def tools() -> list[ToolSpec]:
                 {"properties":{"method":{"const":"green_kubo"}},"required":["project_root","gk_saved"]},
                 {"properties":{"property":{"const":"conductivity"},"method":{"const":"green_kubo"}},
                  "required":["temperature_k","project_root","max_lag","trr_collection"]},
+                {"properties":{"property":{"const":"conductivity"},"method":{"const":"green_kubo"}},
+                 "required":["project_root","max_lag","openmm_current"]},
                 {"properties":{"property":{"const":"conductivity"}},
                  "required":["temperature_k","project_root","max_lag"],
                  "oneOf":[{"required":["trr_current"]},{"required":["lammps_current"]}],
@@ -1806,6 +1815,10 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     lammps = options.pop("lammps_shear", None)
     trr = options.pop("trr_current", None)
     collection = options.pop("trr_collection",None)
+    if "openmm_current" in options:
+        if collection:
+            raise ValueError("choose one source for charge current")
+        collection = options.pop("openmm_current")
     dump = options.pop("lammps_current", None)
     saved = options.pop("gk_saved", None)
     paired = options.pop("paired_helfand", False)
