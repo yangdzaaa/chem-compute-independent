@@ -188,7 +188,9 @@ def molecular_sheets(book, document):
              "irc_mode_source", "irc_mode_alignment", "vibration_request",
              "task_id", "task_analysis_id", "calculation_id", "requested_tasks", "route_corrections", "thermal_block",
              "reference_conformer_index", "relative_g_kj_mol",
-             "duplicate_of_conformer_index", "duplicate_rmsd_angstrom", "duplicate_atom_map"],
+             "duplicate_of_conformer_index", "duplicate_rmsd_angstrom", "duplicate_atom_map",
+             *(["followup_summary"] if any("followup_summary" in row for run in runs
+                                          for row in run.get("conformers", [])) else [])],
             ({**row, **context(run)} for run in runs for row in run.get("conformers", [])),
         )
         table(
@@ -887,6 +889,7 @@ def molecular_sheets(book, document):
             "duplicate_rmsd_angstrom",
             "duplicate_atom_map",
             "temperature_k",
+            *(["followup_summary"] if any("followup_summary" in row for row in rows) else []),
         ],
         ({**row, "temperature_k": document["conditions"].get("temperature_k")} for row in rows),
     )

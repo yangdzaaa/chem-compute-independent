@@ -3413,6 +3413,65 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
     assert saved["source_counts"] == summary["source_counts"]
     assert call(operation="load", path=report_path)["document"]["followup_review"] == result
 
+    # Select a saved batch without typing species, method, titles or digests.
+    assert "ensemble_templates" in saved
+    loaded = call(operation="load", path=report_path)
+    templates = loaded["ensemble_templates"]
+    assert templates == saved["ensemble_templates"]
+    edited = loaded["document"]
+    edited["followup_review"]["electronic_model"]["cases"] = []
+    unsafe = stem + "-unexpected-parameter.json"
+    (root / unsafe).write_text(json.dumps(edited))
+    inspected = call(operation="load", path=unsafe)
+    assert inspected["document"] == edited and "ensemble_templates" not in inspected
+    assert set(templates) == {"thermal", "corrected"}
+    studies = []
+    for name in ("thermal", "corrected"):
+        case = templates[name]
+        assert case["engine"] == engine
+        settings = case["parameters"]
+        settings.update(reference="1atm", target="1atm", temperature_k=298.15)
+        molecule = settings["species"]["molecule"]
+        molecule["rmsd_angstrom"] = 0.001
+        assert "conformers" not in molecule and molecule["multiplicity"] == 2
+        assert (molecule["followup_summary"]["use_single_point"] is True) == (name == "corrected")
+        if name == "corrected":
+            settings["single_point_model"]["max_rmsd_angstrom"] = 0.0001
+        studies.append(dict(id=name, **case))
+    request = dict(operation="reaction_free_energies", **templates["corrected"])
+    reopened = call(**request)
+    assert reopened["status"] == "complete", reopened
+    assert reopened["ensembles"]["molecule"]["g_hartree"] == checked["ensembles"]["OH"]["g_hartree"]
+    assert reopened["conformers"][0]["followup_summary"]["sha256"] == saved["sha256"]
+    multi = call(
+        operation="reaction_free_energies",
+        parameters=dict(cases=studies, compare_single_point=[["thermal", "corrected"]]),
+    )
+    assert multi["comparisons"][0]["status"] == "compared", multi["comparisons"]
+    assert multi["runs"][0]["conformers"][0]["g_hartree"] == pytest.approx(-74.99)
+    assert multi["runs"][1]["conformers"][0]["g_hartree"] == pytest.approx(-75.19)
+    assert all("single_point" not in entry for entry in multi["runs"][0]["conformers"])
+    for index, document in enumerate((reopened, multi)):
+        spreadsheet = f"{stem}-linked-{index}.xlsx"
+        call(operation="export_data", document=document, output_path=spreadsheet, format="xlsx")
+        workbook = load_workbook(root / spreadsheet, read_only=True)
+        headers, *rows = workbook["Conformers"].values
+        evidence = [json.loads(row[headers.index("followup_summary")]) for row in rows]
+        workbook.close()
+        assert all(item["sha256"] == saved["sha256"] for item in evidence)
+        assert [item["use_single_point"] for item in evidence] == [False] * (index * 2) + [True, True]
+
+    def invalid_summary(**updates):
+        changed = deepcopy(request)
+        changed["parameters"]["species"]["molecule"]["followup_summary"].update(updates)
+        return call(**changed)["blockers"]
+
+    assert invalid_summary(expected_sha256="0" * 64) == ["followup_summary_revision_mismatch"]
+    assert invalid_summary(use_single_point=False) == ["followup_single_point_selection_mismatch"]
+    mixed = deepcopy(request)
+    mixed["parameters"]["species"]["molecule"]["conformers"] = members
+    assert call(**mixed)["blockers"] == ["exclusive_ensemble_followup_summary_required"]
+
     # Missing a requested SP is not the same as explicitly planning Freq only.
     setup = deepcopy(setup)
     del setup["parameters"]["single_point_model"]
@@ -3453,3 +3512,4 @@ def test_pair_followup_outputs_by_verified_candidate_not_arrival_order(analysis,
     parent.write_text(parent.read_text() + "\n")
     assert refuses() == "optimization_source_revision_mismatch"
     assert call(**thermal)["status"] != "complete"
+    assert call(**request)["status"] != "complete"

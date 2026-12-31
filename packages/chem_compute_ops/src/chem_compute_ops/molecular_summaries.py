@@ -488,8 +488,12 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         if (candidate["candidate_id"] != title
                 or item.get("optimization_source", settings["optimization_source"]) != settings["optimization_source"]):
             raise ValueError("optimization_summary_geometry_mismatch")
-        models.add(identity([engine, candidate["smiles"], candidate["charge"], candidate["multiplicity"],
-                             candidate["atomnos"], settings["electronic_model"], settings.get("single_point_model")]))
+        molecule = {
+            "smiles": settings["smiles"], "role": "minimum", "atomnos": candidate["atomnos"],
+            "charge": candidate["charge"], "multiplicity": candidate["multiplicity"],
+        }
+        models.add(identity([engine, molecule, settings.get("spin_tolerance"),
+                             settings["electronic_model"], settings.get("single_point_model")]))
         if len(models) > 1:
             raise ValueError("followup_review_requires_one_molecule_and_model")
         expected = child_sources(engine, title, inputs, settings)
@@ -522,8 +526,47 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         matches.append({"candidate_id": title, "outputs": indices})
     if children:
         raise ValueError("unexpected_followup_output")
+    # Reuse just the verified model fields, not arbitrary request keys.
+    levels = {
+        name: {k: settings[name][k] for k in ("method", "basis", "environment", "solvation_model")
+               if k in settings[name]}
+        for name in ("electronic_model", "single_point_model") if name in settings
+    }
+    if "spin_tolerance" in settings:
+        levels["electronic_model"]["spin_tolerance"] = settings["spin_tolerance"]
     return {"status": "linked", "engine": engine, "matches": matches, "conformers": conformers,
-            "scientifically_qualified": False}
+            "molecule": molecule, **levels, "scientifically_qualified": False}
+
+
+def ensemble_templates(links: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
+    """A choice of inputs, not computed results or default physical conditions."""
+    # load() also reads user-edited JSON. Never copy arbitrary options into
+    # a proposed analysis request, or interpret a document as a saved command.
+    fields = {"method", "basis", "environment"}
+    if (links.get("engine") not in ("gaussian", "orca")
+            or not isinstance(links.get("molecule"), dict)
+            or set(links["molecule"]) != {"smiles", "role", "atomnos", "charge", "multiplicity"}
+            or links["molecule"]["role"] != "minimum"):
+        return {}
+    for key in ("electronic_model", "single_point_model"):
+        if key == "single_point_model" and key not in links:
+            continue
+        level = links.get(key)
+        if (not isinstance(level, dict) or not fields <= level.keys()
+                or level.keys() - fields - {"solvation_model", "spin_tolerance"}):
+            return {}
+    templates = {}
+    for name in ("thermal", "corrected"):
+        corrected = name == "corrected"
+        if corrected and "single_point_model" not in links:
+            continue
+        selector = {"path": receipt["path"], "expected_sha256": receipt["sha256"], "use_single_point": corrected}
+        species = {**links["molecule"], "followup_summary": selector}
+        parameters = {**links["electronic_model"], "ensemble_only": True, "species": {"molecule": species}}
+        if corrected:
+            parameters["single_point_model"] = links["single_point_model"]
+        templates[name] = {"engine": links["engine"], "parameters": parameters}
+    return templates
 
 
 def summaries(service, request):

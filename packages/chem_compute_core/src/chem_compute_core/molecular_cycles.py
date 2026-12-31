@@ -142,7 +142,8 @@ def _comparison_context(model: dict[str, Any]) -> dict[str, Any]:
     return {
         **{k: v for k, v in model.items() if k != "species"},
         "species": {
-            n: {k: v for k, v in d.items() if k != "conformers"} for n, d in model["species"].items()
+            n: {k: v for k, v in d.items() if k not in ("conformers", "followup_summary")}
+            for n, d in model["species"].items()
         },
     }
 

@@ -8,6 +8,7 @@ import json
 import math
 import re
 from collections import Counter
+from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
@@ -856,6 +857,66 @@ def _vibration_request(
     )
 
 
+def _saved_followups(
+    engine: str, model: dict[str, Any], species: dict[str, Any], snapshot: Callable[[str], tuple[bytes, str]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read a complete linked inventory. Thermal readers still check every source."""
+    selected = species["followup_summary"]
+    if (not model.get("ensemble_only") or "conformers" in species or not isinstance(selected, dict)
+            or set(selected) != {"path", "expected_sha256", "use_single_point"}
+            or not isinstance(selected["path"], str) or not selected["path"]):
+        raise ValueError("exclusive_ensemble_followup_summary_required")
+    corrected = selected["use_single_point"]
+    if type(corrected) is not bool or corrected != ("single_point_model" in model):
+        raise ValueError("followup_single_point_selection_mismatch")
+    raw, digest = snapshot(selected["path"])
+    if selected["expected_sha256"] != digest:
+        raise ValueError("followup_summary_revision_mismatch")
+    document = json.loads(raw)
+    if not isinstance(document, dict) or document.get("schema_version") != "molecular.summary.v1":
+        raise ValueError("molecular_summary_required")
+    links = document.get("followup_review")
+    if (not isinstance(links, dict) or links.get("status") != "linked" or links.get("engine") != engine
+            or not isinstance(links.get("conformers"), list) or not links["conformers"]):
+        raise ValueError("linked_followup_summary_required")
+    if corrected and (not isinstance(links.get("single_point_model"), dict)
+                      or not isinstance(model["single_point_model"], dict)):
+        raise ValueError("followup_single_point_selection_mismatch")
+    if (not isinstance(links.get("molecule"), dict) or not isinstance(links.get("electronic_model"), dict)
+            or any(species.get(k) != v for k, v in links["molecule"].items())
+            or any(model.get(k) != v for k, v in links["electronic_model"].items())
+            or (corrected and any(model["single_point_model"].get(k) != v
+                                  for k, v in links["single_point_model"].items()))):
+        raise ValueError("followup_summary_model_mismatch")
+    # No rotor corrections or other operations can be imported by reference.
+    allowed = {"path", "expected_sha256", "expected_segment_sha256", "segment_index",
+               "task_id", "task_analysis_id", "calculation_id", "atom_map", "candidate_id"}
+
+    def pinned(value: dict[str, Any]) -> dict[str, Any]:
+        if (not isinstance(value, dict) or not isinstance(value.get("path"), str)
+                or not value["path"] or not value.get("expected_sha256")
+                or not value.get("expected_segment_sha256") or type(value.get("segment_index")) is not int):
+            raise ValueError("pinned_followup_sources_required")
+        return {key: value[key] for key in allowed if key in value}
+
+    members = []
+    for item in links["conformers"]:
+        member = pinned(item)
+        if not member.get("candidate_id"):
+            raise ValueError("pinned_followup_sources_required")
+        parent = item["optimization"]
+        member["optimization"] = {**pinned(parent), "max_rmsd_angstrom": parent["max_rmsd_angstrom"]}
+        member["degeneracy"] = item["degeneracy"]
+        if corrected:
+            point = pinned(item["single_point"])
+            if point.get("candidate_id") != member["candidate_id"]:
+                raise ValueError("followup_single_point_candidate_mismatch")
+            member["single_point"] = point
+        members.append(member)
+    return members, {"path": selected["path"], "sha256": digest, "analysis_id": document["analysis_id"],
+                     "use_single_point": corrected}
+
+
 def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     only = p.get("ensemble_only", False)
     by_temperature = p.get("select_thermal_by_temperature", False)
@@ -984,7 +1045,12 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         rows = []
         geometries = []
         align = None
-        for i, conf in enumerate(spec["conformers"]):
+        followup = None
+        if "followup_summary" in spec:
+            inventory, followup = _saved_followups(engine, p, spec, snapshot)
+        else:
+            inventory = spec["conformers"]
+        for i, conf in enumerate(inventory):
             row = dict(
                 species=name,
                 index=i,
@@ -993,6 +1059,8 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 degeneracy=conf.get("degeneracy"),
                 lower_bound_kj_mol=conf.get("lower_bound_kj_mol"),
             )
+            if followup:
+                row["followup_summary"] = followup
             if "candidate_id" in conf:
                 row["requested_candidate_id"] = conf["candidate_id"]
             rows.append(row)

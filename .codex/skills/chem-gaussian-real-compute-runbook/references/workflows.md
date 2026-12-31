@@ -334,6 +334,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 `followup_review.status="linked"` 仅表示母优化复查、输入重建摘要和子结果标识配对成功，**不证明真实作业使用过该输入或已达到热力学要求**。核对 `matches[].outputs` 中从 1 开始的本次清单行号。把 `followup_review.conformers` 原样给同物种的 `reaction_free_energies` 构象清单，再按实际模型、温度、参考态和单点比较容差核验。缺漏、重复、摘要变动或仅有 SCF 没有频率时检查拒绝原因；旧版无生成参数的记录仍可按下方逐项核对，不要手补来源。
 
+**配对后直接算构象系综**：用 `output_path` 保存这张完整的配对摘要 JSON。检查回执的 `followup_status` 和 `ensemble_templates`（用 `load` 重开也会按实际文件摘要重建模板）：选择 `thermal`（未作单点替换）或 `corrected`（已经配对单点时才提供），保留选中项的 `engine` 与 `parameters`，操作为 `reaction_free_energies`。按实际条件补上 `parameters.temperature_k`、`reference`、`target`、`species.molecule.rmsd_angstrom`（构象去重）；校正项还要给 `single_point_model.max_rmsd_angstrom`。不另填 `conformers`。模板锁定摘要文件及修订，读取时重新检查各计算来源。可分别给两个模板加 `id` 放入同一批次 `cases`，用 `compare_single_point` 从热基准到校正项比较；导出 XLSX 时用 Conformers 表的 `followup_summary` 追查所选文件与校正状态。
+
 ```json mcp=visualization_molecular_analysis case=thermal_correction
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","spin_tolerance":0.05,"single_point_model":{"method":"MP2","basis":"def2-TZVP","environment":"gas","max_rmsd_angstrom":0.0001},"species":{"OH":{"atomnos":[8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"oh-freq.log","optimization":{"path":"oh-opt.log","max_rmsd_angstrom":0.001},"single_point":{"path":"oh-sp.log"},"degeneracy":1}]}},"reactions":[{"label":"self","reactants":{"OH":1},"products":{"OH":1}}]}}}
 ```

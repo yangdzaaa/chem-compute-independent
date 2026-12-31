@@ -308,7 +308,7 @@ class ProjectAnalysisService:
                         row.pop("points", None)
             return self._finish(request, result)
         if operation == "output_summaries":
-            from chem_compute_ops.molecular_summaries import summaries
+            from chem_compute_ops.molecular_summaries import ensemble_templates, summaries
 
             summary = summaries(self, request)
             receipt = self._finish(request, summary)
@@ -316,6 +316,13 @@ class ProjectAnalysisService:
                 receipt["source_counts"] = summary["source_counts"]
                 if "optimization_counts" in summary:
                     receipt["optimization_counts"] = summary["optimization_counts"]
+                if "followup_review" in summary:
+                    links = summary["followup_review"]
+                    receipt["followup_status"] = links["status"]
+                    if links["status"] == "linked":
+                        receipt["ensemble_templates"] = ensemble_templates(links, receipt)
+                    else:
+                        receipt["followup_reason"] = links["reason"]
                 if "geometry_review" in summary:
                     receipt["representative_selections"] = {
                         engine: {"outputs": group["representative_outputs"], "expected_sha256": receipt["sha256"]}
@@ -458,7 +465,17 @@ class ProjectAnalysisService:
             return {"status": "ok", "document": document, "parser_reused": reused}
         if operation == "load":
             raw, digest = self._source(request["path"])
-            return {"status": "ok", "document": json.loads(raw), "sha256": digest}
+            document = json.loads(raw)
+            loaded = {"status": "ok", "document": document, "sha256": digest}
+            if isinstance(document, dict) and document.get("schema_version") == "molecular.summary.v1":
+                from chem_compute_ops.molecular_summaries import ensemble_templates
+
+                links = document.get("followup_review")
+                if isinstance(links, dict) and links.get("status") == "linked":
+                    templates = ensemble_templates(links, {"path": request["path"], "sha256": digest})
+                    if templates:
+                        loaded["ensemble_templates"] = templates
+            return loaded
         if operation == "save":
             document = request["document"]
             if document.get("schema_version") == "chem.compute.molecular-scene.v1":
