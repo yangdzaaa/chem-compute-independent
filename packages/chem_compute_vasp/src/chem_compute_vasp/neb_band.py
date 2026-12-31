@@ -255,7 +255,8 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
             if line and (sample := parse_outcar_loop_seconds(line)) and sample[0] == "LOOP+":
                 item["ionic_loop_seconds"] = sample[1]
         row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable",
-                   outcar_run=image.get("outcar_run", "unverified"))
+                   outcar_run=image.get("outcar_run", "unverified"),
+                   terminal_ionic_accuracy_reported=image.get("terminal_ionic_accuracy_reported"))
         rows.append(row)
         if history:
             row.update(history[-1])
@@ -278,6 +279,10 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     synchronized = len(steps) == 1 and None not in steps
     complete = synchronized and all("optimizer_max_ev_per_ang" in r for r in rows)
     peak = max(r["optimizer_max_ev_per_ang"] for r in rows) if complete else None
+    # The existing peak_images denotes the optimizer-force maximum, not
+    # the highest-energy image. Neither establishes a barrier or a saddle.
+    energy_peak = max(r["energy_ev"] for r in rows) if complete else None
+    unresolved = [r["image_id"] for r in rows if r["terminal_ionic_accuracy_reported"] is not True]
     magnets = [r.get("magnetization_mu_b") for r in rows]
     threshold = float(tags.get("EDIFFG", "0"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
@@ -300,5 +305,19 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                 magnetization_range_mu_b=[min(magnets), max(magnets)] if synchronized and None not in magnets else None,
                 max_optimizer_force_ev_per_ang=peak, threshold_ev_per_ang=threshold,
                 force_ratio=peak/threshold if peak is not None and threshold else None,
+                peak_images_metric="optimizer_max_ev_per_ang",
+                internal_energy_profile={
+                    "source": "OSZICAR_F_checked_against_OUTCAR_TOTEN",
+                    "ionic_step": rows[0]["step"] if complete else None,
+                    "highest_internal_images": [r["image_id"] for r in rows if complete and r["energy_ev"] == energy_peak],
+                    "max_energy_ev": energy_peak,
+                    "barrier_verified": False,
+                },
+                ionic_stop_review={
+                    "all_terminal_accuracy_markers_aligned": complete and not unresolved,
+                    "images_without_confirmed_marker": unresolved,
+                    "optimizer_below_force_threshold": peak < threshold if peak is not None and threshold else None,
+                    "convergence_verified": False,
+                },
                 peak_images=[r["image_id"] for r in rows if complete and r["optimizer_max_ev_per_ang"] == peak],
                 scientific_qualification_passed=False, can_promote_to_success=False)

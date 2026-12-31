@@ -197,3 +197,45 @@ def test_image_separates_current_outcar_iteration_and_completed_electronic_recor
     assert progress(3, cycle=2)["errors"]
     assert progress(3, "DAV: 2 -3")["completed_ionic_steps"] is None
     assert progress(3, "DAV: 2 -3")["errors"]
+
+
+def test_profile_separates_peak_energy_from_force_and_ionic_stop(band, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    _setup(band)
+    stop = " reached required accuracy - stopping structural energy minimisation\n"
+    scf = " aborting loop because EDIFF is reached\n"
+    first = band / "01/OUTCAR"
+    second = band / "02/OUTCAR"
+    first.write_text(first.read_text().replace("RMS 0.3", "RMS 0.015").replace(END, stop + END))
+    other = (second.read_text().replace("RMS 0.3", "RMS 0.01").replace("TOTEN = -2", "TOTEN = -1.5")
+             .replace(" Iteration 2", stop+" Iteration 2").replace(END, scf+END))
+    second.write_text(other)
+    osz = band / "02/OSZICAR"
+    osz.write_text(osz.read_text().replace("F= -2", "F= -1.5"))
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_band_diagnostics")
+    request["arguments"].update(project_root=str(band), source_dir=".")
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+        data = call_mcp_tool(proc, "chem_compute_call_tool", request, 2)["result"]
+    assert data["status"] == "ok", data.get("blockers")
+    assert data["peak_images"] == ["01"]
+    assert data["peak_images_metric"] == "optimizer_max_ev_per_ang"
+    profile = data["internal_energy_profile"]
+    assert profile["highest_internal_images"] == ["02"]
+    assert profile["max_energy_ev"] == -1.5 and not profile["barrier_verified"]
+    review = data["ionic_stop_review"]
+    assert review["optimizer_below_force_threshold"] and not review["convergence_verified"]
+    assert review["images_without_confirmed_marker"] == ["02"]
+    assert not review["all_terminal_accuracy_markers_aligned"]
+    second.write_text(other.replace(END, stop + END))
+    assert diagnose_band(read_band(band))["ionic_stop_review"]["all_terminal_accuracy_markers_aligned"]
+    osz.write_text(osz.read_text()+" DAV: 1 -2\n")
+    assert not diagnose_band(read_band(band))["ionic_stop_review"]["all_terminal_accuracy_markers_aligned"]
+    second.write_text(other.replace("TOTEN = -1.5", "TOTEN = -1.4"))
+    broken = diagnose_band(read_band(band))
+    assert not broken["internal_energy_profile"]["highest_internal_images"]
+    assert broken["ionic_stop_review"]["optimizer_below_force_threshold"] is None

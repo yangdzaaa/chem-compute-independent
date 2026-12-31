@@ -471,6 +471,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3,"moment_atoms_1based":[1]}}
 ```
 
+在 `vasp_neb_band_diagnostics` 中，`peak_images` 是优化器力最大的像。查同一步内部能量最高像用 `internal_energy_profile.highest_internal_images`（OSZICAR F，和 OUTCAR TOTEN 核对，单位 eV）。并列时保留全部，不含两端，不能据此给出势垒。核查 `ionic_stop_review` 的力阈值和逐像末步离子停止标志。即使电子 EDIFF 已满足、各像正常结束、优化器力低于目标，仍可能缺离子收敛证据。对未确认的像重新核对完整日志，之后单独走路径资格检查。
+
 出现 `latest_complete_neb_frame_unverified` 时逐图像复查同一步的 TOTEN 与 F、零展宽能与 E0，并核对实际打印的优化器力。能量冲突时不可用该力证明路径收敛。`unverified_atom_projections` 按图像列出无法给出原子排名的原因。`optimizer_mismatch` 表示重建力与打印值不符，仍可查看同步的优化器力。能垒复核要求中间图像的正整数步号一致，独立端点可以来自不同步号。缺图、缺投影力或路径未收敛时保留诊断，不能用最高图像替代合格鞍点。
 
 moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对局域磁矩最大的 top_atoms 个。images[].local_moments.atoms 的 history_mu_b 按该图 history 步号排列，delta_mu_b 是最新步减前一步，neighbor_delta_mu_b 是当前图像减同一步的前一张中间图像。根级 local_moments 在所有原子中找出相邻两步和同一步相邻图像的最大绝对变化，保留后者减前者的符号。核对 observed_images 和 missing_images，缺测时仅比较有完整数据的相邻对。仅读取共线 OUTCAR magnetization (x) 的 tot 列，缺失或非共线时不以总磁矩代替。按 [VASP LORBIT](https://www.vasp.at/wiki/index.php/LORBIT) 在相同投影设置与原子对应下作定性比较。

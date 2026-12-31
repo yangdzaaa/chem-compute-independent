@@ -361,12 +361,16 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
                 raise ValueError("neb_ionic_summary_missing:"+image)
             # OSZICAR remains useful for diagnosis even if the OUTCAR read fails.
             row["history"] = [history[k] for k in sorted(history)]
+            pending = False
+            for line in reversed(osz.splitlines()):
+                if ionic_footer(line):
+                    break
+                if re.match(r"\s*[A-Za-z][\w-]*\s*:\s*\d", line):
+                    pending = True
+                    break
             if restart:
-                for line in reversed(osz.splitlines()):
-                    if ionic_footer(line):
-                        break
-                    if re.match(r"\s*[A-Za-z][\w-]*\s*:\s*\d", line):
-                        raise ValueError("neb_restart_newer_electronic_cycle_pending")
+                if pending:
+                    raise ValueError("neb_restart_newer_electronic_cycle_pending")
                 row["contcar"] = read(image+"/CONTCAR")
                 if os.path.lexists(os.path.join(folder, "OUTCAR")):
                     out = read(image+"/OUTCAR", 8*1024*1024, tail=True)
@@ -382,6 +386,17 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
                 frames = list(_frames(out, history, row["moments"], row["timings"], current_run=run))
                 if len(frames) == 1 and len(frames[0]) <= 2*1024*1024:
                     row["frame"] = frames[0]
+                    if not pending and row["outcar_run"] == "closed":
+                        # This tail may include a newer electronic cycle than
+                        # the last aligned force table. Never reuse its stop.
+                        index = run.rfind("Iteration")
+                        marker = _ITER.match(run, index) if index >= 0 else None
+                        if marker and int(marker[1]) == max(history):
+                            terminal = run[marker.end():].partition("General timing and accounting")[0]
+                            if terminal.count("TOTAL-FORCE") == 1:
+                                row["terminal_ionic_accuracy_reported"] = bool(re.search(
+                                    r"(?im)^[ \t]*reached required accuracy\b", terminal.partition("TOTAL-FORCE")[2],
+                                ))
                 else:
                     row["error"] = "latest_complete_neb_frame_unverified"
         except (OSError, ValueError) as exc:
