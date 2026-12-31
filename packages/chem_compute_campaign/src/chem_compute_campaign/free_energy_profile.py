@@ -30,6 +30,7 @@ from .free_energy_checks import (
     support_composition,
     support_ratio,
 )
+from .free_energy_response import PotentialComparison, compare_potentials
 
 
 class _ProfileInput(BaseModel):
@@ -200,6 +201,10 @@ class CHEProfile(_ProfileInput):
     reference_ref: str = Field(min_length=1, max_length=256, pattern=r"\S")
     conditions: list[Reservoir] = Field(min_length=1, max_length=6)
     counts: dict[str, Consumption] = Field(min_length=2, max_length=24)
+    potential_comparison: PotentialComparison | None = Field(
+        default=None, description="Compare declared CHE paths as written over a fixed-pH voltage window. "
+        "Optional plot of net or largest step reaction energies, not activation barriers.",
+    )
     plot_path_id: _Name | None = Field(
         default=None, description="Draw this declared path relative to its initial mixture, including the "
         "reference and requested conditions. Unresolved paths have no figure. Omit for individual state levels.",
@@ -595,6 +600,11 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     else:
         chart = path_figure(config.plot_path_id, series, lookup, reference.model_dump(),
                             config.reference_ref, baseline["method_profile"], temperature)
+    if config.potential_comparison is not None:
+        chart["potential_comparison"] = compare_potentials(
+            config.potential_comparison, series, temperature,
+            reference.model_dump(), config.reference_ref, baseline["method_profile"],
+        )
     return {
         "basis": config.basis, "reference": reference.model_dump(), "reference_ref": config.reference_ref,
         **({"kinetics_evaluated": False, "selectivity_evaluated": False,

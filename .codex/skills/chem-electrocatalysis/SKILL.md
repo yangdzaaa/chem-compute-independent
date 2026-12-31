@@ -242,6 +242,19 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 有已声明路径时，缺能量行的物种标为 `missing_state`。已知能量但缺累计计数的物种标为 `che_counts_missing`，保留基准态能量，列入 `unshifted_states`。按 `state_order` 读取各条件下的能量，不能按原始行号猜测。无关的计数标签仍须纠正。
 
+### 比较指定窗口内的电位响应
+
+沿用 `peroxide-paths`，在 `che_profile` 内增加：
+
+```json
+{"potential_comparison":{"condition_index":0,"window_v":[0.1,0.7],"plot":"largest_step_delta_g_ev"}}
+```
+
+- `condition_index` 从 0 起，在该条件的 pH、温度和电位标尺上平移各步，不再重复修正基准。读取 `che_profile.potential_comparison.pathways`。逐路径区别全局 `limiting_potential_v` 与窗口内是否可达（`limit_in_window`）；`feasible_window_v` 是所有步非上坡的电位区间与所选窗口的交集。非电化学恒上坡步无可行电位，混合方向可有上下界但无单一限制电位。缺步骤证据的路径保持未决，不参与绘图。
+- `switches_v` 只列窗口内部最大书写步 ΔG 的主导步切换点，`intervals` 标出各区间对应步，`points` 给端点和拐点值。它不是反应活化能、动力学速控步、实验起始电位或选择性。先审查反应净计量和比较基准：整条路径倍增不改变限制电位，但 ΔG 按倍数变化；不自动换算为每个电子或产物的能量。
+- 合成自检：将 OOH* 静态项改成 4.02 eV，仅把 release 系数改成 −2 和 +2，两条线为 −0.8 + U 和 −1.2 + 2U，0.40 V 切换，0.60 V 为上界。此时净反应还消耗一份 OOH*，不要与原净反应等同。
+- `plot` 改成 `net_delta_g_ev` 画路径净反应自由能；省略则只给数表。将 `potential_comparison.document` 交给原绘图工具校验、保存、导出，不影响原阶梯图。
+
 ## 双位点解离的无电荷转移对照
 
 用下面的合成 H₂ + 2* ⇌ 2H* 算例核对位点数和储库。采用冻结自由能，H₂ 参考压强为 1 bar。这里人为令振动和参考修正为零。没有电子和质子交换，改变电位或 pH 不改变反应自由能。

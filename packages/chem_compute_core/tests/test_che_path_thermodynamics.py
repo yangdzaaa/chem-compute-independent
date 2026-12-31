@@ -147,6 +147,10 @@ def test_separate_proton_and_electron_and_chemical_limit(invoke):
     assert acid["limiting_potential_v"] == pytest.approx(0.4)
     assert neutral["status"] == "no_feasible_potential" and neutral["limiting_potential_v"] is None
     assert neutral["potential_independent_uphill"] == ["p"]
+    doc["che_profile"]["potential_comparison"] = dict(condition_index=1, window_v=[-1, 1])
+    report = invoke(FREE, doc)["che_profile"]["potential_comparison"]
+    assert report["pathways"][0]["feasible_window_v"] is None
+    assert report["pathways"][0]["potential_independent_uphill"] == ["p"]
     offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
     assert [s["delta_g_ev"] for s in neutral["steps"]] == pytest.approx([-0.1 + offset, -0.2])
 
@@ -608,3 +612,67 @@ def test_no_path_chart_across_a_missing_intermediate_or_incompatible_reference(i
     assert "document" not in conflict
     doc["states"][2]["energy_reference"] = "isolated"
     assert invoke(FREE, doc)["che_profile"]["document"]
+
+
+@pytest.mark.parametrize("metric", ["largest_step_delta_g_ev", "net_delta_g_ev"])
+def test_window_response_over_written_steps(invoke, metric):
+    doc = peroxide()
+    doc["states"][1]["delta_static_ev"] -= 0.1
+    cfg = doc["che_profile"]
+    steps = cfg["pathways"][0]["steps"]
+    # Deliberately double only release. Lines: -0.8+U and -1.2+2U.
+    steps[1]["stoichiometry"] = {"OOH*": -2, "H2O2+*": 2}
+    cfg["pathways"].append(dict(path_id="doubled", steps=[
+        dict(s, stoichiometry={k: 2 * v for k, v in s["stoichiometry"].items()}) for s in steps
+    ]))
+    cfg["potential_comparison"] = dict(condition_index=1, window_v=[0.1, 0.7], plot=metric)
+    report = invoke(FREE, doc)["che_profile"]["potential_comparison"]
+    assert not report["kinetics_evaluated"] and report["basis"] == "as_written"
+    assert report["condition"] == cfg["conditions"][1]
+    first, missing, direct, doubled = report["pathways"]
+    assert missing["status"] == "unresolved" and "points" not in missing
+    assert first["switches_v"] == pytest.approx([0.4])
+    assert first["limiting_steps"] == ["release"]
+    assert first["feasible_window_v"] == pytest.approx([0.1, 0.6])
+    assert [i["largest_steps"] for i in first["intervals"]] == [["form"], ["release"]]
+    assert [p["largest_step_delta_g_ev"] for p in first["points"]] == pytest.approx([-0.7, -0.4, 0.2])
+    assert first["points"][1]["largest_steps"] == ["form", "release"]
+    assert [p["net_delta_g_ev"] for p in first["points"]] == pytest.approx([-1.7, -0.8, 0.1])
+    assert direct["switches_v"] == [] and direct["limiting_potential_v"] == pytest.approx(0.7)
+    assert doubled["limiting_potential_v"] == pytest.approx(0.6)
+    assert doubled["points"][0]["largest_step_delta_g_ev"] == pytest.approx(-1.4)
+    plot = report["document"]
+    assert plot["x_axis"]["unit"] == "V" and "RHE" in plot["x_axis"]["label"]
+    assert len(plot["datasets"]) == 3
+    assert [p["y"] for p in plot["datasets"][0]["points"]] == [p[metric] for p in first["points"]]
+    checked = invoke("chem_compute_call_tool", dict(
+        server="visualization", tool="visualization_scientific_plot",
+        arguments=dict(operation="validate", document=plot),
+    ))
+    assert checked["result"]["figure_identity"] == report["figure_identity"]
+    cfg["potential_comparison"] = dict(condition_index=0, window_v=[0.45, 0.5])
+    report = invoke(FREE, doc)["che_profile"]["potential_comparison"]
+    assert "document" not in report
+    first = report["pathways"][0]
+    assert first["switches_v"] == [] and not first["limit_in_window"]
+    assert first["feasible_window_v"] == [0.45, 0.5]
+
+
+def test_window_response_bounds_mixed_directions_and_she(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    forward = cfg["pathways"][0]["steps"][0]
+    reverse = dict(step_id="back", stoichiometry={"OOH*": -1, "O2+*": 1})
+    cfg["pathways"] = [
+        dict(path_id="cycle", steps=[forward, reverse]),
+        dict(path_id="reverse", steps=[reverse]),
+    ]
+    cfg["conditions"][1]["scale"] = "SHE"
+    cfg["potential_comparison"] = dict(condition_index=1, window_v=[0, 1])
+    report = invoke(FREE, doc)["che_profile"]["potential_comparison"]
+    offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
+    cycle, back = report["pathways"]
+    assert cycle["limiting_potential_v"] is None
+    assert cycle["switches_v"] == pytest.approx([0.7 - offset])
+    assert cycle["feasible_window_v"] == pytest.approx([0.7 - offset] * 2)
+    assert back["bound"] == "lower" and back["feasible_window_v"] == pytest.approx([0.7 - offset, 1])
