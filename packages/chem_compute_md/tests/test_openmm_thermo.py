@@ -86,6 +86,87 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 )
             assert measured["mean"] == pytest.approx(np.mean(means))
             assert measured["replica_sem"] == pytest.approx(abs(means[0] - means[1]) / 2)
+            # The two HOH residues use heavy simulated hydrogen masses from the TOP.
+            # Never infer water mass from the residue name.
+            production = receipt["openmm_production"]
+            assert production["total_mass_da"] == 40
+            density = await request(
+                receipt
+                | dict(
+                    column="density_kg_m3", execute=True, thermo_report=dict(destination="density")
+                )
+            )
+            assert density["unit"] == "kg/m^3"
+            expected = []
+            for raw, run in zip(rows, density["replicas"], strict=True):
+                rho = (40 / 6.02214076e23 * 1e-3) / (raw[:, 5] * 1e-27)
+                expected.append(float(rho.mean()))
+                assert run["mean"] == pytest.approx(rho.mean(), rel=1e-12)
+                assert not np.isclose(
+                    run["mean"], 40 / (0.602214076 * raw[:, 5].mean()), rtol=1e-10, atol=1e-12
+                )
+                with (root / "density" / f"seed-{run['seed']}.csv").open() as handle:
+                    values = [float(row["density_kg_m3"]) for row in csv.DictReader(handle)]
+                np.testing.assert_allclose(values, rho, rtol=1e-12)
+            assert density["replica_sem"] == pytest.approx(abs(expected[0] - expected[1]) / 2)
+            await request(
+                receipt
+                | dict(
+                    column="density_kg_m3", openmm_production=production | dict(total_mass_da=36)
+                ),
+                error="manifest",
+            )
+            legacy = dict(production)
+            legacy.pop("total_mass_da")
+            from chem_compute_md.openmm_thermo import _digest
+
+            legacy["manifest_sha256"] = _digest(
+                [legacy["temperature"], [r["manifest_sha256"] for r in measured["replicas"]]]
+            )
+            restored = await request(receipt | dict(openmm_production=legacy))
+            assert restored["mean"] == measured["mean"]
+            await request(
+                receipt | dict(openmm_production=legacy, column="density_kg_m3"),
+                error="total_mass_da",
+            )
+            xvg = root / "density.xvg"
+            reference = np.arange(40) + 980
+            np.savetxt(
+                xvg,
+                np.column_stack((np.arange(10, 90, 2), reference)),
+                header='@ xaxis label "Time (fs)"\n@ yaxis label "(kg/m^3)"\n@ s0 legend "Density"',
+                comments="",
+            )
+            gmx = await request(
+                dict(
+                    path=str(root),
+                    column="Density",
+                    gromacs_energy=[dict(path=xvg.name)],
+                    execute=True,
+                    thermo_report=dict(destination="gmx-density"),
+                )
+            )
+            xvg.unlink()
+            contrast = await request(
+                dict(
+                    path=str(root),
+                    column="density_kg_m3",
+                    thermo_saved=[
+                        dict(
+                            label=tag,
+                            path=f"{tag}/manifest.json",
+                            sha256=source["report"]["manifest_sha256"],
+                        )
+                        for tag, source in [("density", density), ("gmx-density", gmx)]
+                    ],
+                    thermo_window_ps=[0.024, 0.086],
+                )
+            )
+            expected_means = [
+                (40 / 6.02214076e23 * 1e-3 / (raw[7:39, 5] * 1e-27)).mean() for raw in rows
+            ]
+            expected_means.append(reference[7:39].mean())
+            assert [s["mean"] for s in contrast["series"]] == pytest.approx(expected_means)
             clipped = await request(receipt | dict(column="pressure_bar", production_start_ps=0.05))
             assert clipped["unit"] == "bar"
             for data, run in zip(rows, clipped["replicas"], strict=True):
@@ -222,3 +303,22 @@ def test_long_thermo_extrema_preserve_original_step_order():
     indices = _display(values)
     assert indices == sorted(set(indices)) and len(indices) <= 1024
     assert {0, 4097, 4098, 9905, len(values) - 1}.issubset(indices)
+
+
+def test_unresolved_fixed_particles_exclude_full_mass():
+    mm = pytest.importorskip("openmm")
+    from chem_compute_md.openmm_run import _total_mass_da
+
+    system = mm.System()
+    for mass in (16, 1, 1, 0):
+        system.addParticle(mass)
+    assert _total_mass_da(system) is None
+    copy = mm.XmlSerializer.clone(system)
+    copy.setParticleMass(3, 1)
+    assert _total_mass_da(copy) is None  # A nonperiodic system also has default box vectors.
+    force = mm.NonbondedForce()
+    force.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic)
+    system.addForce(force)
+    assert _total_mass_da(system) is None
+    system.setVirtualSite(3, mm.ThreeParticleAverageSite(0, 1, 2, 0.8, 0.1, 0.1))
+    assert _total_mass_da(system) == 18

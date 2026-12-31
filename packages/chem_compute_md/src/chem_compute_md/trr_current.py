@@ -252,9 +252,10 @@ def review_collection(
         )
         del request, signals
     if openmm:
-        from .openmm_thermo import _digest
+        from .openmm_thermo import production_digest
 
-        if _digest([collection["temperature"], manifests]) != collection["manifest_sha256"]:
+        actual = production_digest(collection["temperature"], manifests, collection.get("total_mass_da"))
+        if actual != collection["manifest_sha256"]:
             raise ValueError("OpenMM production manifest mismatch")
     return summarize_runs(
         "conductivity", rows, collection.get("independent_replicas", False), archived=False

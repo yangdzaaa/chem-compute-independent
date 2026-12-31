@@ -109,6 +109,7 @@ def tools() -> list[ToolSpec]:
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     openmm_receipt = object_schema({
+        "total_mass_da":{"type":"number","exclusiveMinimum":0,"description":"Manifest-bound sum of simulated masses for density. Never infer from element names."},
         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
         "temperature":object_schema({
             "degrees_of_freedom":{"type":"integer"},
@@ -605,7 +606,7 @@ def tools() -> list[ToolSpec]:
                         },required=["label","path","sha256"]),
                         "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. Optional thermo_report saves summary CSV and editable scatter."},
                     "openmm_production": openmm_receipt | {
-                        "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar or volume_nm3."
+                        "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar, volume_nm3 or density_kg_m3 (requires total_mass_da)."
                     },
                     "gromacs_energy":{"type":"array","minItems":1,"maxItems":32,"items":object_schema({
                         "path":{"type":"string","minLength":1},"expected_sha256":digest,

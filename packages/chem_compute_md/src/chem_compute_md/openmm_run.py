@@ -424,6 +424,22 @@ def _check_time(time_ps: float, step: int, dt_ps: float) -> None:
         )
 
 
+def _total_mass_da(system: Any) -> float | None:
+    """Only a true virtual site can safely contribute zero simulated mass."""
+    from openmm import unit
+
+    if not system.usesPeriodicBoundaryConditions():
+        return None
+    masses = []
+    for i in range(system.getNumParticles()):
+        value = system.getParticleMass(i).value_in_unit(unit.dalton)
+        if not (0 < value < math.inf or (value == 0 and system.isVirtualSite(i))):
+            return None
+        masses.append(value)
+    total = math.fsum(masses)
+    return total if total else None
+
+
 def _temperature_conversion(system):
     from openmm import CMMotionRemover, unit
 
@@ -828,6 +844,7 @@ def _advance(
             expected_last_step=step,
         ),
         temperature=_temperature_conversion(sim.system),
+        total_mass_da=_total_mass_da(sim.system),
         equilibration=warmup_record["equilibration"],
         input_identity=identity,
     )

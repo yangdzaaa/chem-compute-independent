@@ -22,6 +22,7 @@ LABELS = dict(
     temperature_k="Kinetic temperature",
     pressure_bar="Pressure",
     volume_nm3="Volume",
+    density_kg_m3="Full-cell mass density",
     kinetic_kj_mol="Kinetic energy",
     potential_kj_mol="Potential energy",
 )

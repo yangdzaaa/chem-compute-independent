@@ -1075,7 +1075,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### 比较已保存的生产时序报告
 
-没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3`（OpenMM、GROMACS）和 `density_kg_m3`（GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。
+没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3`（OpenMM、GROMACS）和 `density_kg_m3`（OpenMM、GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。
 
 读 `series` 中每条时序的原始时窗、均值、有效样本数和考虑自相关的均值标准误；缺估计不是零。加 `"execute":true,"thermo_report":{"destination":"contrast"}` 写出逐条 `means.csv`、可编辑散点与 PNG，同一组各点横向错开以免遮挡，误差棒仅表示该条时序的标准误。`conditions` 给原报告均值和对首份报告的描述性差值；OpenMM 原报告中的跨种子标准误单列。不同时间窗可来自同一轨迹，不能计作独立重复，不能重切时窗、合并样本或由差值断言显著。核对系综、体系大小及引擎的压力与温度定义。
 
@@ -1100,6 +1100,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 #### 复核 OpenMM 生产段温压和能量
 
 无偏运行的全部种子完成、检查点父链齐全时，直接把 `md_engine_openmm_run` 返回的 `thermo_inputs` 作为 `md_analysis_energy_table` 参数。旧输出可按原协议 `execute=true,max_segments=0` 核验后取回，不再积分。分析只读对应运行目录的逐段 `record.json` 和 `thermo.tsv`，核对种子、父链记录、各行步数、时间和文件哈希；不重新读取 TRR 或检查点二进制。不要将普通 TSV 单表统计当成多段回收。
+
+周期体系可取 `column=density_kg_m3`。使用含 `total_mass_da` 的新版 `thermo_inputs`（旧项目按上方 `max_segments=0` 获取），按每帧模拟总质量除以整盒即时体积，再对密度取平均。质量沿用 System 的同位素或力场赋值，不等同于实测物理质量；不是溶剂局部或可达体积密度。非虚拟零质量固定点或非周期体系不提供此量。NVT 各种子体积固定，恒定密度不代表已有独立波动样本。
 
 默认按引擎报告的自由度将动能换算为 `temperature_k`（无正自由度时默认势能）。也可改 `column` 为 `pressure_bar`、`potential_kj_mol`、`kinetic_kj_mol` 或 `volume_nm3`。需要截去已判定的初始过渡时段时，传 `production_start_ps`，按包含预热的绝对时钟选取不早于该值的生产记录；不自动选平衡段。检查每副本实际步数和时间范围、各列 `means` 与所选列后半减前半的差值（奇数行跳过中点）。各种子等权，`replica_sem` 是副本间差异。单次运行的 `sampling_diagnostics` 沿用能量采样诊断，少于 32 行不估计时间相关 SEM；两者都不是收敛证明。
 

@@ -22,6 +22,7 @@ UNITS = dict(
     pressure_bar="bar",
     volume_nm3="nm³",
     temperature_k="K",
+    density_kg_m3="kg/m^3",
 )
 
 
@@ -34,10 +35,22 @@ def _manifest(identity: JsonDict, initial: str, segments: list[JsonDict]) -> str
     return _digest([identity, initial, [[s[k] for k in fields] for s in segments]])
 
 
+def production_digest(
+    temperature: JsonDict, manifests: list[str], total_mass_da: float | None
+) -> str:
+    """Preserve pre-density receipts, including the production current handoff."""
+    if total_mass_da is None:
+        return _digest([temperature, manifests])
+    return _digest([temperature, manifests, float(total_mass_da)])
+
+
 def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
     """One small receipt for one complete, unbiased simulation ensemble."""
     temperature = runs[0]["temperature"]
     seeds = [run["seed"] for run in runs]
+    mass = runs[0].get("total_mass_da")
+    if any(run.get("total_mass_da") != mass for run in runs):
+        raise ValueError("OpenMM replica mass mismatch")
     manifests = [
         _manifest(
             run["input_identity"], run["checkpoint_chain"]["equilibrated_sha256"], run["segments"]
@@ -50,7 +63,8 @@ def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
         openmm_production=dict(
             seeds=seeds,
             temperature=temperature,
-            manifest_sha256=_digest([temperature, manifests]),
+            **({"total_mass_da": mass} if mass is not None else {}),
+            manifest_sha256=production_digest(temperature, manifests, mass),
         ),
     )
 
@@ -135,6 +149,11 @@ def summarize(
     conversion = temperature["kelvin_per_kinetic_kj_mol"]
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
+    mass = receipt.get("total_mass_da")
+    if mass is not None and not 0 < mass < math.inf:
+        raise ValueError("require a positive finite OpenMM particle mass sum")
+    if column == "density_kg_m3" and mass is None:
+        raise ValueError("density requires total_mass_da; verify the complete run with max_segments=0. Nonvirtual massless particles leave the mass unknown")
     manifests, series = [], []
     traces: list[JsonDict] = []
     used: set[str] = set()
@@ -155,6 +174,10 @@ def summarize(
         columns = {key: data[:, i] for i, key in enumerate(FIELDS[1:]) if i}
         if conversion:
             columns["temperature_k"] = columns["kinetic_kj_mol"] * conversion
+        if mass is not None:
+            # Numeric mass in Da corresponds to molar mass in g/mol; use each
+            # observed volume before averaging, not the inverse mean volume.
+            columns["density_kg_m3"] = mass / (0.602214076 * columns["volume_nm3"])
         if destination is not None:
             traces.append(
                 dict(
@@ -201,14 +224,14 @@ def summarize(
                 ),
             )
         )
-    if _digest([temperature, manifests]) != receipt["manifest_sha256"]:
+    if production_digest(temperature, manifests, mass) != receipt["manifest_sha256"]:
         raise ValueError("OpenMM production manifest or temperature conversion changed")
     means = np.array([run["mean"] for run in series])
     result = dict(
         status="ok",
         column=column,
         unit=UNITS[column],
-        column_units=UNITS,
+        column_units={k: UNITS[k] for k in series[0]["means"]},
         replicas=series,
         temperature=temperature,
         requested_start_ps=start_ps,
@@ -222,6 +245,11 @@ def summarize(
         scientific_qualification_passed=False,
     )
 
+    if mass is not None:
+        result.update(
+            total_mass_da=mass,
+            density_basis="Total simulated particle mass / instantaneous full cell volume. Includes isotope or force-field mass assignments. Not a solvent-only or accessible-volume density.",
+        )
     if series[0]["production_ensemble"] == "nvt":
         result["scope"] += (
             " NVT cells are fixed separately at each NPT endpoint. Check per-seed volumes; "
