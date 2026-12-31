@@ -70,7 +70,7 @@ from servers.ml_feedback import tools as feedback_tools
 from servers.ml_materialized_state_collection import tools as materialized_state_collection_tools
 from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
-from servers.ml_reopen import SavedRegression, reopen_regression
+from servers.ml_reopen import GroupedParity, SavedRegression, parity_report, reopen_regression
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
@@ -262,6 +262,9 @@ def tools() -> list[ToolSpec]:
                 " Optional model_family=xgboost, lightgbm or catboost fits installed CPU backends with the same split and grouped calibration. Their version-pinned native model data support reload and explicit local_sample_ids for native Tree SHAP."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
+                " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
+                " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
+                " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
                 " For predict_grouped_v1 artifact may instead be {receipt_path, expected_file_sha256}:"
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
@@ -478,7 +481,7 @@ def _evaluation_schema() -> JsonDict:
     props = schema["properties"]
     variants = [props["request"]]
     for model in (
-        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation,
+        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
@@ -682,6 +685,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "matrix_regression_v1",
             "predict_grouped_v1",
             "feature_explanation_v1",
+            "grouped_parity_v1",
             "multiobjective_matrix_v1",
             "sparse_multiobjective_v1",
             "predict_multiobjective_v1",
@@ -690,6 +694,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 raise ValueError("inline_regression_does_not_read_artifacts")
             try:
                 operation = raw["operation"]
+                if operation == "grouped_parity_v1":
+                    return _preview_result(
+                        operation, mode, receipt=parity_report(project, raw),
+                        evaluation_executed=True, independent_validation=False,
+                        metric_origin=raw["scope"],
+                    )
                 if operation == "feature_explanation_v1":
                     return _preview_result(
                         operation, mode, receipt=explain_grouped_regression(raw),

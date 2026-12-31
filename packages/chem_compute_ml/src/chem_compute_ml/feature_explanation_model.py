@@ -212,7 +212,7 @@ def _restore_reference_order(batch, reference):
     return ordered
 
 
-def evaluations(batch, groups, scope, *, comparison=None):
+def evaluations(batch, groups, scope, *, comparison=None, descriptive=False):
     import numpy as np
 
     rows = batch.rows
@@ -261,7 +261,7 @@ def evaluations(batch, groups, scope, *, comparison=None):
     else:
         plans = [Evaluation("train", train, train)]
 
-    if len({group for plan in plans for group in groups[plan.held]}) < 2:
+    if not descriptive and len({group for plan in plans for group in groups[plan.held]}) < 2:
         raise ValueError("insufficient_evaluation_groups: require at least two")
     for plan in plans:
         fit_groups = set(groups[plan.train])

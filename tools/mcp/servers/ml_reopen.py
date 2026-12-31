@@ -1,10 +1,12 @@
-"""Read one pinned project-local grouped forest receipt, never a serialized Python model."""
+"""Read one pinned project-local grouped regression receipt, never a serialized Python model."""
 
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.grouped_parity import grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
@@ -16,11 +18,28 @@ _MAX_BYTES = 32 * 1024 * 1024
 
 
 class SavedRegression(BaseModel):
-    """Reference to the saved receipt or successful evaluation result of an exported forest."""
+    """Reference to the saved receipt or successful evaluation result of a grouped regression."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     receipt_path: str = Field(min_length=1)
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class GroupedParity(SavedRegression):
+    """Report retained OOF or independent predictions without fitting or running the estimator."""
+
+    operation: Literal["grouped_parity_v1"]
+    scope: Literal["out_of_fold", "independent_test"]
+    evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
+    export_format: Literal["csv", "svg"] | None = None
+
+
+def parity_report(project: Path, request: JsonDict) -> JsonDict:
+    options = GroupedParity.model_validate(request)
+    return grouped_parity(
+        _read(project, options), options.expected_file_sha256, options.scope,
+        options.evaluation_weights, options.export_format,
+    )
 
 
 def _read(project: Path, source: SavedRegression) -> JsonDict:
