@@ -1472,7 +1472,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
             # Earlier receipts may predate SCF, unit and AIMD binding checks.
-            request_data["ase_label_revision"] = 4
+            request_data["ase_label_revision"] = 5
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

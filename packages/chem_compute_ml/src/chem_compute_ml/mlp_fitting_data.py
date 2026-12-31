@@ -320,9 +320,11 @@ def frame_from_vasp_ionic_health(health, *, source, frame_id, parent_id, traject
 
 def _ase_label_properties(line):
     import numpy as np
-    from ase.io.extxyz import key_val_str_to_dict
+    from chem_compute_core.project_structure_declarations import xyz_header
 
-    info = key_val_str_to_dict(line)
+    # Validate declarations before ASE can overwrite duplicate metadata or
+    # silently interpret non-Cartesian coordinates and non-Å units as Å.
+    info = xyz_header(line)
     # ASE 3.29 set_calc_and_arrays keeps only the upper triangle on conversion
     # to Voigt form. Check the tensor while both triangles still exist.
     if "stress" in info:
@@ -342,6 +344,9 @@ def _ase_label_properties(line):
     for key in ("energy", "force", "stress"):
         if f"{key}_unit" in conventions:
             conventions[f"{key}_units"] = conventions[f"{key}_unit"]
+    # ExtXYZ names the array "forces"; writers may use that literal prefix.
+    # Check every supplied declaration, not just the first matching spelling.
+    conventions["forces_unit"] = conventions["forces_units"] = conventions["force_unit"]
     conventions.update(scf_status={"converged"}, electronic_converged={"true", "1"})
     for key, allowed in conventions.items():
         if key in info:
@@ -368,6 +373,7 @@ def _check_extxyz_provenance(info, binding):
     source = binding.source
     expected = {
         "aimd_frame_id": binding.frame_id,
+        "origin_trajectory_ref": source.origin_trajectory_ref,
         "method_ref": source.method_ref,
         "source_version": source.source_version,
         "energy_reference": source.energy_reference,

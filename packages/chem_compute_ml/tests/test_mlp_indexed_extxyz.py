@@ -66,7 +66,10 @@ def _trajectory(path: Path, frames: int = 141) -> JsonDict:
     single_point: Callable[..., SinglePointCalculator] = SinglePointCalculator
     for index in range(frames):
         atoms = Atoms("NaCl", positions=[[0, 0, 0], [2 + index * 0.001, 0, 0]], pbc=True, cell=[9]*3)
-        atoms.info.update(aimd_frame_id=f"step-{index}", trajectory_id="mother-a", split="train")
+        atoms.info.update(
+            aimd_frame_id=f"step-{index}", trajectory_id="mother-a", split="train",
+            origin_trajectory_ref="mother-a", forces_units="eV/angstrom",
+        )
         force = (index - 40) * 0.001
         atoms.calc = single_point(
             atoms, energy=-index * .02, forces=[[force, 0, 0], [-force, 0, 0]], stress=np.arange(6) * force,
@@ -157,6 +160,9 @@ def test_indexed_extxyz(tmp_path: Path) -> None:
             for binding, i in zip(bad, indices, strict=True):
                 binding["source"]["source_frame_index"] = i
             assert ml(_revision(dict(first, bindings=bad)))["code"] == code
+        wrong_origin = deepcopy(first)
+        wrong_origin["bindings"][0]["source"]["origin_trajectory_ref"] = "renamed-mother"
+        assert ml(_revision(wrong_origin))["code"] == "extxyz_label_provenance_mismatch"
         held = deepcopy(exported["step-140"])
         held.update(frame_id="held", parent_id="other", trajectory_id="other", split="test")
         held["source"]["source_sha256"] = "b" * 64

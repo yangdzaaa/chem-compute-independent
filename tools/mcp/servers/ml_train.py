@@ -142,6 +142,7 @@ def tools() -> list[ToolSpec]:
                 "Use revise_dataset to append, correct or withdraw digest-pinned labels in immutable shards. "
                 "For large ExtXYZ inputs, frames.ase_labels[].select_by_source_index=true reads only"
                 " the binding source_frame_index values, strictly increasing and zero-based in the same pinned file. "
+                "Preserve header origin_trajectory_ref in source and require all declared force units to match eV/Å. "
                 "Revisions validate affected keys against immutable split and source indexes. "
                 "Retry the same revision to restore missing shards or indexes created by that request. "
                 "Fit and validate select explicit frame IDs and fit protects declared holdout groups. "

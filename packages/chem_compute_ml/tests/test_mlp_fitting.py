@@ -538,6 +538,13 @@ def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
     ("dft_source_kind=native_output", "dft_source_kind"),
     ("energy_kind=free_energy", "energy_kind"),
     ("force_units=Ha/bohr", "force_units"),
+    ("force_unit=eV/angstrom forces_units=Ha/bohr", "forces_units"),
+    ("forces_unit=Ha/bohr", "forces_unit"),
+    ("origin_trajectory_ref=other", "origin_trajectory_ref"),
+    ("forces_units=Ha/bohr forces_units=eV/angstrom", "duplicate_extxyz_key:forces_units"),
+    ("origin_trajectory_ref=x origin_trajectory_ref=y", "duplicate_extxyz_key:origin_trajectory_ref"),
+    ("length_unit=bohr", "invalid_extxyz"),
+    ("coordinates=direct", "cartesian_xyz_required"),
     ("energy_units=Ry", "energy_units"),
     ('stress="1 0 0 0 1 0 0 0 1" stress_units=kbar', "stress_units"),
 ])
