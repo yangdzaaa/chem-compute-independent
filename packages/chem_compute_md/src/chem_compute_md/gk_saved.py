@@ -1,4 +1,4 @@
-"""Revisit complete archived Green-Kubo curves, never the displayed page."""
+"""Review complete file-based Green-Kubo curves, never the displayed page."""
 
 import hashlib
 import json
@@ -244,40 +244,17 @@ def review_archives(
         raise ValueError("a positive plateau_tolerance needs plateau_window_ps")
     kind = options["property"]
     rows = []
-    comparable = []
-    conditions = set()
-    histories: dict[str, str] = {}
-    repeated = []
     source_reused = False
     for spec, curve, refs in _archived_runs(resolve, saved, kind):
         source_reused |= spec.get("source_reused", False)
         try:
             t, running = _validate_curve(curve, kind)
             source = curve["current_source" if kind == "conductivity" else "shear_source"]
-            digests = _identities(source)
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ValueError(
                 "expected full measured GK curves with original file provenance"
             ) from exc
         identity = spec["replica_id"]
-        conditions.add(
-            (
-                curve["temperature_k"],
-                curve["volume_nm3"],
-                *(
-                    refs.get(key)
-                    for key in ("topology_ref", "force_field_ref", "method_profile_ref")
-                ),
-                *(
-                    source.get(key)
-                    for key in (
-                        "ordered_charges_sha256",
-                        "ordered_ids_types_sha256",
-                        "system_sha256",
-                    )
-                ),
-            )
-        )
         recorded = {
             key: curve.pop(key)
             for key in ("plateau", "block_uncertainty", "current_decomposition")
@@ -302,20 +279,69 @@ def review_archives(
                 recorded_references={key: refs.get(key) for key in ANALYSIS_REFS},
             )
         )
-        count = 0
-        values = curve["estimate"]
         if window is not None:
             first, last = source["observed_window_ps"]
             rounding = _period_roundoff(
                 dict(first=first, previous=last, count=source["selected_rows"])
             )
             mask = _interval_mask(t, window, "Green-Kubo plateau", rounding)
-            plateau = curve["plateau"] = plateau_statistics(t, running, mask, tolerance)
+            curve["plateau"] = plateau_statistics(t, running, mask, tolerance)
             if paired:
                 curve["paired_helfand"] = _refit_moments(curve, previous, t, mask, window)
+    return summarize_runs(
+        kind,
+        rows,
+        saved.get("independent_replicas", False),
+        archived=True,
+        source_reused=source_reused,
+    )
+
+
+def summarize_runs(
+    kind: str, rows: list[Record], independent: bool, *, archived: bool, source_reused: bool = False
+) -> Record:
+    """Guard both freshly read and replayed replica statistics with the same evidence."""
+    comparable = []
+    conditions = set()
+    histories: dict[str, str] = {}
+    repeated = []
+    samples = 0
+    for row in rows:
+        identity = row["id"]
+        curve = row["result"]
+        refs = row["recorded_references"]
+        source = curve["current_source" if kind == "conductivity" else "shear_source"]
+        try:
+            digests = _identities(source)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("incomplete recorded GK identities") from exc
+        samples += source["selected_rows"]
+        conditions.add(
+            (
+                curve["temperature_k"],
+                curve["volume_nm3"],
+                *(
+                    refs.get(key)
+                    for key in ("topology_ref", "force_field_ref", "method_profile_ref")
+                ),
+                *(
+                    source.get(key)
+                    for key in (
+                        "ordered_charges_sha256",
+                        "ordered_ids_types_sha256",
+                        "system_sha256",
+                        "production_mdp_sha256",
+                    )
+                ),
+            )
+        )
+        t = np.asarray(curve["lag_ps"])
+        count = 0
+        values = curve["estimate"]
+        if plateau := curve.get("plateau"):
             count = plateau["lag_point_count"]
             values = plateau["mean"]
-            t = t[: np.flatnonzero(mask)[-1] + 1]
+            t = t[t <= plateau["lag_bounds_ps"][-1]]
         key = (
             "plateau_mean" if count else "endpoint",
             curve["units"],
@@ -340,8 +366,10 @@ def review_archives(
         replicas=rows,
         replica_count=len(rows),
         evaluated_replicas=len(rows),
-        samples_appended=0,
-        limitations="No new trajectory reads. Stored block errors and decomposition refer only to the original statistic. Independence and equilibration are not verified.",
+        samples_appended=0 if archived else samples,
+        limitations="No new trajectory reads. Stored block errors and decomposition refer only to the original statistic. Independence and equilibration are not verified."
+        if archived
+        else "One measured current per seed. SEM requires independent parent runs and comparable conditions. Neither independence nor equilibrium was verified.",
     )
     if len(rows) == 1:
         return dict(result, replica_summary_status="single_run")
@@ -355,15 +383,15 @@ def review_archives(
         return dict(result, replica_summary_status="reused_signal", repeated_replica_ids=repeated)
     if len(conditions) != 1:
         return dict(result, replica_summary_status="different_recorded_conditions")
-    if not saved.get("independent_replicas"):
+    if not independent:
         return dict(result, replica_summary_status="independence_not_declared")
     reviewed = _replica_summary(result, comparable, [])
-    if window is not None and "replica_summary" in reviewed:
+    if "plateau" in rows[0]["result"] and "replica_summary" in reviewed:
         plateau = rows[0]["result"]["plateau"]
         reviewed["replica_summary"].update(
             plateau_lag_bounds_ps=plateau["lag_bounds_ps"],
             plateau_lag_point_count=plateau["lag_point_count"],
         )
-        if paired:
+        if "paired_helfand" in rows[0]["result"]:
             reviewed["replica_summary"]["paired_helfand"] = _paired_summary(rows)
     return reviewed

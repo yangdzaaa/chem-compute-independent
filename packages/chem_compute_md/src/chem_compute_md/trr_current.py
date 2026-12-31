@@ -171,7 +171,9 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         **info,
         step_clock=clock,
         expected_files_verified=expected is not None,
-        current_history_sha256=hashlib.sha256(np.ascontiguousarray(data[:, 2:], dtype="<f8")).hexdigest(),
+        current_history_sha256=hashlib.sha256(
+            np.ascontiguousarray(data[:, 2:], dtype="<f8")
+        ).hexdigest(),
         ordered_charges_sha256=hashlib.sha256(charges.astype("<f8")).hexdigest(),
         segments=segments,
         volume_nm3=volume,
@@ -198,3 +200,66 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
             for name, values in groups.items()
         }
     return result, evidence
+
+
+def review_collection(
+    file: Callable[[str], Path],
+    collection: JsonDict,
+    options: JsonDict,
+    evaluate: Callable[[str, JsonDict], JsonDict],
+    *,
+    paired: bool,
+) -> JsonDict:
+    """Reduce each collected replica independently, retaining only the lag curves."""
+    from .gk_saved import summarize_runs
+    from .trajectory_state import ANALYSIS_REFS
+    from .transport_properties import paired_helfand
+
+    if set(options) - {
+        "property",
+        "temperature_k",
+        "max_lag",
+        "blocks",
+        "max_sample_gap_ps",
+        "curve_page",
+        "plateau_window_ps",
+        "plateau_tolerance",
+        *ANALYSIS_REFS,
+    }:
+        raise ValueError("trr_collection requires fixed-volume Green-Kubo inputs only")
+    members = collection["replica_results"]
+    parents = collection.get("trajectory_refs", {})
+    seeds = {str(m["seed"]) for m in members}
+    if len(seeds) != len(members) or (parents and set(parents) != seeds):
+        raise ValueError(
+            "require distinct collected seeds and one parent reference per declared seed"
+        )
+    rows = []
+    for member in members:
+        seed = member["seed"]
+        spec = member["trr_current"]
+        if not {"expected_sha256", "expected_last_step", "step_interval"} <= spec.keys():
+            raise ValueError(
+                "use complete collected trr_current entries including expected file digests and step coverage"
+            )
+        signals, source = current_inputs(file, spec)
+        source.update(seed=seed, production_mdp_sha256=member["production_mdp_sha256"])
+        request = dict(options, **signals)
+        request["curve_page"] = {"limit": 1025}
+        curve = evaluate("green_kubo", request)
+        if paired:
+            curve["paired_helfand"] = paired_helfand(request, curve)
+        curve["current_source"] = source
+        rows.append(
+            dict(
+                id=f"seed-{seed}",
+                trajectory_ref=parents.get(str(seed)),
+                status="ok",
+                result=curve,
+                recorded_references={key: options.get(key) for key in ANALYSIS_REFS},
+            )
+        )
+        del request, signals
+    return summarize_runs(
+        "conductivity", rows, collection.get("independent_replicas", False), archived=False
+    )

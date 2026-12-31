@@ -15,6 +15,11 @@ from .msd_report import lag_plot
 from .transport_properties import Record, curve_bounds
 
 
+def _run_label(curve: Record, tag: str) -> str:
+    seed = curve.get("current_source", {}).get("seed")
+    return f"Run {tag} (seed {seed})" if seed is not None else f"Run {tag}"
+
+
 def _running_files(result: Record, curves: list[Record], digest: str) -> list[tuple[str, bytes]]:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
@@ -52,8 +57,8 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
         mean = i >= len(curves)
         tag = "mean" if mean else str(i + 1)
         window = common if mean else bounds[i]
-        label = "Mean (replica SEM)" if mean else f"Run {tag}"
-        if not mean and result.get("replicas"):
+        label = "Mean (replica SEM)" if mean else _run_label(curve, tag)
+        if not mean and result.get("replicas") and not curve.get("current_source", {}).get("seed"):
             member = result["replicas"][i]
             if member.get("archive_sha256") and member.get("id"):
                 label += ": " + member["id"]
@@ -169,7 +174,7 @@ def _helfand_files(curves: list[Record], digest: str) -> list[tuple[str, bytes]]
             datasets.setdefault(key, []).append(
                 dict(
                     dataset_id=f"{component}-{i}" if key else component,
-                    label=f"Run {i}" if key else component,
+                    label=_run_label(curve, str(i)) if key else component,
                     points=points,
                     x_unit="ps",
                     y_unit=unit,

@@ -1,6 +1,7 @@
 """Opt-in measured TRR and matching processed TOP, even with coordinate XTC."""
 
 import hashlib
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -173,6 +174,71 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         assert current["selected_rows"] == 64
         estimates.append(payload["result"]["estimate"])
     np.testing.assert_allclose(estimates[1], 4 * np.asarray(estimates[0]))
+
+    def batch(**options):
+        payload = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_transport_properties",
+                arguments=dict(
+                    project_root=str(work), method="green_kubo", property="conductivity", **options
+                ),
+            )
+        )
+        assert payload["status"] == "ok", str(payload)[:600]
+        return payload["result"]
+
+    common = dict(temperature_k=300, max_lag=8)
+    # A distinct seed is not evidence of an independent parent trajectory.
+    collection = dict(replica_results=rows)
+    observed = batch(**common, trr_collection=collection)
+    assert observed["replica_summary_status"] == "missing_trajectory_ref"
+    assert observed["samples_appended"] == 128
+    np.testing.assert_allclose([r["result"]["estimate"] for r in observed["replicas"]], estimates)
+    declared = collection | dict(
+        trajectory_refs={"7": "parent-a", "9": "parent-b"}, independent_replicas=True
+    )
+    repeated = declared | dict(replica_results=[rows[0], rows[1] | dict(trr_current=first)])
+    assert batch(**common, trr_collection=repeated)["replica_summary_status"] == "reused_signal"
+    paired = dict(paired_helfand=True, plateau_window_ps=[0.02, 0.06])
+    combined = batch(
+        **common,
+        **paired,
+        trr_collection=declared,
+        execute=True,
+        gk_report=dict(destination="review"),
+        curve_page=dict(limit=0),
+    )
+    assert combined["replicas"][0]["result"]["lag_ps"] == []
+    summary = combined["replica_summary"]
+    # Conditional summary only; this synthetic factor-of-two check does not
+    # establish physical independence of the two illustrative currents.
+    expected = np.array([r["result"]["running_estimate"][2:7] for r in observed["replicas"]]).mean(
+        axis=1
+    )
+    np.testing.assert_allclose(summary["mean"], expected.mean(axis=0))
+    np.testing.assert_allclose(summary["sem"], abs(expected[1] - expected[0]) / 2)
+    assert summary["plateau_lag_point_count"] == 5
+    assert summary["paired_helfand"]["replica_count"] == 2
+    for slug in ("gk-jx", "helfand-jx"):
+        plot = json.loads((work / "review" / f"{slug}.plot.json").read_text())
+        assert [d["label"] for d in plot["datasets"][:2]] == ["Run 1 (seed 7)", "Run 2 (seed 9)"]
+    velocity = work / first["paths"][0]
+    hidden = velocity.with_suffix(".offline")
+    velocity.rename(hidden)
+    try:
+        replay = batch(
+            **paired, gk_saved=combined["report"]["gk_saved"] | dict(independent_replicas=True)
+        )
+    finally:
+        hidden.rename(velocity)
+    assert replay["samples_appended"] == 0
+    np.testing.assert_allclose(replay["replica_summary"]["mean"], summary["mean"])
+    np.testing.assert_allclose(
+        replay["replica_summary"]["paired_helfand"]["estimate"]["mean"],
+        summary["paired_helfand"]["estimate"]["mean"],
+    )
+
     for key in ("coordinate", "topology", "paths"):
         with pytest.raises(ValueError, match="SHA-256"):
             current_inputs(work.joinpath, first | {key: rows[1]["trr_current"][key]})

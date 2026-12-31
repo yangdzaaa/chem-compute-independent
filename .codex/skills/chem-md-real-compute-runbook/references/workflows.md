@@ -750,6 +750,10 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 核对每个种子的 `current_plan`，收集和恢复沿用同一设置。完整回收清单通过校验后，`replica_results[].trr_current` 指向同一生产段的最终 GRO、`grompp -pp` 预处理 TOP 与速度 TRR，含实际应保存的末步、时钟和三类文件的 SHA-256。收集清单本身不等于文件已下载；将这些文件置于允许的项目路径，在下例中用对应种子的整个 `trr_current` 替换示例对象，仅按落盘位置更新相对路径，不改哈希。`expected_files_verified` 只说明本地字节匹配该清单。TRR 没有原子标签，需核对同一全体系顺序、力场、电荷、时间交错和固定盒，解析失败时不要改用初始 TOP 或其他种子的 GRO 来绕过检查。
 
+**多副本电导率与复审。** 同次回收 2–16 个已完成种子时，给 `md_analysis_transport_properties` 传 `method="green_kubo"`、`property="conductivity"`、`project_root`、`temperature_k` 和 `max_lag`（1–1024）。用 `trr_collection.replica_results` 直接接收上游的 `replica_results` 数组，不再传单个 `trr_current`。每个种子的文件必须在允许的项目路径，保留原文件哈希、时钟、末步和 `production_mdp_sha256`。逐种子处理，不在副本之间拼接电流。可另给 `plateau_window_ps`；比较同窗 Einstein–Helfand 时再加 `paired_helfand=true` 并保留至少三个实际滞后点。
+
+默认只看各自曲线。确认同条件独立重复后，在 `trr_collection` 内加 `"independent_replicas":true,"trajectory_refs":{"7":"parent-a","9":"parent-b"}`（键是实际种子号，值是稳定的母轨迹标识）。不同种子号不证明独立；共享源、信号重复、条件或积分网格不符时不给汇总误差。显式给 `execute=true`、`gk_report` 发布，复查时传 `report.gk_saved`，不再传 `trr_collection` 或原轨迹。复查仅对原始存档的总电流积分与已保存的配对矩重选窗口，不从总量反推分组估计。
+
 **用 GROMACS 速度轨迹计算电导率。** `trr_current` 逐帧读取周期 TRR 的原始速度（nm/ps），从对应 GRO 和已预处理的独立 TOP 复核原子顺序、逐粒子电荷及整体电中性。TRR 没有元素或原子名；仅当你确认它与这份拓扑同序且为全体系时传 `same_atom_order=true`。不要求坐标块，不从坐标差分猜速度；仅含坐标的 XTC、TRR 均不适用。下例是两段合成数据，每 5 步存一次速度，步长 0.002 ps，首尾有一处重合；短窗仅供单位核对。
 
 ```json mcp=md_analysis_transport_properties case=trr_current
@@ -804,7 +808,7 @@ Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的
 
 如果每份报告都保存了完整 EH 矩，复查时可另给 `paired_helfand=true` 和 `plateau_window_ps`，无需再给 `max_lag`。只重拟合总量，不能从总量反推原分组或分块误差。`paired-estimates.csv` 按请求顺序列出每份报告实际使用的窗口、估计和差值。仅在满足下方副本条件时，`replica_summary.paired_helfand.estimate_minus_green_kubo` 给出逐副本先相减、再统计的均值与标准误，不是两种方法标准误的平方和开根号。未存矩的报告可去掉 `paired_helfand` 单独复查 GK。
 
-对于 `shear_xvg.runs` 生成的多副本报告，或已复查并另存的 `gk_saved` 比较报告，直接将 `report.gk_saved` 作为新的 `gk_saved` 参数。旧报告也可用 `gk_saved.ensemble` 给单个 `analysis.json` 相对路径 `path` 和对应 `sha256`，不再按副本拆表。单条多段剪切记录仍用 `gk_saved.runs`。工具检查各段实测范围、边界去重数、总样本数与积分曲线；每条使用原始副本和母轨迹标识，完整的旧平台统计与新计算分开。不从均值曲线恢复单个副本，也不支持缺原文件来源的纯流状态拼成的报告。
+对于 `shear_xvg.runs` 或 `trr_collection` 生成的多副本报告，或已复查并另存的 `gk_saved` 比较报告，直接将 `report.gk_saved` 作为新的 `gk_saved` 参数。旧报告也可用 `gk_saved.ensemble` 给单个 `analysis.json` 相对路径 `path` 和对应 `sha256`，不再按副本拆表。单条多段剪切记录仍用 `gk_saved.runs`。工具检查各段实测范围、边界去重数、总样本数与积分曲线；每条使用原始副本和母轨迹标识，完整的旧平台统计与新计算分开。不从均值曲线恢复单个副本，也不支持缺原文件来源的纯流状态拼成的报告。
 
 默认逐条复查。仅当确知是同一条件下的独立重复时，才给每行不同的母轨迹标识 `trajectory_ref` 并设 `gk_saved.independent_replicas=true`。同一轨迹裁出的多个时间窗仍是一个来源。已见来源复用、条件或积分网格不符，不给合并误差；未检出重复不等价于已证明独立。`replica_summary.sem` 是各副本取值之间的标准误，图中误差是逐滞后副本间标准误，均不是重叠时间原点的误差。
 

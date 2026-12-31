@@ -151,6 +151,22 @@ def tools() -> list[ToolSpec]:
         "max_step_gap": {"type": "integer", "minimum": 1},
         "first_step": {"type": "integer", "description": "Optional expected first stored frame before discard. Reject loss of an initial segment."},
     }, required=["dt_ps", "origin_ps", "max_step_gap"])
+    trr_current = object_schema({
+        "coordinate":{"type":"string"}, "topology":{"type":"string"},
+        "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+        "step_clock":step_clock,
+        "same_atom_order":{"const":True},
+        "step_interval":{"type":"integer","minimum":1},
+        "expected_sha256":object_schema({
+            "coordinate":digest,"topology":digest,
+            "paths":{"type":"array","minItems":1,"maxItems":32,"items":digest},
+        },required=["coordinate","topology","paths"]),
+        "by_molecule_type":{"type":"boolean","description":"Also sum currents by TOP molecule type, 2-32 types, at most 1 million type-frame vectors. Group auto terms are not single-ion self terms."},
+        "expected_last_step":{"type":"integer"},
+        "production_start_ps":{"type":"number","minimum":0},
+    },required=["coordinate","topology","paths","step_clock","same_atom_order"]) | {
+        "description":"Conductivity from all fixed atomic charges and measured periodic TRR velocities. A completed GROMACS pipeline with collect_current provides per-seed trr_current including ordered file digests. Confirm full-system GRO and preprocessed TOP order. Uniform steps, fixed box, up to 250000 unique observations and one matching overlap per boundary."
+    }
     surface = object_schema({
         "axes": {"type": "array", "minItems": 2, "maxItems": 2, "items": object_schema({
             "name": {"type": "string", "minLength": 1, "description": "CV name or exact COLVAR column."},
@@ -830,12 +846,12 @@ def tools() -> list[ToolSpec]:
                     "ensemble":object_schema({"path":{"type":"string","minLength":1},"sha256":digest},required=["path","sha256"]),
                     "independent_replicas":{"type":"boolean"},
                 }) | {"oneOf":[{"required":["runs"]},{"required":["ensemble"]}],
-                    "description":"Review complete single-run analysis.json files or one ensemble from a multi-run shear_xvg or gk_saved report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
+                    "description":"Review complete single-run analysis.json files or one ensemble from a multi-run shear_xvg, trr_collection or gk_saved report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
                 },
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current or trr_current (explicit max_lag <=1024) or gk_stream_states or gk_saved to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current, trr_collection or trr_current (explicit max_lag <=1024) or gk_stream_states or gk_saved to a new project directory. Requires execute=true. curve_page limits the reply only."
                 },
                 "lammps_current":object_schema({
                     **dump_segment,
@@ -847,21 +863,17 @@ def tools() -> list[ToolSpec]:
                 },required=[*dump_segment,"particles"]) | {
                     "description":"Charge current from fixed-cell LAMMPS dump all custom id type x y z q vx vy vz. Copy trajectory, native and expected_last_step per project segment. Declare full system atom count. Up to 5 million particle records and 250000 unique samples; real dt in fs, metal dt in ps."
                 },
-                "trr_current":object_schema({
-                    "coordinate":{"type":"string"}, "topology":{"type":"string"},
-                    "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
-                    "step_clock":step_clock,
-                    "same_atom_order":{"const":True},
-                    "step_interval":{"type":"integer","minimum":1},
-                    "expected_sha256":object_schema({
-                        "coordinate":digest,"topology":digest,
-                        "paths":{"type":"array","minItems":1,"maxItems":32,"items":digest},
-                    },required=["coordinate","topology","paths"]),
-                    "by_molecule_type":{"type":"boolean","description":"Also sum currents by TOP molecule type, 2-32 types, at most 1 million type-frame vectors. Group auto terms are not single-ion self terms."},
-                    "expected_last_step":{"type":"integer"},
-                    "production_start_ps":{"type":"number","minimum":0},
-                },required=["coordinate","topology","paths","step_clock","same_atom_order"]) | {
-                    "description":"Conductivity from all fixed atomic charges and measured periodic TRR velocities. A completed GROMACS pipeline with collect_current provides per-seed trr_current including ordered file digests. Confirm full-system GRO and preprocessed TOP order. Uniform steps, fixed box, up to 250000 unique observations and one matching overlap per boundary."
+                "trr_current":trr_current,
+                "trr_collection":object_schema({
+                    "replica_results":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
+                        "seed":{"type":"integer","minimum":1},"exit_code":{"const":0},
+                        "production_mdp_sha256":digest,"trr_current":trr_current | {
+                            "required":[*trr_current["required"],"expected_sha256","step_interval","expected_last_step"]},
+                    },required=["seed","exit_code","production_mdp_sha256","trr_current"])},
+                    "trajectory_refs":{"type":"object","additionalProperties":{"type":"string","minLength":1,"pattern":r"\S"}},
+                    "independent_replicas":{"type":"boolean"},
+                },required=["replica_results"]) | {
+                    "description":"Pass 2-16 successful collect_current replica_results. Fresh per-seed Green-Kubo curves; no pooling unless independent_replicas and distinct parent trajectory_refs keyed by seed are supplied. Optional paired_helfand."
                 },
                 "lammps_shear":object_schema({
                     **lammps_receipt, "lammps_restarts":lammps_restarts,
@@ -932,6 +944,8 @@ def tools() -> list[ToolSpec]:
                 **refs,
             }, required=["method","property"]) | {"oneOf": [
                 {"properties":{"method":{"const":"green_kubo"}},"required":["project_root","gk_saved"]},
+                {"properties":{"property":{"const":"conductivity"},"method":{"const":"green_kubo"}},
+                 "required":["temperature_k","project_root","max_lag","trr_collection"]},
                 {"properties":{"property":{"const":"conductivity"}},
                  "required":["temperature_k","project_root","max_lag"],
                  "oneOf":[{"required":["trr_current"]},{"required":["lammps_current"]}],
@@ -1791,21 +1805,22 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     spec = options.pop("shear_xvg", None)
     lammps = options.pop("lammps_shear", None)
     trr = options.pop("trr_current", None)
+    collection = options.pop("trr_collection",None)
     dump = options.pop("lammps_current", None)
     saved = options.pop("gk_saved", None)
     paired = options.pop("paired_helfand", False)
     if paired and (
-        method != "green_kubo" or not (spec or lammps or trr or dump or saved)
+        method != "green_kubo" or not (spec or lammps or trr or collection or dump or saved)
         or (spec and "runs" in spec) or options.get("variable_volume")
         or "plateau_window_ps" not in options
         or (not saved and not 2 <= options.get("max_lag", 0) <= 1024)
         or {"fit_start_ps", "fit_end_ps", "gk_stream_state", "gk_stream_states"}.intersection(options)
     ):
         raise ValueError("paired_helfand needs plateau_window_ps as the only fit window, and a fixed-volume GK file source (max_lag 2-1024) or gk_saved archives with paired moments")
-    if saved and (method != "green_kubo" or spec or lammps or trr or dump):
+    if saved and (method != "green_kubo" or spec or lammps or trr or collection or dump):
         raise ValueError("review saved Green-Kubo archives without new trajectory sources")
-    if (lammps or trr or dump) and (
-        spec or sum(map(bool, (lammps, trr, dump))) != 1 or (lammps and method != "green_kubo")
+    if (lammps or trr or collection or dump) and (
+        spec or sum(map(bool, (lammps, trr, collection, dump))) != 1 or ((lammps or collection) and method != "green_kubo")
         or options.get("property") != ("viscosity" if lammps else "conductivity")
         or not 1 <= options.get("max_lag",0) <= 1024
         or options.get("variable_volume")
@@ -1813,7 +1828,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             "current_contributors","observable_unit","flux_unit"}.intersection(options)
     ):
         raise ValueError("use one fixed-volume source, LAMMPS shear (Green-Kubo) or TRR/LAMMPS current, max_lag <= 1024")
-    supplied = bool(spec or lammps or trr or dump or saved)
+    supplied = bool(spec or lammps or trr or collection or dump or saved)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
     if bool(project) != bool(report or supplied):
@@ -1831,10 +1846,15 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             raise ValueError("Green-Kubo destination_already_exists") from exc
         page = options.get("curve_page", {"limit":128} if supplied else None)
         options["curve_page"] = {"limit":1025}
-    if saved and paths is not None:
-        from chem_compute_md.gk_saved import review_archives
+    if (saved or collection) and paths is not None:
+        if collection:
+            from chem_compute_md.trr_current import review_collection
 
-        result = review_archives(paths.file, saved, options, paired=paired)
+            result = review_collection(paths.file, collection, options, analyze_transport, paired=paired)
+        else:
+            from chem_compute_md.gk_saved import review_archives
+
+            result = review_archives(paths.file, saved, options, paired=paired)
         if destination is None:
             from chem_compute_md.gk_report import page_curves
 
@@ -1880,7 +1900,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         from chem_compute_md.gk_report import write_gk_report
 
         write_gk_report(destination,result,readiness,page)
-        if paths is not None and result.get("replicas") and (saved or (spec and "runs" in spec)):
+        if paths is not None and result.get("replicas") and (saved or collection or (spec and "runs" in spec)):
             archive = destination / "analysis.json"
             if archive.stat().st_size <= 32 * 1024**2:
                 result["report"]["gk_saved"] = dict(ensemble=dict(
