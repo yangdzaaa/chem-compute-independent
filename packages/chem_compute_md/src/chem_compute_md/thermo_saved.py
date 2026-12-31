@@ -1,0 +1,195 @@
+"""Compare reported thermo means on native windows, never pooling traces or errors."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+from chem_compute_core.runtime_support import JsonDict
+from chem_compute_core.scientific_plot import ScientificPlot
+from chem_compute_core.scientific_plot_render import render_plot
+
+from .aimd_sampling_export import _write_new_bundle
+from .bias_report import _style
+from .interface_report import saved_results
+
+# Native columns and *reported* units; readers already convert real pressure to bar.
+_FIELDS = {
+    "pressure_bar": {
+        "openmm": ("pressure_bar", "bar"),
+        "lammps": ("Press", "bar"),
+        "gromacs": ("Pressure", "bar"),
+    },
+    "temperature_k": {
+        "openmm": ("temperature_k", "K"),
+        "lammps": ("Temp", "K"),
+        "gromacs": ("Temperature", "K"),
+    },
+    "volume_nm3": {"openmm": ("volume_nm3", "nm³"), "gromacs": ("Volume", "nm^3")},
+    "density_kg_m3": {"gromacs": ("Density", "kg/m^3")},
+}
+
+
+def _series(row: JsonDict, source: JsonDict, label: str, engine: str) -> JsonDict:
+    diagnostics = row["sampling_diagnostics"]
+    estimates = diagnostics.get("series") or [{}]
+    estimate = estimates[0]
+    available = estimate.get("status") == "estimated"
+    if available and not (
+        len(estimates) == 1
+        and estimate["label"] == source["column"]
+        and diagnostics["sample_count"] == row["row_count"]
+        and estimate["mean"] == row["mean"]
+    ):
+        raise ValueError("inconsistent saved sampling diagnostics")
+    start, end = row["time_range_ps"]
+    return dict(
+        label=label,
+        engine=engine,
+        seed=row.get("seed"),
+        column=source["column"],
+        unit=source["unit"],
+        start_ps=start,
+        end_ps=end,
+        row_count=row["row_count"],
+        mean=row["mean"],
+        correlated_sem=estimate["correlated_sem"] if available else None,
+        effective_sample_count=estimate["effective_sample_count"] if available else None,
+        unavailable_reason=None if available else estimate.get("reason", diagnostics.get("reason")),
+        source_manifest_sha256=row["manifest_sha256"],
+    )
+
+
+def compare(
+    resolve: Callable[[str], Path], saved: list[JsonDict], column: str, destination: Path | None
+) -> JsonDict:
+    if column not in _FIELDS:
+        raise ValueError(
+            "compare reported pressure_bar, temperature_k, volume_nm3 or density_kg_m3 only"
+        )
+    if len({s["label"] for s in saved}) != len(saved):
+        raise ValueError("require distinct thermo labels")
+    conditions = []
+    series: list[JsonDict] = []
+    for spec, source in zip(saved, saved_results(saved, resolve, kind="thermo"), strict=True):
+        engines = [
+            key
+            for key, field in (
+                ("openmm", "replicas"),
+                ("lammps", "lammps_runs"),
+                ("gromacs", "gromacs_energy"),
+            )
+            if field in source
+        ]
+        if len(engines) != 1 or _FIELDS[column].get(engines[0]) != (
+            source.get("column"),
+            source.get("unit"),
+        ):
+            raise ValueError("incompatible saved thermo column, unit or source")
+        engine = engines[0]
+        try:
+            runs = source.get("replicas", [source])
+            if not 1 <= len(runs) <= 8:
+                raise ValueError("require 1-8 saved runs per report")
+            series.extend(_series(run, source, spec["label"], engine) for run in runs)
+            conditions.append(
+                dict(
+                    **spec,
+                    engine=engine,
+                    mean=source["mean"],
+                    run_count=len(runs),
+                    replica_sem=source.get("replica_sem") if engine == "openmm" else None,
+                )
+            )
+        except (TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise ValueError("incomplete saved thermo summary") from exc
+    for item in conditions:
+        item["difference_from_first"] = item["mean"] - conditions[0]["mean"]
+    result: JsonDict = dict(
+        status="ok",
+        column=column,
+        unit=series[0]["unit"].replace("³", "^3"),
+        conditions=conditions,
+        series=series,
+        scope="Descriptive differences between original report means only. No shared window or independent lineage assumed. Verify conditions and observable definitions. Within-run SEM assumes stationarity. OpenMM replica SEM from original reports assumes independent seeds and is not a within-run error. No data pooled.",
+        scientific_qualification_passed=False,
+    )
+    encoded = json.dumps(result, allow_nan=False, sort_keys=True).encode()
+    if destination:
+        result["report"] = _publish(result, encoded, destination)
+    return result
+
+
+def _publish(result: JsonDict, encoded: bytes, destination: Path) -> JsonDict:
+    rows = result["series"]
+    table = io.StringIO(newline="")
+    writer = csv.DictWriter(table, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    data = table.getvalue().encode()
+    points: list[JsonDict] = []
+    ticks = {}
+    for position, group in enumerate(result["conditions"], 1):
+        ticks[position] = group["label"]
+        runs = [s for s in rows if s["label"] == group["label"]]
+        for j, row in enumerate(runs):
+            offset = 0.6 * ((j + 0.5) / len(runs) - 0.5)
+            points.append(
+                dict(
+                    point_id=f"row-{len(points)}",
+                    x=position + offset,
+                    y=row["mean"],
+                    error=row["correlated_sem"],
+                )
+            )
+    plot = ScientificPlot.model_validate(
+        dict(
+            figure_id="thermo-comparison",
+            title="Run means and available within-run SEM",
+            kind="scatter",
+            x_axis=dict(
+                label="Report (runs offset)", tick_labels=ticks, bounds=[0.5, len(ticks) + 0.5]
+            ),
+            y_axis=dict(
+                label=result["column"].split("_", 1)[0].capitalize(),
+                unit=result["unit"],
+            ),
+            datasets=[
+                dict(
+                    dataset_id="means",
+                    label="Run means",
+                    y_unit=result["unit"],
+                    points=points,
+                    source=dict(
+                        engine="md_analysis_energy_table",
+                        source_sha256=hashlib.sha256(data).hexdigest(),
+                        source_ref=dict(file="means.csv"),
+                        data_note="Offset by run within each report. Missing errors are unavailable, not zero. No across-run SEM shown.",
+                    ),
+                    style=dict(marker="circle", marker_size_pt=6, width_pt=1.2),
+                )
+            ],
+            style=_style(),
+        )
+    )
+    manifest: JsonDict = dict(
+        schema_version="chem.compute.md.thermo-comparison.v1",
+        file_sha256={},
+        qualification="not_evaluated",
+    )
+    files = [
+        ("analysis.json", encoded),
+        ("means.csv", data),
+        ("thermo.plot.json", plot.model_dump_json().encode()),
+        ("thermo.png", render_plot(plot, dpi=160)),
+    ]
+    path = Path(_write_new_bundle(destination, files, manifest))
+    return dict(
+        **manifest,
+        manifest_path=str(path),
+        manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )

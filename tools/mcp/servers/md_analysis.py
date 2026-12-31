@@ -557,6 +557,12 @@ def tools() -> list[ToolSpec]:
                     }, required=["destination"]) | {
                         "description":"OpenMM, LAMMPS or GROMACS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
+                    "thermo_saved":{"type":"array","minItems":2,"maxItems":6,
+                        "items":object_schema({
+                            "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,11}$"},
+                            "path":{"type":"string","minLength":1},"sha256":digest,
+                        },required=["label","path","sha256"]),
+                        "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. Optional thermo_report saves summary CSV and editable scatter."},
                     "openmm_production": object_schema({
                         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
                         "temperature":object_schema({
@@ -1443,7 +1449,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
     report = arguments.get("thermo_report")
-    engines = {"openmm_production", "lammps_production", "gromacs_energy"}.intersection(arguments)
+    engines = {"openmm_production", "lammps_production", "gromacs_energy", "thermo_saved"}.intersection(arguments)
     if len(engines) > 1:
         raise ValueError("choose one thermo engine")
     production = bool(engines)
@@ -1461,7 +1467,13 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             raise ValueError("thermo destination_already_exists") from exc
         if destination and (destination.parent != paths.root or destination.name.startswith("seed-")):
             raise ValueError("thermo_report requires a new non-seed directory under the run root")
-        if "gromacs_energy" in arguments:
+        if "thermo_saved" in arguments:
+            from chem_compute_md.thermo_saved import compare
+
+            if "production_start_ps" in arguments:
+                raise ValueError("thermo_saved retains archived windows; cannot recut without raw observations")
+            result = compare(paths.file, arguments["thermo_saved"], column, destination)
+        elif "gromacs_energy" in arguments:
             from chem_compute_md.gromacs_thermo import summarize as summarize_gromacs
 
             result = summarize_gromacs(

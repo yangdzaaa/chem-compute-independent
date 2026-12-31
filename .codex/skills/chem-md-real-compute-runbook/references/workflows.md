@@ -1023,6 +1023,12 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
+#### 比较已保存的生产时序报告
+
+没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3`（OpenMM、GROMACS）和 `density_kg_m3`（GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。
+
+读 `series` 中每条时序的原始时窗、均值、有效样本数和考虑自相关的均值标准误；缺估计不是零。加 `"execute":true,"thermo_report":{"destination":"contrast"}` 写出逐条 `means.csv`、可编辑散点与 PNG，同一组各点横向错开以免遮挡，误差棒仅表示该条时序的标准误。`conditions` 给原报告均值和对首份报告的描述性差值；OpenMM 原报告中的跨种子标准误单列。不同时间窗可来自同一轨迹，不能计作独立重复，不能重切时窗、合并样本或由差值断言显著。核对系综、体系大小及引擎的压力与温度定义。
+
 #### 复核 GROMACS 生产段的能量和温压
 
 使用 `md_engine_gromacs_run`（`operation=analyze`、`analysis_kind=energy`）成功后，先回收 `analysis_result.output_path` 的原始 XVG，再把 `analysis_result.thermo_inputs` 传给 `md_analysis_energy_table`，补上本地项目根 `path`。如果使用数字、组合或非标准菜单选择，须另给单个支持的 `column`；命名选择也须与实际图例、单位一致。移动到项目子目录后只调整条目中的相对路径。工具会核验 XVG 的 `expected_sha256`；`source_edr_sha256` 留存上游 EDR 来源，不代表重新读过 EDR，也不表示远端文件已自动下载。

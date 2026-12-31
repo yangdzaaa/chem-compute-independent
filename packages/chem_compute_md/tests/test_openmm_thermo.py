@@ -127,6 +127,36 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 selected = raw[5:, 3] * 2 / (9 * 0.00831446261815324)
                 assert [p["y"] for p in dataset["points"]] == pytest.approx(selected)
                 assert run["mean"] == pytest.approx(selected.mean())
+            full = await request(
+                receipt | dict(execute=True, thermo_report=dict(destination="all"))
+            )
+            comparison = await request(
+                dict(
+                    path=str(root),
+                    column="temperature_k",
+                    thermo_saved=[
+                        dict(
+                            label=tag,
+                            path=f"{tag}/analysis.json",
+                            sha256=data["report"]["file_sha256"]["analysis.json"],
+                        )
+                        for tag, data in [("all", full), ("review", published)]
+                    ],
+                )
+            )
+            assert len(comparison["series"]) == 4 and "replica_sem" not in comparison
+            assert comparison["conditions"][0]["replica_sem"] == measured["replica_sem"]
+            for i, row in enumerate(comparison["series"]):
+                assert row["row_count"] == (40 if i < 2 else 35)
+                assert (
+                    row["source_manifest_sha256"] == measured["replicas"][i % 2]["manifest_sha256"]
+                )
+                assert (
+                    row["correlated_sem"]
+                    == (full if i < 2 else published)["replicas"][i % 2]["sampling_diagnostics"][
+                        "series"
+                    ][0]["correlated_sem"]
+                )
             await request(report, error="already_exists")
             await request(
                 report | dict(thermo_report=dict(destination="seed-11/extra")), error="non-seed"

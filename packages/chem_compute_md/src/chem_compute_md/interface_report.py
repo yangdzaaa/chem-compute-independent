@@ -21,18 +21,20 @@ from .interface_profile_statistics import Record, capture_profile, summarize
 _LIMIT = 32 * 1024**2
 
 
-def saved_results(saved: list[Record], resolve: Callable[[str], Path]) -> list[Record]:
+def saved_results(
+    saved: list[Record], resolve: Callable[[str], Path], *, kind: str = "profile"
+) -> list[Record]:
     rows = []
     for source in saved:
         with resolve(source["path"]).open("rb") as stream:
             data = stream.read(_LIMIT + 1)
         if len(data) > _LIMIT:
-            raise ValueError("saved interface profile exceeds 32 MiB")
+            raise ValueError(f"saved {kind} exceeds 32 MiB")
         if hashlib.sha256(data).hexdigest() != source["sha256"]:
-            raise ValueError("saved profile SHA-256 mismatch")
+            raise ValueError(f"saved {kind} SHA-256 mismatch")
         raw = json.loads(data)
         if not isinstance(raw, dict) or not isinstance(raw.get("result", raw), dict):
-            raise ValueError("expected saved md_analysis_interface result")
+            raise ValueError(f"expected saved {kind} result")
         rows.append(raw.get("result", raw))
     return rows
 
