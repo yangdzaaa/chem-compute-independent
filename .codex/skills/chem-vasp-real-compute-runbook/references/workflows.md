@@ -679,7 +679,9 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 
 本地 `source_dir` 缺图像目录时先查 `collection_issues_by_image`，按原编号补齐。文件读取失败时检查 `failed_file`、`file_issue` 和 `missing_files`（相对路径）。缺端点 POSCAR 会使回执为 `partial`，不丢弃独立可读的内部像记录；端点不要求 OUTCAR 或 OSZICAR。多余数字目录、远端身份核对和续算检查不放宽。
 
-先看 `image_review`。对最近对齐的单像力表，`electronic_failure_images` 表示末轮电子迭代明确失败，`electronic_unconfirmed_images` 表示无确认记录。前者保留原始能量和力但不排能量峰；后者仍可看采样趋势。检查已结束但无离子停止标志的 `closed_without_ionic_stop`，以及各像最近可读步中力未低于负 EDIFFG 目标的 `at_or_above_force_target`（无力目标时为空值）。`newer_cycle_images` 说明力表后还有更新的迭代迹象，不代表仍在运行。
+先看 `structure_review`。核对各像 POSCAR 的元素顺序、选择性冻结和固定晶胞；`conflicting_images` 按像号列出与 `reference_image` 的差异。若有明确冲突，保留单像读数，不跨图像给出峰值或整带力判定。同元素的逐原子映射不能仅凭元素顺序证明。端点未读到时查看 `collection_issues_by_image` 或 `unreadable_images`；独立的内部读数仍可查看。
+
+再看 `image_review`。对最近对齐的单像力表，`electronic_failure_images` 表示末轮电子迭代明确失败，`electronic_unconfirmed_images` 表示无确认记录。前者保留原始能量和力但不排能量峰；后者仍可看采样趋势。检查已结束但无离子停止标志的 `closed_without_ionic_stop`，以及各像最近可读步中力未低于负 EDIFFG 目标的 `at_or_above_force_target`（无力目标时为空值）。`newer_cycle_images` 说明力表后还有更新的迭代迹象，不代表仍在运行。
 
 `internal_energy_profile.relative_energy_ev_by_image` 单位 eV，只比较齐全且同一步的内部像，以其中最低的 OSZICAR F 为零，不是相对于初态的势垒。即使 `electronic_markers_complete` 为真也要另查离子停止和路径资格；最高像不是已确认的过渡态。
 

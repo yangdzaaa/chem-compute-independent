@@ -258,6 +258,32 @@ def test_profile_separates_peak_energy_from_force_and_ionic_stop(band, monkeypat
                 assert partial["force_ratio"] is None
             else:
                 assert partial["internal_energy_profile"]["highest_internal_images"] == ["02"]
+        # Low optimizer force and a clean stop are not a band comparison
+        # when a POSCAR from another mapping or simulation enters the collection.
+        second.write_text(other.replace(END, stop + END))
+        for msg, (target, old, new, issue) in enumerate((
+            ("02", "H O", "O H", "species_order"),
+            ("01", "F F F", "T T T", "selective_dynamics"),
+            ("03", "10 0 0", "11 0 0", "lattice"),
+        ), 20):
+            path = band / target / "POSCAR"
+            raw = path.read_text()
+            path.write_text(raw.replace(old, new))
+            mixed = call_mcp_tool(proc, "chem_compute_call_tool", request, msg)["result"]
+            path.write_text(raw)
+            assert mixed["status"] == "partial"
+            assert mixed["structure_review"]["conflicting_images"] == {target: [issue]}
+            assert mixed["structure_review"]["reference_image"] == "00"
+            assert not mixed["internal_energy_profile"]["highest_internal_images"]
+            assert mixed["ionic_stop_review"]["optimizer_below_force_threshold"] is None
+            assert not mixed["ionic_stop_review"]["all_terminal_accuracy_markers_aligned"]
+            assert mixed["images"][1]["optimizer_max_ev_per_ang"] == .01
+            assert mixed["images"][1]["energy_ev"] == -1.5
+        recovered = call_mcp_tool(proc, "chem_compute_call_tool", request, 23)["result"]
+        assert recovered["status"] == "ok"
+        assert recovered["internal_energy_profile"]["highest_internal_images"] == ["02"]
+        assert recovered["ionic_stop_review"]["all_terminal_accuracy_markers_aligned"]
+        assert not recovered["structure_review"]["same_element_mapping_verified"]
     assert data["status"] == "ok", data.get("blockers")
     assert data["peak_images"] == ["01"]
     assert data["peak_images_metric"] == "optimizer_max_ev_per_ang"
@@ -317,3 +343,19 @@ def test_review_electronic_markers_are_scoped_to_last_matched_iteration(band):
     assert pending["internal_energy_profile"]["ionic_step"] == 2
     (band / "INCAR").write_text("IMAGES=2; EDIFFG=0.005\n")
     assert diagnose_band(read_band(band))["image_review"]["at_or_above_force_target"] is None
+
+def test_diagnostic_fixed_cell_check_respects_explicit_variable_cell_and_missing_data(band):
+    _setup(band)
+    path = band / "02/POSCAR"
+    path.write_text(path.read_text().replace("10 0 0", "11 0 0"))
+    assert diagnose_band(read_band(band))["status"] == "partial"
+    (band / "INCAR").write_text("IMAGES=2; LNEBCELL=.TRUE.\n")
+    variable = diagnose_band(read_band(band))
+    assert not variable["structure_review"]["fixed_cell_checked"]
+    assert not variable["structure_review"]["conflicting_images"]
+    assert variable["status"] == "ok"
+    (band / "03/POSCAR").write_text("incomplete\n")
+    broken = diagnose_band(read_band(band))
+    assert broken["structure_review"]["unreadable_images"] == ["03"]
+    assert broken["status"] == "partial"
+    assert broken["internal_energy_profile"]["highest_internal_images"] == ["01", "02"]

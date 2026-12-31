@@ -2,7 +2,9 @@
 import hashlib
 import io
 import math
+from collections.abc import Callable
 from itertools import pairwise
+from typing import TYPE_CHECKING, Any
 
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
@@ -10,13 +12,19 @@ from chem_compute_vasp.neb_band_reader import tangent_projection
 from chem_compute_vasp.neb_progress import electronic_stop
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
+if TYPE_CHECKING:
+    from ase import Atoms
 
-def _structure(text):
+    Structure = tuple[Atoms, tuple[tuple[bool, bool, bool], ...]]
+
+
+def _structure(text: str) -> "Structure":
     import numpy as np
     from ase.io.vasp import read_vasp_configuration
 
     mask = poscar_mask_text(text, project_lattice=True)
-    atoms = read_vasp_configuration(io.StringIO(text))
+    read: Callable[[io.StringIO], Atoms] = read_vasp_configuration
+    atoms = read(io.StringIO(text))
     if (len(atoms) != len(mask) or not np.isfinite(atoms.positions).all()
             or not np.isfinite(atoms.cell.array).all() or atoms.cell.volume <= 0):
         raise ValueError("neb_geometry_invalid")
@@ -61,7 +69,7 @@ def restart_path(snapshot, expected_step):
             atoms, mask = _structure(row[source])
             if mask != flags:
                 raise ValueError("neb_restart_constraint_mismatch:"+image)
-            if (atoms.get_chemical_symbols() != reference.get_chemical_symbols()
+            if (not np.array_equal(atoms.numbers, reference.numbers)
                     or not np.allclose(atoms.cell.array, reference.cell.array, rtol=0, atol=1e-8)):
                 raise ValueError("neb_restart_atom_order_or_cell_mismatch:"+image)
             if fixed:
@@ -116,11 +124,11 @@ def _table(text, width, count):
     return rows
 
 
-def _project(row, image, tags, top_atoms):
+def _project(row, image, tags, top_atoms, structure):
     # Standard NEB: F + (spring_parallel - F_parallel) * unit_tangent.
     # Never infer CI or DNEB contributions from the standard projection.
     frame = image["frame"]
-    atoms, mask = _structure(image["poscar"])
+    atoms, mask = structure
     forces = _table(frame.partition("\n")[2], 6, len(atoms))
     row["raw_max_ev_per_ang"] = max(math.hypot(*f) for f in forces)
     if any(tags.get(k, "").strip(".").upper().startswith("T") for k in ("LCLIMB", "LDNEB", "LNEBCELL")):
@@ -188,7 +196,7 @@ def _aligned_history(rows):
     return aligned
 
 
-def _site_moments(rows, images, tags, selected, limit):
+def _site_moments(rows, images, tags, selected, limit, structures, comparable):
     unsupported = any(tags.get(k, "").strip(".").upper().startswith("T") for k in ("LNONCOLLINEAR", "LSORBIT"))
     summary = dict(observed_images=[], missing_images=[], largest_step_change=None, largest_neighbor_change=None)
 
@@ -211,13 +219,12 @@ def _site_moments(rows, images, tags, selected, limit):
             summary["missing_images"].append(image_id)
             previous = None
             continue
-        try:
-            symbols = _structure(image["poscar"])[0].get_chemical_symbols()
-        except (ValueError, IndexError, ArithmeticError, OSError, KeyError):
+        if image_id not in structures:
             local["status"] = "invalid_structure"
             summary["missing_images"].append(image_id)
             previous = None
             continue
+        symbols = structures[image_id][0].get_chemical_symbols()
         steps = [h["step"] for h in row["history"]]
         tables = [image.get("moments", {}).get(str(step)) for step in steps]
         tables = [t if t and len(t) == len(symbols) else None for t in tables]
@@ -228,7 +235,7 @@ def _site_moments(rows, images, tags, selected, limit):
             local["status"] = "observed"
             summary["observed_images"].append(image_id)
             compare("largest_step_change", symbols, prior, current, image_id=image_id, steps=steps[-2:])
-            if previous and previous[1] == steps[-1] and previous[2] == symbols:
+            if comparable and previous and previous[1] == steps[-1] and previous[2] == symbols:
                 neighbor = previous[3]
                 compare("largest_neighbor_change", symbols, neighbor, current,
                         images=[previous[0], image_id], step=steps[-1])
@@ -252,8 +259,50 @@ def _site_moments(rows, images, tags, selected, limit):
     return summary
 
 
+def _band_structures(
+    images: dict[str, dict[str, Any]], tags: dict[str, str],
+) -> tuple[dict[str, "Structure"], dict[str, Any]]:
+    """Check only POSCAR invariants; positions along a reaction path are expected to differ."""
+    import numpy as np
+    from ase.io import ParseError
+
+    structures = {}
+    conflicts = {}
+    unreadable = []
+    reference_id = None
+    fixed_cell = not tags.get("LNEBCELL", "").strip(".").upper().startswith("T")
+    for image_id, row in sorted(images.items()):
+        if not row.get("poscar"):
+            continue  # missing files already have a separate collection issue
+        try:
+            atoms, mask = _structure(row["poscar"])
+        except (ParseError, ValueError, IndexError, ArithmeticError, OSError, KeyError, RuntimeError, StopIteration):
+            unreadable.append(image_id)
+            continue
+        structures[image_id] = (atoms, mask)
+        if reference_id is None:
+            reference_id = image_id
+            continue
+        reference, flags = structures[reference_id]
+        issues = []
+        if not np.array_equal(atoms.numbers, reference.numbers):
+            issues.append("species_order")
+        if mask != flags:
+            issues.append("selective_dynamics")
+        if fixed_cell and not np.allclose(atoms.cell.array, reference.cell.array, rtol=0, atol=1e-8):
+            issues.append("lattice")
+        if issues:
+            conflicts[image_id] = issues
+    return structures, dict(
+        reference_image=reference_id, conflicting_images=conflicts, unreadable_images=unreadable,
+        source="POSCAR", fixed_cell_checked=fixed_cell, same_element_mapping_verified=False,
+    )
+
+
 def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     tags = incar_values(snapshot["incar"])
+    structures, structure_review = _band_structures(snapshot["images"], tags)
+    comparable = not structure_review["conflicting_images"]
     rows = []
     collection_issues = {
         key: {field: value[field] for field in ("error", "failed_file", "file_issue", "missing_files") if field in value}
@@ -283,7 +332,9 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
             row["error"] = image.get("error", "missing_force_frame")
             continue
         try:
-            row["projection_status"] = _project(row, image, tags, top_atoms)
+            if image_id not in structures:
+                raise ValueError("invalid_structure")
+            row["projection_status"] = _project(row, image, tags, top_atoms, structures[image_id])
         except (ValueError, IndexError, ArithmeticError, OSError, KeyError) as exc:
             row["error"] = str(exc)[:120]
             row["projection_status"] = "invalid_table_or_structure"
@@ -291,7 +342,7 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
             history[-1].pop("optimizer_max_ev_per_ang", None)
     steps = {r.get("step") for r in rows}
     synchronized = len(steps) == 1 and None not in steps
-    complete = synchronized and all("optimizer_max_ev_per_ang" in r for r in rows)
+    complete = comparable and synchronized and all("optimizer_max_ev_per_ang" in r for r in rows)
     peak = max(r["optimizer_max_ev_per_ang"] for r in rows) if complete else None
     # The existing peak_images denotes the optimizer-force maximum, not
     # the highest-energy image. Neither establishes a barrier or a saddle.
@@ -307,7 +358,7 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     magnets = [r.get("magnetization_mu_b") for r in rows]
     threshold = float(tags.get("EDIFFG", "0").upper().replace("D", "E"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
-    aligned = _aligned_history(rows)
+    aligned = _aligned_history(rows) if comparable else []
     timed = [h for h in aligned if "step_max_seconds" in h]
     matched = complete and len(timed) == len(aligned) and bool(timed)
     counts: dict[str, int] = {}
@@ -318,7 +369,8 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                   matched_steps=len(timed), last_step=timed[-1]["step"] if timed else None,
                   slowest_counts=counts, mean_step_max_seconds=(
                       sum(h["step_max_seconds"] for h in timed)/len(timed) if matched else None))
-    return dict(status="ok" if compare_energy and not collection_issues else "partial",
+    ok = compare_energy and not collection_issues and not structure_review["unreadable_images"]
+    return dict(status="ok" if ok else "partial", structure_review=structure_review,
                 image_review={
                     "electronic_failure_images": failures,
                     "electronic_unconfirmed_images": unconfirmed,
@@ -335,9 +387,10 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                 images=rows, band_history=aligned, timing=timing,
                 unverified_atom_projections={r["image_id"]: r["projection_status"] for r in rows
                                              if r["projection_status"] != "verified_against_optimizer_max"},
-                local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms),
+                local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms,
+                                            structures, comparable),
                 common_step=rows[0]["step"] if synchronized else None,
-                magnetization_range_mu_b=[min(magnets), max(magnets)] if synchronized and None not in magnets else None,
+                magnetization_range_mu_b=[min(magnets), max(magnets)] if comparable and synchronized and None not in magnets else None,
                 max_optimizer_force_ev_per_ang=peak, threshold_ev_per_ang=threshold,
                 force_ratio=peak/threshold if peak is not None and threshold else None,
                 peak_images_metric="optimizer_max_ev_per_ang",
