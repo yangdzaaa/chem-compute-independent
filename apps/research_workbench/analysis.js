@@ -30,6 +30,10 @@ function chooseOperation(){
   showHint();
 }
 function showHint(){
+  if ($("operation").value === "export_data") {
+    $("hint").textContent = "在“保存到”填写项目内新文件名：.xlsx 科学量表、.xyz 结构帧、.json 完整数据。标量场可用 .cube，网格可用 .obj 或 .ply。";
+    return;
+  }
   if ($("operation").value === "fragment_energies") {
     $("hint").textContent = "按分析 Skill 填写 complex_energy_kind、complex 和 fragments。原子从 0 编号。每个碎片需有 frozen，ghost 和 relaxed 分别成套提供。选填原始路径核对 ORCA 复合物单点或 Gaussian CP 摘要。留空“保存到”可直接比较数值。";
     return;
@@ -133,12 +137,30 @@ function saveRequest(){
   if (!document || typeof document !== "object" || Array.isArray(document)) throw new Error("文档应为 JSON 对象。");
   return {operation:"save", path, document, base_sha256:revision?.path === path ? revision.hash : null};
 }
+function selectDataWriter(body){
+  const suffix = /\.([^./\\]+)$/.exec(body.output_path || "")?.[1].toLowerCase();
+  const format = suffix === "cub" ? "cube" : suffix;
+  const known = ["json","xlsx","xyz","cube","obj","ply"].includes(format);
+  if (body.operation === "export_data") {
+    if (!body.output_path) throw new Error("请在“保存到”填写导出路径，例如 results.xlsx。");
+    if (known) {
+      if (body.format !== undefined && body.format !== format)
+        throw new Error("附加选项的 format 与保存文件扩展名冲突，请核对。");
+      body.format = format;
+    } else if (suffix && body.format === undefined) {
+      throw new Error("无法识别导出格式，请核对文件扩展名。");
+    }
+  } else if (known && format !== "json" && ["import","from_task","tables"].includes(body.operation)) {
+    throw new Error("此操作只保存 JSON。请先留空“保存到”读取结果，再选择“导出科学数据”。");
+  }
+}
 function requestBody(){
   if ($("operation").value === "save") return saveRequest();
   const body = {...JSON.parse($("options").value || "{}"),operation:$("operation").value,
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
     if ($(id).value.trim()) body[key] = $(id).value.trim();
+  selectDataWriter(body);
   if (body.operation === "from_task") {
     const id = $("task").value.trim();
     if (id && body.task_id && body.task_id !== id) throw new Error("任务来源冲突。");

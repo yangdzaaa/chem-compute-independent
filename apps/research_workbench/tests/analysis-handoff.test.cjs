@@ -87,3 +87,34 @@ test("late analysis response cannot overwrite a draft after A to B to A", async 
   await load;
   assert.equal(get("document").value,"draft");
 });
+
+test("local result exports select the actual writer and keep their original source", async () => {
+  const {get,context} = await open("file=a.out");
+  get("operation").value = "export_data";
+  context.chooseOperation();
+  for (const format of ["xlsx","xyz","json","cube","obj","ply"]) {
+    get("output").value = "run.1/old sample." + format.toUpperCase();
+    const body = context.requestBody();
+    assert.equal(body.format, format);
+    assert.equal(body.analysis_binding.source_path, "a.out");
+    assert.equal(body.document, undefined);
+  }
+  assert.match(get("hint").textContent, /\.xlsx/);
+  get("output").value = "wrong.csv";
+  assert.throws(() => context.requestBody(), /格式/);
+  get("output").value = "data.xlsx";
+  get("options").value = '{"format":"json"}';
+  assert.throws(() => context.requestBody(), /冲突/);
+  get("options").value = '{"format":"xlsx"}';
+  assert.equal(context.requestBody().format, "xlsx");
+  get("output").value = "legacy.dat";
+  assert.equal(context.requestBody().format, "xlsx");
+  get("options").value = "{}";
+  get("output").value = "data.xlsx";
+  get("source").value = "changed.out";
+  assert.throws(() => context.requestBody(), /来源/);
+  for (const op of ["import","tables"]) {
+    get("operation").value = op;
+    assert.throws(() => context.requestBody(), /导出科学数据/);
+  }
+});
