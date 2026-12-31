@@ -578,6 +578,21 @@ Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 
 
 shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间按原文件物理时间（ps，含端点）选择，不外推。以 shear_source 复核原单位、零基列号、文件哈希及实际窗口。曲线默认返回前 128 个滞后，计算仍用全窗。Green–Kubo 不接受非均匀采样；若按 Einstein–Helfand 检查，改 method 为 einstein_helfand，去掉平台参数并给 fit_start_ps、fit_end_ps；非均匀时用明确的 lags_ps、max_sample_gap_ps 代替 max_lag。下述续段方式也可逐份传入压力文件；每段记录各自的 shear_source，不能把同一母轨迹的分段当独立副本。
 
+**多份剪切文件一次复查。** 已有完整序列时，按母轨迹分组并按时间列出各段；不需手工拼接时间或传输回执，单个 run 也可。每个 run 起段至少 16 个样本，max_lag 在 1–1024，至少比起段帧数少 2。每个接缝须严格连续，或只重复一条完全相同的末行；起点重置、缺口或重叠更多行时回查来源。各段可不同列序或时间单位，总数最多 64。逐段的 segments 给出文件摘要、累计帧数 total、实际追加 appended 和重复行数 boundary_duplicates。按全文件三列剪切量在截窗前计算 shear_history_sha256；不同 run 复用同一记录（即使改名、换列序、换时间单位或取不同窗）不给副本 SEM。每段都要用同一物理张量定义。仅检查观测值连续性，不证明模拟实际从同一检查点推进。
+
+```json mcp=md_analysis_transport_properties case=gk_pressure_runs
+{
+  "method":"green_kubo","property":"viscosity","project_root":".",
+  "temperature_k":300,"volume_nm3":8,"max_lag":6,"plateau_window_ps":[0.5,1],
+  "shear_xvg":{"runs":[
+    {"replica_id":"A","trajectory_ref":"run-A","segments":[
+      {"path":"pressure.xvg","window_ps":[2,7.75]},{"path":"restart.xvg"}
+    ]},
+    {"replica_id":"B","trajectory_ref":"run-B","segments":[{"path":"other.xvg"}]}
+  ]}
+}
+```
+
 Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
 
 建议从第一段起携带稳定的 `topology_ref`、`force_field_ref`、`method_profile_ref`、`sampling_ref`，并为每个流设置独立的 `trajectory_ref` 和字符串 `replica_id`。后两项绑定单条 Green–Kubo 流，后续也用于比较流式回执。以下示例可先原样运行，再从空状态加入这些标识重跑。续接时标识的值和是否提供都要保持一致。拒绝后改回原声明及对应信号，重用上一次成功的回执。版本 1 只记录了采样来源，可以按原有字段续读。需要补充其他来源时从首行重建。标识只核对调用方的声明，无法证明原始信号确实来自该组文件。

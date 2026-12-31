@@ -80,6 +80,44 @@ def test_shear_file_to_transport_stdio(tmp_path):
             )
             assert joined["stream_samples"] == dict(total=56, appended=32, boundary_duplicates=1)
             _check_pressure(joined, y[8:])
+
+            runs = skill_example("chem-md-real-compute-runbook", TOOL, case="gk_pressure_runs")
+            runs["project_root"] = str(tmp_path)
+            other = tmp_path / "other.xvg"
+            independent = np.random.default_rng(71).normal(size=(64, 3)) * [3, 1, 2]
+            _write(other, time, independent, [2, 0, 1], "ps")
+            comparison = await call(runs)
+            run_a, run_b = comparison["replicas"]
+            assert [s["appended"] for s in run_a["segments"]] == [24, 32]
+            assert run_a["state_sha256"] == joined["gk_stream_state"]["sha256"]
+            assert comparison["samples_appended"] == 120
+            assert all("gk_stream_state" not in row["result"] for row in comparison["replicas"])
+            _check_pressure(run_a["result"], y[8:])
+            _check_pressure(run_b["result"], independent)
+            expected = np.asarray([r["result"]["plateau"]["mean"] for r in comparison["replicas"]])
+            np.testing.assert_allclose(comparison["replica_summary"]["mean"], expected.mean(axis=0))
+            np.testing.assert_allclose(
+                comparison["replica_summary"]["sem"], np.abs(expected[0] - expected[1]) / 2
+            )
+            a, b = runs["shear_xvg"]["runs"]
+            one = await call(runs | dict(shear_xvg=dict(runs=[a])))
+            assert one["samples"] == 56
+            _check_pressure(one, y[8:])
+            # Different columns and clock units, plus an independent-looking
+            # window. The pressure history still came from the first file.
+            _write(other, time[:32], y[:32], [2, 1, 0], "ps")
+            b["segments"][0]["window_ps"] = [0, 4.75]
+            repeated = await call(runs)
+            assert repeated["replica_summary_status"] == "reused_shear_source"
+            assert repeated["shared_shear_history_sha256"] == [source["shear_history_sha256"]]
+            assert "replica_summary" not in repeated
+            a["segments"][1]["window_ps"] = [8.25, 15.75]
+            await call(runs, True)
+            a["segments"][1].pop("window_ps")
+            changed = y[31:].copy()
+            changed[0, 0] += 1
+            _write(second, time[31:], changed, [2, 0, 1], "ps")
+            await call(runs, True)
             await call(args | dict(observable_unit="e_nm_ps"), True)
             await call(args | dict(shear_xvg=dict(path=alternate.name)), True)
             await call(args | dict(shear_xvg=dict(path=second.name, window_ps=[0, 20])), True)

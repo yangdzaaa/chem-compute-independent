@@ -46,6 +46,11 @@ def tools() -> list[ToolSpec]:
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    pressure_file = object_schema({
+        "path":{"type":"string","minLength":1},
+        "expected_sha256":digest,
+        "window_ps":{**edges,"maxItems":2},
+    },required=["path"])
     site_tracking = object_schema({
         "binding_index": indices["items"],
         "axis_index": {
@@ -682,12 +687,15 @@ def tools() -> list[ToolSpec]:
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
                 "project_root":{"type":"string","minLength":1},
-                "shear_xvg":object_schema({
-                    "path":{"type":"string","minLength":1},
-                    "expected_sha256":digest,
-                    "window_ps":{**edges,"maxItems":2},
-                },required=["path"]) | {
-                    "description":"Read a project energy XVG with explicit time and bar axes and unique Pres-XY, Pres-XZ, Pres-YZ legends. Optional inclusive observed time window in ps. Viscosity only; no time stitching or silent resampling."
+                "shear_xvg":{
+                    "oneOf":[pressure_file, object_schema({
+                        "runs":{"type":"array","minItems":1,"maxItems":16,"items":object_schema({
+                            "replica_id":{"type":"string","minLength":1,"maxLength":96,"pattern":r"\S"},
+                            "trajectory_ref":{"type":"string","minLength":1,"pattern":r"\S"},
+                            "segments":{"type":"array","minItems":1,"maxItems":64,"items":pressure_file},
+                        },required=["segments"])},
+                    },required=["runs"])],
+                    "description":"Read a project XVG with explicit time and bar axes and unique Pres-XY, Pres-XZ, Pres-YZ legends. Optional inclusive observed window in ps. For Green-Kubo with max_lag use runs of ordered, adjacent segments (64 files total) with at most one identical boundary observation."
                 },
                 "time_ps": samples,
                 "observable": transport_signal,
@@ -1453,12 +1461,15 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     method = options.pop("method")
     source: JsonDict = {}
     if "shear_xvg" in options or "project_root" in options:
-        from chem_compute_md.shear_xvg import load_shear
+        from chem_compute_md.shear_xvg import load_shear, review_shear_runs
 
         if not options.get("project_root") or not options.get("shear_xvg"):
             raise ValueError("shear_xvg requires project_root")
         paths = _project_paths(options.pop("project_root"))
         spec = options.pop("shear_xvg")
+        if "runs" in spec:
+            result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)
+            return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
         options,source["shear_source"] = load_shear(paths.file(spec["path"]),spec,method,options)
     result = analyze_transport(method, options)
     return md_boundary_payload({"status":"ok", "readiness":readiness, **source, **result})

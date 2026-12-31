@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from .local_output import parse_md_artifacts, project_xvg
 
@@ -88,7 +92,13 @@ def load_shear(path: Path, source: Record, method: str, options: Record) -> tupl
         start, stop = bisect_left(time, low), bisect_right(time, high)
         if start == stop:
             raise ValueError("no observed pressure in window_ps")
+    # Identify the original pressure history before trimming. Reordered
+    # legends, a different time origin or text formatting must not turn two
+    # cuts of the same recording into independent evidence.
+    tensor = np.asarray(values, dtype="<f8")
+    tensor[tensor == 0] = 0.0
     evidence = dict(
+        shear_history_sha256=hashlib.sha256(tensor).hexdigest(),
         path=source["path"],
         source_sha256=parsed["source_sha256"],
         row_count=len(time),
@@ -104,3 +114,83 @@ def load_shear(path: Path, source: Record, method: str, options: Record) -> tupl
     result[channel] = values[start:stop]
     result[channel + "_unit"] = "bar"
     return result, evidence
+
+
+def review_shear_runs(
+    resolve: Callable[[str], Path],
+    runs: list[Record],
+    method: str,
+    options: Record,
+    evaluate: Callable[[str, Record], Record],
+) -> Record:
+    """Consume ordered files one at a time, carrying just the existing bounded GK moments."""
+    if (
+        method != "green_kubo"
+        or "max_lag" not in options
+        or {
+            "blocks",
+            "replica_id",
+            "trajectory_ref",
+            "gk_stream_state",
+            "gk_stream_states",
+        }.intersection(options)
+    ):
+        raise ValueError(
+            "shear_xvg runs require Green-Kubo with max_lag and without extra stream or block options"
+        )
+    if (
+        not 1 <= len(runs) <= 16
+        or any(not r.get("segments") for r in runs)
+        or sum(len(r["segments"]) for r in runs) > 64
+    ):
+        raise ValueError("expected 1 to 16 pressure runs and at most 64 files")
+    states = []
+    sources = []
+    owners: dict[str, int] = {}
+    shared_sources = set()
+    for i, run in enumerate(runs):
+        state: Record = {}
+        segments = []
+        for j, part in enumerate(run["segments"]):
+            request, source = load_shear(resolve(part["path"]), part, method, options)
+            digest = source["shear_history_sha256"]
+            if owners.setdefault(digest, i) != i:
+                shared_sources.add(digest)
+            request.update(
+                replica_id=run.get("replica_id"),
+                trajectory_ref=run.get("trajectory_ref"),
+                gk_stream_state=state,
+            )
+            if len(runs) > 1 or j < len(run["segments"]) - 1:
+                request.update(curve_page={"limit": 0})
+                request.pop("plateau_window_ps", None)
+                request.pop("plateau_tolerance", None)
+            result = evaluate(method, request)
+            del request
+            state = result.pop("gk_stream_state")
+            segments.append(dict(**source, **result.pop("stream_samples")))
+        states.append(state)
+        sources.append(segments)
+    if len(states) == 1:
+        return dict(
+            result,
+            segments=sources[0],
+            samples=state["samples"],
+            state_sha256=state["sha256"],
+            replica_id=run.get("replica_id"),
+            trajectory_ref=run.get("trajectory_ref"),
+        )
+    review = dict(options, gk_stream_states=states, observable_unit="bar")
+    review.pop("variable_volume", None)  # Already checked for each segment.
+    review.setdefault("curve_page", {"limit": 128})
+    ensemble = evaluate(method, review)
+    ensemble["samples_appended"] = sum(state["samples"] for state in states)
+    for member, segments in zip(ensemble["replicas"], sources, strict=True):
+        member["segments"] = segments
+    if shared_sources:
+        ensemble.pop("replica_summary", None)
+        ensemble.update(
+            replica_summary_status="reused_shear_source",
+            shared_shear_history_sha256=sorted(shared_sources),
+        )
+    return ensemble
