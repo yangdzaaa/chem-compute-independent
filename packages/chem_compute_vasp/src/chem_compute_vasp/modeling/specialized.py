@@ -1073,6 +1073,12 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         if point["value"] != report["recommended_value"]:
             continue
         role = point["role"]
+        # The calling review keeps its original blocker codes. On an early exit,
+        # locate the failed role even for errors raised by the spectrum parser.
+        result["frequency_review_point"] = {
+            "role": role, "key": point["key"], "structure_sha256": point["structure_sha256"],
+            "frequency_directory": point["key"] + "/vib",
+        }
         binding = spec["states"][role]
         if binding.keys() != {"structure_sha256", "expected_mode_count"}:
             raise ValueError("frequency_binding_requires_only_structure_and_mode_count:" + role)
@@ -1153,6 +1159,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         states[role]["expected_mode_count"] = expected
         states[role]["mode_count_source"] = "active_dof" if use_active else "declared"
         corrections[role] = states[role]["frequency_correction_ev"]
+        del result["frequency_review_point"]
     if "reservoirs" in report and (
         spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]
     ):

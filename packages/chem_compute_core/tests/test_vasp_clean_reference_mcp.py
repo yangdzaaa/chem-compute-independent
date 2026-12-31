@@ -204,7 +204,9 @@ def test_clean_reference_closure(tmp_path, count):
         lines = original_geometry.splitlines()
         lines[1] = "2.0"
         vib_poscar.write_text("\n".join(lines) + "\n")
-        assert "free_energy:frequency_geometry_conflict:reference" in call("acceptance")["blockers"]
+        conflict = call("acceptance")
+        assert "free_energy:frequency_geometry_conflict:reference" in conflict["blockers"]
+        assert conflict["frequency_review_point"]["key"] == reference["key"]
         vib_poscar.write_text(original_geometry)
         f = thermal["states"]["reference"]["frequency_correction_ev"]
         if count:
@@ -220,7 +222,8 @@ def test_clean_reference_closure(tmp_path, count):
             shifted = call("acceptance")["free_energy"]
             assert shifted["selected_ev_per_molecule"] - thermal["selected_ev_per_molecule"] == pytest.approx(.05952643, abs=1e-6)
             solution["temperature_k"] = 310
-            assert "free_energy" not in call("acceptance")
+            wrong_reference = call("acceptance")
+            assert "free_energy" not in wrong_reference and "frequency_review_point" not in wrong_reference
             del args["free_energy"]["solution"]
             args["free_energy"]["states"]["reference"]["structure_sha256"] = "0" * 64
             failed = call("acceptance")
@@ -296,6 +299,7 @@ def _check_selected_thermal_source(root, args, call):
     log.write_text(valid)
     good = call("acceptance")
     assert good["status"] == "ok", good["blockers"]
+    assert "frequency_review_point" not in good
     scan = good["free_energy"]["states"]["scan"]
     assert scan["executed_ibrion"] == 5 and scan["executed_nions"] == 3
     assert scan["parent_point"]["key"] == "point-000"
@@ -314,7 +318,10 @@ def _check_selected_thermal_source(root, args, call):
     log.write_text(valid.replace("0 0 0\n.5 .5 .2", ".5 .5 .2\n0 0 0"))
     assert "free_energy:frequency_parent_executed_positions_mismatch" in call("acceptance")["blockers"]
     log.write_text(valid.replace("H: 1s", "He: 1s"))
-    assert "free_energy:frequency_parent_executed_species_mismatch" in call("acceptance")["blockers"]
+    wrong_species = call("acceptance")
+    assert "free_energy:frequency_parent_executed_species_mismatch" in wrong_species["blockers"]
+    assert wrong_species["frequency_review_point"]["role"] == "scan"
+    assert wrong_species["frequency_review_point"]["frequency_directory"] == "point-000/vib"
     log.write_text(old)
     assert "free_energy:frequency_active_dof_requires_executed_finite_differences:scan" in call("acceptance")["blockers"]
     binding["expected_mode_count"] = 1
