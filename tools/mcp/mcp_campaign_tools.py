@@ -1007,6 +1007,10 @@ _SCIENTIFIC_FIELDS = {
 }
 
 
+# "site" can also mean a scheduler location outside a candidate manifest.
+_CANDIDATE_INPUTS = {"adsorbate", "site", "fragment", "scan", "declared_source_structure_sha256"}
+
+
 def _scientific_inputs(record: JsonDict, prefix: str = "") -> JsonDict:
     """Compare declared scientific settings, not unrelated scheduler or event metadata."""
     fields: JsonDict = {}
@@ -1014,7 +1018,8 @@ def _scientific_inputs(record: JsonDict, prefix: str = "") -> JsonDict:
         path = prefix + key.strip().lower()
         if path.split(".", 1)[0] in {"resources", "scheduler", "monitor_snapshot", "metadata"}:
             continue
-        if path.rsplit(".", 1)[-1] in _SCIENTIFIC_FIELDS:
+        candidate_input = "source_seed_id" in record and path in _CANDIDATE_INPUTS
+        if candidate_input or path.rsplit(".", 1)[-1] in _SCIENTIFIC_FIELDS:
             found = {path: value}
         elif isinstance(value, dict):
             found = _scientific_inputs(value, path + ".")
@@ -1362,6 +1367,7 @@ def chem_compute_campaign_plan_candidate_structures(arguments: JsonDict) -> Json
                 "parent_task_id",
                 "deps",
                 "structure_source",
+                "declared_source_structure_sha256",
                 "adsorbate",
                 "site",
                 "fragment",
@@ -1386,6 +1392,12 @@ def build_candidate_structure_rows(seed: JsonDict, *, remote_root: str) -> list[
         "structure_source": seed.get("structure_source"),
         "selection_rationale": rationale,
     }
+    # Planning does not read the structure. A seed's declared digest is neither
+    # a verified input nor the digest of a generated or relaxed candidate.
+    if "structure_sha256" in seed:
+        digest = seed["structure_sha256"]
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            base["declared_source_structure_sha256"] = digest.lower()
     family = task_family.lower()
     rows: list[JsonDict] = []
     if family in {"adsorption", "slab_adsorption"}:

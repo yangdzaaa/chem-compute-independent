@@ -202,6 +202,13 @@ with `chem_compute_campaign_plan_dag`.
 {"campaign_id":"site-screen","seeds":[{"seed_id":"slab","engine":"vasp","task_family":"adsorption","deps":["relax","gas"],"adsorbates":["CO"],"sites":["顶位","桥位"]}]}
 ```
 
+To compare a retry, pass the seed's `structure_sha256` (64 hex digits, e.g.
+`files[].sha256` from `chem_compute_campaign_hash_manifest`). Each row keeps
+`declared_source_structure_sha256`, not a verified or generated structure hash.
+Use distinct IDs with `chem_compute_campaign_record_recovery_lineage`: review
+changed site, adsorbate, fragment, scan or source bytes before reusing inputs.
+A file change need not mean new geometry; missing hashes cannot prove equality.
+
 For candidate generation, ledger validation and DAG planning, resolve
 `duplicate_task_ids` before using the affected rows or their dependents.
 Inspect independent `ready_task_ids` separately. A node must have the exact
