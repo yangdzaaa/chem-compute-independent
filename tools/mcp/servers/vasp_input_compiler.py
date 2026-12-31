@@ -472,9 +472,14 @@ def _read_input_sources(
                 }
             ) from None
         exists = source_path.exists()
-        if (name == "POTCAR" and inline_poscar is not None
-                and not exists and (arguments.get(field) or not native_tasks)):
-            reason = "potcar_source_missing" if arguments.get(field) else "inline_poscar_preview_requires_deferred_potcar"
+        if (name == "POTCAR" and not exists and (
+            "expected_potcar_sha256" in arguments
+            or (inline_poscar is not None and (arguments.get(field) or not native_tasks))
+        )):
+            reason = (
+                "potcar_source_missing" if arguments.get(field) or "expected_potcar_sha256" in arguments
+                else "inline_poscar_preview_requires_deferred_potcar"
+            )
             raise _InputCompilationBlocked({
                 "status": "BLOCK", "workdir": str(workdir), "task_family": family,
                 "blockers": [reason], "files": {}, "files_written": False, "can_promote_to_success": False,
@@ -833,6 +838,14 @@ def _validate_and_publish_inputs(
                 "status": "BLOCK", "blockers": order["problems"], "potcar_order": order,
                 "files_written": False, "can_promote_to_success": False,
             })
+    if "expected_potcar_sha256" in arguments:
+        expected = arguments["expected_potcar_sha256"].removeprefix("sha256:")
+        if order is None or order["potcar_sha256"] != "sha256:" + expected:
+            raise _InputCompilationBlocked({
+                "status": "BLOCK",
+                "blockers": ["potcar_identity_unavailable" if order is None else "potcar_identity_changed"],
+                "files_written": False, "can_promote_to_success": False,
+            })
     publication = None
     if write:
         try:
@@ -908,7 +921,9 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
     potcar_root_value = optional_string(arguments.get("potcar_root"))
     potential_family = optional_string(arguments.get("potential_family"))
     defer_potcar = arguments.get("defer_potcar") is True
-    if potcar_root_value and (defer_potcar or arguments.get("potcar_path")):
+    if (potcar_root_value and (defer_potcar or arguments.get("potcar_path"))) or (
+        defer_potcar and "expected_potcar_sha256" in arguments
+    ):
         return {
             "status": "BLOCK",
             "blockers": ["potcar_source_conflict"],

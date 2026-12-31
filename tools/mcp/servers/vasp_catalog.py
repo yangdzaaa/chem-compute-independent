@@ -2070,6 +2070,13 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "type": "string", "pattern": "^[0-9a-f]{64}$",
                         "description": "Require the reviewed source digest before transforming the POSCAR. If the bound file is missing or changed, recover the reviewed file or review the new selection again.",
                     },
+                    "expected_potcar_sha256": {
+                        "type": "string", "pattern": "^(sha256:)?[0-9a-f]{64}$",
+                        "description": (
+                            "Require the exact local POTCAR bytes reviewed in potcar_order.potcar_sha256. "
+                            "Use with a local POSCAR and POTCAR pair, not defer_potcar."
+                        ),
+                    },
                     "potcar_path": {
                         "type": "string",
                         "description": "Existing local POTCAR. Inline POSCAR previews verify species order, dataset endings and requested family or mapping without writing files or creating a submit handoff.",

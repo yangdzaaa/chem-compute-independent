@@ -185,7 +185,9 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
                 rejected = run(compiler, **dict(missing, write=write))
                 assert rejected["status"] == "BLOCK"
                 assert rejected["blockers"] == [
-                    "potcar_source_missing" if explicit else "inline_poscar_preview_requires_deferred_potcar"
+                    "potcar_source_missing"
+                    if explicit
+                    else "inline_poscar_preview_requires_deferred_potcar"
                 ]
                 assert not rejected["files_written"] and not full.exists()
         for invalid, blocker in (
@@ -199,6 +201,22 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
                 assert not rejected["files_written"] and not full.exists()
                 assert "TITEL" not in str(rejected)
         potential.write_text(original)
+        checked = run(compiler, **dict(inputs, write=False))
+        pinned = checked["potcar_order"]["potcar_sha256"]
+        assert pinned == "sha256:" + hashlib.sha256(original.encode()).hexdigest()
+        inputs["expected_potcar_sha256"] = pinned
+        # An unchanged element order does not bind the specific datasets.
+        potential.write_text(original.replace("01Jan2000", "01Jan2001"))
+        for write in (False, True):
+            drift = run(compiler, **dict(inputs, write=write))
+            assert drift["blockers"] == ["potcar_identity_changed"] and not full.exists()
+        potential.write_text(original)
+        conflict = run(compiler, **dict(inputs, defer_potcar=True))
+        assert conflict["blockers"] == ["potcar_source_conflict"] and not full.exists()
+        assert (
+            run(compiler, **dict(inputs, write=False, expected_potcar_sha256=pinned[7:]))["status"]
+            == "preview"
+        )
         compiled = run(compiler, **inputs)
         assert compiled["status"] == "compiled", compiled.get("blockers")
         assert (full / "POSCAR").read_text() == poscar
