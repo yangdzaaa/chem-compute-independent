@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from itertools import groupby
+from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
 from chem_compute_core.runtime_support import JsonDict
@@ -957,6 +958,65 @@ def _check_feedback_budget(
         raise ValueError("acquisition_feedback_duplicate_selection")
 
 
+def _point_error(point, model, key, label):
+    prediction = point["prediction"]
+    if point["sample_id"] != key or type(prediction) not in (int, float) or not isfinite(prediction - label):
+        raise ValueError("invalid_selected_prediction:" + key)
+    evidence = point.get("interval_evidence")
+    if not evidence:
+        evidence = {"status": "diagnostic_only" if "lower" in point and "upper" in point else "unavailable"}
+    return dict(
+        artifact_sha256=model, prediction=prediction, error=prediction - label, interval_evidence=evidence,
+        absolute_error=abs(prediction - label),
+        **{k: point[k] for k in ("tree_std", "lower", "upper") if k in point},
+    )
+
+
+def forecast_review(feedback, verified, column, rows, *, joint):
+    """Use only frozen plan forecasts and observations already bound to that attempt."""
+    current = feedback.expected_plan_sha256
+    target, unit = column["name"], column["unit"]
+    plans = {}
+    while feedback:
+        plans[feedback.expected_plan_sha256] = feedback.plan
+        feedback = feedback.previous
+    observations = {row["sample_id"]: row for row in rows}
+    report = []
+    unavailable = {}
+    for key in verified["appended"]:
+        origin = verified.get("late_from_plan", {}).get(key, current)
+        plan = plans[origin]
+        retained = plan.get("selected_predictions", {}).get(key, {})
+        primary = retained.get(target) if joint else retained
+        version = plan["targets"][target] if joint else plan
+        if not primary:
+            unavailable[key] = "original_prediction_not_retained"
+            continue  # Never score with a refit.
+        source = observations[key]
+        label = source["label"]
+        item = dict(
+            sample_id=key, task_id=source["task_id"], source_sha256=source["source_sha256"],
+            plan_sha256=origin, predicted_at=plan["parameters"].get("predicted_at"),
+            reference_available_at=source.get("reference_available_at"), observed=label,
+            primary=_point_error(primary, version["artifact_sha256"], key, label),
+        )
+        comparison = plan.get("disagreement", {}) if joint else {}
+        if comparison.get("target") == target and "selected_predictions" in comparison:
+            other = _point_error(comparison["selected_predictions"][key], comparison["alternative_sha256"], key, label)
+            gap = abs(primary["prediction"] - other["prediction"])
+            if not isfinite(gap) or comparison["unit"] != plan["units"][target]:
+                raise ValueError("invalid_selected_disagreement:" + key)
+            item.update(alternative=other, model_disagreement=gap)
+        elif comparison.get("target") == target:
+            unavailable[key] = "alternative_prediction_not_retained"
+        report.append(item)
+    return dict(
+        target=target, unit=unit, rows=report, unavailable=unavailable,
+        scope="Prediction minus appended label on a selected batch. Neither tree spread nor a model gap is confidence "
+              "or performance. No independent test, calibration or chronology inferred from a plan digest.",
+    )
+
+
 def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False):
     from chem_compute_ml.matrix_regression import digest
 
@@ -1047,7 +1107,7 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
             raise ValueError("acquisition_feedback_reference_predates_prediction:" + key)
     failed = {key: row.reason for key, row in outcomes.items() if row.status == "failed"}
     disputed = {key: row.reason for key, row in outcomes.items() if row.status == "disputed"}
-    return dict(
+    report = dict(
         plan_sha256=feedback.expected_plan_sha256,
         previous_artifact_sha256=plan["artifact_sha256"],
         appended=ids,
@@ -1063,3 +1123,8 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
         **({"late_from_plan": late} if late else {}),
         holdout_reused=bool(model.coverage),
     )
+    if ids and not joint_projection and (late or "selected_predictions" in plan):
+        audit = forecast_review(feedback, report, model.target.model_dump(), incoming, joint=False)
+        if audit["rows"]:
+            report["forecast_review"] = audit
+    return report

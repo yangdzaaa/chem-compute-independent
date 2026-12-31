@@ -982,3 +982,29 @@ def test_manual_joint_forecasts_are_compared_only_with_appended_labels(rpc: Invo
     previous = rpc(fit)["receipt"]["targets"]["energy"]["feedback"]["forecast_review"]
     assert previous["unavailable"] == {key: "alternative_prediction_not_retained"}
     assert "alternative" not in previous["rows"][0]
+
+
+def test_manual_tree_spread_is_not_a_confidence_interval(rpc: Invoke) -> None:
+    fit, query = _query(rpc)
+    query["acquisition"].update(manual_sample_ids=["s12"])
+    plan = rpc(query)["receipt"]["acquisition"]
+    predicted = plan["selected_predictions"]["s12"]
+    identity = {k: plan["selected"][0][k] for k in (
+        "sample_id", "source_sha256", "task_id", "material_id", "parent_id", "rotation_group",
+    )}
+    label = dict(fit["labels"][0], **identity, label=.015)
+    fit.update(
+        feedback=dict(plan=plan, expected_plan_sha256=plan["plan_sha256"]),
+        additional_batches=[dict(feature_matrix=query["feature_matrix"], labels=[label])],
+    )
+    result = rpc(fit)["receipt"]
+    audit = result["matrix"]["feedback"]["forecast_review"]
+    item, = audit["rows"]
+    point = item["primary"]
+    assert point["tree_std"] == predicted["tree_std"]
+    assert point["error"] == pytest.approx(predicted["prediction"] - .015)
+    assert point["interval_evidence"]["status"] == "diagnostic_only"
+    assert point["upper"] == predicted["upper"] and point["lower"] == predicted["lower"]
+    assert point["artifact_sha256"] == query["expected_sha256"] != result["artifact_sha256"]
+    predicted.update(prediction=.015)
+    assert "acquisition_plan_digest_mismatch" in rpc(fit)["message"]

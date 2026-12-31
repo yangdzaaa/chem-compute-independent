@@ -1,7 +1,6 @@
 """Train and acquire material candidates with several measured responses."""
 
 from collections import Counter
-from math import isfinite
 from types import SimpleNamespace
 from typing import ClassVar, Literal
 
@@ -33,6 +32,7 @@ from chem_compute_ml.regression_acquisition import (
     _check_feedback_budget,
     _pareto_ranks,
     feedback_choices,
+    forecast_review,
     multiobjective_bayesian,
     propose,
 )
@@ -225,60 +225,6 @@ def _objective_feedback(feedback, units):
     return projected
 
 
-def _point_error(point, model, key, label):
-    prediction = point["prediction"]
-    if point["sample_id"] != key or type(prediction) not in (int, float) or not isfinite(prediction - label):
-        raise ValueError("invalid_selected_prediction:" + key)
-    return dict(
-        artifact_sha256=model, prediction=prediction, error=prediction - label,
-        absolute_error=abs(prediction - label),
-        **{k: point[k] for k in ("interval_evidence", "lower", "upper") if k in point},
-    )
-
-
-def _forecast_review(feedback, verified, target, rows):
-    """Use only frozen plan forecasts and observations already bound to that attempt."""
-    current = feedback.expected_plan_sha256
-    unit = feedback.plan["units"][target]
-    plans = {}
-    while feedback:
-        plans[feedback.expected_plan_sha256] = feedback.plan
-        feedback = feedback.previous
-    observations = {row["sample_id"]: row for row in rows}
-    report = []
-    unavailable = {}
-    for key in verified["appended"]:
-        origin = verified.get("late_from_plan", {}).get(key, current)
-        plan = plans[origin]
-        primary = plan.get("selected_predictions", {}).get(key, {}).get(target)
-        if not primary:
-            unavailable[key] = "original_prediction_not_retained"
-            continue  # Never score with a refit.
-        source = observations[key]
-        label = source["label"]
-        item = dict(
-            sample_id=key, task_id=source["task_id"], source_sha256=source["source_sha256"],
-            plan_sha256=origin, predicted_at=plan["parameters"]["predicted_at"],
-            reference_available_at=source.get("reference_available_at"), observed=label,
-            primary=_point_error(primary, plan["targets"][target]["artifact_sha256"], key, label),
-        )
-        comparison = plan.get("disagreement", {})
-        if comparison.get("target") == target and "selected_predictions" in comparison:
-            other = _point_error(comparison["selected_predictions"][key], comparison["alternative_sha256"], key, label)
-            gap = abs(primary["prediction"] - other["prediction"])
-            if not isfinite(gap) or comparison["unit"] != plan["units"][target]:
-                raise ValueError("invalid_selected_disagreement:" + key)
-            item.update(alternative=other, model_disagreement=gap)
-        elif comparison.get("target") == target:
-            unavailable[key] = "alternative_prediction_not_retained"
-        report.append(item)
-    return dict(
-        target=target, unit=unit, rows=report, unavailable=unavailable,
-        scope="Prediction minus appended label on a selected batch. Absolute model gap is not confidence "
-              "or performance. No independent test, calibration or chronology inferred from a plan digest.",
-    )
-
-
 def fit_multiobjective(raw):
     request = MultiobjectiveFit.model_validate(raw)
     names = {item.target.name for item in request.targets}
@@ -363,8 +309,8 @@ def fit_multiobjective(raw):
         if "feedback" in matrix:
             summary[key]["feedback"] = matrix["feedback"]
             if request.feedback and matrix["feedback"]["appended"]:
-                summary[key]["feedback"]["forecast_review"] = _forecast_review(
-                    request.feedback, matrix["feedback"], key, batch["rows"],
+                summary[key]["feedback"]["forecast_review"] = forecast_review(
+                    request.feedback, matrix["feedback"], batch["target"], batch["rows"], joint=True,
                 )
     bundle = dict(
         schema="chem.ml.multiobjective.v1", models=models,
