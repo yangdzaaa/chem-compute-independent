@@ -35,12 +35,26 @@ class CsvReference(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
-class GroupedCsv(CsvReference):
+class DescriptorCsv(CsvReference):
+    """Map distinct model feature names to their literal CSV column names in one declared source."""
+
+    source: ExactIdentifier
+    columns: dict[ExactIdentifier, ExactIdentifier] = Field(min_length=1, max_length=64)
+
+
+class JoinedCsv(CsvReference):
+    descriptor_tables: list[DescriptorCsv] = Field(default_factory=list, max_length=8)
+
+
+TableInput = bytes | Callable[[CsvReference], bytes]
+
+
+class GroupedCsv(JoinedCsv):
     include_candidates: bool = False
     other_targets: list[Column] = Field(default_factory=list, max_length=32)
 
 
-class CandidateCsv(CsvReference):
+class CandidateCsv(JoinedCsv):
     """An unlabelled CSV pool, optionally the candidate rows of the original mixed table."""
 
     target: Column
@@ -111,7 +125,8 @@ def _parse(
     columns = [*features, *targets]
     names = [column.name for column in columns]
     units = {f"{column.name}_unit": column.unit for column in columns}
-    reserved = _METADATA | QUALIFICATION_FIELDS | set(units)
+    declared = {f"{c.name}_source": c.source for c in columns} if isinstance(table, DescriptorCsv) else {}
+    reserved = _METADATA | QUALIFICATION_FIELDS | set(units) | set(declared)
     if isinstance(table, CandidateCsv):
         reserved |= metadata
     if len(set(map(str.casefold, names))) != len(names) or set(map(str.casefold, names)) & {
@@ -132,7 +147,7 @@ def _parse(
             required = required | {"split", *units}
         if missing := (required | set(names)) - keys:
             raise ValueError(f"grouped_csv_missing_column:{min(missing)}")
-        if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names):
+        if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared):
             raise ValueError(f"grouped_csv_undeclared_column:{min(extra)}")
         for row in stream:
             if len(samples) >= 4096:
@@ -146,6 +161,9 @@ def _parse(
             for name in units.keys() & keys:
                 if record[name] != units[name]:
                     raise ValueError(f"grouped_csv_unit_mismatch:{name}:line_{stream.line_num}")
+            for name in declared.keys() & keys:
+                if record[name] != declared[name]:
+                    raise ValueError(f"descriptor_source_mismatch:{name}:line_{stream.line_num}")
             candidate = mixed and record["split"] == "candidate"
             if candidate and record[targets[0].name] != "":
                 raise ValueError(f"grouped_csv_labelled_candidate:line_{stream.line_num}")
@@ -167,13 +185,80 @@ def _parse(
     return samples, dict(
         file_sha256=table.expected_file_sha256, rows=len(samples), rows_sha256=digest(samples),
         checked_unit_columns=sorted(units.keys() & keys), source_verified=False,
+        **({"checked_source_columns": sorted(declared.keys() & keys)} if declared else {}),
     )
 
 
-def expand_csv(raw: JsonDict, table: GroupedCsv, content: bytes) -> tuple[JsonDict, JsonDict]:
+def _joined_rows(
+    features: list[Column], table: JoinedCsv, content: TableInput, targets: list[Column],
+) -> tuple[list[JsonDict], JsonDict]:
+    """Join by literal sample keys, never file order. Keep the primary table's groups and split."""
+    primary = content(table) if callable(content) else content
+    if not table.descriptor_tables:
+        return _parse(features, table, primary, targets)
+    if not callable(content):
+        raise ValueError("descriptor_table_reader_required")
+    aliases = [name for src in table.descriptor_tables for name in src.columns]
+    by_name = {col.name: col for col in features}
+    if len(set(aliases)) != len(aliases) or not set(aliases) <= by_name.keys():
+        raise ValueError("descriptor_table_unknown_or_duplicate_feature")
+    if set(a.casefold() for a in aliases) & {c.name.casefold() for c in targets}:
+        raise ValueError("grouped_csv_ambiguous_column_role")
+    base = [col for col in features if col.name not in aliases]
+    rows, audit = _parse(base, table, primary, targets)
+    ids = [row["sample_id"] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError("descriptor_duplicate_primary_sample")
+    names = [col.name for col in base]
+    values = [dict(zip(names, row["values"], strict=True)) for row in rows]
+    owners = {row["source_sha256"].lower(): row["sample_id"] for row in rows if row.get("source_sha256")}
+    tasks: dict[tuple[str, str], str] = {}
+    audit["descriptor_tables"] = []
+    for src in table.descriptor_tables:
+        selected = [by_name[name] for name in src.columns]
+        if any(col.source != src.source for col in selected):
+            raise ValueError("descriptor_table_source_mismatch:" + src.source)
+        physical = [Column(name=src.columns[c.name], source=c.source, unit=c.unit) for c in selected]
+        try:
+            observations, checked = _parse(physical, src, content(src), [])
+        except ValueError as exc:
+            raise ValueError(f"descriptor_table:{src.source}:{exc}") from exc
+        index: dict[str, tuple[int, JsonDict]] = {}
+        for number, item in enumerate(observations, 2):
+            origin = _Origin.model_validate({k: v for k, v in item.items() if k != "values"})
+            key = origin.sample_id
+            if key in index:
+                raise ValueError(f"descriptor_duplicate_sample:{src.source}:{key}")
+            if origin.task_id and tasks.setdefault((src.source, origin.task_id), key) != key:
+                raise ValueError(f"descriptor_repeated_task:{src.source}:{key}")
+            if origin.source_sha256 and owners.setdefault(origin.source_sha256.lower(), key) != key:
+                raise ValueError(f"descriptor_repeated_source:{src.source}:{key}")
+            index[key] = number, item
+        if missing := set(ids) - index.keys():
+            raise ValueError(f"descriptor_missing_sample:{src.source}:{min(missing)}:count={len(missing)}")
+        if extra := index.keys() - set(ids):
+            raise ValueError(f"descriptor_extra_sample:{src.source}:{min(extra)}:count={len(extra)}")
+        for row, vector in zip(rows, values, strict=True):
+            key = row["sample_id"]
+            _, item = index[key]
+            for group in ("material_id", "parent_id", "rotation_group"):
+                if group in item and item[group] != row.get(group):
+                    raise ValueError(f"descriptor_group_mismatch:{src.source}:{key}:{group}")
+            vector.update(zip(src.columns, item["values"], strict=True))
+        audit["descriptor_tables"].append(dict(
+            **checked, source=src.source, columns=src.columns, units={c.name: c.unit for c in selected},
+            record_numbers_in_primary_order=[index[key][0] for key in ids],
+        ))
+    for row, vector in zip(rows, values, strict=True):
+        row["values"] = [vector[c.name] for c in features]
+    audit["rows_sha256"] = digest(rows)
+    return rows, audit
+
+
+def expand_csv(raw: JsonDict, table: GroupedCsv, content: TableInput) -> tuple[JsonDict, JsonDict]:
     features = TypeAdapter(list[Column]).validate_python(raw["features"])
     target = Column.model_validate(raw["target"])
-    samples, audit = _parse(features, table, content, [target, *table.other_targets])
+    samples, audit = _joined_rows(features, table, content, [target, *table.other_targets])
     if table.include_candidates:
         labelled = [i for i, row in enumerate(samples, 2) if "label" in row]
         indices = [i for i, row in enumerate(samples, 2) if "label" not in row]
@@ -203,7 +288,7 @@ def expand_csv(raw: JsonDict, table: GroupedCsv, content: bytes) -> tuple[JsonDi
 
 
 def check_training_table(
-    receipt: JsonDict, table: CsvReference, content: bytes,
+    receipt: JsonDict, table: JoinedCsv, content: TableInput,
 ) -> JsonDict:
     """Validate both labelled and candidate rows against the stored request and audit."""
     audit = receipt.get("table_audit")
@@ -212,7 +297,7 @@ def check_training_table(
     source = GroupedCsv(
         csv_path=table.csv_path, expected_file_sha256=table.expected_file_sha256,
         other_targets=[Column.model_validate(c) for c in audit["other_targets"]],
-        include_candidates="candidate_records" in audit,
+        include_candidates="candidate_records" in audit, descriptor_tables=table.descriptor_tables,
     )
     raw = receipt["request"]
     expanded, checked = expand_csv(raw, source, content)
@@ -222,7 +307,7 @@ def check_training_table(
 
 
 def expand_pool(
-    request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: bytes, receipt: JsonDict,
+    request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: TableInput, receipt: JsonDict,
     resolve_poscar: Callable[[str, str], JsonDict] | None = None,
 ) -> tuple[JsonDict, JsonDict]:
     """Audit the complete pool before paging. Do not treat it as an electronic matrix."""
@@ -245,8 +330,10 @@ def expand_pool(
             rows=len(records), rows_sha256=digest(samples), file_sha256=checked["file_sha256"],
             checked_unit_columns=checked["checked_unit_columns"], source_verified=False, from_training_table=True,
         )
+        if "descriptor_tables" in checked:
+            audit["descriptor_tables"] = checked["descriptor_tables"]
     else:
-        samples, audit = _parse(batch.features, table, content, [])
+        samples, audit = _joined_rows(batch.features, table, content, [])
         origins = [_PoolOrigin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
         links: dict[str, str] = {}
         for origin in origins:

@@ -440,3 +440,68 @@ def test_nitride_blind_transfer_reuses_pinned_chemistry_without_overwriting_pred
     for actual, reference in zip(numeric["predictions"], report["predictions"], strict=True):
         assert actual["prediction"] == reference["prediction"] and "lower" not in actual
         assert "candidate_element_support_unverified" in actual["interval_evidence"]["reasons"]
+
+
+def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> None:
+    query, data = _table(tmp_path / "labels.csv")
+    query.update(export_model=True, coverage=.75, features=[
+        dict(name="gap_cp", source="CP2K:vacuum", unit="Ha"),
+        dict(name="gap_v", source="VASP:fermi", unit="eV"),
+    ])
+    tables = query["rows"]["descriptor_tables"] = [
+        dict(csv_path=str(tmp_path / f"{key}.csv"), source=src, columns={key: "gap"})
+        for key, src in (("gap_v", "VASP:fermi"), ("gap_cp", "CP2K:vacuum"))
+    ]
+    for i, row in enumerate(data):
+        row.update(sample_id=f"{i:03d}", element="Zn", species="O")
+        row["split"] = "test" if i >= 28 else "calibration" if i >= 16 else "train"
+        for field in ("width", "strain", "width_unit", "strain_unit"):
+            del row[field]
+    _write(query, data)
+
+    def descriptors(ids: list[str], unit: str, scale: float) -> list[JsonDict]:
+        return [dict(sample_id=k, gap=float(k)*scale, gap_unit=unit, task_id=f"t-{k}") for k in ids]
+
+    ids = [row["sample_id"] for row in data]
+    _write(dict(rows=tables[0]), descriptors(ids, "eV", .25))
+    second = descriptors(ids[::-1], "Ha", .01)
+    with _server(tmp_path) as ml:
+        _write(dict(rows=tables[1]), second[:-1])
+        assert "descriptor_missing_sample:CP2K:vacuum:000" in ml(query)["message"]
+        _write(dict(rows=tables[1]), [*second, second[-1]])
+        assert "descriptor_duplicate_sample:CP2K:vacuum:000" in ml(query)["message"]
+        second = [dict(row, gap_source="CP2K:vacuum") for row in second]
+        _write(dict(rows=tables[1]), [dict(second[0], gap_source="CP2K:fermi"), *second[1:]])
+        assert "descriptor_source_mismatch:gap_source" in ml(query)["message"]
+        _write(dict(rows=tables[1]), second)
+        result = ml(query)
+        assert "receipt" in result, str(result)[:500]
+        fit = result["receipt"]
+        assert [r["values"] for r in fit["request"]["rows"]] == [[i*.01, i*.25] for i in range(32)]
+        assert fit["table_audit"]["descriptor_tables"][1]["record_numbers_in_primary_order"] == list(range(33, 1, -1))
+        saved = _save(tmp_path / "model.json", result)
+        table = {k: v for k, v in query["rows"].items() if k != "other_targets"}
+        parity = ml(dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv",
+                         source_table=table, **saved))
+        assert parity["receipt"]["csv_checked"]
+        assert [r["sample_id"] for r in csv.DictReader(io.StringIO(parity["receipt"]["export"]["content"]))] == ids[28:]
+        pool = dict(csv_path=str(tmp_path / "pool.csv"), target=query["target"], descriptor_tables=[
+            dict(src, csv_path=str(tmp_path / f"new{i}.csv")) for i, src in enumerate(tables)
+        ])
+        _write(dict(rows=pool), [dict(sample_id=k, parent_id="new") for k in ("100", "0012")])
+        a, b = pool["descriptor_tables"]
+        _write(dict(rows=a), descriptors(["0012", "100"], "eV", .1))
+        _write(dict(rows=b), descriptors(["100", "0012"], "eV", .005))
+        replay = dict(operation="predict_grouped_v1", artifact=saved, expected_sha256=fit["artifact_sha256"],
+                      features=query["features"], candidates=pool)
+        assert "unit_mismatch:gap_unit" in ml(replay)["message"]
+        _write(dict(rows=b), descriptors(["100", "0012"], "Ha", .004))
+        swapped = dict(replay, features=list(reversed(query["features"])))
+        assert "candidate_csv_feature_or_target_mismatch" in ml(swapped)["message"]
+        predictions = ml(replay)
+        assert not predictions["training_executed"] and predictions["prediction_executed"]
+        report = predictions["receipt"]
+        assert [r["sample_id"] for r in report["predictions"]] == ["100", "0012"]
+        assert report["domain"][0]["outside_features"] == ["gap_cp", "gap_v"]
+        assert report["domain"][1]["status"] == "inside"
+        assert report["candidate_table"]["descriptor_tables"][0]["record_numbers_in_primary_order"] == [3, 2]

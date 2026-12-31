@@ -2,6 +2,7 @@
 
 import csv
 from collections.abc import Callable
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,6 +13,7 @@ from chem_compute_ml.grouped_csv import (
     MAX_TABLE_BYTES,
     CandidateCsv,
     CsvReference,
+    JoinedCsv,
     check_training_table,
     expand_pool,
 )
@@ -72,7 +74,7 @@ class GroupedParity(SavedRegression):
 
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
-    source_table: CsvReference | None = None
+    source_table: JoinedCsv | None = None
     review: ResidualReview | None = None
     compare_to: SavedRegression | None = None
     feedback_round: bool = False
@@ -96,7 +98,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     table_sha = None
     if options.source_table is not None:
         source = options.source_table
-        check_training_table(receipt, source, read_table(project, source))
+        check_training_table(receipt, source, partial(read_table, project))
         table_sha = source.expected_file_sha256
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
@@ -339,7 +341,7 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     extra = {}
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
-        request, audit = expand_pool(request, batch, pool, read_table(project, pool), receipt, _structure_reader(project))
+        request, audit = expand_pool(request, batch, pool, partial(read_table, project), receipt, _structure_reader(project))
         extra["candidate_table"] = audit
     return dict(request, artifact=artifact), dict(
         **extra,

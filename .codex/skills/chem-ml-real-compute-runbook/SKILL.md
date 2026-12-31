@@ -1167,6 +1167,23 @@ save the complete forest result with `export_model=true` and pass
 }
 ```
 
+For separate project CSVs, keep labels, split and families in the primary table.
+Attach `rows.descriptor_tables`: each entry adds `source` and `columns`
+(model feature name → literal CSV header) to a pinned CSV reference.
+For example, two files with `sample_id,gap,gap_unit,gap_source` can map
+`{"gap_v":"gap"}` with source `VASP:fermi` and `{"gap_cp":"gap"}` with
+source `CP2K:vacuum`. Declare those distinct aliases in `features` with
+their respective source and units (e.g. eV and Ha). These are separate
+predictors, not a shared energy scale. The extra tables require units;
+optional `<name>_source` values must match their declared source. There
+is no raw-engine verification. Keep exactly the primary sample IDs, including
+leading zeros, in any order. Missing or repeated IDs, failed rows, inconsistent
+group keys and blank values block the join. For saved-model prediction use
+`candidates.descriptor_tables` with the original ordered features. To recheck
+parity supply all pins and mappings under `source_table`. Use each
+`descriptor_tables[].record_numbers_in_primary_order` in the table audit to
+find the original CSV record: primary record 2 maps to array index 0.
+
 Use exact feature and response names as headers. Every optional `<name>_unit`
 column must agree with the declared unit in every row. There is no conversion.
 Without a unit column the unit is a declaration only. List additional responses

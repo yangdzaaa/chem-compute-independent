@@ -301,7 +301,7 @@ def tools() -> list[ToolSpec]:
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
                 " For grouped_regression_v1, rows can be a project CSV reference (csv_path, "
-                "expected_file_sha256, optional other_targets) instead of inline rows. Include sample_id, "
+                "expected_file_sha256, optional other_targets and descriptor_tables keyed by sample_id) instead of inline rows. Include sample_id, "
                 "parent_id, material_id and named feature and target columns. Preserve source_sha256 "
                 "and rotation_group if available. No missing values or mixed units. "
                 " With rows.include_candidates=true only explicit split=candidate rows must have blank target;"
@@ -860,7 +860,7 @@ def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
         return raw
     if source.get("operation") == "grouped_regression_v1" and isinstance(source.get("rows"), dict):
         table = GroupedCsv.model_validate(source["rows"])
-        expanded, audit = expand_csv(source, table, read_table(project, table))
+        expanded, audit = expand_csv(source, table, partial(read_table, project))
         key = "table_audit"
     elif source.get("operation") == "matrix_regression_v1":
         expanded, electronic = reopen_electronic(project, source)
@@ -1016,7 +1016,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     audit = None
                     if isinstance(raw.get("rows"), dict):
                         table = GroupedCsv.model_validate(raw["rows"])
-                        raw, audit = expand_csv(raw, table, read_table(project, table))
+                        raw, audit = expand_csv(raw, table, partial(read_table, project))
                     inspection = (
                         SissoppInspection.model_validate(arguments["sissopp_inspection"])
                         if "sissopp_inspection" in arguments else None
