@@ -20,6 +20,7 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_vasp.endpoint_identity import (
     check_metric_evidence,
     classify_endpoint,
+    endpoint_images,
     hydrogen_assignments,
     image_distances,
     parent_geometry,
@@ -622,7 +623,6 @@ def compare_geometry_text(
 def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
     """Compare a mapped candidate to CONTCAR, translating only by the stable slab drift."""
     import numpy as np
-    from ase.geometry import find_mic
 
     config = spec["endpoint_alignment"]
     text = config["candidate_poscar"]
@@ -663,16 +663,13 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("endpoint_alignment_mapping_cell_or_constraint_invalid")
     normal = normal / np.linalg.norm(normal)
     pbc = surface_periodicity(spec)
-    if pbc is not None:
-        candidate.set_pbc(pbc)
-        dft.set_pbc(pbc)
     delta = candidate.positions[order] - dft.positions
     # Unwrap all support shifts relative to one shift before averaging. An
     # absolute MIC per atom can cancel a drift close to half a lattice vector.
     anchor = delta[stable[0]]
-    relative, _ = find_mic(delta[stable] - anchor, dft.cell, pbc=dft.pbc)  # type: ignore[no-untyped-call]
+    relative, _ = endpoint_images(delta[stable] - anchor, dft.cell, pbc=pbc)
     shift = anchor + relative.mean(axis=0)
-    offsets, distance = find_mic(delta - shift, dft.cell, pbc=dft.pbc)  # type: ignore[no-untyped-call]
+    offsets, distance = endpoint_images(delta - shift, dft.cell, pbc=pbc)
     residual = float(distance[stable].max())
     result = {
         "method": "ASE.MIC.stable_substrate_translation.v1",
@@ -698,8 +695,10 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
         i, j = _pair_indices(rule)
         if i == j or min(i, j) < 0 or max(i, j) >= n:
             raise ValueError("bond_atom_index_invalid")
-        a = float(candidate.get_distance(order[i], order[j], mic=True))
-        b = float(dft.get_distance(i, j, mic=True))
+        candidate_bond = candidate.positions[order[j]] - candidate.positions[order[i]]
+        dft_bond = dft.positions[j] - dft.positions[i]
+        a = float(image_distances(candidate_bond[None, :], candidate.cell, pbc=pbc)[0])
+        b = float(image_distances(dft_bond[None, :], dft.cell, pbc=pbc)[0])
         lo, hi = _distance_bounds(rule)
         bonds.append(
             {

@@ -1,10 +1,12 @@
 """Cell permutations must not change which adsorption endpoint owns an energy."""
 
 import hashlib
-from itertools import count
+from itertools import count, product
 
+import numpy as np
 import pytest
-from chem_compute_vasp.calculation_analysis import compare_geometry_text
+from chem_compute_vasp.calculation_analysis import align_endpoint, compare_geometry_text
+from chem_compute_vasp.endpoint_identity import endpoint_images
 from chem_compute_vasp.project_engine import VaspProjectEngine
 from packages.chem_compute_core.tests._mcp_test_helpers import (
     call_mcp_tool,
@@ -100,6 +102,8 @@ def test_project_assess_adsorption_energy_identity_survives_vacuum_axis_change(t
                     assert alignment["bonds"][0]["dft_ang"] == pytest.approx(19)
                     assert result["geometry"]["hydrogen_assignments"][0]["state"] == "detached"
 
+        _check_lower_face_shear(server, ids, project)
+
     # The collected-bytes path must not silently drop the declaration either.
     snapshot = _write(project / "captured", _rows(z=16, hydrogen=(0, 0, 15)), 0)
     parsed = VaspProjectEngine(None).parse(
@@ -123,3 +127,66 @@ def test_contact_requires_two_explicit_boolean_periodic_axes(flags):
     before = _poscar(_rows())
     with pytest.raises(ValueError, match="periodic"):
         compare_geometry_text(before, before, dict(_profile(), periodic_boundary_flags=flags))
+
+
+def _check_lower_face_shear(server, ids, project):
+    def rows(x, y):
+        return [(0, 0, 5), (0, 4, 5), (x, y, 3), (x, y, 2)]
+
+    for tilt in (0, 18):  # c -> c + 6a; the physical slab and 3D lattice are unchanged.
+        for y, classification in ((8, "intact"), (4, "coordination_migration")):
+            task = f"shear-{tilt}-{y}"
+            directory = project / "03_计算" / task
+            directory.mkdir()
+            final = rows(3.75, y)
+            _prepare(directory, final)
+            for name, coords in (("POSCAR", rows(0, 0)), ("CONTCAR", final)):
+                (directory / name).write_text(_poscar(coords).replace(
+                    "10 0 0\n1 10 0\n0 0 18", f"3 0 0\n0 8 0\n{tilt} 0 15"
+                ))
+            result = call_mcp_tool(server, "chem_compute_project_vasp_assess", dict(
+                project_root=str(project), task_id=task, source_dir=str(directory), stage="relax",
+                scientific_spec=dict(_profile(), periodic_boundary_flags=[True, True, False]),
+            ), next(ids))
+            # Same sqrt(.75**2 + 2**2) distance; the second endpoint changes Cu row.
+            assert result["endpoint_identity"]["classification"] == classification
+            contact = result["geometry"]["surface_contact"]
+            assert contact["initial_pairs_1based"] == [[3, 1]]
+            assert contact["final_pairs_1based"] == [[3, 1 if y == 8 else 2]]
+            assert result["original_species_energy_ev"] == (-10.5 if y == 8 else None)
+            assert result["electronic"]["energy_sigma0_ev"] == -10.5
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_tilted_slab_contacts_and_alignment_match_cartesian_enumeration(axis):
+    from ase.cell import Cell
+
+    basis = np.array([[3., 0, 0], [.25, 8, 0], [18, 0, 15]])
+    flags = [k != axis for k in range(3)]
+    cell = Cell(np.roll(basis, axis - 2, axis=0))
+    v = np.array([-.75, 0, 2])
+    vectors = np.array([v, -v, v + 2*basis[0] - basis[1], basis[2]])
+    offsets, lengths = endpoint_images(vectors, cell, pbc=flags)
+    images = vectors[:, None] + np.asarray(list(product(range(-8, 9), repeat=2))) @ basis[:2]
+    expected = np.linalg.norm(images, axis=2).min(axis=1)
+    np.testing.assert_allclose(lengths, expected)
+    np.testing.assert_allclose(offsets[:3], [v, -v, v], atol=1e-12)
+    assert lengths[3] == pytest.approx(15)  # never repeat through the vacuum
+
+    def structure(points):
+        lattice = "\n".join(" ".join(map(str, row)) for row in cell)
+        return _poscar(points).replace("10 0 0\n1 10 0\n0 0 18", lattice)
+
+    rows = np.asarray(_rows(), dtype=float)
+    candidate = rows + np.array([1.5, 2., -.5])
+    candidate[1] -= basis[0]
+    candidate[2:] += v
+    spec = dict(_profile(), periodic_boundary_flags=flags, endpoint_alignment={
+        "candidate_poscar": structure(candidate), "candidate_indices_in_dft_order_1based": [1, 2, 3, 4],
+        "stable_substrate_1based": [1, 2], "adsorbate_indices_1based": [3, 4],
+        "surface_normal": [0, 0, 1], "max_stable_residual_ang": 1e-6,
+    })
+    result = align_endpoint(structure(rows), spec)
+    assert result["height_error_ang"] == pytest.approx(2.)
+    assert result["lateral_displacement_ang"] == pytest.approx(.75)
+    assert result["rmsd_ang"]["adsorbate"] == pytest.approx(np.linalg.norm(v))

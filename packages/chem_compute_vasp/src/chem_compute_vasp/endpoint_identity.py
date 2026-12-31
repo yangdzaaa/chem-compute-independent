@@ -36,17 +36,31 @@ def surface_periodicity(spec: JsonDict) -> list[bool] | None:
     return flags
 
 
-def image_distances(
-    vectors: NDArray[np.float64], cell: Cell, *, in_plane: bool = False, pbc: list[bool] | None = None,
-) -> NDArray[np.float64]:
+def endpoint_images(
+    vectors: NDArray[np.float64], cell: Cell, *, pbc: list[bool] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return MIC vectors and lengths without mixing vacuum shear into the image search."""
+    from ase.cell import Cell
     from ase.geometry import find_mic
 
-    # ASE accepts a batch of Cartesian vectors and returns one length per row.
+    axes = pbc if pbc is not None else [True, True, True]
+    if not all(axes):
+        # ASE wraps in its completed basis before testing adjacent images.
+        # A tilted vacuum row can put the nearest image outside that stencil.
+        # Retain only actual translations so ASE completes the orthogonal complement.
+        uncomplete: Callable[[Cell, list[bool]], Cell] = Cell.uncomplete
+        cell = uncomplete(cell, axes)
     mic: Callable[
         [NDArray[np.float64], Cell, list[bool]], tuple[NDArray[np.float64], NDArray[np.float64]]
     ] = find_mic
-    _, distances = mic(vectors, cell, pbc if pbc is not None else [True, True, not in_plane])
-    return distances
+    return mic(vectors, cell, axes)
+
+
+def image_distances(
+    vectors: NDArray[np.float64], cell: Cell, *, in_plane: bool = False, pbc: list[bool] | None = None,
+) -> NDArray[np.float64]:
+    axes = pbc if pbc is not None else [True, True, not in_plane]
+    return endpoint_images(vectors, cell, pbc=axes)[1]
 
 
 def parent_geometry(raw: bytes, expected: object) -> JsonDict:
