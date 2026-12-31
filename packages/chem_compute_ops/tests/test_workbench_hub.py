@@ -642,3 +642,32 @@ def test_overview_shows_only_current_bound_diagnostics_without_analyzing_outputs
     assert "private_grid" not in str(response)
     assert not any(row["scientific_qualification_passed"] for row in rows.values())
     service.close()
+
+
+def test_warning_only_receipts_require_matching_source_on_both_task_lists(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "legacy"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    monkeypatch.setattr(service, "start", lambda: None)
+    for name, digest in (("same", "a"), ("different", "b")):
+        binding = {"analysis_id": "analysis." + name, "parser_contract": "historical.v1",
+                   "output_origin": "collected", "output_identity": {"OUTCAR": {"bytes": 17, "sha256": "a" * 64}}}
+        receipt = {**binding, "status": "ok", "task_id": name, "scientific_warnings": ["vasp_not_converged"],
+                   "analysis_result": {"outcar_summary": {"sha256": digest * 64}}}
+        _seed_record(project, target="test", cpu=1, task_id=name, extra={
+            **binding, "event_id": "event." + name, "action": "analyze", "status": "analyzed",
+            "lifecycle_stage": "analyzed", "calculation_id": "calc." + name,
+            "supplements": {"note": {"label_binding": "calc." + name, "labels": {"series": "water"}}},
+            "operation_results": {"analyze": receipt},
+        })
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        for url in ("/api/tasks", f"/api/projects/{project.id}/tasks/"):
+            response = client.get(url)
+            assert response.status_code == 200
+            rows = {task["task_id"]: task["review"] for task in response.json()["tasks"]}
+            assert rows["same"]["findings"] == ["not_converged"]
+            assert "not_converged" not in rows["different"].get("findings", [])
+            assert rows["different"]["source_issue"] == "OUTCAR 来源不一致。"
+            if url != "/api/tasks":
+                assert rows["different"]["labels"] == {"series": "water"}

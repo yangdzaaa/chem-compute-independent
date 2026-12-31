@@ -150,8 +150,9 @@ def endpoint_fields(record: Row) -> Row:
 def review_fields(task: Row, record: Row) -> Row:
     """Check compact comparisons and replay frames against the same stored parse."""
     review = _mapping(task.get("review"))
-    if (task.get("engine") != "vasp" or not review.get("analysis_id")
-            or not review.get("observations")):
+    # Legacy receipts may have only warning flags, with no numeric observations.
+    # They still need the same source check before presenting a conclusion.
+    if task.get("engine") != "vasp" or not review.get("analysis_id"):
         return {}
     op = _mapping(_mapping(record.get("operation_results")).get("analyze"))
     analysis = _mapping(op.get("analysis_result"))
