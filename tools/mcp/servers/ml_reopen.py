@@ -10,8 +10,7 @@ from chem_compute_ml.grouped_csv import (
     MAX_TABLE_BYTES,
     CandidateCsv,
     CsvReference,
-    GroupedCsv,
-    expand_csv,
+    check_training_table,
     expand_pool,
 )
 from chem_compute_ml.grouped_parity import grouped_parity
@@ -64,17 +63,8 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     )
     table_sha = None
     if options.source_table is not None:
-        audit = receipt.get("table_audit")
-        if not isinstance(audit, dict) or audit.get("file_sha256") != options.source_table.expected_file_sha256:
-            raise ValueError("parity_source_table_mismatch")
-        source = GroupedCsv.model_validate({
-            **options.source_table.model_dump(), "other_targets": audit["other_targets"],
-            "include_candidates": "candidate_records" in audit,
-        })
-        raw = receipt["request"]
-        expanded, checked = expand_csv(raw, source, read_table(project, source))
-        if checked != audit or GroupedRegression.model_validate(expanded) != GroupedRegression.model_validate(raw):
-            raise ValueError("parity_source_records_mismatch")
+        source = options.source_table
+        check_training_table(receipt, source, read_table(project, source))
         table_sha = source.expected_file_sha256
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
@@ -194,7 +184,7 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     extra = {}
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
-        request, audit = expand_pool(request, batch, pool, read_table(project, pool))
+        request, audit = expand_pool(request, batch, pool, read_table(project, pool), receipt)
         extra["candidate_table"] = audit
     return dict(request, artifact=artifact), dict(
         **extra,

@@ -3,7 +3,9 @@
 import csv
 import hashlib
 import io
+import json
 import math
+from typing import Literal
 
 from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
 from chem_compute_core.runtime_support import JsonDict
@@ -33,9 +35,11 @@ class GroupedCsv(CsvReference):
 
 
 class CandidateCsv(CsvReference):
-    """A separate, unlabeled pool for a pinned numeric regression receipt."""
+    """An unlabelled CSV pool, optionally the candidate rows of the original mixed table."""
 
     target: Column
+    from_training_table: bool = False
+    export_format: Literal["csv"] | None = None
 
 
 class _Origin(BaseModel):
@@ -176,17 +180,53 @@ def expand_csv(raw: JsonDict, table: GroupedCsv, content: bytes) -> tuple[JsonDi
     )
 
 
+def check_training_table(
+    receipt: JsonDict, table: CsvReference, content: bytes,
+) -> JsonDict:
+    """Validate both labelled and candidate rows against the stored request and audit."""
+    audit = receipt.get("table_audit")
+    if not isinstance(audit, dict) or audit.get("file_sha256") != table.expected_file_sha256:
+        raise ValueError("parity_source_table_mismatch")
+    source = GroupedCsv(
+        csv_path=table.csv_path, expected_file_sha256=table.expected_file_sha256,
+        other_targets=[Column.model_validate(c) for c in audit["other_targets"]],
+        include_candidates="candidate_records" in audit,
+    )
+    raw = receipt["request"]
+    expanded, checked = expand_csv(raw, source, content)
+    if checked != audit or GroupedRegression.model_validate(expanded) != GroupedRegression.model_validate(raw):
+        raise ValueError("parity_source_records_mismatch")
+    return checked
+
+
 def expand_pool(
-    request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: bytes,
+    request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: bytes, receipt: JsonDict,
 ) -> tuple[JsonDict, JsonDict]:
     """Audit the complete pool before paging. Do not treat it as an electronic matrix."""
     if request.get("acquisition") is not None or request.get("screen") is not None:
         raise ValueError("candidate_csv_prediction_only")
+    if table.export_format and request.get("compact"):
+        raise ValueError("candidate_csv_export_requires_full_domain")
+    if table.from_training_table and "features" not in request:
+        request = dict(request, features=receipt["request"]["features"])
     if table.target != batch.target or TypeAdapter(list[Column]).validate_python(request["features"]) != batch.features:
         raise ValueError("candidate_csv_feature_or_target_mismatch")
-    samples, audit = _parse(batch.features, table, content, [])
-    origins = [_Origin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
-    records = _family_records(batch, origins)
+    if table.from_training_table:
+        checked = check_training_table(receipt, table, content)
+        if not checked.get("candidate_records"):
+            raise ValueError("candidate_csv_no_mixed_training_table")
+        records = checked["candidate_records"]
+        samples = receipt["request"]["candidates"]
+        audit = dict(
+            rows=len(records), rows_sha256=digest(samples), file_sha256=checked["file_sha256"],
+            checked_unit_columns=checked["checked_unit_columns"], source_verified=False, from_training_table=True,
+        )
+    else:
+        samples, audit = _parse(batch.features, table, content, [])
+        origins = [_Origin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
+        records = _family_records(batch, origins)
+    if table.export_format:
+        audit["export_format"] = table.export_format
     audit.update(
         target=table.target.model_dump(), records=records, records_sha256=digest(records),
         scope="Declared family links across the full pool, not feature support or independent validation.",
@@ -239,3 +279,40 @@ def _family_records(batch: GroupedRegression, origins: list[_Origin], *, mixed: 
             False if known_rotations and parent and origin.material_id and origin.rotation_group else None,
         ))
     return records
+
+
+def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
+    """Export the current prediction page only. No observed labels or implicit qualification."""
+    data = io.StringIO(newline="")
+    writer = csv.writer(data)
+    keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
+    writer.writerow([
+        "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
+        "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
+        "outside_features", "nearest_distance", "file_sha256", "model_sha256",
+    ])
+    for index, (row, prediction, domain) in enumerate(zip(
+        audit["records"], receipt["predictions"], receipt["domain"], strict=True,
+    ), offset + 2):
+        if not row["sample_id"] == prediction["sample_id"] == domain["sample_id"]:
+            raise ValueError("candidate_export_identity_mismatch")
+        overlap = row["training_family_overlap"]
+        writer.writerow([
+            row.get("csv_record_number", index),
+            *("id:" + row[key] if row[key] else "" for key in keys),
+            "sha256:" + row["source_sha256"] if row["source_sha256"] else "",
+            "target:" + receipt["target"]["name"], "unit:" + receipt["target"]["unit"], prediction["prediction"],
+            row["parent_scope"], "unknown" if overlap is None else str(overlap).lower(),
+            json.dumps(row["linked_partitions"]), domain["status"], json.dumps(domain["outside_features"]),
+            domain["nearest_distance"], "sha256:" + audit["file_sha256"], "sha256:" + receipt["artifact_sha256"],
+        ])
+        if data.tell() > MAX_TABLE_BYTES:
+            raise ValueError("candidate_export_too_large_use_smaller_page")
+    content = data.getvalue()
+    if len(content.encode()) > MAX_TABLE_BYTES:
+        raise ValueError("candidate_export_too_large_use_smaller_page")
+    return dict(
+        format="csv", media_type="text/csv", content=content, sha256=hashlib.sha256(content.encode()).hexdigest(),
+        scope="Current prediction page only. Typed text prefixes protect spreadsheet identifiers. "
+              "No observations, validation, selection or submission.",
+    )

@@ -218,6 +218,38 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - 只读项目内非符号链接文件。路径始终取客户端明确给出的绝对路径，不沿着回执中的引用另读文件。无需保存文件时仍可把原始模型对象直接放在 `artifact` 中。
 
 
+### 重开混合表并导出候选
+
+一张普通表已有部分响应值时，在 `grouped_regression_v1` 中启用 `rows.include_candidates=true`
+和 `export_model=true`。每个待预测样本的 `split` 明填 `candidate`，仅将本次响应留空。
+已标注行做分组交叉验证时 `split` 留空；若指定独立分区则填全训练、校准和测试。
+保留全部单位列，另一个响应列列入 `rows.other_targets`，不能用作描述符。
+若某个未标注样本串联了两个已标注家族，先核实母体与旋转组，不能直接删去该样本来制造独立性。
+
+下面重用原表和已保存随机森林，不再手抄候选 ID 或特征顺序。目标名称、单位和来源须与训练一致。
+
+```json mcp=ml_train_evaluate_predictions case=reopen-mixed-csv
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"predict_grouped_v1",
+    "artifact":{"receipt_path":"<absolute project path>/forest.json","expected_file_sha256":"<file SHA-256>"},
+    "expected_sha256":"<retained artifact SHA-256>",
+    "candidates":{
+      "csv_path":"<absolute project CSV>",
+      "expected_file_sha256":"<retained original CSV SHA-256>",
+      "target":{"name":"activity","unit":"eV","source":"synthetic"},
+      "from_training_table":true,
+      "export_format":"csv"
+    }
+  }
+}
+```
+
+- `candidate_table.export.content` 仅列当前页预测。另一个独立候选表也可使用 `export_format="csv"`，此时去掉 `from_training_table`、明确提供原 `features`，只交无响应列的候选表。不与 `compact` 混用。
+- `csv_record_number` 从表头为 1 起算；`id:` 前缀保护前导零等文本。母体是否出现、关联分区和描述符支持是不同判断。预测不是实测；误差用 `grouped_parity_v1` 的 `source_table` 核对，别给候选填入预测值再验证。
+- 普通表不提供电子计算来源，不能据此生成选样或计算任务。
+
 ### 从项目内电子分析结果建表
 
 用 `electronic-post/sumo_band_dos_render` 的完整成功结果，不能用分页明细、失败结果或摘要替代。

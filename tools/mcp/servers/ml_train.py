@@ -25,7 +25,13 @@ from chem_compute_ml.candidate_predictions import (
     import_ml_candidate_predictions,
 )
 from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
-from chem_compute_ml.grouped_csv import CandidateCsv, CsvReference, GroupedCsv, expand_csv
+from chem_compute_ml.grouped_csv import (
+    CandidateCsv,
+    CsvReference,
+    GroupedCsv,
+    candidate_export,
+    expand_csv,
+)
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     SissoppInspection,
@@ -325,6 +331,9 @@ def tools() -> list[ToolSpec]:
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
                 " With that receipt candidates may be {csv_path, expected_file_sha256, target} plus "
                 "the original features. Include sample_id and a <name>_unit column per descriptor. "
+                "Set candidates.from_training_table=true to reread the original mixed CSV and restore"
+                " its feature order. Optional candidates.export_format=csv exports this page with source"
+                " records, target units and descriptor support under candidate_table.export. "
                 "Report parent and training/holdout links separately from domain; predictions only."
                 " Keep expected_sha256 pinned to the exported model. Recheck labels and partitions without fitting."
                 " For exported grouped random forests, predict_grouped_v1 local_sample_ids returns"
@@ -851,6 +860,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         if table_audit := restored.pop("candidate_table", None):
                             start = raw.get("page_offset", 0)
                             table_audit["records"] = table_audit["records"][start:start + len(receipt["predictions"])]
+                            if table_audit.get("export_format"):
+                                table_audit["export"] = candidate_export(receipt, table_audit, start)
                             receipt = dict(receipt, candidate_table=table_audit)
                         receipt = dict(receipt, reopened_training=restored)
                     if "selection_structures" in arguments:

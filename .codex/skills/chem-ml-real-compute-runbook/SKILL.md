@@ -1065,7 +1065,9 @@ grouped OOF, or declare all three independent sets as usual. Other response
 columns must remain declared in `rows.other_targets`, never features. Check
 `table_audit.candidate_records` against `candidates`; record numbers count the header.
 Candidates are predictions, not measurements or electronic calculation evidence.
-No acquisition or submission follows.
+No acquisition or submission follows. For [read-only candidate CSV export](references/workflows.md#重开混合表并导出候选),
+save the complete forest result with `export_model=true` and pass
+`candidates.from_training_table=true` and `candidates.export_format="csv"` on replay.
 
 ```json mcp=ml_train_evaluate_predictions case=grouped-csv
 {

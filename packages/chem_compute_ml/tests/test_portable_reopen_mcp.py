@@ -283,6 +283,14 @@ def test_project_candidate_table_checks_complete_pool_before_paging(reopened: Re
     assert bridged["parent_scope"] == "unseen_parent" and bridged["training_family_overlap"]
     assert held["parent_scope"] == "held_out_parent" and held["linked_partitions"] == ["test"]
     assert report["candidate_table"]["records_sha256"] == digest([first, second, unknown, bridged, held])
+    exported = ml(dict(
+        query, page_offset=3, candidates=dict(query["candidates"], export_format="csv"),
+    ))["receipt"]["candidate_table"]["export"]
+    entries = list(csv.DictReader(exported["content"].splitlines()))
+    assert [(r["sample_id"], r["csv_record_number"]) for r in entries] == [
+        ("id:bridged", "5"), ("id:test-relative", "6"),
+    ]
+    assert entries[-1]["parent_scope"] == "held_out_parent"
     # An off-page family change can alter eligibility without moving a single prediction.
     old = report["page"]
     rows[-1]["parent_id"] = "replacement-family"

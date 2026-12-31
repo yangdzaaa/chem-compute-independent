@@ -185,6 +185,32 @@ def test_partial_descriptor_table_keeps_candidate_rows_out_of_every_fold(tmp_pat
         assert len(records) == 32
         for record in records:
             assert rows[int(record["csv_record_number"])-2]["sample_id"] == record["sample_id"]
+        replay = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="reopen-mixed-csv",
+        )["request"]
+        replay.update(artifact=saved, expected_sha256=fit["artifact_sha256"], page_size=1)
+        replay["candidates"].update(table)
+        for offset, position in enumerate((2, 15)):
+            page = ml(replay)
+            assert "receipt" in page, str(page)[:500]
+            assert page["prediction_executed"] and not page["training_executed"]
+            prediction = page["receipt"]
+            assert not prediction["reopened_training"]["refitted"]
+            output = prediction["candidate_table"]["export"]
+            assert sha256(output["content"].encode()).hexdigest() == output["sha256"]
+            (entry,) = list(csv.DictReader(io.StringIO(output["content"])))
+            assert int(entry["csv_record_number"]) == position
+            assert entry["sample_id"] == "id:" + rows[position-2]["sample_id"]
+            assert entry["unit"] == "unit:eV" and "label" not in entry
+            assert float(entry["prediction"]) == pytest.approx(fit["candidates"][offset]["prediction"])
+            assert entry["training_family_overlap"] == ("false" if offset else "true")
+            assert entry["descriptor_support"] == prediction["domain"][0]["status"]
+            replay.update(page_offset=1, expected_pool_sha256=prediction["page"]["pool_sha256"])
+        assert "feature_or_target_mismatch" in ml(dict(replay, features=query["features"][::-1]))["message"]
+        assert "export_requires_full_domain" in ml(dict(replay, compact=True))["message"]
+        assert "source_table_mismatch" in ml(dict(
+            replay, candidates=dict(replay["candidates"], expected_file_sha256="f"*64),
+        ))["message"]
         for change, code in (
             (dict(activity=0), "labelled_candidate"),
             (dict(width=""), "missing_or_invalid_number"),
