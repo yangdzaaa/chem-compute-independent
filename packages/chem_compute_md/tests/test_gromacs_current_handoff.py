@@ -12,6 +12,7 @@ from chem_compute_md.gromacs_request_plan import _gromacs_run_plan
 from chem_compute_md.project_engine import MdProjectEngine
 from chem_compute_md.trr_current import current_inputs
 from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import _project_collect
 from packages.chem_compute_md.tests.test_trr_current import CELL, SPEED, TIMES, XYZ, _fixture
 
 from chem_compute_md import gromacs_runtime
@@ -84,15 +85,19 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     from mcp_router_call import chem_compute_call_tool
 
-    args = _args(tmp_path)
-    work = tmp_path / "replicas"
-    work.mkdir()
+    args = _args(tmp_path / "project")
+    work = tmp_path / "project" / "replicas"
+    work.mkdir(parents=True)
     _fixture(tmp_path)
     plan, blockers = _gromacs_run_plan(args, run_id="synthetic")
     assert not blockers
     for name in plan["artifact_names"]:
         (work / name).write_text(name + "\n")
     (work / "current.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    (work / "input.gro").write_bytes((tmp_path / "ions.gro").read_bytes())
+    args["expected_input_identity"]["input.gro"]["sha256"] = hashlib.sha256(
+        (work / "input.gro").read_bytes()
+    ).hexdigest()
     for row in plan["pipeline"]["replicas"]:
         base = row["production_prefix"]
         (work / f"{base}.mdp").write_text(args["pipeline"]["mdp"]["production"])
@@ -122,6 +127,16 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         stamp = next(line for line in script if line.endswith(f" > {base}.sha256"))
         (work / "system.top").write_bytes((tmp_path / "ions.top").read_bytes())
         (work / f"r{row['seed']}_npt.gro").write_bytes((tmp_path / "ions.gro").read_bytes())
+        for stage in ("em", "nvt"):
+            prefix = f"r{row['seed']}_{stage}"
+            for ext in ("tpr", "gro", "processed.top"):
+                (work / f"{prefix}.{ext}").write_text(prefix)
+            deck = args["pipeline"]["mdp"][stage].rstrip() + "\n"
+            if stage == "nvt":
+                deck += f"gen-seed = {row['seed']}\n"
+            (work / f"{prefix}.mdp").write_text(deck)
+            stamp_stage = next(line for line in script if line.endswith(f" > {prefix}.sha256"))
+            subprocess.run(["bash", "-ec", stamp_stage], cwd=work, check=True)
         subprocess.run(["bash", "-ec", stamp], cwd=work, check=True)
         processed = work / f"{base}.processed.top"
         original = processed.read_bytes()
@@ -143,7 +158,11 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
     result = gromacs_runtime.md_engine_gromacs_run(args)
     assert result["collection_performed"], result.get("blockers")
-    rows = result["replica_results"]
+    project = _project_collect(args, work)
+    assert project["status"] == "collected"
+    assert project["current_exclusions"] == []
+    assert project["replica_results"] == result["replica_results"]
+    rows = project["replica_results"]
     assert [r["seed"] for r in rows] == [7, 9]
     first = rows[0]["trr_current"]
     assert first["paths"] == ["r7_production.trr"]
@@ -251,7 +270,22 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         in gromacs_runtime.md_engine_gromacs_run(args)["blockers"]
     )
     changed["production"] = changed["production"].replace("ref-t=330", "ref-t=300")
+    # A copied topology with the same atom count, followed by a rewritten
+    # output manifest, must still disagree with the original grompp input.
+    top = work / "r7_production.processed.top"
+    original_top = top.read_bytes()
+    top.write_bytes((work / "r9_production.processed.top").read_bytes())
+    manifest = plan["pipeline"]["replicas"][0]["bash"].splitlines()[-1]
+    subprocess.run(["bash", "-ec", manifest], cwd=work, check=True)
+    mixed = _project_collect(args, work)
+    assert mixed["replica_results"] == rows[1:]
+    assert mixed["current_exclusions"] == [dict(seed=7, reason="unverified_production_inputs")]
+    top.write_bytes(original_top)
+    subprocess.run(["bash", "-ec", manifest], cwd=work, check=True)
     (work / "r7_production.processed.top").write_bytes(b"different")
     failed = gromacs_runtime.md_engine_gromacs_run(args)
     assert "gromacs_production_artifact_mismatch" in failed["blockers"]
     assert all("trr_current" not in r for r in failed["replica_results"])
+    partial = _project_collect(args, work)
+    assert partial["replica_results"] == rows[1:]
+    assert partial["current_exclusions"] == [dict(seed=7, reason="unverified_production_files")]

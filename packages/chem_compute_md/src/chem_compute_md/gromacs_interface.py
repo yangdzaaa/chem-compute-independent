@@ -117,6 +117,25 @@ def handoff(
     return result
 
 
+def current_fragment(current: JsonDict, collected: dict[str, str]) -> JsonDict:
+    """Only call for a production MDP and output set matched to this seed."""
+    inputs = dict(current)
+    inputs.pop("source_mdp")
+    mdp_digest = inputs.pop("source_mdp_sha256")
+    return dict(
+        production_mdp_sha256=mdp_digest,
+        trr_current=dict(
+            **inputs,
+            same_atom_order=True,
+            expected_sha256=dict(
+                coordinate=collected[inputs["coordinate"]],
+                topology=collected[inputs["topology"]],
+                paths=[collected[path] for path in inputs["paths"]],
+            ),
+        ),
+    )
+
+
 def project_handoff(
     root: Path,
     pipeline: JsonDict,
@@ -156,7 +175,14 @@ def project_handoff(
         for stage, expected in (
             ("em", {4: coordinate}),
             ("nvt", {2: base + "nvt.mdp"}),
-            ("production", {1: base + "production.tpr", 2: base + "production.mdp"}),
+            (
+                "production",
+                {
+                    1: base + "production.tpr",
+                    2: base + "production.mdp",
+                    5: base + "production.processed.top",
+                },
+            ),
         ):
             for n, line in enumerate(lines(f"{base}{stage}.sha256"), 1):
                 match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
@@ -169,6 +195,31 @@ def project_handoff(
     result = handoff(
         workflow["interface_inputs"], pipeline, observed, collected, exits, bound, expected_gro
     )
+    if pipeline.get("collect_current"):
+        current_rows: list[JsonDict] = []
+        skipped = []
+        unavailable = {entry["seed"]: entry["reason"] for entry in result["interface_exclusions"]}
+        for replica in workflow["replicas"]:
+            seed = replica["seed"]
+            current = replica["current_plan"]
+            if seed in unavailable:
+                reason = unavailable[seed]
+            elif not all(
+                name in collected and bound.get((seed, name)) == [collected[name]]
+                for name in replica["production_artifacts"]
+            ):
+                reason = "unverified_production_files"
+            elif collected[current["source_mdp"]] != current["source_mdp_sha256"] or observed.get(
+                (seed, "production", 5)
+            ) != [collected[current["topology"]]]:
+                reason = "unverified_production_inputs"
+            else:
+                current_rows.append(
+                    dict(seed=seed, exit_code=0, **current_fragment(current, collected))
+                )
+                continue
+            skipped.append(dict(seed=seed, reason=reason))
+        result.update(replica_results=current_rows, current_exclusions=skipped)
     if pipeline.get("collect_thermo"):
         from .gromacs_thermo import collected_inputs
 

@@ -1385,20 +1385,9 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                 dhdl = handoff(plan["pipeline"], collected, str(execution.get("stdout") or ""))
             for row, replica in zip(replica_results, plan["pipeline"]["replicas"], strict=True):
                 if current := replica.get("current_plan"):
-                    inputs = dict(current)
-                    inputs.pop("source_mdp")
-                    row["production_mdp_sha256"] = inputs.pop("source_mdp_sha256")
-                    # These three files were written in the same production
-                    # stage and matched this seed's exact artifact manifest.
-                    row["trr_current"] = dict(
-                        **inputs,
-                        same_atom_order=True,
-                        expected_sha256=dict(
-                            coordinate=collected[inputs["coordinate"]],
-                            topology=collected[inputs["topology"]],
-                            paths=[collected[path] for path in inputs["paths"]],
-                        ),
-                    )
+                    from .gromacs_interface import current_fragment
+
+                    row.update(current_fragment(current, collected))
     if project_record is not None:
         _record_gromacs_project_event(
             arguments,
