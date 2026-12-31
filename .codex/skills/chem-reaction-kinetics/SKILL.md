@@ -1031,7 +1031,30 @@ neither the modeled flux nor the reservoir reference. Do not merge distinct
 grid hashes by relabeling their voltage axes. Keep the snapshot token with
 the output so each point can be looked up in its source task.
 
-### Save the editable figure and spreadsheet without copying data
+### Save the editable figure and spreadsheet without copying data · 将扫描覆盖度导出 CSV
+
+To check recorded names before choosing a quantity, start with only
+`"snapshot_page":{"inspect":{"task_id":"part-a"}}` in the same batch.
+Read `kinetic_sweep_options` for this **one saved page**: sampled axes,
+native voltage scale if known, exact metric names, units and example species.
+A constant axis is not a sweep on this page. Species lists are bounded;
+`species_count` gives the full count. Check another page when all points
+failed. Net production and gross formation are distinct. No derived
+selectivity or unrecorded release rates are inferred from coverages.
+
+For the example above replace the project path, batch identity and token
+below with the same ones used for inspection. This is a local file write.
+
+```json mcp=visualization_scientific_plot case=recorded-coverage-csv
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{
+  "operation":"from_kinetic_sweep","project_root":"/path/to/project","path":"coverage.csv","format":"csv",
+  "task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"curve","source_ref":"synthetic",
+    "changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+    "snapshot_page":{"inspect":{"task_id":"part-a","kinetic_sweep":{
+      "task_prefix":"part-","axis":"potential_v","metric":"coverage","species":"H*","potential_scale":"RHE"
+    }}}}
+}}
+```
 
 On the same project, reuse the exact `task` object from `recorded-sweep`
 above (including `since_token`, **not** the returned points). Discover

@@ -50,6 +50,35 @@ def _page(record: dict[str, Any]) -> dict[str, Any] | None:
     return page
 
 
+def recorded_options(page: dict[str, Any]) -> dict[str, Any]:
+    """Only inspect the anchor page. A grid declaration is not a saved observation."""
+    context = page.get("condition_context")
+    if not context:
+        return {"status": "missing_reference_context"}
+    rows = [row for row in page["conditions"] if row.get("status") == "evaluated" and row.get("prediction")]
+    axes = {}
+    for axis, unit in (("potential_v", "V"), ("ph", None), ("temperature_k", "K")):
+        values = {row[axis] for row in rows if row.get(axis) is not None}
+        if values:
+            axes[axis] = dict(unit=unit, distinct_values=len(values), minimum=min(values), maximum=max(values))
+    metrics = {}
+    for metric in ("coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s"):
+        names = sorted({
+            name for row in rows for name, value in row["prediction"].get(metric, {}).items()
+            if value is not None
+        })
+        if names and axes:
+            option = SweepPlot.model_validate(dict(metric=metric, species=names[0], axis=next(iter(axes))))
+            label, unit = option.value_axis()
+            metrics[metric] = dict(label=label, unit=unit, species=names[:12], species_count=len(names))
+    return dict(
+        scope="recorded_page", status="available" if metrics else "no_recorded_values",
+        offset=page["offset"], attempted_conditions=page["attempted_conditions"],
+        total_conditions=page["total_conditions"], evaluated_conditions=len(rows),
+        axes=axes, potential_scale=context.get("potential_scale"), metrics=metrics,
+    )
+
+
 def _identity(page: dict[str, Any], record: dict[str, Any]) -> str:
     # The solver grid alone cannot identify a bound adsorption receipt or its parents.
     payload = [

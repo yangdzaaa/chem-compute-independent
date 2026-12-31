@@ -65,7 +65,7 @@ description: Use for Chem Compute method and workflow research, local literature
 
 ## 从问题找到计算示例
 
-在本技能目录或 `assets/chemexpert-73` 运行同一命令。缺少已授权的 `evidence.json` 时，普通查询与 `--read` 仅定位已安装的 `references/decisions.md` 章节；输出会注明资料缺失。这些是使用指南，不是原始证据。来源、参数原件或复算仍需完整资料，不从示例推断。
+先读 `chem_compute_list_servers(compact=true)` 返回的 `skill_binding`。若有 `guide`，按 `root/guide` 定位本次安装的脚本。可在本技能目录或 `assets/chemexpert-73` 运行同一命令。缺少已授权的 `evidence.json` 时，普通查询与 `--read` 仅定位已安装的 `references/decisions.md` 章节；输出会注明资料缺失。这些是使用指南，不是原始证据。来源、参数原件或复算仍需完整资料，不从示例推断。
 
 ```sh
 python3 -B guide.py "自由能校正" --skill chem-electrocatalysis --limit 2

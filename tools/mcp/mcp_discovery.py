@@ -92,7 +92,9 @@ def _skill_binding() -> JsonDict:
         root, kind = deployment / "skills", "portable"
     else:
         root, kind = deployment / ".codex" / "skills", "source"
-    # Shared guides can change during a session. Do not cache or traverse assets.
+    # Shared guides can change during a session. Probe just the entry point,
+    # without parsing or executing any code from the skills directory.
+    guide = Path("chem-knowledge/assets/chemexpert-73/guide.py")
     try:
         names = sorted(
             child.name for child in root.iterdir()
@@ -103,6 +105,7 @@ def _skill_binding() -> JsonDict:
     return {
         "kind": kind, "root": str(root), "status": "available" if names else "unavailable",
         "names": names[:32], "truncated": len(names) > 32,
+        **({"guide": guide.as_posix()} if "chem-knowledge" in names and (root / guide).is_file() else {}),
     }
 
 

@@ -563,6 +563,11 @@ class Snapshot:
             reply["input"] = record["item"]
         followups = response["required_followups"]
         result = followups[0] if followups else {}
+        if (not request.keys() & projections and isinstance(result, dict)
+                and result.get("type") == "open_condition_sweep"):
+            from .kinetic_sweep_report import recorded_options
+
+            reply["kinetic_sweep_options"] = recorded_options(result)
         if "kinetic_sweep" in request:
             from .kinetic_sweep_report import RecordedSweep, recorded_sweep
 

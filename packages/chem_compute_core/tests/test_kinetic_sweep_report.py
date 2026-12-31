@@ -3,8 +3,11 @@
 import csv
 import io
 import json
+import subprocess
+import sys
 from hashlib import sha256
 from itertools import count
+from pathlib import Path
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -33,6 +36,17 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
         initialize_mcp(server)
         servers = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
         assert "visualization" in servers["servers"]
+        binding = servers["skill_binding"]
+        entry = Path(binding["root"]) / binding["guide"]
+        assert entry == Path(__file__).resolve().parents[3] / ".codex/skills/chem-knowledge/assets/chemexpert-73/guide.py"
+
+        def guide(*args):
+            cmd = [sys.executable, "-B", str(entry), *args, "--json"]
+            return json.loads(subprocess.check_output(cmd, cwd=tmp_path))
+
+        hit, = guide("--examples", "将扫描覆盖度导出 CSV", "--limit", "1")
+        template = guide("--example", hit["id"])["template"]
+        assert template["server"] == "visualization" and template["tool"] == "visualization_scientific_plot"
         catalog = call_mcp_tool(server, "chem_compute_list_tools", dict(
             server="visualization", tool="visualization_scientific_plot", detail="full",
         ), 3)
@@ -52,6 +66,26 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
         ])
         assert result["status"] == "ok", result.get("caveats")
         token = result["snapshot_token"]
+
+        def discover(key):
+            result = call(since_token=token, snapshot_page=dict(inspect=dict(task_id=key)))
+            assert result["solver_invocations"] == result["snapshot_io"]["written_bytes"] == 0
+            assert "input" not in result and "kinetic_sweep" not in result
+            return result["kinetic_sweep_options"]
+
+        choices = discover("part-a")
+        assert choices["scope"] == "recorded_page" and choices["total_conditions"] == 6
+        assert choices["potential_scale"] == "SHE" and choices["evaluated_conditions"] == 2
+        assert choices["axes"]["potential_v"]["distinct_values"] == 1
+        assert choices["axes"]["ph"]["distinct_values"] == 2
+        assert choices["metrics"]["coverage"]["species"] == ["*", "H*"]
+        assert choices["metrics"]["coverage"]["unit"] == "1/reference site"
+        assert "H+" in choices["metrics"]["reservoir_production_per_site_s"]["species"]
+        assert "net_product_selectivity" not in choices["metrics"]
+        assert discover("part-full")["metrics"] == choices["metrics"]
+        empty = discover("part-c")
+        assert empty["status"] == "no_recorded_values" and empty["metrics"] == empty["axes"] == {}
+
         options = dict(axis="potential_v", species="H*", metric="coverage")
 
         def inspect(key="part-a", **opts):
@@ -143,7 +177,10 @@ def test_stdio_snapshot_report_is_page_independent_and_preserves_failed_points(t
         assert exported["figure_identity"] == saved["figure_identity"]
         selection = source["snapshot_page"]["inspect"]["kinetic_sweep"]
         selection["potential_scale"] = "RHE"
-        table = visualize(operation, "series.csv", task=source, format="csv")
+        template["arguments"].update(project_root=str(project), path="series.csv")
+        template["arguments"]["task"]["since_token"] = token
+        assert template["arguments"]["task"] == source
+        table = call_mcp_tool(server, "chem_compute_call_tool", template, next(numbers))["result"]
         data = project / "series.csv"
         assert table["status"] == "saved" and sha256(data.read_bytes()).hexdigest() == table["sha256"]
         with data.open(newline="") as f:
@@ -222,3 +259,19 @@ def test_csv_keeps_net_and_gross_separate_with_the_declared_selectivity_basis():
     assert row["denominator_unit"] == "electron equivalents/(reference site s)"
     assert json.loads(row["electron_equivalents"]) == {"A": 2.0, "B": 6.0}
     assert row["sampled_endpoints_support"] == "False"
+
+
+def test_page_options_do_not_infer_unsaved_metrics_or_expand_large_grids():
+    from chem_compute_campaign.kinetic_sweep_report import recorded_options
+
+    page = dict(offset=123, attempted_conditions=1, total_conditions=10**9,
+                conditions=[dict(status="evaluated", temperature_k=400, ph=None, potential_v=None,
+                                 prediction=dict(coverage={str(i): 0.0 for i in range(200)}))])
+    assert recorded_options(page)["status"] == "missing_reference_context"
+    page.update(condition_context={"time_s": 1})
+    options = recorded_options(page)
+    assert set(options["axes"]) == {"temperature_k"} and options["potential_scale"] is None
+    assert set(options["metrics"]) == {"coverage"}
+    coverage = options["metrics"]["coverage"]
+    assert coverage["species_count"] == 200 and len(coverage["species"]) < 200
+    assert len(json.dumps(options)) < 1024
