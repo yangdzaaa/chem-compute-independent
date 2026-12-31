@@ -179,6 +179,64 @@ def _level_sources(members: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return sources
 
 
+def ensemble_plot(report: dict[str, Any], selection: dict[str, Any]) -> ScientificPlot:
+    """Display a complete population, without inventing a reaction or interpolating conformers."""
+    from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
+
+    if not isinstance(selection, dict) or selection.keys() - {"case_id", "species", "quantity"}:
+        raise ValueError("plot_ensemble_requires_species_quantity_and_optional_case_id")
+    name, quantity = selection.get("species"), selection.get("quantity")
+    if not isinstance(name, str) or not name or quantity not in ("weight", "relative_g_kj_mol"):
+        raise ValueError("plot_ensemble_requires_species_and_weight_or_relative_g_kj_mol")
+    run = report
+    if "runs" in report:
+        runs = [row for row in report["runs"] if row["id"] == selection.get("case_id")]
+        if "case_id" not in selection or len(runs) != 1 or runs[0]["status"] == "blocked":
+            raise ValueError("plot_ensemble_requires_available_case_id")
+        run = runs[0]
+    elif "case_id" in selection:
+        raise ValueError("plot_case_id_requires_cases")
+    group = run["ensembles"].get(name)
+    if not run["conditions"].get("ensemble_only") or not group or group["status"] != "complete":
+        raise ValueError("plot_requires_complete_conformer_ensemble")
+    members = [
+        {**_level_member(row), **{k: row[k] for k in (
+            "index", "optimized_id", "task_id", "task_analysis_id", "calculation_id",
+            "relative_g_kj_mol", "reference_conformer_index",
+        ) if k in row}}
+        for row in run["conformers"] if row["species"] == name and row["status"] == "used"
+    ]
+    population = quantity == "weight"
+    label, unit = ("Population", "%") if population else ("Relative Gibbs energy", "kJ/mol")
+    source = PlotSource(
+        engine=run["engine"], parser_contract=run["reader"], analysis_id=run["analysis_id"],
+        data_status="complete", output_identity=_level_sources(members),
+        point_sources={str(m["index"]): m for m in members},
+        field_parameters=dict(selection=selection, conditions=run["conditions"], ensemble=group),
+        data_note=("Degeneracy-weighted Boltzmann population in percent." if population else
+                   "Relative to the lowest conformer Gibbs energy, without a degeneracy shift."),
+    )
+    values = [100 * m["weight"] if population else m["relative_g_kj_mol"] for m in members]
+    series = PlotDataset(
+        dataset_id=quantity, label=name, y_unit=unit, source=source,
+        points=[PlotPoint(x=m["index"], y=y, point_id=str(m["index"]))
+                for m, y in zip(members, values, strict=True)],
+    )
+    series.style.color = "#0072B2" if population else "#D55E00"
+    plot = ScientificPlot(
+        figure_id=identity([report["analysis_id"], selection, "ensemble-bars-v1"]), kind="bar",
+        title=_level_title(name, run["conditions"], str(run.get("id", ""))),
+        x_axis=PlotAxis(label="Conformer index (zero-based)", bounds=(-.5, len(members)-.5),
+                        major_step=ceil(len(members)/12), minor_ticks=0),
+        y_axis=PlotAxis(label=label, unit=unit, bounds=(0, 100 if population else (max(values) or 1)*1.1)),
+        datasets=[series],
+    )
+    plot.style.show_legend = False
+    plot.style.axis_font.size_pt = 16
+    plot.style.tick_font.size_pt = 13
+    return plot
+
+
 def reaction_plot(report: dict[str, Any], selection: dict[str, Any] | None) -> ScientificPlot:
     """Draw stationary Gibbs levels only. Neither an electronic IRC trace nor an interpolation."""
     from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource

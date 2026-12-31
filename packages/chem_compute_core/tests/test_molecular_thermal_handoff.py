@@ -2798,3 +2798,57 @@ def test_population_from_analysis_list_checks_parent_and_child_task_identities(a
     source.write_text(source.read_text().replace("0.97", "0.98"))
     result = call(**request)
     assert result["status"] == "partial" and "weight" not in result["conformers"][0]
+
+
+def test_population_plot_reopens_only_requested_case_with_member_evidence(analysis):
+    root, call = analysis
+    model = _only_ensemble(root, "orca")
+    request = dict(operation="reaction_free_energies", engine="orca", parameters=model)
+    report = call(**request)
+    path = "population-bars.plot.json"
+    model["plot_ensemble"] = dict(species="OH", quantity="weight")
+    saved = call(**request, plot_path=path, output_path="population-bars.json")
+    assert saved["plot"]["status"] == "saved", saved
+    loaded = call(operation="load", path="population-bars.json")["document"]
+    assert loaded["analysis_id"] == report["analysis_id"]
+    tool = "visualization_scientific_plot"
+    chart = call(tool=tool, operation="load", path=path)["document"]
+    assert chart["kind"] == "bar" and "298.15 K" in chart["title"]
+    assert chart["y_axis"]["unit"] == "%"
+    (dataset,) = chart["datasets"]
+    for i, (point, row) in enumerate(zip(dataset["points"], report["conformers"], strict=True)):
+        assert point["x"] == i and point["y"] == pytest.approx(100 * row["weight"])
+        source = dataset["source"]
+        evidence = source["point_sources"][point["point_id"]]
+        assert evidence["index"] == i and evidence["weight"] == row["weight"]
+        assert evidence["degeneracy"] == row["degeneracy"] and evidence["sha256"] == row["sha256"]
+        assert (
+            source["output_identity"][row["optimization"]["path"]]["sha256"]
+            == row["optimization"]["sha256"]
+        )
+    call(tool=tool, operation="export", path=path, output_stem="weights", formats=["svg"])
+    assert (root / "weights.svg").stat().st_size > 500
+    del model["plot_ensemble"]
+    hotter = _only_ensemble(root, "orca", 350.0)
+    selection = dict(species="OH", quantity="relative_g_kj_mol")
+    cases = dict(
+        cases=[
+            dict(id="room", engine="orca", parameters=model),
+            dict(id="hot", engine="orca", parameters=hotter),
+        ],
+        plot_ensemble=selection,
+    )
+    request = dict(operation="reaction_free_energies", parameters=cases)
+    assert call(**request, plot_path="no-case.plot.json")["plot"]["status"] == "blocked"
+    selection["case_id"] = "hot"
+    path = "hot-gibbs.plot.json"
+    receipt = call(**request, plot_path=path)
+    assert receipt["plot"]["status"] == "saved"
+    plot = call(tool=tool, operation="load", path=path)["document"]
+    assert "350 K" in plot["title"] and plot["y_axis"]["unit"] == "kJ/mol"
+    (series,) = plot["datasets"]
+    assert series["source"]["analysis_id"] == receipt["runs"][1]["analysis_id"]
+    assert [p["y"] for p in series["points"]] == pytest.approx([2.6255, 0], abs=0.0001)
+    hotter["species"]["OH"]["conformers"][0]["path"] = "missing.out"
+    partial = call(**request, plot_path="partial-bars.plot.json")
+    assert partial["plot"]["status"] == "blocked" and not (root / "partial-bars.plot.json").exists()

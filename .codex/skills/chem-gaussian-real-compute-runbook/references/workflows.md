@@ -506,6 +506,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 也可直接用同项目 `chem_compute_project_tasks(view="results")` 中已分析的任务。仅在 `ensemble_only:true` 下，构象、独立的 `optimization` 和 `single_point` 来源各自可用 `task_id` 和该行的 `analysis_id` 替代 `path`，保留简并度、模型与几何匹配要求。仅支持唯一登记的日志与已分析段；若同时给路径或摘要，必须一致。任务失效时检查该行 `reason` 和 `requested_tasks`，不要把其余构象的条件权重当作全体分布。
 
+如需可编辑的构象柱状图，在下例与 `output_path` 同层给 `plot_path:"butane.plot.json"`，并在 `parameters` 中给 `"plot_ensemble":{"species":"butane","quantity":"weight"}`；多温度表在该选择中另给明确 `case_id`。图上是百分比，点来源保留表中的 0–1 权重。把 `quantity` 换成 `"relative_g_kj_mol"` 可画相对最低 G 的自由能（不把简并度乘入能差）。横轴为原表零基构象编号。选中物种有未通过的构象时不画，先看该行原因。用 `visualization_scientific_plot` 的 `load` 和 `export` 重开及导出。
+
 ```json mcp=visualization_molecular_analysis case=conformer_populations
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"operation":"reaction_free_energies","engine":"gaussian","project_root":"/path/to/project","output_path":"populations.json","parameters":{"ensemble_only":true,"method":"B3LYP","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1atm","species":{"butane":{"smiles":"CCCC","atomnos":[6,6,6,6,1,1,1,1,1,1,1,1,1,1],"charge":0,"multiplicity":1,"rmsd_angstrom":0.1,"role":"minimum","conformers":[{"path":"anti.log","degeneracy":1},{"path":"gauche.log","degeneracy":2}]}}}}}
 ```

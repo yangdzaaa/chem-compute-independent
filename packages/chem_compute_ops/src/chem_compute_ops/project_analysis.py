@@ -265,13 +265,14 @@ class ProjectAnalysisService:
         if operation == "reaction_free_energies":
             from functools import partial
 
-            from chem_compute_ops.molecular_plots import reaction_plot
+            from chem_compute_ops.molecular_plots import ensemble_plot, reaction_plot
             from chem_compute_ops.molecular_summaries import _summary_task_source
 
             resolve_task = partial(_summary_task_source, self)
 
             parameters = dict(request["parameters"])
             selection = parameters.pop("plot_reaction", None)
+            populations = parameters.pop("plot_ensemble", None)
             if "cases" in parameters:
                 from chem_compute_core.molecular_cycles import evaluate
 
@@ -287,7 +288,9 @@ class ProjectAnalysisService:
                 result = reaction_batch(engine, version, parameters, self._source, reader, resolve_task=resolve_task)
             if request.get("plot_path"):
                 try:
-                    plot = reaction_plot(result, selection)
+                    if populations is not None and selection is not None:
+                        raise ValueError("select_one_of_plot_ensemble_or_plot_reaction")
+                    plot = ensemble_plot(result, populations) if populations is not None else reaction_plot(result, selection)
                 except ValueError as exc:
                     result["plot"] = {"status": "blocked", "reason": str(exc)}
                 else:
