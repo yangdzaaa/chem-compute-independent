@@ -62,6 +62,7 @@ def _curve(run: Record, basis: str, component: str) -> Record:
         source_stride=block["source_stride"],
         mobile_atom_indices=block.get("mobile_atom_indices"),
         mobile_selection=block.get("mobile_selection", "carbon_and_nitrogen"),
+        mobile_site_summary=block.get("mobile_site_summary"),
         drift_reference_atom_indices=direction["drift_reference_atom_indices"],
     )
 
@@ -113,11 +114,17 @@ def compare_msd(
     )
     first = members[0]
     if not region:
-        if any(m["mobile_atom_indices"] != first["mobile_atom_indices"] for m in members):
+        if any(
+            m["mobile_atom_indices"] != first["mobile_atom_indices"]
+            or m["mobile_site_summary"] != first["mobile_site_summary"]
+            for m in members
+        ):
             return dict(result, status="different_mobile_atoms")
         result.update(
             mobile_atom_indices=first["mobile_atom_indices"],
             mobile_selection=first["mobile_selection"],
+            mobile_site_summary=first["mobile_site_summary"],
+            observable="atom_self_msd",
         )
     if any(
         m.get("drift_reference_atom_indices") != first.get("drift_reference_atom_indices")

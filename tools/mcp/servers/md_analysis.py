@@ -229,7 +229,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},
@@ -238,7 +238,7 @@ def tools() -> list[ToolSpec]:
                         "destination":{"type":"string","minLength":1},
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "export_snapshots":{"type":"boolean","default":False},
-                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density CSV, C/N PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. Snapshots require full embedded AIMD extracts."},
+                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density CSV, C/N PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. In detail=msd only tracer MSD plots, CSV and profiles are produced. Snapshots require full embedded AIMD extracts."},
                     "saved_profiles": {"type":"array","minItems":1,"maxItems":4,
                         "items":object_schema({
                             "label":{"type":"string","minLength":1,"maxLength":80},
@@ -292,7 +292,7 @@ def tools() -> list[ToolSpec]:
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Retain signed slopes rather than pooling positive candidates alone. Uses saved frames before stride."},
-                    "detail":{"type":"string","enum":["full","density"],"description":"Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
+                    "detail":{"type":"string","enum":["full","density","msd"],"description":"For XTC/TRR bulk atom self MSD use msd with msd_directional.mobile_atoms; omit surface, carbon, nitrogen and edges. No molecular COM inference. Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence or sampled_geometry_sha256 require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
@@ -441,6 +441,8 @@ def tools() -> list[ToolSpec]:
                 },
             ) | {"anyOf": [
                 {"required": ["saved_profiles", "project_root"]},
+                {"required":["detail","paths","topology","discard_ps","stride","block_frames","msd_block_max_lag_frames","msd_directional"],
+                 "properties":{"detail":{"const":"msd"},"msd_directional":{"required":["mobile_atoms"]}}},
                 {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"],
                  "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
             ]},
@@ -967,9 +969,11 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     # Resumable moments must not acquire different source declarations.
     options = {
         k: v for k, v in arguments.items()
-        if arguments.get("detail") == "density" or not k.endswith("_ref")
+        if arguments.get("detail") in ("density","msd") or not k.endswith("_ref")
     }
     motion = options.pop("msd_comparison", None)
+    if options.get("detail")=="msd" and not motion:
+        motion = {"basis":"nonaffine","component":"total"}
     saved = options.pop("saved_profiles", None)
     report = options.pop("profile_report", None)
     project = options.pop("project_root", None)
@@ -1017,7 +1021,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
     if ("native" in options or "aimd" in options) and (
-        options.get("detail") == "density" or state
+        options.get("detail") in ("density","msd") or state
     ):
         return md_boundary_payload({
             "status": "blocked",
@@ -1029,13 +1033,13 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             ),
             "scientific_qualification_passed": False,
         })
-    if resume_response == "delta" and options.get("detail") != "density":
-        raise ValueError("resume_response=delta requires density detail")
+    if resume_response == "delta" and options.get("detail") not in ("density","msd"):
+        raise ValueError("resume_response=delta requires density or msd detail")
     if encoding != "json" or "encoding" in state:
         from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
 
-        if options.get("detail") != "density" or encoding not in ("json", ENCODING):
-            raise ValueError("packed resume_state requires density detail")
+        if options.get("detail") not in ("density","msd") or encoding not in ("json", ENCODING):
+            raise ValueError("packed resume_state requires density or msd detail")
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)

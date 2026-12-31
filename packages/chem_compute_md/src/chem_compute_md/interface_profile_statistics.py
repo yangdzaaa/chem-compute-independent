@@ -32,15 +32,18 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
         raise ValueError("need a complete interface result")
     if source.get("schema_version", SCHEMA) != SCHEMA:
         raise ValueError("unknown interface profile schema")
-    if "edges_nm" not in source:
+    motion = source.get("detail") == "msd"
+    if not motion and "edges_nm" not in source:
         raise ValueError("missing interface profile edges_nm")
-    edges = _grid(source["edges_nm"])
+    edges = None if motion else _grid(source["edges_nm"])
     replicas = source.get("replicas", [source])
     if not replicas:
         raise ValueError("no measured interface profiles")
     rows = []
     for run in replicas:
-        if not np.array_equal(run.get("edges_nm", edges), edges):
+        if motion and ("edges_nm" in run or "block_msd" not in run):
+            raise ValueError("require a standalone tracer MSD profile")
+        if edges is not None and not np.array_equal(run.get("edges_nm", edges), edges):
             raise ValueError("replica profile edges differ")
         row = {
             k: run[k]
@@ -63,7 +66,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             )
             if k in run
         }
-        if run.get("transport"):
+        if edges is not None and run.get("transport"):
             from .msd_region_profile import region_archive
 
             row["transport"] = region_archive(run["transport"], edges.tolist())
@@ -71,7 +74,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
         if not row.get("frames") or not row.get("blocks"):
             raise ValueError("missing frame or complete block counts")
-        for key in ("C", "N"):
+        for key in () if motion else ("C", "N"):
             if key not in run or "mol_L" not in run[key]:
                 raise ValueError("missing measured C/N mol_L profile")
             row[key] = {
@@ -98,7 +101,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             raise ValueError("replicas have missing or repeated sampled geometry")
     return dict(
         schema_version=SCHEMA,
-        edges_nm=edges.tolist(),
+        **(dict(detail="msd") if edges is None else dict(edges_nm=edges.tolist())),
         replicas=rows,
         selection=selection or source.get("selection", {}),
         scientific_qualification_passed=False,
@@ -195,14 +198,9 @@ def _single(
 def summarize(
     profile: Record, label: str, weighting: str, target_edges: list[float] | None, sem: str
 ) -> Record:
-    edges = _grid(profile["edges_nm"])
-    target = edges if target_edges is None else _grid(target_edges)
     runs = profile["replicas"]
     summary: Record = dict(
         label=label,
-        edges_nm=target.tolist(),
-        native_edges_nm=edges.tolist(),
-        weighting=weighting,
         replica_count=len(runs),
         selection=profile["selection"],
         runs=[
@@ -210,6 +208,13 @@ def summarize(
             for row in runs
         ],
     )
+    if profile.get("detail") == "msd":
+        if target_edges is not None or weighting != "frame" or sem != "block":
+            raise ValueError("standalone MSD has no density bins or density weighting")
+        return dict(summary, detail="msd")
+    edges = _grid(profile["edges_nm"])
+    target = edges if target_edges is None else _grid(target_edges)
+    summary.update(edges_nm=target.tolist(), native_edges_nm=edges.tolist(), weighting=weighting)
     for key in ("C", "N"):
         members = [
             _single(run, key, edges, target, weighting, sem if len(runs) == 1 else "block")

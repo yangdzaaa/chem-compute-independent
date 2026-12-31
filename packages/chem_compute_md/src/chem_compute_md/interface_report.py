@@ -198,6 +198,13 @@ def compare_profiles(
     labels = [s["label"].strip() for s in sources]
     if len(set(labels)) != len(labels) or not all(labels):
         raise ValueError("need distinct nonempty condition labels")
+    if not raw or len(raw) != len(sources):
+        raise ValueError("need one measured result per condition")
+    motion_only = raw[0].get("detail") == "msd"
+    if any((item.get("detail") == "msd") != motion_only for item in raw):
+        raise ValueError("compare standalone MSD separately from density profiles")
+    if motion_only and not msd_comparison:
+        msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
     files: list[tuple[str, bytes]] = []
     for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
@@ -220,7 +227,7 @@ def compare_profiles(
             if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
                 row["shared_geometry"].append(prior["label"])
                 prior["shared_geometry"].append(label)
-        if rows:
+        if rows and not motion_only:
             baseline = rows[0]
             same_grid = baseline["edges_nm"] == row["edges_nm"]
             same_range = all(baseline["edges_nm"][j] == row["edges_nm"][j] for j in (0, -1))
@@ -253,13 +260,19 @@ def compare_profiles(
         "Within-run block SEM assumes independent blocks; autocorrelation SEM assumes stationarity. "
         "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
     )
+    if motion_only:
+        summary.update(
+            detail="msd",
+            interpretation="Atom self MSD, not molecular COM. Hydrogen sites include rotation and vibration. Check topology identity, sampling, drift, and replica independence.",
+        )
     if destination is not None:
         if msd_comparison:
             from .msd_report import msd_files
 
             files.extend(msd_files(rows))
-        files.append(("density.csv", _csv(rows)))
-        for key in ("C", "N"):
+        if not motion_only:
+            files.append(("density.csv", _csv(rows)))
+        for key in () if motion_only else ("C", "N"):
             plot = _plot(rows, key)
             files.extend(
                 [

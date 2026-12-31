@@ -704,6 +704,37 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         xdr_discard_time,
     )
 
+    msd_only = options.get("detail") == "msd"
+    if msd_only:
+        from chem_compute_md.trajectory_state import ANALYSIS_REFS
+
+        allowed = {
+            "detail",
+            "step_interval",
+            "step_clock",
+            "growing",
+            "expected_last_step",
+            "chunk_frames",
+            "rebuild_changed",
+            "msd_block_max_lag_frames",
+            "msd_directional",
+            "block_frames",
+            "extract",
+            "isolate_failures",
+            "replica_workers",
+            "openmm_binding",
+            "resume_state",
+            *ANALYSIS_REFS,
+        }
+        if extra_options := set(options) - allowed:
+            raise ValueError(
+                f"msd detail does not use density or full options: {sorted(extra_options)}"
+            )
+        if (
+            not options.get("msd_directional", {}).get("mobile_atoms")
+            or "msd_block_max_lag_frames" not in options
+        ):
+            raise ValueError("msd detail requires mobile_atoms and msd_block_max_lag_frames")
     if "native" in options and "aimd" in options:
         raise ValueError("choose either native or aimd trajectory input")
     if ("native" in options or "aimd" in options) and (
@@ -728,7 +759,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("elapsed window queries require density detail")
     if options.get("detail", "full") != "density" and options.pop("elapsed_rdf", False):
         raise ValueError("elapsed_rdf requires density detail")
-    if options.get("detail", "full") != "density" and (
+    if not msd_only and options.get("detail", "full") != "density" and (
         "msd_block_max_lag_frames" in options or "msd_directional" in options
     ):
         raise ValueError("block MSD requires density detail")
@@ -740,8 +771,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("residence event paging and common horizon queries require density detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
-    if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
-        raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
+    if workers < 1 or workers > 4 or (workers > 1 and not msd_only and options.get("detail") != "density"):
+        raise ValueError("replica_workers must be 1-4; parallel reads require density or msd detail")
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources: tuple[str | Path, ...] = ()
@@ -751,7 +782,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             analyzed_sources = tuple(paths)
     else:
         analyzed_sources = (topology,)
-        if not replicas and options.get("detail") != "density":
+        if not replicas and not msd_only and options.get("detail") != "density":
             analyzed_sources = (topology, *paths)
     expected_sources = [_identity(path) for path in analyzed_sources]
 
@@ -901,7 +932,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 scientific_qualification_passed=False,
             )
         ensemble = {}
-        for label in ("C", "N"):
+        for label in (() if msd_only else ("C", "N")):
             means = np.array([r[label]["mol_L"] for r in runs])
             ensemble[label] = dict(
                 mol_L=means.mean(axis=0).tolist(),
@@ -1049,8 +1080,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             **extra,
             replicas=runs,
             replica_workers=active_workers,
-            ensemble=ensemble,
-            edges_nm=runs[0]["edges_nm"],
+            **(dict(detail="msd") if msd_only else dict(ensemble=ensemble, edges_nm=runs[0]["edges_nm"])),
             weighting="equal per replica; independent seeds declared, independence not verified",
             scientific_qualification_passed=False,
         )
@@ -1157,7 +1187,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
-    if detail == "density":
+    if detail in ("density", "msd"):
         # A seed map is a valid receipt, not a corrupt single state. A
         # silent cold replay would discard its per-replica source bindings.
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
@@ -1172,7 +1202,27 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection,
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
+            msd_only=msd_only,
         )
+        if msd_only:
+            from collections import Counter
+
+            block = result["block_msd"]
+            sites: Counter[tuple[str, str, str | None]] = Counter()
+            for index in block["mobile_atom_indices"]:
+                atom = top.atom(index)
+                sites[
+                    (atom.residue.name, atom.name, atom.element.symbol if atom.element else None)
+                ] += 1
+            block["mobile_site_summary"] = [
+                dict(residue_name=residue, atom_name=name, element=element, count=count)
+                for (residue, name, element), count in sites.items()
+            ]
+            block["interpretation"] = (
+                "Equally weighted atomic sites, not molecular centers of mass. "
+                "Hydrogen displacements include molecular rotation and internal vibrations. "
+                "Check topology names, drift and diffusion regime before interpretation."
+            )
         verify_binding(result)
         verify_sources()
         return result

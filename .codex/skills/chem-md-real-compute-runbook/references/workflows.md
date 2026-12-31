@@ -228,6 +228,22 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**纯溶剂和体相示踪扩散。** 有等间隔 XTC/TRR 和对应拓扑，不需构造表面、C/N 或分箱，直接用 `md_analysis_interface` 的 `detail="msd"`。下例每个合成盒只有一个水分子，以零基索引 0 的氧为示踪原子；真实多分子水应按拓扑选取全部目标氧。勿把水中氢的转动、振动位移或所有原子的等权平均称作分子质心扩散。此入口不推断分子质心，不以标签自动识别物种。查看 `block_msd.mobile_atom_indices` 与 `mobile_site_summary` 再解释结果。
+
+```json mcp=md_analysis_interface case=bulk_tracer_msd
+{
+  "detail":"msd","project_root":".","topology":"water.gro",
+  "paths":["a-1.trr","a-2.trr"],"seed":11,
+  "replicas":[{"seed":19,"paths":["b.trr"]}],
+  "discard_ps":0,"stride":2,"block_frames":5,
+  "msd_block_max_lag_frames":3,
+  "msd_directional":{"mobile_atoms":[0],"fit_ps":[0.25,0.75]},
+  "profile_report":{"label":"O tracer","destination":"water-review"},"execute":true
+}
+```
+
+示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
+
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
 `stride>1` 时，分块 MSD 先按丢弃时间后的每个原始保存间隔恢复跨胞运动，再按 stride 选取时间原点和终点。核对 `block_msd.image_sampling.before_stride` 与请求步距；此时跳跃诊断包括未凑满块和跨块的保存间隔。旧版按降采样后的端点判断镜像，续读会以 `recovery.reason="msd_images_before_stride"` 从源轨迹重建。例：2 nm 盒中每帧前进 0.625 nm，stride=3 后首个滞后的位移是 1.875 nm，而不是对端点重新取像的 −0.125 nm。原始保存间隔内的多次跨胞仍不能恢复；这个匀速对照只用于核对周期处理，非扩散样本。

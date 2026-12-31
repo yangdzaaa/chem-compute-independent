@@ -852,7 +852,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
 
 
 def density(
-    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None
+    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None, msd_only=False
 ):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -1054,15 +1054,16 @@ def density(
         or stride != 1
     ):
         raise ValueError("irregular density requires a positive tick and gap bound and stride=1")
-    surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
-    ids = surface + c + n
-    if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
-        raise ValueError("invalid density selections")
+    if not msd_only:
+        surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
+        ids = surface + c + n
+        if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
+            raise ValueError("invalid density selections")
     width = options["block_frames"]
-    edges = options["edges_nm"]
+    edges = [] if msd_only else options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
-    tracers = (direction or {}).get("mobile_atoms", c + n)
+    tracers = (direction or {}).get("mobile_atoms", [] if msd_only else c + n)
     drift = direction.get("drift_atoms", []) if direction is not None else []
     if direction is not None:
         if lag is None or set(direction) - {"mobile_atoms", "drift_atoms", "fit_ps"}:
@@ -1093,7 +1094,7 @@ def density(
         raise ValueError(
             "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
         )
-    if width < 1 or len(edges) < 2:
+    if width < 1 or (not msd_only and len(edges) < 2):
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
@@ -1257,7 +1258,7 @@ def density(
     spans = list(old_times[:done]) if step_clock else []
     if not growing and len(history) != done:
         raise ValueError("invalid state segment count")
-    shape = (2, len(edges) - 1)
+    shape = (2, 0 if msd_only else len(edges) - 1)
     mean, m2, pending = [
         np.array(state.get(k, np.zeros(shape)), float) for k in ("mean", "m2", "pending")
     ]
@@ -1473,14 +1474,33 @@ def density(
         cell = box[take].astype(float)
         coords = xyz[take]
         fingerprint = sampled_geometry_digest(fingerprint, coords, cell)
+        if not np.isfinite(cell).all() or np.any(np.linalg.det(cell) <= 0):
+            raise ValueError("invalid trajectory or cell")
+        if lag is not None:
+            from chem_compute_md.online import observe_msd
+
+            if not strided_msd:
+                path_coords = xyz[take][:, msd_ids].astype(float)
+                if not np.isfinite(path_coords).all():
+                    raise ValueError("invalid MSD tracer or reference coordinates")
+            observe_msd(
+                msd_state,
+                path_coords,
+                cell,
+                t[take],
+                width,
+                lag,
+                unwrap,
+                direction=direction,
+                verified_lags=verified_lags,
+            )
+        if msd_only:
+            selected += len(coords)
+            continue
         if charge_spec is None and not solvent:
             coords = coords[:, ids]
         coords = coords.astype(float, copy=False)
-        if (
-            not np.isfinite(coords).all()
-            or not np.isfinite(cell).all()
-            or np.any(np.linalg.det(cell) <= 0)
-        ):
+        if not np.isfinite(coords).all():
             raise ValueError("invalid trajectory or cell")
         if charge_spec is not None or solvent:
             z, e, area, normal, period, _ = project(coords, cell, surface, edges)
@@ -1512,24 +1532,6 @@ def density(
                 vectors,
                 validate_bins,
                 times=t[take] if elapsed_rdf else None,
-            )
-        if lag is not None:
-            from chem_compute_md.online import observe_msd
-
-            if not strided_msd:
-                path_coords = xyz[take][:, msd_ids].astype(float)
-                if not np.isfinite(path_coords).all():
-                    raise ValueError("invalid MSD tracer or reference coordinates")
-            observe_msd(
-                msd_state,
-                path_coords,
-                cell,
-                t[take],
-                width,
-                lag,
-                unwrap,
-                direction=direction,
-                verified_lags=verified_lags,
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -1605,6 +1607,8 @@ def density(
         raise ValueError("segments changed during read")
     count = selected // width
     if not count:
+        if msd_only:
+            raise ValueError("at least one complete MSD block required")
         raise ValueError("at least one complete density block required")
     summary = dict(
         **snapshot(),
@@ -1647,7 +1651,7 @@ def density(
         new_frames=selected - initial,
         blocks=count,
         pending_frames=selected % width,
-        edges_nm=edges,
+        **(dict(detail="msd") if msd_only else dict(edges_nm=edges)),
         seed=seed,
         duplicates_removed=sum(r[1] for r in history),
         **({"validated_step_clock": step_clock} if step_clock is not None else {}),
@@ -1677,7 +1681,10 @@ def density(
             state_bytes=len(encoded_state) + len(', "state_sha256": ""') + 64,
         ),
         scientific_qualification_passed=False,
-        limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
+        limitations=(
+            "Atom self MSD, not molecular center-of-mass diffusion. Complete blocks only; SEM assumes independent blocks. Verify saved-frame crossings and the diffusive regime."
+            if msd_only else "Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks."
+        ),
     )
     snapshots, index_counters = indexed
     if snapshots is not None:
@@ -1700,7 +1707,7 @@ def density(
         result["residence_event_page"] = read_event_page(
             traces[kind], event_selection, **event_page
         )
-    for i, key in enumerate(("C", "N")):
+    for i, key in enumerate(() if msd_only else ("C", "N")):
         result[key] = dict(
             mol_L=mean[i].tolist(),
             number_nm3=(mean[i] * 0.602214076).tolist(),
@@ -1815,6 +1822,7 @@ def density(
             msd_state, width, lag, direction=direction, verified_lags=verified_lags
         )
         result["block_msd"]["source_stride"] = stride
+        result["block_msd"]["observable"] = "atom_self_msd"
         result["block_msd"]["mobile_atom_indices"] = tracers
         result["block_msd"]["mobile_selection"] = (
             "explicit" if "mobile_atoms" in (direction or {}) else "carbon_and_nitrogen"
