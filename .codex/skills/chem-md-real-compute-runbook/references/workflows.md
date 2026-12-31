@@ -895,6 +895,21 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 
 读取带经典 MD 标签的周期 ExtXYZ 时，工具也逐帧核对 `md_step` 和 `md_time_ps`。文件中的 `seed` 若与这些标签一起出现，应在所有帧一致，且与请求中的种子相同。未传种子时返回文件中的种子。注意 `frame_interval_fs` 仍用 fs，非零首帧时间用 `first_time_ps` 声明。检查匹配只覆盖已保存标签，不能替代原始轨迹与 OpenMM 回执的核验。多个独立运行的末帧不能拼成连续观测。
 
+MLMD 续算不必手工合并文件。核对检查点与上段哈希后，按顺序把 `trajectory_segment_extxyz` 输出的完整轨迹段放入 `paths`，不要混用重标候选帧。每段保留原始 `md_step`、`time_fs`、轨迹、母体和模型标签。工具按整条时间轴逐帧核验后才截取；遇到重步、漏步、时钟重置或换模型，先检查续算链。标签相同不证明检查点连续，`mlmd.checkpoint_chain_verified` 为假。缺标签时不猜测真实时钟。
+
+示例每步 0.25 fs，每 2 步保存一次，即 `frame_interval_fs=0.5`。两段各积分 7 步，首段保存 0、2、4、6，次段从第 8 步开始。保留 0.001 ps 起的 6 帧，分成 3 个块。提取索引 2 是第 8 步，对应次段 `source_frame=0`，全程 `joined_frame=4`。
+
+```json mcp=md_analysis_interface case=mlmd_continuation
+{
+  "paths": ["segment-0.extxyz", "segment-1.extxyz"],
+  "aimd": {"frame_interval_fs": 0.5, "first_step": 0, "step_interval": 2},
+  "expected_last_step": 14, "discard_ps": 0.001, "stride": 1,
+  "joint_blocks": true, "block_frames": 2,
+  "surface": [0], "carbon": [1], "nitrogen": [2],
+  "edges_nm": [0, 0.4], "extract": [2, 5]
+}
+```
+
 ```json mcp=md_analysis_interface case=aimd_literal
 {
   "paths": ["CN@Au.extxyz"],

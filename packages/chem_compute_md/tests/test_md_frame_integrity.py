@@ -401,3 +401,105 @@ def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
             assert refreshed["probability_mass"] == pytest.approx([0.5, 0.5])
 
     asyncio.run(invoke())
+
+
+def test_mlmd_producer_checkpoint_to_interface_segments(tmp_path):
+    from ase.calculators.lj import LennardJones
+    from chem_compute_ml.mlp_dynamics import (
+        DynamicsRequest,
+        _run_segment,
+        trajectory_segment_extxyz,
+    )
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession
+
+    name = "md_analysis_interface"
+    args = skill_example(SKILL, name, case="mlmd_continuation")
+    paths = [tmp_path / path for path in args["paths"]]
+    # Use the production integrator and exporter, with a tiny synthetic
+    # calculator instead of model weights. The checkpoint is off the save grid.
+    request = DynamicsRequest(
+        trajectory_id="surface-md", parent_id="surface", ensemble="nve",
+        geometry=dict(
+            species=["Au", "C", "N"],
+            positions_angstrom=[[0, 0, 0], [0, 0, 2], [1.5, 0, 2]],
+            cell_angstrom=np.diag([10, 10, 10]).tolist(), pbc=[True] * 3,
+        ),
+        timestep_fs=0.25, seed=17, fixed_indices=[0], initial_temperature_k=30,
+        sample_stride=2, max_active_force_ev_per_angstrom=10,
+        max_step_displacement_angstrom=0.2, max_temperature_k=4000,
+        max_nve_drift_ev_per_mobile_atom=0.01,
+    )
+
+    def integrate(steps, previous):
+        result = _run_segment(
+            request, LennardJones(epsilon=0.005), "a" * 64, {"ase": "fixture"},
+            ("synthetic",), steps, previous.get("checkpoint"), previous.get("checkpoint_sha256"), 0,
+        )
+        assert result["status"] == "ok"
+        return result
+
+    first = integrate(7, {})
+    second = integrate(7, first)
+    paths[0].write_text(trajectory_segment_extxyz(first))
+    paths[1].write_text(trajectory_segment_extxyz(second))
+    single = tmp_path / "complete.extxyz"
+    single.write_text(trajectory_segment_extxyz(integrate(14, {})))
+
+    async def invoke():
+        server = router_stdio_parameters(tmp_path)
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+            schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=name, detail="input")
+            )
+            assert "time_fs" in str(schema.structuredContent)
+
+            async def run(error=None, **changes):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=name, arguments=args | changes),
+                )
+                body = response.structuredContent
+                if error:
+                    assert body["status"] == "error" and error in str(body["error"]), body
+                    return
+                assert body["status"] == "ok", body
+                return body["result"]
+
+            await run(
+                "time_fs at frame 1", paths=[single.name],
+                aimd=args["aimd"] | {"frame_interval_fs": 500},
+            )
+            joined = await run()
+            whole = await run(paths=[single.name])
+            assert joined["sampled_geometry_sha256"] == whole["sampled_geometry_sha256"]
+            assert joined["time_ps"] == pytest.approx(np.arange(2, 8) * 0.0005)
+            assert joined["frame_clock_fields"] == ["md_step", "time_fs"]
+            assert joined["mlmd"]["segment_start_frames"] == [0, 4]
+            assert joined["mlmd"]["checkpoint_chain_verified"] is False
+            assert len(joined["joint_blocks"]["segments"]) == 2
+            assert len(joined["joint_blocks"]["blocks"]) == 3
+            for snap, local in zip(joined["snapshots"], (0, 3), strict=True):
+                assert snap["source_path"].endswith(paths[1].name)
+                assert snap["source_frame"] == local
+                assert snap["joined_frame"] == local + 4
+                assert snap["step"] == (local + 4) * 2
+
+            await run("md_step at frame 4", paths=[paths[0].name] * 2)
+            original = paths[1].read_text()
+            for before, after, error in (
+                ("a" * 64, "b" * 64, "inconsistent MLMD"),
+                ("trajectory_id=surface-md", "trajectory_id=other", "inconsistent MLMD"),
+                ("parent_id=surface", "parent_id=other", "inconsistent MLMD"),
+                ("time_fs=2.0", "time_fs=0.0", "time_fs at frame 4"),
+                ("md_step=8", "md_step=10", "md_step at frame 4"),
+                ("mlp_energy_ev=", "other_energy=", "labeled MLMD"),
+            ):
+                assert before in original
+                paths[1].write_text(original.replace(before, after))
+                await run(error)
+
+    asyncio.run(invoke())

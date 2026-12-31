@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+from bisect import bisect_right
 from fractions import Fraction
 from pathlib import Path
 
@@ -982,6 +983,9 @@ def _check_frame_clock(info, fields, index, spec, seed):
     observed = [
         key for key in ("aimd_step", "aimd_time_fs", "md_step", "md_time_ps") if key in info
     ]
+    # The ML dynamics writer uses md_step and time_fs, not OpenMM's md_time_ps.
+    if "md_step" in observed and "time_fs" in info:
+        observed.append("time_fs")
     # Only interpret a generic seed as a replica label with the MD clock.
     if ("md_step" in info or "md_time_ps" in info) and "seed" in info:
         observed.append("seed")
@@ -994,7 +998,7 @@ def _check_frame_clock(info, fields, index, spec, seed):
         expected = spec["first_step"] + index * spec["step_interval"]
         if type(step) is bool or not isinstance(step, (int, np.integer)) or step != expected:
             raise ValueError(f"{field} at frame {index} disagrees with declared step {expected}")
-    for field, unit in (("aimd_time_fs", "fs"), ("md_time_ps", "ps")):
+    for field, unit in (("aimd_time_fs", "fs"), ("md_time_ps", "ps"), ("time_fs", "fs")):
         if field not in observed:
             continue
         time = info[field]
@@ -1064,13 +1068,15 @@ def _interface_aimd_records(source, fmt):
         yield frame.get_chemical_symbols(), frame.positions, frame.cell.array, frame.info, None, serials
 
 
-def aimd_frames(path, spec, discard, stride, seed, options, analyze):
+def aimd_frames(path, spec, discard, stride, seed, options, analyze, *, continuations=()):
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    sources = observe_block_sources(path, [path]) if options.get("joint_blocks") else None
+    paths = [path, *continuations]
+    sources = observe_block_sources(path, paths) if options.get("joint_blocks") else None
 
-    source = Path(path)
-    fmt = "vasp-xdatcar" if source.name.startswith("XDATCAR") else "extxyz"
+    if continuations and any(Path(p).name.startswith("XDATCAR") for p in paths):
+        raise ValueError("multiple AIMD paths require labeled MLMD extxyz segments")
+    fmt = "vasp-xdatcar" if Path(path).name.startswith("XDATCAR") else "extxyz"
     interval = spec["frame_interval_fs"] * 0.001
     step = spec["step_interval"]
     first = spec["first_step"]
@@ -1084,33 +1090,55 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     clock_fields = None
     markers = {}
     serials = None
-    for labels, positions, cell, info, marker, frame_serials in _interface_aimd_records(source, fmt):
-        if not xyz:
-            serials = frame_serials
-        if marker is None:
-            clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec, seed)
-            if seed is None and "seed" in clock_fields:
-                seed = int(info["seed"])
-        elif not markers:
-            markers.update(first=marker, last=marker, interval=None)
-            clock_fields = ["Direct configuration"]
-        else:
-            delta = marker - markers["last"]
-            if delta not in (1, step) or (
-                markers["interval"] is not None and markers["interval"] != delta
-            ):
-                raise ValueError(
-                    f"XDATCAR configuration {marker} at frame {len(xyz)} "
-                    f"does not follow {markers['last']} on a uniform grid"
-                )
-            markers.update(last=marker, interval=delta)
-        if symbols and labels != symbols:
-            raise ValueError("need consistent atom order and periodic boundary conditions")
-        symbols = labels
-        if len(symbols) * (len(xyz) + 1) > 5000000:
-            raise ValueError("AIMD frame limit exceeded")
-        xyz.append(positions * 0.1)
-        cells.append(cell * 0.1)
+    starts = []
+    mlmd = None
+    for source in paths:
+        starts.append(len(xyz))
+        records = _interface_aimd_records(Path(source), fmt)
+        for labels, positions, cell, info, marker, frame_serials in records:
+            if not xyz:
+                serials = frame_serials
+            elif frame_serials != serials:
+                raise ValueError(f"inconsistent extxyz atom id order at frame {len(xyz)}")
+            if marker is None:
+                clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec, seed)
+                full = all(key in info for key in (
+                    "md_step", "time_fs", "trajectory_id", "parent_id", "model_sha256", "mlp_energy_ev"
+                ))
+                if continuations and not full:
+                    raise ValueError("multiple AIMD paths require labeled MLMD extxyz segments")
+                if full:
+                    identity = {key: str(info[key]) for key in ("trajectory_id", "parent_id", "model_sha256")}
+                    if not xyz:
+                        mlmd = identity
+                    if identity != mlmd:
+                        raise ValueError(f"inconsistent MLMD trajectory, parent or model at frame {len(xyz)}")
+                elif mlmd is not None:
+                    raise ValueError(f"missing MLMD metadata at frame {len(xyz)}")
+                if seed is None and "seed" in clock_fields:
+                    seed = int(info["seed"])
+            elif not markers:
+                markers.update(first=marker, last=marker, interval=None)
+                clock_fields = ["Direct configuration"]
+            else:
+                delta = marker - markers["last"]
+                if delta not in (1, step) or (
+                    markers["interval"] is not None and markers["interval"] != delta
+                ):
+                    raise ValueError(
+                        f"XDATCAR configuration {marker} at frame {len(xyz)} "
+                        f"does not follow {markers['last']} on a uniform grid"
+                    )
+                markers.update(last=marker, interval=delta)
+            if symbols and labels != symbols:
+                raise ValueError("need consistent atom order and periodic boundary conditions")
+            symbols = labels
+            if len(symbols) * (len(xyz) + 1) > 5000000:
+                raise ValueError("AIMD frame limit exceeded")
+            xyz.append(positions * 0.1)
+            cells.append(cell * 0.1)
+        if len(xyz) == starts[-1]:
+            raise ValueError(f"empty AIMD trajectory segment: {source}")
     target = options.pop("expected_last_step", None)
     if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
         raise ValueError("AIMD frame count differs from the declared final step")
@@ -1131,10 +1159,11 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     crop = result.get("shell", {}).get("representative")
     for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
+        segment = bisect_right(starts, i) - 1
         snap.update(
-            source_frame=i,
+            source_frame=i - starts[segment],
             joined_frame=i,
-            source_path=str(path),
+            source_path=str(paths[segment]),
             topology=str(path),
             atom_names=[symbols[j] for j in snap["atom_indices"]],
             atom_serials=[serials[j] if serials is not None else None for j in snap["atom_indices"]],
@@ -1143,6 +1172,10 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
         )
     if sources is not None:
         bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
+    if mlmd is not None:
+        result["mlmd"] = dict(
+            **mlmd, segment_start_frames=starts, checkpoint_chain_verified=False
+        )
     if markers:
         result["xdatcar_markers"] = markers
     return dict(

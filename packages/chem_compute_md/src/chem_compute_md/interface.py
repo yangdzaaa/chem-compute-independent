@@ -861,6 +861,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             next_orders = orders.copy()
             for label, identity in (
                 ("AIMD element order", run.get("ordered_symbols_sha256")),
+                ("MLMD model", run.get("mlmd", {}).get("model_sha256")),
                 ("OpenMM ensemble", run.get("openmm_binding", {}).get("ensemble_sha256")),
                 (
                     "LAMMPS atom types",
@@ -1091,14 +1092,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
-        if (
-            len(paths) != 1
-            or options.pop("detail", "full") != "full"
-            or options.pop("resume_state", None)
-        ):
-            raise ValueError("one full AIMD file per replica required")
+        if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
+            raise ValueError("AIMD trajectories require full analysis")
         result = aimd_frames(
-            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
+            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames,
+            continuations=paths[1:],
         )
         return finish_full(result)
     import mdtraj as md
