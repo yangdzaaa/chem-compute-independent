@@ -220,7 +220,7 @@ def test_conservative_selection_uses_actual_candidate_not_another_elements_conte
         target.update(leave_out_by=None, folds=2)
         for row in target["labels"]:
             if row["split"] == "calibration":
-                row["element"] = "Fe"
+                row["element"] = "Fe" if row["sample_id"] == "s4" else "Ni"
     with _server(tmp_path) as ml:
         fit = ml(train)["receipt"]
         query = _selection(fit)
@@ -267,3 +267,18 @@ def test_conservative_selection_uses_actual_candidate_not_another_elements_conte
         first, second = single["predictions"][:2]
         assert first["interval_evidence"]["conflicting_fields"] == ["species"] and "upper" not in first
         assert second["interval_evidence"]["status"] == "empirical_radius"
+
+        # Both metals are supported individually. Without a shared element,
+        # conflicting per-target claims cannot grant either interval.
+        plan["rows"][-1].pop("element")
+        plan["rows"][-1]["species"] = "O"
+        plan["objectives"]["charge_transfer"]["score"] = "conservative"
+        charge = dict(context, reference="fixture", settings_hash="charge")
+        query["interval_contexts"]["charge_transfer"] = dict(s10=charge)
+        assert ml(query)["receipt"]["plan"]["selected"][0]["sample_id"] == "s10"
+        charge["element"] = "Ni"
+        conflict = ml(query)["receipt"]
+        assert not conflict["plan"]["selected"]
+        for pred in conflict["candidates"][0]["predictions"].values():
+            assert pred["interval_evidence"]["reasons"] == ["cross_target_context_conflict"]
+            assert "lower" not in pred and "upper" not in pred

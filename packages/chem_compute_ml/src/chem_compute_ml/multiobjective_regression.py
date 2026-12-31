@@ -521,7 +521,7 @@ def _predict_pool(request):
             feature_matrix=request.feature_matrix, dataset=request.dataset, interval_policy="supported_only",
             interval_contexts=request.interval_contexts.get(key, {}),
         )
-        result = _predict(model_request, bind_pool=False, prepared_matrix=(features, spec, vectors), selection=selection)
+        result = _predict(model_request, bind_pool=False, prepared_matrix=(features, spec, vectors), joint=request)
         if not artifact["identity_bound"]:
             raise ValueError(f"multiobjective_missing_matrix_identity:{key}")
         cutoff = artifact["dataset_version"]["training_and_calibration_latest"]
@@ -550,7 +550,7 @@ def _predict_pool(request):
                 expected_sha256=comparison.comparison.sha256, feature_matrix=request.feature_matrix,
                 dataset=request.dataset, interval_policy="supported_only",
                 interval_contexts=request.interval_contexts.get(comparison.target, {}),
-            ), bind_pool=False, prepared_matrix=(features, spec, vectors), selection=selection,
+            ), bind_pool=False, prepared_matrix=(features, spec, vectors), joint=request,
         )
         for row in compared["predictions"]:
             sample = row["sample_id"]
