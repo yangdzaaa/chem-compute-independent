@@ -342,6 +342,30 @@ class OperationStore:
                     break
                 before = (rows[-1].recorded_at.isoformat(), rows[-1].key.entity_id)
 
+    def recent_preparations(self) -> list[dict[str, Any]]:
+        """Small on-demand receipt index; never send request bodies or engine results."""
+        page = getattr(self.store, "read_scope_recent_page", None)
+        if page is None:
+            raise ValueError("operation_history_unavailable")
+        records, _ = page(
+            OPERATION_SCOPE, entity_prefix=self.project_id + ":",
+            payload_equals={"action": "prepare"}, limit=12, include_total=False,
+        )
+        rows: list[dict[str, Any]] = []
+        for record in records:
+            payload = self._payload(record, record.key.entity_id.rsplit(":", 1)[-1])
+            if payload.get("action") != "prepare":
+                raise ValueError("operation_record_identity_mismatch")
+            row = {key: payload[key] for key in ("project_id", "task_id", "action", "status", "updated_at")}
+            result = payload.get("result")
+            if isinstance(result, dict):
+                row["result"] = {
+                    key: result[key] for key in ("status", "task_id", "calculation_id", "check_id", "persistence_status")
+                    if isinstance(result.get(key), str)
+                }
+            rows.append(row)
+        return rows
+
     def _unfinished(self) -> Iterator[Any]:
         return self._operation_rows("accepted", "running")
 

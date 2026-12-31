@@ -1223,3 +1223,47 @@ test("structure comparison reads only the registered task pair and rejects chang
     {positions:[[0,0,0],[0,0,NaN]]},{metadata:{partial_occupancy:true}}])
     assert.equal(presentation.compareSites(first,{...last,...invalid}).rows.length,0);
 });
+
+test("saved preparation links only reopen the same project, calculation and check", async () => {
+  const project={id:"one",root:"/one/sample"};
+  const row={task_id:"same",project_root:project.root,engine:"gaussian",context:{input_path:"b/water.gjf"},
+    checked_version:"checked",calculation_id:"calc"};
+  const receipt={action:"prepare",status:"completed",task_id:"same",project_id:"one",
+    result:{status:"prepared",task_id:"same",check_id:"checked",calculation_id:"calc"}};
+  const reads=[],messages=[];
+  let payload={project_id:"one",project_root:project.root,receipts:[receipt,
+    {...receipt,status:"running"},{...receipt,status:"uncertain"},
+    {...receipt,result:{status:"planned"}},{...receipt,result:{status:"blocked"}}]};
+  const api={project,get:async kind=>{reads.push(kind);return kind==="tasks"?{tasks:[row]}:payload}};
+  const pane=new TasksPane(new Element("section"),api,m=>messages.push(m),()=>false,()=>{});
+  await pane.refresh();
+  assert.deepEqual(reads,["tasks"]);
+  pane.recentPanel.open=true;await pane.readPreparations();
+  const links=()=>pane.recentBody.children.flatMap(item=>item.children);
+  assert.equal(links().length,1);
+  assert.match(pane.recentBody.textContent,/b\/water.gjf.*处理中.*待核对.*仅预览.*准备受阻/);
+  assert.equal(pane.preparationLink({...receipt,project_id:"two"}),undefined);
+  assert.equal(pane.preparationLink({...receipt,result:{...receipt.result,task_id:"other"}}),undefined);
+  assert.equal(pane.preparationLink({...receipt,result:{...receipt.result,persistence_status:"failed"}}),undefined);
+  const click=links()[0].onclick;
+  row.checked_version="replanned";
+  await click();
+  assert.equal(pane.taskId,null);
+  assert.match(messages.at(-1),/已变化/);
+  assert.ok(links()[0].disabled);
+  row.checked_version="checked";row.calculation_id="other";
+  await pane.refresh();assert.ok(links()[0].disabled);
+  row.calculation_id="calc";
+  await pane.refresh();
+  pane.selectInput("a/water.gjf");pane.preparationEditor.value='{"charge":1}';
+  await links()[0].onclick();
+  assert.equal(pane.taskId,"same");
+  assert.equal(pane.input.value,"a/water.gjf");
+  assert.equal(pane.preparationEditor.value,'{"charge":1}');
+  assert.equal(reads.filter(kind=>kind==="preparations").length,1);
+  payload={...payload,project_root:"/two/sample"};
+  pane.recentPanel.open=true;
+  await pane.readPreparations();
+  assert.match(pane.recentBody.textContent,/项目不符/);
+  assert.equal(links().length,0);
+});

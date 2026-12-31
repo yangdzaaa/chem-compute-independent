@@ -518,6 +518,15 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
                                          parent_calculation_id=parent)
         return JSONResponse(result, status_code=202)
 
+    async def preparations(request: Request) -> Response:
+        project = service.project(request.path_params["project_id"])
+        rows = await run_in_threadpool(service.operations[project.id].recent_preparations)
+        project.assert_identity()
+        return JSONResponse(
+            {"project_id": project.id, "project_root": str(project.root), "receipts": rows},
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def operations(request: Request) -> Response:
         operation_id = request.path_params["operation_id"]
         project_id = request.query_params.get("project_id") or request.query_params.get("project")
@@ -627,6 +636,7 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         Route("/projection.json", projection),
         Route(prefix + "/projection", projection),
         Route("/api/operations/{operation_id}", operations),
+        Route(prefix + "/preparations/", preparations),
         Route(prefix + "/config", configuration),
         Route(prefix + "/config/", configuration),
         Route(prefix + "/config/{action}", configuration, methods=["POST"]),

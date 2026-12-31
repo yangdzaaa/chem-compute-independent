@@ -122,6 +122,11 @@ export class TasksPane {
   private readonly engine = document.createElement("select");
   private readonly input = document.createElement("input");
   private readonly config = document.createElement("div");
+  private readonly recentPanel = document.createElement("details");
+  private readonly recentBody = document.createElement("div");
+  private recent: Task[] = [];
+  private receiptSequence = 0;
+  private readonly createdLink = document.createElement("div");
   private readonly createPanel = document.createElement("details");
   private readonly createButton = document.createElement("button");
 
@@ -180,6 +185,13 @@ export class TasksPane {
     this.bindPreparation();
     preparation.append(this.preparationEditor);
     create.append(summary, this.engine, this.input, preparation, newTask);
+    const recentTitle = document.createElement("summary"), recentNote = document.createElement("p");
+    recentTitle.textContent = "最近准备记录";
+    recentNote.textContent = "本项目最近更新的 12 条工作台准备回执。准备不代表提交。打开前核对计算和检查版本，不重新执行。";
+    const reload = document.createElement("button"); reload.textContent = "刷新准备记录";
+    reload.onclick = () => void this.readPreparations();
+    this.recentPanel.append(recentTitle, recentNote, reload, this.recentBody);
+    this.recentPanel.ontoggle = () => { if (this.recentPanel.open) void this.readPreparations(); };
     const argumentDetails = document.createElement("details");
     const argumentSummary = document.createElement("summary"); argumentSummary.textContent = "操作参数与现有配置";
     const hint = document.createElement("p"); hint.textContent = "以下操作参数仅用于已选任务。新任务请在“从项目输入创建任务”中填写准备参数。服务沿用启动时选择的 backend/profile 和项目范围。空对象沿用任务已有配置，未声明的科学参数不会自动生成。";
@@ -192,8 +204,8 @@ export class TasksPane {
     this.operationSummary.className = "wb-task-operation-summary";
     const operationDetailsTitle = document.createElement("summary"); operationDetailsTitle.textContent = "操作技术详情";
     this.operationDetails.append(operationDetailsTitle, this.operation); this.previewScript.className = "wb-collected-preview"; this.previewScript.hidden = true;
-    this.operationPanel.append(this.operationSummary, this.previewScript, this.operationDetails);
-    body.append(toolbar, this.comparison, create, argumentDetails, this.detail);
+    this.operationPanel.append(this.operationSummary, this.createdLink, this.previewScript, this.operationDetails);
+    body.append(toolbar, this.comparison, create, this.recentPanel, argumentDetails, this.detail);
     host.append(this.list, body);
     window.addEventListener("pagehide", event => {
       if (event.persisted) return; // polling resumes with the browser's suspended timers
@@ -602,6 +614,7 @@ export class TasksPane {
   private render(): void {
     // Keep the selected task open when its receipt arrives, even though it
     // just left the pending queue.
+    this.renderPreparations();
     const selected = this.tasks.find(t => this.id(t) === this.selectedId);
     if (selected && !matchesCollection(selected, this.collection)) this.collection = "";
     if (this.collection !== "已回收有分析值") this.compared.clear();
@@ -1124,12 +1137,77 @@ export class TasksPane {
     this.detail.append(node);
   }
 
+  private preparationLink(receipt: Task): HTMLButtonElement | undefined {
+    if (receipt.action !== "prepare" || receipt.status !== "completed" || receipt.result?.status !== "prepared" ||
+        receipt.project_id !== this.api.project?.id || !receipt.task_id || receipt.task_id !== receipt.result.task_id ||
+        !receipt.result.calculation_id || !receipt.result.check_id || receipt.result.persistence_status === "failed")
+      return;
+    const match = () => this.listConfirmed && this.api.project.availability !== "unavailable" &&
+      this.tasks.find(row => this.id(row) === receipt.task_id && row.project_root === this.api.project.root &&
+        row.calculation_id === receipt.result.calculation_id && row.checked_version === receipt.result.check_id);
+    const row = match();
+    const link = document.createElement("button");
+    link.disabled = !row;
+    const source = row && row.context?.input_path;
+    link.textContent = row ? ["打开已准备任务", taskEngine(row), source || row.title, receipt.task_id].filter(Boolean).join(" · ")
+      : "准备版本已变化或未核实 · " + receipt.task_id;
+    link.onclick = async () => {
+      const revision = ++this.selectionRevision;
+      await this.refresh();
+      if (this.closed || revision !== this.selectionRevision) return;
+      const current = match();
+      if (!current) { this.notify("准备版本或任务已变化，请刷新后核对。", true); return; }
+      this.filter.value = ""; this.page = 0; this.collection = ""; this.compared.clear();
+      this.recentPanel.open = false;
+      this.choose(current);
+    };
+    return link;
+  }
+
+  private async readPreparations(): Promise<void> {
+    const sequence = ++this.receiptSequence;
+    this.recent = [];
+    this.recentBody.textContent = "正在读取本项目的准备记录…";
+    try {
+      const result = await this.api.get<Task>("preparations");
+      if (this.closed || sequence !== this.receiptSequence) return;
+      if (result.project_id !== this.api.project.id || result.project_root !== this.api.project.root ||
+          !Array.isArray(result.receipts) || result.receipts.some((row: Task) => row.project_id !== result.project_id))
+        throw new Error("准备记录与当前项目不符。");
+      this.recent = result.receipts;
+      this.recentBody.textContent = this.recent.length ? "" : "本项目暂无工作台准备记录。";
+      this.renderPreparations();
+    } catch (error) {
+      if (sequence === this.receiptSequence) this.recentBody.textContent = "准备记录读取失败 · " + errorText(error);
+    }
+  }
+
+  private renderPreparations(): void {
+    if (!this.recentPanel.open || !this.recent.length) return;
+    this.recentBody.replaceChildren();
+    for (const receipt of this.recent) {
+      const line = document.createElement("div");
+      const link = this.preparationLink(receipt);
+      const outcome = receipt.result?.status;
+      const status = receipt.status === "completed" && outcome === "planned" ? "仅预览" :
+        receipt.status === "completed" && outcome === "blocked" ? "准备受阻" :
+        receipt.status === "failed" || outcome === "failed" ? "准备失败" :
+        ["accepted", "running"].includes(receipt.status) ? "处理中，勿重复发起" : "待核对";
+      line.textContent = formatLocalTime(receipt.updated_at) + " · " + (link ? "" : status + " · " + receipt.task_id);
+      if (link) line.append(link);
+      this.recentBody.append(line);
+    }
+  }
+
   private renderOperation(): void {
     this.createButton.disabled = this.operations.get("__create__")?.pending === true ||
       this.api.project?.availability === "unavailable";
     const state = this.operations.get(this.selectedId || "__create__");
     this.operationPanel.hidden = !state; this.operation.hidden = !state;
     if (!state) return;
+    this.createdLink.replaceChildren();
+    const link = !this.selectedId && this.preparationLink(state.envelope);
+    if (link) this.createdLink.append(link);
     const feedback = operationFeedback(state.label, state.envelope);
     const current = this.tasks.find(row => this.id(row) === this.selectedId);
     const planned = state.envelope.result?.status === "planned" && feedback.severity === "success";

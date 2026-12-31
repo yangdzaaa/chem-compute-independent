@@ -708,3 +708,33 @@ def test_preparation_explicit_request_reuses_only_matching_submission(setup, mon
         a, b = (client.post(url, json=plain).json() for _ in range(2))
         assert a["operation_id"] != b["operation_id"] and a["task_id"] != b["task_id"]
         assert len(queued) == 3
+
+
+def test_recent_preparations_are_bounded_read_only_and_exclude_private_arguments(setup, monkeypatch):
+    service, project, app = setup
+    # Isolate endpoint calls from the independent background monitor.
+    monkeypatch.setattr(service, "start", lambda: None)
+    owner = service.operations[project.id]
+    other = OperationStore(owner.store, "another-project")
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        for index in range(14):
+            receipt, _ = owner.accept("prepare", f"task-{index}", {"request_id": f"private-{index}"})
+            owner.update(receipt["operation_id"], status="completed", result={
+                "status": "prepared", "task_id": f"task-{index}", "check_id": f"check-{index}",
+                "calculation_id": f"calc-{index}", "resources": {"note": "private-args"},
+            })
+        owner.accept("check", "check-only", {})
+        owner.accept("prepare", "still-pending", {})
+        other.accept("prepare", "foreign", {})
+        response = client.get(f"/api/projects/{project.id}/preparations/")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        data = response.json()
+        assert data["project_root"] == str(project.root) and data["project_id"] == project.id
+        rows = data["receipts"]
+        assert len(rows) == 12 and rows[0]["status"] == "accepted"
+        assert [row["task_id"] for row in rows[1:]] == [f"task-{i}" for i in range(13, 2, -1)]
+        assert rows[1]["result"]["check_id"] == "check-13"
+        for marker in ("private", "operation_id", "request_id", "owner_pid", "foreign", "check-only"):
+            assert marker not in response.text
+        assert not app.calls
