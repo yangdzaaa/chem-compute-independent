@@ -57,6 +57,7 @@ def _rows(matrix: JsonDict, data: JsonDict, selected: set[str], names: list[str]
                 or xml != source.get("source_sha256")):
             raise ValueError("electronic_table_identity_mismatch:" + key)
         cells: dict[str, JsonDict] = {}
+        grids: dict[str, JsonDict] = {}
         for feature, reason in zip(columns, reasons, strict=True):
             row = next(reader, None)
             value = values[feature]
@@ -76,6 +77,18 @@ def _rows(matrix: JsonDict, data: JsonDict, selected: set[str], names: list[str]
             ):
                 raise ValueError(f"electronic_observation_mismatch:{key}:{feature}")
             if key in selected and feature in lookup:
+                component = row["source"]
+                if component in ("chgdiff", "spin_chgdiff") and component not in grids:
+                    # The combined density alone cannot identify a subtraction.
+                    hashes = json.loads(row["companion_hashes"])
+                    if not isinstance(hashes, dict) or any(
+                        source["hashes"].get(name) != check for name, check in hashes.items()
+                    ):
+                        raise ValueError("electronic_grid_sources_mismatch:" + key)
+                    grid = source.get(component, {})
+                    grids[component] = dict(
+                        companion_hashes=hashes, grid=grid.get("grid"), spin_convention=grid.get("spin_convention"),
+                    )
                 cells[feature] = dict(
                     value=value, missing_reason=reason, source_sha256=row["source_sha256"] or None,
                     reference=row["reference"] or None, atoms=json.loads(row["atom_indices_1based"]),
@@ -85,7 +98,7 @@ def _rows(matrix: JsonDict, data: JsonDict, selected: set[str], names: list[str]
                 sample_id=key, task_id=task, source_sha256=xml, parent_id=meta.get("parent_id"),
                 parent_verified=meta.get("parent_verified"), issues=source["issues"],
                 source_check=data.get("source_checks", {}).get(key, {}).get("status"),
-                cells={name: cells[name] for name in names},
+                cells={name: cells[name] for name in names}, density_sources=grids,
             )
     if next(reader, None) is not None:
         raise ValueError("electronic_observations_extra_records")
@@ -113,7 +126,9 @@ def project_table(
         raise ValueError("electronic_table_select_at_most_8192_cells")
     rows = _rows(matrix, data, set(ids), names)
     # A complete-looking selection cannot lift a block on its parent.
-    complete = status == "ok"
+    spin_density = "spin_chgdiff" in data["feature_source"].values()
+    complete = status == "ok" and not spin_density
+    csv_status = "unverified" if status == "ok" and spin_density else status
     if complete:
         validate: Callable[..., object] = electronic_features
         validate(DescriptorMatrix.model_validate(matrix), data)
@@ -130,7 +145,7 @@ def project_table(
         record = rows[key]
         cells = record["cells"]
         writer.writerow([
-            *(_cell(record[k]) for k in metadata), status,
+            *(_cell(record[k]) for k in metadata), csv_status,
             *(cells[f]["value"] for f in names), *units, *(_cell(cells[f]["missing_reason"]) for f in missing),
         ])
     content = output.getvalue()
@@ -140,6 +155,7 @@ def project_table(
         source_status=status, compatibility=data["compatibility"]["status"], dos_recipe_sha256=data["dos_recipe_sha256"],
         file_sha256=file_sha, observations_sha256=data["observations_sha256"],
         source_blockers=result["dataset_summary"]["blockers"], original_calculation_files_reread=False,
+        inspection_only_components=["spin_chgdiff"] if spin_density else [],
         complete_dataset_checked=complete, training_ready=False, observations_only=True,
         rows=[rows[key] for key in ids], features=[
             dict(name=f, unit=data["feature_units"][f], source=data["feature_source"][f]) for f in names

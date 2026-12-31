@@ -275,6 +275,10 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `receipt.rows[].cells` 区分实际性质来源摘要、参考和原子索引，行首摘要是 XML 记录，
   不是所有伴随文件的摘要。核对 `issues`、`source_check`、`source_blockers`；
   声明的母体不代表已验证。工具成功读表不等于原计算成功。
+- `spin_chgdiff` 是磁化密度差，不是电荷密度差；单位为 μB/Å³。非共线约定、
+  未提供自旋通道或缺少磁化网格时，按实际缺失原因排查，不能填零或用电荷值代替。
+  可从 `rows[].density_sources` 核对网格、自旋约定和组合与片段文件摘要。
+  含自旋密度分量的整批表目前仅供查看；即使原分析成功，CSV 仍标 `unverified`。
 - `source_status` 为 `partial` 或 `blocked` 的表只能排查，即使选出的值都不缺失。
   只有完整来源通过原有核对（`complete_dataset_checked=true`），才可按普通候选表规则
   使用 `features` 和原 CSV，仍须核实单位、模型特征、窗口、任务与独立组；

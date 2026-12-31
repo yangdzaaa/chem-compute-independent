@@ -416,3 +416,76 @@ def test_project_saved_partial_observations_with_zero_and_missing_values(
     result["dataset"]["rows"][0][center] = 22
     assert "observation_mismatch" in ml(save(result))["message"]
     assert "file_digest_mismatch" in ml(request)["message"]
+
+
+def test_saved_charge_and_spin_are_separate_inspection_channels(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    project, ml, _, route = workflow
+    root = project / "spin-table"
+    root.mkdir()
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    args = import_module("test_electronic_survey").density_inputs(root)
+    cfg = args["dataset"]
+    cfg.pop("study")
+    cfg.pop("dos_windows")
+    cfg.update(components=["chgdiff", "spin_chgdiff"], grid_profiles=True)
+    charge, spin = "metal.chgdiff", "metal.spin_chgdiff"
+
+    def project_saved() -> JsonDict:
+        result = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+        path = root / "saved.json"
+        path.write_text(json.dumps(result))
+        report = ml(dict(
+            operation="electronic_table_v1", receipt_path=str(path),
+            expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), samples=["1"], features=[charge, spin],
+        ))
+        assert "receipt" in report, str(report)[:500]
+        assert not report["receipt"]["complete_dataset_checked"]
+        table: JsonDict = report["receipt"]
+        return table
+
+    partial = project_saved()
+    cells = partial["rows"][0]["cells"]
+    assert cells[charge]["value"] == pytest.approx(1 / 64)
+    assert cells[spin]["value"] is None and cells[spin]["missing_reason"] == "collinear_spin_required"
+
+    # Give every synthetic XML a second collinear channel and all three
+    # density files matching magnetization blocks, separate from the charge.
+    for sample in args["dos_batch"]["samples"]:
+        path = root / sample["path"]
+        xml = ET.fromstring(path.read_bytes())
+        flag = xml.find(".//parameters/i[@name='ISPIN']")
+        assert flag is not None
+        flag.text = "2"
+        for section in xml.findall(".//dos/total/array/set") + xml.findall(".//dos/partial/array/set/set"):
+            channel = ET.fromstring(ET.tostring(section[0]))
+            channel.set("comment", "spin 2")
+            section.append(channel)
+        path.write_bytes(ET.tostring(xml))
+        sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        for name, values in (("slab", "1 1 1 1 1 1 1 1"), ("hydrogen", "0 0 0 0 0 0 0 0"),
+                             ("CHGCAR", "3 1 3 1 3 1 3 1")):
+            file = root / sample["id"] / name
+            total = file.read_text().replace("1 1 1\n8\n", "2 2 2\n8 8 8 8 8 8 8 8\n")
+            file.write_text(total + "\n2 2 2\n" + values + "\n")
+    conflict = project_saved()
+    assert conflict["source_status"] == "partial"
+    assert "1:magnetic_state_conflict" in conflict["source_blockers"]
+    # Separate grid-only inspection, without claiming a particular magnetic order.
+    for spec in cfg["files"].values():
+        del spec["context"]
+    observed = project_saved()
+    assert observed["source_status"] == "ok", observed["source_blockers"]
+    assert observed["missing_count"] == 0
+    grid = observed["rows"][0]["density_sources"]["spin_chgdiff"]
+    assert grid["grid"] == [2, 2, 2] and grid["spin_convention"] == "collinear_up_minus_down"
+    assert grid["companion_hashes"] == {
+        name: hashlib.sha256((root/"1"/name).read_bytes()).hexdigest() for name in ("CHGCAR", "slab", "hydrogen")
+    }
+    (record,) = list(csv.DictReader(io.StringIO(observed["export"]["content"])))
+    assert float(record[charge]) == pytest.approx(1 / 64)
+    assert float(record[spin]) == pytest.approx(2 / 64)
+    assert record[spin+"_unit"] == "mu_B/angstrom^3" and record["status"] == "unverified"

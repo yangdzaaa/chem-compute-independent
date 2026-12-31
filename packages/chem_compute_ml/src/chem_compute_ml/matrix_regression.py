@@ -437,7 +437,10 @@ _PRIMARY = {
 def _observation_source(component: str, audit: JsonDict) -> str:
     if component in ("dos", "bands", "occupied"):
         return str(audit["source_sha256"])
-    files = audit.get("component_files", {}).get(component, [_PRIMARY[component]])
+    # New observation-only components may have a resolved source without a
+    # legacy default. The training allow-list in electronic_features stays strict.
+    declared = audit.get("component_files", {})
+    files = declared[component] if component in declared else [_PRIMARY[component]]
     if not isinstance(files, list) or not files or not isinstance(files[0], str):
         raise ValueError("missing_observation_component_file:" + component)
     value = audit["hashes"].get(files[0])
