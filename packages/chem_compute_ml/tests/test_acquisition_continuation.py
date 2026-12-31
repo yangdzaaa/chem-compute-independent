@@ -1158,3 +1158,79 @@ def test_zero_new_single_target_reconciles_prior_failure_only(call: Invoke) -> N
     assert result["open_by_plan"][first["plan_sha256"]]["delta_E"]["running"] == sorted(
         row["sample_id"] for row in rows[1:]
     )
+
+
+def test_review_to_response_csv_replays_the_same_plan(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    root, ml, _, _ = workflow
+    request, pool, _ = _same_pool(ml)
+    request.pop("feedback")
+    request.pop("additional_batches")
+    prices = pool["acquisition"].pop("rows")
+    pool["acquisition"]["rows"] = "review_csv"
+    sheet = ml(pool)["receipt"]["selection_sheet"]
+    rows = list(csv.DictReader(io.StringIO(sheet["csv"])))
+    for row, price in zip(rows, prices, strict=True):
+        for key, value in price.items():
+            if not row[key]:
+                row[key] = str(value) if key == "cost" else "id:" + value
+    for row in rows[:4]:
+        row["pick"] = "x"
+
+    def save(name: str, records: list[dict[str, str]]) -> JsonDict:
+        path = root / name
+        with path.open("w", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(reversed(records[0])))
+            writer.writeheader()
+            writer.writerows(records)
+        return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    pool["acquisition"]["rows"] = save("prices.csv", rows)
+    prediction = ml(pool)
+    assert "receipt" in prediction, str(prediction)[:300]
+    plan = prediction["receipt"]["acquisition"]
+    path = root / "selection.json"
+    path.write_text(json.dumps(prediction))
+    ref = dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    template = prediction["receipt"]["selection_sheet"]["response_sheet"]
+    answer = list(csv.DictReader(io.StringIO(template["csv"])))
+    assert len(answer) == 4 and not any(r["measured_value"] or "prediction" in r for r in answer)
+    for row, value in zip(answer[:2], ["0", "-2.73"], strict=True):
+        row.update(status="completed", measured_value=value, measured_unit="eV", reference="clean+O",
+                   settings_hash="pbe-450")
+    answer[2].update(status="running")
+    request.update(additional_batches=[dict(feature_matrix=pool["feature_matrix"])], feedback=dict(
+        plan=ref, expected_plan_sha256=plan["plan_sha256"], next_round={},
+    ))
+
+    def feed(records: list[dict[str, str]]) -> JsonDict:
+        request["feedback"]["outcomes"] = save("responses.csv", records)
+        return ml(request)
+
+    answer.reverse()
+    result = feed(answer)
+    assert "receipt" in result, str(result)[:500]
+    fit = result["receipt"]
+    feedback = fit["matrix"]["feedback"]
+    assert feedback["appended"] == ["s10", "s11"]
+    assert feedback["running"] == ["s12"] and feedback["pending"] == ["s12", "s13"]
+    assert [r["label"] for r in fit["request"]["rows"][-2:]] == [0, -2.73]
+    assert fit["response_sheets"][0]["record_order"] == ["s13", "s12", "s11", "s10"]
+    assert fit["artifact_sha256"] == feed(answer[::-1])["receipt"]["artifact_sha256"]
+    handoff = fit["next_round"]
+    assert handoff["remaining_budget"] == 4
+    next_query = dict(pool, artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
+                      acquisition=dict(handoff["parameters"], rows=prediction["receipt"]["selection_sheet"]["priced_rows"]))
+    selected = ml(next_query)["receipt"]["acquisition"]["selected"]
+    assert selected and {r["sample_id"] for r in selected}.isdisjoint({"s10", "s11", "s12", "s13"})
+    assert "duplicate_or_excess_rows" in feed([*answer, answer[0]])["message"]
+    assert "membership_mismatch" in feed(answer[1:])["message"]
+    assert "membership_mismatch" in feed([dict(answer[0], sample_id="id:not_selected"), *answer[1:]])["message"]
+    for field, value, reason in (("measured_unit", "meV", "unit_mismatch"), ("measured_value", "", "invalid_measurement"),
+                                 ("task_id", answer[0]["task_id"], "original_record_mismatch")):
+        assert reason in feed([*answer[:-1], dict(answer[-1], **{field: value})])["message"]
+    status_only = list(csv.DictReader(io.StringIO(template["csv"])))
+    status_only[0]["status"] = "pending"
+    del request["additional_batches"]
+    request["feedback"]["new_batches"] = 0
+    out = feed(status_only)["receipt"]
+    assert not out["matrix"]["feedback"]["appended"] and out["next_round"]["remaining_budget"] == 4

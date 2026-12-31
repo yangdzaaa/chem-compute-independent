@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict
@@ -28,29 +29,37 @@ def _identifier(text: str) -> str:
     return text
 
 
-def _read(project: Path, source: CsvReference) -> tuple[dict[str, dict[str, str]], list[str]]:
+def _sheet_rows(
+    project: Path, source: CsvReference, fields: tuple[str, ...], purpose: str,
+) -> dict[str, dict[str, str]]:
     try:
         data = read_table(project, source)
         if len(data) > MAX_TABLE_BYTES or sha256(data).hexdigest() != source.expected_file_sha256:
-            raise ValueError("manual_csv_size_or_digest_mismatch")
+            raise ValueError(f"{purpose}_csv_size_or_digest_mismatch")
         reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
-        if sorted(reader.fieldnames or []) != sorted(_FIELDS):
-            raise ValueError("manual_csv_header_mismatch")
+        if sorted(reader.fieldnames or []) != sorted(fields):
+            raise ValueError(f"{purpose}_csv_header_mismatch")
         records: dict[str, dict[str, str]] = {}
-        picks: list[str] = []
         for row in reader:
             if None in row or None in row.values() or not row["sample_id"].startswith("id:"):
-                raise ValueError("manual_csv_invalid_row")
+                raise ValueError(f"{purpose}_csv_invalid_row")
             sid = row["sample_id"][3:]
             if sid in records or len(records) >= 1000:
-                raise ValueError("manual_csv_duplicate_or_excess_rows")
-            if row["pick"].lower() == "x":
-                picks.append(sid)
-            elif row["pick"]:
-                raise ValueError("manual_csv_mark_choices_with_x")
+                raise ValueError(f"{purpose}_csv_duplicate_or_excess_rows:{sid}")
             records[sid] = row
     except (OSError, csv.Error, UnicodeError) as exc:
-        raise ValueError("manual_csv_unreadable") from exc
+        raise ValueError(f"{purpose}_csv_unreadable") from exc
+    return records
+
+
+def _read(project: Path, source: CsvReference) -> tuple[dict[str, dict[str, str]], list[str]]:
+    records = _sheet_rows(project, source, _FIELDS, "manual")
+    picks = []
+    for sid, row in records.items():
+        if row["pick"].lower() == "x":
+            picks.append(sid)
+        elif row["pick"]:
+            raise ValueError("manual_csv_mark_choices_with_x")
     if not picks:
         raise ValueError("manual_csv_no_choices")
     return records, picks
@@ -135,6 +144,7 @@ def review_selection(
         return dict(receipt, selection_sheet=dict(
             file_sha256=table.expected_file_sha256, requested=picks,
             priced_rows=request["acquisition"]["rows"],
+            response_sheet=_response_sheet(receipt["acquisition"], receipt["target"]),
             selected=[r["sample_id"] for r in receipt["acquisition"]["selected"]],
             preview_only=True, submission_requested=False,
         ))
@@ -149,3 +159,106 @@ def review_selection(
         csv=text, sha256=sha256(text.encode()).hexdigest(), preview_only=True, submission_requested=False,
         editable="pick (x or blank), cost for every row, missing group and context fields only",
     ))
+
+
+# Keep forecasts out of the response table. In particular a blank outcome
+# must never inherit a displayed prediction (or become a measured zero).
+_RESPONSE = ("status", "measured_value", "measured_unit", "reference", "settings_hash",
+             "reference_available_at", "kind", "method", "artifact_sha256", "observation_id", "reason")
+_FIXED = ("sample_id", "task_id", "source_sha256", "plan_sha256", "target", "unit")
+
+
+def _fixed(plan: JsonDict, target: JsonDict, choice: JsonDict) -> dict[str, str]:
+    return dict(
+        sample_id="id:" + choice["sample_id"], task_id="id:" + choice["task_id"],
+        source_sha256="sha256:" + choice["source_sha256"], plan_sha256="sha256:" + plan["plan_sha256"],
+        target="target:" + target["name"], unit="unit:" + target["unit"],
+    )
+
+
+def _response_sheet(plan: JsonDict, target: JsonDict) -> JsonDict:
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=(*_FIXED, *_RESPONSE))
+    writer.writeheader()
+    writer.writerows(_fixed(plan, target, choice) for choice in plan["selected"])
+    text = output.getvalue()
+    return dict(
+        csv=text, sha256=sha256(text.encode()).hexdigest(),
+        instructions="Keep all rows. Leave unreported rows blank. For completed enter measured_value and "
+                     "measured_unit plus actual label context and evidence as applicable. For pending, "
+                     "running, disputed or failed enter status only and optional reason. Not verified measurements.",
+    )
+
+
+def _responses(
+    project: Path, source: CsvReference, plan: JsonDict, target: JsonDict, split: bool,
+) -> tuple[list[JsonDict], list[JsonDict], JsonDict]:
+    records = _sheet_rows(project, source, (*_FIXED, *_RESPONSE), "feedback")
+    if records.keys() != {choice["sample_id"] for choice in plan["selected"]}:
+        raise ValueError("feedback_csv_plan_membership_mismatch")
+
+    outcomes, labels = [], []
+    # Always use plan order, so spreadsheet sorting cannot change the fit.
+    for choice in plan["selected"]:
+        sid = choice["sample_id"]
+        row = records[sid]
+        if any(row[k] != v for k, v in _fixed(plan, target, choice).items()):
+            raise ValueError("feedback_csv_original_record_mismatch:" + sid)
+        if not any(row[k] for k in _RESPONSE):
+            continue
+        status = row["status"]
+        outcomes.append(dict(sample_id=sid, status=status, reason=row["reason"] or None))
+        if status != "completed":
+            if not status or any(row[k] for k in _RESPONSE if k not in ("status", "reason")):
+                raise ValueError("feedback_csv_response_requires_completed:" + sid)
+            continue
+        if row["measured_unit"] != target["unit"]:
+            raise ValueError("feedback_csv_measurement_unit_mismatch:" + sid)
+        try:
+            value = Decimal(row["measured_value"])
+            if ("_" in row["measured_value"] or not value.is_finite() or not isfinite(float(value))
+                    or (value and not float(value))):
+                raise InvalidOperation
+        except InvalidOperation as exc:
+            raise ValueError("feedback_csv_invalid_measurement:" + sid) from exc
+        label = {k: choice[k] for k in ("sample_id", "task_id", "source_sha256", *_GROUPS) if k in choice}
+        label.update(label=float(value), split="train" if split else None)
+        label.update({k: row[k] for k in ("reference", "settings_hash", "reference_available_at") if row[k]})
+        evidence = {k: row[k] for k in ("kind", "method", "artifact_sha256", "observation_id") if row[k]}
+        if evidence:
+            label["label_evidence"] = dict(evidence, unit=row["measured_unit"])
+        labels.append(label)
+    return outcomes, labels, dict(
+        plan_sha256=plan["plan_sha256"], file_sha256=source.expected_file_sha256,
+        record_order=list(records), completed=[r["sample_id"] for r in labels], measurement_sources_verified=False,
+    )
+
+
+def expand_responses(project: Path, raw: JsonDict) -> tuple[JsonDict, list[JsonDict]]:
+    """Resolve explicit CSV references only; ordinary feedback still binds every plan and observation."""
+    node = raw.get("feedback")
+    batches = list(raw.get("additional_batches") or [])
+    cursor = len(batches)
+    audits = []
+    while isinstance(node, dict):
+        count = node.get("new_batches", 1)
+        if type(count) is not int or count < 0:
+            raise ValueError("acquisition_feedback_invalid_batch_count")
+        cursor -= count
+        if isinstance(node.get("outcomes"), dict):
+            if cursor < 0 or count not in (0, 1) or "adsorption_study" in raw:
+                raise ValueError("feedback_csv_requires_single_matrix_or_status_only")
+            source = CsvReference.model_validate(node["outcomes"])
+            outcomes, labels, audit = _responses(project, source, node["plan"], raw["target"], bool(raw.get("coverage")))
+            if bool(labels) != bool(count):
+                raise ValueError("feedback_csv_use_one_batch_for_measurements_zero_for_status_only")
+            if labels:
+                batch = batches[cursor]
+                if "labels" in batch or "adsorption_study" in batch:
+                    raise ValueError("feedback_csv_conflicting_label_sources")
+                batches[cursor] = dict(batch, labels=labels)
+            # _reopen_plans has copied each node, leaving the caller's inputs intact.
+            node["outcomes"] = outcomes
+            audits.append(audit)
+        node = node.get("previous")
+    return (dict(raw, additional_batches=batches) if audits else raw), audits

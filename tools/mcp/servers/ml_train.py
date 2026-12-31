@@ -99,7 +99,7 @@ from servers.ml_reopen import (
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
-from servers.ml_selection_sheet import review_selection
+from servers.ml_selection_sheet import expand_responses, review_selection
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -432,6 +432,9 @@ def tools() -> list[ToolSpec]:
                 " For a bound single-target electronic matrix use acquisition.rows=review_csv to get"
                 " a full editable selection_sheet without selecting. Reuse the settings with rows={csv_path,"
                 " expected_file_sha256} after sorting, entering prices and marking explicit picks with x."
+                " For matrix feedback without adsorption_study fill selection_sheet.response_sheet.csv;"
+                " supply its updated {csv_path,expected_file_sha256} as feedback.outcomes with the same plan."
+                " Attach one matching descriptor batch without labels for measurements or new_batches=0 for status only."
                 " Optional acquisition selects a diverse subset under an explicit budget using tree spread. selection_mode=pareto accepts explicit minimize/maximize objectives over prediction, supported tree_std and cost and returns deterministic non-dominated fronts."
                 " For electronic models inspect domain.seen_structure and acquisition.electronic_review."
                 " Protect holdout structures; only assess observation repeats under declared label reference and settings."
@@ -676,6 +679,7 @@ def _evaluation_schema() -> JsonDict:
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     feedback = schema["$defs"]["AcquisitionFeedback"]["properties"]
+    feedback["outcomes"] = {"oneOf": [feedback["outcomes"], CsvReference.model_json_schema()]}
     feedback["plan"] = {"oneOf": [
         {**feedback["plan"], "not": {"required": ["receipt_path"]}},
         SavedPrediction.model_json_schema(),
@@ -1016,6 +1020,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     if electronic is not None:
                         receipt = dict(receipt, reopened_electronic=electronic)
                 elif operation == "matrix_regression_v1":
+                    raw, response_audit = expand_responses(project, raw)
                     status_source = None
                     if "status_model" in raw:
                         raw = raw.copy()
@@ -1032,6 +1037,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         )
                     if electronic is not None:
                         receipt = dict(receipt, reopened_electronic=electronic)
+                    if response_audit:
+                        receipt["response_sheets"] = response_audit
                     if (raw.get("feedback") or {}).get("next_round") is not None:
                         receipt["next_round"] = next_round(
                             AcquisitionFeedback.model_validate(raw["feedback"]), receipt.get("artifact_sha256"),
