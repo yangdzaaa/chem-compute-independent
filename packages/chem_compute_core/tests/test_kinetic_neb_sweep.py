@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import math
 from copy import deepcopy
 from functools import lru_cache
@@ -259,6 +260,20 @@ def test_reuse_auxiliary_temperature_for_cantera_summary_without_retyping_barrie
     high = page["conditions"][0]
     assert high["temperature_k"] == 400 and "rates" not in high["prediction"]
     assert high["neb_barriers_ev"]["diffusion"]["forward"] == pytest.approx(0.82)
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+
+    inspect = dict(task_id="grid", kinetic_sweep=dict(
+        axis="temperature_k", species="H_bridge", metric="coverage", include_table=True, include_plot=True,
+    ))
+    read = invoke(dict(scope, since_token=stored["snapshot_token"], snapshot_page=dict(inspect=inspect)))
+    assert read["solver_invocations"] == 0
+    report = read["kinetic_sweep"]
+    exported = list(csv.DictReader(io.StringIO(sweep_csv(report, stored["snapshot_token"]))))
+    assert [float(row["temperature_k"]) for row in exported] == [400, 300]
+    assert exported[0]["temperature_evidence"] == "synthetic fixed minima"
+    assert json.loads(exported[0]["neb_sources"])["diffusion"]["qualification_id"] == "neb"
+    assert json.loads(exported[0]["neb_barriers_ev"]) == high["neb_barriers_ev"]
+    assert sorted(p["x"] for p in report["plot"]["document"]["datasets"][0]["points"]) == [300, 400]
     linked = invoke(dict(scope, since_token=stored["snapshot_token"], changes=[native], detail_ids=["mapped"]))
     assert linked["reused"] == 2 and linked["solver_invocations"] == 1
     mapped = linked["details"]["mapped"]

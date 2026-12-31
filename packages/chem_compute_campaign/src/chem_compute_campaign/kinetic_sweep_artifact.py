@@ -79,6 +79,15 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     shared = {k: report[k] for k in (
         "species", "metric", "value_unit", "basis", "products", "electron_equivalents", "denominator_unit",
     ) if k in report}
+    if any(row.get("temperature_evidence") is not None for row in report["table"]):
+        fields.append("temperature_evidence")
+    if "neb_reference" in report:
+        shared["neb_sources"] = {
+            name: {k: channel[k] for k in ("qualification_id", "network_forward_source_direction")}
+            for name, channel in report["neb_reference"]["channels"].items()
+        }
+        if any("neb_barriers_ev" in row for row in report["table"]):
+            fields.append("neb_barriers_ev")
     if report.get("axis") == "activity":
         fields.append("activity")
         shared.update(activity_species=report["activity_species"], activity_unit=report["axis_unit"])
