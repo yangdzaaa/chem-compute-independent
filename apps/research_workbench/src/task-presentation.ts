@@ -316,6 +316,9 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const DIAGNOSTIC_LABELS: Record<string, string> = {
+  vaspkit_recovery_local_adapter_unavailable: "当前工作台未配置 VASPKIT 约束适配器。请在已配置 VASPKIT 的统一 MCP 中用 chem_compute_project_recover 恢复，保留原约束参数",
+  selective_dynamics_policy_invalid: "约束策略格式不正确，请核对 selective_dynamics_policy",
+  vaspkit_recovery_requires_vasp_final_geometry_and_relaxation_overrides: "重新生成约束需要 VASP 已回收的最终结构和弛豫参数 incar_overrides",
   log_tail_response_invalid: "远端日志返回格式不符合预期，未取得日志内容",
   timeout: "查询超时",
   timed_out: "查询超时",
@@ -375,6 +378,9 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
   if (["accepted", "queued", "pending", "running"].includes(status)) return { text: envelope.observation_error ? `${label}：进度读取暂时中断，正在重试。${formatDiagnostic(envelope.observation_error)}。服务端操作仍可能继续，请勿重复发起。` : `${label}：${status === "accepted" ? "服务已接收，正在处理…" : "正在处理…"}`, severity: "pending", pending: true };
   const outcome = String(result.status || status).toLowerCase();
   const reason = formatDiagnostic([envelope.error, result.blockers, result.error, result.diagnostics, result.scheduler?.errors]);
+  if (label === "恢复 / 下一轮" && (status === "uncertain" || result.persistence_status === "failed")) {
+    return { text: "恢复结果待核对。请刷新任务，查看是否已生成下一轮，勿重复创建。", severity: "warning", pending: false };
+  }
   if (outcome === "cancel_unconfirmed" || (label === "取消作业" &&
       (status === "uncertain" || result.persistence_status === "failed"))) {
     return { text: "取消作业：结果待核对。请先查询状态，勿重复取消。", severity: "warning", pending: false };
@@ -397,6 +403,10 @@ export function operationFeedback(label: string, envelope: Record<string, any>):
     const blocked = ["blocked", "block", "denied"].includes(outcome);
     const state = identityPending ? "调度器记录已读取，作业归属待核对" : outcome === "unknown" ? "未取得有效状态" : blocked ? "暂未执行" : status === "cancelled" ? "已取消" : "失败";
     return { text: `${label}：${state}${reason !== MISSING_LABEL ? `。${reason}` : "。请查看查询诊断或技术详情。"}`, severity: blocked || outcome === "unknown" ? "warning" : "error", pending: false };
+  }
+  if (label === "恢复 / 下一轮" && ["inputs_recovered", "prepared"].includes(outcome) &&
+      result.submission_performed === false && result.task_id) {
+    return { text: `已恢复输入：${result.task_id}，未提交。请打开下一轮，检查输入后再提交。`, severity: "success", pending: false };
   }
   const scheduler = Array.isArray(result.scheduler_states) ? result.scheduler_states.map(formatStatus).join("、") : "";
   return { text: `${label}：已完成${scheduler ? ` · ${scheduler}` : ""}。${label === "读取日志" ? "日志已更新到下方“日志与产物”。" : label === "查询状态" ? "下方显示最近一次实际查询结果。" : ""}`, severity: "success", pending: false };

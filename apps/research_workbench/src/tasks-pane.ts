@@ -411,6 +411,7 @@ export class TasksPane {
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : formatStatus(listedState)}`;
+      if (task.lineage?.parent_task_id && task.title) button.textContent += " · 下一轮 " + this.id(task);
       const collection = collectionLabel(task);
       if (collection) button.textContent += " · " + collection;
       button.title = rawValue(listedState) || "";
@@ -548,9 +549,30 @@ export class TasksPane {
       note.textContent = "已记录的故障：" + formatDiagnostic(task.task_card.failure_codes);
       this.detail.append(note);
     }
+    this.addRelatives(task);
     this.addOutputs(task);
     this.detail.append(scheduler, stageDetails, provenance, logs, history);
     this.renderOperation();
+  }
+
+  private addRelatives(task: Task): void {
+    if (!this.listConfirmed) return;
+    const linked = (parent: Task, child: Task) =>
+      parent.calculation_id && parent.calculation_id === child.lineage?.parent_calculation_id &&
+      this.id(parent) === child.lineage.parent_task_id && taskEngine(parent) === taskEngine(child);
+    for (const row of this.tasks) {
+      const id = this.id(row);
+      if (!id || id === this.id(task)) continue;
+      const source = linked(row, task);
+      if (!source && !linked(task, row)) continue;
+      const mode = (source ? task : row).lineage.recovery_mode;
+      const input = mode === "original" ? "原始输入" : mode === "final_geometry" ? "最终结构" : "恢复";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = [source ? "返回来源任务" : "打开下一轮", input, id, formatStatus(row.phase || row.status)].join(" · ");
+      button.onclick = () => void this.selectTask(id);
+      this.detail.append(button);
+    }
   }
 
   private addOutputs(task: Task): void {
@@ -701,18 +723,21 @@ export class TasksPane {
         actionArguments.job_id = job;
       }
       if (action === "recover" && !Object.prototype.hasOwnProperty.call(actionArguments, "recovery_mode")) {
+        const revision = this.selectionRevision;
         const sources = ["本次原始输入", "已回收的最终结构"];
         const choice = await InputDialog.getItem({
           title: "从选定父计算创建新运行",
           label: `父计算：${task.calculation_id || task.run_id || task.current_run_id || this.id(task)}。新运行使用独立目录，父输入和产物保持原样。`,
           items: sources, current: 0, okLabel: "创建新运行", cancelLabel: "取消"
         });
-        if (!choice.button.accept || !choice.value) return;
+        if (!choice.button.accept || !choice.value || this.closed || revision !== this.selectionRevision ||
+            this.operations.get(key)?.pending) return;
         actionArguments.recovery_mode = choice.value === sources[1] ? "final_geometry" : "original";
       }
       operation = this.beginOperation(key, label);
       const project = this.api.project?.id;
-      const delivery = (action === "submit" || action === "cancel") && project &&
+      const autoChild = action === "recover" && !("new_task_id" in actionArguments);
+      const delivery = (action === "submit" || action === "cancel" || autoChild) && project &&
         !("request_id" in actionArguments) && globalThis.crypto?.randomUUID?.();
       if (delivery) actionArguments.request_id = delivery;
       const url = this.api.url("tasks", `${this.id(task)}/${action}`);

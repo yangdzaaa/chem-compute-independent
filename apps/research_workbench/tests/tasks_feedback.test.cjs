@@ -504,9 +504,9 @@ test("cancel confirms only the posted member and cannot expand to other tasks", 
   } finally { confirmAction = () => false; }
 });
 
-test("lost submit or cancel POST responses use only a project-bound receipt GET, never another POST", async () => {
-  const task = {task_id:"one", job_id:"123_4", can_submit:true, available_actions:["submit","cancel"]};
-  for (const action of ["submit", "cancel"]) {
+test("lost submit, cancel or recovery POST responses use only a project-bound receipt GET, never another POST", async () => {
+  const task = {task_id:"one", job_id:"123_4", can_submit:true, available_actions:["submit","cancel","recover"]};
+  for (const action of ["submit", "cancel", "recover"]) {
     const calls = [];
     const api = {project:{id:"project.one"}, get: async () => ({tasks:[task]}), url: (_, suffix) => suffix,
       request: async (url, method, body) => {
@@ -516,6 +516,7 @@ test("lost submit or cancel POST responses use only a project-bound receipt GET,
       }};
     const pane = new TasksPane(new Element("section"), api, () => {}, () => false, () => {});
     await pane.selectTask("one");
+    if (action === "recover") pane.argumentsEditor.value = '{"recovery_mode":"original"}';
     confirmAction = () => true;
     try { await pane.act(task, action); } finally { confirmAction = () => false; }
     await settle();
@@ -612,4 +613,38 @@ test("output preview ignores late reads and a changed task receipt", async () =>
   reads[3].resolve({bytes:4,sha256:"c".repeat(64),text:"fake"});
   await mismatch;
   assert.doesNotMatch(pane.detail.textContent,/fake/);
+});
+
+test("a recovered task links back to the exact parent after reload, not a namesake or another calculation", async () => {
+  const parent = {task_id:"timed",title:"water",engine:"orca",calculation_id:"calc.timed",phase:"timeout"};
+  const stable = {...parent,task_id:"stable",phase:"completed"};
+  const lineage = {parent_task_id:"timed",parent_calculation_id:"calc.timed",recovery_mode:"original"};
+  const child = {...parent,task_id:"next",calculation_id:"calc.child",lineage,phase:"prepared"};
+  const rows = [parent,stable,child,{...child,task_id:"other",lineage:{...lineage,parent_calculation_id:"old"}}];
+  const nodes = el => [el,...el.children.flatMap(nodes)];
+  const open = async id => {
+    const pane = new TasksPane(new Element("section"),{get:async()=>({tasks:rows})},()=>{},()=>false,()=>{});
+    await pane.selectTask(id);
+    return pane;
+  };
+  const pending = await open("timed");
+  const links = nodes(pending.detail).filter(el=>el.tagName==="button" && el.textContent.startsWith("打开下一轮"));
+  assert.equal(links.length,1);
+  assert.match(links[0].textContent,/原始输入 · next/);
+  links[0].onclick(); await settle();
+  assert.equal(pending.selectedId,"next");
+  const restored = await open("next");
+  nodes(restored.detail).find(el=>el.tagName==="button" && el.textContent.startsWith("返回来源任务")).onclick();
+  await settle();
+  assert.equal(restored.selectedId,"timed");
+  assert.doesNotMatch((await open("stable")).detail.textContent,/打开下一轮/);
+  assert.doesNotMatch((await open("other")).detail.textContent,/返回来源任务/);
+  const feedback = status => presentation.operationFeedback("恢复 / 下一轮",
+    {status,result:{status:"inputs_recovered", task_id:"next",submission_performed:false}});
+  assert.match(feedback("completed").text,/next，未提交/);
+  assert.match(feedback("uncertain").text,/勿重复创建/);
+  const blocked = presentation.operationFeedback("恢复 / 下一轮", {status:"completed",
+    result:{status:"blocked",blockers:["vaspkit_recovery_local_adapter_unavailable"]}});
+  assert.equal(blocked.severity,"warning");
+  assert.match(blocked.text,/未配置 VASPKIT.*chem_compute_project_recover/);
 });
