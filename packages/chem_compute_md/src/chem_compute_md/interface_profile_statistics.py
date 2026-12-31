@@ -60,6 +60,7 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
                 "source_format",
                 "ordered_symbols_sha256",
                 "declared_time_grid",
+                "lammps_coordinates",
                 "time_range_ps",
                 "observed_time_range_ps",
                 "observed_duration_ps",

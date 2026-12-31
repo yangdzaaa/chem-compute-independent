@@ -32,11 +32,15 @@
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
-原生 LAMMPS、OpenMM DCD 和 AIMD 的界面分析用 `detail="full"`（仅体相径向分布可用下文 `detail="rdf"`），省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
+原生 LAMMPS、OpenMM DCD 和 AIMD 的界面分析用 `detail="full"`（体相径向分布或氢键驻留也可用下文 `detail="rdf"`、`detail="hydrogen"`），省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
 
 跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
 
 [LAMMPS dump 文档](https://docs.lammps.org/dump.html)说明，坐标可能到重建邻居表时才回到周期盒内。例如 20 Å 盒中一段末帧的 x 为 20.015 Å，重启首帧可为 0.0150006 Å。只对两段都是 `x y z` 且没有展开坐标或映像列的转储核对周期平移。晶胞必须相同。平移分量按默认六位有效数字重现较大绝对值，舍入残差每分量最多 0.00005 Å。查 `lammps_type_evidence.periodic_restart_frames` 和 `duplicates_removed`，重复帧只保留一次。若报告冲突，核对原始步号、ID、类型、晶胞及写出精度。不得放宽位移容差拼接不同状态。
+
+**LAMMPS 位移路径。** `detail="full"` 下，`xu yu zu`、`xsu ysu zsu` 直接给展开坐标；`x y z` 或 `xs ys zs` 配完整 `ix iy iz` 时，按原子 ID 排序，把映像整数乘以当帧三条晶格矢量（包括倾斜项），只展开一次。实验室系 MSD 包含盒运动；非仿射 MSD 用相对盒原点的展开分数坐标差，映射到到达帧晶胞。分子质心跟随首个原子的展开路径，再按键重建整分子。只有包裹坐标时才按相邻保存帧做最小像推断，不能恢复保存间隔内的多次穿越。
+
+看 `lammps_coordinates` 区分显式路径与推断。重启前后保持坐标约定，重叠时展开位置也必须一致；核对无重叠的续段是否重置映像、倾斜盒是否发生基矢翻转。旧 LAMMPS 存档没有映像解析版本，可只读比较浓度；重新拟合区域 MSD 必须用原始 dump 重算，避免把真实大位移折回盒内。
 
 交给 `chem_compute_campaign_plan_followups` 时，LAMMPS 的 `particle_ids` 原样取自 `result.lammps_ids`，保留 `declared_time_grid` 和每帧的 `joined_frame`。原子 ID 和 LAMMPS 时间网格必须成对提供。若缺失或引擎不符，从原始 dump 和运行输入重新提取，核对 `dt` 在 `lammps_real` 下为 fs，在 `lammps_metal` 下为 ps。XTC/TRR 若提供了 `step_clock`，保留返回的 `validated_step_clock`。交接会按步号复核时间和保存间隔，跳帧或标识不符时从源帧重新提取。弃去初期帧后，`first_step` 仍指原始首帧。
 

@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from chem_compute_md.lammps_images import VERSION as IMAGE_VERSION
+from chem_compute_md.lammps_images import ImageColumns, box_origin_nm
 from chem_compute_md.time_statistics import check_cadence, decimal_time_ps
 from chem_compute_md.trajectory_state import json_state_numbers
 
@@ -690,7 +692,9 @@ def _check_openmm_dcd(path):
         raise ValueError("inconsistent OpenMM DCD header steps; check append cadence and origin")
 
 
-def native_frames(paths, topology, spec, discard, stride, seed, options, analyze, *, paired=False):
+def native_frames(
+    paths, topology, spec, discard, stride, seed, options, analyze, *, paired=False, full=True
+):
     import mdtraj as md
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
@@ -729,8 +733,8 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
                 cells.append(frame.triclinic_dimensions * 0.1)
         locations = [(path, i) for i in range(len(x))]
     elif engine in ("lammps_real", "lammps_metal"):
-        x, cells, identity, locations, removed, type_evidence = _join_lammps(
-            paths, top, spec, paired=paired
+        x, cells, identity, locations, removed, type_evidence, image_path = _join_lammps(
+            paths, top, spec, paired=paired, read_images=full
         )
     else:
         raise ValueError("unknown engine")
@@ -741,6 +745,10 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
         raise ValueError("inconsistent native step interval")
     grid_dt = Fraction(str(spec["dt"])) / (1000 if engine == "lammps_real" else 1)
     start, times, lags = _declared_grid(len(x), discard, first * grid_dt, step * grid_dt)
+    if full and engine.startswith("lammps") and image_path is not None:
+        _, lab, origins = image_path
+        options["_lammps_lab_nm"] = np.asarray(lab[start:])
+        options["_lammps_origins_nm"] = np.asarray(origins[start:])
     result = analyze(
         times_ps=times,
         boxes_nm=cells[start:],
@@ -781,6 +789,12 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
             seed=seed,
         )
     if engine.startswith("lammps"):
+        if full:
+            result["lammps_coordinates"] = dict(
+                version=IMAGE_VERSION,
+                encoding=image_path[0] if image_path else "wrapped",
+                displacement="explicit" if image_path else "minimum_image",
+            )
         result["lammps_ids"] = identity
         result["lammps_type_evidence"] = type_evidence
         if crop:
@@ -818,7 +832,7 @@ def _same_lammps_image(
     return True
 
 
-def _join_lammps(paths, top, spec, *, paired=False):
+def _join_lammps(paths, top, spec, *, paired=False, read_images=True):
     from ase.io.lammpsrun import iread_lammps_dump_text
 
     first, stride = spec["first_step"], spec["step_interval"]
@@ -841,6 +855,9 @@ def _join_lammps(paths, top, spec, *, paired=False):
     all_frames = 0
     removed = 0
     cartesian: list[bool] = []
+    lab: list[NDArray[np.float64]] = []
+    origins: list[NDArray[np.float64]] = []
+    encoding = None
     remapped = 0
     for path in paths:
         source = Path(path)
@@ -848,14 +865,14 @@ def _join_lammps(paths, top, spec, *, paired=False):
         previous_index = None
         initial_count = len(x)
         with source.open() as metadata, source.open() as stream:
-            audited = _lammps_identities(metadata, top.n_atoms, types)
+            audited = _lammps_identities(metadata, top.n_atoms, types, read_images)
             decoded = iread_lammps_dump_text(
                 stream,
                 order=True,
                 units=spec["engine"].split("_")[1],
                 specorder=types,
             )
-            for local, ((steps, ids, atom_types, wrapped), frame) in enumerate(
+            for local, ((steps, ids, atom_types, wrapped, columns, values), frame) in enumerate(
                 zip(audited, decoded, strict=True)
             ):
                 all_frames += 1
@@ -889,10 +906,27 @@ def _join_lammps(paths, top, spec, *, paired=False):
                 cell = frame.cell.array * 0.1
                 if not np.isfinite(positions).all() or not np.isfinite(cell).all():
                     raise ValueError(f"nonfinite LAMMPS geometry at step {steps}")
+                mode = columns.encoding if columns else None
+                if x and encoding != mode:
+                    raise ValueError(
+                        "conflicting LAMMPS restart coordinate conventions or missing images"
+                    )
+                encoding = mode
+                if columns:
+                    origin = box_origin_nm(frame)
+                    positions, unwrapped = columns.decode(values, positions, cell, origin)
+                    if index < len(x):
+                        if not np.array_equal(origins[index], origin) or not np.allclose(
+                            lab[index], unwrapped, rtol=0, atol=1e-13
+                        ):
+                            raise ValueError("conflicting LAMMPS restart unwrapped positions")
+                    else:
+                        lab.append(unwrapped)
+                        origins.append(origin)
                 if index < len(x):
                     if not np.array_equal(cells[index], cell):
                         raise ValueError("conflicting LAMMPS restart overlap")
-                    if not np.array_equal(x[index], positions):
+                    if not columns and not np.array_equal(x[index], positions):
                         if not (
                             wrapped and cartesian[index]
                             and _same_lammps_image(x[index], positions, cell)
@@ -934,10 +968,11 @@ def _join_lammps(paths, top, spec, *, paired=False):
         evidence["id_type_sha256"] = hashlib.sha256(
             json.dumps([identity, type_identity], separators=(",", ":")).encode()
         ).hexdigest()
-    return x, cells, identity, locations, removed, evidence
+    image_path = (encoding, lab, origins) if encoding else None
+    return x, cells, identity, locations, removed, evidence, image_path
 
 
-def _lammps_identities(stream, n_atoms, types):
+def _lammps_identities(stream, n_atoms, types, read_images):
     timestep = None
     number = None
     frames = 0
@@ -968,6 +1003,8 @@ def _lammps_identities(stream, n_atoms, types):
             type_col = cols.index("type") if "type" in cols else None
             element_col = cols.index("element") if "element" in cols else None
             mapping = {}
+            columns = ImageColumns.parse(cols) if read_images else None
+            raw_images = {}
             for _ in range(n_atoms):
                 row = stream.readline().split()
                 if len(row) != len(cols):
@@ -979,17 +1016,22 @@ def _lammps_identities(stream, n_atoms, types):
                 if atom_type is not None and (atom_type <= 0 or (types and atom_type > len(types))):
                     raise ValueError("LAMMPS type missing from type_symbols")
                 if (
-                    types and atom_type is not None and element_col is not None
+                    types
+                    and atom_type is not None
+                    and element_col is not None
                     and row[element_col] != types[atom_type - 1]
                 ):
                     raise ValueError(f"LAMMPS element conflicts with type_symbols at ID {key}")
+                if columns:
+                    raw_images[key] = columns.values(row)
                 mapping[key] = atom_type
             ids = sorted(mapping)
             wrapped = {"x", "y", "z"}.issubset(cols) and not set(cols).intersection(
                 {"ix", "iy", "iz", "xu", "yu", "zu", "xs", "ys", "zs", "xsu", "ysu", "zsu"}
             )
             ordered_types = [mapping[key] for key in ids] if type_col is not None else None
-            yield timestep, ids, ordered_types, wrapped
+            values = np.asarray([raw_images[i] for i in ids], dtype=float) if columns else None
+            yield timestep, ids, ordered_types, wrapped, columns, values
             timestep = None
     if timestep is not None:
         raise ValueError("truncated LAMMPS frame header")

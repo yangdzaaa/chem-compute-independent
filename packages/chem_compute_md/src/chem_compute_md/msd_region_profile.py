@@ -40,6 +40,12 @@ def region_archive(transport: Record, edges: list[float]) -> Record:
 
 
 def region_curve(run: Record, marker: str, layer_nm: list[float], cohort: str) -> Record:
+    from .lammps_images import VERSION
+
+    if (run.get("declared_time_grid") or {}).get("engine") in ("lammps_real", "lammps_metal") and (
+        run.get("lammps_coordinates") or {}
+    ).get("version") != VERSION:
+        raise ValueError("legacy LAMMPS MSD lacks image-column evidence; reread the original dump")
     series = run.get("transport")
     if not series:
         raise ValueError("regional MSD needs a full transport_fit_ps result")

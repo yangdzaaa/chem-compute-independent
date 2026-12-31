@@ -1,0 +1,212 @@
+{
+  "edges_nm": [
+    0.0,
+    0.5
+  ],
+  "replicas": [
+    {
+      "C": {
+        "block_means_mol_L": [
+          [
+            0.8302695335869233
+          ],
+          [
+            0.8302695335869233
+          ]
+        ],
+        "block_sem_mol_L": [
+          0.0
+        ],
+        "half_drift_mol_L": [
+          0.0
+        ],
+        "mol_L": [
+          0.8302695335869233
+        ],
+        "number_nm3": [
+          0.5
+        ]
+      },
+      "N": {
+        "block_means_mol_L": [
+          [
+            0.8302695335869233
+          ],
+          [
+            0.8302695335869233
+          ]
+        ],
+        "block_sem_mol_L": [
+          0.0
+        ],
+        "half_drift_mol_L": [
+          0.0
+        ],
+        "mol_L": [
+          0.8302695335869233
+        ],
+        "number_nm3": [
+          0.5
+        ]
+      },
+      "blocks": 2,
+      "declared_time_grid": {
+        "dt": 1,
+        "engine": "lammps_real",
+        "first_step": 0,
+        "step_interval": 10,
+        "type_symbols": [
+          "Au",
+          "C",
+          "N"
+        ]
+      },
+      "duplicates_removed": 0,
+      "frames": 8,
+      "sampled_geometry_sha256": "0a2d714178fa957cce2c628577703cd3a7d985a4b3ad680b1510543027fb9bee",
+      "seed": null,
+      "time_range_ps": [
+        0.0,
+        0.07
+      ],
+      "transport": {
+        "C": [
+          {
+            "fit_support": {
+              "cohort_lag_points": 3,
+              "cohort_lags_ps": [
+                0.01,
+                0.02,
+                0.03
+              ],
+              "minimum_initial_origins": 5,
+              "minimum_surviving_origins": 5,
+              "paired_difference_status": "descriptive",
+              "requested_lag_points": 3,
+              "same_lag_support": true,
+              "survivor_lag_points": 3,
+              "survivor_lags_ps": [
+                0.01,
+                0.02,
+                0.03
+              ]
+            },
+            "initial_cohort_lateral_msd_nm2": [
+              0.0,
+              0.009999999999999998,
+              0.039999999999999904,
+              0.0899999999999997
+            ],
+            "initial_cohort_signed_slope_nm2_ps": 3.9999999999999862,
+            "initially_occupied_origins": [
+              8,
+              7,
+              6,
+              5
+            ],
+            "lateral_msd_nm2": [
+              0.0,
+              0.009999999999999998,
+              0.039999999999999904,
+              0.0899999999999997
+            ],
+            "retained_origin_fraction": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "signed_slope_nm2_ps": 3.9999999999999862,
+            "signed_survivor_minus_cohort_slope_nm2_ps": 0.0,
+            "surviving_origins": [
+              8,
+              7,
+              6,
+              5
+            ]
+          }
+        ],
+        "N": [
+          {
+            "fit_support": {
+              "cohort_lag_points": 3,
+              "cohort_lags_ps": [
+                0.01,
+                0.02,
+                0.03
+              ],
+              "minimum_initial_origins": 5,
+              "minimum_surviving_origins": 5,
+              "paired_difference_status": "descriptive",
+              "requested_lag_points": 3,
+              "same_lag_support": true,
+              "survivor_lag_points": 3,
+              "survivor_lags_ps": [
+                0.01,
+                0.02,
+                0.03
+              ]
+            },
+            "initial_cohort_lateral_msd_nm2": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "initial_cohort_signed_slope_nm2_ps": 0.0,
+            "initially_occupied_origins": [
+              8,
+              7,
+              6,
+              5
+            ],
+            "lateral_msd_nm2": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "retained_origin_fraction": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "signed_slope_nm2_ps": 0.0,
+            "signed_survivor_minus_cohort_slope_nm2_ps": 0.0,
+            "surviving_origins": [
+              8,
+              7,
+              6,
+              5
+            ]
+          }
+        ],
+        "edges_nm": [
+          0.0,
+          0.5
+        ],
+        "fit_ps": [
+          0.01,
+          0.03
+        ],
+        "image_sampling": {
+          "first_flagged_destination_frame": null,
+          "flagged_intervals": 0,
+          "interpretation": "A ratio at least 0.9 flags an increment near the conservative half-height bound. Wrapped endpoints can hide additional image crossings at any ratio.",
+          "longest_saved_interval_ps": 0.010000000000000009,
+          "max_displacement_over_half_min_height": 0.10000000000000142
+        },
+        "lag_ps": [
+          0.0,
+          0.01,
+          0.02,
+          0.03
+        ]
+      }
+    }
+  ],
+  "schema_version": "chem.compute.md.interface-profile.v1",
+  "scientific_qualification_passed": false,
+  "selection": {}
+}

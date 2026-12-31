@@ -242,7 +242,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},

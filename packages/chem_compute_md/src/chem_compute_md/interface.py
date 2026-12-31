@@ -164,7 +164,7 @@ def _molecule_graphs(
         yield ids, masses, graph
 
 
-def _molecules(specs, x, cell, unfolded, stride):
+def _molecules(specs, x, cell, unfolded, stride, origins=None):
     import networkx as nx
 
     whole = unfolded.copy()
@@ -178,7 +178,12 @@ def _molecules(specs, x, cell, unfolded, stride):
             ):
                 raise ValueError("inconsistent periodic bond cycle")
         com = np.average(whole[:, ids], axis=1, weights=masses)
-        disp, lab = _unwrap(com[:, None], cell)
+        if origins is None:
+            disp, lab = _unwrap(com[:, None], cell)
+        else:
+            from chem_compute_md.lammps_images import explicit_displacements
+
+            disp, lab = explicit_displacements(com[:, None], cell, origins)
         results.append(
             dict(
                 atom_indices=ids,
@@ -222,6 +227,8 @@ def analyze_frames(
     charge_profile=None,
     surface_motion=False,
     _step_lags_ps=None,
+    _lammps_lab_nm=None,
+    _lammps_origins_nm=None,
 ):
     from chem_compute_md.joint_blocks import sampled_geometry_digest
 
@@ -275,11 +282,17 @@ def analyze_frames(
     # Keep absolute metadata for frame pairing. Durations from verified
     # integer steps do not lose low-order bits at a large time origin.
     lags = t - t[0] if _step_lags_ps is None else _step_lags_ps
-    disp, unfolded = _unwrap(x, box)
+    if _lammps_lab_nm is not None:
+        from chem_compute_md.lammps_images import explicit_displacements
+
+        disp, unfolded = explicit_displacements(_lammps_lab_nm, box, _lammps_origins_nm)
+    else:
+        disp, unfolded = _unwrap(x, box)
     if transport_fit_ps is not None:
         raw_t, raw_x, raw_box, raw_disp = lags, x, box, disp
     molecular, continuous = (
-        _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
+        _molecules(molecules, x, box, unfolded, stride, _lammps_origins_nm)
+        if molecules else ([], unfolded[::stride])
     )
     disp, unfolded = disp[::stride], unfolded[::stride]
     hlag = (hbonds or {}).get("dynamics_max_lag_frames")
@@ -349,6 +362,16 @@ def analyze_frames(
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
+    if _lammps_lab_nm is not None:
+        result["limitations"][0] = (
+            "Explicit LAMMPS images. Laboratory MSD includes box motion; nonaffine MSD "
+            "uses changes in unwrapped fractional coordinates relative to the cell origin, "
+            "mapped into the arrival cell. Assumes continuous lattice basis."
+        )
+        result["limitations"][2] = (
+            "Check for image resets at restarts and sampling gaps. Molecular centers use "
+            "the first atom's explicit path and minimum-image bonds, not a second unwrap."
+        )
     if tick:
         result["sampling_tick_ps"] = tick
         result["limitations"].append(
@@ -383,6 +406,11 @@ def analyze_frames(
             longest_saved_interval_ps=float(np.diff(raw_t).max()),
             interpretation="A ratio at least 0.9 flags an increment near the conservative half-height bound. Wrapped endpoints can hide additional image crossings at any ratio.",
         )
+        if _lammps_lab_nm is not None:
+            result["transport"]["image_sampling"].update(
+                displacement="explicit",
+                interpretation="Large displacements measured from LAMMPS images, not inferred by nearest-image steps. Check image resets and sampling cadence.",
+            )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
@@ -1207,6 +1235,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             options,
             bounded_analysis if native_bulk else analyze_frames,
             paired=tracking is not None and "representative_pair" in tracking,
+            full=not native_bulk,
         )
         return finish_full(result)
     if "aimd" in options:
