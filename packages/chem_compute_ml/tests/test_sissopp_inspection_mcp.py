@@ -93,6 +93,7 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
                             expected_input_sha256=preview["input_sha256"])
     compact = _inspect(root, route, request, report=report)
     assert compact["status"] == "ok", str(compact)[:380]
+    assert "artifact" not in compact["receipt"]
     assert not compact["training_executed"] and compact["evaluation_executed"]
     assert "withheld" not in compact["receipt"] and "predictions" not in compact["receipt"]["training"]
     checked = _inspect(root, route, request, report=dict(report, evaluate_withheld=True, include_predictions=True))
@@ -130,6 +131,8 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     report.update(expected_input_sha256=fold["input_sha256"], evaluate_withheld=True, include_predictions=True,
                   expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     checked = _inspect(root, route, request, partition=0, report=report)["receipt"]
+    blocked = _inspect(root, route, request, partition=0, report=dict(report, export_formula=True))
+    assert "sissopp_export_requires_final_partition" in blocked["message"]
     assert checked["withheld"]["partition"] == "validation_fold"
     assert checked["withheld"]["metrics"] == dict(count=4, mae=0.0, rmse=0.0)
     held = {row["sample_id"] for row in checked["withheld"]["predictions"]}
@@ -166,3 +169,83 @@ def test_saved_formula_display_cannot_disagree_with_executed_tree(
     legacy = dict(report, formula=["product", ["constant", coefficient], ["column", 0]],
                   expression=f"{coefficient:.16g} * (x0)")
     assert replay("sissopp", legacy)["receipt"]["predictions"][0]["prediction"] == 3 * coefficient
+
+
+def test_checked_final_formula_reopens_against_reordered_csv(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    root, ml, _, route = workflow
+    request = _request(root, offset=9)
+    pool = root / "external.csv"
+
+    def reopen(request: JsonDict, descriptor: str, coefficients: str, candidate_csv: str) -> JsonDict:
+        preview = _inspect(root, route, request, include_inputs=True)["receipt"]
+        rows = list(csv.reader(io.StringIO(preview["files"]["training.csv"])))[1:]
+        native = root / "synthetic.dat"
+        native.write_text("\n".join([
+            "# Feature Rung, Units, and Expressions", f"# 1; 1; {request['target']['unit']}; 1; {descriptor}",
+            "# Coefficients", "# Task, c0,", f"# all, {coefficients},", "# Sample ID, Actual, Predicted, Error",
+            *(f"{key}, {value}, {value}, 0" for key, value, *_ in rows),
+        ]))
+        report = dict(report_path=str(native), expected_file_sha256=hashlib.sha256(native.read_bytes()).hexdigest(),
+                      expected_input_sha256=preview["input_sha256"], export_formula=True)
+        response = _inspect(root, route, request, report=report)
+        assert "receipt" in response, str(response)[:400]
+        receipt = response["receipt"]
+        assert "withheld" not in receipt and "export_check" not in receipt
+        assert not response["training_executed"] and not receipt["external_run_verified"]
+        saved = root / "checked.json"
+        saved.write_text(json.dumps(response))
+        # Reopening must not need the native output, original CSV or executable.
+        native.write_text("not a report")
+        Path(request["rows"]["csv_path"]).write_text("not the original table")
+        pool.write_text(candidate_csv)
+        query = dict(
+            operation="predict_grouped_v1", expected_sha256=receipt["artifact_sha256"],
+            artifact=dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest()),
+            features=request["features"], candidates=dict(
+                csv_path=str(pool), expected_file_sha256=hashlib.sha256(pool.read_bytes()).hexdigest(),
+                target=request["target"], export_format="csv",
+            ),
+        )
+        checked = ml(query)
+        assert "receipt" in checked, str(checked)[:450]
+        assert not checked["training_executed"] and checked["prediction_executed"]
+        result = checked["receipt"]
+        assert result["reopened_training"]["training_rows_checked"] == 8
+        assert result["symbolic"]["native_report_sha256"] == report["expected_file_sha256"]
+        assert result["symbolic"]["input_sha256"] == preview["input_sha256"]
+        return dict(query=query, result=result)
+
+    product = reopen(request, "(x0*x1)", "2.75",
+                     "distance_unit,force,sample_id,distance,force_unit,constant,constant_unit\nÅ,1.25,p1,3,eV/Å,20,1\nÅ,10,p2,5,eV/Å,20,1\n")
+    assert [r["prediction"] for r in product["result"]["predictions"]] == [2.75*1.25*3, 2.75*10*5]
+    assert product["result"]["domain"][1]["outside_features"] == ["force"]
+    exported = list(csv.DictReader(io.StringIO(product["result"]["candidate_table"]["export"]["content"])))
+    assert [float(r["prediction"]) for r in exported] == [10.3125, 137.5]
+    assert {r["unit"] for r in exported} == {"unit:eV"}
+    pool.write_text(pool.read_text().replace("eV/Å", "Ha/bohr"))
+    query = product["query"]
+    query["candidates"]["expected_file_sha256"] = hashlib.sha256(pool.read_bytes()).hexdigest()
+    assert "grouped_csv_unit_mismatch:force_unit" in ml(query)["message"]
+
+    linear = _request(root)
+    linear.update(features=[dict(name="u", source="fixture", unit="1")],
+                  target=dict(name="response", source="fixture", unit="1"), select_k=1)
+    linear["sissopp"]["fit_intercept"] = True
+    path = Path(linear["rows"]["csv_path"])
+    text = ["sample_id,parent_id,material_id,rotation_group,species,element,split,u,response"]
+    for i, split in enumerate(["train"] * 8 + ["calibration"] * 2 + ["test"] * 2):
+        text.append(f"l{i},p{i//2},m{i},rot{i},Fe,Fe,{split},{i},{.625 - 1.25*i}")
+    path.write_text("\n".join(text))
+    linear["rows"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    out = reopen(linear, "x0", "-1.25, 0.625", "u,sample_id,u_unit\n3.5,a,1\n-2,b,1\n")
+    assert [r["prediction"] for r in out["result"]["predictions"]] == [.625 - 1.25 * 3.5, .625 + 2.5]
+
+    query = out["query"]
+    archive = Path(query["artifact"]["receipt_path"])
+    changed = json.loads(archive.read_text())
+    changed["receipt"]["expression"] = "0.625 + 1.25 * (x0)"
+    archive.write_text(json.dumps(changed))
+    query["artifact"]["expected_file_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert "saved_regression_formula_mismatch" in ml(query)["message"]

@@ -139,8 +139,6 @@ def _input_digest(
 def export(model, result, batch, spec):
     import numpy as np
 
-    from chem_compute_ml.feature_domain import fit_feature_domain
-
     names = [f.name for f in batch.features]
     selected = [names.index(n) for n in result["selected_features"]]
     family = batch.model_family
@@ -190,6 +188,17 @@ def export(model, result, batch, spec):
             model_family=family, native_format=FORMATS[family],
             native_model=payload, native_sha256=summary["native_sha256"],
         )
+    attach_artifact(model_fields, result, batch, spec)
+    result["export_check"] = [
+        dict(sample_id=r.sample_id, prediction=float(v))
+        for r, v in zip(batch.rows, model.predict(values[:len(batch.rows)]), strict=True)
+    ]
+
+
+def attach_artifact(model_fields, result, batch, spec):
+    """Bind an already checked numeric model without evaluating any withheld row."""
+    from chem_compute_ml.feature_domain import fit_feature_domain
+
     dataset_version = result.get("dataset_version")
     if dataset_version is None:
         dataset_version = _dataset_version(batch)
@@ -264,16 +273,7 @@ def export(model, result, batch, spec):
             digest([row.label_evidence.artifact_sha256, row.label_evidence.observation_id])
             for row in batch.rows
         })
-    result.update(
-        artifact=artifact,
-        artifact_sha256=digest(artifact),
-        export_check=[
-            dict(sample_id=r.sample_id, prediction=float(v))
-            for r, v in zip(
-                batch.rows, model.predict(values[:len(batch.rows)]), strict=True,
-            )
-        ],
-    )
+    result.update(artifact=artifact, artifact_sha256=digest(artifact))
 
 
 def _forest_nodes(model, selected):

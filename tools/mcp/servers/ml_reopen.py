@@ -302,8 +302,10 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     source = SavedRegression.model_validate(request["artifact"])
     receipt = _read(project, source)
     artifact = receipt.get("artifact")
-    if not isinstance(artifact, dict) or artifact.get("format") != "grouped_rf_json_v1":
-        raise ValueError("saved_regression_requires_exported_grouped_forest_receipt")
+    if not isinstance(artifact, dict) or artifact.get("format") not in (
+        "grouped_rf_json_v1", "grouped_sissopp_formula_v1", "grouped_pysr_formula_v1",
+    ):
+        raise ValueError("saved_regression_requires_exported_forest_or_formula")
     if receipt.get("artifact_sha256") != request["expected_sha256"] or digest(artifact) != request["expected_sha256"]:
         raise ValueError("artifact_digest_mismatch")
     raw = receipt.get("request")
@@ -313,6 +315,16 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     ):
         raise ValueError("saved_regression_training_request_mismatch")
     batch = GroupedRegression.model_validate(raw)
+    if artifact["format"] != "grouped_rf_json_v1":
+        formula = artifact.get("symbolic")
+        if (
+            not isinstance(formula, dict) or formula != receipt.get("symbolic")
+            or batch.model_family != artifact.get("model_family")
+            or any(k in receipt and receipt[k] != formula.get(k) for k in (
+                "expression", "formula", "input_sha256", "native_report_sha256",
+            ))
+        ):
+            raise ValueError("saved_regression_formula_mismatch")
     version_of: Callable[[GroupedRegression], JsonDict] = _dataset_version
     provenance_of: Callable[[GroupedRegression], JsonDict | None] = label_provenance
     version, labels = version_of(batch), provenance_of(batch)
@@ -347,7 +359,7 @@ def reopen_status_model(project: Path, source: SavedRegression, plan: JsonDict, 
     restored, evidence = reopen_regression(project, dict(artifact=source.model_dump(), expected_sha256=pin))
     model = restored["artifact"]
     if (
-        not model["identity_bound"] or model["matrix_spec"] != matrix["spec"]
+        model["format"] != "grouped_rf_json_v1" or not model["identity_bound"] or model["matrix_spec"] != matrix["spec"]
         or model["request_sha256"] != plan["parent_request_sha256"]
         or model["dataset_version"]["sha256"] != feedback["previous_dataset_sha256"]
     ):

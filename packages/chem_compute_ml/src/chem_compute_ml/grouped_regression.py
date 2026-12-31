@@ -92,6 +92,7 @@ class SissoppReport(_Record):
     expected_file_sha256: str = Field(pattern="^[a-f0-9]{64}$")
     expected_input_sha256: str = Field(pattern="^[a-f0-9]{64}$")
     evaluate_withheld: bool = False
+    export_formula: bool = Field(default=False, description="Attach a portable checked final formula and labeled request.")
     include_predictions: bool = False
 
 
@@ -998,10 +999,37 @@ def grouped_regression(
             [row for row in batch.rows if row.split == "test"] if part == "final"
             else [rows[i] for i in splits[part][1]]
         )
-        return inspect_inputs(
+        inspected = inspect_inputs(
             batch, sissopp_inspection, [rows[i] for i in train], selected, x[train][:, selected], y[train],
             dataset_version, report_bytes, withheld,
         )
+        if sissopp_inspection.report and sissopp_inspection.report.export_formula:
+            from chem_compute_ml.matrix_regression import digest
+            from chem_compute_ml.portable_forest import attach_artifact, versions
+
+            if part != "final":
+                raise ValueError("sissopp_export_requires_final_partition")
+            request = fit_request(batch)
+            keys = ("formula", "expression", "complexity", "native_report_sha256", "input_sha256",
+                    "native_settings", "scope", "external_run_verified")
+            selected_names = [names[i] for i in selected]
+            report = dict(
+                **{k: inspected[k] for k in keys}, selected_columns=selected_names, unit=batch.target.unit,
+            )
+            inspected.update(
+                request=request, request_sha256=digest(request), selected_features=selected_names,
+                training_bounds=[x.min(axis=0).tolist(), x.max(axis=0).tolist()],
+                label_context=dict(settings_hash=rows[0].settings_hash, reference=rows[0].reference)
+                if rows[0].reference else None,
+                symbolic=report, model_family="sissopp",
+            )
+            if lineage is not None:
+                inspected["label_provenance"] = lineage
+            attach_artifact(dict(
+                format="grouped_sissopp_formula_v1", preprocessing="ordered_numeric",
+                versions=versions(), model_family="sissopp", symbolic=report,
+            ), inspected, batch, matrix_spec)
+        return inspected
     if pysr and not _symbolic_worker:
         from chem_compute_ml.symbolic_regression import run_symbolic_worker
 

@@ -1379,6 +1379,14 @@ For a completed single-descriptor training report add `"report":{"report_path":"
 
 For a previously fixed formula only, add `"evaluate_withheld":true` inside `report` to compare on that fold's omitted rows, or the separate test partition for `"final"`. Calibration labels are excluded. `"include_predictions":true` adds sample IDs, zero-based data record indices, predictions and residuals (prediction minus reference, in target units). Review the training median baseline and number of groups separately. Retain both file digests, input hash and dataset version for reopening; a changed test label can change the dataset version without changing the fitting inputs. Never choose among formulas by test error, combine these scores with out-of-fold predictions, or present external replay as independent validation.
 
+For an already checked **final** report, add `"export_formula":true` inside `report`.
+This opt-in returns the full labeled request, numeric formula artifact and
+`artifact_sha256`; it does not fit, run SISSO++, score withheld rows or calibrate
+intervals by itself. Save the successful JSON privately. Use
+[`predict_grouped_v1` with a new CSV](references/grouped-regression/formula-replay.md)
+to reuse it without uploading the training data or rebuilding a model.
+Fold-only reports cannot be exported as final models.
+
 Replace the empty `rows` with independent groups and aligned labels. The energy example allows a force-times-distance descriptor with a fixed zero intercept.
 
 ```json mcp=ml_train_evaluate_predictions case=sissopp-grouped-fit
