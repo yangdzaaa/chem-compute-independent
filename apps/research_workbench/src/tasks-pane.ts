@@ -7,6 +7,27 @@ type Task = Record<string, any>;
 function taskStage(task: Task): string {
   return snapshotOnly(task) ? "文件快照" : formatStatus(task.phase || task.stage || task.status);
 }
+// Use the same continuation as the project task card. A scheduler
+// COMPLETED string alone is not authorization to retrieve results.
+function collectionLabel(task: Task): string {
+  if (task.pending_operations?.collect) return "回收中";
+  const partial = task.incomplete_collection?.length || task.review?.findings?.includes("partial_collection");
+  const outputs = Object.keys(task.output_identity || {}).length;
+  if (outputs && !partial && task.output_origin === "collected") return "已回收";
+  if (outputs && !partial && task.output_origin === "local_import") return "本地产物";
+  if (!task.submission_uncertain && task.task_card?.next_action === "collect" &&
+      (task.scheduler_terminal_confirmed === true || task.local_terminal_confirmed === true) &&
+      task.available_actions?.includes("collect") && !taskActionReason(task, "collect"))
+    return partial ? "待补齐" : "待回收";
+  return partial ? "回收不完整" : "";
+}
+
+function matchesCollection(task: Task, group: string): boolean {
+  if (!group) return true;
+  const state = collectionLabel(task);
+  return state === group || (group === "待回收" && state === "待补齐");
+}
+
 const actions = [
   ["check", "检查已保存输入"], ["prepare", "准备新运行"], ["submit", "提交"],
   ["status", "查询状态"], ["logs", "读取日志"], ["reconcile", "核对提交"],
@@ -24,6 +45,9 @@ export class TasksPane {
   private readonly logReads = new Map<string, OperationView>();
   private closed = false;
   private readonly list = document.createElement("nav");
+  private collection = "";
+  private readonly collectionFilters = new Map<string, HTMLButtonElement>();
+  private outputView?: { key: string; node: HTMLElement };
   private readonly filter = document.createElement("input");
   private readonly comparison = document.createElement("details");
   private readonly compareTable = document.createElement("div");
@@ -61,6 +85,21 @@ export class TasksPane {
     this.filter.oninput = () => { this.page = 0; this.render(); };
     this.count.setAttribute("aria-live", "polite");
     toolbar.append(refresh, this.filter, this.count);
+    for (const group of ["待回收", "已回收"]) {
+      const button = document.createElement("button");
+      button.onclick = () => {
+        this.collection = this.collection === group ? "" : group;
+        this.page = 0;
+        if (this.selectedId && !this.filtered().some(t => this.id(t) === this.selectedId)) {
+          this.selectedId = null; this.selectResult(null);
+        }
+        this.render();
+      };
+      button.className = "wb-collection-filter";
+      button.title = group === "待回收" ? "包括需补齐的结果。选择一项后点击回收。再次点击取消筛选。" : "查看已回收的产物。再次点击取消筛选。";
+      this.collectionFilters.set(group, button);
+      toolbar.append(button);
+    }
     const compare = document.createElement("summary");
     compare.textContent = "对比筛选结果";
     this.compareTable.className = "wb-review-table";
@@ -105,6 +144,7 @@ export class TasksPane {
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> {
     const revision = ++this.selectionRevision;
+    this.collection = "";
     this.filter.value = "";
     this.page = 0;
     await this.refresh();
@@ -176,9 +216,10 @@ export class TasksPane {
 
   private filtered(): Task[] {
     const words = this.filter.value.trim().toLowerCase().split(/\s+/);
-    if (!words[0]) return this.tasks;
+    if (!words[0]) return this.collection ? this.tasks.filter(t => matchesCollection(t, this.collection)) : this.tasks;
     return this.tasks.filter(t => {
-      const fields = [this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
+      if (!matchesCollection(t, this.collection)) return false;
+      const fields = [collectionLabel(t), ...(t.task_card?.failure_codes || []), this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
         t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
         t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review), formatEndpointReview(t)].join(" ").toLowerCase();
       return words.every(word => fields.includes(word));
@@ -343,6 +384,14 @@ export class TasksPane {
   }
 
   private render(): void {
+    // Keep the selected task open when its receipt arrives, even though it
+    // just left the pending queue.
+    const selected = this.tasks.find(t => this.id(t) === this.selectedId);
+    if (selected && !matchesCollection(selected, this.collection)) this.collection = "";
+    for (const [group, button] of this.collectionFilters) {
+      button.textContent = group + " " + this.tasks.filter(t => matchesCollection(t, group)).length;
+      button.setAttribute("aria-pressed", String(this.collection === group));
+    }
     const rows = this.filtered();
     if (this.filter.value.trim() && this.selectedId && !rows.some(t => this.id(t) === this.selectedId)) {
       this.selectedId = null;
@@ -362,6 +411,8 @@ export class TasksPane {
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : formatStatus(listedState)}`;
+      const collection = collectionLabel(task);
+      if (collection) button.textContent += " · " + collection;
       button.title = rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
       button.onclick = () => this.choose(task);
@@ -371,7 +422,7 @@ export class TasksPane {
     const task = this.tasks.find(item => this.id(item) === this.selectedId);
     if (this.playback && (!task || this.playback.key !== this.replayKey(task)))
       this.playback = undefined;
-    if (!task) { const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
+    if (!task) { this.outputView = undefined; const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
     const heading = document.createElement("h2"); heading.textContent = task.title || this.id(task);
     const stages = document.createElement("div"); stages.className = "wb-task-stages";
     this.addFields(stages, [
@@ -491,8 +542,61 @@ export class TasksPane {
       if (values) { const p = document.createElement("p"); p.textContent = values; this.detail.append(p); }
       if (task.review.analysis_id && task.review.observations?.complete_steps > 0) this.addReplay(task);
     }
-    this.detail.append(toolbar, this.operationPanel, actionReasons, scheduler, stageDetails, provenance, logs, history);
+    this.detail.append(toolbar, this.operationPanel, actionReasons);
+    if (task.task_card?.failure_codes?.length) {
+      const note = document.createElement("p");
+      note.textContent = "已记录的故障：" + formatDiagnostic(task.task_card.failure_codes);
+      this.detail.append(note);
+    }
+    this.addOutputs(task);
+    this.detail.append(scheduler, stageDetails, provenance, logs, history);
     this.renderOperation();
+  }
+
+  private addOutputs(task: Task): void {
+    const entries = Object.entries<Task>(task.output_identity || {});
+    if (!entries.length || !["collected", "local_import"].includes(task.output_origin)) {
+      this.outputView = undefined;
+      return;
+    }
+    const key = JSON.stringify([this.id(task), task.calculation_id, task.output_origin, entries]);
+    if (this.outputView?.key === key) { this.detail.append(this.outputView.node); return; }
+    const node = document.createElement("section"), toolbar = document.createElement("div");
+    const note = document.createElement("p"), preview = document.createElement("pre");
+    preview.className = "wb-collected-preview";
+    note.textContent = "结果文件 · 点击后按回执核验，仅预览文本末尾。";
+    toolbar.className = "wb-toolbar";
+    let selection = 0;
+    for (const [name, fact] of entries) {
+      if (!fact || !/^[a-f0-9]{64}$/i.test(fact.sha256) || !Number.isSafeInteger(fact.bytes)) continue;
+      const button = document.createElement("button");
+      button.textContent = "查看 " + name;
+      button.title = fact.bytes + " B · " + fact.sha256;
+      button.onclick = async () => {
+        const current = ++selection;
+        preview.textContent = "正在核验 " + name + "…";
+        try {
+          const url = this.api.url("tasks", this.id(task) + "/outputs/" + name) +
+            "?sha256=" + fact.sha256 + "&calculation_id=" + encodeURIComponent(task.calculation_id || "");
+          const result = await this.api.request<Task>(url);
+          if (this.closed || this.outputView?.node !== node || selection !== current) return;
+          if (result.sha256 !== fact.sha256 || result.bytes !== fact.bytes || typeof result.text !== "string")
+            throw new Error("产物身份不一致");
+          preview.textContent = name + " · 已核验" + (result.truncated ? " · 仅末尾" : "") + "\n" +
+            (result.text || "（空文件）");
+        } catch (error) {
+          if (this.closed || this.outputView?.node !== node || selection !== current) return;
+          const code = (error as {status?: number})?.status;
+          preview.textContent = name + " · " + (code === 409 ? "任务或文件已变化，请刷新后核对。" :
+            code === 413 ? "文件过大，无法预览。" : "无法读取或不是可预览的文本。请检查本地产物与回执。");
+        }
+      };
+      toolbar.append(button);
+    }
+    if (!toolbar.childElementCount) { this.outputView = undefined; return; }
+    node.append(note, toolbar, preview);
+    this.outputView = { key, node };
+    this.detail.append(node);
   }
 
   private renderOperation(): void {

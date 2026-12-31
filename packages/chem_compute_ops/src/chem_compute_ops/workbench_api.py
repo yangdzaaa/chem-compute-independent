@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import hashlib
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -20,6 +22,7 @@ from starlette.routing import Route
 
 from .workbench_runtime import ProjectionFileStore, ProjectionReadError
 from .workbench_service import (
+    WorkbenchProject,
     WorkbenchService,
     list_project_tasks,
     monitor_run,
@@ -29,6 +32,51 @@ from .workbench_service import (
 
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
+
+
+def _output_preview(project: WorkbenchProject, task_id: str, name: str,
+                    expected: str, calculation_id: str) -> dict[str, Any]:
+    """Read a bounded text tail only after checking the full, task-bound output."""
+    from .output_identity import safe_file_identity
+    from .project_file_store import ProjectFileError
+
+    def binding() -> tuple[str, int]:
+        reader = getattr(project.application, "task", None)
+        record = reader(task_id) if callable(reader) else None
+        if (not record or record.get("task_id") != task_id
+                or record.get("project_root") != str(project.root)
+                or record.get("output_origin") not in {"collected", "local_import"}):
+            raise KeyError("task_output_unavailable")
+        fact = safe_file_identity(record.get("output_identity")).get(name)
+        directory = (record.get("context") or {}).get("workdir")
+        if not fact or not directory or not isinstance(fact.get("bytes"), int):
+            raise KeyError("task_output_unavailable")
+        if fact["sha256"] != expected or (record.get("calculation_id") or "") != calculation_id:
+            raise ProjectFileError("task_output_changed", status_code=409)
+        relative = Path(directory).relative_to(project.root)
+        return (relative / name).as_posix(), fact["bytes"]
+
+    path, size = binding()
+    if size > 128 * 1024 * 1024:
+        raise ProjectFileError("preview_size_limit_exceeded", status_code=413)
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    text = ""
+    limit = 16384
+    with project.files.open_binary(path) as source:
+        remaining = size
+        while chunk := source.read(min(remaining + 1, 65536)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ProjectFileError("task_output_changed", status_code=409)
+            digest.update(chunk)
+            if b"\0" in chunk:
+                raise ValueError("text_output_required")
+            text = (text + decoder.decode(chunk))[-limit:]
+        text = (text + decoder.decode(b"", final=True))[-limit:]
+    if remaining or digest.hexdigest() != expected or binding() != (path, size):
+        raise ProjectFileError("task_output_changed", status_code=409)
+    return {"sha256": expected, "bytes": size, "text": text, "truncated": len(text.encode()) < size}
 
 
 def create_workbench_app(service: WorkbenchService) -> Starlette:
@@ -328,6 +376,14 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
                 )
         return JSONResponse(result)
 
+    async def task_output(request: Request) -> Response:
+        params = request.path_params
+        preview = await run_in_threadpool(
+            _output_preview, service.project(params["project_id"]), params["task_id"], params["name"],
+            request.query_params.get("sha256", ""), request.query_params.get("calculation_id", ""),
+        )
+        return JSONResponse(preview, headers={"Cache-Control": "no-store"})
+
     async def task_action(request: Request) -> Response:
         project = service.project(request.path_params["project_id"])
         task_id = request.path_params["task_id"]
@@ -460,6 +516,7 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         Route(prefix + "/config/{action}", configuration, methods=["POST"]),
         Route(prefix + "/tasks", tasks, methods=["GET", "POST"]),
         Route(prefix + "/tasks/", tasks, methods=["GET", "POST"]),
+        Route(prefix + "/tasks/{task_id}/outputs/{name:path}", task_output),
         Route(prefix + "/tasks/{task_id}/history", tasks, name="task_history"),
         Route(prefix + "/tasks/{task_id}", tasks),
         Route(prefix + "/tasks/{task_id}/{action}", task_action, methods=["GET", "POST"]),

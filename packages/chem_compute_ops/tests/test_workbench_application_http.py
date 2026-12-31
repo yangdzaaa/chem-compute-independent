@@ -464,3 +464,70 @@ def test_reopened_task_reuses_inflight_operation_without_disabling_other_tasks(s
         store.update(handle, status="completed")
         refreshed = client.get(base + "first").json()["task"]
         assert action not in refreshed["action_reasons"] and "pending_operations" not in refreshed
+
+
+def test_collection_preview_is_read_only_and_bound_to_current_task_output(setup):
+    service, project, application = setup
+    output = project.root / "calc" / "01" / "OUTCAR"
+    output.parent.mkdir(parents=True)
+    original = b"z" * 65535 + "跨块末行完成\n".encode()
+    output.write_bytes(original)
+    digest = hashlib.sha256(original).hexdigest()
+    record = {"task_id": "one", "project_root": str(project.root), "calculation_id": "a",
+              "context": {"workdir": str(project.root / "calc")},
+              "output_origin": "collected", "output_identity": {
+                  "01/OUTCAR": {"sha256": digest, "bytes": len(original)},
+                  "POTCAR": {"sha256": digest, "bytes": len(original)},
+              }}
+    application.task = lambda task: record if task == "one" else None
+    project.files.max_file_bytes = 32
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/one/outputs/01/OUTCAR"
+        params = {"sha256": digest, "calculation_id": "a"}
+        preview = client.get(url, params=params)
+        assert preview.status_code == 200, preview.text
+        data = preview.json()
+        assert data["sha256"] == digest and data["bytes"] == len(original)
+        assert data["truncated"] and data["text"].endswith("末行完成\n") and len(data["text"]) <= 16384
+        assert client.post(url, params=params).status_code == 405
+        assert client.get(url.replace("/one/", "/other/"), params=params).status_code == 404
+        assert client.get(url.replace("01/OUTCAR", "POTCAR"), params=params).status_code == 403
+        assert client.get(url.replace("01/OUTCAR", "unknown"), params=params).status_code == 404
+        assert client.get(url, params={**params, "calculation_id": "b"}).status_code == 409
+        assert client.get(url, params={**params, "sha256": "0" * 64}).status_code == 409
+        output.write_bytes(b"secret!!" + original[8:])
+        changed = client.get(url, params=params)
+        assert changed.status_code == 409 and "secret" not in changed.text
+        output.unlink()
+        target = project.root / "other"
+        target.write_bytes(original)
+        output.symlink_to(target)
+        assert client.get(url, params=params).status_code >= 400
+        record["context"]["workdir"] = str(project.root.parent / "other")
+        assert client.get(url, params=params).status_code >= 400
+        assert all(name == "tasks" for name, _ in application.calls)
+
+
+def test_output_preview_refuses_binary_and_revalidation_race(setup):
+    service, project, application = setup
+    path = project.root / "job.log"
+    calls = 0
+    record = {"task_id": "one", "project_root": str(project.root), "calculation_id": "first",
+              "context": {"workdir": str(project.root)}, "output_origin": "collected"}
+
+    def task(_task_id):
+        nonlocal calls
+        calls += 1
+        return record if calls == 1 else {**record, "calculation_id": "next"}
+
+    application.task = task
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/tasks/one/outputs/job.log"
+        for content, code in ((b"not text\0", 400), (b"old calculation", 409)):
+            calls = 0
+            path.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            record["output_identity"] = {"job.log": {"sha256": digest, "bytes": len(content)}}
+            response = client.get(url, params={"sha256": digest, "calculation_id": "first"})
+            assert response.status_code == code
+            assert content not in response.content

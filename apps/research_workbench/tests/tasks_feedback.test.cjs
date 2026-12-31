@@ -528,3 +528,88 @@ test("lost submit or cancel POST responses use only a project-bound receipt GET,
     assert.equal(pane.operations.get("one").envelope.status, "completed");
   }
 });
+
+test("collection queue selects one bound task, then opens a verified output after reload", async () => {
+  const digest = "a".repeat(64);
+  const ready = {task_id:"water", engine:"orca", calculation_id:"calc", scheduler_terminal_confirmed:true,
+    task_card:{next_action:"collect"}, scheduler:{state:"COMPLETED"}, available_actions:["collect"]};
+  const partial = {...ready, task_id:"band", engine:"vasp", incomplete_collection:["01/OUTCAR","02/OUTCAR"],
+    output_origin:"collected", output_identity:{"01/OUTCAR":{sha256:digest,bytes:8}}};
+  const tasks = [ready, partial, {...ready,task_id:"blocked",action_reasons:{collect:"未核实"}},
+    {...ready,task_id:"stopped",task_card:{next_action:"done"}},
+    {...ready,task_id:"uncertain",scheduler_terminal_confirmed:false},
+    {...ready,task_id:"review",task_card:{next_action:"review"},scheduler:{state:"FAILED"}}];
+  const posted = [], previews = [];
+  const api = {get: async () => ({tasks}), url: (resource,suffix) => resource+"/"+suffix,
+    request: async (url, method, body) => {
+      if (method === "POST") { posted.push([url,body]);return {operation_id:"receipt"}; }
+      if (url.startsWith("/api/operations/")) {
+        Object.assign(ready,{task_card:{next_action:"analyze"},output_origin:"collected",
+          output_identity:{"water.out":{sha256:digest,bytes:8}}});
+        return {status:"completed",result:{status:"collected"}};
+      }
+      previews.push(url);
+      return {text:"energy=0",truncated:false,sha256:digest,bytes:8};
+    }};
+  const create = async () => {
+    const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+    await pane.refresh(); return pane;
+  };
+  const nodes = root => [root,...root.children.flatMap(nodes)];
+  const button = (root, re) => nodes(root).find(el=>el.tagName==="button" && re.test(el.textContent));
+  const pane = await create();
+  const queue = button(pane.host,/^待回收 2$/);
+  assert.ok(queue);
+  queue.onclick();
+  assert.deepEqual([...pane.list.children.map(el=>el.dataset.taskId)],["water","band"]);
+  assert.match(pane.list.textContent,/待补齐/);
+  pane.list.children[0].onclick();
+  await pane.act(ready,"collect");await settle();
+  assert.equal(posted.length,1);
+  assert.equal(posted[0][0],"tasks/water/collect");
+  assert.equal(JSON.stringify(posted[0][1]),'{"arguments":{}}');
+  assert.equal(pane.taskId,"water");
+  assert.ok(button(pane.host,/^待回收 1$/));
+  const reopened = await create();
+  button(reopened.host,/^已回收 1$/).onclick();
+  reopened.list.children[0].onclick();
+  assert.equal(previews.length,0);
+  await button(reopened.detail,/查看.*water\.out/).onclick();
+  assert.match(previews[0],/^tasks\/water\/outputs\/water\.out\?/);
+  assert.match(previews[0],/calculation_id=calc/);
+  assert.match(previews[0],new RegExp("sha256="+digest));
+  assert.match(reopened.detail.textContent,/energy=0/);
+  await reopened.selectTask("band");
+  assert.doesNotMatch(reopened.detail.textContent,/energy=0/);
+  assert.equal(posted.length,1);
+});
+
+test("output preview ignores late reads and a changed task receipt", async () => {
+  const sha256 = "b".repeat(64);
+  const tasks = [{task_id:"water", calculation_id:"first", output_origin:"collected",
+    output_identity:{log:{bytes:4,sha256},stdout:{bytes:4,sha256}}}];
+  const reads = [];
+  const api = {get:async()=>({tasks}), url:(_,path)=>path,
+    request: url=>new Promise(resolve=>reads.push({url,resolve}))};
+  const pane = new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.selectTask("water");
+  const nodes = el=>[el,...el.children.flatMap(nodes)];
+  const load = name=>nodes(pane.detail).find(el=>el.textContent==="查看 "+name).onclick();
+  const first=load("log"), second=load("stdout");
+  reads[1].resolve({bytes:4,sha256,text:"next"});
+  await second;
+  reads[0].resolve({bytes:4,sha256,text:"late"});
+  await first;
+  assert.match(pane.detail.textContent,/next/);
+  assert.doesNotMatch(pane.detail.textContent,/late/);
+  const pending=load("log");
+  tasks[0].calculation_id="second";
+  await pane.refresh();
+  reads[2].resolve({bytes:4,sha256,text:"past"});
+  await pending;
+  assert.doesNotMatch(pane.detail.textContent,/next|past/);
+  const mismatch=load("log");
+  reads[3].resolve({bytes:4,sha256:"c".repeat(64),text:"fake"});
+  await mismatch;
+  assert.doesNotMatch(pane.detail.textContent,/fake/);
+});
