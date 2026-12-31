@@ -395,6 +395,14 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 用户问“结构优化是不是卡住、哪些步触顶、哪个原子在动”时，先对原工作目录用上面的只读短报。看 `step_review.nelm_contacts` 和 `explicit_scf_failures` 的 `inclusive_ranges`（闭区间，最多最近 24 段）。前者为空值时不能给触顶率。默认 `step_review.frames` 单列最近五个明确电子失败步，不限于最后五个力表。要看指定步可传 `ionic_iterations=[2,10]`（最多 24 个 OUTCAR 印出的离子步号）；`outside_window_or_missing` 不跨断点补齐。按 `force_table_line` 定位原文件中的力表表头，原子序号均从 1 起。缺 POSCAR 时按 `step_review.follow_up` 补同次计算的原始输入路径，不用末态代替初始约束，也不把原始最大力当活动力。只看日志不能断言作业仍在运行。
 
+分两段续跑时，请用户明确前后工作目录，不按文件日期排序。例如两段都检查第 2 步：
+
+```json mcp=vasp_recovery_advice case=relax_continuation
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"previous_workdir":"/path/to/first","workdir":"/path/to/second","compact":true,"ionic_iterations":[2]}}
+```
+
+前段看 `previous_run.step_review` 和 `previous_run.diagnosis.trajectory_health`，后段看顶层对应字段。步号、位移、力趋势、触顶率分别计算，不跨段相减或合并统计。`continuation_review.status="structure_matched"` 仅表示前段 CONTCAR 与后段 POSCAR 的晶胞、原子顺序、约束和周期等价坐标一致，不能证明沿用了电子参数或重启文件。`previous_terminal_force_geometry="unverified"` 时不要把前段最后一次力标在交接结构上。交接异常不改变后段单独的诊断。
+
 用 `chem_compute_list_tools` 在 `server="vasp"` 下按 `query="结构优化 卡住"` 或 `query="NELM 活动力"` 可找到短报。要把吸附结构中的编号对回原始基底和分子，提供建模时的候选清单。例如：
 
 ```json mcp=vasp_recovery_advice case=relax_selected_step

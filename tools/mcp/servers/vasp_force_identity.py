@@ -84,3 +84,44 @@ def map_review_atoms(
     except (OSError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, AttributeError):
         return dict(result, candidate_mapping="unverified")
     return dict(result, candidate_mapping="matched", atom_identity_map_sha256=checksum, atoms=enriched)
+
+
+def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
+    """Compare declared structures, not electronic settings, scheduler state or force windows."""
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+
+    terminal = previous.get("diagnosis", {}).get("terminal_geometry_review") or {}
+    review: JsonDict = {
+        "status": "unverified", "scope": "previous_CONTCAR_to_current_POSCAR_only",
+        "previous_terminal_force_geometry": terminal.get("status", "unverified"),
+        "order_source": "user", "force_windows_merged": False,
+    }
+    issues = []
+    for name, report in (("previous", previous), ("current", current)):
+        mapping = report.get("step_review", {}).get("atom_mapping", {})
+        if mapping.get("status") != "initial_rows_matched":
+            issues.append(f"{name}_initial_rows_unverified")
+        review[name + "_poscar_sha256"] = mapping.get("poscar_sha256")
+    if not previous.get("recovery_evidence", {}).get("contcar_structure_and_constraints_valid"):
+        issues.append("previous_contcar_unverified")
+    if terminal.get("blockers"):
+        issues.append("previous_terminal_frame_mismatch")
+    if issues:
+        return dict(review, blockers=issues)
+    try:
+        folder = Path(previous["workdir"])
+        start = (folder / "POSCAR").read_bytes()
+        end = (folder / "CONTCAR").read_bytes()
+        incoming = (Path(current["workdir"]) / "POSCAR").read_bytes()
+        review["previous_contcar_sha256"] = hashlib.sha256(end).hexdigest()
+        if (
+            review["previous_poscar_sha256"] != hashlib.sha256(start).hexdigest()
+            or review["current_poscar_sha256"] != hashlib.sha256(incoming).hexdigest()
+            or (terminal and terminal.get("contcar_sha256") != review["previous_contcar_sha256"])
+        ):
+            return dict(review, blockers=["structure_changed_during_review"])
+        issues.extend(compare_geometry_text(start.decode(), end.decode(), {}, allow_cell_change=True)["blockers"])
+        issues.extend(compare_geometry_text(end.decode(), incoming.decode(), {}, fixed_geometry=True)["blockers"])
+    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
+        issues.append("continuation_geometry_unavailable")
+    return dict(review, status="unverified" if issues else "structure_matched", blockers=issues)

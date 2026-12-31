@@ -899,6 +899,7 @@ def vasp_recovery_advice(
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
     step_forecast: JsonDict | None = None, compact: bool = False, include_static_recommendation: bool = False,
     ionic_iterations: list[int] | None = None, candidate_manifest_path: str | None = None,
+    previous_workdir: str | None = None,
 ) -> JsonDict:
     from chem_compute_vasp.relaxation_progress import (
         contact_review,
@@ -907,7 +908,7 @@ def vasp_recovery_advice(
 
     from servers.vasp_convergence import vasp_diagnose_convergence
 
-    locate = compact or bool(ionic_iterations) or bool(candidate_manifest_path)
+    locate = compact or bool(previous_workdir) or bool(ionic_iterations) or bool(candidate_manifest_path)
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
         "_locate_force_frames": locate,
@@ -1092,7 +1093,7 @@ def vasp_recovery_advice(
             workdir, diagnosis.get("outcar_summary") or {}, review["frames"] + recent,
             candidate_manifest_path,
         )
-    return {
+    result: JsonDict = {
         "status": "ok",
         "workdir": str(workdir),
         "failure_class": failure_class,
@@ -1109,6 +1110,17 @@ def vasp_recovery_advice(
         **({"step_review": review} if locate else {}),
         **({"static_recommendation": static} if include_static_recommendation else {}),
     }
+    if previous_workdir:
+        from servers.vasp_force_identity import continuation_review
+
+        previous = Path(previous_workdir).resolve()
+        if previous == workdir:
+            result["continuation_review"] = {"status": "same_directory"}
+        else:
+            prior = vasp_recovery_advice(previous, compact=True, ionic_iterations=ionic_iterations)
+            result["previous_run"] = prior
+            result["continuation_review"] = continuation_review(prior, result)
+    return result
 
 
 def classify_restart_mode(files: dict[str, Path]) -> str:

@@ -1971,7 +1971,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_recovery_advice",
             description="检查结构优化是否卡住: 从 OSZICAR、OUTCAR、CONTCAR 查看弛豫电子步触顶、最大活动力、位移和原子映射。"
-            "Review relaxation progress, restart artifacts, force windows and declared contacts. "
+            "分段续跑时按用户顺序核对交接结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
@@ -1984,6 +1984,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "type": "string", "minLength": 1,
                     "description": "Optional native adsorption manifest for mapping verified force rows back "
                                    "to original slab and adsorbate atoms. Relative to workdir.",
+                },
+                "previous_workdir": {
+                    "type": "string", "minLength": 1,
+                    "description": "Explicit preceding local run. Compare its CONTCAR to this POSCAR. "
+                                   "Show the same requested step numbers separately in both runs; no pooled trends.",
                 },
                 "ionic_iterations": {
                     "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": True,
@@ -2007,6 +2012,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             handler=lambda arguments: _handlers["vasp_recovery_advice"](
                 Path(str(arguments["workdir"])).resolve(),
                 compact=arguments.get("compact", False),
+                previous_workdir=arguments.get("previous_workdir"),
                 ionic_iterations=arguments.get("ionic_iterations"),
                 candidate_manifest_path=arguments.get("candidate_manifest_path"),
                 include_static_recommendation=arguments.get("include_static_recommendation", False),
