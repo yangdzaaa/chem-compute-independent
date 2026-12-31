@@ -1062,25 +1062,33 @@ def density(
     edges = options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
     direction = options.get("msd_directional")
+    tracers = (direction or {}).get("mobile_atoms", c + n)
     drift = direction.get("drift_atoms", []) if direction is not None else []
     if direction is not None:
-        if lag is None or set(direction) - {"drift_atoms", "fit_ps"}:
+        if lag is None or set(direction) - {"mobile_atoms", "drift_atoms", "fit_ps"}:
             raise ValueError("msd_directional requires msd_block_max_lag_frames and known options")
         if (
+            not tracers
+            or any(type(i) is not int or not 0 <= i < atoms for i in tracers)
+            or len(set(tracers)) != len(tracers)
+        ):
+            raise ValueError("MSD mobile_atoms must be nonempty, valid and unique")
+        if (
             len(set(drift)) != len(drift)
-            or set(drift).intersection(c + n)
+            or set(drift).intersection(tracers)
             or any(type(i) is not int or not 0 <= i < atoms for i in drift)
         ):
             raise ValueError(
-                "MSD drift reference atoms must be valid, unique and disjoint from C/N"
+                "MSD drift reference atoms must be valid, unique and disjoint from mobile atoms"
             )
         fit = direction.get("fit_ps")
         if fit is not None and (
             len(fit) != 2 or not np.isfinite(fit).all() or not 0 <= fit[0] < fit[1]
         ):
             raise ValueError("MSD fit_ps must contain increasing nonnegative times")
+    msd_ids = tracers + drift
     if lag is not None and (
-        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n) + len(drift)) > 16384
+        tick or not 1 <= lag <= min(64, width - 1) or width * len(msd_ids) > 16384
     ):
         raise ValueError(
             "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
@@ -1093,7 +1101,7 @@ def density(
         chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     strided_msd = lag is not None and stride > 1
     if strided_msd:
-        chunk = min(chunk, max(1, 100_000 // (len(c) + len(n) + len(drift))))
+        chunk = min(chunk, max(1, 100_000 // len(msd_ids)))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
         settings.append("hydrogen_residence_bounds_v2")
@@ -1456,7 +1464,7 @@ def density(
             from chem_compute_md.msd_images import sample_path
 
             path_coords = sample_path(
-                msd_state, xyz[skip:, c + n + drift].astype(float), box[skip:].astype(float),
+                msd_state, xyz[skip:, msd_ids].astype(float), box[skip:].astype(float),
                 raw, stride, vectors,
             )
         raw += len(t) - skip
@@ -1508,9 +1516,13 @@ def density(
         if lag is not None:
             from chem_compute_md.online import observe_msd
 
+            if not strided_msd:
+                path_coords = xyz[take][:, msd_ids].astype(float)
+                if not np.isfinite(path_coords).all():
+                    raise ValueError("invalid MSD tracer or reference coordinates")
             observe_msd(
                 msd_state,
-                path_coords if strided_msd else xyz[take][:, c + n + drift].astype(float),
+                path_coords,
                 cell,
                 t[take],
                 width,
@@ -1803,6 +1815,10 @@ def density(
             msd_state, width, lag, direction=direction, verified_lags=verified_lags
         )
         result["block_msd"]["source_stride"] = stride
+        result["block_msd"]["mobile_atom_indices"] = tracers
+        result["block_msd"]["mobile_selection"] = (
+            "explicit" if "mobile_atoms" in (direction or {}) else "carbon_and_nitrogen"
+        )
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

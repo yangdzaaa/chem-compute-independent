@@ -234,7 +234,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。
 
-`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与 C/N 互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
+`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与移动原子互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
 
 ```json mcp=md_analysis_interface case=directional_msd
 {
@@ -1972,7 +1972,9 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 }
 ```
 
-查看 `profile_report.conditions[0].msd_comparison`；只读单次分析移除 project_root、execute 及 profile_report，直接查 `msd_comparison`。已有新版方向性分析结果或精简 profile-0.json 时，可改传上节的 saved_profiles 加 msd_comparison，不再读轨迹。旧结果未记录 source_stride 时须重读，避免沿用降采样导致的错误跨胞位移。核对表面、原子组和漂移参考。这里是全部选定 C/N 原子的联合 MSD，不按分箱筛选；层内存留条件改用 transport_fit_ps。非均匀采样不可套用等间隔块分析。
+查看 `profile_report.conditions[0].msd_comparison`；只读单次分析移除 project_root、execute 及 profile_report，直接查 `msd_comparison`。已有新版方向性分析结果或精简 profile-0.json 时，可改传上节的 saved_profiles 加 msd_comparison，不再读轨迹。旧结果未记录 source_stride 时须重读，避免沿用降采样导致的错误跨胞位移。核对表面、原子组和漂移参考。这里默认是全部选定 C/N 原子的联合 MSD，不按分箱筛选；层内存留条件改用 transport_fit_ps。非均匀采样不可套用等间隔块分析。
+
+若要在同一遍读轨迹时单独测离子，密度标记不动，改用 `msd_directional={"mobile_atoms":[3],"drift_atoms":[0],"fit_ps":[0.25,0.75]}`（假设零基索引 3 是示踪离子，0 为参考）。整个 block_msd 改用此组，不仅是方向分量；顶层曲线未扣漂移，directional 和对照图使用扣漂移值。核对 mobile_atom_indices 与各副本拓扑顺序；统计量为逐原子等权自 MSD，不是分子质心、集体输运或电导率。切换移动组须重新读轨迹，不能从已混合的 MSD 拆分。
 
 `basis` 可取 lab（含仿射运动）或 nonaffine，`component` 为 parallel、normal 或 total，对应 2、1、3 维。仅同滞后网格等权汇总，不按块数或重叠原点数加权。拟合支撑不一致时不给合并斜率，检查原始时钟或提供 step_clock。保留非正斜率，检查 nonpositive_slope_seeds。正的均值斜率可用 fit_handoff.arguments 直接调 md_analysis_diffusion_from_msd，核对实际拟合窗、残差和对数斜率；受控模式另补证据引用。比较图 msd-0.png 和可编辑 msd-0.plot.json 按条件编号，竖线表示共同拟合窗端点；单副本误差棒是块 SEM，多副本仅对均值画副本间 SEM，逐行数值在 msd.csv。副本独立性、扩散区间和有限尺寸影响仍须另验。
 

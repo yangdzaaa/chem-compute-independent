@@ -60,6 +60,8 @@ def _curve(run: Record, basis: str, component: str) -> Record:
         fit=trace.get("fit"),
         image_sampling=block["image_sampling"],
         source_stride=block["source_stride"],
+        mobile_atom_indices=block.get("mobile_atom_indices"),
+        mobile_selection=block.get("mobile_selection", "carbon_and_nitrogen"),
         drift_reference_atom_indices=direction["drift_reference_atom_indices"],
     )
 
@@ -86,7 +88,12 @@ def compare_msd(
         weighting = "equal replica means; within each run, observed origin pairs per lag"
     elif basis and component and not (marker or layer_nm or cohort):
         members = [_curve(run, basis, component) for run in runs]
-        scope = "All selected C/N atoms, not residence conditioned."
+        if all(m["mobile_selection"] == "carbon_and_nitrogen" for m in members):
+            scope = "All selected C/N atoms, not residence conditioned."
+        else:
+            scope = (
+                "Atom self MSD for the selected tracers, not molecular COM or layer conditioned."
+            )
         weighting = "equal replica means; within each run, complete disjoint blocks"
     else:
         raise ValueError(
@@ -105,6 +112,13 @@ def compare_msd(
         diffusion_status="unassessed",
     )
     first = members[0]
+    if not region:
+        if any(m["mobile_atom_indices"] != first["mobile_atom_indices"] for m in members):
+            return dict(result, status="different_mobile_atoms")
+        result.update(
+            mobile_atom_indices=first["mobile_atom_indices"],
+            mobile_selection=first["mobile_selection"],
+        )
     if any(
         m.get("drift_reference_atom_indices") != first.get("drift_reference_atom_indices")
         for m in members

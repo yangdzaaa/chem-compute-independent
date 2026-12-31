@@ -153,3 +153,117 @@ def test_keep_nonpositive_slopes_and_native_support(tmp_path):
     assert mismatch["status"] == "different_lag_grid"
     assert "msd_nm2" not in mismatch and "fit_handoff" not in mismatch
     assert [r["lag_ps"][0] for r in mismatch["replicas"]] == [0.25, 0.5]
+
+
+def test_tracers_are_independent_of_density_markers_stdio(tmp_path):
+    """An extra Li ion diffuses while the C/N markers move only with the slab."""
+    md = pytest.importorskip("mdtraj")
+    from chem_compute_md.msd_comparison import compare_msd
+
+    args = _inputs(tmp_path)
+    top = tmp_path / "top.gro"
+    top.write_text(
+        top.read_text()
+        .replace("cell\n3", "cell\n4")
+        .replace(" 2 2 2\n", "    3LI      LI    4   1.875   0.100   0.125\n 2 2 2\n")
+    )
+    args["msd_directional"]["mobile_atoms"] = [3]
+    args["stride"] = 2
+    for name, step in (("walk-a.trr", 0.125), ("walk-b.trr", 0.25)):
+        increments = np.asarray(list(product((-step, step), repeat=4)))
+        x = np.column_stack([np.zeros(len(increments)), increments.cumsum(axis=1)]).ravel()
+        ids = np.arange(2 * len(x) - 1, dtype=np.int32)
+        xyz = np.zeros((len(ids), 4, 3))
+        xyz[:, 1:, 2] = 0.125
+        xyz[:, :, 0] = ids[:, None] / 32
+        xyz[:, 3, 0] += 1.875 + np.interp(ids / 2, np.arange(len(x)), x)
+        with md.open(str(tmp_path / name), "w") as writer:
+            writer.write(
+                xyz % 2, time=ids / 8, step=ids, box=np.tile(2 * np.eye(3), (len(ids), 1, 1))
+            )
+
+    async def invoke():
+        async with _router(tmp_path) as client:
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+            target = dict(server="md-analysis", tool="md_analysis_interface")
+            schema = await client.call_tool("chem_compute_list_tools", dict(target, detail="full"))
+            assert "mobile_atoms" in str(schema.structuredContent["tools"][0]["inputSchema"])
+
+            async def call(options, error=None):
+                reply = await client.call_tool(
+                    "chem_compute_call_tool", dict(target, arguments=options)
+                )
+                result = reply.structuredContent
+                if error:
+                    assert result["status"] == "error" and error in str(result["error"]), str(
+                        result
+                    )
+                    return None
+                assert result["status"] == "ok", str(result)
+                return result["result"]
+
+            result = await call(args)
+            curve = result["profile_report"]["conditions"][0]["msd_comparison"]
+            assert curve["mobile_atom_indices"] == [3]
+            assert curve["candidate_diffusion_cm2_s"] == pytest.approx(0.000390625)
+            with (tmp_path / "walk/msd.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert rows[-1]["mobile_selection"] == "explicit"
+            assert rows[-1]["mobile_atom_count"] == "1"
+            args.pop("profile_report")
+            args.pop("execute")
+            args.pop("project_root")
+            args["topology"] = str(top)
+            args["paths"] = [str(tmp_path / "walk-a.trr")]
+            args["replicas"][0]["paths"] = [str(tmp_path / "walk-b.trr")]
+            del args["msd_directional"]["mobile_atoms"]
+            markers = await call(args)
+            assert markers["msd_comparison"]["msd_nm2"] == [0, 0, 0]
+            tracer = result["replicas"][0]
+            marker = markers["replicas"][0]
+            assert marker["C"] == tracer["C"]
+            assert marker["N"] == tracer["N"]
+            block = tracer["block_msd"]
+            assert block["directional"]["origin_atom_pairs_per_block"] == [4, 3, 2]
+            assert block["lab_msd_nm2"][0] == pytest.approx(0.125**2 + 0.0625**2)
+            mismatch = compare_msd([tracer, markers["replicas"][1]], **args["msd_comparison"])
+            assert mismatch["status"] == "different_mobile_atoms" and "msd_nm2" not in mismatch
+            for invalid, reason in (([0], "drift reference"), ([4], "mobile_atoms")):
+                args["msd_directional"]["mobile_atoms"] = invalid
+                await call(args, reason)
+
+    asyncio.run(invoke())
+
+
+def test_mobile_group_binds_checkpoint(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+
+    args = _inputs(tmp_path)
+    opts = {
+        k: args[k]
+        for k in (
+            "surface",
+            "discard_ps",
+            "stride",
+            "carbon",
+            "nitrogen",
+            "edges_nm",
+            "detail",
+            "block_frames",
+            "msd_block_max_lag_frames",
+        )
+    }
+    opts.update(paths=[str(tmp_path / "walk-a.trr")], topology=str(tmp_path / "top.gro"))
+    choices = dict(mobile_atoms=[1], drift_atoms=[2])
+    run = analyze_segments(**opts, msd_directional=choices)
+    assert run["block_msd"]["directional"]["lab"]["total"]["msd_nm2"] == [0, 0, 0]
+    assert run["block_msd"]["lab_msd_nm2"][0] == pytest.approx(0.125**2 + 0.0625**2)
+    with pytest.raises(ValueError, match="does not match analysis settings"):
+        analyze_segments(
+            **opts,
+            msd_directional=dict(mobile_atoms=[2], drift_atoms=[1]),
+            resume_state=run["resume_state"],
+        )
+    for atoms in ([], [1, 1], [-1]):
+        with pytest.raises(ValueError, match="mobile_atoms"):
+            analyze_segments(**opts, msd_directional=dict(mobile_atoms=atoms))

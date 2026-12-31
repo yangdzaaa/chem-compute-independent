@@ -366,6 +366,7 @@ def tools() -> list[ToolSpec]:
                         "description": "Compare directional block MSDs by seed or use full transport_fit_ps to compare a layer's lateral MSD, including irregular observations. Equal-replica means on matched lag grids only. Optional fit_handoff and profile_report plots. Also works with saved_profiles.",
                     },
                     "msd_directional": object_schema({
+                        "mobile_atoms": {**indices, "uniqueItems": True, "description": "Zero-based tracer atoms for all block MSDs; defaults to carbon plus nitrogen. Does not change the density markers. Atom self MSD, not molecular COM."},
                         "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
                         "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
                     }) | {"description": "With block MSD, return parallel, normal and total motion using each origin interface plane. Includes lab and nonaffine values."},
