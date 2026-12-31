@@ -132,7 +132,13 @@ def project_table(
     if complete:
         validate: Callable[..., object] = electronic_features
         validate(DescriptorMatrix.model_validate(matrix), data)
-    metadata = ("sample_id", "task_id", "source_sha256", "parent_id")
+    metadata: tuple[str, ...] = ("sample_id", "task_id", "source_sha256", "parent_id")
+    if complete:
+        # Carry the checked POSCAR byte key separately from the XML. A new
+        # electronic calculation need not be an independent structure.
+        metadata = (*metadata, "structure_sha256")
+        for key, row in rows.items():
+            row["structure_sha256"] = data["source_checks"][key]["structure"]["sha256"]
     missing = [f for f in names if any(row["cells"][f]["value"] is None for row in rows.values())]
     output = io.StringIO(newline="")
     writer = csv.writer(output)

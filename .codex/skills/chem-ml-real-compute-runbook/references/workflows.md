@@ -420,6 +420,12 @@ request["additional_batches"].append({**source, "labels": new_labels})
   只有完整来源通过原有核对（`complete_dataset_checked=true`），才可按普通候选表规则
   使用 `features` 和原 CSV，仍须核实单位、模型特征、窗口、任务与独立组；
   没有验证标签，也不提交计算。原始电子矩阵训练继续使用下节入口。
+- 已核对的完整表另带 `structure_sha256`（原结构文件字节摘要，不是 XML 摘要）。
+  用独立的标签 CSV 做普通回归时，可将单来源导出表按 `rows.descriptor_tables`
+  关联，例如用 `source="dos"`、`columns={"vasp_states":"dos.cell.total.unpolarized.states"}`，
+  并在 `features` 中声明同一来源、对应别名及原单位。按精确样本号和主表母体核对；
+  同一结构的不同计算保留各自标签但不得拆为独立组。不同文件摘要不能证明结构不同。
+  多个来源都声明结构键时请先核对是否采用同一标识，不能直接混用不同格式的摘要。
 
 ### 从项目内电子分析结果建表
 

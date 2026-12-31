@@ -78,6 +78,10 @@ class _Origin(BaseModel):
         return None
 
 
+class _DescriptorOrigin(_Origin):
+    structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+
+
 class _PoolOrigin(_Origin):
     element: str | None = Field(default=None, exclude_if=lambda v: v is None)
     species: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -120,6 +124,8 @@ def _parse(
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
     metadata = set(_Origin.model_fields) if pool else _METADATA
+    if isinstance(table, DescriptorCsv):
+        metadata = set(_DescriptorOrigin.model_fields)
     if isinstance(table, CandidateCsv):
         metadata = set(_PoolOrigin.model_fields)
     columns = [*features, *targets]
@@ -225,7 +231,7 @@ def _joined_rows(
             raise ValueError(f"descriptor_table:{src.source}:{exc}") from exc
         index: dict[str, tuple[int, JsonDict]] = {}
         for number, item in enumerate(observations, 2):
-            origin = _Origin.model_validate({k: v for k, v in item.items() if k != "values"})
+            origin = _DescriptorOrigin.model_validate({k: v for k, v in item.items() if k != "values"})
             key = origin.sample_id
             if key in index:
                 raise ValueError(f"descriptor_duplicate_sample:{src.source}:{key}")
@@ -244,6 +250,9 @@ def _joined_rows(
             for group in ("material_id", "parent_id", "rotation_group"):
                 if group in item and item[group] != row.get(group):
                     raise ValueError(f"descriptor_group_mismatch:{src.source}:{key}:{group}")
+            structure = item.get("structure_sha256")
+            if structure and row.setdefault("structure_sha256", structure) != structure:
+                raise ValueError(f"descriptor_structure_key_conflict:{src.source}:{key}")
             vector.update(zip(src.columns, item["values"], strict=True))
         audit["descriptor_tables"].append(dict(
             **checked, source=src.source, columns=src.columns, units={c.name: c.unit for c in selected},

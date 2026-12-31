@@ -31,7 +31,7 @@ def _training(inputs: JsonDict) -> JsonDict:
 def test_structure_aliases_cannot_define_independent_groups(
     workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root, ml, render, _ = workflow
+    root, ml, _, route = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     synthetic = import_module("test_electronic_adsorption")
     args = synthetic.inputs(root)
@@ -43,7 +43,8 @@ def test_structure_aliases_cannot_define_independent_groups(
     source = root / "4.xml"
     source.write_text(synthetic.xml(["Fe", "H"], -16, 4))
     args["dos_batch"]["samples"][-1]["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
-    inputs = render(args)
+    electronic = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+    inputs = {k: electronic[k] for k in ("feature_matrix", "dataset")}
     train = _training(inputs)
     labels = train["labels"]
     response = ml(train)
@@ -53,6 +54,31 @@ def test_structure_aliases_cannot_define_independent_groups(
     assert rows[0]["structure_sha256"] == rows[3]["structure_sha256"] == hashlib.sha256(
         (root / "1.pos").read_bytes()
     ).hexdigest()
+    # An exported DOS column joined to a separate label CSV must keep
+    # the same aliases together, even in reverse descriptor order.
+    saved_electronic = root / "electronic.json"
+    saved_electronic.write_text(json.dumps(electronic))
+    feature = "dos.cell.total.unpolarized.states"
+    view = ml(dict(operation="electronic_table_v1", receipt_path=str(saved_electronic),
+                   expected_file_sha256=hashlib.sha256(saved_electronic.read_bytes()).hexdigest(),
+                   samples=["4", "3", "2", "1"], features=[feature]))["receipt"]
+    descriptor = root / "dos.csv"
+    descriptor.write_bytes(view["export"]["content"].encode())
+    primary = root / "labels.csv"
+    primary.write_text("sample_id,material_id,parent_id,gap,gap_unit\n" + "".join(
+        f"{r['sample_id']},{r['material_id']},{r['parent_id']},{r['label']},eV\n" for r in rows
+    ))
+    joined = ml(dict(
+        operation="grouped_regression_v1", folds=3, trees=8, seed=9, target=train["target"],
+        features=[dict(view["features"][0], name="vasp_states")],
+        rows=dict(csv_path=str(primary), expected_file_sha256=hashlib.sha256(primary.read_bytes()).hexdigest(),
+                  descriptor_tables=[dict(csv_path=str(descriptor), expected_file_sha256=view["export"]["sha256"],
+                                          source="dos", columns={"vasp_states": feature})]),
+    ))
+    assert "receipt" in joined, str(joined)[:500]
+    predictions = {r["sample_id"]: r for r in joined["receipt"]["predictions"]}
+    assert predictions["1"]["group"] == predictions["4"]["group"]
+    assert len({p["group"] for p in predictions.values()}) == 3
     points = {row["sample_id"]: row for row in fit["predictions"]}
     assert len({p["group"] for p in points.values()}) == 3
     assert points["1"]["fold"] == points["4"]["fold"]
