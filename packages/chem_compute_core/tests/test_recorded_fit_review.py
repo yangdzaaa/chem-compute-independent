@@ -1,0 +1,107 @@
+"""A leave-group refit is not an independent experiment or the training prediction."""
+
+import math
+from itertools import count
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from test_kinetics_inference import TRUTH
+from test_kinetics_inference import problem as problem
+
+
+def test_reopen_fit_by_condition_without_reapplying_the_model(problem, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    problem["settings"]["starts"] = 1
+    for p in problem["parameters"]:
+        p["initial_ev"] = TRUTH[p["id"]]
+    for cond in problem["conditions"]:
+        if cond["id"] == "low":
+            cond["observation_correlation"] = [[1., .5], [.5, 1.]]
+            cond["observations"][0]["value"] += .002
+        elif cond["partition"] == "holdout":
+            cond["observations"][1]["value"] *= 1.04
+    item = dict(task_id="fit", task_family="microkinetics", gate_status="PASS",
+                handoff=dict(model="fit_kinetics", document=problem, max_forward_solves=5000))
+    scope = dict(task_family="bridge_batch", project_id="test", source_ref="synthetic", batch_ref="fit-audit",
+                 changes_only=True)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        numbers = count(2)
+
+        def call(**parts):
+            return call_mcp_tool(process, "chem_compute_campaign_plan_followups",
+                                 dict(task=scope | parts), next(numbers))
+
+        initial = call(items=[item], detail_ids=["fit"])
+        assert initial["status"] == "ok", initial.get("caveats")
+        fit = initial["details"]["fit"]["required_followups"][0]
+        assert fit["status"] == "converged", list(fit)
+        scope["since_token"] = initial["snapshot_token"]
+
+        def inspect(**options):
+            reply = call(snapshot_page=dict(inspect=dict(task_id="fit", **options)))
+            assert reply.get("solver_invocations") == 0, reply.get("blockers")
+            assert reply["snapshot_io"]["written_bytes"] == 0
+            return reply
+
+        available = inspect()
+        assert "kinetic_fit_options" in available, list(available)
+        assert "input" not in available and "details" not in available
+        assert available["kinetic_fit_options"]["condition_count"] == 3
+        held = inspect(kinetic_fit=dict(condition_id="withheld", offset=1, limit=1))["kinetic_fit"]
+        assert held["partition"] == "holdout" and held["next_offset"] == 2
+        assert held["problem_sha256"] == fit["problem_sha256"]
+        row, = held["rows"]
+        assert row["id"] == "B-flux" and "omitted_group" not in row
+        assert row["effective_source"]["kind"] == "synthetic"
+        assert row["sigma_basis"] == "natural_log"
+        assert row["weighted_residual"] == pytest.approx(
+            math.log(row["predicted"] / row["observation"]["value"]) / .08)
+        assert row["residual_in_reported_unit"] == pytest.approx(row["predicted"] - row["observation"]["value"])
+        example = skill_example("chem-reaction-kinetics", "chem_compute_campaign_plan_followups",
+                                case="recorded-fit-residuals")["task"]
+        example["since_token"] = scope["since_token"]
+        assert {k: example[k] for k in scope} == scope
+        train = inspect(kinetic_fit=example["snapshot_page"]["inspect"]["kinetic_fit"])["kinetic_fit"]
+        assert train["partition"] == "training"
+        assert train["omitted_group"]["withheld_group"] == "low"
+        assert train["omitted_group"]["fitting_groups"] == ["high"]
+        a, b = train["rows"]
+        assert b["whitened_residual"] == pytest.approx(
+            (b["weighted_residual"] - .5*a["weighted_residual"])/math.sqrt(.75))
+        assert a["omitted_group"]["residual_in_reported_unit"] == pytest.approx(-.002, abs=1e-7)
+        document = train["plot"]["document"]
+        left, right = document["datasets"]
+        assert "synthetic" in document["title"]
+        assert b["whitened_index"] == 1
+        assert left["points"][1]["y"] == b["weighted_residual"]
+        assert right["points"][0]["y"] == a["omitted_group"]["weighted_residual"]
+        assert left["source"]["point_sources"]["B-flux"]["effective_source"]["kind"] == "synthetic"
+        args = dict(operation="validate", document=document)
+        checked = call_mcp_tool(process, "chem_compute_call_tool", dict(
+            server="visualization", tool="visualization_scientific_plot", arguments=args,
+        ), next(numbers))["result"]
+        assert checked["figure_identity"] == train["plot"]["figure_identity"]
+
+    from chem_compute_campaign.kinetic_fit_review import FitReview, fit_review
+
+    # Reopen pre-existing partial receipts without manufacturing holdout scores.
+    pick = FitReview(condition_id="withheld", include_plot=True)
+    holdout = fit["independent_validation"]["conditions"][0]
+    for row in holdout["observations"]:
+        row.update(valid_for_scoring=False, steady_check={"status": "not_steady"})
+        row.pop("whitened_residual")
+    holdout.update(status="steady_unresolved", metrics=None)
+    unresolved = fit_review(fit, pick)
+    assert unresolved["status"] == "steady_unresolved"
+    assert "document" not in unresolved["plot"]
+    assert "whitened_residual" not in unresolved["rows"][0]
+    holdout.pop("observations")
+    holdout.update(status="prediction_failed", error={"reason": "fixture"})
+    failed = fit_review(fit, pick)
+    assert not failed["rows"] and failed["error"] == {"reason": "fixture"}
+    assert fit_review(dict(fit, status="paused"), pick)["reason"] == "fit_not_converged"
+    fit.pop("input_conditions")
+    assert fit_review(fit, pick)["reason"] == "condition_rows_not_saved_in_summary"

@@ -1443,6 +1443,35 @@ For ideal-solution reservoirs, full fit receipts retain the input concentration,
 }
 ```
 
+### Reopen the residuals · 检查拟合残差、整组留出与独立保留集
+
+For a converged `fit_kinetics` saved with `output.detail="full"` inside
+`bridge_batch`, inspect the task ID alone for `kinetic_fit_options`.
+Use `kinetic_fit` without a condition to page condition IDs, or select
+one to page observations. Offset starts at 0; follow `next_offset`.
+Use the original batch identifiers and snapshot token, not solver inputs.
+
+```json mcp=chem_compute_campaign_plan_followups case=recorded-fit-residuals
+{"task":{"task_family":"bridge_batch","project_id":"test","batch_ref":"fit-audit",
+ "source_ref":"synthetic","changes_only":true,"since_token":"REPLACE_WITH_SNAPSHOT_TOKEN",
+ "snapshot_page":{"inspect":{"task_id":"fit","kinetic_fit":{
+   "condition_id":"low","include_plot":true,"offset":0,"limit":12
+ }}}}}
+```
+
+Read `kinetic_fit.rows` and the editable `kinetic_fit.plot.document`.
+`residual_in_reported_unit` is prediction minus observation after conversion.
+The plot uses `weighted_residual`: divide the signed error in the specified
+noise model (natural log for log-Gaussian) by the effective standard error.
+This is **before** decorrelation; the score uses `whitened_residual` in the
+recorded block order, not independent evidence per point. The plotted
+one-based index follows the condition's original observation order.
+`omitted_group` is a separate refit without this training group, not the
+independent holdout. See partition and actual source kind; synthetic data
+are not experimental validation. The reported condition metrics cover the
+whole condition, not just this page. Missing fits and summary-only records
+are not reconstructed; unresolved measurements do not become zero scores.
+
 On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. Completed integrations and deterministic rejections in the active work unit survive the pause. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation. Each fit condition can use the finite-layer and quadratic interaction models. The fit optimizes the declared species and saddle energy shifts. Layer and interaction coefficients are condition inputs with their own evidence.
 
 To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.

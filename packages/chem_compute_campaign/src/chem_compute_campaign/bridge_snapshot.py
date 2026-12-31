@@ -526,7 +526,7 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
-        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep", "kinetic_channel"}
+        projections = {"md_elapsed", "local_exposure", "finite_film", "kinetic_sweep", "kinetic_channel", "kinetic_fit"}
         if (
             not isinstance(request, dict)
             or request.keys() - ({"task_id", "input"} | projections)
@@ -568,6 +568,14 @@ class Snapshot:
             from .kinetic_sweep_report import recorded_options
 
             reply["kinetic_sweep_options"] = recorded_options(result, record)
+        if "kinetic_fit" in request or (
+            not request.keys() & projections and isinstance(result, dict) and result.get("mode") == "fit"
+            and record["item"].get("handoff", {}).get("model") == "fit_kinetics"
+        ):
+            from .kinetic_fit_review import FitReview, fit_review
+
+            key_name = "kinetic_fit" if "kinetic_fit" in request else "kinetic_fit_options"
+            reply[key_name] = fit_review(result, FitReview.model_validate(request.get("kinetic_fit", {})))
         if "kinetic_channel" in request:
             from .kinetic_channel import ChannelSelection, recorded_channel
 
