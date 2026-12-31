@@ -377,3 +377,111 @@ def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp
     assert restored["csv"] == result["csv"]
     (folder / "CONTCAR").write_bytes(content)
     assert measure()["reason"] == "vasp_site_relaxation_unverified"
+
+
+def test_site_pdos_two_sites_overlay_matches_atomic_and_element_sums(tmp_path, monkeypatch):
+    """Same parent and species, different original site sets and Fermi zeros."""
+    import csv
+    import io
+    from pathlib import Path
+
+    import pytest
+    from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    server = load_chem_mcp_server()
+
+    def call(tool, **arguments):
+        name = "electronic-post" if tool == "sumo_band_dos_render" else tool.split("_")[0]
+        reply = server.chem_compute_call_tool({
+            "server": name, "tool": tool, "arguments": arguments, "execution_mode": "assist",
+        })
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["result"]
+
+    slab = root / "slab"
+    slab.write_text("slab\n1\n12 0 0\n0 12 0\n0 0 20\nO Cu\n3 1\nCartesian\n2 3 4\n5 3 4\n8 3 4\n4 4 2\n")
+    oxygen = root / "o2.xyz"
+    oxygen.write_text("2\nO2\nO 0 0 0\nO 0 0 1.2\n")
+    docs, samples = [], []
+    spin_shape = {"up": [1., 3., 2.], "down": [-.25, 2., 1.]}
+    for name, site, fermi in [("top", [0], -4.5), ("bridge", [1, 2], 6.75)]:
+        folder = root / name
+        folder.mkdir()
+        built = call(
+            "structure_build_adsorption_sites", slab_path=str(slab), adsorbate_path=str(oxygen),
+            output_dir=str(folder / "poses"), height=1.8,
+            placement=dict(site_indices=site, molecule_index=0, molecule_axis=[0, 0, 1], direction="surface_normal"),
+        )
+        content = Path(built["candidates"][0]["path"]).read_bytes()
+        (folder / "POSCAR").write_bytes(content)
+        structure = load_mcp_module("servers.structure_poscar")._parse_poscar_bytes(content)
+        assert structure["atom_symbols"] == ["O"] * 5 + ["Cu"]
+        model = ET.fromstring(spectrum(structure["atom_symbols"], range(1, 7), fermi))
+        for key, values in [("basis", structure["lattice"]), ("positions", structure["fractional"])]:
+            for block in model.findall(f".//varray[@name='{key}']"):
+                block.clear()
+                block.set("name", key)
+                for xyz in values:
+                    ET.SubElement(block, "v").text = " ".join(map(str, xyz))
+        for i, ion in enumerate(model.findall(".//partial/array/set/set"), 1):
+            for group, shape in zip(ion, spin_shape.values(), strict=True):
+                for r, value in zip(group, shape, strict=True):
+                    r.text = f"{r.text.split()[0]} {i * value}"
+        xml_path = folder / "vasprun.xml"
+        xml_path.write_bytes(ET.tostring(model))
+        source = dict(path=str(xml_path), source_sha256=hashlib.sha256(xml_path.read_bytes()).hexdigest())
+        ids = [i + 1 for i in site]
+        samples.append(dict(id=name, **source, site_atoms={"adsorbate": [4, 5], "initial_site": ids}))
+        roles = call("vasp_parse_dos", **source, projection="adsorption", adsorption=dict(
+            candidate_manifest_path="poses/adsorption_candidates.json", groups=["adsorbate", "initial_site"], orbital="s",
+        ))
+        assert roles["status"] == "ok", roles
+        assert roles["site_mapping"]["site_atoms"] == samples[-1]["site_atoms"]
+        table = list(csv.reader(io.StringIO(roles["csv"])))
+        assert list(map(float, (row[0] for row in table[1:]))) == [-1, 0, 1]
+        docs.append(roles["document"])
+        by_element = call("vasp_parse_dos", **source, projection="element_spd", elements=["O"])
+        series = {s["spin"]: s["points"] for s in by_element["plot_data"]["series"] if s["label"].startswith("O ")}
+        for spin, key in [(1, "up"), (-1, "down")]:
+            assert [point[1] for point in series[spin]] == [15 * y for y in spin_shape[key]]
+        for column, data in enumerate(docs[-1]["datasets"], 1):
+            params = data["source"]["spectrum_parameters"]
+            assert params["fermi_ev"] == fermi
+            assert [p["x"] for p in data["points"]] == [-1, 0, 1]
+            density = [p["y"] for p in data["points"]]
+            assert density == [float(row[column]) for row in table[1:]]
+            assert density == [sum(params["atoms"]) * y for y in spin_shape[params["spin"]]]
+
+    atomic = call(
+        "sumo_band_dos_render", workdir=str(root), parse_only=True, dos_batch=dict(
+            samples=samples, window_ev=[-1, 1], near_fermi_ev=.25, curves=True,
+            selections=[dict(site=group, orbital="s", mapped=True) for group in ("adsorbate", "initial_site")],
+        ),
+    )
+    assert not atomic["errors"], atomic["errors"]
+    for row in atomic["rows"]:
+        areas = {spin: (a + 2 * b + c) / 2 for spin, (a, b, c) in spin_shape.items()}
+        areas["sum"] = sum(areas.values())
+        assert row["states"] == pytest.approx(areas[row["spin"]] * sum(row["atoms"]))
+
+    overlay = {**docs[0], "datasets": docs[0]["datasets"] + docs[1]["datasets"]}
+    validated = call("visualization_scientific_plot", operation="validate", document=overlay)
+    assert validated["status"] == "valid", validated
+    assert len({d["label"] for d in overlay["datasets"]}) == 8
+    assert docs[0]["figure_id"] != docs[1]["figure_id"]
+    assert docs[0]["datasets"][0]["label"].startswith("top 1:")
+    assert docs[1]["datasets"][0]["label"].startswith("bridge 2+3:")
+    path = dict(project_root=str(root), path="overlay.plot.json")
+    saved = call("visualization_scientific_plot", operation="save", document=overlay, **path)
+    assert saved["figure_identity"] == validated["figure_identity"]
+    loaded = call("visualization_scientific_plot", operation="load", **path)
+    assert loaded["sha256"] == saved["sha256"]
+    reopened = call("visualization_scientific_plot", operation="validate", document=loaded["document"])
+    assert reopened["figure_identity"] == validated["figure_identity"]
+    for old, new in zip(overlay["datasets"], loaded["document"]["datasets"], strict=True):
+        assert old["source"]["spectrum_parameters"] == new["source"]["spectrum_parameters"]
+        assert [(p["x"], p["y"]) for p in old["points"]] == [(p["x"], p["y"]) for p in new["points"]]

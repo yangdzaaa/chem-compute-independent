@@ -354,6 +354,8 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 `csv` 按 XML 原始能量格点列出 E−E_F 和未镜像自旋通道。将 `document` 交给 `visualization_scientific_plot` 的 `operation="save"`，指定项目目录与新文件 `oh.plot.json`；用 `load` 重开调整，或 `export` 加 `formats=["svg"]` 导出。不要把费米零点当真空能级。
 
+两个位点叠图时，保留第一份 `document` 的坐标轴与样式，合并两份 `datasets` 后先 `validate` 再另存。图例 `top 1`、`bridge 2+3` 的数字是建模时基底原文件中的原子序号（从 1 起），不是重排后的 POSCAR 行号。对比前确认投影轨道、每组原子数、自旋和计算设置。每条曲线按各自体系的 E_F 对齐，保留原始符号，不能用峰位、积分或局域磁矩推定吸附强弱或活性。
+
 ## 只读已有 DOSCAR
 
 本地目录显式选择 `parser=doscar` 时只读取并核验 DOSCAR。默认 XML 路径保持不变。下例按原能量网格绘出总态密度与全晶胞各角动量分量，横轴为 E−E_F，单位 eV。自旋向下保持原值。短回执核对 `output_identity.DOSCAR.sha256` 与 `analysis_result.plot_data_available`。工作台可直接查看曲线，导出可用 `visualization_scientific_plot` 的 `from_figure` 和 `export`。

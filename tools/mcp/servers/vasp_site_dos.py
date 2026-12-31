@@ -41,6 +41,11 @@ def _site_map(path: Path, config: JsonDict) -> tuple[bytes, JsonDict]:
             for i in selected
         ],
     }
+    if directed:
+        mapping["builder_site"] = {
+            "type": directed["site_type"], "source_sha256": directed["bare_sha256"],
+            "slab_atoms_1based": [rows[i]["source_atom_index"] + 1 for i in directed["substrate_indices"]],
+        }
     if "relaxation_workdir" not in config:
         return raw, mapping
 
@@ -81,6 +86,12 @@ def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDic
     channels = [r for r in rows if r["spin"] != "sum"]
     if len(channels) * len(axis) > 50_000:
         raise ValueError("vasp_dos_total_point_limit")
+    # Documents for distinct sites can be overlaid without rewriting their
+    # dataset IDs. Label the original slab anchors, not a presumed final site.
+    identity = f'{info["source_sha256"]}:{mapping["atom_identity_map_sha256"]}'
+    key = hashlib.sha256(identity.encode()).hexdigest()[:20]
+    origin = mapping.get("builder_site")
+    prefix = f'{origin["type"]} {"+".join(map(str, origin["slab_atoms_1based"]))}' if origin else key[:8]
     datasets = []
     inputs = {"POSCAR": {"sha256": mapping["poscar_sha256"]}}
     if parent := mapping.get("relaxation"):
@@ -95,16 +106,19 @@ def _outputs(info: JsonDict, rows: list[JsonDict], mapping: JsonDict) -> JsonDic
             atom_identity_map_sha256=mapping["atom_identity_map_sha256"],
             original_rows=[atom_rows[i] for i in row["atoms"]],
         )
+        if origin:
+            params["builder_site"] = origin
         label = " ".join((site, row["orbital"], row["spin"]))
         datasets.append(PlotDataset(
-            dataset_id=label.replace(" ", "-"), label=label, x_unit="eV", y_unit="states/eV/cell",
+            dataset_id=key + "-" + label.replace(" ", "-"), label=f"{prefix}: {label}",
+            x_unit="eV", y_unit="states/eV/cell",
             source=PlotSource(engine="vasp", source_sha256=info["source_sha256"], spectrum_parameters=params,
                               input_identity=inputs,
                               data_note="Original atom groups. Raw spin channels, no mirroring."),
             points=[PlotPoint(x=x, y=y) for x, y in zip(axis, row["density_states_per_ev"], strict=True)],
         ))
     doc = ScientificPlot(
-        figure_id="vasp-adsorption-pdos", title="PDOS of original adsorption groups",
+        figure_id="vasp-adsorption-pdos-" + key, title="PDOS of original adsorption groups",
         x_axis=PlotAxis(label="E - E_F", unit="eV"), y_axis=PlotAxis(label="PDOS", unit="states/eV/cell"),
         datasets=datasets,
     )
