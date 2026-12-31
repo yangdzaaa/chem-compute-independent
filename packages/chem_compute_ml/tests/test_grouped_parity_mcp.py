@@ -243,6 +243,34 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
         assert "evaluation_metric_mismatch" in ml(dict(query, compare_to=_save(path, second)))["message"]
 
 
+def test_reordered_group_kfold_matches_members_not_fold_numbers(tmp_path: Path) -> None:
+    batch = _transfer()
+    alternate = dict(batch, rows=list(reversed(batch["rows"])), seed=54, select_k=3, trees=4)
+    with _server(tmp_path) as ml:
+        first = ml(batch)["receipt"]
+        second = ml(alternate)["receipt"]
+        path = tmp_path / "b.json"
+        query = dict(operation="grouped_parity_v1", **_save(tmp_path / "a.json", first),
+                     compare_to=_save(path, second), export_format="csv", scope="out_of_fold")
+        out = ml(query)
+        assert out["status"] == "ok", str(out)[:340]
+        rows = list(csv.DictReader(io.StringIO(out["receipt"]["export"]["content"])))
+        a, b = [{r["sample_id"]: r for r in model["predictions"]} for model in (first, second)]
+        assert {row["sample_id"] for row in rows} == a.keys() == b.keys()
+        for row in rows:
+            sid = row["sample_id"]
+            assert int(row["fold"]) == a[sid]["fold"]
+            assert int(row["comparison_fold"]) == b[sid]["fold"]
+            assert float(row["comparison_prediction"]) == b[sid]["prediction"]
+        held = ml(dict(query, scope="independent_test"))["receipt"]
+        for report, metric in [(out["receipt"], "group_validation"), (held, "test_group_validation")]:
+            delta = first[metric]["group_mae"] - second[metric]["group_mae"]
+            assert report["model_comparison"]["model_minus_comparison_group_mae"] == pytest.approx(delta)
+        # Four folds cannot share a bijection with two, even on identical rows.
+        changed = ml(dict(alternate, folds=4))["receipt"]
+        assert "incompatible_partitions" in ml(dict(query, compare_to=_save(path, changed)))["message"]
+
+
 def test_filtered_review_keeps_original_metrics_and_distinguishes_label_spread(tmp_path: Path) -> None:
     batch = dict(_transfer(), coverage=.75)
     for row in batch["rows"]:

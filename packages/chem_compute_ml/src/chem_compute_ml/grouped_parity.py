@@ -449,15 +449,22 @@ def _pair(
     lookup = {row["sample_id"]: row for row in other}
     if lookup.keys() != {r["sample_id"] for r in points}:
         raise ValueError("parity_incompatible_samples")
+    # GroupKFold numbers folds locally. Reordering input groups can permute
+    # the numbers without changing either cohort. On the complete ID join,
+    # a bijection rules out both splitting and merging any held-out fold.
+    forward: dict[int | str, int | str] = {}
+    reverse: dict[int | str, int | str] = {}
     for row in points:
         partner = lookup[row["sample_id"]]
+        a, b = row["fold"], partner["fold"]
         if (
-            any(row[key] != partner[key] for key in ("label", "group", "fold"))
+            any(row[key] != partner[key] for key in ("label", "group"))
+            or forward.setdefault(a, b) != b or reverse.setdefault(b, a) != a
             or (not link and row["training_median"] != partner["training_median"])
         ):
             raise ValueError("parity_incompatible_partitions")
         row.update(
-            comparison_request_index=partner["request_index"],
+            comparison_request_index=partner["request_index"], comparison_fold=b,
             comparison_prediction=partner["prediction"],
             comparison_training_median=partner["training_median"],
             comparison_prediction_minus_label=partner["prediction_minus_label"],
