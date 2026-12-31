@@ -79,6 +79,58 @@ def _output_preview(project: WorkbenchProject, task_id: str, name: str,
     return {"sha256": expected, "bytes": size, "text": text, "truncated": len(text.encode()) < size}
 
 
+_MOLECULAR_VIEWS = {
+    "tables", "trajectory", "orbitals", "scene", "vibration", "ir", "raman", "uv_vis", "export_data",
+}
+
+
+def _analysis_request(project: WorkbenchProject, body: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a small, project-bound reference instead of round-tripping scientific arrays."""
+    if "analysis_binding" not in body:
+        return body
+    binding = body["analysis_binding"]
+    if (
+        not isinstance(binding, dict)
+        or binding.get("project_id") != project.id
+        or not binding.get("analysis_id")
+        or binding.get("engine") not in ("gaussian", "orca")
+        or body.get("engine", binding["engine"]) != binding["engine"]
+        or body.get("operation") not in _MOLECULAR_VIEWS
+        or {"task_id", "path", "document", "source_path", "segment_index"}.intersection(body)
+    ):
+        raise ValueError("analysis_binding_mismatch")
+    # Never replay caller-supplied operations or output paths. Re-resolve against
+    # the current record or native import cache, and fail closed on any drift.
+    selector = {key: binding[key] for key in ("task_id", "source_path", "segment_index") if key in binding}
+    if not (selector.get("task_id") or selector.get("source_path")):
+        raise ValueError("analysis_binding_source_required")
+    imported = "source_path" in selector
+    source = project.analysis.execute({
+        "operation": "import" if imported else "from_task", "engine": binding["engine"], **selector,
+    })
+    document = source.get("document" if imported else "result")
+    if (
+        not isinstance(document, dict) or document.get("analysis_id") != binding["analysis_id"]
+        or document.get("engine") != binding["engine"]
+    ):
+        raise ValueError("analysis_source_changed_reopen")
+    return {**body, "engine": binding["engine"], "document": document}
+
+
+def _run_analysis(project: WorkbenchProject, body: dict[str, Any]) -> dict[str, Any]:
+    result = project.analysis.execute(_analysis_request(project, body))
+    if body.get("operation") not in ("from_task", "import") or body.get("output_path"):
+        return result
+    document = result.get("document" if body["operation"] == "import" else "result")
+    if not isinstance(document, dict) or not document.get("analysis_id"):
+        return result
+    binding = {"project_id": project.id, "analysis_id": document["analysis_id"], "engine": document["engine"]}
+    for key in ("task_id", "segment_index", "source_path"):
+        if key in body and (key != "source_path" or body["operation"] == "import"):
+            binding[key] = body[key]
+    return {**result, "analysis_binding": binding}
+
+
 def create_workbench_app(service: WorkbenchService) -> Starlette:
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> Any:
@@ -272,7 +324,7 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         project = service.project(request.path_params["project_id"])
         if project.analysis is None:
             return JSONResponse({"error": "project_analysis_unavailable"}, status_code=503)
-        result = await run_in_threadpool(project.analysis.execute, await _body(request))
+        result = await run_in_threadpool(_run_analysis, project, await _body(request))
         return JSONResponse(result)
 
     async def scientific_plot(request: Request) -> Response:

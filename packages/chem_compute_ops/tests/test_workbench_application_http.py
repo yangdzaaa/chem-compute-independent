@@ -556,3 +556,41 @@ def test_recovery_policy_is_an_explicit_operation_not_a_parent_default(setup):
     for arguments in by_id.values():
         assert arguments["incar_overrides"] == {"NSW": 60}
         assert arguments["new_task_id"] == "next"
+
+
+@pytest.mark.parametrize("source", [{"task_id": "same"}, {"source_path": "run.out"}])
+def test_analysis_views_rebind_current_project_and_orca_without_array_upload(setup, source):
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+
+    service, project, _ = setup
+    path = project.root / "run.out"
+    path.write_bytes(b"A")
+    atoms = {"atomnos": [1], "atomcoords": [[[0, 0, 0]]]}
+    record = {"task_id": "same", "context": {"engine": "orca"}, "analysis_id": "A",
+              "operation_results": {"analyze": {"analysis_result": {"cclib": {"data": atoms}}}}}
+    calls = []
+
+    def reader(name, raw):
+        calls.append((name, raw))
+        return {"data": atoms, "source": {}}
+
+    project.analysis = ProjectAnalysisService(project.files, readers={"orca": ("1", reader)},
+                                              read_task=lambda key: record if key == "same" else None)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/analysis"
+        imported = "source_path" in source
+        request = {"operation": "import", "engine": "orca"} if imported else {"operation": "from_task"}
+        result = client.post(url, json={**request, **source}).json()
+        binding = result["analysis_binding"]
+        assert binding["engine"] == "orca"
+        body = {"operation": "scene", "analysis_binding": binding}
+        scene = client.post(url, json=body)
+        assert scene.json()["result"]["frames"] == atoms["atomcoords"]
+        assert len(calls) == int(imported)
+        for conflict in ({"analysis_binding": {**binding, "project_id": "another"}},
+                         {"path": "other"}, {"engine": "gaussian"}, {"document": {"data": atoms}}):
+            assert client.post(url, json={**body, **conflict}).status_code == 400
+        record["analysis_id"] = "B"
+        path.write_bytes(b"B")
+        drift = client.post(url, json={**body, "output_path": "new.json"})
+        assert drift.status_code == 400 and not (project.root / "new.json").exists()
