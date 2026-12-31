@@ -3,6 +3,7 @@
 import json
 import math
 from functools import lru_cache
+from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
@@ -496,11 +497,36 @@ def read_band_run(path, request=None, *, parse_eigen=True, fermi_only=False):
     )
 
 
+def _reference_controls(run: Any) -> tuple[float, ...]:
+    """Compare the effective XML settings, including controls recorded only in INCAR."""
+    params = run.parameters
+    requested = getattr(run, "incar", {})
+
+    def control(tag: str, default: float) -> float:
+        return float(params.get(tag, requested.get(tag, default)))
+
+    try:
+        # Active cutoff is often written as ENMAX in the parameters section.
+        cutoff = float(params["ENMAX"]) if "ENMAX" in params else control("ENCUT", 0)
+        controls = (
+            cutoff, control("EFIELD", 0), control("NUPDOWN", -1),
+            control("LMAXMIX", 2) if params.get("LDAU") else 0,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("scf_method_mismatch") from exc
+    if cutoff <= 0 or not all(math.isfinite(value) for value in controls):
+        raise ValueError("scf_method_mismatch")
+    return controls
+
+
 def scf_reference(run, ref):
     from pathlib import Path
 
     import numpy as np
 
+    # ICHARG=12 fixes a superposition of atomic densities, not the SCF CHGCAR.
+    if run.parameters.get("ICHARG") == 12:
+        raise ValueError("atomic_superposition_not_scf_charge")
     parent = read_band_run(Path(ref["path"]), parse_eigen=False, fermi_only=True)
     p = parent.parameters
     if (
@@ -516,7 +542,6 @@ def scf_reference(run, ref):
         "ISPIN",
         "LSORBIT",
         "LNONCOLLINEAR",
-        "ENMAX",
         "GGA",
         "NELECT",
         "LDAU",
@@ -536,6 +561,7 @@ def scf_reference(run, ref):
     if (
         not parent.potcar_symbols
         or parent.potcar_symbols != run.potcar_symbols
+        or _reference_controls(parent) != _reference_controls(run)
         or any(p.get(k) is None or p[k] != run.parameters.get(k) for k in keys)
     ):
         raise ValueError("scf_method_mismatch")
@@ -863,7 +889,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v9"
+                version = "analysis_bands.v10"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

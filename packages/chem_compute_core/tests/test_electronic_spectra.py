@@ -291,6 +291,17 @@ def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="scf_reference_fermi_mismatch"):
         bands.bands(path, item)
     run.parameters["ICHARG"] = 11
+    run.parameters.update(ISPIN=2, NUPDOWN=3)
+    scf.parameters.update(ISPIN=2, NUPDOWN=1)
+    with pytest.raises(ValueError, match="scf_method_mismatch"):
+        bands.scf_reference(run, item["scf"])
+    for settings in (scf.parameters, run.parameters):
+        settings.update(NUPDOWN=1, LDAU=True, LDAUTYPE=2, LDAUL=[2], LDAUU=[4], LDAUJ=[0], LMAXMIX=4)
+    assert bands.scf_reference(run, item["scf"]) == scf.efermi
+    run.parameters["LMAXMIX"] = 2
+    with pytest.raises(ValueError, match="scf_method_mismatch"):
+        bands.scf_reference(run, item["scf"])
+    run.parameters["LMAXMIX"] = 4
     scf.parameters["ENMAX"] = 500
     with pytest.raises(ValueError, match="scf_method"):
         bands.bands(path, item)
@@ -1691,3 +1702,63 @@ def test_spin_constraints_and_mesh_from_xml_followup(tmp_path):
     assert incar["MAGMOM"] == [4, -1] and incar["ISPIN"] == 2
     assert incar["LDAUU"] == [4, 0] and incar["LDAUL"] == [2, -1]
     assert incar["IVDW"] == 11
+
+
+def test_fixed_density_scf_reference_through_compute(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_electronic_adsorption import xml
+
+    def source(name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        return dict(id=name, path=name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    base = xml(["H", "H"], -2, 1)
+    eigen = (
+        '<eigenvalues><array><set><set comment="spin 1">'
+        '<set comment="kpoint 1"><r>1 1</r><r>3 0</r></set>'
+        '<set comment="kpoint 2"><r>0 1</r><r>4 0</r></set>'
+        '</set></set></array></eigenvalues>'
+    )
+    parent = base.replace('name="efermi">0', 'name="efermi">2')
+    band = (
+        base.replace('name="efermi">0', 'name="efermi">7')
+        .replace('name="ICHARG">2', 'name="ICHARG">11')
+        .replace("</parameters>", '<i type="int" name="NBANDS">2</i></parameters>')
+        .replace('name="kpointlist"><v>0 0 0</v>', 'name="kpointlist"><v>0 0 0</v><v>.5 0 0</v>')
+        .replace('name="weights"><v>1</v>', 'name="weights"><v>.5</v><v>.5</v>')
+        .replace("</calculation>", eigen + "</calculation>")
+    )
+
+    def field(text, value):
+        return text.replace(
+            "<incar/>",
+            '<incar><i type="logical" name="LDIPOL">T</i><i type="int" name="IDIPOL">3</i>'
+            f'<i name="EFIELD">{value}</i></incar>',
+        )
+
+    sample = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="scf_fermi")
+    args = sample["arguments"]
+    args["workdir"] = str(tmp_path)
+    samples = args["analysis_batch"]["samples"]
+    row = samples[0]
+    row.update(source("bands.xml", band), scf=source("scf.xml", parent))
+    samples.extend([
+        dict(source("atomic", band.replace('name="ICHARG">11', 'name="ICHARG">12')), scf=row["scf"]),
+        dict(source("field", field(band, 0.2)), scf=source("field-scf", field(parent, 0.1))),
+        dict(source("alias", band), scf=source("alt-scf", parent.replace('name="ENMAX"', 'name="ENCUT"'))),
+        source("unmatched", band),
+    ])
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as server:
+        initialize_mcp(server)
+        result = call_mcp_tool(server, "chem_compute_call_tool", sample, 3)["result"]
+    observed = {r["id"]: r for r in result["records"]}
+    assert observed["bands.xml"]["path_verified"]
+    for key in ("bands.xml", "alias"):
+        assert observed[key]["fermi_ev"] == 2 and observed[key]["edges"]["gap_ev"] == 2
+    assert observed["unmatched"]["edges"]["type"] == "unknown"
+    assert {r["id"]: r["reason"] for r in result["errors"]} == {
+        "atomic": "atomic_superposition_not_scf_charge", "field": "scf_method_mismatch",
+    }
