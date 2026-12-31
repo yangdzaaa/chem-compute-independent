@@ -9,7 +9,7 @@ from chem_compute_core.electrochemistry import nernst_ev_per_ph
 from pydantic import Field
 
 from .kinetic_handoff import Input, Name
-from .kinetic_sweep import SweepPlot, _page_plot, _series_labels
+from .kinetic_sweep import CONTROL_METRICS, SweepPlot, _page_plot, _series_labels, recorded_controls
 
 
 class ProductComparison(Input):
@@ -71,6 +71,17 @@ def recorded_options(page: dict[str, Any]) -> dict[str, Any]:
             option = SweepPlot.model_validate(dict(metric=metric, species=names[0], axis=next(iter(axes))))
             label, unit = option.value_axis()
             metrics[metric] = dict(label=label, unit=unit, species=names[:12], species_count=len(names))
+    for metric in CONTROL_METRICS:
+        pairs = sorted({
+            (species, ts) for row in rows
+            for species, controls in recorded_controls(row["prediction"].get("steady_review", {}), metric).items()
+            for ts, value in controls.items() if value is not None
+        })
+        if axes and pairs:
+            metrics[metric] = dict(
+                unit="dimensionless", pair_count=len(pairs),
+                pairs=[dict(species=name, transition_state=ts) for name, ts in pairs[:12]],
+            )
     return dict(
         scope="recorded_page", status="available" if metrics else "no_recorded_values",
         offset=page["offset"], attempted_conditions=page["attempted_conditions"],
@@ -221,6 +232,7 @@ def recorded_sweep(
     count = sum(len(points) for points in groups.values())
     status = "unavailable" if not count else "partial" if count < total or excluded else "ok"
     plot = SweepPlot(axis=options.axis, metric=options.metric, species=options.species,
+                     transition_state=options.transition_state,
                      products=options.products, electron_equivalents=options.electron_equivalents)
     result = dict(
         **{**plot.model_dump(exclude_none=True), **plot.split_basis()},
@@ -231,7 +243,11 @@ def recorded_sweep(
         series=series, source_ranges=sources, excluded_pages=excluded, missing_ranges=missing,
         failed_indices=failed, conflict_indices=sorted(conflicts), duplicate_indices=sorted(duplicates - conflicts),
     )
-    if options.metric == "net_product_selectivity":
+    if options.metric in CONTROL_METRICS:
+        result["definition"] = "-k_B T d ln(target) / d G_TS; fixed state energies"
+        result["target"] = ("net molar share of reviewed products"
+                            if options.metric == "degree_of_selectivity_control" else "net product rate")
+    if options.metric == "net_product_selectivity" or options.metric in CONTROL_METRICS:
         result["omitted_reasons"] = dict(Counter(r["reason"] for r in ordered if "reason" in r))
     if options.compare:
         result["comparison"] = comparison

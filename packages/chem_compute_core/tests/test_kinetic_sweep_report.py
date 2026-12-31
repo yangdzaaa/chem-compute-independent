@@ -275,3 +275,93 @@ def test_page_options_do_not_infer_unsaved_metrics_or_expand_large_grids():
     coverage = options["metrics"]["coverage"]
     assert coverage["species_count"] == 200 and len(coverage["species"]) < 200
     assert len(json.dumps(options)) < 1024
+
+
+def test_stdio_recorded_controls_from_guide_keep_zero_and_unavailable_distinct(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    numbers = count(2)
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        binding = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, next(numbers))["skill_binding"]
+        entry = Path(binding["root"]) / binding["guide"]
+
+        def guide(*args):
+            cmd = [sys.executable, "-B", str(entry), *args, "--json"]
+            return json.loads(subprocess.check_output(cmd, cwd=tmp_path))
+
+        def invoke(question):
+            hit, = guide("--examples", question, "--limit", "1")
+            assert hit["tool"] == TOOL and hit["server"] == "compute"
+            return guide("--example", hit["id"])["template"]
+
+        batch = invoke("速率控制度")
+        created = call_mcp_tool(server, TOOL, batch, next(numbers))
+        assert created["status"] == "ok", str(created)[:400]
+        request = invoke("已保存的动力学控制度表图")
+        task = request["task"]
+        task["since_token"] = created["snapshot_token"]
+        inspect = task["snapshot_page"]["inspect"]
+        opts = inspect.pop("kinetic_sweep")
+
+        def read():
+            reply = call_mcp_tool(server, TOOL, request, next(numbers))
+            assert reply["solver_invocations"] == reply["snapshot_io"]["written_bytes"] == 0
+            return reply
+
+        choices = read()["kinetic_sweep_options"]["metrics"]
+        rate = "degree_of_rate_control"
+        share = "degree_of_selectivity_control"
+        for metric in (rate, share):
+            assert choices[metric]["pair_count"] == 6
+            assert dict(species="B", transition_state="outC") in choices[metric]["pairs"]
+        inspect["kinetic_sweep"] = opts
+        report = read()["kinetic_sweep"]
+        assert report["status"] == "partial"
+        assert report["value_unit"] == "dimensionless"
+        assert report["omitted_reasons"] == {"net_flux_below_resolution": 2}
+        doc = report["plot"]["document"]
+        assert "outC" in doc["y_axis"]["label"]
+        assert [p["y"] for p in doc["datasets"][0]["points"]] == pytest.approx([-0.5, -0.5])
+        assert doc["datasets"][0]["source"]["point_sources"]["0"]["net_molar_products"] == ["B", "C"]
+        args = dict(operation="from_kinetic_sweep", project_root=str(project), path="controls.csv",
+                    task=task, format="csv")
+        spec = dict(server="visualization", tool="visualization_scientific_plot", arguments=args)
+        call_mcp_tool(server, "chem_compute_call_tool", spec, next(numbers))
+        with (project / "controls.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        assert rows[0]["transition_state"] == "outC" and float(rows[0]["step_ev"]) == 1e-5
+        assert float(rows[0]["value"]) == pytest.approx(-0.5)
+        assert rows[1]["value"] == "" and rows[1]["reason"] == "net_flux_below_resolution"
+        for metric, product, ts, expected in (
+            (share, "B", "in", 0), (rate, "B", "in", 0.5), (rate, "B", "outC", -0.25),
+            (rate, "C", "outC", 0.75), (share, "C", "outC", 0.5),
+        ):
+            opts.update(metric=metric, species=product, transition_state=ts, include_plot=False)
+            table = read()["kinetic_sweep"]["table"]
+            assert [row["value"] for row in table[::2]] == pytest.approx([expected, expected], abs=1e-7)
+            assert all(row["value"] is None for row in table[1::2])
+        opts["transition_state"] = "missing"
+        assert read()["kinetic_sweep"]["usable_conditions"] == 0
+
+
+def test_control_projection_is_specific_to_the_reviewed_target():
+    from chem_compute_campaign.kinetic_sweep import SweepPlot
+
+    metric = "degree_of_rate_control"
+    opts = dict(axis="temperature_k", species="B", metric=metric, transition_state="release")
+    plot = SweepPlot.model_validate(opts).resolved({})
+    review = dict(status="consistent_sampled_endpoints", product="B", step_ev=1e-5,
+                  degree_of_rate_control={"release": -0.2})
+    row = dict(prediction=dict(steady_review=review))
+    assert plot.project(row)["prediction"][metric] == {"B": -0.2}
+    other = plot.model_copy(update={"species": "C"})
+    assert other.project(row)["reason"] == "control_not_recorded_for_product_and_ts"
+    assert plot.project(dict(prediction={}))["reason"] == "steady_review_not_recorded"
+    review["status"] = "unresolved"
+    assert plot.project(row)["reason"] == "steady_review_unresolved"
+    with pytest.raises(ValueError, match="transition_state_required"):
+        plot.model_copy(update={"transition_state": None}).resolved({})
+    with pytest.raises(ValueError, match="product_set_requires"):
+        plot.model_copy(update={"metric": "degree_of_selectivity_control", "products": ["B", "Z"]}).resolved({})

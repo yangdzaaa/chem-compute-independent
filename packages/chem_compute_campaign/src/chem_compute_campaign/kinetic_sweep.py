@@ -61,18 +61,40 @@ class SweepCursor(Input):
         return self
 
 
+RATE_CONTROL = "degree_of_rate_control"
+SELECTIVITY_CONTROL = "degree_of_selectivity_control"
+CONTROL_METRICS = (RATE_CONTROL, SELECTIVITY_CONTROL)
+
+
+def recorded_controls(review: dict[str, Any], metric: str) -> dict[str, dict[str, float]]:
+    """Index measured sensitivities only. A missing perturbation is not zero control."""
+    if review.get("status") != "consistent_sampled_endpoints" or review.get("control_unavailable"):
+        return {}
+    if metric == SELECTIVITY_CONTROL:
+        return {name: values for name, values in review.get(metric, {}).items()
+                if name in review.get("selectivity", {})}
+    rates = dict(review.get("degree_of_product_rate_control", {}))
+    if review.get("product") and review.get(RATE_CONTROL):
+        rates[review["product"]] = review[RATE_CONTROL]
+    return rates
+
+
 class SweepPlot(Input):
     """Editable scatter plot for this page only. Omit failed points, never fill them with zero."""
 
     axis: Literal["potential_v", "ph", "temperature_k"]
     metric: Literal[
         "coverage", "reservoir_production_per_site_s", "reservoir_formation_per_site_s", "net_product_selectivity",
+        "degree_of_rate_control", "degree_of_selectivity_control",
     ]
     species: Name
+    transition_state: Name | None = None
     products: list[Name] | None = None
     electron_equivalents: dict[Name, Positive] | None = None
 
     def resolved(self, context: dict[str, Any]) -> Self:
+        if (self.metric in CONTROL_METRICS) != (self.transition_state is not None):
+            raise ValueError("transition_state_required_only_for_control_metrics")
         if self.metric != "net_product_selectivity":
             if self.products is not None or self.electron_equivalents is not None:
                 raise ValueError("product_set_requires_net_product_selectivity")
@@ -96,6 +118,24 @@ class SweepPlot(Input):
                     electron_equivalents=self.electron_equivalents)
 
     def project(self, row: dict[str, Any]) -> dict[str, Any]:
+        if self.metric in CONTROL_METRICS and self.transition_state and "prediction" in row:
+            prediction = row["prediction"]
+            if self.metric in prediction:  # Already reduced by a read-only snapshot inspection.
+                return row
+            review = prediction.get("steady_review", {})
+            value = recorded_controls(review, self.metric).get(self.species, {}).get(self.transition_state)
+            metadata = dict(review_status=review.get("status"), transition_state=self.transition_state,
+                            step_ev=review.get("step_ev"))
+            if self.metric == SELECTIVITY_CONTROL:
+                metadata["net_molar_products"] = sorted(review.get("selectivity", {}))
+            if value is None:
+                reason = review.get("control_unavailable") or "control_not_recorded_for_product_and_ts"
+                if not review:
+                    reason = "steady_review_not_recorded"
+                elif review.get("status") != "consistent_sampled_endpoints":
+                    reason = "steady_review_" + review.get("status", "unavailable")
+                return dict(row, reason=reason, **metadata)
+            return dict(row, prediction={**prediction, self.metric: {self.species: value}}, **metadata)
         if self.metric != "net_product_selectivity" or not self.products:
             return row
         from .kinetic_product_split import project_split
@@ -103,6 +143,9 @@ class SweepPlot(Input):
         return project_split(row, self.products, self.electron_equivalents)
 
     def value_axis(self) -> tuple[str, str]:
+        if self.metric in CONTROL_METRICS:
+            label = "Net rate control" if self.metric == RATE_CONTROL else "Net molar selectivity control"
+            return f"{label}: {self.transition_state}", "dimensionless"
         if self.metric == "coverage":
             return "Surface amount", "1/reference site"
         if self.metric == "reservoir_formation_per_site_s":

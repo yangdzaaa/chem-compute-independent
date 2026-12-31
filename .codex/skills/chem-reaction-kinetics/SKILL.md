@@ -1149,6 +1149,14 @@ confidence interval. Missing covariance, unrecorded gradients or a changed
 basis retain the change but not a fabricated uncertainty; see
 `comparison.uncertainty_status`.
 
+For **degree of rate control (DRC)** and **degree of selectivity control (DSC)**,
+use [the runnable two-product benchmark](references/product-control.md).
+A saved sweep's `kinetic_sweep_options.metrics` lists up to 12 observed
+`species` and `transition_state` pairs per control metric. Use that pair
+with `degree_of_rate_control` or `degree_of_selectivity_control` in
+`kinetic_sweep` or `page.plot`. No product reweighting. Neither control
+is a thermodynamic limiting step or a proof of steady-state uniqueness.
+
 Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep
