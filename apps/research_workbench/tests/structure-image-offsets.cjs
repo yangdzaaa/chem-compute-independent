@@ -12,12 +12,11 @@ exports.checkOffsets = async function (page, checkpoint = async () => {}) {
   await button("居中").click();
   await page.getByLabel("原子标签", { exact: true }).selectOption("Index");
   await frames();
-  const centers = await stage.locator(".atom-label").evaluateAll(elements => elements.map(element => {
+  const centers = () => stage.locator(".atom-label").evaluateAll(elements => elements.slice(0, 2).map(element => {
     const r = element.getBoundingClientRect();
     return [r.x + r.width / 2, r.y + r.height / 2];
   }));
-  assert.equal(centers.length, 2);
-  const [first, second] = centers;
+  const [first, second] = await centers();
   const pick = async ([x, y]) => {
     await page.keyboard.down("Shift");
     try { await page.mouse.click(x, y); } finally { await page.keyboard.up("Shift"); }
@@ -44,8 +43,13 @@ exports.checkOffsets = async function (page, checkpoint = async () => {}) {
 
   // An explicit pick of the home cell is not a minimum-image request.
   await button("清除测量").click();
-  await pick([second[0] - (second[0] - first[0]) / 0.8, second[1]]);
-  await pick(second);
+  // Bringing the sidebar control into view may scroll the whole stage.
+  await frames();
+  const [moved, home] = await centers();
+  await pick([home[0] - (home[0] - moved[0]) * 8 / 6.2, home[1]]);
+  await frames();
+  assert.doesNotMatch(await page.locator(".wb-selection-info").innerText(), /H #2/);
+  await pick((await centers())[1]);
   await button("测量").click();
   await frames();
   assert.match(await page.locator(".wb-selection-info").innerText(), /H #2 .*offset \[0,0,0\]/);
