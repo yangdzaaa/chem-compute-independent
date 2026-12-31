@@ -1694,6 +1694,88 @@ def test_force_error_rule_counts_independent_sources_and_rejects_split_leaks(key
         record()
 
 
+def test_force_calibration_replay_cannot_create_independent_evidence():
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row.update(force_spread=.2, model_version="v1")
+    row["dft"].update(independent_label=True, observation_id="step-1", artifact_sha256="a" * 64)
+    duplicate = deepcopy(row)
+    duplicate.update(candidate_id="new-name", parent_id="new-parent")
+    duplicate["dft"]["artifact_sha256"] = "A" * 64
+    plan = dict(edges=[.1], holdout_metals=["Cu"], group="all", rule_id="test",
+                min_parents=2, max_component_rmse=.1)
+
+    def audit(*frames):
+        return validate_predictions(dict(frames=list(frames), calibration=plan))["calibration"]
+
+    replay = audit(row, duplicate)
+    assert replay["records"][0]["parents"] == 1
+    assert replay["records"][0]["advice"] is None
+    assert replay["repeated_observations"] == 1
+    excluded = deepcopy(duplicate)
+    excluded["metal"] = "Ag"
+    excluded["dft"]["converged"] = False
+    with pytest.raises(ValueError, match="leakage"):
+        audit(row, excluded)
+    independent = deepcopy(duplicate)
+    independent["dft"]["artifact_sha256"] = "b" * 64
+    assert audit(row, independent)["records"][0]["advice"]
+    independent["parent_id"] = row["parent_id"]
+    independent["ml"]["forces_ev_per_angstrom"] = [[0, 0, 0]] * 3
+    once = audit(row, independent)
+    twice = audit(row, independent, duplicate)
+    assert twice["records"] == once["records"]
+    conflict = deepcopy(duplicate)
+    conflict["force_spread"] = .01
+    with pytest.raises(ValueError, match="calibration_observation_conflict"):
+        audit(row, conflict)
+
+
+def test_endpoint_evidence_counts_once_per_observation_across_aliases_and_models():
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    a = batch()["aligned_frames"][0]
+    a.update(endpoint=True, stable_substrate=[0])
+    a["dft"].update(independent_label=True, observation_id="final", artifact_sha256="c" * 64,
+                    site="top", dissociated=False)
+    a["ml"].update(site="top", dissociated=False)
+    b = deepcopy(a)
+    b.update(candidate_id="recovered", parent_id="renamed")
+    c = deepcopy(a)
+    c["ml"].update(weight_ref="m2", site="bridge")
+
+    def evaluate(*frames):
+        return validate_predictions(dict(frames=list(frames)))
+
+    result = evaluate(a, b, c)
+    assert result["independent_endpoints"]["site_correct"] == {"n": 1, "accuracy": .5}
+    assert result["independent_endpoints"]["dissociated_correct"] == {"n": 1, "accuracy": 1}
+    assert len(result["frames"]) == 3
+    assert evaluate(c, b, a)["independent_endpoints"] == result["independent_endpoints"]
+    first, alias = deepcopy(a), deepcopy(b)
+    first["ml"].update(weight_ref="release", weights_sha256="a" * 64)
+    alias.update(model_version="alias")
+    alias["ml"].update(weight_ref="renamed", weights_sha256="A" * 64)
+    assert evaluate(first, alias, c)["independent_endpoints"] == result["independent_endpoints"]
+    b["ml"]["site"] = "bridge"
+    conflict = evaluate(a, b, c)
+    assert conflict["independent_endpoints"]["site_correct"] == {"n": 0, "accuracy": None}
+    assert conflict["independent_endpoints"]["dissociated_correct"]["n"] == 1
+    assert conflict["endpoint_observations"]["site_correct"]["conflicting"] == 1
+    b["ml"]["site"] = "top"
+    b["dft"]["site"] = "hollow"
+    assert evaluate(c, b)["independent_endpoints"]["site_correct"]["n"] == 0
+    b["dft"]["observation_id"] = "new"
+    assert evaluate(c, b)["independent_endpoints"]["site_correct"]["n"] == 2
+    b["dft"]["observation_id"] = " "
+    bad = evaluate(a, b)
+    assert bad["frames"][1]["reason"] == "invalid_dft_observation_id"
+    assert bad["independent_endpoints"]["site_correct"]["n"] == 1
+    b["dft"].update(observation_id="final", artifact_sha256="invalid")
+    assert evaluate(a, b)["frames"][1]["reason"] == "invalid_dft_artifact_sha256"
+
+
 def test_force_calibration_does_not_pool_incompatible_settings_or_model_weights():
     from chem_compute_ml.dft_validation import validate_predictions
 

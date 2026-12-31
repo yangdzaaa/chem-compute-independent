@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from itertools import accumulate, pairwise
-from math import hypot, isfinite, log, sqrt
+from math import fsum, hypot, isfinite, log, sqrt
 from random import Random
 from statistics import variance
 from types import SimpleNamespace
@@ -1409,6 +1409,21 @@ def _split_id(value: object) -> str:
     return value
 
 
+def _observation_key(dft: Mapping[str, object]) -> str | None:
+    """A frame identifier is local to its artifact, or global if supplied alone."""
+    if "observation_id" not in dft:
+        return None
+    name = dft["observation_id"]
+    if not is_identifier(name):
+        raise ValueError("invalid_dft_observation_id")
+    artifact = dft.get("artifact_sha256")
+    if "artifact_sha256" in dft:
+        if not isinstance(artifact, str) or not re.fullmatch("[0-9a-fA-F]{64}", artifact):
+            raise ValueError("invalid_dft_artifact_sha256")
+        artifact = artifact.lower()
+    return json.dumps([artifact, name])
+
+
 def _calibration_units(rows, held):
     """Link all declared families before filtering missing or failed observations."""
     if not isinstance(held, list):
@@ -1454,6 +1469,7 @@ def _calibration_units(rows, held):
             raise ValueError("holdout_metal_split_leakage")
         units.append(SimpleNamespace(
             parent_id=parent, source_sha256=source, split="test" if metal in metals else "other",
+            dft_observation_key=_observation_key(row["dft"]) if isinstance(row.get("dft"), dict) else None,
             **linked,
         ))
     return zip(units, components(units), strict=True)
@@ -1486,6 +1502,8 @@ def _calibration(rows, frames, plan):
     conditions: dict[tuple[str, str, str | None, str, int], tuple[object, ...]] = {}
     mixed_conditions = set()
     other_metals = set()
+    observed: dict[tuple[str, str], tuple[tuple[object, ...], float, float]] = {}
+    repeated = 0
     for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
         if unit.split != "test":
             other_metals.add(unit.metal)
@@ -1514,7 +1532,7 @@ def _calibration(rows, frames, plan):
         )
         if methods.setdefault(key[:-1], method) != method:
             raise ValueError("calibration_method_conflict")
-        bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
+        rmse = result["groups"][plan["group"]]["component_rmse"]
         if "ml" in row and (
             frame_state_issue(row["ml"], row["dft"])
             or result.get("status", "compared") != "compared"
@@ -1523,6 +1541,18 @@ def _calibration(rows, frames, plan):
         state = tuple(dft.get(field) for field in STATE_FIELDS)
         if conditions.setdefault(key, state) != state:
             mixed_conditions.add(key)
+        if unit.dft_observation_key is not None:
+            # A relabelled replay must not move an observation to a different bin
+            # or alter the mean error of its parent. Check state before deduplication.
+            identity = (key[0], unit.dft_observation_key)
+            value = (key, spread, rmse)
+            if identity in observed:
+                if observed[identity] != value:
+                    raise ValueError("calibration_observation_conflict")
+                repeated += 1
+                continue
+            observed[identity] = value
+        bins[key][parent].append(rmse)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
@@ -1572,10 +1602,62 @@ def _calibration(rows, frames, plan):
         "records": records,
         "holdout_metals": sorted(set(plan["holdout_metals"])),
         "other_metals_in_batch": sorted(other_metals),
+        "repeated_observations": repeated,
         "training_exclusion_verified": False,
         "scope": "Conditional on caller-declared holdout metals and independent labels. No automatic reweighting.",
         "reliability_probability": None,
     }
+
+
+def _endpoint_accuracy(
+    rows: list[dict[str, object]], frames: list[dict[str, object]], metric: str,
+) -> tuple[dict[str, object], dict[str, int]]:
+    """Average distinct models per DFT observation, then weight observations equally."""
+    truth: dict[str, object] = {}
+    votes: dict[str, dict[str, bool]] = defaultdict(dict)
+    conflicts: set[str] = set()
+    unkeyed: list[bool] = []
+    repeated = 0
+    for row, frame in zip(rows, frames, strict=True):
+        answer = frame.get(metric)
+        if not isinstance(answer, bool):
+            continue
+        dft = row["dft"]
+        ml = row["ml"]
+        if not isinstance(dft, dict) or not isinstance(ml, dict):
+            raise ValueError("invalid_comparison_frame")
+        observation = _observation_key(dft)
+        if observation is None:
+            unkeyed.append(answer)
+            continue
+        label = dft[metric.removesuffix("_correct")]
+        if truth.setdefault(observation, label) != label:
+            conflicts.add(observation)
+        digest = ml.get("weights_sha256")
+        # A version label or installation alias does not change the same weights.
+        weights = (
+            ["sha256", digest.lower()]
+            if isinstance(digest, str) and re.fullmatch("[0-9a-fA-F]{64}", digest)
+            else ["reference", ml.get("weight_ref"), row.get("model_version"), digest]
+        )
+        config = ml.get("config_sha256")
+        if isinstance(config, str) and re.fullmatch("[0-9a-fA-F]{64}", config):
+            config = config.lower()
+        model = json.dumps([weights, ml.get("head"), ml.get("model_modal"), config], sort_keys=True)
+        predictions = votes[observation]
+        if model in predictions:
+            if predictions[model] != answer:
+                conflicts.add(observation)
+            else:
+                repeated += 1
+        predictions[model] = answer
+    scores = [sum(v.values()) / len(v) for k, v in votes.items() if k not in conflicts]
+    n = len(scores) + len(unkeyed)
+    return (
+        {"n": n, "accuracy": (fsum(scores) + sum(unkeyed)) / n if n else None},
+        {"observations": len(scores), "unkeyed": len(unkeyed),
+         "repeated": repeated, "conflicting": len(conflicts)},
+    )
 
 
 def validate_predictions(data):
@@ -1585,6 +1667,7 @@ def validate_predictions(data):
             if not isinstance(row, dict):
                 raise ValueError("invalid_comparison_frame")
             metrics = compare_frame(row)
+            _observation_key(row["dft"])
             issue = frame_state_issue(
                 row["ml"], row["dft"], require_metadata=False, endpoint=row.get("endpoint") is True,
             )
@@ -1606,16 +1689,14 @@ def validate_predictions(data):
                 }
             )
     accuracy = {}
+    observations = {}
     for key in ("site_correct", "dissociated_correct"):
-        labels = [r[key] for r in frames if r.get(key) is not None]
-        accuracy[key] = {
-            "n": len(labels),
-            "accuracy": sum(labels) / len(labels) if labels else None,
-        }
+        accuracy[key], observations[key] = _endpoint_accuracy(data.get("frames", []), frames, key)
     return {
         "version": "mlip.dft.v1",
         "frames": frames,
         "independent_endpoints": accuracy,
+        "endpoint_observations": observations,
         "calibration": _calibration(data.get("frames", []), frames, data.get("calibration")),
         "force_unit": "eV/angstrom",
         "screens": [screening(s) for s in data.get("screens", [])],

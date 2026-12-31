@@ -57,7 +57,10 @@ def components(
     groups = DisjointSet(range(len(rows)))
     first: dict[tuple[str, str], int] = {}
     for i, row in enumerate(rows):
-        for field in ("material_id", "parent_id", "rotation_group", "sample_id", "source_sha256"):
+        for field in (
+            "material_id", "parent_id", "rotation_group", "sample_id", "source_sha256",
+            "dft_observation_key",
+        ):
             value = getattr(row, field, None)
             if value is not None:
                 if (

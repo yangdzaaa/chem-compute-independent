@@ -388,6 +388,29 @@ def test_matrix_energy_conflicts_report_partial_and_retain_independent_labels():
     assert partial["validation"]["independent_endpoints"] == valid["validation"]["independent_endpoints"]
 
 
+def test_matrix_replay_conflicts_exclude_only_the_affected_endpoint_metric():
+    from copy import deepcopy
+
+    from _mcp_router_helpers import load_mcp_module
+
+    evaluate = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_campaign_evidence_matrix",
+                            case="independent-endpoint", reference="workflows.md")
+    rows = request["validation"]["frames"]
+    rows.append(deepcopy(rows[0]))
+    rows[1]["candidate_id"] = "copied"
+    verified = evaluate(request)
+    assert verified["status"] == "ok"
+    assert verified["validation"]["endpoint_observations"]["site_correct"]["repeated"] == 1
+    rows[1]["ml"]["site"] = "bridge"
+    conflict = evaluate(request)
+    assert conflict["status"] == "partial"
+    metrics = conflict["validation"]["independent_endpoints"]
+    assert metrics["site_correct"] == {"n": 0, "accuracy": None}
+    assert metrics["dissociated_correct"] == {"n": 1, "accuracy": 1}
+    assert all(r["status"] == "compared" for r in conflict["validation"]["frames"])
+
+
 def test_matrix_preserves_valid_siblings_without_counting_contradictory_acceptance():
     from _mcp_router_helpers import load_mcp_module
 

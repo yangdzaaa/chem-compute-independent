@@ -1989,6 +1989,8 @@ For a second check, change only `dft.energy_kind` to `sigma_zero_energy`. Expect
 
 For force calibration, keep parent IDs, material IDs, rotation groups and sample source hashes consistent. Linked samples count once. Use distinct model versions for distinct weights and compare one DFT setup within each group. Resolve conflicting provenance before requesting advice.
 
+Give each DFT frame a stable `dft.observation_id`. It is global when used alone or local to the 64-digit hexadecimal `dft.artifact_sha256` when both are present. Keep both fields unchanged on replay. Force calibration links these observations across splits. Repeated values count once per model version. Conflicting bins, spreads or errors require checking the source. For endpoint scores, each observation carries equal weight after averaging distinct model votes. Inspect `endpoint_observations` for repeats, legacy rows (`unkeyed`, counted per row) and conflicts. A contradictory label or a changed vote from the same model excludes only that observation from the affected metric. The frame comparisons remain available.
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=independent-endpoint
 {
   "tasks": [],
@@ -1996,7 +1998,7 @@ For force calibration, keep parent IDs, material IDs, rotation groups and sample
     "candidate_id": "ads-01", "endpoint": true, "stable_substrate": [0],
     "atom_map": [0, 1, 2], "geometry_tolerance_angstrom": 0.000001,
     "ml": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2],[0,0,3]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","site":"top","dissociated":false,"dft_settings_hash":"pbe-fixed","dft_single_point_ev":-5,"dft_energy_unit":"eV","dft_energy_kind":"free_energy","dft_energy_reference":"same_cell"},
-    "dft": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,1.9],[0,0,2.9]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe-fixed","energy_ev":-5.1,"energy_unit":"eV","energy_kind":"free_energy","energy_reference":"same_cell","independent_label":true,"site":"top","dissociated":false}
+    "dft": {"observation_id":"example-relaxation:final","geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,1.9],[0,0,2.9]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe-fixed","energy_ev":-5.1,"energy_unit":"eV","energy_kind":"free_energy","energy_reference":"same_cell","independent_label":true,"site":"top","dissociated":false}
   }]}
 }
 ```
