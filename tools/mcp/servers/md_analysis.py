@@ -331,6 +331,7 @@ def tools() -> list[ToolSpec]:
                     "profile_rdf_progress_nm":{**edges,"minItems":2,"maxItems":2,"description":"Two existing shell edges. With saved_profiles pointing to bulk RDF report manifest.json receipts (save_resume_state=true), compare cumulative and per-segment shell g(r) and coordination up to the outer edge. Uses frame or elapsed weighting; never reads trajectories."},
                     "profile_hydrogen_pair":{**indices,"minItems":2,"maxItems":2,"uniqueItems":True,"description":"Zero-based D,H. Pool occupied D-H-A origins over all measured acceptors within each run. Same-acceptor survival and intermittent correlation only. Requires saved lag counts. Alternative to profile_hydrogen_triple."},
                     "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. For multiple triples select one or request profile_hydrogen_pair. All measured triples retained for replay."},
+                    "profile_layer_cn_nm":{**edges,"minItems":2,"maxItems":2,"description":"Compare C-N lateral or clipped slab RDF and coordination in one original surface layer. Requires full layer_rdf_edges_nm observations in fresh or archived profiles."},
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
                     "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -1245,7 +1246,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
     comparison: JsonDict = {
-        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple", "profile_hydrogen_pair", "profile_alignment")
+        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "profile_layer_cn_nm", "single_run_sem", "profile_hydrogen_triple", "profile_hydrogen_pair", "profile_alignment")
         if k in options
     }
     if options.get("detail") == "alignment" and motion:
@@ -1379,7 +1380,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
-            "rdf_sites","rdf_edges_nm","hbonds","orientation","molecule_blocks_sha256",
+            "rdf_sites","rdf_edges_nm","layer_rdf_edges_nm","layer_geometry","hbonds","orientation","molecule_blocks_sha256",
         ) if k in options}
         if options.get("detail") == "hydrogen" and "residence_horizon_ps" in options and "profile_hydrogen_pair" not in comparison:
             comparison["residence_horizon_ps"] = options["residence_horizon_ps"]

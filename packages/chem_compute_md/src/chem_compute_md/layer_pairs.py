@@ -100,6 +100,8 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry,
         edges_nm=r.tolist(),
         geometry=geometry,
         pairs=hist.sum(0).astype(int).tolist(),
+        reference_pairs=ideal.sum(0).tolist(),
+        center_frames=exposure.sum(0)[:, 0].astype(int).tolist(),
         normalization="All same-layer C-N pairs, including intramolecular. Annulus area times sum(C*N/area). Cumulative coordination per observed C. Missing support in any block leaves SEM undefined.",
     )
     if slab:
@@ -118,6 +120,8 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry,
             result["time_rdf"] = nullable(time_hist / time_ideal)
             result["time_coordination"] = nullable(time_hist.cumsum(-1) / time_exposure)
         result["time_center_exposure_ps"] = time_exposure[:, 0].tolist()
+        result["time_pairs_ps"] = time_hist.tolist()
+        result["time_reference_pairs_ps"] = time_ideal.tolist()
         result["time_weighting"] = (
             "left-held pair counts, reference volumes, and carbon exposure over the observed span"
         )

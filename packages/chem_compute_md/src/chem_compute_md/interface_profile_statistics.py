@@ -79,6 +79,23 @@ def capture_profile(
             )
             if k in run
         }
+        if edges is not None and run.get("layer_CN"):
+            row["layer_CN"] = {
+                k: v
+                for k, v in run["layer_CN"].items()
+                if k
+                in (
+                    "edges_nm",
+                    "geometry",
+                    "normalization",
+                    "pairs",
+                    "reference_pairs",
+                    "center_frames",
+                    "time_center_exposure_ps",
+                    "time_pairs_ps",
+                    "time_reference_pairs_ps",
+                )
+            }
         if edges is not None and run.get("transport"):
             from .msd_region_profile import region_archive
 
@@ -390,6 +407,7 @@ def summarize(
                     "N",
                     "block_msd",
                     "transport",
+                    "layer_CN",
                     "rdf",
                     "hydrogen_residence",
                     "hydrogen_entry_follow_up",
@@ -464,3 +482,60 @@ def summarize(
             integrated_atoms_nm2=float(density @ np.diff(target)),
         )
     return summary
+
+
+def layer_cn(profile: Record, range_nm: list[float], weighting: str) -> Record:
+    """Read lateral annuli or clipped 3D shells, never a bulk RDF denominator."""
+    from .layer_pairs import nullable
+
+    layers = profile.get("edges_nm", [])
+    if len(range_nm) != 2 or range_nm[0] not in layers:
+        raise ValueError("layer C-N requires one original surface layer")
+    i = layers.index(range_nm[0])
+    if layers[i : i + 2] != range_nm:
+        raise ValueError("cannot merge or split surface layers for layer C-N")
+    runs = profile["replicas"]
+    source = runs[0].get("layer_CN")
+    if not source or source["geometry"] not in ("slab", "lateral"):
+        raise ValueError("need archived layer_rdf_edges_nm statistics")
+    edges = _grid(source["edges_nm"])
+    bins = len(edges) - 1
+    curves = []
+    elapsed = weighting == "elapsed"
+    for run in runs:
+        data = run["layer_CN"]
+        if any(data[k] != source[k] for k in ("edges_nm", "geometry")) or edges[0] != 0:
+            raise ValueError("layer C-N geometry or radial edges differ within condition")
+        num, den, cen = (
+            ("time_pairs_ps", "time_reference_pairs_ps", "time_center_exposure_ps")
+            if elapsed
+            else ("pairs", "reference_pairs", "center_frames")
+        )
+        if any(key not in data for key in (num, den, cen)):
+            raise ValueError("layer C-N missing pair and center exposure for requested weighting")
+        pairs = _vector(data[num][i], bins)
+        ideal = _vector(data[den][i], bins)
+        center = _vector(data[cen], len(layers) - 1)[i]
+        if ((ideal == 0) & (pairs > 0)).any() or (not center and ideal.any()):
+            raise ValueError("layer C-N counts without reference exposure")
+        with np.errstate(invalid="ignore"):
+            curves.append((pairs / ideal, pairs.cumsum() / center))
+    result: Record = dict(
+        detail="rdf",
+        weighting=weighting,
+        replica_count=len(runs),
+        geometry=source["geometry"],
+        layer_nm=range_nm,
+        upper_inclusive=i + 2 == len(layers),
+        edges_nm=edges.tolist(),
+        normalization=source["normalization"],
+    )
+    for key, values in zip(("g_r", "coordination"), zip(*curves, strict=True), strict=True):
+        result[key] = dict(
+            mean=nullable(np.mean(values, axis=0)),
+            sem_kind="replica" if len(values) > 1 else "unavailable",
+            sem=nullable(np.std(values, axis=0, ddof=1) / np.sqrt(len(values)))
+            if len(values) > 1
+            else [None] * bins,
+        )
+    return result

@@ -320,10 +320,13 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
                 ),
             )
         )
+    layer = rows[0].get("layer_nm") if radial else None
     return ScientificPlot.model_validate(
         dict(
-            figure_id=f"rdf-{key}" if radial else f"density-{key}",
-            title=f"{y_label} ({rows[0]['weighting']})"
+            figure_id=f"layer-cn-{key}" if layer else f"rdf-{key}" if radial else f"density-{key}",
+            title=f"C-N {rows[0]['geometry']} {layer[0]:g} to {layer[1]:g} nm: {y_label} ({rows[0]['weighting']})"
+            if layer
+            else f"{y_label} ({rows[0]['weighting']})"
             if radial or charge
             else f"{key} atomic concentration ({rows[0]['weighting']})",
             x_axis=dict(
@@ -472,6 +475,11 @@ def _csv(rows: list[Record]) -> bytes:
                 "coordination_at_right",
                 "coordination_sem",
                 "sem_kind",
+                *(
+                    ["geometry", "layer_left_nm", "layer_right_nm", "upper_inclusive"]
+                    if "layer_nm" in rows[0]
+                    else []
+                ),
             ]
         )
         for row in rows:
@@ -492,6 +500,11 @@ def _csv(rows: list[Record]) -> bytes:
                         cn["mean"][j],
                         cn["sem"][j],
                         g["sem_kind"],
+                        *(
+                            [row["geometry"], *row["layer_nm"], row["upper_inclusive"]]
+                            if "layer_nm" in row
+                            else []
+                        ),
                     ]
                 )
         return stream.getvalue().encode()
@@ -548,6 +561,7 @@ def compare_profiles(
     msd_comparison: Record | None = None,
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
+    profile_layer_cn_nm: list[float] | None = None,
     profile_hydrogen_triple: list[int] | None = None,
     profile_hydrogen_pair: list[int] | None = None,
     residence_horizon_ps: float | None = None,
@@ -606,6 +620,17 @@ def compare_profiles(
                 profile_hydrogen_triple,
                 profile_hydrogen_pair,
             )
+            if profile_layer_cn_nm is not None:
+                from .interface_profile_statistics import layer_cn
+
+                measured = layer_cn(profile, profile_layer_cn_nm, profile_weighting)
+                if rows and any(
+                    rows[0]["layer_CN"][k] != measured[k] for k in ("geometry", "upper_inclusive")
+                ):
+                    raise ValueError(
+                        "cannot mix layer C-N geometries or upper boundary conventions"
+                    )
+                row["layer_CN"] = measured
             if residence_horizon_ps is not None:
                 from .hydrogen_profile import replay_horizon
 
@@ -747,6 +772,26 @@ def compare_profiles(
             files.extend(hydrogen_files(rows, pair_runs))
         elif not (motion_only or alignment_only):
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
+        if profile_layer_cn_nm is not None:
+            layers = [
+                dict(
+                    row["layer_CN"],
+                    **{k: row[k] for k in ("label", "profile_file", "profile_sha256")},
+                )
+                for row in rows
+            ]
+            files.append(("layer-cn.csv", _csv(layers)))
+            for key in ("g_r", "coordination"):
+                if not any(y is not None for layer in layers for y in layer[key]["mean"]):
+                    continue
+                slug = "layer-cn-" + key
+                plot = _plot(layers, key)
+                files.extend(
+                    [
+                        (slug + ".plot.json", plot.model_dump_json().encode()),
+                        (slug + ".png", render_plot(plot, dpi=160)),
+                    ]
+                )
         if any("charge_scope" in row for row in rows):
             from .charge_archive import files as charge_files
 
