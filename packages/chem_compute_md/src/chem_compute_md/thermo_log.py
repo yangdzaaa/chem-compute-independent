@@ -14,11 +14,18 @@ ENGINE_ERROR = re.compile(
 )
 
 
-def _conversion(column: str, style: str) -> tuple[str, float]:
+def _conversion(column: str, style: str, *, periodic_3d: bool = False) -> tuple[str, float]:
     if style not in ("real", "metal"):
         raise ValueError("unsupported LAMMPS unit style")
     if column in ("TotEng", "PotEng", "KinEng", "E_pair", "E_mol"):
         return ("kJ/mol", 4.184 if style == "real" else 96.48533212331)
+    if column in ("Volume", "Density"):
+        if not periodic_3d:
+            raise ValueError(
+                "require a checked periodic 3D LAMMPS data project for Volume or Density"
+            )
+        # LAMMPS real and metal use angstrom^3 and g/cm^3 in three dimensions.
+        return ("nm^3", 0.001) if column == "Volume" else ("kg/m^3", 1000.0)
     if column == "Press":
         return ("bar", 1.01325 if style == "real" else 1.0)
     if column == "Temp":
@@ -35,6 +42,8 @@ def thermo_runs(
     style: str | None = None,
     continuous: bool = False,
     *,
+    periodic_3d: bool = False,
+    production_blocks: int | None = None,
     tables: list[Any] | None = None,
     dt: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -59,6 +68,8 @@ def thermo_runs(
                     raise ValueError("unmatched LAMMPS thermo run end")
                 pending = False
             words = line.split()
+            if periodic_3d and words[:1] == ["dimension"] and words[1:2] != ["3"]:
+                raise ValueError("LAMMPS dimension conflicts with project")
             if style and words[:1] == ["units"] and words[1:2] != [style]:
                 raise ValueError("LAMMPS unit declaration conflicts with log")
             if (
@@ -72,15 +83,26 @@ def thermo_runs(
     if pending:
         raise ValueError("incomplete final LAMMPS thermo run")
     result: list[dict[str, Any]] = []
-    for table in parse_lammps_log(str(path)):
-        if table.empty or "Step" not in table or column not in table:
+    blocks = parse_lammps_log(str(path))
+    for index, table in enumerate(blocks):
+        if table.empty or "Step" not in table:
             raise ValueError("missing thermo data")
-        values = table[column].to_numpy(dtype=float)
         steps = table.Step.to_numpy(dtype=float)
-        if not np.isfinite([steps, values]).all() or np.any(np.diff(steps) <= 0):
+        if not np.isfinite(steps).all() or np.any(np.diff(steps) <= 0):
             raise ValueError("nonfinite thermo or non-increasing steps")
         if not np.equal(steps, np.trunc(steps)).all():
             raise ValueError("non-integer thermo step")
+        # Initial minimization / warm-up can use a different thermo_style.
+        # Never skip a checked production block missing its requested field.
+        if production_blocks and index < len(blocks) - production_blocks and column not in table:
+            if tables is not None:
+                tables.append(table)
+            continue
+        if column not in table:
+            raise ValueError("missing thermo data")
+        values = table[column].to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError("nonfinite thermo or non-increasing steps")
         extra: dict[str, Any] = {}
         if tables is not None:
             tables.append(table)
@@ -91,7 +113,9 @@ def thermo_runs(
                 raise ValueError("inconsistent restart boundary for " + column)
             extra["shared_boundary"] = True
         if style:
-            unit, factor = _conversion(column, style)
+            unit, factor = _conversion(column, style, periodic_3d=periodic_3d)
+            if column in ("Volume", "Density") and np.any(values <= 0):
+                raise ValueError("require positive LAMMPS Volume or Density")
             extra["converted"] = dict(
                 unit=unit,
                 mean=float(values.mean() * factor),

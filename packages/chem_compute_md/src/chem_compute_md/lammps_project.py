@@ -474,7 +474,14 @@ class LammpsProjectEngine(NativeProjectEngine):
         from chem_compute_md.lammps_thermo import thermo_inputs
 
         handoff = thermo_inputs(workdir, observation, column)
-        runs = thermo_runs(workdir / "log.lammps", column, observation["last_step"], style)
+        runs = thermo_runs(
+            workdir / "log.lammps",
+            column,
+            observation["last_step"],
+            style,
+            periodic_3d=bool(handoff and handoff["lammps_production"]["periodic_3d"]),
+            production_blocks=len(handoff["lammps_production"]["per_atom"]) if handoff else None,
+        )
         if handoff and handoff != thermo_inputs(workdir, observation, column):
             raise ValueError("LAMMPS log changed during analysis")
         trajectory = workdir / observation["trajectory"]

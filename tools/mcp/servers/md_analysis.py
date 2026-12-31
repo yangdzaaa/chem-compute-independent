@@ -137,6 +137,7 @@ def tools() -> list[ToolSpec]:
         "stage_steps":{"type":"array","minItems":2,"items":{"type":"integer","minimum":0}},
         "per_atom":{"type":"array","minItems":1,"items":{"type":"boolean"}},
         "restart":{"type":"boolean"},
+        "periodic_3d":{"type":"boolean"},
         "fixed_cell":{"type":"boolean"},
         "deck_sha256":digest, "log_sha256":digest, "manifest_sha256":digest,
     },required=["units","dt","stage_steps","per_atom","restart","deck_sha256","log_sha256","manifest_sha256"])
@@ -612,7 +613,7 @@ def tools() -> list[ToolSpec]:
                         "path":{"type":"string","minLength":1},"expected_sha256":digest,
                         "source_edr_sha256":digest | {"description":"Optional upstream EDR digest from analysis_result.thermo_inputs. Requires expected_sha256 for the local XVG. EDR not read locally."},
                     },required=["path"]),"description":"One trajectory of ordered gmx energy Grace XVGs relative to path (project root). Exact column legend: Temperature, Pressure, Volume, Density, Potential, Kinetic-En., Total-Energy, Conserved-En. or Enthalpy. Use a single physical unit per file. One identical boundary observation allowed."},
-                    "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press or a supported energy column."},
+                    "lammps_production":lammps_production | {"description":"Use thermo_inputs from project analysis. Checks log.lammps under path, retains dump-covered stages and uses the prepared real/metal clock. Use Temp, Press, a supported energy column or (periodic 3D read_data only) Density or Volume."},
                     "lammps_restarts":lammps_restarts,
                     "production_start_ps":{"type":"number","minimum":0,"description":"OpenMM, LAMMPS or GROMACS project only. Inclusive absolute simulation time, not elapsed production time."},
                     "lammps_final_step": {"type": "integer", "minimum": 0},

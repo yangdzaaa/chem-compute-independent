@@ -35,11 +35,17 @@ def _project(
     norm=False,
     column="Press",
     first_step=None,
+    cell=False,
 ):
     root.mkdir()
     dt = 1.25 if units == "real" else 0.00125
     deck = DECK.replace("units real", f"units {units}").replace("timestep 1", f"timestep {dt}")
     deck = deck.replace("thermo 10", "thermo 10\nthermo_style custom step time press etotal")
+    if cell:
+        deck = deck.replace("nvt temp 300 300 100", "npt temp 300 300 100 iso 1 1 1000")
+        deck = deck.replace(
+            "run 180", "thermo_style custom step time press etotal vol density\nrun 180"
+        )
     if shear:
         deck = deck.replace("press etotal", "press etotal pyz pxy vol pxz")
     if shear == "barostat":
@@ -61,6 +67,8 @@ def _project(
     text = f"units {units}\ntimestep {dt}\n"
     for lo, hi in blocks:
         text += "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Time Press TotEng\n"
+        if cell and lo >= 20:
+            text = text.rstrip() + " Volume Density\n"
         if shear:
             text = text.rstrip() + " Pyz Pxy Volume Pxz\n"
         for step in range(lo, hi + 1, 10):
@@ -69,6 +77,9 @@ def _project(
             time = step * dt + (dt if clock_error and step == 310 else 0)
             press = _pressure(step) + (10 if mismatch and step == start else 0)
             text += f"{step} {time} {press} {-step / 100}"
+            if cell and lo >= 20:
+                vol = 8000 + step * 4
+                text += f" {vol} {2 * 39.95 / 6.02214076e23 / (vol * 1e-24)}"
             if shear:
                 xy, xz, yz = _shear(step)
                 if shear == "boundary" and step == start:
@@ -273,3 +284,61 @@ def test_shear_requires_fixed_volume_and_matching_continuations(tmp_path):
     measured, meta = load(_project(tmp_path / "metal", restart=True, shear=True, units="metal"))
     assert meta["pressure_to_bar"] == 1 and meta["volume_nm3"] == 8
     np.testing.assert_allclose(measured["observable"], _shear(np.arange(200, 441, 10)).T)
+
+
+def test_lammps_3d_cell_recovery(tmp_path, monkeypatch):
+    from chem_compute_md.thermo_log import thermo_runs
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(args):
+        reply = chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_energy_table", arguments=args)
+        )
+        assert reply["status"] == "ok", str(reply)[:450]
+        return reply["result"]
+
+    saved = []
+    vol = (8000 + np.arange(20, 201, 10) * 4) * 1e-30
+    rho = 2 * 39.95 * 1e-3 / 6.02214076e23 / vol
+    for units in ("real", "metal"):
+        root = tmp_path / units
+        source = _project(root, units=units, column="Density", cell=True)
+        assert source["lammps_production"]["periodic_3d"]
+        density = call(source | dict(execute=True, thermo_report=dict(destination="density")))
+        volume = call(source | dict(column="Volume"))
+        assert density["unit"] == "kg/m^3" and density["mean"] == pytest.approx(rho.mean())
+        assert volume["unit"] == "nm^3" and volume["mean"] == pytest.approx(vol.mean() * 1e27)
+        assert density["lammps_runs"][0]["excluded_initial_blocks"] == 1
+        saved.append(
+            dict(
+                path=f"{units}/density/manifest.json",
+                label=units,
+                sha256=density["report"]["manifest_sha256"],
+            )
+        )
+        log = root / "log.lammps"
+        with pytest.raises(ValueError, match="periodic 3D"):
+            thermo_runs(log, "Density", 200, units, production_blocks=1)
+        original = log.read_text()
+        log.write_text(original.replace(" Volume Density", " Volume Missing"))
+        with pytest.raises(ValueError, match="missing thermo data"):
+            thermo_runs(log, "Density", 200, units, production_blocks=1, periodic_3d=True)
+        log.write_text("dimension 2\n" + original)
+        with pytest.raises(ValueError, match="dimension"):
+            thermo_runs(log, "Density", 200, units, production_blocks=1, periodic_3d=True)
+        log.unlink()
+    offline = call(
+        dict(
+            path=str(tmp_path),
+            column="density_kg_m3",
+            thermo_saved=saved,
+            thermo_window_ps=[0.05, 0.2],
+        )
+    )
+    assert [r["mean"] for r in offline["series"]] == pytest.approx([rho[2:15].mean()] * 2)
+    restart = _project(tmp_path / "restart", restart=True, shear=True)
+    with pytest.raises(ValueError, match="periodic 3D"):
+        _read(restart | dict(column="Volume"))

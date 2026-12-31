@@ -43,6 +43,9 @@ def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None
         stage_steps=[native["first_step"], *(r["end_step"] for r in stages)],
         per_atom=[r["thermo_per_atom"] for r in stages],
         restart=plan["restart_input"],
+        # The supported read_data deck excludes dimension overrides. A binary
+        # restart, however, restores its own dimensionality and boundaries.
+        periodic_3d=not plan["restart_input"] and plan.get("native_trajectory_compatible") is True,
         fixed_cell=all(
             fix["style"] not in ("npt", "nph") for stage in stages for fix in stage["integrators"]
         ),
@@ -70,7 +73,8 @@ def _observations(
     primary = sources[0][1]
     dt, units = float(primary["dt"]), primary["units"]
     dt_ps = dt * _conversion("Time", units)[1]
-    unit, factor = _conversion(column, units)
+    periodic_3d = all(r.get("periodic_3d") is True and not r["restart"] for _, r in sources)
+    unit, factor = _conversion(column, units, periodic_3d=periodic_3d)
     basis = primary["per_atom"][0] if unit == "kJ/mol" else None
     chunks = []
     stages = []
@@ -95,7 +99,16 @@ def _observations(
         ):
             raise ValueError("inconsistent LAMMPS normalization across production stages")
         tables: list[Any] = []
-        thermo_runs(path, column, grid[-1], units, tables=tables, dt=dt)
+        thermo_runs(
+            path,
+            column,
+            grid[-1],
+            units,
+            periodic_3d=periodic_3d,
+            tables=tables,
+            dt=dt,
+            production_blocks=count,
+        )
         if _sha(path) != contract["log_sha256"] or len(tables) < count:
             raise ValueError("LAMMPS production runs missing or changed")
         receipts.append(dict(**receipt, excluded_initial_blocks=len(tables) - count))
@@ -107,12 +120,12 @@ def _observations(
                 raise ValueError(
                     "LAMMPS shear requires Pxy, Pxz, Pyz and Volume on every production row"
                 )
-            if extra and any(
+            if any(
                 name.startswith(key + ".") and name[len(key) + 1 :].isdigit()
-                for key in extra
+                for key in (column, *extra)
                 for name in table.columns
             ):
-                raise ValueError("ambiguous duplicate pressure or volume columns")
+                raise ValueError("ambiguous duplicate pressure or volume columns or selected field")
             values = table[[column, *extra]].to_numpy(dtype=float)
             if values.shape != (len(steps), 1 + len(extra)) or not np.isfinite(values).all():
                 raise ValueError("missing or ambiguous LAMMPS thermo measurements")

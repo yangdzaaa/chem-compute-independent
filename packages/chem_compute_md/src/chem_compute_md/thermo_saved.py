@@ -29,9 +29,14 @@ _FIELDS = {
         "lammps": ("Temp", "K"),
         "gromacs": ("Temperature", "K"),
     },
-    "volume_nm3": {"openmm": ("volume_nm3", "nm³"), "gromacs": ("Volume", "nm^3")},
+    "volume_nm3": {
+        "openmm": ("volume_nm3", "nm³"),
+        "gromacs": ("Volume", "nm^3"),
+        "lammps": ("Volume", "nm^3"),
+    },
     "density_kg_m3": {
         "gromacs": ("Density", "kg/m^3"),
+        "lammps": ("Density", "kg/m^3"),
         "openmm": ("density_kg_m3", "kg/m^3"),
     },
 }

@@ -1075,7 +1075,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### 比较已保存的生产时序报告
 
-没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3`（OpenMM、GROMACS）和 `density_kg_m3`（OpenMM、GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。
+没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3` 和 `density_kg_m3`（OpenMM、LAMMPS、GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。
 
 读 `series` 中每条时序的原始时窗、均值、有效样本数和考虑自相关的均值标准误；缺估计不是零。加 `"execute":true,"thermo_report":{"destination":"contrast"}` 写出逐条 `means.csv`、可编辑散点与 PNG，同一组各点横向错开以免遮挡，误差棒仅表示该条时序的标准误。`conditions` 给原报告均值和对首份报告的描述性差值；OpenMM 原报告中的跨种子标准误单列。不同时间窗可来自同一轨迹，不能计作独立重复，不能重切时窗、合并样本或由差值断言显著。核对系综、体系大小及引擎的压力与温度定义。
 
@@ -1094,6 +1094,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 已准备并回收日志的线性 LAMMPS 项目，可把分析结果里的 `thermo_inputs` 整体传给 `md_analysis_energy_table`。只读各运行目录的 `log.lammps`，核对文件摘要与准备时记录的时间步、单位、阶段范围；不重读 dump 或重启二进制。旧版没有分阶段归一方式记录的准备计划不会生成交接参数。没有交接记录时仍可用 `lammps_final_step`、`lammps_units` 单独检查日志分段均值；不能由 dump 输出间隔反推积分步长。另核对 stdout 和 stderr 中有无引擎错误。
 
 - 只拼接声明 dump 后的各个 run，排除此前的最小化、预热。若后续项目明确从 restart 续算，把各自的 `thermo_inputs` 按顺序放进首份请求的 `lammps_restarts`（最多再接 15 份，所有日志共不超过 32 MiB）。各段选同一列 `column`，例如 `Press`、`Temp` 或 `TotEng`。要求同一单位制、固定积分步长、阶段端点吻合且相邻边界实测值一致，公共端点只计一次。无法核对时分开分析；边界一致不证明重启链真实连续，也不构成独立副本。
+- 三维全周期 `read_data` 项目，可在 `thermo_style custom step time temp vol density` 记录整盒体积和密度。使用含 `periodic_3d=true` 的交接参数，取 `column=Volume`（Å³ 转 nm³）或 `Density`（g/cm³ 转 kg/m³）。仅用实际日志中的测量值，不从平均体积倒算。二进制 restart 可恢复不同维度，裸日志、未核定维度或非周期边界不提供此换算。
 - 使用原始整数步号，零步对应 0 ps，`real` 积分步长按 fs、`metal` 按 ps。可传绝对 `production_start_ps`（含端点）。压强换算为 bar，温度 K，能量 kJ/mol，保留是否按原子归一。均值按实测行等权；非均匀时钟不给等间隔采样诊断，不补点。
 - 默认只读。额外给 `"execute":true,"thermo_report":{"destination":"review"}` 才写入首份运行目录下的新目录。查看 `dynamics.csv` 的原值、换算值、`selected` 与阶段号，和 `analysis.json` 的 `stages`（零基对应日志和原表序号）。`thermo.plot.json`、`thermo.png` 显示选中记录，非均匀时只画散点；超 1024 点时仅显示首尾和分组极值，CSV 与统计仍使用原始记录。
 
