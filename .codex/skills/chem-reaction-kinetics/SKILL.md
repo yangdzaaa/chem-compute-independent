@@ -594,7 +594,7 @@ Use `rate_study.advance_samples` to advance a subset while retaining other sampl
 
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
-## Candidate-specific CHE coverage and product selectivity
+## Candidate-specific CHE coverage and product selectivity · 吸附自由能接入动力学网格
 
 First run `adsorption-backfill` in the [electrocatalysis Skill](../chem-electrocatalysis/SKILL.md).
 Replace the empty `periodic_state.free_energy` below with its complete returned object. In a
@@ -604,6 +604,28 @@ temperature, reference and method on each link. A single signed state supplies t
 `g_ev` before evaluating the grid. Static energies, reference coefficients and hashes are checked
 again. An explicit potential-response grid or replacement temperature energies would overwrite
 this input and are rejected.
+
+**从 VASP 静态与振动自由能复用动力学参数** · For a stored `periodic_review`
+parent, append only a new open network in `changes` with the saved
+`since_token`, matching `depends_on` and `reference_from_task_id`.
+For the synthetic `archived-static-path` table (with separately checked
+trajectory identity for both states), select only H* by replacing
+`handoff.periodic_state` with `{"system_ref":"surface","selected_species":["H*"]}`.
+Remove the H* species entry and its missing energy. Static bonds and local
+frequencies alone cannot establish trajectory identity.
+
+If **all** model energies and barriers use exactly the selected rows'
+temperature, unit, method and standard state, set
+`handoff.inherit_periodic_context=true` and omit `temperature_k`, `unit`,
+`method_profile` and `reference_state` from species and steps. Keep
+independently established barriers, reservoirs, activities, composition,
+initial state and evidence. Never use this option to convert units.
+The CHE block may omit `temperature_k`; with a signed CHE profile also
+omit `reference_ref`, `ph_reference` and the **pair** `potential_reference_v`
+and `convention.potential_reference_scale`. These come from the reference,
+not a shifted path point. Still specify target scale, voltage, pH, transfer
+coefficients and sweep. Check the resolved `condition_context`
+and returned reference before comparing models.
 
 For a signed state with an explicit `energy_kind`, use `gibbs` only after checking
 the thermal terms at the network temperature. Put `total_energy` or `e_0_energy`
@@ -775,8 +797,9 @@ A list in `periodic_state.species` selects the full set of surface rows in the
 receipt by name, not by row number. This lets you omit those species from
 `handoff.species`. The solver uses their checked formula, site counts, charge,
 method, temperature, reference and `delta_g_ev`. Keep independent barriers,
-reservoirs and initial populations in the network. To use only a subset, build a
-receipt for just those states, not a mix of competing calculations and past attempts.
+reservoirs and initial populations in the network. To use only a subset of a checked table, use
+`periodic_state.selected_species` instead of `species`; omit unselected
+alternatives from the network.
 
 For a synthetic check, copy H* in `adsorption-backfill` as H_bridge*. Change both
 state IDs (row and adsorbed point), set the new adsorbed energy to −115.87 eV,

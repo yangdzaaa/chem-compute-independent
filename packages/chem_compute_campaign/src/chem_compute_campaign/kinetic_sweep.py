@@ -221,6 +221,9 @@ class SweepNetwork(OpenNetwork):
     system_ref, a complete free_energy receipt and species (one name, or a
     list matching all its surface states). List mode can supply absent surface
     records. Use reference rows, not shifted plot energies; omit bound g_ev.
+    Set handoff.inherit_periodic_context=true to declare all species and steps
+    share their unit, method, reference and temperature. A signed CHE profile
+    can also supply the reference origin; target conditions remain explicit.
     A step may obtain forward_barrier_ev from the same reviewed
     steps[].neb handoff as a single condition, before schema validation.
     """

@@ -331,6 +331,45 @@ def _check_che_origin(
         raise ValueError("periodic_che_reference_mismatch")
 
 
+def _inherit_periodic_context(
+    request: dict[str, object], states: Mapping[str, dict[str, object]], receipt: dict[str, object],
+) -> None:
+    """Apply a user-declared common context, not model parameters or plotted CHE values."""
+    from .open_kinetics import Context
+
+    first = next(iter(states.values()))
+    common = {key: first[key] for key in Context.model_fields}
+
+    def apply(entry: dict[str, object]) -> dict[str, object]:
+        if any(key in entry and not same_evidence_value(entry[key], value) for key, value in common.items()):
+            raise ValueError("periodic_species_or_reference_mismatch")
+        return {**common, **entry}
+
+    for state in states.values():
+        apply(state)
+    species, steps = request["species"], request["steps"]
+    if request.get("model") != "open" or not isinstance(species, dict) or not isinstance(steps, list):
+        raise ValueError("shared_periodic_context_requires_open_network")
+    request["species"] = {name: apply(record) for name, record in species.items()}
+    request["steps"] = [apply(step) for step in steps]
+    che = request.get("che")
+    if isinstance(che, dict):
+        che = {"temperature_k": common["temperature_k"], **che}
+        profile = receipt.get("che_profile")
+        if isinstance(profile, dict):
+            origin = profile["reference"]
+            che.setdefault("reference_ref", profile["reference_ref"])
+            che.setdefault("ph_reference", origin["ph"])
+            # An explicit pair may already represent this origin in another
+            # scale. Never combine half of it with a different receipt scale.
+            convention = che.get("convention")
+            if (isinstance(convention, dict) and "potential_reference_scale" not in convention
+                    and "potential_reference_v" not in che):
+                che["convention"] = dict(convention, potential_reference_scale=origin["scale"])
+                che["potential_reference_v"] = origin["potential_v"]
+        request["che"] = che
+
+
 def _bind_signed_state(
     request: dict[str, object], binding: dict[str, object]
 ) -> tuple[dict[str, object], dict[str, object]]:
@@ -364,6 +403,15 @@ def _bind_signed_state(
         if (states.keys() - set(names)) & network.keys():
             raise ValueError("unselected_periodic_species_in_network")
         states = {name: states[name] for name in names}
+    request = dict(request)
+    inherit = request.pop("inherit_periodic_context", False)
+    if type(inherit) is not bool:
+        raise ValueError("inherit_periodic_context_requires_boolean")
+    if inherit:
+        _inherit_periodic_context(request, states, receipt)
+        network = request["species"]
+        if not isinstance(network, dict):
+            raise ValueError("periodic_species_or_reference_mismatch")
     sweep = request.get("condition_sweep", {})
     if "potential_response" in request or not isinstance(sweep, dict) or sweep.get("temperatures"):
         raise ValueError("periodic_free_energy_override")
