@@ -1259,6 +1259,14 @@ def _dataset_rows(entries, split):
     return {key: entry for key, entry in entries.items() if entry["frame"]["split"] == split}
 
 
+def _reference_context(frame):
+    # Dataset revisions enforce a common label lineage across all active shards.
+    source = frame["source"]
+    return {field: source.get(field) for field in (
+        "energy_kind", "energy_reference", "method_ref", "electronic_state",
+    )}
+
+
 def _dataset_page(request, revision, directory):
     export = request.section in {"dataset_export", "dataset_prediction_errors"}
     mace_export = request.section in {"dataset_mace_extxyz", "dataset_prediction_extxyz"}
@@ -1302,6 +1310,7 @@ def _dataset_page(request, revision, directory):
             split=request.dataset_split,
             extxyz=extxyz,
             extxyz_sha256=_file_sha(extxyz.encode()),
+            reference_context=_reference_context(entries[frame_ids[0]]["frame"]) if frame_ids else None,
             missing_stress_frames=missing_stress,
             units={"energy": "eV", "force": "eV/angstrom", "stress": "eV/angstrom^3"},
             stress_sign="tensile_positive",
@@ -1397,6 +1406,7 @@ def _dataset_detail(project, scope, request, revision):
 
                 if not page["items"]:
                     raise MlpError("empty_prediction_page")
+                page["reference_context"] = _reference_context(page["items"][0]["frame"])
                 reports = {}
                 for role in ("predictions", "baseline"):
                     ref = getattr(request, role)
@@ -1563,8 +1573,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
-            # Earlier receipts may predate SCF, unit and AIMD binding checks.
-            request_data["ase_label_revision"] = 5
+            # Earlier receipts may predate unit, electronic state and AIMD binding checks.
+            request_data["ase_label_revision"] = 6
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

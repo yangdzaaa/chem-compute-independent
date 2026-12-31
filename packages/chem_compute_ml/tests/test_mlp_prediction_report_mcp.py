@@ -82,6 +82,11 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         page = ml(template)["value"]
         assert not page["labels_included"] and page["total"] == 3 and page["next_offset"] is None
         text = page["extxyz"]
+        assert "charge=0" in text and "multiplicity=1" in text
+        assert page["reference_context"] == dict(
+            energy_kind="total_energy", energy_reference="fixed", method_ref="synthetic-LJ",
+            electronic_state=dict(charge=0, multiplicity=1),
+        )
         assert "REF_" not in text and "energy=" not in text and "forces:" not in text
         assert sha256(text.encode()).hexdigest() == page["extxyz_sha256"]
         assert ml(dict(template, dataset_split="train"))["status"] == "blocked"
@@ -97,6 +102,7 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         result = ml(query)
         assert "value" in result, str(result)[:500]
         value = result["value"]
+        assert value["reference_context"] == page["reference_context"]
         assert not value["independent_validation"] and not value["model_executed"]
         assert not any("frame" in item for item in value["items"])
         forces = np.concatenate([row["forces"] for row in labels[1:]])
@@ -140,6 +146,9 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         wrong = deepcopy(images)
         wrong[0].positions[0, 0] += .001
         assert replace(wrong)["code"] == "prediction_ordered_geometry_mismatch"
+        images[0].info["multiplicity"] = 3
+        assert replace(images)["code"] == "extxyz_electronic_state_mismatch"
+        images[0].info["multiplicity"] = 1
         images[0].info["frame_id"] = "different"
         assert replace(images)["code"] == "prediction_context_mismatch"
         del images[0].info["frame_id"]
@@ -176,6 +185,7 @@ def test_entire_split_report_rejoins_mother_trajectory(tmp_path: Path) -> None:
         result = ml(query)
         assert "value" in result, str(result)[:500]
         value = result["value"]
+        assert value["reference_context"]["electronic_state"] is None
         assert value["scope"] == "entire_split" and value["total"] == 141 and "items" not in value
         report = value["reports"]["predictions"]
         assert report["groups"] == 1 and report["scope_status"] == "single_group_descriptive_only"

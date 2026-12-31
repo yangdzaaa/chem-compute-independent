@@ -97,6 +97,25 @@ def _revision(file: JsonDict, **kwargs: object) -> JsonDict:
 def test_indexed_extxyz(tmp_path: Path) -> None:
     file = _trajectory(tmp_path / "sample.extxyz")
     with _server(tmp_path) as ml:
+        charged = tmp_path / "charged.extxyz"
+        source = _trajectory(charged, 2)
+        charged.write_text(charged.read_text().replace("split=train", "net_charge=2 spin_multiplicity=1 split=train"))
+        source["sha256"] = hashlib.sha256(charged.read_bytes()).hexdigest()
+        for row in source["bindings"]:
+            row["source"]["source_sha256"] = source["sha256"]
+        assert ml(_revision(source))["code"] == "extxyz_electronic_state_binding_required"
+        for row in source["bindings"]:
+            row["source"]["electronic_state"] = dict(charge=0, multiplicity=1)
+        assert ml(_revision(source))["code"] == "extxyz_electronic_state_mismatch"
+        for row in source["bindings"]:
+            row["source"]["electronic_state"]["charge"] = 2
+        accepted = ml(_revision(source))
+        assert "receipt" in accepted, accepted
+        charged_page = ml(dict(operation="inspect", section="dataset_mace_extxyz", dataset_split="train",
+                               receipt=accepted["receipt"]))["value"]
+        assert charged_page["extxyz"].count("charge=2 multiplicity=1") == 2
+        assert charged_page["reference_context"]["electronic_state"] == {"charge": 2, "multiplicity": 1}
+
         part = dict(file, bindings=file["bindings"][:128])
         refused = ml(_revision(part))
         assert refused["code"] == "extxyz_frame_count_mismatch", refused

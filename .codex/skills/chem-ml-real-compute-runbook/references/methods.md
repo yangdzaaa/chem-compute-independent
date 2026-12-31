@@ -405,6 +405,11 @@ and pass their receipt as `previous_import` when remaining labels arrive.
 For a **label-free evaluation page**, use the MACE partition example below with
 `section="dataset_prediction_extxyz"` and `dataset_split="test"` or `"validation"`.
 Save the returned text verbatim and verify `extxyz_sha256`. This omits all REF labels.
+Check `reference_context` for the method, energy reference, energy kind and
+electronic state. A null state is unknown, not a neutral singlet. Both labeled
+and label-free pages carry the bound charge and multiplicity when known.
+Confirm the predictor supports this state; returning a header does not establish
+that a model actually used it.
 Run the intended predictor separately, preserving `label_digest` and the exact ordered
 geometry on every frame. Frame order may change. Keep one prediction file per page
 (up to 16 frames); preserve the page offset, limit and dataset receipt.

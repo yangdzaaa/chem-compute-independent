@@ -395,11 +395,24 @@ def check_label_binding(info: Mapping[str, object], binding: Mapping[str, object
             raise MlpError("label_binding_mismatch", key)
 
 
+def check_extxyz_state(info: Mapping[str, object], source: MlpLabelSource) -> None:
+    """Compare declared frame state only. Never infer it from partial charges or spin."""
+    state = source.electronic_state
+    for key in ("charge", "multiplicity", "magnetic_state"):
+        if key not in info:
+            continue
+        if state is None:
+            raise MlpError("extxyz_electronic_state_binding_required", key)
+        if str(info[key]) != str(getattr(state, key)):
+            raise MlpError("extxyz_electronic_state_mismatch", key)
+
+
 def _check_extxyz_provenance(info, binding):
     check_label_binding(info, binding.model_dump())
     if info.get("label_status", "labeled") not in ("labeled", "ok", "converged"):
         raise MlpError("extxyz_label_provenance_mismatch", "label_status")
     source = binding.source
+    check_extxyz_state(info, source)
     expected = {
         "aimd_frame_id": binding.frame_id,
         "origin_trajectory_ref": source.origin_trajectory_ref,
@@ -584,6 +597,8 @@ def mace_label_extxyz(entries, *, omit_labels=False):
     for entry in entries:
         frame = MlpLabeledFrame.model_validate(entry["frame"])
         atoms, energy, forces, stress = canonical_labels(frame)
+        if frame.source.electronic_state is not None:
+            atoms.info.update(frame.source.electronic_state.model_dump(mode="json"))
         if omit_labels:
             atoms.info["label_digest"] = f"sha256:{entry['label_sha256']}"
             images.append(atoms)

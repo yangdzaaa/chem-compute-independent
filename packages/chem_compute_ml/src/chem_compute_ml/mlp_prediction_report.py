@@ -17,6 +17,7 @@ from chem_compute_ml.mlp_fitting_data import (
     _ase_label_properties,
     _extxyz_selection,
     canonical_labels,
+    check_extxyz_state,
     check_label_binding,
     digest,
 )
@@ -104,6 +105,7 @@ def prediction_report(items: list[JsonDict], source: JsonDict, raw: bytes) -> Js
         prediction = by_id["sha256:" + item["label_sha256"]]
         info = prediction.info
         check_label_binding(info, item["frame"])
+        check_extxyz_state(info, row.source)
         if (
             row.source.energy_reference != source["energy_reference"]
             or row.source.energy_kind != source["energy_kind"]

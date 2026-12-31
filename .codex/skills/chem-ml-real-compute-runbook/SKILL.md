@@ -75,6 +75,8 @@ Independent local `ml_train_mlp` requests may share an output directory across s
 
 For `frames.ase_labels` use ASE ExtXYZ with Cartesian Å coordinates, unique header keys, energies in eV, raw eV/Å forces and symmetric tensile-positive eV/Å³ stress. If the tool reports `extxyz_label_convention_mismatch` or `nonsymmetric_extxyz_stress`, check the source tensor, units and signs before re-exporting the affected split and rebinding its digest. Re-import older files with explicit unit overrides before relying on their cached models.
 
+Keep frame-level `charge` (including `net_charge` or `total_charge`), `multiplicity` (including `spin_multiplicity`) and any declared `magnetic_state` consistent with `bindings[].source.electronic_state`. Supply the complete verified state when these fields are present. Never infer multiplicity from a generic spin field, or net charge from per-atom partial charges. Re-import legacy labels if a header may disagree with the original binding.
+
 For a single-split ExtXYZ larger than one 128-frame request, keep the original file and SHA-256. Set `select_by_source_index=true` and send only the selected bindings with unique, increasing **zero-based original** `source_frame_index` values. The file is read and hashed in full each time. Frame boundaries are checked throughout; only selected frames undergo ASE and label validation. The file limit remains eight million decoded characters. Without this flag, every frame requires a binding. Never use one file for multiple splits.
 
 ```json mcp=ml_train_mlp case=indexed-extxyz
