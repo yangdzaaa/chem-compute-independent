@@ -101,6 +101,8 @@ def fit_review(fit: Row, pick: FitReview) -> Row:
         fit_status=fit["status"], problem_sha256=fit["problem_sha256"], scientific_qualification=fit["scientific_qualification"],
         data_origin_verified=fit["data_origin_verified"],
     )
+    if "observation_table" in fit:
+        report["observation_table"] = fit["observation_table"]
     if fit["status"] != "converged" or "input_conditions" not in fit:
         return dict(report, status="unavailable", reason="fit_not_converged" if fit["status"] != "converged"
                     else "condition_rows_not_saved_in_summary")

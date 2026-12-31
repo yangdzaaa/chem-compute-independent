@@ -147,9 +147,21 @@ class Selectivity(Input):
         return self
 
 
+Observable = Annotated[Coverage | ProductFlux | TOF | Selectivity, Field(discriminator="kind")]
+
+
+class CSVRecord(Input):
+    path: Name
+    sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    record: int = Field(ge=1, description="Data-record ordinal, excluding header.")
+    channel: Name
+    columns: dict[str, str]
+
+
 class Observation(Input):
     id: Name
-    observable: Annotated[Coverage | ProductFlux | TOF | Selectivity, Field(discriminator="kind")]
+    observable: Observable
+    csv_record: CSVRecord | None = Field(default=None, exclude_if=lambda v: v is None)
     time: ObservationTime
     value: float
     noise: Noise

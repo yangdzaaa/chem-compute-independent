@@ -733,6 +733,72 @@ def missing_core_artifact_roles(engine: str, artifacts: JsonDict) -> list[str]:
     return [role for role in required if role not in artifacts]
 
 
+def _project_measurements(path: str) -> JsonDict:
+    import os
+
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+
+    root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT")
+    if not root or Path(path).suffix.lower() != ".csv":
+        raise ValueError("observation_table_requires_project_csv")
+    app = ProjectApplication(root)
+    files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
+        durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
+    sheet = files.get(path, type="file", format="text")
+    if not isinstance(sheet.get("content"), str):
+        raise ValueError("observation_table_content_unavailable")
+    return sheet
+
+
+def _with_fit_measurements(task: JsonDict) -> JsonDict:
+    """Bind explicit new inputs before snapshot identity and checkpoint checks."""
+    from chem_compute_campaign.task_evidence import source_issue
+
+    bound = dict(task)
+    for key in ("items", "changes"):
+        for i, item in enumerate(task.get(key, [])):
+            if not isinstance(item, dict) or item.get("task_family") != "microkinetics":
+                continue
+            handoff = item.get("handoff")
+            if (isinstance(handoff, dict) and handoff.get("model") == "fit_kinetics"
+                    and "observation_table" in handoff and not source_issue(item)):
+                from chem_compute_campaign.kinetic_measurement_table import bind_table
+
+                if bound[key] is task[key]:
+                    bound[key] = list(task[key])
+                bound[key][i] = dict(item, handoff=bind_table(handoff, _project_measurements))
+    return bound
+
+
+def _check_fit_measurements(reply: JsonDict) -> JsonDict:
+    """Mark a sheet's current identity separately from the immutable fit receipt."""
+    hashes: dict[str, str | None] = {}
+
+    def check(view: JsonDict) -> JsonDict:
+        table = view.get("observation_table")
+        if not table:
+            return view
+        path = table["path"]
+        if path not in hashes:
+            try:
+                hashes[path] = _project_measurements(path)["hash"]
+            except (OSError, ValueError):
+                hashes[path] = None
+        current = hashes[path]
+        status = "unavailable" if current is None else "matched" if current == table["sha256"] else "changed"
+        return dict(view, observation_table=dict(table, current_source=status))
+
+    for key in ("kinetic_fit", "kinetic_fit_options"):
+        if key in reply:
+            reply[key] = check(reply[key])
+    for key, detail in reply.get("details", {}).items():
+        results = detail.get("required_followups", [])
+        if results and isinstance(results[0], dict) and "observation_table" in results[0]:
+            reply["details"][key] = dict(detail, required_followups=[check(results[0]), *results[1:]])
+    return reply
+
+
 def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     task = dict(arguments.get("task") or {})
     if task == {"task_family": "bridge_batch", "schema": "kinetic_channel"}:
@@ -756,9 +822,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
 
         return {"status": "ok", "schema": lattice_kmc_schema(), "can_promote_to_success": False}
     if task == {"task_family": "microkinetics", "schema": "fit_kinetics"}:
+        from chem_compute_campaign.kinetic_measurement_table import ObservationTable
         from chem_compute_campaign.kinetics_inference import kinetics_inference_schema
 
-        return {"status": "ok", "schema": kinetics_inference_schema(), "can_promote_to_success": False}
+        return {"status": "ok", "schema": kinetics_inference_schema(), "can_promote_to_success": False,
+                "observation_table_schema": ObservationTable.model_json_schema()}
     if task == {"task_family": "microkinetics", "schema": "potential_protocol"}:
         from chem_compute_campaign.kinetic_conditions import ProtocolNetwork
 
@@ -784,7 +852,8 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
             if family == "bridge_batch":
                 from chem_compute_campaign.handoff_batch import replay
 
-                return replay(task, chem_compute_campaign_plan_followups)
+                result = replay(_with_fit_measurements(task), chem_compute_campaign_plan_followups)
+                return _check_fit_measurements(result)
             if issue := source_issue(task):
                 raise ValueError(issue)
             if not task.get("handoff"):
@@ -811,9 +880,13 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 followups.append(selected)
                 caveats.append("sample_mode_only_not_sampling_convergence")
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "fit_kinetics":
+                from chem_compute_campaign.kinetic_measurement_table import (
+                    bind_table,
+                    table_receipt,
+                )
                 from chem_compute_campaign.kinetics_inference import fit_kinetics
 
-                data = task["handoff"]
+                data = bind_table(task["handoff"], _project_measurements)
                 if set(data) - {"model", "document", "max_forward_solves", "checkpoint"}:
                     raise ValueError("unexpected_fit_kinetics_field")
                 fit = fit_kinetics(
@@ -822,6 +895,8 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 )
                 if fit["status"] == "invalid_input":
                     raise ValueError(fit["error"])
+                if receipt := table_receipt(data["document"]):
+                    fit["observation_table"] = receipt
                 if fit["status"] != "converged":
                     paused = fit["status"] == "paused"
                     return {

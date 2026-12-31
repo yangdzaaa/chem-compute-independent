@@ -1394,6 +1394,8 @@ must be corrected before repeating the comparison.
 }
 ```
 
+### Fit a time series · 从项目 CSV 读取测量表拟合动力学
+
 Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
 For ideal-solution reservoirs, full fit receipts retain the input concentration, standard concentration (mol L⁻¹), and conversion evidence under `input_conditions[].reservoirs`. Use these fields when recreating the activity for a follow-up condition.
@@ -1442,6 +1444,44 @@ For ideal-solution reservoirs, full fit receipts retain the input concentration,
   }
 }
 ```
+
+**Use an existing sheet instead of copying observations.** For the same
+synthetic example put this UTF-8 CSV in the active project, remove only
+`document.conditions[0].observations`, and add `observation_table` next
+to `document` in `task.handoff`. Keep the condition's source, group,
+partition, correlation matrix and kinetic network. This is an input fragment,
+not a separate solver or a complete call.
+
+```csv
+run,id,channel,end_s,measured,sigma
+unit-activity,early,X,0.25,0.15208507929498472,0.005
+unit-activity,late,X,1.0,0.3827852665421718,0.005
+```
+
+```json
+{"observation_table":{"path":"observations.csv",
+ "columns":{"condition_id":"run","value":"measured"},
+ "channels":{"X":{"mode":"instantaneous","noise_model":"gaussian",
+   "observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"}}}}}
+```
+
+The `schema=fit_kinetics` reply also has `observation_table_schema`.
+Map only renamed columns. Within each condition rows keep their file order
+for the error correlation matrix; do not assume sequential samples are
+independent. Use `start_s` as well for `window_mean` of a supported flux,
+TOF or selectivity. Supply `sigma` per independent replicate, in reported
+units (or natural-log space for `log_gaussian`); optional `repeats` is the
+count averaged. An optional `unit` column must match the channel or its
+explicit `conversion.unit`. Never relabel a percentage as a fraction.
+
+The reader binds the file SHA-256 automatically; pin `observation_table.sha256`
+when an exact revision is required. In a persistent batch the expanded
+observations are archived. Reopen with the same token; `observation_table.current_source`
+compares current bytes with the archived hash (`matched`, `changed` or
+`unavailable`). A match is **not** experimental verification. Changed
+files do not silently replace old observations. Submit the new table as an
+explicit change to refit. Each observation's `csv_record.record` counts
+data records from one after the header.
 
 ### Reopen the residuals · 检查拟合残差、整组留出与独立保留集
 
