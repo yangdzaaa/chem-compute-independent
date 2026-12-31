@@ -35,7 +35,8 @@ def _box(read: Callable[[], str]) -> Array:
     bounds = np.asarray([read().split() for _ in range(3)], float)
     if bounds.shape != (3, 3 if tags else 2) or not np.isfinite(bounds).all():
         raise ValueError("invalid LAMMPS box bounds")
-    cell, origin = construct_cell(bounds[:, :2].ravel(), bounds[:, 2] if tags else np.zeros(3))
+    assemble: Callable[[Array, Array], tuple[Array, Array]] = construct_cell
+    cell, origin = assemble(bounds[:, :2].ravel(), bounds[:, 2] if tags else np.zeros(3))
     if np.any(np.diag(cell) <= 0):
         raise ValueError("invalid LAMMPS cell")
     return np.asarray(np.vstack([cell, origin]) * 0.1, dtype=float)
@@ -141,7 +142,7 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
                         groups = {name: array("d") for name in members}
                 if order != identity or not np.array_equal(charges, values[:, 0]):
                     raise ValueError("atom IDs, types and charges must remain fixed")
-                if not np.array_equal(cell, box):
+                if box is None or not np.array_equal(cell, box):
                     raise ValueError("require a constant LAMMPS box")
                 if rows == 1 and previous is not None and step == first + (size - 1) * gap:
                     # Reading a restart may move x,y,z into an equivalent
@@ -203,6 +204,9 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
         source_format="lammps-dump",
         particles=count,
         net_charge_e=math.fsum(charges),
+        current_history_sha256=hashlib.sha256(
+            np.ascontiguousarray(np.frombuffer(current, dtype=np.float64), dtype="<f8")
+        ).hexdigest(),
         ordered_charges_sha256=hashlib.sha256(charges.astype("<f8")).hexdigest(),
         ordered_ids_types_sha256=hashlib.sha256(str(identity).encode()).hexdigest(),
         segments=records,

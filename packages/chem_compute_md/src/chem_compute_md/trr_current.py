@@ -161,6 +161,7 @@ def current_inputs(file: Callable[[str], Path], source: JsonDict) -> tuple[JsonD
     evidence = dict(
         **info,
         step_clock=clock,
+        current_history_sha256=hashlib.sha256(np.ascontiguousarray(data[:, 2:], dtype="<f8")).hexdigest(),
         ordered_charges_sha256=hashlib.sha256(charges.astype("<f8")).hexdigest(),
         segments=segments,
         volume_nm3=volume,

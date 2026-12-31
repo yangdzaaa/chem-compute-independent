@@ -52,6 +52,9 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
         mean = i >= len(curves)
         tag = "mean" if mean else str(i + 1)
         window = common if mean else bounds[i]
+        label = "Mean (replica SEM)" if mean else f"Run {tag}"
+        if not mean and result.get("replicas") and result["replicas"][i].get("archive_sha256"):
+            label += ": " + result["replicas"][i]["id"]
         for j, component in enumerate(curve["components"]):
             column = 0 if mean else curve["correlation_components"].index(component)
             points = []
@@ -78,7 +81,7 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
             datasets.setdefault(component, []).append(
                 dict(
                     dataset_id=f"run-{tag}",
-                    label="Mean (replica SEM)" if mean else f"Run {tag}",
+                    label=label,
                     points=points,
                     x_unit="ps",
                     y_unit=units,
@@ -135,6 +138,19 @@ def write_gk_report(
         qualification="not_evaluated",
         note="Runs follow request order. Guides mark matched plateau endpoints. The raw integral is not in coefficient units. Verify cadence, equilibrium and independent sampling.",
     )
+    page_curves(result, page)
+    path = Path(_write_new_bundle(destination, files, manifest))
+    result["report"] = dict(
+        **manifest,
+        manifest_path=str(path),
+        manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+
+
+def page_curves(result: Record, page: Record | None) -> None:
+    """Page only after validation, statistics, and any archive write preparation."""
+    rows = result.get("replicas")
+    curves = [row["result"] for row in rows] if rows else [result]
     if page is not None:
         for curve in curves:
             section, curve["curve_page"] = curve_bounds(page, len(curve["lag_ps"]))
@@ -152,9 +168,3 @@ def write_gk_report(
                 running[key] = running[key][section]
             if not running["lag_ps"]:
                 result["replica_summary"]["running"] = dict(status="no_display_points")
-    path = Path(_write_new_bundle(destination, files, manifest))
-    result["report"] = dict(
-        **manifest,
-        manifest_path=str(path),
-        manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-    )

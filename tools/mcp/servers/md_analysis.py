@@ -781,10 +781,20 @@ def tools() -> list[ToolSpec]:
                 "property": {"enum":["viscosity","conductivity"]},
                 "project_root":{"type":"string","minLength":1},
                 "execute":{"type":"boolean"},
+                "gk_saved":object_schema({
+                    "runs":{"type":"array","minItems":1,"maxItems":16,"items":object_schema({
+                        "path":{"type":"string","minLength":1},"sha256":digest,
+                        "replica_id":{"type":"string","minLength":1,"maxLength":96,"pattern":r"\S"},
+                        "trajectory_ref":{"type":"string","minLength":1,"pattern":r"\S"},
+                    },required=["path","sha256","replica_id"])},
+                    "independent_replicas":{"type":"boolean"},
+                },required=["runs"]) | {
+                    "description":"Review complete single-run analysis.json files from gk_report, up to 32 MiB combined. Use file_sha256['analysis.json']. Stored physical units and conditions only. Set plateau_window_ps to recompute a descriptive mean. Pool only declared independent replicas of one system with distinct parent trajectory_ref."
+                },
                 "gk_report":object_schema({
                     "destination":{"type":"string","minLength":1},
                 },required=["destination"]) | {
-                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current or trr_current (explicit max_lag <=1024) or gk_stream_states to a new project directory. Requires execute=true. curve_page limits the reply only."
+                    "description":"Write all evaluated lags from shear_xvg, lammps_shear, lammps_current or trr_current (explicit max_lag <=1024) or gk_stream_states or gk_saved to a new project directory. Requires execute=true. curve_page limits the reply only."
                 },
                 "lammps_current":object_schema({
                     **dump_segment,
@@ -870,20 +880,21 @@ def tools() -> list[ToolSpec]:
                 "fit_start_ps": {"type":"number","minimum":0},
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
-            }, required=["method","property","temperature_k"]) | {"oneOf": [
+            }, required=["method","property"]) | {"oneOf": [
+                {"properties":{"method":{"const":"green_kubo"}},"required":["project_root","gk_saved"]},
                 {"properties":{"property":{"const":"conductivity"}},
-                 "required":["project_root","max_lag"],
+                 "required":["temperature_k","project_root","max_lag"],
                  "oneOf":[{"required":["trr_current"]},{"required":["lammps_current"]}],
                  "anyOf":[{"properties":{"method":{"const":"green_kubo"}}},
                           {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
                 {"properties":{"property":{"const":"viscosity"},"method":{"const":"green_kubo"}},
-                 "required":["project_root","lammps_shear","max_lag"]},
-                {"properties":{"property":{"const":"viscosity"}}, "required":["project_root","shear_xvg","volume_nm3"],
+                 "required":["temperature_k","project_root","lammps_shear","max_lag"]},
+                {"properties":{"property":{"const":"viscosity"}}, "required":["temperature_k","project_root","shear_xvg","volume_nm3"],
                  "oneOf":[{"properties":{"method":{"const":"green_kubo"}}},
                           {"properties":{"method":{"const":"einstein_helfand"}},"required":["fit_start_ps","fit_end_ps"]}]},
-                {"properties":{"method":{"const":"green_kubo"}}, "required":["observable_unit"],
+                {"properties":{"method":{"const":"green_kubo"}}, "required":["temperature_k","observable_unit"],
                  "oneOf": [{"required": ["observable", "time_ps", "volume_nm3"]}, {"required": ["replicas"]}, {"required":["gk_stream_states"]}]},
-                {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux_unit","fit_start_ps","fit_end_ps"],
+                {"properties":{"method":{"const":"einstein_helfand"}}, "required":["temperature_k","flux_unit","fit_start_ps","fit_end_ps"],
                  "oneOf": [{"required": ["flux", "time_ps"]}, {"required": ["replicas"]}]},
             ]},
             handler=md_analysis_transport_properties,
@@ -1680,6 +1691,9 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     lammps = options.pop("lammps_shear", None)
     trr = options.pop("trr_current", None)
     dump = options.pop("lammps_current", None)
+    saved = options.pop("gk_saved", None)
+    if saved and (method != "green_kubo" or spec or lammps or trr or dump):
+        raise ValueError("review saved Green-Kubo archives without new trajectory sources")
     if (lammps or trr or dump) and (
         spec or sum(map(bool, (lammps, trr, dump))) != 1 or (lammps and method != "green_kubo")
         or options.get("property") != ("viscosity" if lammps else "conductivity")
@@ -1689,7 +1703,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             "current_contributors","observable_unit","flux_unit"}.intersection(options)
     ):
         raise ValueError("use one fixed-volume source, LAMMPS shear (Green-Kubo) or TRR/LAMMPS current, max_lag <= 1024")
-    supplied = bool(spec or lammps or trr or dump)
+    supplied = bool(spec or lammps or trr or dump or saved)
     if bool(report) != options.pop("execute",False):
         raise ValueError("gk_report requires execute=true; no other writes supported")
     if bool(project) != bool(report or supplied):
@@ -1707,7 +1721,15 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
             raise ValueError("Green-Kubo destination_already_exists") from exc
         page = options.get("curve_page", {"limit":128} if supplied else None)
         options["curve_page"] = {"limit":1025}
-    if spec and paths is not None and "runs" in spec:
+    if saved and paths is not None:
+        from chem_compute_md.gk_saved import review_archives
+
+        result = review_archives(paths.file, saved, options)
+        if destination is None:
+            from chem_compute_md.gk_report import page_curves
+
+            page_curves(result, options.get("curve_page", {"limit":128}))
+    elif spec and paths is not None and "runs" in spec:
         from chem_compute_md.shear_xvg import review_shear_runs
 
         result = review_shear_runs(paths.file, spec["runs"], method, options, analyze_transport)

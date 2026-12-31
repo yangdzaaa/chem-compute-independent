@@ -61,7 +61,9 @@ def _acf(values, max_lag):
     return _lag_products(centered, max_lag) / counts[:, None]
 
 
-def _integral(time, acf):
+def _integral(
+    time: NDArray[np.float64], acf: NDArray[np.float64]
+) -> NDArray[np.float64]:
     from scipy.integrate import cumulative_trapezoid
 
     return np.vstack((np.zeros((1, acf.shape[1])), cumulative_trapezoid(acf, time, axis=0)))
@@ -121,7 +123,7 @@ def _components(kind, values, unit):
     return ["current"] if values.shape[1] == 1 else ["jx", "jy", "jz"]
 
 
-def _si_factor(spec):
+def _si_factor(spec: Record) -> float:
     temperature = float(spec["temperature_k"])
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_k must be positive")
@@ -130,11 +132,18 @@ def _si_factor(spec):
         raise ValueError("volume_nm3 must be positive")
     if spec["property"] == "viscosity":
         # V/(k_B T) times integrated shear stress correlation in SI, then Pa s to mPa s.
-        return volume_nm3 * 1e-27 * 1e10 * 1e-12 * 1e3 / (Boltzmann * temperature)
-    return (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
+        return float(volume_nm3 * 1e-27 * 1e10 * 1e-12 * 1e3 / (Boltzmann * temperature))
+    return float(
+        (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
+    )
 
 
-def _interval_mask(time, bounds, name, period_roundoff=0.0):
+def _interval_mask(
+    time: NDArray[np.float64],
+    bounds: list[float],
+    name: str,
+    period_roundoff: float = 0.0,
+) -> NDArray[np.bool_]:
     start, end = bounds
     dt = time[1] - time[0]
     # Each lag is k times the estimated period. Match a requested endpoint
@@ -145,7 +154,7 @@ def _interval_mask(time, bounds, name, period_roundoff=0.0):
     selection = (time >= start - slack) & (time <= end + slack)
     if np.count_nonzero(selection) < 3:
         raise ValueError(f"{name} needs at least three lag points")
-    return selection
+    return np.asarray(selection, dtype=bool)
 
 
 def _curve_sections(spec, result, **curves):
@@ -397,6 +406,31 @@ def _gk_stream_correlation(spec, values, time, max_lag):
     return correlation, dt, state | {"sha256": _gk_digest(state)}, len(values), int(repeat)
 
 
+def plateau_statistics(
+    lag_time: NDArray[np.float64],
+    running: NDArray[np.float64],
+    plateau: NDArray[np.bool_],
+    tolerance: float | None,
+) -> Record:
+    window = running[plateau]
+    summary: Record = dict(
+        status="descriptive_window",
+        lag_bounds_ps=lag_time[plateau][[0, -1]].tolist(),
+        lag_point_count=len(window),
+        mean=window.mean(axis=0).tolist(),
+        slope_per_ps=np.polyfit(lag_time[plateau], window, 1)[0].tolist(),
+        endpoint_change=(window[-1] - window[0]).tolist(),
+    )
+    if tolerance is not None:
+        span = np.ptp(window, axis=0)
+        summary.update(
+            tolerance=tolerance,
+            span=span.tolist(),
+            component_within_tolerance=(span <= tolerance).tolist(),
+        )
+    return summary
+
+
 def green_kubo(spec):
     if "lags_ps" in spec:
         raise ValueError("lags_ps applies to Einstein-Helfand")
@@ -484,22 +518,7 @@ def green_kubo(spec):
             ),
         )
     if plateau is not None:
-        window = running[plateau]
-        result["plateau"] = dict(
-            status="descriptive_window",
-            lag_bounds_ps=lag_time[plateau][[0, -1]].tolist(),
-            lag_point_count=len(window),
-            mean=window.mean(axis=0).tolist(),
-            slope_per_ps=np.polyfit(lag_time[plateau], window, 1)[0].tolist(),
-            endpoint_change=(window[-1] - window[0]).tolist(),
-        )
-        if tolerance is not None:
-            span = np.ptp(window, axis=0)
-            result["plateau"].update(
-                tolerance=tolerance,
-                span=span.tolist(),
-                component_within_tolerance=(span <= tolerance).tolist(),
-            )
+        result["plateau"] = plateau_statistics(lag_time, running, plateau, tolerance)
     if contributors:
 
         def summarize(curve):
