@@ -40,10 +40,26 @@ class SparseSubject(_Record):
     values: list[float] | None = Field(default=None, min_length=1, max_length=128)
 
 
+class ReactionContext(_Record):
+    """Declared common surface and chemical state, not inferred from a descriptor or a name."""
+
+    facet: ExactIdentifier
+    site: ExactIdentifier
+    conditions: ExactIdentifier
+    stoichiometric_basis: ExactIdentifier
+
+
+class EnergyContrast(_Record):
+    left: ExactIdentifier
+    right: ExactIdentifier
+    degeneracy_ev: float = Field(ge=0)
+
+
 class SparseObservation(_Record):
     sample_id: ExactIdentifier
     label: float
     label_evidence: LabelEvidence
+    reaction_context: ReactionContext | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SparseLayer(_Record):
@@ -54,6 +70,9 @@ class SparseLayer(_Record):
     reference: str
     observations: list[SparseObservation] = Field(max_length=128)
     paired_baseline: str | None = None
+    energy_kind: Literal[
+        "reaction_energy", "reaction_free_energy", "activation_energy", "activation_free_energy",
+    ] | None = Field(default=None, exclude_if=lambda value: value is None)
     max_group_mae: float | None = Field(default=None, ge=0)
     coverage: float | None = Field(default=None, gt=0, lt=1)
 
@@ -64,7 +83,8 @@ class SparseMultiobjective(_Record):
     features: list[Column] | None = Field(default=None, min_length=1, max_length=128)
     feature_matrix: DescriptorMatrix | None = None
     layers: list[SparseLayer] = Field(min_length=2, max_length=8)
-    objectives: dict[str, Literal["minimize", "maximize"]] = Field(min_length=2)
+    objectives: dict[str, Literal["minimize", "maximize"]] = Field(default_factory=dict, min_length=2)
+    energy_contrast: EnergyContrast | None = None
     seed: int = Field(ge=0, le=4294967295)
     trees: int = Field(default=16, ge=2, le=64)
     export_model: bool = False
@@ -136,6 +156,12 @@ def _observations(
     pairs = {(v.target.name.casefold(), v.fidelity.casefold()) for v in layers.values()}
     if len(pairs) != len(panel.layers) or len({k.casefold() for k in layers}) != len(layers):
         raise ValueError("duplicate_layer_or_target_fidelity")
+    contrast = panel.energy_contrast
+    if contrast is not None:
+        if contrast.left == contrast.right or not {contrast.left, contrast.right} <= layers.keys():
+            raise ValueError("sparse_contrast_requires_two_distinct_layers")
+    elif not panel.objectives:
+        raise ValueError("sparse_objectives_or_energy_contrast_required")
     if not panel.objectives.keys() <= layers.keys():
         raise ValueError("sparse_unknown_objective")
     labels: dict[str, dict[str, SparseObservation]] = {}
@@ -178,7 +204,7 @@ def _observations(
     return labels
 
 
-def _errors(records: list[JsonDict], layer: SparseLayer) -> JsonDict:
+def _errors(records: list[JsonDict], layer: SparseLayer | None) -> JsonDict:
     """Weight each subject family equally. Pair only matching measured rows."""
     grouped = defaultdict(list)
     for r in records:
@@ -200,7 +226,7 @@ def _errors(records: list[JsonDict], layer: SparseLayer) -> JsonDict:
         macro_ridge_mae=fmean(g["ridge_mae"] for g in errors.values()),
         outside_count=sum(bool(r["outside_features"]) for r in records),
     )
-    if layer.max_group_mae is not None:
+    if layer and layer.max_group_mae is not None:
         agreeing = [k for k, g in errors.items() if g["forest_ridge_gap"] <= layer.max_group_mae]
         result["agreement"] = dict(
             tolerance=layer.max_group_mae, groups=agreeing,
@@ -209,7 +235,7 @@ def _errors(records: list[JsonDict], layer: SparseLayer) -> JsonDict:
                 if min(errors[k]["mae"], errors[k]["ridge_mae"]) > layer.max_group_mae
             ],
         )
-    if layer.paired_baseline:
+    if layer and layer.paired_baseline:
         pairs = [r for r in records if "paired_label" in r]
         matched = defaultdict(list)
         for row in pairs:
@@ -421,7 +447,11 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds)
         for layer in sorted(panel.layers, key=lambda x: x.key)
     }
+    contrast = panel.energy_contrast
+    comparison = _energy_contrast(contrast, subjects, layers, labels, groups) if contrast else None
     keys = sorted(panel.objectives)
+    if contrast and not keys:
+        keys = [contrast.left, contrast.right]
     complete, missing, held, calibration = [], [], [], []
     for s in subjects:
         sid = s.sample_id
@@ -434,17 +464,23 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
             missing.append(dict(sample_id=sid, missing_layers=absent))
         else:
             complete.append(sid)
+    if comparison and not panel.objectives:
+        complete = [sid for sid in complete if sid in comparison["rows"]]
     scores = [
         [labels[k][sid].label * (1 if panel.objectives[k] == "minimize" else -1) for k in keys]
-        for sid in complete
+        for sid in complete if panel.objectives
     ]
     blocked = {k: layers[k]["reasons"] for k in keys if layers[k]["reasons"]}
     panel_reasons = [] if complete else ["no_complete_measured_subject"]
     # Two tests per layer can still refer to entirely different subjects.
     joint_test = [sid for sid in held if all(sid in labels[k] for k in keys)]
+    if comparison and not panel.objectives:
+        joint_test = [sid for sid in joint_test if sid in comparison["rows"]]
     joint_groups = len({groups[sid] for sid in joint_test})
     if joint_groups < 2:
         panel_reasons.append("insufficient_joint_test_groups")
+    if not panel.objectives:
+        panel_reasons.append("contrast_only_no_ranking")
     rank: Callable[[list[str], list[list[float]]], dict[str, int]] = _pareto_ranks
     result = dict(
         method="sparse_multiobjective_v1", seed=panel.seed, trees=panel.trees,
@@ -454,7 +490,7 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         subject_sha256=digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects]),
         fitted_layers=[k for k, layer in layers.items() if layer["status"] == "evaluated"],
         observation_count=sum(len(v) for v in labels.values()),
-        objectives=panel.objectives, observed_pareto_ranks=rank(complete, scores),
+        objectives=panel.objectives, observed_pareto_ranks=rank(complete, scores) if panel.objectives else {},
         needs_labels=missing, expansion=dict(
             decision="hold" if blocked or panel_reasons else "review",
             reasons=blocked, panel_reasons=panel_reasons,
@@ -464,4 +500,96 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         scope="Shared family leave-one-out. Only measured training labels enter ranks. "
               "Fold-local median and standardized ridge (alpha=1). Sources declared, not reread.",
     )
+    if comparison:
+        result["energy_contrast"] = comparison
     return dict(result, receipt_sha256=digest(result))
+
+
+def _energy_contrast(
+    contrast: EnergyContrast, subjects: list[SparseSubject], layers: dict[str, JsonDict],
+    labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],
+) -> JsonDict:
+    """Score fixed left-minus-right contrasts, never fit or choose a branch here."""
+    from decimal import Decimal
+
+    left, right = contrast.left, contrast.right
+    a, b = layers[left], layers[right]
+    reasons = [key + "_mismatch" for key in ("settings_hash", "reference", "fidelity")
+               if a[key] != b[key]]
+    if not a.get("energy_kind") or a.get("energy_kind") != b.get("energy_kind"):
+        reasons.append("missing_or_different_energy_kind")
+    if a["target"]["unit"] != "eV" or b["target"]["unit"] != "eV":
+        reasons.append("requires_eV")
+    indexes = {
+        key: {r["sample_id"]: r for part in ("oof_predictions", "test_predictions")
+              for r in layers[key].get(part, [])}
+        for key in (left, right)
+    }
+    paired: dict[str, list[JsonDict]] = {"train": [], "test": []}
+    excluded: dict[str, list[str]] = {}
+    observations: dict[str, JsonDict] = {}
+
+    def subtract(first: float, second: float) -> float:
+        # A nominal 0.4 - 0.3 eV must not resolve a 0.1 eV tie due to binary rounding.
+        return float(Decimal(str(first)) - Decimal(str(second)))
+
+    def direction(value: float) -> str:
+        if abs(value) <= contrast.degeneracy_ev:
+            return "unresolved"
+        return "left_lower" if value < 0 else "right_lower"
+
+    for subject in subjects:
+        sid = subject.sample_id
+        first, second = labels[left].get(sid), labels[right].get(sid)
+        if first is None or second is None:
+            excluded[sid] = ["missing:" + key for key in (left, right) if sid not in labels[key]]
+            continue
+        issues = reasons.copy()
+        x, y = first.label_evidence, second.label_evidence
+        if (x.kind, x.method) != (y.kind, y.method):
+            issues.append("method_mismatch")
+        if (x.artifact_sha256, x.observation_id) == (y.artifact_sha256, y.observation_id):
+            issues.append("same_observation")
+        u, v = first.reaction_context, second.reaction_context
+        if not u or not v:
+            issues.append("missing_reaction_context")
+        else:
+            issues.extend(k + "_mismatch" for k in ReactionContext.model_fields if getattr(u, k) != getattr(v, k))
+        if issues:
+            excluded[sid] = issues
+            continue
+        delta = subtract(first.label, second.label)
+        point: JsonDict = dict(sample_id=sid, material_id=subject.material_id, parent_id=subject.parent_id,
+                     group=groups[sid], split=subject.split, label=delta, observed_direction=direction(delta))
+        observations[sid] = point
+        if subject.split == "calibration":
+            point["unscored"] = "reserved_calibration"
+            continue
+        p, q = indexes[left].get(sid), indexes[right].get(sid)
+        if p is None or q is None:
+            point["unscored"] = "missing_layer_prediction"
+            continue
+        if p["group"] != q["group"] or p.get("fold") != q.get("fold"):
+            raise ValueError("sparse_contrast_partition_mismatch")
+        if subject.split == "train":
+            point["fold"] = p["fold"]
+        for name in ("prediction", "baseline_prediction", "ridge_prediction"):
+            point[name] = subtract(p[name], q[name])
+        point.update(predicted_direction=direction(point["prediction"]), residual=point["prediction"] - delta,
+                     outside_features=sorted(set(p["outside_features"]) | set(q["outside_features"])))
+        paired[subject.split].append(point)
+
+    def summary(rows: list[JsonDict]) -> JsonDict:
+        report = _errors(rows, None)
+        decisive = [r for r in rows if "unresolved" not in (r["observed_direction"], r["predicted_direction"])]
+        return dict(**report, decisive=len(decisive), unresolved=len(rows) - len(decisive),
+                    opposite=sum(r["observed_direction"] != r["predicted_direction"] for r in decisive),
+                    descriptive_only=len(report["groups"]) < 2)
+
+    return dict(
+        **contrast.model_dump(), operation="left_minus_right", unit="eV", incompatibilities=reasons,
+        status="paired" if observations else "no_compatible_pairs",
+        rows=observations, excluded=excluded, oof=summary(paired["train"]), test=summary(paired["test"]),
+        scope="Differences of separately fitted layer predictions, training medians and ridge baselines. "
+              "Shared declared context only; balance not verified. Not rates, activity or selectivity.",
+    )

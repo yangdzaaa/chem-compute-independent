@@ -67,3 +67,26 @@
 各层保留未在该层观测到的同组成员和留出主体的身份，用于阻止再次入选，训练仍仅使用该层实测标签。保持 `sample_id`、`task_id`、`observation_id`、`material_id`、`parent_id` 和 `rotation_group` 逐字匹配，不接受首尾空格或换行。若旧导出在重读时出现 `group_scope_mismatch`，从可信的成员表和原始观测重新导出，核对划分及新摘要，不要手改摘要。
 
 分组原则和训练内拟合见[判断与复算](decisions.md) ML05–07。留组划分复用 scikit-learn 的 [LeaveOneGroupOut](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.LeaveOneGroupOut.html)。
+
+## 同基准能差，不做活性排序
+
+已有同一主体、同一参考和同一计量口径的两条反应或过渡态标签时，仍用上面的
+`sparse_multiobjective_v1`。不要把原始总能、吸附能或不同物种的裸能量直接当作反应自由能。
+先在上游核对反应物、配平、计量单位、电荷和储库修正，固定比较阈值；不能建立共同基准时只报告不可比。
+例如比较同一起始态的两条势垒：
+
+1. 每个材料、晶面、位点和条件组合用一个主体 ID；多个位点或旋转变体保留共同材料或母体组。
+   两层的 `key` 分别为 `A`、`B`，目标名称各说明对应路径，单位均为 `eV`；
+   `energy_kind` 都写 `activation_energy`。其他可用口径是
+   `activation_free_energy`、`reaction_energy`、`reaction_free_energy`，不能跨口径相减。
+2. 每条观测保留自己的标签和来源，并附上实际的
+   `"reaction_context":{"facet":"111","site":"bridge-2","conditions":"<含电位标尺、pH、温度和覆盖度的条件记录 ID>","stoichiometric_basis":"<已配平的共同事件基准 ID>"}`。
+   仅按同一主体 ID 配对，不按两张表的行号配对。两侧的设置、方法、保真度、参考、条件及计量口径均须一致。
+3. 在请求中加入 `"energy_contrast":{"left":"A","right":"B","degeneracy_ev":0.05}`。
+   阈值仅为示例，必须事先指定。只审查差值时省去 `objectives`，不生成 Pareto 排名。
+4. 核对 `receipt.energy_contrast` 下的 `excluded` 和 `rows`，用两层的样本 ID 回查观测证据。
+   差值为左减右，负数表示左侧能量较低，绝对值不超过阈值为 `unresolved`。
+   `oof` 和 `test` 分开给出留组和测试误差。校准行不评分；一侧无法拟合时仍保留可核对的观测差。
+   预测值是两层各自拟合的结果相减，基线为各自训练中位数相减、各自岭回归预测相减，
+   不是在配对差值上重新拟合。残差为预测差减实测差。单层预测区间不能相减作为差值的校准区间。
+   这些核查只比较声明，不核实配平或外部计算；不能据此声称动力学速率、活性或产物选择性。
