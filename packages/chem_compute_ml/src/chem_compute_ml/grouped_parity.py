@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+from collections import defaultdict
 from collections.abc import Callable
 from hashlib import sha256
 from html import escape
@@ -125,6 +126,7 @@ def _points(
                 raise ValueError(f"saved_regression_evaluation_drift:{sample.sample_id}")
             points.append(dict(
                 sample_id=sample.sample_id, material_id=sample.material_id, parent_id=sample.parent_id,
+                request_index=int(i), task_id=sample.task_id, source_sha256=sample.source_sha256,
                 element=sample.element, species=sample.species, group=str(groups[i]), fold=plan.name,
                 label=sample.label, prediction=row["prediction"], training_median=median,
                 prediction_minus_label=row["prediction"] - sample.label,
@@ -150,9 +152,53 @@ def _points(
     return batch.target.model_dump(), points, linear
 
 
+def _parent_errors(points: list[JsonDict], table_sha: str | None) -> JsonDict:
+    """Summarize dependent subgroups, without changing connected-group scores."""
+    import numpy as np
+
+    parents: dict[str, list[JsonDict]] = defaultdict(list)
+    for row in points:
+        if table_sha:
+            # One parsed record for each sample, in the exact original request
+            # order. CSV record numbers include the header, not physical lines.
+            row.update(csv_record_number=row["request_index"] + 2, csv_sha256=table_sha)
+        parents[row["parent_id"]].append(row)
+
+    def order(row: JsonDict) -> tuple[float, int]:
+        return -abs(row["prediction_minus_label"]), row["request_index"]
+
+    summaries = []
+    for parent, rows in parents.items():
+        weights = [row["weight"] for row in rows]
+        errors = [abs(row["prediction_minus_label"]) for row in rows]
+        worst = min(rows, key=order)
+        p50, p90 = np.percentile(errors, [50, 90]).tolist()
+        stats = dict(
+            parent_rows=len(rows), parent_mae=fmean(errors, weights=weights),
+            parent_median_baseline_mae=fmean(
+                [abs(r["label"] - r["training_median"]) for r in rows], weights=weights,
+            ),
+            parent_p50_absolute_error=p50, parent_p90_absolute_error=p90,
+            parent_max_absolute_error=max(errors),
+        )
+        if "linear_prediction" in worst:
+            stats["parent_linear_mae"] = fmean(
+                [abs(r["linear_prediction_minus_label"]) for r in rows], weights=weights,
+            )
+        for row in rows:
+            row.update(**stats, parent_worst_sample=row is worst)
+        summaries.append(dict(parent_id=parent, group=worst["group"], **stats, worst_sample=worst))
+    return dict(
+        parents=len(parents), worst_sample=min(points, key=order),
+        worst_parents=sorted(summaries, key=lambda item: (-item["parent_mae"], item["parent_id"]))[:10],
+        scope="Descriptive only: parents can share a connected group. MAEs use within-parent evaluation "
+              "weights. Quantiles and extrema use all unweighted rows. Ties use first request index.",
+    )
+
+
 def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
-    linear_feature: str | None = None,
+    linear_feature: str | None = None, table_sha: str | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -194,7 +240,9 @@ def grouped_parity(
         for key in ("mae", "rmse")
     ):
         raise ValueError("saved_regression_evaluation_metric_mismatch")
+    parents = _parent_errors(points, table_sha)
     report = dict(
+        parent_diagnostics=parents, csv_checked=bool(table_sha),
         schema_version="chem.compute.ml.grouped_parity.v1", scope=scope, target=target,
         file_sha256=file_sha, training_request_sha256=receipt["request_sha256"],
         dataset_sha256=receipt["dataset_version"]["sha256"], evaluation_weights_sha256=digest(weights),
@@ -307,12 +355,15 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
     for row in points:
         x = 140 + 500 * ((row["label"] - lo) / span)
         y = 640 - 500 * ((row["prediction"] - lo) / span)
+        origin = f'parent: {escape(row["parent_id"])} · request index: {row["request_index"]}'
+        if "csv_record_number" in row:
+            origin += f' · CSV record: {row["csv_record_number"]}'
         if linear:
             other = 640 - 500 * ((row["linear_prediction"] - lo) / span)
             svg.append(
                 f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
                 f'fill="none" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
-                f'linear - label: {row["linear_prediction_minus_label"]:.6g}</title></path>'
+                f'linear - label: {row["linear_prediction_minus_label"]:.6g} · {origin}</title></path>'
             )
         symbol = (
             '<path d="M0 -5L5 4H-5Z" fill="#b54413"/>' if row["outside_selected_features"] else
@@ -320,7 +371,7 @@ def _svg(points: list[JsonDict], report: JsonDict) -> str:
         )
         svg.append(
             f'<g transform="translate({x:.3f} {y:.3f})" opacity="0.75">'
-            f'<title>{escape(row["sample_id"])} · prediction - label: {row["prediction_minus_label"]:.6g}</title>'
+            f'<title>{escape(row["sample_id"])} · prediction - label: {row["prediction_minus_label"]:.6g} · {origin}</title>'
             f'{symbol}</g>'
         )
     return "".join(svg) + "</svg>"

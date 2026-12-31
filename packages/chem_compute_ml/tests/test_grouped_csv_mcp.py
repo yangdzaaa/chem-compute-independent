@@ -71,7 +71,9 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         parity = dict(_save(tmp_path / "model.json", result), operation="grouped_parity_v1",
                       scope="out_of_fold", export_format="csv")
         assert "training_median" in ml(parity)["receipt"]["export"]["content"]
-        linear = ml(dict(parity, linear_feature="width"))
+        table = dict(csv_path=str(path), expected_file_sha256=query["rows"]["expected_file_sha256"])
+        verify = dict(parity, linear_feature="width", source_table=table, evaluation_weights={"m0": 7.})
+        linear = ml(verify)
         assert linear["training_executed"] and not linear["independent_validation"]
         report = linear["receipt"]
         assert not report["refitted"] and report["baseline_fit_executed"]
@@ -82,8 +84,33 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         for line in report["linear_reference"]["fits"]:
             assert line["slope"] == pytest.approx(3.)
             assert line["intercept"] == pytest.approx(.25)
+        diagnostics = report["parent_diagnostics"]
+        assert report["csv_checked"] and diagnostics["parents"] == 8
+        worst = diagnostics["worst_sample"]
+        assert abs(worst["prediction_minus_label"]) == max(
+            abs(p["prediction"] - p["label"]) for p in fit["predictions"]
+        )
+        records = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+        assert len(records) == 32
+        for record in records:
+            i = int(record["request_index"])
+            assert record["sample_id"] == rows[i]["sample_id"]
+            assert int(record["csv_record_number"]) == i+2 and record["source_sha256"] == rows[i]["source_sha256"]
+        family = [r for r in records if r["parent_id"] == "cat0"]
+        losses = sorted(abs(float(r["prediction_minus_label"])) for r in family)
+        weighted = [abs(float(r["prediction_minus_label"])) * float(r["weight"]) for r in family]
+        assert sum(r["parent_worst_sample"] == "True" for r in family) == 1
+        assert float(family[0]["parent_mae"]) == pytest.approx(sum(weighted) / 10)
+        assert float(family[0]["parent_linear_mae"]) == pytest.approx(0.)
+        assert float(family[0]["parent_p90_absolute_error"]) == pytest.approx(.3*losses[2] + .7*losses[3])
+        plot = ml(dict(verify, export_format="svg"))["receipt"]
+        assert plot["points_sha256"] == report["points_sha256"]
+        assert f'CSV record: {worst["csv_record_number"]}' in plot["export"]["content"]
         assert "linear_reference_unknown_feature" in ml(dict(parity, linear_feature="transfer"))["message"]
         path.write_bytes(path.read_bytes()+b"\n")
+        assert "grouped_csv_digest_mismatch" in ml(verify)["message"]
+        stale = dict(table, expected_file_sha256=sha256(path.read_bytes()).hexdigest())
+        assert "parity_source_table_mismatch" in ml(dict(verify, source_table=stale))["message"]
         assert "grouped_csv_digest_mismatch" in ml(query)["message"]
         for changes, code in (
             (dict(width=""), "grouped_csv_missing_or_invalid_number"),
@@ -100,10 +127,13 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         # intercept-only comparator in the fold which holds this group out.
         for i, row in enumerate(rows):
             row["strain"] = float(i < 4)
+        rows[0]["parent_id"] = "satellite"  # still connected through material and rotation
         _write(query, rows)
         parity.update(_save(tmp_path / "constant.json", ml(query)), linear_feature="strain")
         flat = ml(parity)["receipt"]
         line, = [line for line in flat["linear_reference"]["fits"] if line["constant_feature"]]
+        assert flat["parent_diagnostics"]["parents"] == 9 and flat["overall"]["model"]["groups"] == 8
+        assert not flat["csv_checked"]
         observed = list(csv.DictReader(io.StringIO(flat["export"]["content"])))
         by_id = {r["sample_id"]: r for r in observed}
         train_mean = fmean(row["activity"] for row in rows
@@ -112,3 +142,6 @@ def test_descriptor_csv_to_grouped_parity(tmp_path: Path) -> None:
         assert line["slope"] == 0 and line["intercept"] == pytest.approx(train_mean)
         assert float(by_id["m0"]["linear_prediction"]) == pytest.approx(train_mean)
         assert by_id["m0"]["outside_linear_range"] == "True"
+        assert "csv_record_number" not in by_id["m0"]
+        assert by_id["m0"]["parent_rows"] == "1"
+        assert by_id["m0"]["parent_p50_absolute_error"] == by_id["m0"]["parent_max_absolute_error"]

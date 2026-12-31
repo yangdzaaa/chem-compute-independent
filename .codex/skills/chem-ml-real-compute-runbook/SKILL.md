@@ -1044,6 +1044,20 @@ A gain over the training median in these folds alone does not justify screening.
 ```
 
 - Use the same `evaluation_weights` map as in the explanation and compare `evaluation_weights_sha256` with `methods.evaluation_weights.sha256`. Defaults are one per row. Only within-group MAE uses weights; each group has one vote. Compare `overall`, `within_selected_marginals` and `outside_selected_marginals` against the training median. These are marginal ranges per fit, not joint or chemical support. A single group is descriptive only. Groups can occur in both range bins.
+- Use `parent_diagnostics` for the largest absolute residual and the ten highest
+  parent MAEs. Read the CSV for **every** parent: the repeated parent MAEs use
+  within-parent weights. Parent p50, p90 and maximum are unweighted absolute model
+  errors, not uncertainty bounds. Multiple parents may belong to one connected
+  group; never count them as independent validation. `parent_worst_sample` marks
+  the largest absolute error, breaking ties by the original request order.
+- The CSV table and SVG marker titles give the original zero-based `request_index`
+  in the saved training request's rows. The output order need not match the input.
+  For a CSV-trained model explicitly pass
+  `"source_table":{"csv_path":"<absolute project CSV>","expected_file_sha256":"<original CSV SHA-256>"}`
+  in the parity request. Only after verifying the original table and matching
+  every parsed row to the receipt will the report include `csv_record_number`
+  (header = 1; first observation = 2; counts logical records, not physical lines).
+  This does not verify upstream calculations.
 - To compare a **prespecified** physical baseline, add `"linear_feature": "width"`
   to the parity request for the CSV example above. Choose the descriptor before
   viewing results, not by trying many on the test set. Only the reference line is

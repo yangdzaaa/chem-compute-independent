@@ -287,6 +287,8 @@ def tools() -> list[ToolSpec]:
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
                 " Optional linear_feature fits one prespecified training-only linear reference per fold, "
                 "using the training mean on constant features. The stored estimator is never refitted."
+                " Check parent_diagnostics and original request indices. Optional source_table "
+                "{csv_path, expected_file_sha256} rechecks the training CSV for record locators."
                 " For predict_grouped_v1 artifact may instead be {receipt_path, expected_file_sha256}:"
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest only)."
                 " With that receipt candidates may be {csv_path, expected_file_sha256, target} plus "

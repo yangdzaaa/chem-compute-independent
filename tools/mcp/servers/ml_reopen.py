@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
-from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, CandidateCsv, CsvReference, expand_pool
+from chem_compute_ml.grouped_csv import (
+    MAX_TABLE_BYTES,
+    CandidateCsv,
+    CsvReference,
+    GroupedCsv,
+    expand_csv,
+    expand_pool,
+)
 from chem_compute_ml.grouped_parity import grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
 from chem_compute_ml.json_records import parse_json_record
@@ -31,6 +38,7 @@ class GroupedParity(SavedRegression):
 
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
+    source_table: CsvReference | None = None
     linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
     export_format: Literal["csv", "svg"] | None = None
@@ -38,9 +46,23 @@ class GroupedParity(SavedRegression):
 
 def parity_report(project: Path, request: JsonDict) -> JsonDict:
     options = GroupedParity.model_validate(request)
+    receipt = _read(project, options)
+    table_sha = None
+    if options.source_table is not None:
+        audit = receipt.get("table_audit")
+        if not isinstance(audit, dict) or audit.get("file_sha256") != options.source_table.expected_file_sha256:
+            raise ValueError("parity_source_table_mismatch")
+        source = GroupedCsv.model_validate({
+            **options.source_table.model_dump(), "other_targets": audit["other_targets"],
+        })
+        raw = receipt["request"]
+        expanded, checked = expand_csv(raw, source, read_table(project, source))
+        if checked != audit or GroupedRegression.model_validate(expanded) != GroupedRegression.model_validate(raw):
+            raise ValueError("parity_source_records_mismatch")
+        table_sha = source.expected_file_sha256
     return grouped_parity(
-        _read(project, options), options.expected_file_sha256, options.scope,
-        options.evaluation_weights, options.export_format, options.linear_feature,
+        receipt, options.expected_file_sha256, options.scope,
+        options.evaluation_weights, options.export_format, options.linear_feature, table_sha,
     )
 
 
