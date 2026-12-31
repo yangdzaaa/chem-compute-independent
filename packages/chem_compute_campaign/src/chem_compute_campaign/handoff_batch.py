@@ -453,6 +453,22 @@ def replay(task, invoke):
         }
         return bind_condition_networks(item, predictions)
 
+    def bound_grid_item(source: str) -> dict[str, Any]:
+        original: dict[str, Any] = by_id[source]
+        if {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
+            parents = {key: fingerprints[key] for key in graph[source]}
+            return _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
+        return original
+
+    def derived_grid(child: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+        from .kinetic_contrast import bind_hypothesis
+
+        source = child["barrier_from_task"]["task_id"]
+        parent = results[source]["required_followups"][0]
+        network, evidence = bind_hypothesis(child, bound_grid_item(source), parent)
+        field = "control_source" if "steady_review" in child["handoff"] else "barrier_hypothesis"
+        return network, evidence, field
+
     def run(args):
         nonlocal attempts
         if deadline is not None and monotonic() >= deadline:
@@ -512,26 +528,18 @@ def replay(task, invoke):
                 raise ValueError("fit_conditions_require_separate_open_network_tasks")
             child = fit_conditions(child)
         if "barrier_from_task" in child:
-            from .kinetic_contrast import bind_hypothesis
-
-            source = child["barrier_from_task"]["task_id"]
-            parent = results[source]["required_followups"][0]
-            original = by_id[source]
-            if {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
-                parents = {key: fingerprints[key] for key in graph[source]}
-                original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
-            network, evidence = bind_hypothesis(child, original, parent)
-            if "steady_review" in child["handoff"]:
+            network, evidence, field = derived_grid(child)
+            if field == "control_source":
                 from .kinetic_sweep_report import _identity
 
+                source = child["barrier_from_task"]["task_id"]
                 evidence["baseline_source_sha256"] = _identity(
-                    parent, {"parents": {key: fingerprints[key] for key in graph[source]}},
+                    results[source]["required_followups"][0], {"parents": {key: fingerprints[key] for key in graph[source]}},
                 )
             attempts += 1
             response = invoke({"task": dict(child, handoff=network)})
             if response["status"] == "ok":
                 result = response["required_followups"][0]
-                field = "control_source" if "steady_review" in child["handoff"] else "barrier_hypothesis"
                 result[field] = evidence
                 result["condition_context"][field] = evidence
                 for row in result["conditions"]:
@@ -552,13 +560,16 @@ def replay(task, invoke):
             if child.get("system_ref") != by_id[source].get("system_ref"):
                 raise ValueError("cantera_bridge_system_mismatch")
             parent = results[source]["required_followups"][0]
-            original = by_id[source]
-            if "condition_index" in link and {"neb_from_task_ids", "reference_from_task_id"} & original.keys():
+            original = bound_grid_item(source) if "condition_index" in link else by_id[source]
+            document = original["handoff"]
+            if "condition_index" in link and "barrier_from_task" in original:
+                # A derived item stores a binding, not a copy of the network.
+                # Resolve the same parents, without running the original solve.
                 parents = {key: fingerprints[key] for key in graph[source]}
-                original = _with_energy_parents(dict(original, _parent_digests=parents), by_id, results)
-            handoff, observed, context = bind_cantera(
-                child["handoff"], parent, original["handoff"], link,
-            )
+                document, evidence, field = derived_grid(dict(original, _parent_digests=parents))
+                if any(parent.get(field, {}).get(k) != v for k, v in evidence.items()):
+                    raise ValueError("cantera_condition_derived_grid_binding_mismatch")
+            handoff, observed, context = bind_cantera(child["handoff"], parent, document, link)
             attempts += 1
             response = invoke({"task": dict(child, handoff=handoff)})
             if response["status"] == "ok":

@@ -2421,6 +2421,11 @@ pages require the matching original open-network grid. For a reservoir
 case on an already declared ideal gas, the control sets `p = a × p°`;
 for example, `a = 0.25` with a supplied `p° = 0.5 bar` gives 12,500 Pa.
 Check the control evidence and `pressure_basis` in `parent_comparison`.
+If you selected a saved `barrier_from_task` child, use its ID as both
+dependency and `cantera_from_task.task_id`. Check `control_source` or
+`barrier_hypothesis` in `parent_comparison`. This compares the resolved
+baseline or hypothetical condition, not its local derivatives. No
+second solve of the original grid or its TS perturbations is needed.
 With only summary evidence, `comparison_scope=recorded_endpoint`:
 the new adapter's time series does not turn the old endpoint into an
 observed history. Use `detail="full"` with `limit=1` at that index to

@@ -147,3 +147,63 @@ def test_cantera_temperature_and_activity_page_match_recorded_endpoint(tmp_path)
             # The active case uses a different adsorption barrier, not the baseline.
             theta = activity / (1 + activity + math.exp(-0.01 * elementary_charge / (Boltzmann * 340)))
             assert native["endpoint"]["coverage"]["X"] == pytest.approx(theta, abs=1e-8)
+
+
+def test_cantera_reopens_original_and_derived_reversible_gas_pages(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    ct = pytest.importorskip("cantera")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "data"))
+    run = getattr(load_mcp_module("mcp_campaign_tools"), TOOL)
+    task = skill_example("chem-reaction-kinetics", TOOL, case="cantera-pathway")["task"]
+    mapped = task["handoff"]["cantera_mapped"]
+    mapped.pop("sensitivity")
+    model = mapped.pop("network")
+    model["condition_sweep"] = dict(reservoir_cases=[
+        dict(id="backpressure", activities={"A": .25, "B": .04}, evidence="synthetic")
+    ])
+    scope = dict(task_family="bridge_batch", source_ref="synthetic", changes_only=True,
+                 project_id="comparison", batch_ref="reversible")
+    source = dict(task, task_id="grid", handoff=model)
+    saved = run(dict(task=dict(scope, items=[source], detail_ids=["grid"])))
+    page, = saved["details"]["grid"]["required_followups"]
+    link = dict(task_id="grid", grid_sha256=page["grid_sha256"])
+    base = dict(task, depends_on=["grid"])
+    review = dict(initials=[{"*": 0, "X": 1}], coverage_tolerance=1e-7, product="B", step_ev=1e-5)
+    variants = [
+        dict(base, task_id="review", handoff=dict(model="open", steady_review=review), barrier_from_task=link),
+        dict(base, task_id="changed", handoff=dict(model="open"),
+             barrier_from_task=dict(link, forward_barriers_ev={"ads": .78}, hypothesis_ref="synthetic")),
+    ]
+    solved = run(dict(task=dict(scope, since_token=saved["snapshot_token"], changes=variants)))
+    assert solved["status"] == "ok"
+    checks = [dict(task, task_id="ct-"+name, depends_on=[name],
+                   cantera_from_task=dict(task_id=name, condition_index=0)) for name in ["grid", "review", "changed"]]
+    result = run(dict(task=dict(scope, since_token=solved["snapshot_token"], changes=checks,
+                                detail_ids=[row["task_id"] for row in checks])))
+    assert result["reused"] == 3
+    for name, barrier in [("grid", .76), ("review", .76), ("changed", .78)]:
+        record = result["details"]["ct-"+name]
+        assert record["status"] == "ok", record["caveats"]
+        native, = record["required_followups"]
+        assert native["cantera_version"] == ct.__version__
+        assert native["gas_standard_pressures_bar"] == {"A": .5, "B": 2.}
+        assert native["gas_pressure_pa"] == pytest.approx(20500)
+        evidence = native["parent_comparison"]
+        assert evidence["task_id"] == name
+        assert evidence["gas_partial_pressures_bar"] == {"A": .125, "B": .08}
+        assert abs(evidence["net_flux_difference_per_site_s"]["B"]) < 1e-8
+        if name != "grid":
+            key = "control_source" if name == "review" else "barrier_hypothesis"
+            assert evidence[key]["baseline_task_id"] == "grid"
+            assert evidence[key]["baseline_grid_sha256"] == page["grid_sha256"]
+        # Both reversible steps contribute at nonzero product pressure.
+        k1, k2 = [Boltzmann * 300 / Planck * math.exp(-v * elementary_charge / (Boltzmann * 300))
+                  for v in (barrier, .79)]
+        feed = .25*k1 + .04*k2
+        decay = feed + k1 + k2
+        theta = -feed * math.expm1(-decay*50) / decay
+        assert native["endpoint"]["coverage"]["X"] == pytest.approx(theta, abs=1e-8)
+        flux = k2*(theta-.04*(1-theta))
+        assert native["endpoint"]["reservoir_production_per_site_s"]["B"] == pytest.approx(flux, abs=1e-8)

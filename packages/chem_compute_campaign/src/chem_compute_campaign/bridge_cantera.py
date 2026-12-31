@@ -21,6 +21,9 @@ def _grid_point(
         grid_sha256=page["grid_sha256"], condition_index=index,
         temperature_evidence=row["temperature_evidence"], normalization=page["normalization"],
     )
+    for key in ("barrier_hypothesis", "control_source"):
+        if key in page:
+            context[key] = page[key]
     observed = row["prediction"]
     if "reservoir" not in row and observed.get("type") == "open_mass_action":
         return resolved_open_network(observed, preserve_pressures=True), observed, context
