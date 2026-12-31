@@ -20,11 +20,17 @@ def optimized_candidate(record: Row, seed: Row, settings: Row) -> Row:
     if record.get("geometry_constraints"):
         raise ValueError("constrained_optimization_requires_review")
     xyz = f"{len(seed['atomnos'])}\noptimized\n{seed['coordinates']}\n"
-    # One frame, kept in source order. No deduplication, hence no RMSD filter.
+    # The map indexes printed optimization atoms in the desired child order.
+    # Verify the graph and derive the title from exactly the geometry we write.
+    source = settings.get("optimization_source", {})
+    order = source.get("atom_map", list(range(len(seed["atomnos"]))))
+    if not isinstance(order, list):
+        raise ValueError("candidate_atom_mapping_invalid")
     row, = candidates(xyz.encode(), {
         "smiles": settings["smiles"], "charge": seed["charge"], "multiplicity": seed["multiplicity"],
+        "atom_maps": [order],
     }, single_frame=True)
-    del row["coordinates"]
+    seed.update(atomnos=row["atomnos"], coordinates=row.pop("coordinates"))
     row["spin_check"] = check_spin(record, settings.get("spin_tolerance"))
     return row
 

@@ -2347,3 +2347,97 @@ def test_registered_log_accepts_legacy_directory_only_without_contradictory_sour
             registered_log(service, {}, task, record, wrong)
     with pytest.raises(ValueError, match="task_analysis_identity_mismatch"):
         registered_log(service, {}, task, record, dict(analysis_id="stale"))
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_reviewed_optimization_atom_map_governs_candidate_identity_and_both_child_decks(analysis, engine):
+    root, call = analysis
+    (opt, _, _), _, _ = _outputs(engine, "d"*64)
+    if engine == "gaussian":
+        ordered = " 1 8 0 0 0 0\n 2 1 0 0.97 0 0"
+        flipped = " 1 1 0 0.97 0 0\n 2 8 0 0 0 0"
+    else:
+        ordered = " O 0 0 0\n H 0.97 0 0"
+        flipped = " H 0.97 0 0\n O 0 0 0"
+    assert ordered in opt
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(charge=0, multiplicity=2)
+    selector = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    paths = [f"{engine}-parent-{i}.out" for i in (0, 1)]
+    (root / paths[0]).write_text(opt)
+    (root / paths[1]).write_text(opt.replace(ordered, flipped))
+    specs = [dict(selector, path=name, include_evidence=True, atom_map=mapping)
+             for name, mapping in [(paths[0], [0, 1]), (paths[0], [1, 0]), (paths[1], [1, 0])]]
+    study = call(operation="output_summaries", output_stem=engine+"-mapped",
+                 parameters=dict(sources=specs, include_thermal_sources=True, optimization_review={engine: options}))
+    original, incompatible, remapped = (row["optimization"] for row in study["rows"])
+    assert original["status"] == "ready", original
+    assert incompatible["status"] == "blocked", incompatible
+    assert incompatible["reason"] == "candidate_atom_mapping_invalid"
+    assert remapped["status"] == "ready", remapped
+    assert remapped["candidate_id"] == original["candidate_id"]
+    assert study["optimization_comparisons"][-1]["same_geometry_as_output"] == 1
+    candidate, = call(**remapped["followup_request"])["candidates"]
+    assert candidate["atom_map"] == [1, 0]
+    title = candidate["candidate_id"]
+    sources = []
+    for role, index in (("frequency", 1), ("single_point", 2)):
+        text = (root / candidate["artifacts"][role]["path"]).read_text()
+        assert text.index("O 0.000000") < text.index("H 0.970000")
+        route = next(line for line in text.splitlines() if line.startswith("#" if engine == "gaussian" else "!"))
+        path = root / f"{engine}-mapped-{role}.out"
+        path.write_text(route + "\n" + _outputs(engine, title)[0][index].split("\n", 1)[1])
+        sources.append(dict(candidate["review_sources"][role], path=path.name))
+    result = call(operation="output_summaries", parameters=dict(sources=sources, include_thermal_sources=True))
+    freq, sp = [row["thermal_source"] for row in result["rows"]]
+    reaction = _example(engine, "thermal_correction")
+    member = reaction["parameters"]["species"]["OH"]["conformers"][0]
+    member.update(freq)
+    member["optimization"].update(study["rows"][2]["thermal_source"])
+    member["single_point"].update(sp)
+    assert call(**reaction)["status"] == "complete"
+    member["optimization"]["atom_map"] = [0, 1]
+    assert call(**reaction)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_optimization_three_cycle_maps_child_rows_to_printed_parent_indices(analysis, engine):
+    root, call = analysis
+    (opt, _, _), geometry, _ = _outputs(engine, "a"*64)
+    if engine == "gaussian":
+        prefix = geometry.split(" 1 8 0")[0]
+
+        def frame(order):
+            rows = ["8 0 0 0 0", "9 0 1.43 0 0", "1 0 -0.26 0.93 0"]
+            return prefix + "".join(f" {n} {rows[i]}\n" for n, i in enumerate(order, 1)) + " -----\n"
+    else:
+        prefix = geometry.split(" O 0 0 0")[0]
+
+        def frame(order):
+            rows = ["O 0 0 0", "F 1.43 0 0", "H -0.26 0.93 0"]
+            return prefix + "".join(f" {rows[i]}\n" for i in order) + "\n"
+    opt = opt.replace("Multiplicity = 2", "Multiplicity = 1").replace("Mult .... 2", "Mult .... 1")
+    opt = opt.replace("0.7540", "0.0000").replace("0.7500", "0.0000")
+    parent = root / f"{engine}-HOF.out"
+    parent.write_text(opt.replace(geometry, frame([2, 0, 1])))
+    reference = root / f"{engine}-OFH.out"
+    reference.write_text(opt.replace(geometry, frame([0, 1, 2])))
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(smiles="OF", charge=0, multiplicity=1)
+    source = dict(_example(engine, "thermal_sources")["parameters"]["sources"][0], include_evidence=True)
+    sources = [dict(source, path=reference.name), dict(source, path=parent.name, atom_map=[1, 2, 0]),
+               dict(source, path=parent.name, atom_map=[2, 0, 1])]
+    report = call(operation="output_summaries", output_stem=engine+"-three",
+                  parameters=dict(sources=sources, optimization_review={engine: options}))
+    direct, mapped, inverse = (row["optimization"] for row in report["rows"])
+    assert direct["status"] == "ready" and mapped["status"] == "ready", report["rows"]
+    assert inverse["reason"] == "candidate_atom_mapping_invalid"
+    first, = call(**direct["followup_request"])["candidates"]
+    second, = call(**mapped["followup_request"])["candidates"]
+    assert second["candidate_id"] == first["candidate_id"]
+    assert first["atom_map"] == [0, 1, 2] and second["atom_map"] == [1, 2, 0]
+    for artifact in second["artifacts"].values():
+        assert artifact["reused"]
+        text = (root / artifact["path"]).read_text()
+        assert text.index("O 0.000000") < text.index("F 1.430000") < text.index("H -0.260000")
