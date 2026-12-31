@@ -534,6 +534,10 @@ class ProjectAnalysisService:
                 if cases and len(set(cases)) == len(cases):
                     loaded["uv_template"] = {"operation": "uv_vis", "path": request["path"],
                                              "parameters": {"expected_sha256": digest, "cases": cases}}
+            if (isinstance(document, dict) and document.get("schema_version") == "chem.compute.molecular-scene.v1"
+                    and molecular.saved_mode_source(document)):
+                loaded["mode_view"] = dict(operation="scene", path=request["path"],
+                                           parameters=dict(expected_sha256=digest, frame_index=document.get("frame_index", 0)))
             return loaded
         if operation == "save":
             document = request["document"]
@@ -661,6 +665,11 @@ class ProjectAnalysisService:
         elif operation == "scene" and "document" not in request:
             raw, digest = self._source(request["path"])
             document = json.loads(raw)
+            if (document.get("schema_version") == "chem.compute.molecular-scene.v1"
+                    and "frame_index" in (request.get("parameters") or {})):
+                if request.get("output_path") and Path(request["output_path"]) == Path(request["path"]):
+                    raise ValueError("use_new_mode_view_path")
+                return self._finish(request, molecular.mode_view(document, digest, request.get("parameters") or {}))
             if document.get("schema_version") in ("molecular.reaction.v1", "molecular.cycles.v1"):
                 from chem_compute_core.molecular_reactions import ensemble_scene
 

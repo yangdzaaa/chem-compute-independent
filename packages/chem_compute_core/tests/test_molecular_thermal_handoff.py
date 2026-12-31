@@ -6221,3 +6221,78 @@ def test_gaussian_motion_does_not_cross_printed_centers_or_geometry(analysis):
                 )
                 review = output["rows"][0]["imaginary_review"]
                 assert review["negative_count"] == 1 and review["reason"] == reason
+
+
+def test_saved_motion_view_switches_phase_and_selected_atoms(analysis):
+    from chem_compute_core.molecular_analysis import result_document
+
+    root, call = analysis
+    data = dict(
+        atomnos=[6, 1],
+        atomcoords=[[[0, 0, 0], [1, 0, 0]]],
+        atommasses=[12, 2],
+        vibfreqs=[100],
+        vibdisps=[[[0, 0, 1], [0, 2, 0]]],
+    )
+    doc = result_document(data, engine="gaussian", source=dict(path="synthetic.log"))
+    saved = call(
+        operation="vibration",
+        document=doc,
+        parameters=dict(mode_index=0, frame_count=4, amplitude_angstrom=0.2),
+        output_path="mode-original.json",
+    )
+    opened = call(operation="load", path=saved["path"])
+    request = opened["mode_view"]
+    params = request["parameters"]
+    params.update(frame_index=3, selected_atoms=[1], measurements=[[0, 1]])
+    use = call(**request, output_path="display-mode.json")
+    loaded = call(operation="load", path=use["path"])
+    view = loaded["document"]
+    assert (
+        view["frames"] == opened["document"]["frames"]
+        and view["source"] == opened["document"]["source"]
+    )
+    assert view["frame_index"] == 3 and view["frames"][3][1][1] == pytest.approx(-0.2)
+    assert view["atoms"]["labels"] == {"1": "H[1] 80.00% |d|²"}
+    assert view["measurements"] == [[0, 1]]
+    call(operation="export_data", path=use["path"], output_path="display-mode.xlsx", format="xlsx")
+    book = load_workbook(root / "display-mode.xlsx", read_only=True)
+    columns, mode = book["Mode"].values
+    assert mode[columns.index("display_frame_index")] == 3
+    columns, carbon, hydrogen = book["Atom motion"].values
+    assert hydrogen[columns.index("selected")] and not carbon[columns.index("selected")]
+    assert hydrogen[columns.index("display_y_angstrom")] == pytest.approx(-0.2)
+    assert hydrogen[columns.index("dy_angstrom")] == pytest.approx(0.2)
+    book.close()
+    redraw = loaded["mode_view"]
+    redraw["parameters"].update(frame_index=1, selected_atoms=[0])
+    assert call(**redraw)["atoms"]["labels"] == {"0": "C[0] 20.00% |d|²"}
+    call(
+        operation="render",
+        path=use["path"],
+        output_stem="display-selected",
+        formats=["png"],
+        dpi=90,
+    )
+    assert (root / "display-selected.png").read_bytes().startswith(b"\x89PNG")
+    params.update(frame_index=4)
+    assert call(**request)["blockers"] == ["mode_view_frame_out_of_range"]
+    params.update(frame_index=2, selected_atoms=[2])
+    assert call(**request)["blockers"] == ["distinct_mode_atom_indices_required"]
+    params.update(selected_atoms=[1])
+    assert call(**request, output_path=saved["path"])["blockers"] == ["use_new_mode_view_path"]
+    assert hashlib.sha256((root / saved["path"]).read_bytes()).hexdigest() == saved["sha256"]
+    params["expected_sha256"] = use["sha256"]
+    assert call(**request)["blockers"] == ["pinned_mode_scene_required"]
+
+    for key, value in (("unit", "bohr"), ("mode_index", 1)):
+        changed = deepcopy(view)
+        changed["source"][key] = value
+        path = root / ("changed-" + key + ".json")
+        path.write_text(json.dumps(changed))
+        loaded = call(operation="load", path=path.name)
+        assert "mode_view" not in loaded
+        params["expected_sha256"] = loaded["sha256"]
+        assert call(operation="scene", path=path.name, parameters=params)["blockers"] == [
+            "identified_angstrom_mode_scene_required"
+        ]

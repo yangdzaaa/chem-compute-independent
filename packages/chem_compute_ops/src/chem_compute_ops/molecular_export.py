@@ -248,16 +248,26 @@ def molecular_sheets(book, document):
         source = document.get("source", {})
         if "mode_motion" not in source:
             return
+        from chem_compute_core.molecular_analysis import saved_mode_source
+
+        if not saved_mode_source(document):
+            return
         motion = source["mode_motion"]
+        display = document["frame_index"]
+        positions = document["frames"][display]
+        selected = set(document.get("atoms", {}).get("selected_atoms", []))
         table("Mode", ["analysis_id", "mode_index", "native_mode_index", "frequency_cm1",
                        "zero_frequency", "frame_index", "amplitude_angstrom", "displacement_convention",
-                       "displacement_convention_declared", "normalization", "interpretation"], [{**source, **motion}])
+                       "displacement_convention_declared", "normalization", "interpretation", "display_frame_index"],
+              [{**source, **motion, "display_frame_index": display}])
         table("Atom motion", ["atom_index", "source_atom_index", "atomic_number", "mass_dalton",
                               "relative_motion", "cartesian_squared_fraction", "dx_angstrom", "dy_angstrom",
-                              "dz_angstrom"],
+                              "dz_angstrom", "selected", "display_x_angstrom", "display_y_angstrom", "display_z_angstrom"],
               ({**atom, **dict(zip(("dx_angstrom", "dy_angstrom", "dz_angstrom"),
-                                  atom["positive_displacement_angstrom"], strict=True))}
-               for atom in motion["atoms"]))
+                                  atom["positive_displacement_angstrom"], strict=True)),
+                "selected": i in selected, **dict(zip(("display_x_angstrom", "display_y_angstrom", "display_z_angstrom"),
+                                                     positions[i], strict=True))}
+               for i, atom in enumerate(motion["atoms"])))
         table("Mode frames", ["frame_index", "factor", "signed_amplitude_angstrom"],
               (dict(frame_index=i, factor=f, signed_amplitude_angstrom=f * source["amplitude_angstrom"])
                for i, f in enumerate(motion["frame_factors"])))

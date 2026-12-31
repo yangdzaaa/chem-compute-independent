@@ -424,6 +424,68 @@ def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_ang
         "normalization": "maximum Cartesian atom displacement equals requested amplitude"}
 
 
+def saved_mode_source(document: dict[str, Any]) -> bool:
+    source = document.get("source")
+    if not isinstance(source, dict) or source.get("unit") != "angstrom":
+        return False
+    analysis, index = source.get("analysis_id"), source.get("mode_index")
+    motion, frames = source.get("mode_motion"), document.get("frames")
+    numbers = document.get("atomnos")
+    return (
+        isinstance(analysis, str) and analysis.startswith("analysis.") and type(index) is int and index >= 0
+        and document.get("scene_id") == f"{analysis}.mode.{index}"
+        and finite(source.get("frequency_cm1")) and isinstance(numbers, list) and bool(numbers)
+        and source.get("atomnos") == numbers and isinstance(motion, dict)
+        and isinstance(frames, list) and bool(frames) and isinstance(motion.get("frame_factors"), list)
+        and len(motion["frame_factors"]) == len(frames) and isinstance(motion.get("atoms"), list)
+        and len(motion["atoms"]) == len(numbers)
+    )
+
+
+def mode_view(document: dict[str, Any], digest: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    """Switch the displayed phase of a saved scene without re-importing or recomputing modes."""
+    from ase.data import chemical_symbols
+
+    from .molecular_scene import MolecularScene
+
+    if (parameters.get("expected_sha256") != digest
+            or parameters.keys() - {"expected_sha256", "frame_index", "selected_atoms", "measurements"}):
+        raise ValueError("pinned_mode_scene_required")
+    if not saved_mode_source(document):
+        raise ValueError("identified_angstrom_mode_scene_required")
+    scene = MolecularScene.model_validate(document)
+    mode = scene.source["mode_motion"]
+    index = parameters["frame_index"]
+    if type(index) is not int or not 0 <= index < len(scene.frames):
+        raise ValueError("mode_view_frame_out_of_range")
+    view = scene.model_dump()
+    view["frame_index"] = index
+    if "measurements" in parameters:
+        measurements = parameters["measurements"]
+        if not isinstance(measurements, list) or any(
+            not isinstance(group, list) or any(type(i) is not int for i in group) or len(set(group)) != len(group)
+            for group in measurements
+        ):
+            raise ValueError("distinct_mode_measurement_indices_required")
+        view["measurements"] = measurements
+    if "selected_atoms" in parameters:
+        selection = parameters["selected_atoms"]
+        if (not isinstance(selection, list)
+                or any(type(i) is not int or not 0 <= i < len(scene.atomnos) for i in selection)
+                or len(set(selection)) != len(selection)):
+            raise ValueError("distinct_mode_atom_indices_required")
+        labels = {k: v for k, v in scene.atoms.labels.items() if k not in scene.atoms.selected_atoms}
+        for i in selection:
+            atom = mode["atoms"][i]
+            fraction = atom["cartesian_squared_fraction"]
+            if (atom["atom_index"] != i or atom["atomic_number"] != scene.atomnos[i]
+                    or not finite(fraction) or not 0 <= fraction <= 1):
+                raise ValueError("mode_motion_atom_mismatch")
+            labels[i] = f"{chemical_symbols[scene.atomnos[i]]}[{i}] {fraction:.2%} |d|²"
+        view["atoms"].update(selected_atoms=selection, labels=labels)
+    return MolecularScene.model_validate(view).model_dump(mode="json")
+
+
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
     contact_groups: list[list[int]] | None = None, contact_cutoff_angstrom: float | None = None,
     reference_energy_ev: float | None = None) -> dict[str, Any]:
