@@ -1182,6 +1182,20 @@ A gain over the training median in these folds alone does not justify screening.
 }
 ```
 
+- To return **only a short CSV for human review**, omit `export_format` and add
+  `"review":{"min_absolute_error":0.5,"limit":10,"label_tolerance":0.05}` to that request.
+  Use thresholds chosen for the target in its own units; these numbers are examples.
+  `review.rows` and `review.export.content` contain the largest absolute residuals
+  meeting the minimum **or** members of a comparable repeat set with a label span
+  above the supplied tolerance. Without `label_tolerance`, only residuals are used.
+  If none match, `review.export` is null. Check `matched` and `omitted` before drawing conclusions.
+  Only compare records in the same evaluation fold with a shared structure key,
+  reference and settings, matching material/parent, declared species/element,
+  method and electronic state keys where recorded, and identical descriptor inputs.
+  Use task IDs, peer IDs and available source hashes to check the original records.
+  A spread is a prompt to verify conditions, not evidence of a wrong label.
+  `range_status` describes selected feature ranges in that fit, not full chemical support.
+  No observations are removed from the scores or training data.
 - To compare two stored tree models without refitting, add `"compare_to":{"receipt_path":"<second_project_receipt.json>","expected_file_sha256":"<second_file_sha256>"}` inside the same request. Do not supply `linear_feature` in this mode. Model A is the primary file, B the comparison. Both must use identical target, input feature definitions, units, data and held-out assignments. Their estimators, hyperparameters or selected feature subsets may differ. Labels, groups and rows are checked by ID, never compared on an intersection. Reordering that changes actual fold assignments is not a match.
 - Compare `overall.model` and `overall.comparison` and check `model_comparison`. The signed difference is A minus B **absolute error**; the row residuals are prediction minus label. A negative difference means lower error for A on those records, not permission to select a model using test outcomes. CSV includes both original request indices, both absolute errors, group differences and file digests. SVG uses shared axes (circles/triangles for A, diamonds for B, solid diamonds outside B's selected ranges). Transfer strata and parent worst-sample selection are anchored on A. The test and out-of-fold views remain separate.
 - For a **single feedback round** on the same retained test set, set `feedback_round=true`, `scope="independent_test"`. Use the updated matrix receipt as A and `compare_to` its direct parent B. Both must retain their exported models and the grouped training requests. The feedback must identify the old artifact and dataset; only completed training rows may be appended. Without this flag the same-dataset rule above still applies. Inspect `feedback_round.completed`, training counts and `group_mae_change` alongside `median_group_mae_change`. Negative change means lower current error. The training median can shift. A repeated test set is **not** a new blind validation: do not tune, attribute improvement to a policy or expand a campaign on that basis.

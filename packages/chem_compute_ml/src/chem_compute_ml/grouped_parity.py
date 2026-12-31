@@ -341,6 +341,7 @@ def grouped_parity(
     receipt: JsonDict, file_sha: str, scope: str, weights: dict[str, float], export_format: str | None,
     linear_feature: str | None = None, table_sha: str | None = None,
     comparison: tuple[JsonDict, str] | None = None, plot: str = "parity", feedback_round: bool = False,
+    *, review: JsonDict | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -447,6 +448,8 @@ def grouped_parity(
             overall["training_median"]["group_mae"] - link["previous_median_errors"]["group_mae"]
         )
         report["feedback_round"] = link
+    if review:
+        report["review"] = _residual_review(points, receipt["request"]["rows"], by_group, report, **review)
     if export_format:
         if export_format == "csv":
             content = _csv(points, by_group, report)
@@ -462,6 +465,69 @@ def grouped_parity(
             format=export_format, media_type=media, sha256=sha256(encoded).hexdigest(), content=content,
         )
     return report
+
+
+def _residual_review(
+    points: list[JsonDict], original: list[JsonDict], groups: list[JsonDict], report: JsonDict, *,
+    limit: int, min_absolute_error: float, label_tolerance: float | None,
+) -> JsonDict:
+    """Inspect only observations in the chosen evaluation scope, after scoring every row."""
+    repeats: dict[tuple[Any, ...], list[JsonDict]] = defaultdict(list)
+    selected = []
+    for point in points:
+        src = original[point["request_index"]]
+        evidence = src.get("label_evidence") or {}
+        row = dict(
+            point, range_status="outside_selected_ranges" if point["outside_selected_features"] else "within_selected_ranges_only",
+            meets_error_threshold=point["absolute_error"] >= min_absolute_error,
+            reference=src.get("reference"), settings_hash=src.get("settings_hash"),
+            observation_id=evidence.get("observation_id"), label_artifact_sha256=evidence.get("artifact_sha256"),
+            label_check="not_requested" if label_tolerance is None else "insufficient_identity",
+            repeat_label_span=None, peer_sample_id=None, peer_task_id=None, peer_label=None,
+        )
+        selected.append(row)
+        if label_tolerance is None or not (src.get("structure_sha256") and row["reference"] and row["settings_hash"]):
+            continue
+        # A shared structure is not evidence of the same calculation or state.
+        # Require matching reported context and exact inputs; never infer error.
+        key = (
+            src["structure_sha256"], row["reference"], row["settings_hash"], point["fold"],
+            point["material_id"], point["parent_id"], point["species"], point["element"],
+            src.get("electronic_observation_sha256"), evidence.get("kind"), evidence.get("method"), tuple(src["values"]),
+        )
+        repeats[key].append(row)
+    if label_tolerance is not None:
+        for cohort in repeats.values():
+            if len(cohort) == 1:
+                cohort[0]["label_check"] = "no_comparable_repeat"
+                continue
+            low = min(cohort, key=lambda r: r["label"])
+            high = max(cohort, key=lambda r: r["label"])
+            span = high["label"] - low["label"]
+            for row in cohort:
+                peer = high if row["label"] - low["label"] <= high["label"] - row["label"] else low
+                if peer is row:
+                    peer = cohort[1]
+                row.update(
+                    label_check="spread_above_tolerance" if span > label_tolerance else "within_tolerance",
+                    repeat_label_span=span, peer_sample_id=peer["sample_id"], peer_task_id=peer["task_id"], peer_label=peer["label"],
+                )
+    matched = [r for r in selected if r["meets_error_threshold"] or r["label_check"] == "spread_above_tolerance"]
+    matched.sort(key=lambda r: (-r["absolute_error"], r["request_index"]))
+    rows = matched[:limit]
+    export = None
+    if rows:
+        content = _csv(rows, groups, report)
+        encoded = content.encode()
+        if len(encoded) > 4_000_000:
+            raise ValueError("review_export_too_large_reduce_limit")
+        export = dict(format="csv", media_type="text/csv", content=content, sha256=sha256(encoded).hexdigest())
+    return dict(
+        population=len(points), matched=len(matched), omitted=len(matched) - len(rows), rows=rows, export=export,
+        min_absolute_error=min_absolute_error, label_tolerance=label_tolerance, unit=report["target"]["unit"],
+        scope="Review signals only: full-scope metrics unchanged. Matched records are not verified replicates. "
+              "Large residuals or label spread do not establish mislabelling. Marginal ranges are not joint support.",
+    )
 
 
 def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> str:

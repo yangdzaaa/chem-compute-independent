@@ -54,12 +54,22 @@ def saved_table(project: Path, request: JsonDict) -> JsonDict:
         raise ValueError("malformed_saved_electronic_table") from exc
 
 
+class ResidualReview(BaseModel):
+    """Optional descriptive subset only. Both thresholds use the original target unit."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    limit: int = Field(default=10, ge=1, le=100)
+    min_absolute_error: float = Field(default=0, ge=0)
+    label_tolerance: float | None = Field(default=None, ge=0)
+
+
 class GroupedParity(SavedRegression):
     """Report retained OOF or independent predictions without fitting or running the estimator."""
 
     operation: Literal["grouped_parity_v1"]
     scope: Literal["out_of_fold", "independent_test"]
     source_table: CsvReference | None = None
+    review: ResidualReview | None = None
     compare_to: SavedRegression | None = None
     feedback_round: bool = False
     linear_feature: str | None = Field(default=None, min_length=1)
@@ -87,6 +97,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
     return grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
         options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
+        review=options.review.model_dump() if options.review else None,
     )
 
 

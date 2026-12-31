@@ -230,3 +230,46 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
         assert "evaluation_membership_mismatch" in ml(dict(query, compare_to=_save(path, changed)))["message"]
         second["test_predictions"][0]["prediction"] += 10
         assert "evaluation_metric_mismatch" in ml(dict(query, compare_to=_save(path, second)))["message"]
+
+
+def test_filtered_review_keeps_original_metrics_and_distinguishes_label_spread(tmp_path: Path) -> None:
+    batch = _transfer()
+    for row in batch["rows"]:
+        row.update(task_id="job-" + row["sample_id"], structure_sha256=digest(row["material_id"]))
+    held = [r for r in batch["rows"] if r["split"] == "test"]
+    # An in-range declared repeat with a different observed value, but a small
+    # residual; separately an extreme extrapolation with no comparable repeat.
+    held[1].update(species="CO", values=held[0]["values"], label=held[0]["label"] + .8)
+    held[-1].update(values=[4., -8., 400., 1.], label=-45.)
+    with _server(tmp_path) as ml:
+        fit = ml(batch)
+        assert "receipt" in fit, fit.get("message")
+        query = dict(
+            operation="grouped_parity_v1", scope="independent_test",
+            **_save(tmp_path / "full.json", fit),
+        )
+        original = ml(query)["receipt"]
+        query["review"] = dict(min_absolute_error=20., label_tolerance=.4, limit=4)
+        screened = ml(query)
+        assert "receipt" in screened, screened.get("message")
+        assert not screened["training_executed"] and not screened["receipt"]["inference_executed"]
+        report = screened["receipt"]
+        assert report["overall"] == original["overall"] and report["points_sha256"] == original["points_sha256"]
+        review = report["review"]
+        assert review["population"] == 24 and review["matched"] == 3
+        records = list(csv.DictReader(io.StringIO(review["export"]["content"])))
+        assert {r["sample_id"] for r in records} == {r["sample_id"] for r in (held[0], held[1], held[-1])}
+        extreme = records[0]
+        assert extreme["task_id"] == held[-1]["task_id"] and extreme["parent_id"] == held[-1]["parent_id"]
+        assert extreme["range_status"] == "outside_selected_ranges"
+        assert extreme["label_check"] == "no_comparable_repeat" and extreme["unit"] == "eV"
+        for repeat in records[1:]:
+            assert repeat["label_check"] == "spread_above_tolerance"
+            assert repeat["range_status"] == "within_selected_ranges_only"
+            assert float(repeat["repeat_label_span"]) == pytest.approx(.8)
+            assert repeat["peer_task_id"] != repeat["task_id"]
+            assert repeat["structure_sha256"] == held[0]["structure_sha256"]
+        limited = ml(dict(query, review=dict(limit=1)))["receipt"]["review"]
+        assert limited["matched"] == 24 and limited["omitted"] == 23
+        assert limited["rows"][0]["sample_id"] == original["parent_diagnostics"]["worst_sample"]["sample_id"]
+        assert ml(dict(query, scope="out_of_fold"))["receipt"]["review"]["matched"] == 0
