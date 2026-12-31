@@ -21,10 +21,15 @@ def test_preview_checks_large_sources_once_without_loading_checkpoint_bytes(tmp_
     charge = source("CHGCAR", "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
     charge.pop("id")
     next_step = dict(
-        directory="03_计算/bands", target="bands", potcar=pot, charge=charge,
+        directory="03_计算/bands",
+        target="bands",
+        potcar=pot,
+        charge=charge,
         kpath="line\n20\nLine-mode\nreciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n",
     )
-    request = dict(workdir=str(tmp_path), analysis_batch=dict(samples=[dict(parent, next=next_step)]))
+    request = dict(
+        workdir=str(tmp_path), analysis_batch=dict(samples=[dict(parent, next=next_step)])
+    )
     call = load_mcp_module("servers.electronic_post").electronic_prepare_followup
     seen = []
     digest = hashlib.file_digest
@@ -55,3 +60,209 @@ def test_preview_checks_large_sources_once_without_loading_checkpoint_bytes(tmp_
     monkeypatch.setattr(Chgcar, "from_file", changed)
     refused = call(request)
     assert "source_changed_during_read" in refused["records"][0]["preparation"]["blockers"]
+
+
+def _relaxation(root):
+    parent = root / "03_计算" / "relax"
+    parent.mkdir(parents=True)
+    structure = (
+        "FeO\n1\n4 0 0\n0 4 0\n0 0 4\nFe O\n1 1\nSelective dynamics\nDirect\n"
+        "0 0 0 F T F\n0.5 0.5 0.5 T T T\n"
+    )
+    (parent / "POSCAR").write_text(structure.replace("0.5 0.5", "0.4 0.5"))
+    (parent / "CONTCAR").write_text(structure)
+    (parent / "INCAR").write_text("ENCUT=450\nEDIFF=1E-5\nNSW=4\nIBRION=2\nICHARG=2\n")
+    (parent / "KPOINTS").write_text("Gamma\n0\nGamma\n1 4 4\n0 0 0\n")
+    (parent / "POTCAR").write_text(
+        "".join(
+            f"TITEL = PAW_PBE {s} 2005\nVRHFIN = {s}: s1\nEnd of Dataset\n" for s in ("Fe", "O")
+        )
+    )
+    selective = '<varray type="logical" name="selective"><v>F T F</v><v>T T T</v></varray>'
+    (parent / "vasprun.xml").write_text(
+        xml(["Fe", "O"], -3, 1)
+        .replace('name="NSW">0', 'name="NSW">4')
+        .replace('name="IBRION">-1', 'name="IBRION">2')
+        .replace("<v>.5 .5 .5</v>", "<v>.4 .5 .5</v>", 1)
+        .replace("</structure>", selective + "</structure>", 1)
+    )
+    return parent
+
+
+def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
+    import json
+    from itertools import count
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    root = tmp_path / "project"
+    parent = _relaxation(root)
+    final = parent / "CONTCAR"
+    selected = final.read_bytes()
+    static = root / "03_计算" / "scf"
+    skill = "chem-vasp-real-compute-runbook"
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    }
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = count(4)
+
+        def call(request):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", request, next(ids))
+            assert reply["handler_executed"] and reply["result"], reply.get("error")
+            return reply["result"]
+
+        def audit(directory, family):
+            spec = skill_example(
+                skill, "vasp_task_readiness_audit", case="local_electronic_sources"
+            )
+            spec["arguments"].update(workdir=str(directory), task_family=family)
+            result = call(spec)["electronic_handoff"]
+            assert not result["same_run_verified"]
+            assert "TITEL" not in json.dumps(result)
+            return result
+
+        def plan(directory=parent, family="static", name="CONTCAR"):
+            spec = skill_example(skill, "vasp_recommend_task_settings", case="relax_to_scf")
+            spec["arguments"].update(
+                workdir=str(directory), task_family=family, structure_path=name
+            )
+            return call(spec)["application_plan"]["electronic_next"]
+
+        def prepare(source, next_step, dest, *, write=False):
+            # The synthetic fixture supplies the independent run identity.
+            intent = dict(next_step, directory=dest, potcar=source["potcar_candidate"])
+            args = dict(
+                workdir=str(root),
+                execute=write,
+                analysis_batch=dict(
+                    samples=[dict(source["xml_sample"], next=intent)],
+                ),
+            )
+            request = dict(
+                server="electronic-post", tool="electronic_prepare_followup", arguments=args
+            )
+            return call(request)["records"][0]["preparation"]
+
+        observed = audit(parent, "relax")
+        assert "charge_candidate" not in observed
+        scf = plan()
+        assert scf["mesh"] == [1, 4, 4]
+        ready = prepare(observed, scf, "03_计算/scf")
+        assert not ready["blockers"] and not static.exists()
+        final.write_bytes(selected.replace(b"0.5 0.5", b"1.5 0.5"))
+        stale = prepare(observed, scf, "03_计算/scf", write=True)
+        assert "source_hash_mismatch" in stale["blockers"]
+        wrong = prepare(observed, plan(), "03_计算/scf", write=True)
+        assert "selected_structure_coordinates_mismatch" in wrong["blockers"]
+        final.write_bytes(selected.replace(b"F T F", b"T F F"))
+        wrong = prepare(observed, plan(), "03_计算/scf", write=True)
+        assert "selected_structure_constraints_mismatch" in wrong["blockers"]
+        assert not static.exists()
+        final.write_bytes(selected)
+        written = prepare(observed, scf, "03_计算/scf", write=True)
+        assert written["written"] and written["structure_identity"]["matches_xml_geometry"]
+        assert (static / "POSCAR").read_bytes() == selected
+        assert written["input_sha256"] == ready["input_sha256"]
+        task = dict(written["project_prepare"], project_root=str(root), task_id="scf-geometry")
+        project = call_mcp_tool(server, "chem_compute_project_prepare", task, next(ids))
+        assert project["status"] == "planned" and not project["execute_requested"]
+        assert project["parent_geometry"]["sha256"] == scf["structure"]["source_sha256"]
+
+        # Simulate a collected static run. No engine or scheduler is started.
+        (static / "vasprun.xml").write_text(xml(["Fe", "O"], -3, 1))
+        (static / "CHGCAR").write_text(
+            "FeO\n1\n4 0 0\n0 4 0\n0 0 4\nFe O\n1 1\nDirect\n0 0 0\n.5 .5 .5\n\n1 1 2\n16 16\n"
+        )
+        (static / "DOSCAR").write_text("header\n" * 5 + "5 -5 2 0.2 1\n0 1 2\n1 2 3\n")
+        eigen = static / "EIGENVAL"
+        eigen.write_text("header\n" * 5 + "2 1 2\n0 0 0 1\n1 -1 2\n2 0.5 0\n")
+        result = audit(static, "static")
+        assert result["charge_candidate"]["path"] == str(static / "CHGCAR")
+        readback = call(result["xml_readback"])
+        assert readback["records"][0]["source_sha256"] == result["xml_sample"]["source_sha256"]
+        pair = dict(
+            server="vasp",
+            tool="vasp_parse_dos_band",
+            arguments=result["native_pair_arguments_after_review"],
+        )
+        assert call(pair)["band_gap"] == 1.5
+        eigen.write_text("stale")
+        assert "source_hash_mismatch:EIGENVAL" in call(pair)["parser_blockers"]
+        dos = prepare(result, plan(static, "dos", "POSCAR"), "03_计算/dos")
+        assert not dos["blockers"] and dos["project_prepare"]["task_family"] == "dos"
+        assert not (root / "03_计算/dos").exists()
+
+
+def test_inventory_references_are_not_run_associations(tmp_path, monkeypatch):
+    from _mcp_test_helpers import import_vasp_server
+
+    inventory = load_mcp_module("servers.vasp_compute_audit")._electronic_handoff
+    parent = _relaxation(tmp_path)
+    (parent / "INCAR").write_text("NSW=0\nICHARG=2\nLCHARG=.FALSE.\n")
+    (parent / "CHGCAR").write_text("left from an older calculation")
+    (parent / "DOSCAR").write_text("one revision")
+    (parent / "EIGENVAL").hardlink_to(parent / "DOSCAR")
+    potential = parent / "POTCAR"
+    potential.rename(parent / "original")
+    potential.symlink_to(parent / "original")
+    vasp = import_vasp_server()
+    audit = vasp.vasp_task_readiness_audit(
+        dict(workdir=str(parent), task_family="static", stage="postprocess")
+    )
+    handoff = audit["electronic_handoff"]
+    assert not handoff["same_run_verified"]
+    assert (
+        not {"native_pair_arguments_after_review", "charge_candidate", "potcar_candidate"}
+        & handoff.keys()
+    )
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a previously inventoried file was rehashed")
+
+    monkeypatch.setattr(hashlib, "file_digest", unexpected)
+    assert inventory(audit) == handoff
+    assert inventory(dict(audit, stage="preflight")) is None
+    (parent / ".chem_remote_snapshot_manifest.json").write_text("{}")
+    assert inventory(audit) is None
+
+
+def test_velocity_cleanup_does_not_claim_verbatim_parent(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    root = tmp_path / "project"
+    parent = _relaxation(root)
+    final = parent / "CONTCAR"
+    geometry = final.read_bytes()
+    final.write_bytes(geometry + b"\n0 0 0\n0 0 0\n")
+    plan = vasp.vasp_recommend_task_settings(
+        dict(
+            workdir=str(parent),
+            task_family="static",
+            structure_path="CONTCAR",
+            periodic_boundary_flags=[False, True, True],
+        )
+    )
+    handoff = vasp.vasp_task_readiness_audit(
+        dict(
+            workdir=str(parent),
+            task_family="relax",
+            stage="postprocess",
+        )
+    )["electronic_handoff"]
+    intent = dict(
+        plan["application_plan"]["electronic_next"],
+        directory="03_计算/static",
+        potcar=handoff["potcar_candidate"],
+    )
+    sample = dict(handoff["xml_sample"], next=intent)
+    call = load_mcp_module("servers.electronic_post").electronic_prepare_followup
+    result = call(dict(workdir=str(root), analysis_batch=dict(samples=[sample]), execute=True))
+    assert result["ready_inputs"] == 1
+    prepared = result["records"][0]["preparation"]
+    assert (root / intent["directory"] / "POSCAR").read_bytes() == geometry
+    assert prepared["structure_identity"]["source_sha256"] != prepared["input_sha256"]["POSCAR"]
+    assert "vasp_parent_geometry" not in prepared["project_prepare"].get("scientific_spec", {})

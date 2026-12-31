@@ -322,6 +322,23 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## 电子结构与谱线来源
 
+### 从已有目录接续
+
+在本地回收目录调用 `vasp_task_readiness_audit`，阶段用 `postprocess` 或 `acceptance`。以下两次预览读取同一弛豫目录。按模型替换周期轴和收敛要求。
+
+```json mcp=vasp_task_readiness_audit case=local_electronic_sources
+{"server":"vasp","tool":"vasp_task_readiness_audit","arguments":{"backend":"local","workdir":"/path/to/project/03_计算/relax","task_family":"relax","stage":"postprocess"}}
+```
+
+```json mcp=vasp_recommend_task_settings case=relax_to_scf
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"backend":"local","workdir":"/path/to/project/03_计算/relax","task_family":"static","structure_path":"CONTCAR","periodic_boundary_flags":[false,true,true],"maximum_reciprocal_spacing_inv_angstrom":0.5}}
+```
+
+1. 复核原任务记录与告警。`electronic_handoff` 只复用本地清单中的摘要，`same_run_verified=false`。同目录不足以证明 XML、结构、势文件和电荷密度同源。远端快照、链接、空件或超出解析上限的文件不能替代本地原件。
+2. 用 `electronic_handoff.xml_sample` 作下例的样本，`sample.next` 用核准的 `application_plan.electronic_next`。补上新 `next.directory` 和已确认同源的 `next.potcar`（可选用 `potcar_candidate`）。工作目录设为共同项目根。此入口沿用 XML 的电子设置，另有磁初态、偶极或冻结策略需要决策时请改用显式编译并复核。这里只传本机势文件引用，不传原文。若生成自洽 DOS，第二次请求改成 `task_family=dos` 并选择对应静态结构，复核 `nedos` 和采样间距。
+3. `next.structure` 绑定选择的结构及摘要。检查它和 XML 求值帧的晶胞、元素顺序、坐标及已声明的冻结约束。摘要变更或几何不符时先核对来源。仅逐字节继承的 CONTCAR 会写入 `scientific_spec.vasp_parent_geometry`。去除速度块后请比较 `structure_identity` 的源和计划摘要，不可声称两份文件相同。
+4. 静态回收后以 `task_family=static` 再做目录检查。可以直接把 `electronic_handoff.xml_readback` 交给 `chem_compute_call_tool` 做单文件只读解析。核对同源后，`native_pair_arguments_after_review` 可作 `vasp_parse_dos_band` 参数；`charge_candidate` 仅可作为下一步 `next.charge` 候选。没有同源证据时不要绑定。需要跨目录引用自洽 XML 时保留其摘要，并用共同项目根做路径检查。
+
 先用 `electronic_prepare_followup` 预览。母任务是已收敛的弛豫时，选 `next.target=scf`，给定已核对的 `mesh`、`potcar` 和新目录。核对最终几何、元素顺序、约束、磁矩和 U 参数。只有初始结构记载选择性约束时按相同原子顺序继承，位置仍取末态。从建模记录传入 `next.periodic_boundary_flags`，分子、链、单层的非周期方向网格取 1。拿到自洽输出后，可选 `target=dos`（重新自洽，给定 `mesh` 和 `nedos`）或 `target=bands`（下例固定密度）。将 `vasp_kpoints_plan` 的 `content` 原样传入 `kpath`。替换下例路径与 SHA-256，核实 XML 和 CHGCAR 来自同一自洽任务。几何和电子数相符并不能证明同源。
 
 ```json mcp=electronic_prepare_followup case=band_from_scf

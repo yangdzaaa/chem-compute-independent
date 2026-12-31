@@ -33,8 +33,8 @@ PYPROCAR_SCRIPTS = B_DRIVE_PYPROCAR_SCRIPTS
 FREQUENCY_FILES = ("band.yaml", "mesh.yaml", "qpoints.yaml", "phonopy.yaml")
 
 
-def source_schema():
-    return object_schema(
+def source_schema() -> JsonDict:
+    schema: JsonDict = object_schema(
         {
             "id": {"type": "string", "minLength": 1},
             "path": {"type": "string"},
@@ -42,6 +42,7 @@ def source_schema():
         },
         ["id", "path", "source_sha256"],
     )
+    return schema
 
 
 def dos_schema():
@@ -389,6 +390,7 @@ def analysis_schema():
                     "description": "Local input directory within workdir. Preview by default.",
                 },
                 "potcar": source_schema(),
+                "structure": source_schema(),
                 "scf_outputs": {
                     "type": "array",
                     "uniqueItems": True,
@@ -1579,6 +1581,48 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _checked_followup_geometry(
+    root: Path, request: JsonDict, files: JsonDict,
+) -> tuple[Path, object]:
+    """Bind a selected native structure without replacing the evaluated frame by guesswork."""
+    import numpy as np
+    from chem_compute_ops.project_authorization import assert_no_reparse_path
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+    from chem_compute_vasp.periodic_sampling import periodic_flags
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from servers.structure_poscar import _parse_poscar_bytes, strip_poscar_velocity_block
+
+    source = request["structure"]
+    lexical = root / source["path"]
+    if lexical.name not in {"CONTCAR", "POSCAR"} or lexical.is_symlink():
+        raise ValueError("selected_native_structure_required")
+    assert_no_reparse_path(root, lexical)
+    path, stamp = verified_file(root, source, 8_000_000)
+    raw = path.read_bytes()
+    unchanged([(path, stamp)])
+    planned = strip_poscar_velocity_block(raw)
+    _parse_poscar_bytes(planned)  # Reject unsupported tails, not just malformed coordinates.
+    text = planned.decode("utf-8")
+    expected = Poscar.from_str(files["POSCAR"])
+    selected = Poscar.from_str(text)
+    a, b = expected.structure, selected.structure
+    if a.species != b.species or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-6, rtol=0):
+        raise ValueError("selected_structure_cell_or_species_mismatch")
+    delta = a.frac_coords - b.frac_coords
+    flags = periodic_flags(request.get("periodic_boundary_flags"))
+    if flags is not None:
+        delta -= np.rint(delta) * flags
+    if not np.all(np.linalg.norm(delta @ a.lattice.matrix, axis=1) <= 1e-5):
+        raise ValueError("selected_structure_coordinates_mismatch")
+    if expected.selective_dynamics is not None and not np.array_equal(
+        expected.selective_dynamics, selected.selective_dynamics,
+    ):
+        raise ValueError("selected_structure_constraints_mismatch")
+    files["POSCAR"] = text
+    return path, stamp
+
+
 def prepare_followup(root, record, *, handoff=False, write=False):
     import numpy as np
     from chem_compute_vasp.band_path import read_line_path
@@ -1614,6 +1658,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
     incar = Incar.from_str(files["INCAR"])
     if handoff and "ENCUT" not in incar:
         blockers.append("parent_cutoff_missing")
+    selected = _checked_followup_geometry(root, request, files) if "structure" in request else None
     checkpoint = None
     band = request["target"] == "bands"
     if band:
@@ -1658,6 +1703,9 @@ def prepare_followup(root, record, *, handoff=False, write=False):
         defer_potcar=True,
         incar_overrides=incar_values(files["INCAR"]),
     )
+    if selected is not None:
+        args.pop("poscar_content")
+        args.update(poscar_path=str(selected[0]), expected_structure_sha256=request["structure"]["source_sha256"].lower())
     if "periodic_boundary_flags" in request:
         args["periodic_boundary_flags"] = request["periodic_boundary_flags"]
     if band:
@@ -1683,6 +1731,11 @@ def prepare_followup(root, record, *, handoff=False, write=False):
         from pymatgen.io.vasp.inputs import Kpoints
 
         generated = compiled["files"]
+        if selected is not None:
+            identity = compiled["structure_identity"]
+            if identity["planned_sha256"] != hashlib.sha256(files["POSCAR"].encode()).hexdigest():
+                blockers.append("compiled_structure_mismatch")
+            result["structure_identity"] = {**identity, "matches_xml_geometry": True, "same_run_verified": False}
         actual = Incar.from_str(generated["INCAR"]["content"])
         result["parameter_differences"] = [k for k in incar if str(actual.get(k)) != str(incar[k])]
         if result["parameter_differences"]:
@@ -1702,11 +1755,13 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
         result["kpoints_verified"] = bool(same)
         if handoff and not blockers:
-            result.update(publish_followup(root, dest, record, compiled, result, checkpoint=checkpoint, write=write))
+            result.update(publish_followup(
+                root, dest, record, compiled, result, checkpoint=checkpoint, selected=selected, write=write,
+            ))
     return result
 
 
-def publish_followup(root, dest, record, compiled, preparation, *, checkpoint, write):
+def publish_followup(root, dest, record, compiled, preparation, *, checkpoint, selected, write):
     from chem_compute_ops.project_authorization import assert_no_reparse_path
     from chem_compute_ops.project_layout import directory_path
     from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
@@ -1738,6 +1793,8 @@ def publish_followup(root, dest, record, compiled, preparation, *, checkpoint, w
     inputs["POTCAR"] = potcar_raw
     hashes["POTCAR"] = request["potcar"]["source_sha256"].lower()
     stamps = [parent, (potcar, stamp)]
+    if selected is not None:
+        stamps.append(selected)
     if checkpoint is not None:
         # The parser checked this exact revision. Preview only needs its digest;
         # for publication, verify the bytes to be written before releasing them.
@@ -1774,6 +1831,11 @@ def publish_followup(root, dest, record, compiled, preparation, *, checkpoint, w
         if "CHGCAR" in hashes:
             project_prepare["input_paths"] = [str(dest / "CHGCAR")]
             project_prepare["scientific_spec"] = {"vasp_parent_artifacts": {"CHGCAR": hashes["CHGCAR"]}}
+        if (selected is not None and selected[0].name == "CONTCAR"
+                and hashes["POSCAR"] == request["structure"]["source_sha256"].lower()):
+            project_prepare.setdefault("scientific_spec", {})["vasp_parent_geometry"] = {
+                "sha256": hashes["POSCAR"], "bytes": len(inputs["POSCAR"]),
+            }
     except ValueError as exc:
         project_blockers.append(str(exc))
     return {
@@ -1837,7 +1899,8 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
                         record["preparation"] = {"blockers": [str(exc)[:140]], "written": False}
                     if record["preparation"]["blockers"]:
                         response["status"] = "partial"
-                elif handoff:
+                elif handoff or "structure" in record.get("next", {}):
+                    response["status"] = "partial"
                     record["preparation"] = {"blockers": ["followup_directory_required"], "written": False}
                     response["status"] = "partial"
             if handoff:

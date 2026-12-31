@@ -8,6 +8,7 @@ import re
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from stat import S_ISREG
 from types import ModuleType
 
 from chem_compute_core.log_stream import scan_text_log
@@ -39,13 +40,75 @@ def vasp_rule_catalog(arguments: JsonDict) -> JsonDict:
     return load_vasp_audit_module().rule_catalog(arguments)
 
 
+def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
+    """Translate the existing local inventory, never assert that co-located files share a run."""
+    from chem_compute_vasp.input_validation import int_or_none
+
+    if audit.get("stage") not in {"postprocess", "acceptance"}:
+        return None
+    directory = Path(audit["workdir"])
+    if (directory / ".chem_remote_snapshot_manifest.json").exists():
+        return None
+    files = audit["artifact_inventory"]
+    references: dict[str, JsonDict] = {}
+    for name, limit in (("vasprun.xml", 512), ("POTCAR", 32), ("CHGCAR", 512),
+                        ("DOSCAR", 128), ("EIGENVAL", 128)):
+        item = files.get(name) or {}
+        digest = item.get("sha256")
+        if item.get("fetched") is not True or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            continue
+        path = directory / name
+        try:
+            stamp = path.lstat()
+        except OSError:
+            continue
+        if (S_ISREG(stamp.st_mode) and stamp.st_size == item["size"]
+                and 0 < stamp.st_size <= limit * 1_000_000):
+            references[name] = {"path": str(path), "source_sha256": digest}
+    settings = audit["parsed"]["incar"]["settings"]
+    static_scf = (
+        audit["task_family"] == "static" and int_or_none(settings.get("NSW")) == 0
+        and int_or_none(settings.get("ICHARG")) in {0, 1, 2}
+    )
+    result: JsonDict = {
+        "workdir": str(directory), "task_family": audit["task_family"], "audit_status": audit["status"],
+        "task_family_source": audit["task_family_source"],
+        "same_run_verified": False, "scope": "local_file_references_only",
+    }
+    if "vasprun.xml" in references:
+        source = references["vasprun.xml"]
+        sample = {"id": "xml-" + source["source_sha256"][:12], **source}
+        result["xml_sample"] = sample
+        result["xml_readback"] = {
+            "server": "electronic-post", "tool": "sumo_band_dos_render",
+            "arguments": {"workdir": str(directory), "parse_only": True, "analysis_batch": {"samples": [sample]}},
+        }
+        if "POTCAR" in references:
+            result["potcar_candidate"] = {"id": "local-potentials", **references["POTCAR"]}
+        if (static_scf and "CHGCAR" in references
+                and settings.get("LCHARG", "").strip(".").upper() not in {"F", "FALSE", "0"}):
+            result["charge_candidate"] = references["CHGCAR"]
+    pair = ("DOSCAR", "EIGENVAL")
+    if static_scf and all(name in references for name in pair):
+        with suppress(OSError):
+            if not (directory / pair[0]).samefile(directory / pair[1]):
+                result["native_pair_arguments_after_review"] = {
+                    "workdir": str(directory),
+                    "source_sha256": {name: references[name]["source_sha256"] for name in pair},
+                }
+    return result if "xml_sample" in result or "native_pair_arguments_after_review" in result else None
+
+
 def vasp_task_readiness_audit(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
     if not is_remote_backend(backend):
-        return load_vasp_audit_module().build_task_readiness_audit(arguments)
+        audit = load_vasp_audit_module().build_task_readiness_audit(arguments)
+        if handoff := _electronic_handoff(audit):
+            audit["electronic_handoff"] = handoff
+        return audit
     target = normalize_remote_target(optional_string(arguments.get("target")))
     source_workdir = str(arguments["workdir"])
     snapshot = snapshot_remote_single_vasp_workdir(

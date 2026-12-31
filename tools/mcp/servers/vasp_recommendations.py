@@ -131,6 +131,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         result["snapshot_workdir"] = str(snapshot["local_workdir"])
         result["structure_path"] = str(path)
         # A read-only remote snapshot is not a collected input for the local compiler.
+        (result.get("application_plan") or {}).pop("electronic_next", None)
         remote_preview = (result.get("application_plan") or {}).get("preview_parameters")
         if isinstance(remote_preview, dict):
             remote_preview.pop("poscar_path", None)
@@ -309,6 +310,20 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         if preview is not None:
             # Carry the selection across output directories, keeping the compiler's path checks.
             preview["poscar_path"] = str(workdir / selected)
+    electronic_next = None
+    if (preview and intent in {"static", "dos"} and arguments.get("periodic_boundary_flags") is not None
+            and not preview.get("incar_overrides") and not preview.get("selective_dynamics_policy")
+            and "magnetic_order" not in recommendation and "MAGMOM" not in recommendation["incar"]
+            and not (workdir / ".chem_remote_snapshot_manifest.json").exists()
+            and selected in {"POSCAR", "CONTCAR"} and not (workdir / selected).is_symlink()
+            and content is not None and len(content) <= 8_000_000):
+        electronic_next = {
+            "target": "scf" if intent == "static" else "dos",
+            "mesh": preview["kpoints"], "periodic_boundary_flags": preview["periodic_boundary_flags"],
+            "structure": {"id": selected, "path": str(structure_path), "source_sha256": digest},
+        }
+        if intent == "dos":
+            electronic_next["nedos"] = int(recommendation["incar"]["NEDOS"]["recommended"])
     return {
         "status": status,
         "tool": "vasp_recommend_task_settings",
@@ -331,6 +346,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             "writes_files": False,
             "preview_tool": "vasp_input_bundle_compile" if not blockers else None,
             "preview_parameters": preview,
+            **({"electronic_next": electronic_next} if electronic_next else {}),
             "requires_explicit_user_confirmation": True,
             "provenance_required": True,
         },
