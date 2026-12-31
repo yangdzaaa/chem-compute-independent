@@ -1184,6 +1184,7 @@ A gain over the training median in these folds alone does not justify screening.
 }
 ```
 
+- For `independent_test`, check `intervals` separately from selected-feature ranges and element transfer. When empirical bounds were retained, full and review CSV rows include `interval_lower`, `interval_upper` in target units, `interval_covered` and `interval_group_covered`. One miss fails the whole connected group. The SVG gives group counts and point tooltips. Model B uses `comparison_interval_*`; check each nominal level. Coverage is unweighted over the original test population even with evaluation weights or a short review. These are arithmetic checks on saved diagnostics, **not** recalibration or a coverage claim under distribution shift. Insufficient calibration leaves point errors but no bounds. Training OOF rows never inherit independent-test intervals.
 - To return **only a short CSV for human review**, omit `export_format` and add
   `"review":{"min_absolute_error":0.5,"limit":10,"label_tolerance":0.05}` to that request.
   Use thresholds chosen for the target in its own units; these numbers are examples.

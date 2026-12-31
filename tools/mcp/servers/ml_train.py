@@ -343,6 +343,8 @@ def tools() -> list[ToolSpec]:
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
+                " For independent_test only, intervals reports retained diagnostic bounds and unweighted"
+                " coverage by row and complete test group, not recalibration. Inspect interval_status in CSV."
                 " Optional compare_to={receipt_path, expected_file_sha256} pairs two stored predictions"
                 " by sample ID with the same target, dataset and folds; reports primary minus comparator"
                 " absolute errors. Do not combine with linear_feature."

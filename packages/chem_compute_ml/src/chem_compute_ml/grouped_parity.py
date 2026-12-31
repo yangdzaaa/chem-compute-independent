@@ -74,6 +74,57 @@ def _electronic_origins(receipt: JsonDict, sample_ids: list[str]) -> list[JsonDi
     return rows
 
 
+def _test_intervals(
+    points: list[JsonDict], lookup: dict[str, JsonDict], calibration: JsonDict, nominal: float,
+) -> None:
+    """Check retained arithmetic, not calibration quality. Never derive bounds from test errors."""
+    status = calibration.get("status", "not_retained")
+    measured = status == "empirical"
+    radius = calibration.get("radius")
+    if measured and (
+        not finite_number(radius) or radius < 0 or not isfinite(2.0 * radius)
+        or calibration.get("nominal") != nominal
+    ):
+        raise ValueError("saved_regression_interval_radius_or_nominal")
+    failed = set()
+    for point in points:
+        row = lookup[point["sample_id"]]
+        if measured:
+            lower, upper = row.get("lower"), row.get("upper")
+            covered = point["absolute_error"] <= radius
+            if (
+                not finite_number(lower) or not finite_number(upper)
+                or lower != point["prediction"] - radius or upper != point["prediction"] + radius
+                or row.get("covered") is not covered
+            ):
+                raise ValueError("saved_regression_interval_drift:" + point["sample_id"])
+            if not covered:
+                failed.add(point["group"])
+            point.update(interval_lower=lower, interval_upper=upper, interval_covered=covered)
+        elif status not in ("not_retained", "insufficient_calibration_groups") or (
+            radius is not None or {"lower", "upper", "covered"} & row.keys()
+        ):
+            raise ValueError("saved_regression_interval_status_mismatch")
+        point.update(interval_status=status, interval_nominal=nominal)
+    if measured:
+        for point in points:
+            point["interval_group_covered"] = point["group"] not in failed
+
+
+def _interval_summary(points: list[JsonDict], prefix: str = "") -> JsonDict:
+    status = points[0][prefix + "interval_status"]
+    summary = dict(status=status, nominal=points[0][prefix + "interval_nominal"])
+    if status == "empirical":
+        groups = {p["group"]: p[prefix + "interval_group_covered"] for p in points}
+        summary.update(
+            row_coverage=fmean(p[prefix + "interval_covered"] for p in points),
+            group_coverage=fmean(groups.values()), groups=len(groups), covered_groups=sum(groups.values()),
+            scope="Retained diagnostic bounds, not recalibrated. Unweighted; a group requires every row covered. "
+                  "No coverage guarantee for new elements or shifted descriptors.",
+        )
+    return summary
+
+
 def _points(
     receipt: JsonDict, scope: str, weights: dict[str, float], linear_feature: str | None,
 ) -> tuple[JsonDict, list[JsonDict], JsonDict | None]:
@@ -200,6 +251,8 @@ def _points(
                     linear_absolute_error=abs(estimate - sample.label),
                     outside_linear_range=not line["train_min"] <= value <= line["train_max"],
                 )
+    if test:
+        _test_intervals(points, lookup, calibration, batch.coverage)
     return batch.target.model_dump(), points, linear
 
 
@@ -338,6 +391,7 @@ def _pair(
             comparison_absolute_error=partner["absolute_error"],
             absolute_error_delta=row["absolute_error"] - partner["absolute_error"],
             comparison_outside_selected_features=partner["outside_selected_features"],
+            **{"comparison_" + key: value for key, value in partner.items() if key.startswith("interval_")},
         )
     return link
 
@@ -445,6 +499,10 @@ def grouped_parity(
             comparison_outside_rows=sum(bool(r["comparison_outside_selected_features"]) for r in points),
             scope="A minus B absolute error. Same rows and weights. Range strata use A; no automatic selection.",
         )
+    if scope == "independent_test":
+        report["intervals"] = _interval_summary(points)
+        if comparison:
+            report["model_comparison"]["intervals"] = _interval_summary(points, "comparison_")
     if link:
         previous_baseline = np.array([abs(r["comparison_training_median"] - r["label"]) for r in points])
         link["previous_median_errors"] = summarize(previous_baseline, groups, relative)
@@ -560,6 +618,15 @@ def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> st
     return data.getvalue()
 
 
+def _bounds(row: JsonDict, prefix: str, unit: str) -> str:
+    if prefix + "interval_lower" not in row:
+        return ""
+    return (
+        f' · interval [{row[prefix+"interval_lower"]:.8g}, {row[prefix+"interval_upper"]:.8g}] {unit}'
+        f' · covered: {row[prefix+"interval_covered"]} · group covered: {row[prefix+"interval_group_covered"]}'
+    )
+
+
 def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     """Square shared axes, all observed points, no smoothing or data-dependent clipping."""
     target = report["target"]
@@ -597,11 +664,12 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         footer += f' · Linear outside {transfer["outside_linear_rows"]}'
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
+    height = 808 if "intervals" in report else 780
     svg = [
-        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="780" viewBox="0 0 720 780" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" viewBox="0 0 720 {height}" '
         'font-family="sans-serif" fill="#163149" font-size="14">',
         f'<metadata>{report["points_sha256"]}</metadata>',
-        '<rect width="720" height="780" fill="white"/>',
+        f'<rect width="720" height="{height}" fill="white"/>',
         f'<text x="50" y="38" font-size="22">{heading} · {report["scope"]}</text>',
         f'<text x="50" y="65">{model["rows"]} rows · {model["groups"]} groups · {actual["status"]}</text>',
         f'<text x="50" y="87">Group MAE: {model["group_mae"]:.5g}  ·  '
@@ -645,6 +713,17 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         f'<text x="460" y="745">Dashed: {equality}</text>',
         f'<text x="360" y="769" font-size="12" text-anchor="middle">{footer}</text>',
     ])
+    if "intervals" in report:
+        def caption(info: JsonDict) -> str:
+            if info["status"] == "empirical":
+                return f'{info["covered_groups"]}/{info["groups"]} groups covered (nominal {info["nominal"]:.3g})'
+            return "insufficient calibration" if info["status"] == "insufficient_calibration_groups" else "not retained"
+
+        note = "Diagnostic intervals · A: " + caption(report["intervals"])
+        if comparison:
+            note += " · B: " + caption(comparison["intervals"])
+        svg.append(f'<text x="360" y="792" font-size="12" text-anchor="middle">{note}</text>')
+    unit = escape(target["unit"])
     for row in points:
         x = 140 + 500 * ((row[axes[0]] - lo) / span)
         y = 640 - 500 * ((row[axes[1]] - lo) / span)
@@ -652,7 +731,11 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         origin += f' · parent overlap: {row["parent_in_training"]} · element: {row["training_element_status"]}'
         if "csv_record_number" in row:
             origin += f' · CSV record: {row["csv_record_number"]}'
+        bounds = _bounds(row, "", unit)
+        other_bounds = _bounds(row, "comparison_", unit)
         if error_plot:
+            if other_bounds:
+                bounds += " · B" + other_bounds
             origin += f' · paired absolute error: {row[axes[1]]:.12g}'
             if comparison:
                 origin += f' · B index: {row["comparison_request_index"]}'
@@ -671,7 +754,7 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             svg.append(
                 f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
                 f'fill="{fill}" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
-                f'{details} · {origin}</title></path>'
+                f'{details}{other_bounds} · {origin}</title></path>'
             )
         symbol = (
             '<path d="M0 -5L5 4H-5Z" fill="#b54413"/>' if row["outside_selected_features"] else
@@ -681,7 +764,7 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             f'<g transform="translate({x:.3f} {y:.3f})" opacity="0.75">'
             f'<title>{escape(row["sample_id"])} · prediction: {row["prediction"]:.12g} · '
             f'prediction - label: {row["prediction_minus_label"]:.6g} · absolute error: '
-            f'{row["absolute_error"]:.12g} · {origin}</title>'
+            f'{row["absolute_error"]:.12g}{bounds} · {origin}</title>'
             f'{symbol}</g>'
         )
     return "".join(svg) + "</svg>"

@@ -233,8 +233,12 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
 
 
 def test_filtered_review_keeps_original_metrics_and_distinguishes_label_spread(tmp_path: Path) -> None:
-    batch = _transfer()
+    batch = dict(_transfer(), coverage=.75)
     for row in batch["rows"]:
+        if row["split"] == "calibration":
+            # Wide retained bounds: only one test row misses, but its full
+            # two-row group fails, irrespective of review filters or weights.
+            row["label"] += 20
         row.update(task_id="job-" + row["sample_id"], structure_sha256=digest(row["material_id"]))
     held = [r for r in batch["rows"] if r["split"] == "test"]
     # An in-range declared repeat with a different observed value, but a small
@@ -273,3 +277,30 @@ def test_filtered_review_keeps_original_metrics_and_distinguishes_label_spread(t
         assert limited["matched"] == 24 and limited["omitted"] == 23
         assert limited["rows"][0]["sample_id"] == original["parent_diagnostics"]["worst_sample"]["sample_id"]
         assert ml(dict(query, scope="out_of_fold"))["receipt"]["review"]["matched"] == 0
+
+        saved = fit["receipt"]["calibration"]
+        assert report["intervals"]["row_coverage"] == pytest.approx(23 / 24)
+        assert report["intervals"]["group_coverage"] == pytest.approx(11 / 12)
+        worst = original["parent_diagnostics"]["worst_sample"]
+        assert worst["interval_covered"] is False and worst["training_element_status"] == "unseen"
+        assert float(extreme["interval_upper"]) == worst["prediction"] + saved["radius"]
+        assert extreme["interval_covered"] == "False" and extreme["interval_status"] == "empirical"
+        alternate = ml(dict(batch, coverage=.95, rows=list(reversed(batch["rows"]))))["receipt"]
+        paired = dict(query, compare_to=_save(tmp_path / "other.json", alternate),
+                      evaluation_weights={extreme["sample_id"]: 5.})
+        checked = ml(dict(paired, export_format="csv"))["receipt"]
+        assert checked["intervals"] == original["intervals"]
+        assert checked["model_comparison"]["intervals"]["status"] == "insufficient_calibration_groups"
+        all_rows = list(csv.DictReader(io.StringIO(checked["export"]["content"])))
+        assert sum(row["interval_group_covered"] == "False" for row in all_rows) == 2
+        expected = {r["sample_id"]: r for r in saved["tests"]}
+        for row in all_rows:
+            assert float(row["interval_lower"]) == expected[row["sample_id"]]["lower"]
+            assert "comparison_interval_lower" not in row and row["comparison_interval_nominal"] == "0.95"
+        graphic = ml(dict(paired, export_format="svg"))["receipt"]["export"]["content"]
+        assert "11/12 groups covered" in graphic and "B: insufficient calibration" in graphic
+        assert graphic.count("eV · covered: False") == 1
+        assert "intervals" not in ml(dict(query, scope="out_of_fold"))["receipt"]
+        saved["tests"][0]["upper"] += 1.
+        altered = _save(tmp_path / "drift.json", fit)
+        assert "saved_regression_interval_drift" in ml(dict(query, **altered))["message"]
