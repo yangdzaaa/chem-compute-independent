@@ -17,9 +17,14 @@ from chem_compute_core.molecular_irc import (
     check_model,
     check_spin,
     mapped_frames,
+    mode_recovery,
     molecular_bonds,
 )
-from chem_compute_core.molecular_reactions import _bind_frequency, _verify_thermal_source
+from chem_compute_core.molecular_reactions import (
+    _bind_frequency,
+    _verify_thermal_source,
+    project_irc_mode,
+)
 
 _OUTPUT_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError)
 
@@ -312,7 +317,7 @@ def _next_jobs(service, request, settings, stem):
         check_isotopes(masses, parent, parent_map)
 
     rows, evidence, sources, plans = {}, {}, {}, {}
-    frequencies = []
+    frequency_seeds, path_geometry = {}, {}
     for direction in directions:
         spec = outputs.get(direction)
         side = assignment[direction]
@@ -334,6 +339,7 @@ def _next_jobs(service, request, settings, stem):
             distance = _rmsd(numbers, origin, path_frames[0])
             if distance > limit:
                 raise ValueError(direction + "_origin_mismatch")
+            path_geometry[direction] = path_frames
             row.update(path_source=branch, origin_rmsd_angstrom=distance)
             sources[direction] = _handoff_source(branch, mapping)
             evidence[direction] = _handoff_record(branch, record)
@@ -362,13 +368,7 @@ def _next_jobs(service, request, settings, stem):
         try:
             minimum_map = minimum["atom_map"]
             if "optimization" in minimum and "path" not in minimum:
-                job = _frequency_job(service, engine, version, reader, snapshot, settings, minimum["optimization"],
-                                     minimum_map, stem, side, path_frames[-1])
-                row.update(status=job["status"], task_id=job["task_id"])
-                if job["status"] == "freq_ready":
-                    frequencies.append({**job, "direction": direction, "expected_endpoint": side})
-                else:
-                    row.update(existing=job)
+                frequency_seeds[direction] = (minimum["optimization"], minimum_map)
                 continue
             if "optimization" in minimum:
                 target, selected, _ = _frequency_pair(
@@ -396,7 +396,7 @@ def _next_jobs(service, request, settings, stem):
     result = {
         "status": "blocked", "engine": engine, "phase": "next", "source": source,
         "input_origin_marker": title, "directions": rows, "irc": handoff,
-        "jobs": frequencies, "source_reads": len(snapshots), "scientifically_qualified": False,
+        "jobs": [], "source_reads": len(snapshots), "scientifically_qualified": False,
     }
     if "single_point_model" in settings or "single_points" in settings:
         result["single_points"] = {"status": "waiting_for_endpoints"}
@@ -430,6 +430,39 @@ def _next_jobs(service, request, settings, stem):
             if write_xyz:
                 result["structures"] = _stationary_xyz(service, stem, origins, checked, origin)
         return {"status": "ok", "result": result}
+    pending = set(frequency_seeds) | {d for d, plan in plans.items() if plan[0] == "endpoint"}
+    thermal = settings.get("thermal") or {}
+    if pending and ("irc_min_abs_mode_overlap" in thermal or "irc_mode_source" in thermal):
+        status = "awaiting_opposite_irc"
+        if all(d in evidence for d in directions):
+            try:
+                result.update(_initial_mode_preview(
+                    engine, settings, source, parent, parent_map, origin, evidence, path_geometry, reader, snapshot,
+                ))
+                status = "confirmed"
+            except _OUTPUT_ERRORS as exc:
+                status = "blocked"
+                result["mode_check"] = dict(status=status, reason=str(exc), recovery=mode_recovery(str(exc)))
+        else:
+            result["mode_check"] = dict(status=status, missing=[d for d in directions if d not in evidence])
+        if status != "confirmed":
+            for direction in pending:
+                rows[direction].update(status=status, reason=result["mode_check"].get("reason", status))
+                plans.pop(direction, None)
+            frequency_seeds.clear()
+    for direction, (optimization, mapping) in frequency_seeds.items():
+        side, row = assignment[direction], rows[direction]
+        try:
+            job = _frequency_job(service, engine, version, reader, snapshot, settings, optimization,
+                                 mapping, stem, side, path_geometry[direction][-1])
+            row.update(status=job["status"], task_id=job["task_id"])
+            if job["status"] == "freq_ready":
+                result["jobs"].append({**job, "direction": direction, "expected_endpoint": side})
+            else:
+                row.update(existing=job)
+        except _OUTPUT_ERRORS as exc:
+            row.update(status="blocked", reason=str(exc))
+    result["source_reads"] = len(snapshots)
     for direction, (phase, name, text, mapping) in plans.items():
         row = rows[direction]
         try:
@@ -443,11 +476,48 @@ def _next_jobs(service, request, settings, stem):
         result["jobs"].append(job)
         row.update(status="irc_ready" if phase == "paths" else "opt_freq_ready", task_id=name)
     if result["jobs"]:
-        waiting = {"blocked", "awaiting_output"}
+        waiting = {"blocked", "awaiting_output", "awaiting_opposite_irc"}
         result["status"] = "partial" if any(row["status"] in waiting for row in rows.values()) else "inputs_ready"
     elif any(row["status"] == "awaiting_output" for row in rows.values()):
         result["status"] = "awaiting_output"
     return {"status": "ok", "result": result}
+
+
+def _initial_mode_preview(
+    engine: str, settings: dict[str, Any], source: dict[str, Any], parent: dict[str, Any],
+    mapping: list[int], origin: Any, evidence: dict[str, Any], geometry: dict[str, Any],
+    reader: Any, snapshot: Any,
+) -> dict[str, Any]:
+    """Require opposing signed displacements before writing endpoint inputs when requested."""
+    thermal = settings["thermal"]
+    if "irc_mode_source" in thermal and (
+        engine != "orca" or "irc_min_abs_mode_overlap" not in thermal or not isinstance(thermal["irc_mode_source"], dict)
+    ):
+        raise ValueError("pinned_orca_hess_and_mode_overlap_required")
+    index = source["segment"]["segment_index"]
+    record = {**parent, "path": source["path"], "frames": [(settings["irc"]["atomnos"], origin.tolist())]}
+    if "irc_mode_source" in thermal and "optimization" not in settings:
+        # A path-capable TS record need not carry scalar thermochemistry.
+        # Validate any non-placeholder HESS scalars against the same stationary segment.
+        raw, _ = snapshot(source["path"])
+        stationary = reader(source["path"], raw, segment_index=index, irc_role="stationary")
+        record.update(temperature=stationary["temperature"], electronic=stationary["electronic"])
+    modes = parent["frequencies_cm1"]
+    imaginary = [{"mode_index": i, "frequency_cm1": value} for i, value in enumerate(modes) if value < 0]
+    if len(imaginary) != 1:
+        raise ValueError("irc_seed_requires_one_confirmed_imaginary_frequency")
+    row = {
+        **source, "segment_index": index, "atom_map": mapping, "imaginary_modes": imaginary,
+        **({"optimization": parent["optimization"]} if "optimization" in parent else {}),
+        "imaginary_cm1": [imaginary[0]["frequency_cm1"]],
+        "irc": {"records": {
+            d: {**evidence[d], "first_angstrom": geometry[d][0], "second_angstrom": geometry[d][1]}
+            for d in ROLES[:2]
+        }},
+    }
+    project_irc_mode(engine, row, record, thermal, thermal["irc_min_abs_mode_overlap"], reader, snapshot)
+    return {"mode_check": dict(status="confirmed", **row["irc_mode_alignment"]),
+            "vibration_request": row["vibration_request"]}
 
 
 def _frequency_job(

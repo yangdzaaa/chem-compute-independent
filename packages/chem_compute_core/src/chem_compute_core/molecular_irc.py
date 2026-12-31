@@ -80,7 +80,7 @@ def continuation_seed(record: dict[str, Any], role: str, settings: dict[str, Any
     }
 
 
-def mode_recovery(reason):
+def mode_recovery(reason: str) -> dict[str, Any]:
     if reason == "printed_imaginary_displacement_unavailable":
         action = "recover_ts_frequency_displacement"
     elif reason == "imaginary_displacement_frame_mismatch":

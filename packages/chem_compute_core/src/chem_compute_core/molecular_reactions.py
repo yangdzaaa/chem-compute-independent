@@ -772,6 +772,50 @@ def _paired_hess(record: dict[str, Any], parsed: dict[str, Any]) -> dict[str, An
     return data
 
 
+def project_irc_mode(
+    engine: str, row: dict[str, Any], record: dict[str, Any], conf: dict[str, Any], overlap_limit: float,
+    reader: Any, snapshot: Any,
+) -> None:
+    """Use identical mode evidence before endpoint refinement and at the final barrier."""
+    path = row["irc"]
+    raw, _ = snapshot(record["path"])
+    frame = record["frames"][-1]
+    order = row.get("atom_map", list(range(len(frame[0]))))
+    try:
+        parsed = reader(record["path"], raw, segment_index=row["segment_index"])
+    except ERRORS as exc:
+        if "irc_mode_source" not in conf or not str(exc).startswith("orca_scientific_data_unavailable:"):
+            row["irc_mode_recovery"] = mode_recovery("printed_imaginary_displacement_unavailable")
+            raise
+        parsed = {}
+    try:
+        data = parsed.get("data") or {}
+        if "irc_mode_source" in conf:
+            if data.get("vibdisps"):
+                # A companion must not overrule contrary printed displacements.
+                check_initial_direction(
+                    data, row["imaginary_cm1"][0], frame, order, path, overlap_limit,
+                )
+            companion = conf["irc_mode_source"]
+            filename = companion["path"]
+            if engine != "orca" or not isinstance(filename, str) or not filename.lower().endswith(".hess"):
+                raise ValueError("orca_hess_displacements_required")
+            payload, revision = snapshot(filename)
+            if revision != companion.get("expected_sha256"):
+                raise ValueError("orca_hess_source_revision_mismatch")
+            data = _paired_hess(record, reader(filename, payload, segment_index=0))
+            row["irc_mode_source"] = {
+                "path": filename, "sha256": revision, "role": "displacements_only",
+            }
+        row["irc_mode_alignment"] = check_initial_direction(
+            data, row["imaginary_cm1"][0], frame, order, path, overlap_limit
+        )
+        row["vibration_request"] = _vibration_request(engine, row, data, order)
+    except ValueError as exc:
+        row["irc_mode_recovery"] = mode_recovery(str(exc))
+        raise
+
+
 def _vibration_request(
     engine: str, row: dict[str, Any], data: dict[str, Any], order: list[int],
 ) -> dict[str, Any]:
@@ -813,13 +857,16 @@ def reaction_batch(engine, version, p, source, reader):
         * ((p["target"] == "1M") - (p["reference"] == "1M"))
     )
     cache = {}
-    snapshots = {}
+    snapshots: dict[str, tuple[bytes, str]] = {}
+
+    def snapshot(path: str) -> tuple[bytes, str]:
+        if path not in snapshots:
+            snapshots[path] = source(path)
+        return snapshots[path]
 
     def read(spec, role):
         path = spec["path"]
-        if path not in snapshots:
-            snapshots[path] = source(path)
-        raw, digest = snapshots[path]
+        raw, digest = snapshot(path)
         segment = spec.get("segment_index")
         kind = (
             role
@@ -1179,44 +1226,7 @@ def reaction_batch(engine, version, p, source, reader):
                         ):
                             raise ValueError("ts_irc_origin_mismatch")
                     if overlap_limit is not None:
-                        raw, _ = snapshots[record["path"]]
-                        frame = record["frames"][-1]
-                        order = row.get("atom_map", list(range(len(frame[0]))))
-                        try:
-                            parsed = reader(record["path"], raw, segment_index=row["segment_index"])
-                        except ERRORS as exc:
-                            if "irc_mode_source" not in conf or not str(exc).startswith("orca_scientific_data_unavailable:"):
-                                row["irc_mode_recovery"] = mode_recovery("printed_imaginary_displacement_unavailable")
-                                raise
-                            parsed = {}
-                        try:
-                            data = parsed.get("data") or {}
-                            if "irc_mode_source" in conf:
-                                if data.get("vibdisps"):
-                                    # A companion must not overrule contrary printed displacements.
-                                    check_initial_direction(
-                                        data, row["imaginary_cm1"][0], frame, order, path, overlap_limit,
-                                    )
-                                companion = conf["irc_mode_source"]
-                                filename = companion["path"]
-                                if not isinstance(filename, str) or not filename.lower().endswith(".hess"):
-                                    raise ValueError("orca_hess_displacements_required")
-                                if filename not in snapshots:
-                                    snapshots[filename] = source(filename)
-                                payload, revision = snapshots[filename]
-                                if revision != companion.get("expected_sha256"):
-                                    raise ValueError("orca_hess_source_revision_mismatch")
-                                data = _paired_hess(record, reader(filename, payload, segment_index=0))
-                                row["irc_mode_source"] = {
-                                    "path": filename, "sha256": revision, "role": "displacements_only",
-                                }
-                            row["irc_mode_alignment"] = check_initial_direction(
-                                data, row["imaginary_cm1"][0], frame, order, path, overlap_limit
-                            )
-                            row["vibration_request"] = _vibration_request(engine, row, data, order)
-                        except ValueError as exc:
-                            row["irc_mode_recovery"] = mode_recovery(str(exc))
-                            raise
+                        project_irc_mode(engine, row, record, conf, overlap_limit, reader, snapshot)
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append(ordered)

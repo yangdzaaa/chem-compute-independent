@@ -724,6 +724,28 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     # The product minimum is deliberately offset from the last path point.
     product = root / "product.out"
     product.write_text(product.read_text().replace("1.85", "1.86"))
+    # The explicit gate must run before preparing either endpoint, not just
+    # after optimizing twice and assembling a thermal barrier.
+    pending = deepcopy(request)
+    pending["output_stem"] = "preview-mode"
+    del pending["parameters"]["prepare"]["minima"]
+    reverse = root / "reverse.out"
+    valid = reverse.read_text()
+    reverse.write_text(valid.replace("1.39", "1.41"))
+    failed = call(**pending)
+    assert not failed["jobs"] and not list(root.glob("preview-mode*"))
+    assert failed["mode_check"]["reason"] == "irc_initial_displacements_off_imaginary_mode"
+    reverse.write_text(valid)
+    lone = deepcopy(pending)
+    del lone["parameters"]["prepare"]["paths"]["reverse"]
+    started = call(**lone)
+    assert [(j["task_family"], j["direction"]) for j in started["jobs"]] == [("irc", "reverse")]
+    assert started["directions"]["forward"]["status"] == "awaiting_opposite_irc"
+    prepared = call(**pending)
+    assert len(prepared["jobs"]) == 2 and "reaction_request" not in prepared
+    assert prepared["mode_check"]["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
+    scene = call(**prepared["vibration_request"])
+    assert scene["source"]["frequency_cm1"] == -100
     gate = call(**request)
     assert gate["status"] == "endpoints_matched", gate
     assert "1.860000" in (root / gate["structures"]["product"]["path"]).read_text()
@@ -793,6 +815,12 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear)
             item["atom_map"] = [1, 0, 2]
     prepare["thermal"].update(irc_min_abs_mode_overlap=0.9,
                               irc_mode_source={"path": hess.name, "expected_sha256": digest})
+    preview = deepcopy(request)
+    preview["output_stem"] = f"preview-{mode}"
+    del preview["parameters"]["prepare"]["minima"]
+    early = call(**preview)
+    assert len(early["jobs"]) == 2 and early["mode_check"]["source_mode_index"] == mode
+    assert call(**early["vibration_request"])["atomnos"] == prepare["irc"]["atomnos"]
     bound = call(**request)["reaction_request"]
     report = call(**bound)
     ts = report["conformers"][-1]
@@ -834,6 +862,8 @@ def test_orca_companion_supplies_only_the_missing_ts_direction(analysis, linear)
     hess.write_text(original + "\n")
     assert call(**vibration)["reason"] == "vibration_source_or_mode_mismatch"
     assert call(**bound)["conformers"][-1]["reason"] == "orca_hess_source_revision_mismatch"
+    stale = call(**preview)
+    assert stale["mode_check"]["reason"] == "orca_hess_source_revision_mismatch" and not stale["jobs"]
     for old, new, reason in [
         ("$multiplicity\n2", "$multiplicity\n4", "orca_hess_electronic_state_unconfirmed"),
         ("C 12.011", "C 13.011", "orca_hess_masses_unconfirmed"),
