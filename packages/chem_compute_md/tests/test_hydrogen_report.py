@@ -1,0 +1,147 @@
+"""Use the stream's counted origins, not filled time grids, in hydrogen plots."""
+
+import asyncio
+import csv
+import json
+
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_segments
+from chem_compute_md.interface_report import compare_profiles
+from packages.chem_compute_md.tests.test_aimd_mcp import _router
+from packages.chem_compute_md.tests.test_bulk_hydrogen import OCCUPIED, TICKS, TOOL, _water
+
+
+def test_hydrogen_archive_stdio(tmp_path):
+    args = _water(tmp_path)
+    args["hbonds"]["dynamics_max_lag_frames"] = 9
+
+    async def invoke():
+        async with _router(tmp_path) as session:
+            await session.call_tool("chem_compute_list_servers", {"compact": True})
+
+            async def call(triple=None, **updates):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool=TOOL,
+                        arguments=dict(
+                            project_root=str(tmp_path),
+                            execute=True,
+                            profile_hydrogen_triple=triple or [0, 1, 3],
+                            **updates,
+                        ),
+                    ),
+                )
+                data = reply.structuredContent
+                assert data["status"] == "ok", str(data)[:700]
+                return data["result"]["profile_report"]
+
+            sources = []
+            for label, opts in [
+                ("First", args),
+                (
+                    "Second",
+                    args | dict(paths=[str(tmp_path / "other.trr")], sampling_tick_ps=0.125),
+                ),
+            ]:
+                report = await call(**opts, profile_report=dict(destination=label, label=label))
+                row = report["conditions"][0]
+                archived = tmp_path / label / "profile-0.json"
+                raw = json.loads(archived.read_text())
+                assert (
+                    "resume_state" not in raw and len(raw["replicas"][0]["hydrogen_residence"]) == 2
+                )
+                sources.append(
+                    dict(label=label, path=f"{label}/profile-0.json", sha256=row["profile_sha256"])
+                )
+            for path in [*tmp_path.glob("*.trr"), tmp_path / "water.gro"]:
+                path.unlink()
+            report = await call(
+                saved_profiles=sources, profile_report=dict(destination="comparison")
+            )
+            assert report["detail"] == "hydrogen"
+            dest = tmp_path / "comparison"
+            with (dest / "hydrogen.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert [float(r["time_occupancy"]) for r in rows] == pytest.approx([5 / 9, 4 / 9])
+            assert rows[0]["left_censored"] == rows[0]["right_censored"] == "1"
+            assert float(rows[0]["mean_complete_residence_ps"]) == 0.75
+            with (dest / "hydrogen-lags.csv").open() as stream:
+                table = list(csv.DictReader(stream))
+            assert len(table) == 20
+            for key in ("continuous_survival", "intermittent_correlation"):
+                plot = json.loads((dest / f"{key}.plot.json").read_text())
+                assert (dest / f"{key}.png").read_bytes().startswith(b"\x89PNG")
+                for i, (occupied, tick) in enumerate([(OCCUPIED, 0.25), (~OCCUPIED, 0.125)]):
+                    expected = []
+                    for k in range(10):
+                        lag = k * tick
+                        values = [
+                            occupied[a : b + 1].all()
+                            if key == "continuous_survival"
+                            else occupied[b]
+                            for a in range(8)
+                            for b in range(a, 8)
+                            if occupied[a] and (TICKS[b] - TICKS[a]) * 0.25 == lag
+                        ]
+                        row = table[10 * i + k]
+                        assert float(row["lag_ps"]) == lag and int(row["occupied_origins"]) == len(
+                            values
+                        )
+                        if values:
+                            expected.append((lag, np.mean(values)))
+                            assert float(row[key]) == expected[-1][1]
+                        else:
+                            assert row[key] == ""
+                    dataset = plot["datasets"][i]
+                    assert dataset["style"]["width_pt"] == 0
+                    assert [(pt["x"], pt["y"]) for pt in dataset["points"]] == expected
+            other = await call(
+                [0, 2, 3], saved_profiles=sources, profile_report=dict(destination="absent")
+            )
+            assert (
+                other["conditions"][0]["hydrogen_dynamics"]["triples"][0]["continuous_survival"][0][
+                    "mean"
+                ]
+                is None
+            )
+            assert not list((tmp_path / "absent").glob("*.png"))
+
+    asyncio.run(invoke())
+
+
+def test_archived_hydrogen_seeds(tmp_path):
+    args = _water(tmp_path)
+    result = analyze_segments(
+        **args, seed=1, replicas=[dict(seed=3, paths=[str(tmp_path / "other.trr")])]
+    )
+
+    def review(**kwargs):
+        return compare_profiles([result], [dict(label="Water")], None, **kwargs)["conditions"][0]
+
+    with pytest.raises(ValueError, match="profile_hydrogen_triple"):
+        review()
+    with pytest.raises(ValueError, match="D-H-A"):
+        review(profile_hydrogen_triple=[3, 1, 0])
+    summary = review(profile_hydrogen_triple=[0, 1, 3])
+    assert summary["hydrogen_dynamics"]["triples"][0] == result["hydrogen_dynamics"]["triples"][0]
+    result["replicas"][1]["hydrogen_residence"][1]["lag_correlations"]["continuous_survival"][0] = 0
+    with pytest.raises(ValueError, match="without occupied"):
+        review(profile_hydrogen_triple=[0, 2, 3])
+
+
+def test_single_bond_without_lag_request(tmp_path):
+    args = _water(tmp_path)
+    args["hbonds"]["triples"] = [[0, 1, 3]]
+    del args["hbonds"]["dynamics_max_lag_frames"]
+    source = analyze_segments(**args)
+    dst = tmp_path / "dwell"
+    result = compare_profiles([source], [dict(label="Water")], dst)
+    assert result["conditions"][0]["triple"] == [0, 1, 3]
+    assert (dst / "hydrogen.csv").is_file()
+    assert not list(dst.glob("*.png")) and not (dst / "hydrogen-lags.csv").exists()
+    source["hydrogen_residence"][0]["site_time_ps"] = 0
+    with pytest.raises(ValueError, match="occupancy"):
+        compare_profiles([source], [dict(label="Water")], None)

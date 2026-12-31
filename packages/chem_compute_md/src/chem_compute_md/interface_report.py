@@ -242,6 +242,7 @@ def compare_profiles(
     msd_comparison: Record | None = None,
     profile_weighting: str = "frame",
     profile_edges_nm: list[float] | None = None,
+    profile_hydrogen_triple: list[int] | None = None,
     single_run_sem: str = "block",
 ) -> Record:
     labels = [s["label"].strip() for s in sources]
@@ -249,6 +250,13 @@ def compare_profiles(
         raise ValueError("need distinct nonempty condition labels")
     if not raw or len(raw) != len(sources):
         raise ValueError("need one measured result per condition")
+    hydrogen = raw[0].get("detail") == "hydrogen"
+    if any((item.get("detail") == "hydrogen") != hydrogen for item in raw) or (
+        hydrogen and (msd_comparison or export_snapshots)
+    ):
+        raise ValueError("compare hydrogen separately from MSD, RDF, density or snapshots")
+    if not hydrogen and profile_hydrogen_triple is not None:
+        raise ValueError("profile_hydrogen_triple requires hydrogen detail")
     radial = raw[0].get("detail") == "rdf"
     if any((item.get("detail") == "rdf") != radial for item in raw) or (radial and msd_comparison):
         raise ValueError("compare bulk RDF separately from density or MSD profiles")
@@ -262,7 +270,14 @@ def compare_profiles(
     for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
         try:
             profile = capture_profile(result, selection)
-            row = summarize(profile, label, profile_weighting, profile_edges_nm, single_run_sem)
+            row = summarize(
+                profile,
+                label,
+                profile_weighting,
+                profile_edges_nm,
+                single_run_sem,
+                profile_hydrogen_triple,
+            )
             if msd_comparison:
                 from .msd_comparison import compare_msd
 
@@ -279,7 +294,7 @@ def compare_profiles(
             if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
                 row["shared_geometry"].append(prior["label"])
                 prior["shared_geometry"].append(label)
-        if rows and not motion_only and not radial:
+        if rows and not motion_only and not radial and not hydrogen:
             baseline = rows[0]
             same_grid = baseline["edges_nm"] == row["edges_nm"]
             same_range = all(baseline["edges_nm"][j] == row["edges_nm"][j] for j in (0, -1))
@@ -312,6 +327,17 @@ def compare_profiles(
         "Within-run block SEM assumes independent blocks; autocorrelation SEM assumes stationarity. "
         "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
     )
+    if hydrogen:
+        if any(row["triple"] != rows[0]["triple"] for row in rows):
+            raise ValueError("hydrogen reports require the same D-H-A triple")
+        summary.update(
+            detail="hydrogen",
+            interpretation="Zero-based D-H-A. Check atom identity and geometry thresholds across conditions. "
+            "Left-held time occupancy. Complete dwell means exclude censored events. "
+            "Survival requires all saved observations occupied; intermittent allows rebinding. "
+            "Lag curves show runs separately; absent origins are not zero probabilities. "
+            "Replica SEM assumes independence; lag origins are not independent samples.",
+        )
     if radial:
         summary.update(
             detail="rdf",
@@ -332,10 +358,14 @@ def compare_profiles(
             from .msd_report import msd_files
 
             files.extend(msd_files(rows))
-        if not motion_only:
+        if hydrogen:
+            from .hydrogen_profile import hydrogen_files
+
+            files.extend(hydrogen_files(rows))
+        elif not motion_only:
             files.append(("rdf.csv" if radial else "density.csv", _csv(rows)))
         names = ("g_r", "coordination") if radial else ("C", "N")
-        for key in () if motion_only else names:
+        for key in () if motion_only or hydrogen else names:
             plot = _plot(rows, key)
             files.extend(
                 [

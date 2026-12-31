@@ -33,16 +33,18 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
     if source.get("schema_version", SCHEMA) != SCHEMA:
         raise ValueError("unknown interface profile schema")
     radial = source.get("detail") == "rdf"
-    motion = source.get("detail") in ("msd", "rdf")
-    if not motion and "edges_nm" not in source:
+    standalone = {"msd": "block_msd", "rdf": "rdf", "hydrogen": "hydrogen_residence"}.get(
+        source.get("detail", "")
+    )
+    if not standalone and "edges_nm" not in source:
         raise ValueError("missing interface profile edges_nm")
-    edges = None if motion else _grid(source["edges_nm"])
+    edges = None if standalone else _grid(source["edges_nm"])
     replicas = source.get("replicas", [source])
     if not replicas:
         raise ValueError("no measured interface profiles")
     rows = []
     for run in replicas:
-        if motion and ("edges_nm" in run or ("rdf" if radial else "block_msd") not in run):
+        if standalone and ("edges_nm" in run or standalone not in run):
             raise ValueError("require a consistent standalone trajectory profile")
         if edges is not None and not np.array_equal(run.get("edges_nm", edges), edges):
             raise ValueError("replica profile edges differ")
@@ -73,14 +75,21 @@ def capture_profile(raw: Record, selection: Record | None = None) -> Record:
             row["transport"] = region_archive(run["transport"], edges.tolist())
         if run.get("time_ps"):
             row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
+        if standalone == "hydrogen_residence":
+            row.update(
+                hydrogen_residence=run["hydrogen_residence"],
+                hydrogen_network=run["hydrogen_network"],
+            )
         if radial:
             row["rdf"] = run["rdf"]
             for key in ("lammps_type_evidence", "frame_clock_fields", "mlmd", "xdatcar_markers"):
                 if key in run:
                     row[key] = run[key]
-        if not row.get("frames") or (not radial and not row.get("blocks")):
+        if not row.get("frames") or (
+            standalone not in ("rdf", "hydrogen_residence") and not row.get("blocks")
+        ):
             raise ValueError("missing frame or complete block counts")
-        for key in () if motion else ("C", "N"):
+        for key in () if standalone else ("C", "N"):
             if key not in run or "mol_L" not in run[key]:
                 raise ValueError("missing measured C/N mol_L profile")
             row[key] = {
@@ -272,7 +281,12 @@ def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None
 
 
 def summarize(
-    profile: Record, label: str, weighting: str, target_edges: list[float] | None, sem: str
+    profile: Record,
+    label: str,
+    weighting: str,
+    target_edges: list[float] | None,
+    sem: str,
+    hydrogen_triple: list[int] | None = None,
 ) -> Record:
     runs = profile["replicas"]
     summary: Record = dict(
@@ -280,10 +294,20 @@ def summarize(
         replica_count=len(runs),
         selection=profile["selection"],
         runs=[
-            {k: v for k, v in row.items() if k not in ("C", "N", "block_msd", "transport", "rdf")}
+            {
+                k: v
+                for k, v in row.items()
+                if k not in ("C", "N", "block_msd", "transport", "rdf", "hydrogen_residence")
+            }
             for row in runs
         ],
     )
+    if profile.get("detail") == "hydrogen":
+        from .hydrogen_profile import select_bond
+
+        if target_edges is not None or weighting != "frame" or sem != "block":
+            raise ValueError("hydrogen reports use elapsed occupancy and observed lag pairs only")
+        return select_bond(summary, runs, hydrogen_triple)
     if profile.get("detail") == "rdf":
         if sem != "block":
             raise ValueError("RDF reports support between-replica SEM only")

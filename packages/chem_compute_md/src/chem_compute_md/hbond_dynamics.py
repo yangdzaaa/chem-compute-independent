@@ -1,5 +1,7 @@
 """Discrete, conditional time correlations for individual D-H-A triples."""
 
+from typing import Any
+
 import numpy as np
 
 from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
@@ -133,7 +135,7 @@ def dynamics(mask, times, limit, tick=None, block_frames=None):
     )
 
 
-def _summary(values):
+def _summary(values: Any) -> dict[str, Any]:
     valid = [v for v in values if v is not None]
     return dict(
         contributing_replicas=len(valid),
@@ -142,7 +144,7 @@ def _summary(values):
     )
 
 
-def combine(runs):
+def combine(runs: list[dict[str, Any]]) -> dict[str, Any]:
     streamed = runs[0].get("detail") == "hydrogen"
     if streamed:
         records = [r["hydrogen_residence"] for r in runs]
@@ -162,7 +164,7 @@ def combine(runs):
     for rows in zip(*records, strict=True):
         if streamed:
             stats = list(rows)
-            summary = dict(zip(names, rows[0]["triple"], strict=True))
+            summary: dict[str, Any] = dict(zip(names, rows[0]["triple"], strict=True))
         else:
             stats = [row["dynamics"] for row in rows]
             summary = {k: rows[0][k] for k in names}

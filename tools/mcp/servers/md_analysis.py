@@ -251,7 +251,7 @@ def tools() -> list[ToolSpec]:
                         "destination":{"type":"string","minLength":1},
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "export_snapshots":{"type":"boolean","default":False},
-                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density, MSD or bulk RDF CSV, PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. In detail=msd only tracer MSD plots, CSV and profiles are produced. Snapshots require full embedded AIMD extracts."},
+                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density, MSD, hydrogen or bulk RDF CSV, PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. In detail=msd only tracer MSD plots, CSV and profiles are produced. Snapshots require full embedded AIMD extracts."},
                     "saved_profiles": {"type":"array","minItems":1,"maxItems":4,
                         "items":object_schema({
                             "label":{"type":"string","minLength":1,"maxLength":80},
@@ -259,6 +259,7 @@ def tools() -> list[ToolSpec]:
                         },required=["label","path","sha256"]),
                         "description":"Instead of trajectories, compare digest-pinned reduced profiles or saved interface results inside project_root. First condition is the reference; does not imply independent replicas."},
                     "profile_weighting":{"enum":["frame","elapsed"],"default":"frame"},
+                    "profile_hydrogen_triple":{**indices,"minItems":3,"maxItems":3,"uniqueItems":True,"description":"Zero-based D,H,A in a hydrogen report. Required for multiple triples. All measured triples retained for replay."},
                     "profile_edges_nm":{**edges,"description":"Merge whole measured layers or RDF shells only, preserving outer edges."},
                     "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -1063,10 +1064,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     project = options.pop("project_root", None)
     execute = options.pop("execute", False)
     comparison = {
-        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem")
+        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem", "profile_hydrogen_triple")
         if k in options
     }
-    if options.get("detail") == "hydrogen" and (report or motion):
+    if options.get("detail") == "hydrogen" and motion:
         raise ValueError("hydrogen detail returns residence results, not density or MSD profiles")
     if options.get("detail") == "rdf" and motion:
         raise ValueError("bulk RDF does not use MSD options")
@@ -1142,7 +1143,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
             "replicas", "sampling_tick_ps", "max_interval_ps",
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps",
-            "rdf_sites","rdf_edges_nm",
+            "rdf_sites","rdf_edges_nm","hbonds",
         ) if k in options}
         result["profile_report"] = compare_profiles(
             [result], [{"label":report["label"]}], destination, selection=selection, **comparison

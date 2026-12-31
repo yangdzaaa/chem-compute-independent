@@ -216,6 +216,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 按保存帧统计 `hydrogen_network.mean_edges`；按相邻帧之间的真实时间、左端保持统计 `hydrogen_network.elapsed` 和 `hydrogen_residence[].time_occupancy`。续接和分页保留 `resume_state`，可改变事件页和共有随访时长，不要把首帧已有或末帧未退出的事件当作完整驻留。多副本只有实际滞后格一致时才在 `hydrogen_dynamics` 汇总逐点相关；不同采样格保留各自曲线。是否统计了完整氢键网络以及不同副本是否独立须另行确认。
 
+**存档和对照。** 在上例增加 `project_root`、`execute=true`、`profile_report={"destination":"water-a","label":"A"}`，以及零基的 `profile_hydrogen_triple=[0,1,3]`（测了多组三元组时必填）。`hydrogen.csv` 按副本列出占据时间、首尾截尾和完整驻留均值及其采样分辨率边界。请求了滞后统计时，`hydrogen-lags.csv` 保留每个物理滞后的占据原点数，图中只画分母非零的观测。连续存活要求沿途所有已存观测都成键，间歇相关允许断开后再次成键。
+
+`profile-0.json` 保留所有三元组的统计，不含轨迹和续算状态。用 `saved_profiles` 及相应 `profile_sha256` 重新选三元组或叠加条件，无须再读轨迹。重画时用新目录，不再传轨迹参数或报告标签。自行核对跨条件的原子编号、几何阈值及采样分辨率，不能把重叠的滞后原点当独立重复。
+
 氢键的周期像以 H 为中心，先各取最近的 D、A，再用这同一个三角形判定 D–H–A 夹角与全部距离阈值；不会把 D–A 单独再折回其他周期像。与 AIMD 接触事件一致，经典 MD 的距离用 nm。带 `max_da_nm` 的旧密度回执首次续接会核验源文件并重算（`hydrogen_images_changed`），因为网络、驻留和条件分组都可能受影响。
 
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
