@@ -256,7 +256,8 @@ def _suppressed_event_count(directory: Path, events: list[JsonDict] | None = Non
 def _append_event(
     directory: Path, event: JsonDict, snapshot: JsonDict | None = None
 ) -> bool:
-    return bool(_append_events(directory, [event], snapshot))
+    emitted, _ = _append_events(directory, [event], snapshot)
+    return bool(emitted)
 
 
 def _append_lifecycle_event(directory: Path, state: JsonDict, event: JsonDict) -> None:
@@ -279,17 +280,23 @@ def _append_lifecycle_event(directory: Path, state: JsonDict, event: JsonDict) -
 
 def _append_events(
     directory: Path, events: list[JsonDict], snapshot: JsonDict | None = None
-) -> list[JsonDict]:
-    """One poll shares one immutable observation, including notification promotions."""
+) -> tuple[list[JsonDict], list[JsonDict]]:
+    """Return newly emitted events and this poll's merged rows for counts only."""
     if not events:
-        return []
+        return [], _load_events(directory, limit=None)
     if snapshot is not None:
         digest = hashlib.sha256(_json_bytes(snapshot)).hexdigest()
         if any(event.get("snapshot_sha256") != digest for event in events):
             raise ValueError("monitor_event_snapshot_hash_mismatch")
-    with _file_lock(directory / "events.lock"):
+    # Acknowledgements update handled flags independently of event appends.
+    # Keep them serialized with this read/merge; delivery still rechecks under
+    # wakeup.lock after releasing both locks.
+    with _file_lock(directory / "events.lock"), _file_lock(directory / "handled.lock"):
         history = _load_events(directory, limit=None)
-        return _append_locked(directory, history, events, snapshot)
+        emitted = _append_locked(directory, history, events, snapshot)
+        # _append_locked updates promoted notification decisions in place.
+        history.extend(emitted)
+        return emitted, history
 
 
 def _append_locked(

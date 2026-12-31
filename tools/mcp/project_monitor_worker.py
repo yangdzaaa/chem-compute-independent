@@ -26,7 +26,6 @@ from project_monitor_store import (
     _append_lifecycle_event,
     _atomic_json,
     _file_lock,
-    _load_events,
     _read_state,
     _reload_monitor_settings,
     _save_worker_state,
@@ -198,13 +197,16 @@ def monitor_tick(
     terminal_event_detected = bool(requested_job_ids) and requested_job_ids.issubset(
         terminal_jobs
     )
-    emitted = _append_events(directory, candidates, snapshot)
+    emitted, poll_events = _append_events(directory, candidates, snapshot)
     if emitted:
         state["last_event_id"] = emitted[-1]["event_id"]
     state["updated_at"] = _utc_now()
-    unhandled_events = _load_events(directory, limit=None)
-    state["suppressed_event_count"] = _suppressed_event_count(directory, unhandled_events)
-    has_unhandled_events = any(not event.get("handled") and (event.get("notification") or {}).get("eligible", True) for event in unhandled_events)
+    state["suppressed_event_count"] = _suppressed_event_count(directory, poll_events)
+    has_unhandled_events = any(
+        not event.get("handled") and (event.get("notification") or {}).get("eligible", True)
+        for event in poll_events
+    )
+    del poll_events
     if terminal_event_detected:
         state["completion_reason"] = "all_jobs_terminal"
         if needs_delivery_window:

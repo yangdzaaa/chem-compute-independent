@@ -388,3 +388,46 @@ def test_numeric_member_requires_unambiguous_scheduler_alias(tmp_path, conflict)
     assert not state["terminal_jobs"]
     assert not state.get("slurm_array_members")
     assert not any(e["event_type"] == "terminal" for e in background._load_events(tmp_path))
+
+
+def test_batch_tick_reads_history_once_and_sees_new_acknowledgements(tmp_path, monkeypatch):
+    import monitor_storage
+    from project_monitor_delivery import acknowledge_events
+
+    directory = tmp_path / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = fixtures.monitor_state()
+    ids = list(map(str, range(311, 360)))
+    state["settings"].update(monitor_kind="slurm", workdirs=[], job_ids=ids)
+    old = dict(event_id="old", event_type="progress", handled=True, dedupe_key="old",
+               notification=dict(ever_suppressed=True, eligible=False))
+    (directory / "events.jsonl").write_text(json.dumps(old) + "\n")
+    rows = monitor_storage.rows
+    scans = []
+    calls = []
+
+    def counted(path, component, **kwargs):
+        if component in ("event:", "notification:") and kwargs.get("event_ids") is None:
+            scans.append(component)
+        return rows(path, component, **kwargs)
+
+    def provider(arguments):
+        calls.append(arguments["job_ids"])
+        lookup = {key: dict(JobId=key, JobState="RUNNING" if index else "FAILED",
+                            WorkDir=f"/calc/{key}") for index, key in enumerate(ids)}
+        return dict(status="completed", jobs=dict(lookup_by_job=lookup), sources=[],
+                    transport_receipt=dict(status="completed"))
+
+    monkeypatch.setattr(monitor_storage, "rows", counted)
+    for expected in ("event_ready", "monitoring"):
+        scans.clear()
+        background.monitor_tick(directory, state, provider)
+        assert scans == ["event:", "notification:"]
+        assert state["status"] == expected and state["suppressed_event_count"] == 1
+        terminal, = [event for event in background._load_events(directory) if event["event_type"] == "terminal"]
+        assert terminal["details"]["job_id"] == ids[0]
+        if expected == "event_ready":
+            acknowledge_events(directory, state, [terminal["event_id"]])
+        else:
+            assert terminal["handled"]
+    assert calls == [ids, ids]
