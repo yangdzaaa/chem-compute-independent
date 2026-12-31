@@ -643,13 +643,14 @@ def _evaluation_schema() -> JsonDict:
                 body, properties=fields, title="SavedElectronicRegression",
                 required=[k for k in body["required"] if k != "adsorption_study"],
             ))
+        if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit):
+            fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
+            fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is PredictGrouped:
             acquisition = regression["$defs"]["Acquisition"]["properties"]
             acquisition["rows"] = {"oneOf": [
                 acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(),
             ]}
-            fields = body["properties"]
-            fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
             artifact = regression["properties"]["request"]["properties"]["artifact"]
             artifact["oneOf"] = [
                 {"not": {"required": ["receipt_path"]}}, SavedRegression.model_json_schema(),
@@ -912,7 +913,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             try:
                 operation = raw["operation"]
                 electronic = None
-                if operation in ("matrix_regression_v1", "predict_grouped_v1"):
+                if operation in (
+                    "matrix_regression_v1", "predict_grouped_v1", "multiobjective_matrix_v1", "predict_multiobjective_v1",
+                ):
                     raw, electronic = reopen_electronic(project, raw)
                 if operation == "vasp_trajectory_labels_v1":
                     return _preview_result(operation, mode, receipt=vasp_trajectory_labels(project, raw))
@@ -984,6 +987,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     )
                 if operation == "multiobjective_matrix_v1":
                     receipt = fit_multiobjective(raw)
+                    if electronic is not None:
+                        receipt = dict(receipt, reopened_electronic=electronic)
                 elif operation == "matrix_regression_v1":
                     status_source = None
                     if "status_model" in raw:

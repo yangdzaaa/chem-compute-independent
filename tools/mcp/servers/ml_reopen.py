@@ -185,6 +185,8 @@ def _reopen_plans(project: Path, request: JsonDict) -> JsonDict:
 def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict | None]:
     """Expand each referenced batch independently, before the normal conversion and split."""
     remaining = 2 * _MAX_BYTES
+    snapshots: dict[tuple[str, str], tuple[JsonDict, int]] = {}
+    operation = request["operation"]
 
     def expand(item: JsonDict) -> tuple[JsonDict, JsonDict | None]:
         nonlocal remaining
@@ -192,30 +194,49 @@ def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
         if not isinstance(ref, dict) or "receipt_path" not in ref:
             return item, None
         source = SavedElectronic.model_validate(ref)
-        _check_dataset_paths(project, {source.receipt_path})
-        remaining -= Path(source.receipt_path).stat().st_size
+        key = source.receipt_path, source.expected_file_sha256
+        if key not in snapshots:
+            content, kind = _checked_bytes(project, source)
+            if len(content) > remaining:
+                raise ValueError("saved_electronic_batches_exceed_64_mib")
+            snapshots[key] = _parse(content, kind), len(content)
+        # Shared files are pinned once in this call, but each expansion
+        # counts against the limit and each target still validates all rows.
+        data, size = snapshots[key]
+        remaining -= size
         if remaining < 0:
             raise ValueError("saved_electronic_batches_exceed_64_mib")
-        return _one_electronic(project, source, item, request["operation"])
+        return _one_electronic(data, source, item, operation)
 
-    if request["operation"] == "matrix_regression_v1" and request.get("feedback"):
-        request = _reopen_plans(project, request)
-    expanded, audit = expand(request)
-    batches = request.get("additional_batches")
-    if request["operation"] == "matrix_regression_v1" and isinstance(batches, list) and batches:
-        items = [expand(b) if isinstance(b, dict) else (b, None) for b in batches]
-        sources = [audit, *(s for _, s in items)]
-        if any(sources):
-            expanded = dict(expanded, additional_batches=[b for b, _ in items])
-            audit = dict(audit or {}, batch_sources=sources)
-    return expanded, audit
+    def training(target: JsonDict) -> tuple[JsonDict, JsonDict | None]:
+        expanded, audit = expand(target)
+        batches = target.get("additional_batches")
+        if isinstance(batches, list) and batches:
+            items = [expand(b) if isinstance(b, dict) else (b, None) for b in batches]
+            sources = [audit, *(s for _, s in items)]
+            if any(sources):
+                expanded = dict(expanded, additional_batches=[b for b, _ in items])
+                audit = dict(audit or {}, batch_sources=sources)
+        return expanded, audit
+
+    if operation == "matrix_regression_v1":
+        return training(_reopen_plans(project, request) if request.get("feedback") else request)
+    if operation == "multiobjective_matrix_v1":
+        targets = request.get("targets")
+        if isinstance(targets, list) and all(isinstance(t, dict) for t in targets):
+            results = [training(t) for t in targets]
+            if any(audit for _, audit in results):
+                return dict(request, targets=[t for t, _ in results]), dict(
+                    targets={t["target"]["name"]: audit for t, audit in results if audit}
+                )
+        return request, None
+    return expand(request)
 
 
 def _one_electronic(
-    project: Path, source: SavedElectronic, request: JsonDict, operation: str,
+    data: JsonDict, source: SavedElectronic, request: JsonDict, operation: str,
 ) -> tuple[JsonDict, JsonDict]:
-    """Read the complete successful electronic-post result, not paths or recipes inside it."""
-    data = _read_project_json(project, source)
+    """Use the complete successful electronic-post result, never paths or recipes inside it."""
     if "result" in data:
         if data.get("result_status", "ok") != "ok" or not isinstance(data["result"], dict):
             raise ValueError("invalid_saved_electronic_envelope")
@@ -237,7 +258,9 @@ def _one_electronic(
             raise ValueError("invalid_saved_adsorption_study")
         if operation == "matrix_regression_v1":
             expanded["adsorption_study"] = study
-        elif request.get("acquisition") or request.get("screen"):
+        elif operation == "multiobjective_matrix_v1":
+            raise ValueError("joint_targets_require_descriptors_without_adsorption_study")
+        elif operation == "predict_multiobjective_v1" or request.get("acquisition") or request.get("screen"):
             raise ValueError("saved_adsorption_study_not_blind_pool")
     return expanded, dict(
         file_sha256=source.expected_file_sha256, matrix_sha256=digest(matrix),

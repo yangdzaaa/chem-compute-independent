@@ -471,6 +471,16 @@ request["additional_batches"].append({**source, "labels": new_labels})
 }
 ```
 
+**多目标共用输入，标签仍分开。** 在 `multiobjective_matrix_v1` 的每个目标及其
+`additional_batches` 内，`feature_matrix` 可独立填写上面的文件引用；请使用**不含
+`adsorption_study`** 的完整电子分析结果，保留各自的目标、单位、方法、参考和标签。
+例如 gap 已有结果、charge 后到时，给 charge 的新增批次填写
+`{"feature_matrix": pool_ref, "labels": charge_labels}`，其中 `pool_ref` 是
+`predict_multiobjective_v1` 筛选原池时使用的同一项目文件引用。保留旧批次和反馈链，
+不要把 gap 的 `reuse_descriptors_sha256` 转给 charge。核对
+`receipt.reopened_electronic.targets.<目标名>.batch_sources`（首项是初始矩阵）、
+`late_from_plan` 及余额。相同路径与摘要在一次请求中只读一次，64 MiB 总限制仍按每次引用计。
+
 核对 `receipt.reopened_electronic` 的文件与矩阵摘要、`receipt.matrix.trainable_samples` 和
 `receipt.request.rows`。仍按原规则核验描述符、任务、样本、来源、单位和能量分解；不会沿文件内的路径再读计算文件。
 多批次时，只需再加

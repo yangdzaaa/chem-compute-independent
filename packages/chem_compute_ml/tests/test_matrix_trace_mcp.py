@@ -666,7 +666,7 @@ def test_saved_dos_column_cannot_change_energy_window_at_prediction(
 def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
     workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root, ml, render, _ = workflow
+    root, ml, render, route = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     synthetic = import_module("test_electronic_adsorption")
     args = synthetic.inputs(root)
@@ -681,7 +681,9 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
     sample["source_sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest()
     adsorbate = args["dataset"]["files"]["1"]["adsorption"]
     adsorbate.update(parent_id="C", substrate_id="C")
-    original = render(args)
+    source = dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args)
+    saved_train = route(source)
+    original = {key: saved_train[key] for key in ("feature_matrix", "dataset")}
     first = _training(original)
     second = dict(_training(original), target=dict(name="charge", unit="1", source="synthetic"))
     for target in (first, second):
@@ -725,7 +727,8 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
                       source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                       evidence={"structure": {"path": structure.name}})
         candidates.append(dict(sample_id=key, material_id=key, parent_id=metal, rotation_group=key, cost=i + 1))
-    pool = render(args)
+    saved_pool = route(source)
+    pool = {key: saved_pool[key] for key in ("feature_matrix", "dataset")}
     selection.update(rows=candidates, budget=3)
     plan = ml(dict(query, **pool))["receipt"]["plan"]
     choice, = plan["selected"]
@@ -739,6 +742,8 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
     assert handoff["remaining_budget"] == 2
     assert handoff["open_by_plan"][plan["plan_sha256"]] == {"charge": {"running": ["b0"]}}
     assert updated["bundle"]["models"]["charge"] == joined["bundle"]["models"]["charge"]
+
+    _check_joint_sources(root, ml, saved_train, saved_pool, fit, query, plan, identity)
 
     # Re-export under a different task, parent alias and XML byte digest.
     files["copy"] = files.pop("b0")
@@ -757,3 +762,50 @@ def test_joint_inputs_bind_observed_species_not_just_equal_dos_values(
     )
     assert fresh["random_baseline"]["selected"] == ["b1"]
     assert [row["sample_id"] for row in fresh["selected"]] == ["b1"]
+
+
+def _check_joint_sources(
+    root: Path, ml: Invoke, original: JsonDict, pool: JsonDict, fit: JsonDict, query: JsonDict,
+    plan: JsonDict, identity: JsonDict,
+) -> None:
+    def pin(name: str, payload: JsonDict) -> JsonDict:
+        path = root / name
+        path.write_text(json.dumps(payload))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    train = pin("joint-training.json", original)
+    incoming = pin("joint-pool.json", pool)
+    predicted = dict(query, feature_matrix=incoming)
+    predicted.pop("dataset")
+    assert ml(predicted)["receipt"]["plan"] == plan
+    study = pin("joint-study.json", dict(pool, adsorption_study={"sha256": "a" * 64}))
+    assert "not_blind_pool" in ml(dict(predicted, feature_matrix=study))["message"]
+    first, second = fit["targets"]
+    labels = [dict(second["labels"][0], **identity, label=0.12)]
+    second = dict(second, additional_batches=[dict(feature_matrix=pool["feature_matrix"], dataset=pool["dataset"],
+                                                   labels=labels)])
+    both = dict(fit, targets=[first, second], feedback=dict(
+        fit["feedback"], new_batches={"gap": 1, "charge": 1}, outcomes={},
+    ))
+    inline = ml(both)["receipt"]
+    saved = []
+    for target in both["targets"]:
+        copy = dict(target, feature_matrix=train, additional_batches=[
+            dict(feature_matrix=incoming, labels=target["additional_batches"][0]["labels"]),
+        ])
+        copy.pop("dataset")
+        saved.append(copy)
+    request = dict(both, targets=saved)
+    replay = ml(request)["receipt"]
+    audit = replay.pop("reopened_electronic")["targets"]
+    assert set(audit) == {"gap", "charge"}
+    assert replay == inline and replay["next_round"]["remaining_budget"] == 2
+    for source in audit.values():
+        assert source["file_sha256"] == train["expected_file_sha256"]
+        assert source["batch_sources"][1]["file_sha256"] == incoming["expected_file_sha256"]
+
+    # An equal file digest on a different path must not borrow the first target's validation.
+    twin = pin("joint-twin.json", pool)
+    saved[1]["additional_batches"][0]["feature_matrix"] = twin
+    Path(twin["receipt_path"]).write_bytes(b"{}")
+    assert "saved_electronic_file_digest_mismatch" in ml(request)["message"]
