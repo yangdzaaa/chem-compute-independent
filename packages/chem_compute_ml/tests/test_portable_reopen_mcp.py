@@ -283,6 +283,17 @@ def test_project_candidate_table_checks_complete_pool_before_paging(reopened: Re
     assert bridged["parent_scope"] == "unseen_parent" and bridged["training_family_overlap"]
     assert held["parent_scope"] == "held_out_parent" and held["linked_partitions"] == ["test"]
     assert report["candidate_table"]["records_sha256"] == digest([first, second, unknown, bridged, held])
+    # An off-page family change can alter eligibility without moving a single prediction.
+    old = report["page"]
+    rows[-1]["parent_id"] = "replacement-family"
+    write()
+    for policy in ("use", "bypass"):
+        stale = ml(dict(query, page_offset=3, expected_pool_sha256=old["pool_sha256"], cache_policy=policy))
+        assert "prediction_pool_digest_mismatch" in stale.get("message", ""), str(stale)[:200]
+    refreshed = ml(query)["receipt"]["page"]
+    assert refreshed["pool_sha256"] != old["pool_sha256"]
+    assert refreshed["analysis_sha256"] != old["analysis_sha256"]
+    assert refreshed["prediction_sha256"] == old["prediction_sha256"]
     bad = deepcopy(query)
     bad["candidates"]["target"]["unit"] = "kJ/mol"
     assert "candidate_csv_feature_or_target_mismatch" in ml(bad)["message"]

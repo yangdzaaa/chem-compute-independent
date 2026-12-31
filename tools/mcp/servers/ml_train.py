@@ -5,6 +5,7 @@ import math
 import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlparse
@@ -822,6 +823,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     restored = None
                     if grouped and isinstance(raw.get("artifact"), dict) and "receipt_path" in raw["artifact"]:
                         raw, restored = reopen_regression(project, raw)
+                        if "candidate_table" in restored:
+                            predictor = partial(predict, candidate_csv_sha256=restored["candidate_table"]["file_sha256"])
                     elif grouped and isinstance(raw.get("candidates"), dict):
                         raise ValueError("candidate_csv_requires_saved_regression")
                     receipt = predictor(raw)

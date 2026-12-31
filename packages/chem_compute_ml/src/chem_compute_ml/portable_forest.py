@@ -502,7 +502,7 @@ def _check_runtime_versions(artifact: dict[str, object]) -> None:
         raise ValueError("dependency_version_mismatch")
 
 
-def predict(raw, *, cache=None):
+def predict(raw, *, cache=None, candidate_csv_sha256=None):
     view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
     if view.page_offset and view.page_size is None:
         raise ValueError("prediction_page_offset_requires_page_size")
@@ -516,7 +516,7 @@ def predict(raw, *, cache=None):
         request = PredictGrouped.model_validate(raw)
         if digest(request.artifact) != request.expected_sha256:
             raise ValueError("artifact_digest_mismatch")
-        return _predict(request, bind_pool=bind_pool)
+        return _predict(request, bind_pool=bind_pool, candidate_csv_sha256=candidate_csv_sha256)
 
     if view.cache_policy == "bypass":
         analysis = compute()
@@ -532,6 +532,8 @@ def predict(raw, *, cache=None):
             field: value for field, value in raw.items()
             if field not in _VIEW_FIELDS and field != "artifact"
         })
+        if candidate_csv_sha256:
+            key = digest([key, candidate_csv_sha256])
         try:
             analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
         except _PredictionPoolMismatch as exc:
@@ -604,7 +606,7 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         }
 
 
-def _predict(request, *, bind_pool, prepared_matrix=None):
+def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=None):
     import numpy as np
 
     artifact = request.artifact
@@ -715,6 +717,10 @@ def _predict(request, *, bind_pool, prepared_matrix=None):
         digest([request.expected_sha256, ids, values, provenance, candidate_context, request.grid_rows])
         if bind_pool else None
     )
+    if candidate_csv_sha256 and bind_pool:
+        # The expanded numeric vectors omit parent, source and task identities.
+        # Bind all CSV rows, including those outside the requested page.
+        pool_sha = digest([pool_sha, candidate_csv_sha256])
     if request.expected_pool_sha256 is not None and request.expected_pool_sha256 != pool_sha:
         raise _PredictionPoolMismatch(pool_sha)
     if request.grid_rows:
