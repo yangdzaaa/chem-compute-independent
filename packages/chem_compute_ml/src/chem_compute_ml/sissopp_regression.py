@@ -17,7 +17,7 @@ SISSOPP_VERSION = "1.2.6"
 SISSOPP_COMMIT = "fafd8a11e04241c5f1361dee5876ae3f84defcab"
 _OPERATORS = {"+": "add", "-": "sub", "*": "mult", "/": "div"}
 _BASE_UNITS = ("eV", "Angstrom", "second", "kelvin")
-_MAX_REPORT_BYTES = 2 * 1024 * 1024
+MAX_REPORT_BYTES = 2 * 1024 * 1024
 
 
 def _configured_runtime():
@@ -44,18 +44,18 @@ def _header(name, dimension):
     return name + (" (" + "*".join(terms) + ")" if terms else "")
 
 
-def _read_model(path, symbols, labels, fit_intercept):
+def _read_model(output, symbols, labels, fit_intercept):
     import numpy as np
 
-    size = path.stat().st_size
-    if not 0 < size <= _MAX_REPORT_BYTES:
+    if not 0 < len(output) <= MAX_REPORT_BYTES:
         raise ValueError("invalid_sissopp_model_size")
-    output = path.read_bytes()
     lines = output.decode().splitlines()
     try:
+        if any(lines.count(key) != 1 for key in ("# Feature Rung, Units, and Expressions", "# Coefficients")):
+            raise ValueError("ambiguous_sissopp_report")
         index = lines.index("# Feature Rung, Units, and Expressions")
         expr = lines[index + 1].split(";")[4].strip()
-        if not expr or len(expr) > 400:
+        if not expr or len(expr) > 400 or not expr.isascii() or "#" in expr:
             raise ValueError("invalid_sissopp_expression")
         coeff_line = lines.index("# Coefficients") + 2
         task, *coeffs, empty = [part.strip() for part in lines[coeff_line].split(",")]
@@ -63,14 +63,14 @@ def _read_model(path, symbols, labels, fit_intercept):
             raise ValueError("invalid_sissopp_coefficients")
         slope = float(coeffs[0])
         tree = ["product", ["constant", slope], _formula(expr, symbols)]
-        expression = f"{slope:.16g} * ({expr})"
+        expression = f"{slope:.17g} * ({expr})"
         complexity = 2 + sum(isinstance(node, (ast.Name, ast.BinOp)) for node in ast.walk(
             ast.parse(expr, mode="eval")
         ))
         if fit_intercept:
             offset = float(coeffs[1])
             tree = ["sum", ["constant", offset], tree]
-            expression = f"{offset:.16g} + {expression}"
+            expression = f"{offset:.17g} + {expression}"
             complexity += 2
         head = next(i for i, line in enumerate(lines) if line.startswith("# Sample ID"))
         records = list(csv.reader(lines[head + 1 :], skipinitialspace=True))
@@ -82,7 +82,7 @@ def _read_model(path, symbols, labels, fit_intercept):
                 raise ValueError("sissopp_training_output_identity_mismatch")
             expected.append(float(record[1]))
             predicted.append(float(record[2]))
-    except (ValueError, StopIteration, IndexError) as exc:
+    except (ValueError, StopIteration, IndexError, csv.Error) as exc:
         raise ValueError(f"invalid_sissopp_model_output:{exc}") from exc
     if not np.allclose(expected, labels, rtol=2e-14, atol=1e-14):
         raise ValueError("sissopp_training_output_label_mismatch")
@@ -123,7 +123,40 @@ def _native_inputs(options, columns, target, values, labels):
     return symbols, settings, files
 
 
-def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_version):
+def _verify_model(output, symbols, labels, fit_intercept, values, columns, target):
+    import numpy as np
+
+    formula, expression, complexity, native, digest = _read_model(output, symbols, labels, fit_intercept)
+    predictions = evaluate_formula(formula, values, columns, target)
+    if not np.allclose(native, predictions, rtol=1e-10, atol=1e-12):
+        raise ValueError("sissopp_formula_native_prediction_mismatch")
+    return formula, expression, complexity, predictions, digest
+
+
+def _diagnostics(records, estimates, baseline, positions, include_predictions):
+    from chem_compute_ml.grouped_regression import _group_error, _metrics
+    from chem_compute_ml.split_calibration import components
+
+    rows = [
+        dict(request_index=positions[row.sample_id], sample_id=row.sample_id, parent_id=row.parent_id,
+             group=group, label=row.label, prediction=float(value), residual=float(value) - row.label,
+             baseline_prediction=baseline)
+        for row, value, group in zip(records, estimates, components(records), strict=True)
+    ]
+    try:
+        result = dict(
+            metrics=_metrics(rows), training_median=baseline,
+            baseline=_metrics([dict(row, prediction=baseline) for row in rows]), grouped=_group_error(rows),
+        )
+        json.dumps(result, allow_nan=False)
+    except (ValueError, ArithmeticError) as exc:
+        raise ValueError("nonfinite_sissopp_diagnostics") from exc
+    if include_predictions:
+        result["predictions"] = rows
+    return result
+
+
+def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_version, report_bytes, withheld):
     """Reuse exactly the checked partition, feature order and bytes passed to the native executable."""
     _validate(batch)
     columns = [batch.features[i] for i in selected]
@@ -148,6 +181,36 @@ def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_ve
     )
     if inspection.include_inputs:
         result.update(files=files, row_map=row_map)
+    report = inspection.report
+    if report is None:
+        return result
+
+    import numpy as np
+
+    if report.expected_input_sha256 != result["input_sha256"]:
+        raise ValueError("sissopp_input_digest_mismatch")
+    if report_bytes is None or hashlib.sha256(report_bytes).hexdigest() != report.expected_file_sha256:
+        raise ValueError("sissopp_report_digest_mismatch")
+    formula, expression, complexity, predictions, digest = _verify_model(
+        report_bytes, symbols, labels, batch.sissopp.fit_intercept, values, columns, batch.target,
+    )
+    baseline = float(np.median(labels))
+    result.update(
+        formula=formula, expression=expression, complexity=complexity, native_report_sha256=digest,
+        training=_diagnostics(rows, predictions, baseline, positions, report.include_predictions),
+        scope="Numerical agreement for a supplied formula; not proof of search, split provenance or independence.",
+        residual_direction="prediction_minus_label", independent_validation=False,
+    )
+    if report.evaluate_withheld:
+        if not withheld:
+            raise ValueError("sissopp_no_withheld_partition")
+        estimates = evaluate_formula(
+            formula, np.array([r.values for r in withheld])[:, selected], columns, batch.target,
+        )
+        result["withheld"] = dict(
+            partition="test" if inspection.partition == "final" else "validation_fold",
+            **_diagnostics(withheld, estimates, baseline, positions, report.include_predictions),
+        )
     return result
 
 
@@ -187,17 +250,16 @@ class SissoppRegressor:
                 raise ValueError("sissopp_missing_or_unexpected_model_reports")
             verified = []
             for path in outputs:
-                formula, expression, complexity, native, digest = _read_model(
-                    path, symbols, labels, self.options.fit_intercept,
-                )
+                with path.open("rb") as stream:
+                    output = stream.read(MAX_REPORT_BYTES + 1)
                 try:
-                    predictions = evaluate_formula(formula, values, self.selected, self.target)
+                    formula, expression, complexity, predictions, digest = _verify_model(
+                        output, symbols, labels, self.options.fit_intercept, values, self.selected, self.target,
+                    )
                 except ValueError as exc:
                     if str(exc).startswith(("symbolic_addition_dimension", "symbolic_target_dimension")):
                         continue
                     raise
-                if not np.allclose(native, predictions, rtol=1e-10, atol=1e-12):
-                    raise ValueError("sissopp_formula_native_prediction_mismatch")
                 rmse = float(np.sqrt(np.mean((predictions - labels) ** 2)))
                 if np.isfinite(rmse):
                     verified.append((rmse, complexity, expression, formula, digest))

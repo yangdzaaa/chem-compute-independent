@@ -85,11 +85,22 @@ class SymbolicOptions(_Record):
     training_rmse_tolerance: float = Field(default=0.0, ge=0)
 
 
+class SissoppReport(_Record):
+    """One pinned SISSO++ training report, checked against a separately saved preview."""
+
+    report_path: str
+    expected_file_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    expected_input_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    evaluate_withheld: bool = False
+    include_predictions: bool = False
+
+
 class SissoppInspection(_Record):
     """Inspect one zero-based grouped fold or the final training partition, without a worker."""
 
     partition: Literal["final"] | int = "final"
     include_inputs: bool = False
+    report: SissoppReport | None = None
 
 
 class SissoppOptions(_Record):
@@ -865,7 +876,7 @@ def _permutation(model, x, y, groups, names, repeats, seed):
 
 def grouped_regression(
     raw, *, matrix_spec=None, _symbolic_worker=False, include_test_predictions=False,
-    shared_groups=None, sissopp_inspection: SissoppInspection | None = None,
+    shared_groups=None, sissopp_inspection: SissoppInspection | None = None, report_bytes: bytes | None = None,
 ):
     import numpy as np
     import sklearn
@@ -960,9 +971,13 @@ def grouped_regression(
             raise ValueError("invalid_sissopp_partition")
         train = np.arange(len(rows)) if part == "final" else splits[part][0]
         selected = select_training_columns(x[train], y[train], batch.select_k)
+        withheld = (
+            [row for row in batch.rows if row.split == "test"] if part == "final"
+            else [rows[i] for i in splits[part][1]]
+        )
         return inspect_inputs(
             batch, sissopp_inspection, [rows[i] for i in train], selected, x[train][:, selected], y[train],
-            dataset_version,
+            dataset_version, report_bytes, withheld,
         )
     if pysr and not _symbolic_worker:
         from chem_compute_ml.symbolic_regression import run_symbolic_worker

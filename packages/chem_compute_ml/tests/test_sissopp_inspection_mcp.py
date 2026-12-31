@@ -72,3 +72,66 @@ def test_preview_bound_to_grouped_fit_not_holdout(
     changed = _inspect(root, route, _request(root, offset=1000))["receipt"]
     assert changed["dataset_version"]["sha256"] != brief["dataset_version"]["sha256"]
     assert changed["input_sha256"] == brief["input_sha256"]
+
+
+def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    root, _, _, route = workflow
+    request = _request(root, offset=5)
+    preview = _inspect(root, route, request, include_inputs=True)["receipt"]
+    path = root / "train_dim_1_model_0.dat"
+    # A minimal synthetic report in the parser's existing dialect, not a native run.
+    records = list(csv.reader(io.StringIO(preview["files"]["training.csv"])))[1:]
+    text = "\n".join([
+        "# Feature Rung, Units, and Expressions", "# 1; 1; eV; 1; (x0*x1)",
+        "# Coefficients", "# Task, c0,", "# all, 2.75,", "# Sample ID, Actual, Predicted, Error",
+        *(f"{key}, {value}, {value}, 0" for key, value, *_ in records),
+    ])
+    path.write_text(text)
+    report: JsonDict = dict(report_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                            expected_input_sha256=preview["input_sha256"])
+    compact = _inspect(root, route, request, report=report)
+    assert compact["status"] == "ok", str(compact)[:380]
+    assert not compact["training_executed"] and compact["evaluation_executed"]
+    assert "withheld" not in compact["receipt"] and "predictions" not in compact["receipt"]["training"]
+    checked = _inspect(root, route, request, report=dict(report, evaluate_withheld=True, include_predictions=True))
+    result = checked["receipt"]
+    assert result["training"]["metrics"] == dict(count=8, mae=0.0, rmse=0.0)
+    assert not result["external_run_verified"] and not result["independent_validation"]
+    assert result["native_report_sha256"] == report["expected_file_sha256"]
+    test = result["withheld"]
+    assert test["partition"] == "test" and test["metrics"] == dict(count=2, mae=5.0, rmse=5.0)
+    assert test["training_median"] == (4**3 + 5**3) * 2.75 / 2
+    assert test["grouped"]["status"] == "single_group_descriptive_only"
+    assert [r["sample_id"] for r in test["predictions"]] == ["r10", "r11"]
+    assert [r["request_index"] for r in test["predictions"]] == [10, 11]
+    assert all(r["residual"] == -5 for r in test["predictions"])
+    assert "sissopp_input_digest_mismatch" in _inspect(root, route, request, partition=0, report=report)["message"]
+    path.write_text(text + "\n")
+    assert "sissopp_report_digest_mismatch" in _inspect(root, route, request, report=report)["message"]
+    for before, after, error in [
+        ("sample0", "sample1", "identity_mismatch"),
+        ("sample0, 2.75", "sample0, 1", "label_mismatch"),
+        ("# all, 2.75", "# all, 2", "native_prediction_mismatch"),
+        ("x0*x1", "x0*x0", "target_dimension_mismatch"),
+        ("x0*x1", "x0*x2", "unsupported_symbolic_expression"),
+        ("x0*x1", "abs(x0*x1)", "unsupported_symbolic_expression"),
+    ]:
+        path.write_text(text.replace(before, after))
+        report["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        assert error in _inspect(root, route, request, report=report)["message"]
+
+    fold = _inspect(root, route, request, partition=0, include_inputs=True)["receipt"]
+    fit_rows = list(csv.reader(io.StringIO(fold["files"]["training.csv"])))[1:]
+    path.write_text(text.split("sample0,")[0] + "\n".join(
+        f"{key}, {value}, {value}, 0" for key, value, *_ in fit_rows
+    ))
+    report.update(expected_input_sha256=fold["input_sha256"], evaluate_withheld=True, include_predictions=True,
+                  expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    checked = _inspect(root, route, request, partition=0, report=report)["receipt"]
+    assert checked["withheld"]["partition"] == "validation_fold"
+    assert checked["withheld"]["metrics"] == dict(count=4, mae=0.0, rmse=0.0)
+    held = {row["sample_id"] for row in checked["withheld"]["predictions"]}
+    trained = {row["sample_id"] for row in fold["row_map"]}
+    assert not held & trained and held | trained == {f"r{i}" for i in range(8)}

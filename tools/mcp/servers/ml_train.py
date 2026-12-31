@@ -28,6 +28,7 @@ from chem_compute_ml.grouped_csv import CandidateCsv, GroupedCsv, expand_csv
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     SissoppInspection,
+    SissoppReport,
     TuningInterrupted,
     grouped_regression,
 )
@@ -291,6 +292,8 @@ def tools() -> list[ToolSpec]:
                 " With grouped_regression_v1 and model_family=sissopp, add top-level sissopp_inspection={}"
                 " for training-only input hashes without invoking SISSO++. Set partition to a zero-based fold"
                 " or final and include_inputs=true for training.csv, sisso.json and sample mapping."
+                " Optional report checks a pinned project .dat against expected_input_sha256 and a unit-checked"
+                " formula; evaluate_withheld=true compares a fixed formula on omitted rows, never refits."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
                 " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
@@ -545,7 +548,9 @@ def _evaluation_schema() -> JsonDict:
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
     props["request"] = {"oneOf": variants}
-    props["sissopp_inspection"] = SissoppInspection.model_json_schema()
+    inspection = _dataset_schema("sissopp_inspection", SissoppInspection)
+    schema["$defs"].update(inspection["$defs"])
+    props["sissopp_inspection"] = inspection["properties"]["sissopp_inspection"]
     handoff = _dataset_schema("selection_structures", SelectionStructures)
     schema["$defs"].update(handoff["$defs"])
     props["selection_structures"] = handoff["properties"]["selection_structures"]
@@ -720,6 +725,20 @@ def _check_artifact_path(
         raise AuthorizationTicketRootPolicyError("ml_dataset_source_path_invalid") from exc
 
 
+def _read_sissopp_report(project: Path, report: SissoppReport) -> bytes:
+    from chem_compute_ml.sissopp_regression import MAX_REPORT_BYTES
+
+    path = Path(report.report_path)
+    if path.suffix.lower() != ".dat" or path.name.upper().startswith("POTCAR"):
+        raise ValueError("sissopp_requires_project_dat")
+    _check_dataset_paths(project, {report.report_path})
+    try:
+        with path.open("rb") as stream:
+            return stream.read(MAX_REPORT_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("sissopp_report_unavailable") from exc
+
+
 def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
     mode = active_execution_mode() or configured_execution_mode()
     operation = "evaluate_predictions"
@@ -823,12 +842,18 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         SissoppInspection.model_validate(arguments["sissopp_inspection"])
                         if "sissopp_inspection" in arguments else None
                     )
-                    receipt = grouped_regression(raw, sissopp_inspection=inspection)
+                    report = inspection.report if inspection is not None else None
+                    receipt = grouped_regression(
+                        raw, sissopp_inspection=inspection,
+                        report_bytes=_read_sissopp_report(project, report) if report else None,
+                    )
                     if audit is not None:
                         receipt = dict(receipt, table_audit=audit)
                     if inspection is not None:
                         return _preview_result(
-                            operation, mode, receipt=receipt, independent_validation=False, metric_origin="not_evaluated",
+                            operation, mode, receipt=receipt, independent_validation=False,
+                            evaluation_executed=report is not None,
+                            metric_origin="external_formula_replay" if report else "not_evaluated",
                         )
             except TuningInterrupted as exc:
                 target = {"target": exc.target} if isinstance(exc, MultiobjectiveTuningInterrupted) else {}
