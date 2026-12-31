@@ -94,7 +94,7 @@ def _history(
                     settled[name, key] = state
             for key in sorted(keys) if labelled else keys:
                 status: str | None = statuses[name].get(key)
-                if status in ("running", "pending"):
+                if status in (None, "running", "pending"):
                     status = settled.pop((name, key), status)
                 # Missing reports can also indicate a directly appended label.
                 if status != "failed":

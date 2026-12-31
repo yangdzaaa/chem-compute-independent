@@ -876,7 +876,9 @@ def feedback_choices(
             key = choice["sample_id"]
             if key not in missing:
                 continue
-            if reports.get(key) in ("running", "pending"):
+            # An absent report can be an open attempt or a direct label;
+            # bind_feedback checks the verified parent rows before accepting it.
+            if reports.get(key) in (None, "running", "pending"):
                 selected[key] = choice
                 late[key] = current.expected_plan_sha256
             # Never skip a newer attempt to match an older one.
@@ -1000,6 +1002,10 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
     if joint_projection:
         # Derived only from the validated joint plan, never user-supplied charges.
         late = plan.get("late_from_plan", {})
+    if late:
+        for prior in model.rows:
+            if prior.sample_id in late:
+                raise ValueError("acquisition_feedback_already_labelled:" + prior.sample_id)
     ids = [r["sample_id"] for r in incoming]
     if len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")

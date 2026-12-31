@@ -706,3 +706,42 @@ def test_manual_subset_is_one_round_only_and_cannot_override_a_hold(call: Invoke
     assert "linked_candidates" in call(dict(query, acquisition=dict(
         request, manual_sample_ids=["s11", "s12"],
     )))["message"]
+
+
+def test_late_result_for_unreported_choice_requires_unlabelled_attempt(rpc: Invoke) -> None:
+    call = rpc
+    fit, query, first = _same_pool(call)
+    old, late = first["selected"][0], first["selected"][4]
+    updated = call(fit)["receipt"]
+    handoff = updated["next_round"]
+    assert handoff["open_by_plan"][first["plan_sha256"]]["delta_E"]["unreported"] == [late["sample_id"]]
+    q = dict(query, artifact=updated["artifact"], expected_sha256=updated["artifact_sha256"],
+             acquisition=dict(handoff["parameters"], rows=query["acquisition"]["rows"]))
+    second = call(q)["receipt"]["acquisition"]
+    feedback = dict(
+        plan=second, expected_plan_sha256=second["plan_sha256"], previous=fit["feedback"],
+        outcomes=[dict(sample_id=late["sample_id"], status="completed")], next_round={},
+    )
+    reuse = updated["matrix"]["feedback"]["descriptor_inputs"]["0"]
+    identity = {key: late[key] for key in (
+        "sample_id", "task_id", "source_sha256", "material_id", "parent_id", "rotation_group",
+    )}
+    label = dict(fit["labels"][0], **identity)
+    req = dict(fit, feedback=feedback,
+               additional_batches=[*fit["additional_batches"], dict(reuse, labels=[label])])
+    response = call(req)
+    assert "receipt" in response, response.get("message")
+    result = response["receipt"]
+    assert result["matrix"]["feedback"]["late_from_plan"] == {late["sample_id"]: first["plan_sha256"]}
+    assert result["next_round"]["remaining_budget"] == handoff["remaining_budget"] - second["cost"]
+    assert "unreported" not in result["next_round"]["open_by_plan"][first["plan_sha256"]]["delta_E"]
+    label["task_id"] = "different"
+    assert "label_task_mismatch" in call(req)["message"]
+    # No outcome entry was needed for the first appended label. Its absence
+    # does not make it permissible to mark this sample failed and retry it.
+    feedback.update(new_batches=0, outcomes=[dict(sample_id=old["sample_id"], status="failed")])
+    assert "already_labelled" in call(dict(fit, feedback=feedback))["message"]
+    feedback["outcomes"][0]["sample_id"] = late["sample_id"]
+    checked = call(dict(fit, feedback=feedback))["receipt"]["next_round"]
+    assert late["sample_id"] in checked["retryable_failed"]
+    assert "unreported" not in checked["open_by_plan"][first["plan_sha256"]]["delta_E"]
